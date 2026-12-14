@@ -50,7 +50,32 @@ pub(super) async fn logged(
     validate: impl FnOnce(Value) -> Result<Value>,
 ) -> Result<Value> {
     let start = std::time::Instant::now();
-    let result = send(req).await.and_then(validate);
+    let safe = match provider {
+        "linear" => matches!(
+            operation,
+            "access"
+                | "issue"
+                | "projects"
+                | "teams"
+                | "project"
+                | "team"
+                | "open_issues"
+                | "search"
+                | "target"
+        ),
+        "datadog" => matches!(
+            operation,
+            "validate" | "monitors" | "metrics" | "logs" | "traces"
+        ),
+        "github" => operation != "oauth",
+        _ => false,
+    };
+    let result = if safe {
+        super::retry::read(provider, req, 256 * 1024).await
+    } else {
+        send(req).await
+    }
+    .and_then(validate);
     let empty = result.as_ref().ok().and_then(|v| {
         let field = match (provider, operation) {
             ("linear", "projects" | "project") => "projects",

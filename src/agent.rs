@@ -54,9 +54,18 @@ pub(crate) enum Failure {
     Unavailable,
     Missing(&'static str),
     App(&'static str),
+    Temporary(crate::providers::retry::Temporary),
     Model,
 }
 
+impl Failure {
+    pub fn model_error(e: anyhow::Error) -> Self {
+        e.downcast_ref::<crate::providers::retry::Temporary>()
+            .copied()
+            .map(Self::Temporary)
+            .unwrap_or(Self::Model)
+    }
+}
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Investigation stopped")

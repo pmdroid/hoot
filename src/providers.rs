@@ -10,6 +10,7 @@ pub mod apps;
 mod datadog;
 pub(crate) mod linear;
 pub(crate) mod openrouter;
+pub(crate) mod retry;
 mod sentry;
 pub use sentry::sentry_url;
 
@@ -109,7 +110,7 @@ impl Providers for Client {
 }
 
 impl Client {
-    // No retries here: a timed-out generation can already have incurred charges.
+    // Rig owns generation retries so each attempt rechecks access and budget.
     // Never surface reqwest errors, which may include URLs, headers or vendor text.
     async fn request(
         &self,
@@ -124,12 +125,12 @@ impl Client {
             .try_acquire()
             .map_err(|_| anyhow!("provider busy"))?;
         let start = Instant::now();
-        let result = receive(
-            request.bearer_auth(key).send(),
-            max_bytes,
-            Duration::from_secs(12),
-        )
-        .await;
+        let req = request.bearer_auth(key);
+        let result = if operation == "openrouter.chat" {
+            receive(req.send(), max_bytes, Duration::from_secs(12)).await
+        } else {
+            retry::read(operation, req, max_bytes).await
+        };
         tracing::info!(
             operation,
             elapsed_ms = start.elapsed().as_millis() as u64,
@@ -147,27 +148,42 @@ async fn receive(
     deadline: Duration,
 ) -> Result<Value> {
     tokio::time::timeout(deadline, async {
-        let response = pending
-            .await
-            .map_err(|_| anyhow!("provider request failed"))?;
+        let response = pending.await.map_err(|e| {
+            if e.is_timeout() || e.is_connect() || e.is_request() {
+                retry::temporary()
+            } else {
+                anyhow!("provider request failed")
+            }
+        })?;
         read_json(response, limit).await
     })
     .await
-    .map_err(|_| anyhow!("provider timeout"))?
+    .map_err(|_| retry::temporary().context("provider timeout"))?
 }
 
 async fn read_json(mut response: Response, limit: usize) -> Result<Value> {
-    ensure!(response.status().is_success(), "provider rejected request");
+    let status = response.status();
+    let delay = retry::after(&response);
+    if retry::status(status.as_u16().into()) {
+        return Err(retry::Temporary(delay).into());
+    }
+    // Linear also reports rate limits as a GraphQL error with HTTP 400.
+    let linear_400 = status.as_u16() == 400 && response.url().host_str() == Some("api.linear.app");
+    ensure!(
+        status.is_success() || linear_400,
+        "provider rejected request"
+    );
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| anyhow!("provider body unavailable"))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|_| retry::temporary())? {
         ensure!(chunk.len() <= limit - body.len(), "provider body too large");
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| anyhow!("invalid provider response"))
+    let data = serde_json::from_slice(&body).map_err(|_| anyhow!("invalid provider response"))?;
+    if retry::graphql_error(&data) && response.url().host_str() == Some("api.linear.app") {
+        return Err(retry::Temporary(delay).into());
+    }
+    ensure!(!linear_400, "provider rejected request");
+    Ok(data)
 }
 
 #[cfg(test)]
