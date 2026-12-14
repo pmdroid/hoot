@@ -73,7 +73,7 @@ To add a dashboard admin, the Hoot owner copies the member ID from the person’
 
 ## 5. Verify in Slack
 
-This test shares real results with the channel and may incur OpenRouter charges. Send a new message using a real mention from Slack's picker, using a connected app. Try `@Hoot sentry 30m`, `@Hoot linear ENG-42` with a real issue key, or `@Hoot datadog`. These work with any configured chat model. Expect one reply addressed to you in that thread. Have another active workspace member ask a follow-up in the same thread without mentioning Hoot. After 30 minutes without an accepted question, mention Hoot again.
+This test shares real results with the channel and may incur OpenRouter charges. Send a new message using a real mention from Slack's picker, using a connected app. With a tool-capable model, try `@Hoot what's still open for the Engineering team in Linear?` or `@Hoot which Datadog monitors are alerting?` Expect one reply addressed to you in that thread. Have another active workspace member ask a follow-up in the same thread without mentioning Hoot. After 30 minutes without an accepted question, mention Hoot again.
 
 Use **Pause Hoot** to stop new questions and block queued replies. An existing admin session can pause during a Slack outage. Messages already sent to Slack cannot be recalled.
 

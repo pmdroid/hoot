@@ -42,6 +42,34 @@ impl Target {
 pub(super) async fn send(req: reqwest::RequestBuilder) -> Result<Value> {
     super::receive(req.send(), 256 * 1024, std::time::Duration::from_secs(12)).await
 }
+// Operation names are compile-time constants. Never log request or response data.
+pub(super) async fn logged(
+    provider: &'static str,
+    operation: &'static str,
+    req: reqwest::RequestBuilder,
+    validate: impl FnOnce(Value) -> Result<Value>,
+) -> Result<Value> {
+    let start = std::time::Instant::now();
+    let result = send(req).await.and_then(validate);
+    let empty = result.as_ref().ok().and_then(|v| {
+        let field = match (provider, operation) {
+            ("linear", "projects" | "project") => "projects",
+            ("linear", "teams" | "team") => "teams",
+            ("linear", "search" | "open_issues") => "issues",
+            _ => return None,
+        };
+        v[field]["nodes"].as_array().map(Vec::is_empty)
+    });
+    tracing::info!(
+        provider,
+        operation,
+        elapsed_ms = start.elapsed().as_millis() as u64,
+        ok = result.is_ok(),
+        empty,
+        "provider request"
+    );
+    result
+}
 pub(super) fn label(v: &Value) -> Result<&str> {
     let s = v.as_str().context("missing label")?;
     ensure!(

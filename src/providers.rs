@@ -74,10 +74,16 @@ impl Providers for Client {
 
     async fn linear_token(&self, form: &[(&str, &str)]) -> Result<Value> {
         let _slot = self.slots.try_acquire()?;
-        apps::send(
+        apps::logged(
+            "linear",
+            "oauth",
             self.http
                 .post("https://api.linear.app/oauth/token")
                 .form(form),
+            |data| {
+                anyhow::ensure!(data["access_token"].is_string(), "invalid token response");
+                Ok(data)
+            },
         )
         .await
     }

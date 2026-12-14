@@ -156,9 +156,15 @@ impl Providers for FakeProviders {
                 Some(json!({"teams":[{"name":"Engineering","key":"ENG"}],"next_cursor":null}))
             }
             Action::GetProject(_) => Some(json!({"name":"Checkout","teams":["ENG"]})),
-            Action::Create(c) if c.project.is_none() => {
-                Some(json!({"clarification":"Which project, Checkout or Search?"}))
+            Action::OpenIssues(_) => Some(
+                json!({"issues":[{"identifier":"ENG-42","title":"Timeout","state":"Todo"}],"next_cursor":null}),
+            ),
+            Action::Create(c) if c.project.is_none() && c.team.is_some() => {
+                Some(json!({"team":c.team,"team_id":"team","project":null}))
             }
+            Action::Create(c) if c.project.is_none() => Some(
+                json!({"clarification":"Which team key should own the issue? A project is optional."}),
+            ),
             Action::Create(_) if commit.is_none() => Some(
                 json!({"project_name":"Checkout","team":"ENG","project":if self.completed.load(Ordering::Relaxed){"changed"}else{"original"}}),
             ),

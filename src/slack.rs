@@ -222,7 +222,8 @@ fn reply(
         if part.is_empty() {
             break;
         }
-        blocks.push(json!({"type":"section","text":{"type":"plain_text","text":part}}));
+        blocks
+            .push(json!({"type":"section","expand":true,"text":{"type":"plain_text","text":part}}));
     }
     if !links.is_empty() {
         blocks.push(json!({"type":"context", "elements":links}));
@@ -500,7 +501,13 @@ impl Slack for Client {
             .bearer_auth(&self.config.bot_token)
             .json(&body);
         match request(req).await {
-            Ok((status, data)) => delivery(status, &data, &job.channel),
+            Ok((status, data)) => {
+                let truncated = data["response_metadata"]["warnings"]
+                    .as_array()
+                    .is_some_and(|warnings| warnings.iter().any(|w| w == "message_truncated"));
+                tracing::info!(run=%job.id, reply_chars=text.chars().count(), truncated, ok=data["ok"]==true, "Slack reply");
+                delivery(status, &data, &job.channel)
+            }
             Err(_) => Delivery::Uncertain,
         }
     }

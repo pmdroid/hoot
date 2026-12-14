@@ -55,16 +55,17 @@ Hoot starts paused. Sign in as an active Slack workspace owner or admin and conf
 * **Apps → Datadog** — Choose a site, then supply the organization API key and service account application key.
 * **Activation** — Verify the channel and review the audience before enabling Hoot. Everyone eligible in the selected channel has the same read access. Anyone who can read its history can see shared answers. Private channels, DMs and externally shared channels are excluded. Group syncing, per-user rules and private answers are outside this pilot.
 
-These single-source commands work with any selected chat model.
+Choose an OpenRouter model with tool calling. Ask in your own words and follow up in the thread. Rig can choose several tools as it learns more.
 
-| Slack message | Answer |
+| Slack message | What Hoot can do |
 | --- | --- |
-| `@Hoot sentry 30m` | Up to five issue groups over the last 30 minutes. Choose 1–60 minutes. |
-| `@Hoot linear projects` or `@Hoot linear teams` | First page of accessible projects or teams. Append a name to filter. |
-| `@Hoot linear ENG-42` | Title, current workflow state and issue link. Substitute your issue key. |
-| `@Hoot datadog` | Up to ten currently alerting monitors and a link to Datadog. |
+| `@Hoot what broke in checkout over the last 30 minutes?` | Compare Sentry issues with Datadog telemetry. |
+| `@Hoot which teams and projects can you see in Linear?` | Discover each independently. |
+| `@Hoot what’s still open for PAS?` | List open Linear issues, including work outside projects. |
+| `Can you draft a test ticket for that team?` | Use the thread context to propose a team issue. Nothing is created until the requester confirms. |
+| `What’s the status of ENG-42?` | Look up a specific issue. |
 
-With a tool-capable model, you can also ask naturally, for example `@Hoot what checkout errors appeared in the past 30 minutes?` A text-only model can discuss shared evidence. It cannot initiate service reads. Each participant gets a separately addressed reply under the original root. A teammate can follow up without another mention for 30 minutes after the last admitted question. A later question can see up to 12 prior confirmed turns from that root, within the input budget.
+A text-only model can discuss shared evidence. It cannot initiate service reads. Each participant gets a separately addressed reply under the original root. A teammate can follow up without another mention for 30 minutes after the last admitted question. A later question can see up to 12 prior confirmed turns from that root, within the input budget.
 
 ### Agent loop and sessions
 
@@ -74,7 +75,7 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentr
 
 | Capability | Rig tools |
 | --- | --- |
-| Linear | `linear_list_projects`, `linear_list_teams`, `linear_get_project`, `linear_search_issues`, `linear_issue`, `linear_create_issue`, `linear_comment`, `linear_update_status`, `linear_follow_issue` |
+| Linear | `linear_list_projects`, `linear_list_teams`, `linear_get_project`, `linear_list_open_issues`, `linear_search_issues`, `linear_issue`, `linear_create_issue`, `linear_comment`, `linear_update_status`, `linear_follow_issue` |
 | Datadog | `datadog_monitors`, `datadog_list_monitors`, `datadog_search_logs`, `datadog_query_metrics`, `datadog_traces` |
 | Sentry | `sentry_issues`, `sentry_issue_details`, `sentry_search_events`, `sentry_stack_trace`, `sentry_releases` |
 | Slack | `slack_read_channel`, `slack_search_messages`, `response_behavior` |

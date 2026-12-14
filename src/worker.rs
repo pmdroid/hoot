@@ -126,15 +126,22 @@ fn response(
     // Model text is never interpreted as a link, command or upload. Citations
     // come from this run or confirmed, same-scope turns at the immutable cutoff.
     let mut answer = text
-        .split_whitespace()
-        .filter(|part| {
-            !part.contains("://")
-                && !part.contains("www.")
-                && !part.contains("<@")
-                && !part.contains("<!")
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .filter(|part| {
+                    !part.contains("://")
+                        && !part.contains("www.")
+                        && !part.contains("<@")
+                        && !part.contains("<!")
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
         })
         .collect::<Vec<_>>()
-        .join(" ");
+        .join("\n")
+        .trim()
+        .to_owned();
     ensure!(
         !answer.is_empty() && answer.len() <= 8192 && !answer.contains('\0'),
         "invalid response"
@@ -383,6 +390,23 @@ pub async fn run(app: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preserves_paragraphs_and_final_line_while_filtering_mentions() {
+        let source = Source {
+            org: "example".into(),
+            project: "app".into(),
+            project_id: "5".into(),
+            environment: "prod".into(),
+        };
+        let body = format!(
+            "{}\n\n1. Title <@U1>\n2. Team\n3. Description\nReply when ready.",
+            "Intro ".repeat(100).trim()
+        );
+        assert_eq!(
+            response(&body, &[], None, &source).unwrap(),
+            body.replace(" <@U1>", "")
+        );
+    }
     #[test]
     fn fixed_command_only() {
         assert_eq!(explicit("Sentry 30m"), Some(30));
