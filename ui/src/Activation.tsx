@@ -25,6 +25,7 @@ export function Activation() {
   const [choice, setChoice] = useState("");
   const [channelId, setChannelId] = useState(channel || "");
   const [verified, setVerified] = useState<Channel | null>(null);
+  const responseMode = verified && verified.id !== channel ? "mentions" : settings.reply_mode;
   const [loading, setLoading] = useState(true);
   const [verifying, setVerifying] = useState(false);
   const [activating, setActivating] = useState(false);
@@ -207,7 +208,20 @@ export function Activation() {
             {!active && "Activating shares every source listed below."}
           </p>
         </div>
-        {settings.reply_mode && <small>Channel response mode · {settings.reply_mode}</small>}
+        {responseMode && <small>Channel response mode · {responseMode}</small>}
+        {responseMode === "mentions" && (
+          <p>
+            Hoot replies only when mentioned. To enable Smart mode, a Hoot admin can say “@Hoot
+            follow this channel” and confirm in Slack.
+          </p>
+        )}
+        {responseMode === "smart" && (
+          <p>
+            Smart mode sends eligible human messages and replies to OpenRouter, even without a
+            mention. Hoot replies only when useful. This can increase costs. Anyone in the shared
+            audience can say “stop reading this channel” to switch to mentions only.
+          </p>
+        )}
         {settings.linear_writes && !pending.includes("linear") && (
           <strong>Any eligible participant can confirm Linear writes in this channel.</strong>
         )}

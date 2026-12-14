@@ -51,6 +51,7 @@ pub(crate) async fn local(
             json!({"model":w.model,"reply_mode":w.reply_mode,"github":!w.github_owner.is_empty(),"linear":!w.linear_scope.is_empty(),"linear_writes":w.linear_writes,"datadog":!w.datadog_site.is_empty(),"sentry":!w.project_id.is_empty()})
         }
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => json!({}),
+        Behavior(m) if m.mode == "mentions" => json!({"revision":w.revision}),
         Manage(_) | Behavior(_) => {
             let allowed = admin(
                 &mut *app.db.acquire().await.map_err(|_| Failure::Revoked)?,
@@ -128,6 +129,15 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
         Action::Manage(m) => format!(
             "Disconnect {}, delete the stored credentials and pause Hoot. Reactivate in the dashboard. This stops Slack replies immediately.",
             m.provider
+        ),
+        Action::Behavior(m) if matches!(m.mode.as_str(), "smart" | "all") => format!(
+            "Set this channel to {}. Eligible human posts and replies will go to OpenRouter even without a mention, which can increase costs. {} Anyone can say “stop reading this channel” to return to mentions only.",
+            m.mode,
+            if m.mode == "smart" {
+                "Hoot decides when to help."
+            } else {
+                "Hoot answers every message."
+            }
         ),
         Action::Behavior(m) => format!(
             "Set response mode to {} for this {}.",
@@ -218,11 +228,84 @@ async fn directory(app: &App, j: &Job, field: &str, filter: Option<String>) -> R
     }
     Ok(reply)
 }
+// Only match standalone human requests. A quote, code snippet or model
+// suggestion must never bypass the normal proposal and confirmation path.
+fn channel_request(text: &str) -> String {
+    let normalized = text
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_ascii_lowercase();
+    let request = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut request = request.as_str();
+    for prefix in [
+        "hoot, ",
+        "hoot ",
+        "please ",
+        "can you ",
+        "could you ",
+        "please ",
+    ] {
+        request = request.strip_prefix(prefix).unwrap_or(request);
+    }
+    request
+        .trim_end_matches(" please")
+        .trim_end_matches(',')
+        .to_owned()
+}
+
+pub(crate) fn stop_reading(text: &str) -> bool {
+    matches!(
+        channel_request(text).as_str(),
+        "stop reading this channel"
+            | "stop listening to this channel"
+            | "only respond to mentions"
+            | "only reply to mentions"
+    )
+}
+
 pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
     if let Some(parent) = j.watch_parent {
         return poll(app, j, parent).await.map(Some);
     }
     let text = j.text.trim();
+    if j.mention
+        && matches!(
+            channel_request(text).as_str(),
+            "follow this channel"
+                | "start following this channel"
+                | "start reading this channel"
+                | "enable smart mode"
+                | "turn on smart mode"
+        )
+    {
+        worker::authorized(app, j, &[Operation::Configure]).await?;
+        let w = queue::live_workspace(app, j).await?;
+        if w.reply_mode == "smart" {
+            return Ok(Some(
+                "I’m already following this channel in Smart mode.".into(),
+            ));
+        }
+        if !admin(&mut *app.db.acquire().await?, j).await? {
+            return Ok(Some(
+                "A Hoot admin can ask me to follow this channel and confirm Smart mode.".into(),
+            ));
+        }
+        let action = Action::Behavior(crate::tools::Mode {
+            mode: "smart".into(),
+        });
+        return stage(app, j, action, json!({"revision":w.revision}))
+            .await
+            .map(Some);
+    }
+    if stop_reading(text) {
+        let action = Action::Behavior(crate::tools::Mode {
+            mode: "mentions".into(),
+        });
+        let w = queue::live_workspace(app, j).await?;
+        return apply(app, j, &action, &json!({"revision":w.revision}))
+            .await
+            .map(Some);
+    }
     if matches!(
         text.to_ascii_lowercase().as_str(),
         "be quiet" | "quiet" | "resume"
@@ -285,7 +368,8 @@ async fn apply(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String>
         Behavior(_) | Manage(_) => {
             worker::authorized(app, j, &[Operation::Configure]).await?;
             let mut tx = app.db.begin().await?;
-            ensure!(admin(&mut tx, j).await?, "admin required");
+            let restrict = matches!(a, Behavior(m) if m.mode == "mentions");
+            ensure!(restrict || admin(&mut tx, j).await?, "admin required");
             let revision = target["revision"].as_i64().context("revision")?;
             if let Manage(m) = a {
                 settings::remove_connection(app, &mut tx, &j.actor, revision, &m.provider)
@@ -298,6 +382,16 @@ async fn apply(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String>
             let Behavior(m) = a else { unreachable!() };
             let changed=sqlx::query("UPDATE workspace SET reply_mode=$1, revision=revision+1 WHERE team_id=$2 AND generation=$3 AND scope_revision=$4 AND active AND revision=$5").bind(&m.mode).bind(&j.team_id).bind(j.generation).bind(j.scope_revision).bind(revision).execute(&mut *tx).await?;
             ensure!(changed.rows_affected() == 1, "stale settings");
+            if restrict {
+                // Fence ambient jobs already queued or in flight, even after a
+                // later re-enable. Leave explicit mentions and watches alone.
+                sqlx::query("UPDATE queue_runs SET stage='cancelled', token=NULL, lease_until=NULL,
+                     text='', answer=NULL, proposal=NULL, proposal_until=NULL
+                     WHERE team_id=$1 AND generation=$2 AND channel=$3 AND scope_revision=$4
+                     AND id<>$5 AND NOT mention AND watch_parent IS NULL AND stage IN ('read','send')")
+                    .bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(j.scope_revision)
+                    .bind(j.id).execute(&mut *tx).await?;
+            }
             crate::audit(
                 &mut tx,
                 &j.team_id,
@@ -306,6 +400,9 @@ async fn apply(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String>
             )
             .await?;
             tx.commit().await?;
+            if restrict {
+                return Ok("I’ll only respond to @Hoot mentions in this channel. An admin can mention me to turn Smart mode back on.".into());
+            }
             Ok(format!("Channel response mode is now {}.", m.mode))
         }
         Upload(f) => {
@@ -376,4 +473,24 @@ async fn poll(app: &App, j: &Job, parent: Uuid) -> Result<String> {
         },
         row.link
     ))
+}
+
+#[test]
+fn channel_opt_out_requires_a_standalone_request() {
+    for text in [
+        "stop reading this channel",
+        "Hoot, please stop reading this channel!",
+        "Can you only reply to mentions?",
+    ] {
+        assert!(stop_reading(text));
+    }
+    for text in [
+        "`stop reading this channel`",
+        "> stop reading this channel",
+        "don't stop reading this channel",
+        "stop reading this channel if the build fails",
+        "be quiet",
+    ] {
+        assert!(!stop_reading(text));
+    }
 }

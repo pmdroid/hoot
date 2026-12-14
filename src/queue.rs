@@ -6,8 +6,7 @@ use uuid::Uuid;
 
 use crate::{App, Event, Job, Stage, Turn, Workspace, policy};
 
-/// Called before acknowledging an envelope. By default only an explicit mention can
-/// create or reopen a thread. Retries must not extend the follow-up window.
+/// Called before acknowledging an envelope. Smart and All accept new roots without a mention. Retries must not extend the follow-up window.
 pub async fn admit(app: &App, event: &Event) -> Result<bool> {
     if event.team_id != app.config.team_id {
         return Ok(false);
@@ -26,9 +25,13 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
     let Some(ws) = ws else { return Ok(false) };
     let ws = ws.for_channel();
 
-    if !event.mention
-        && (ws.reply_mode == "mentions" || (event.root == event.ts && ws.reply_mode != "all"))
-    {
+    if !event.mention && ws.reply_mode == "mentions" {
+        return Ok(false);
+    }
+    let opens_thread = event.mention
+        || matches!(ws.reply_mode.as_str(), "all" | "smart")
+        || crate::actions::stop_reading(&event.text);
+    if !opens_thread && event.root == event.ts {
         return Ok(false);
     }
     let inserted = sqlx::query(
@@ -55,7 +58,7 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
 
     // Reserve a position for overlapping turns. Only a verified speaker may
     // extend the session. Pending predecessors are resolved in cutoff order.
-    let allocate = if event.mention || ws.reply_mode == "all" {
+    let allocate = if opens_thread {
         "INSERT INTO queue_threads (team_id, generation, channel, root, scope_revision, seq, active_until)
          VALUES ($1,$2,$3,$4,$5,1,'-infinity')
          ON CONFLICT (team_id, generation, channel, root, scope_revision) DO UPDATE
@@ -168,17 +171,17 @@ async fn admit_speaker(app: &App, job: &Job) -> Result<bool> {
                = (r.team_id,r.generation,r.channel,r.root,r.scope_revision)
              AND w.active AND (w.team_id,w.generation,w.channel,w.scope_revision)
                = (r.team_id,r.generation,r.channel,r.scope_revision)
-             AND (r.mention OR (NOT t.muted AND (r.watch_parent IS NOT NULL OR w.reply_mode='all' OR (w.reply_mode='threads' AND (r.admitted OR t.active_until > r.received_at)))))
-             RETURNING r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.received_at
+             AND (r.mention OR (NOT t.muted AND (r.watch_parent IS NOT NULL OR w.reply_mode IN ('all','smart') OR (w.reply_mode='threads' AND ($4 OR r.admitted OR t.active_until > r.received_at)))))
+             RETURNING r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.received_at, (NOT r.mention AND w.reply_mode='smart') AS triage
         )
         UPDATE queue_threads t
-           SET active_until=CASE WHEN $3 THEN t.active_until ELSE greatest(t.active_until,a.received_at + interval '30 minutes') END
+           SET active_until=CASE WHEN $3 OR a.triage THEN t.active_until ELSE greatest(t.active_until,a.received_at + interval '30 minutes') END
           FROM accepted a
          WHERE (t.team_id,t.generation,t.channel,t.root,t.scope_revision)
              = (a.team_id,a.generation,a.channel,a.root,a.scope_revision)",
     )
     .bind(job.id)
-    .bind(job.token).bind(job.watch_parent.is_some())
+    .bind(job.token).bind(job.watch_parent.is_some()).bind(crate::actions::stop_reading(&job.text))
     .execute(&app.db)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -429,7 +432,7 @@ mod tests {
     async fn active(pool: PgPool) -> Result<App> {
         let app = crate::fixtures::app(pool).await;
         sqlx::query(
-            "UPDATE workspace SET active=true, channel='C1', org='northstar',
+            "UPDATE workspace SET active=true, reply_mode='threads', channel='C1', org='northstar',
                 project='checkout', project_id='42', environment='production',
                 model='google/flash', tools=true WHERE team_id='T1'",
         )

@@ -201,7 +201,7 @@ impl Action {
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
             Self::Behavior(m) => matches!(
                 m.mode.as_str(),
-                "quiet" | "resume" | "threads" | "mentions" | "all"
+                "quiet" | "resume" | "smart" | "threads" | "mentions" | "all"
             ),
             Self::Manage(m) => {
                 matches!(

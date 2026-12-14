@@ -21,7 +21,7 @@ export type Settings = {
   linear_oauth_available?: boolean;
   linear_oauth?: boolean;
   linear_writes?: boolean;
-  reply_mode?: "mentions" | "threads" | "all";
+  reply_mode?: "smart" | "mentions" | "threads" | "all";
   linear?: string | null;
   datadog?: string | null;
   sentry: Source | null;

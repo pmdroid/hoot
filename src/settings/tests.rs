@@ -342,3 +342,29 @@ async fn discovery_upgrade_invalidates_old_linear_scope(db: sqlx::PgPool) -> any
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL"]
+async fn mentions_default_preserves_installed_channel_modes(db: PgPool) -> anyhow::Result<()> {
+    for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 13) {
+        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+    }
+    sqlx::query(
+        "INSERT INTO workspace(team_id,generation,reply_mode) VALUES
+        ('T1',1,'mentions'),('T2',1,'threads'),('T3',1,'all')",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0013_smart_mode.sql"))
+        .execute(&db)
+        .await?;
+    sqlx::query("INSERT INTO workspace(team_id,generation) VALUES ('T4',1)")
+        .execute(&db)
+        .await?;
+    let modes: Vec<String> =
+        sqlx::query_scalar("SELECT reply_mode FROM workspace ORDER BY team_id")
+            .fetch_all(&db)
+            .await?;
+    assert_eq!(modes, ["mentions", "threads", "all", "mentions"]);
+    Ok(())
+}

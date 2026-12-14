@@ -19,6 +19,14 @@ struct Pilot {
 }
 impl Pilot {
     async fn new(pool: PgPool) -> Result<Self> {
+        let pilot = Self::fresh(pool).await?;
+        // Existing scenarios exercise the opt-in 30-minute follow-up mode.
+        sqlx::query("UPDATE workspace SET reply_mode='threads'")
+            .execute(&pilot.app.db)
+            .await?;
+        Ok(pilot)
+    }
+    async fn fresh(pool: PgPool) -> Result<Self> {
         let mut app = fixtures::app(pool).await;
         let slack = Arc::new(FakeSlack::default());
         let providers = Arc::new(FakeProviders::default());
@@ -1412,5 +1420,134 @@ async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPo
     )
     .await?;
     assert!(settings::secret(&p.app, "github").await.is_err());
+    Ok(())
+}
+
+fn smart_reply(text: &str) -> Value {
+    json!({"finish_reason":"stop","message":{"role":"assistant","content":text}})
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    sqlx::query("UPDATE workspace SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
+    p.providers.choices.lock().unwrap().extend([
+        smart_reply("SILENT"),
+        smart_reply("maybe"),
+        batch(&[("response_behavior", json!({"mode":"mentions"}))]),
+        smart_reply("ANSWER"),
+        smart_reply("Looking at checkout."),
+        smart_reply("SILENT"),
+    ]);
+    for n in 1..=3 {
+        let mut e = question(n, "U2", "good morning");
+        e.mention = false;
+        assert!(queue::admit(&p.app, &e).await?);
+        p.step(Stage::Read).await?;
+        assert!(queue::claim(&p.app).await?.is_none());
+    }
+    assert!(p.slack.acknowledgements.lock().unwrap().is_empty());
+    assert!(p.slack.statuses.lock().unwrap().is_empty());
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT active_until < now() FROM queue_threads")
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
+    let mut e = question(4, "U2", "Why is checkout failing?");
+    e.root = e.ts.clone();
+    assert!(queue::admit(&p.app, &e).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    let mut follow = question(5, "U1", "thanks");
+    follow.root = e.root;
+    assert!(queue::admit(&p.app, &follow).await?);
+    p.step(Stage::Read).await?;
+    assert_eq!(p.slack.acknowledgements.lock().unwrap().len(), 1);
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 6);
+    assert!(prompts[0].get("tools").is_none());
+    assert_eq!(prompts[0]["provider"]["data_collection"], "deny");
+    assert!(prompts[4].get("tools").is_some());
+    assert!(prompts[5].to_string().contains("Looking at checkout."));
+    assert!(!prompts[5].to_string().contains("good morning"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    sqlx::query("UPDATE workspace SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    assert!(queue::admit(&p.app, &question(2, "U2", "stop reading this channel")).await?);
+    let stop = p.take(Stage::Read).await?;
+    assert!(queue::admit(&p.app, &question(3, "U1", "queued")).await?);
+    let stale = p.take(Stage::Read).await?;
+    worker::process(&p.app, &stop).await?;
+    assert!(queue::live_workspace(&p.app, &stale).await.is_err());
+    p.step(Stage::Send).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    assert!(!queue::admit(&p.app, &question(4, "U2", "private chatter")).await?);
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    let restore = batch(&[("response_behavior", json!({"mode":"smart"}))]);
+    p.providers.choices.lock().unwrap().extend([
+        restore.clone(),
+        smart_reply("Admin required"),
+        restore,
+        smart_reply("Draft"),
+    ]);
+    let denied = p
+        .ask(5, "U2", "please participate selectively here")
+        .await?;
+    p.ask(6, "U2", &format!("confirm {denied}")).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    let id = p
+        .ask(7, "U1", "please participate selectively here")
+        .await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    p.ask(8, "U1", &format!("confirm {id}")).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
+    let mode = batch(&[("response_behavior", json!({"mode":"mentions"}))]);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([mode, smart_reply("Draft")]);
+    let id = p.ask(9, "U2", "please only answer when tagged").await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
+    p.ask(10, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn mentions_default_until_confirmed_channel_follow(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    assert!(!queue::admit(&p.app, &question(2, "U2", "follow this channel")).await?);
+    let denied = p.ask(3, "U2", "follow this channel").await?;
+    p.ask(4, "U2", &format!("confirm {denied}")).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    let id = p
+        .ask(5, "U1", "Could you please follow this channel?")
+        .await?;
+    assert!(!queue::admit(&p.app, &question(6, "U2", "chatter")).await?);
+    p.ask(7, "U1", &format!("confirm {id}")).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    sqlx::query("UPDATE workspace SET active=false,channel='C2'")
+        .execute(&p.app.db)
+        .await?;
+    p.activate().await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     Ok(())
 }
