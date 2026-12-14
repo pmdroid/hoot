@@ -15,6 +15,8 @@ export type Settings = {
   active: boolean;
   revision: number;
   channel: string | null;
+  linear_oauth_available?: boolean;
+  linear_oauth?: boolean;
   linear_writes?: boolean;
   reply_mode?: "mentions" | "threads" | "all";
   linear?: string | null;

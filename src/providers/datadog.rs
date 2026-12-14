@@ -1,81 +1,168 @@
-use super::apps::{Summary, label};
+use super::apps::{Summary, label, send};
+use crate::tools::Action;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-pub(super) fn valid(id: &str) -> bool {
-    monitor(id).is_ok()
+
+pub(super) fn valid(site: &str) -> bool {
+    matches!(
+        site,
+        "datadoghq.com"
+            | "datadoghq.eu"
+            | "us3.datadoghq.com"
+            | "us5.datadoghq.com"
+            | "ap1.datadoghq.com"
+            | "ap2.datadoghq.com"
+    )
 }
-pub(super) async fn read(client: &super::Client, key: &str, value: &str) -> Result<Summary> {
-    let (site, id) = monitor(value)?;
-    let req = request(&client.http, key, value)?;
-    datadog(&super::apps::send(req).await?, site, id)
-}
-fn request(http: &reqwest::Client, key: &str, value: &str) -> Result<reqwest::RequestBuilder> {
-    let (site, id) = monitor(value)?;
-    let (api, app) = key.split_once(':').context("missing Datadog credentials")?;
+fn request(
+    http: &reqwest::Client,
+    key: &str,
+    site: &str,
+    method: reqwest::Method,
+    path: &str,
+) -> Result<reqwest::RequestBuilder> {
+    ensure!(valid(site), "invalid site");
+    let (api, app) = key.split_once(':').context("missing credentials")?;
     ensure!(
         !api.is_empty() && !app.is_empty() && !app.contains(':'),
         "invalid keys"
     );
     Ok(http
-        .get(format!("https://api.{site}/api/v1/monitor/{id}"))
+        .request(method, format!("https://api.{site}/api/{path}"))
         .header("DD-API-KEY", api)
         .header("DD-APPLICATION-KEY", app))
 }
-fn monitor(target: &str) -> Result<(&str, u64)> {
-    let (site, id) = target.split_once('/').context("invalid monitor")?;
-    ensure!(
-        matches!(
-            site,
-            "datadoghq.com"
-                | "datadoghq.eu"
-                | "us3.datadoghq.com"
-                | "us5.datadoghq.com"
-                | "ap1.datadoghq.com"
-                | "ap2.datadoghq.com"
-        ),
-        "invalid site"
-    );
-    let id = if let Some((number, _)) = id.split_once('/') {
-        scope(target)?;
-        number
-    } else {
-        id
-    };
-    let number = id.parse::<u64>()?;
-    ensure!(number > 0 && number.to_string() == id, "invalid monitor");
-    Ok((site, number))
+pub(super) async fn verify(client: &super::Client, key: &str, site: &str) -> Result<()> {
+    let data = send(request(
+        &client.http,
+        key,
+        site,
+        reqwest::Method::GET,
+        "v2/validate_keys",
+    )?)
+    .await?;
+    ensure!(data["status"] == "ok", "invalid credentials");
+    Ok(())
 }
-
-fn datadog(data: &Value, site: &str, id: u64) -> Result<Summary> {
-    ensure!(data["id"].as_u64() == Some(id), "wrong monitor");
-    let host = if site == "datadoghq.com" || site == "datadoghq.eu" {
-        format!("app.{site}")
+fn link(site: &str, path: &str) -> String {
+    let prefix = if site.starts_with("datadoghq.") {
+        "app."
     } else {
-        site.to_owned()
+        ""
     };
+    format!("https://{prefix}{site}/{path}")
+}
+fn monitors(data: &Value) -> Result<Value> {
+    let mut rows = vec![];
+    for m in data["monitors"]
+        .as_array()
+        .context("missing monitors")?
+        .iter()
+        .take(10)
+    {
+        rows.push(json!({"id":m["id"].as_u64().context("id")?,"name":label(&m["name"])?.chars().take(120).collect::<String>(),"state":label(&m["status"])?}));
+    }
+    Ok(json!({"source":"datadog","total":data["metadata"]["total_count"].as_u64(),"monitors":rows}))
+}
+async fn search(client: &super::Client, key: &str, site: &str, q: &str) -> Result<Summary> {
+    let req = request(
+        &client.http,
+        key,
+        site,
+        reqwest::Method::GET,
+        "v1/monitor/search",
+    )?
+    .query(&[("query", q), ("per_page", "10")]);
+    let data = send(req).await?;
     Ok(Summary {
-        data: json!({"source":"datadog","monitor":id,"name":label(&data["name"])?,"state":label(&data["overall_state"])?,"state_changed_at":data["overall_state_modified"].as_str().filter(|s|chrono::DateTime::parse_from_rfc3339(s).is_ok())}),
-        link: format!("https://{host}/monitors/{id}"),
+        data: monitors(&data)?,
+        link: link(site, "monitors/manage"),
     })
 }
-
-fn scope(value: &str) -> Result<(&str, &str, &str)> {
-    let parts: Vec<_> = value.split('/').collect();
-    let [site, _, service, env] = parts.as_slice() else {
-        anyhow::bail!("set service and environment")
-    };
-    for tag in [service, env] {
-        ensure!(
-            (1..=60).contains(&tag.len())
-                && tag
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-            "invalid tag"
-        );
-    }
-    Ok((site, service, env))
+pub(super) async fn read(client: &super::Client, key: &str, site: &str) -> Result<Summary> {
+    search(client, key, site, "status:alert").await
 }
-fn project(data: &Value, kind: &str, service: &str, env: &str) -> Result<Value> {
+fn tags(service: &Option<String>, environment: &Option<String>) -> Vec<String> {
+    let mut tags = vec![];
+    if let Some(s) = service {
+        tags.push(format!("service:{s}"));
+    }
+    if let Some(e) = environment {
+        tags.push(format!("env:{e}"));
+    }
+    tags
+}
+pub(super) async fn query(
+    client: &super::Client,
+    key: &str,
+    site: &str,
+    action: &Action,
+) -> Result<Summary> {
+    use Action::*;
+    use reqwest::Method;
+    ensure!(action.valid(), "invalid arguments");
+    let now = chrono::Utc::now().timestamp();
+    let (req, kind, path, service, env, minutes) = match action {
+        Monitors(m) => return search(client, key, site, m.query.as_deref().unwrap_or("")).await,
+        Metrics(m) => {
+            let tags = tags(&m.service, &m.environment);
+            let filter = if tags.is_empty() {
+                "*".into()
+            } else {
+                tags.join(",")
+            };
+            let query = format!("{}:{}{{{filter}}}", m.aggregation, m.metric);
+            let req = request(&client.http, key, site, Method::GET, "v1/query")?.query(&[
+                ("from", (now - i64::from(m.minutes) * 60).to_string()),
+                ("to", now.to_string()),
+                ("query", query),
+            ]);
+            (
+                req,
+                "metrics",
+                "metric/explorer",
+                &m.service,
+                &m.environment,
+                m.minutes,
+            )
+        }
+        Logs(w) | Traces(w) => {
+            let spans = matches!(action, Traces(_));
+            let (endpoint, kind, path) = if spans {
+                ("v2/spans/events/search", "traces", "apm/traces")
+            } else {
+                ("v2/logs/events/search", "logs", "logs")
+            };
+            let mut filters = tags(&w.service, &w.environment);
+            if !w.query.is_empty() {
+                filters.push(
+                    if spans
+                        && w.query.bytes().all(|b| b.is_ascii_hexdigit())
+                        && w.query.len() >= 16
+                    {
+                        format!("trace_id:{}", w.query)
+                    } else {
+                        format!("\"{}\"", w.query)
+                    },
+                );
+            }
+            let filter = if filters.is_empty() {
+                "*".into()
+            } else {
+                filters.join(" ")
+            };
+            let req=request(&client.http,key,site,Method::POST,endpoint)?.json(&json!({"filter":{"query":filter,"from":format!("now-{}m",w.minutes),"to":"now"},"sort":"-timestamp","page":{"limit":10}}));
+            (req, kind, path, &w.service, &w.environment, w.minutes)
+        }
+        _ => anyhow::bail!("unsupported"),
+    };
+    let data = send(req).await?;
+    Ok(Summary {
+        link: link(site, path),
+        data: json!({"source":"datadog","type":kind,"service":service,"environment":env,"minutes":minutes,"as_of_unix":now,"rows":project(&data,kind,service.as_deref(),env.as_deref())?}),
+    })
+}
+fn project(data: &Value, kind: &str, service: Option<&str>, env: Option<&str>) -> Result<Value> {
     use anyhow::Context;
     ensure!(
         data["errors"].is_null() && data["error"].is_null() && data["meta"]["status"] != "timeout",
@@ -84,17 +171,6 @@ fn project(data: &Value, kind: &str, service: &str, env: &str) -> Result<Value> 
     let mut rows = vec![];
     let short = |v: &Value| v.as_str().map(|s| s.chars().take(100).collect::<String>());
     match kind {
-        "monitors" => {
-            for m in data.as_array().context("monitors")?.iter().take(10) {
-                let tags = m["tags"].as_array().context("monitor tags")?;
-                if !tags.contains(&json!(format!("service:{service}")))
-                    || !tags.contains(&json!(format!("env:{env}")))
-                {
-                    continue;
-                }
-                rows.push(json!({"id":m["id"].as_u64().context("monitor id")?,"name":label(&m["name"])?.chars().take(100).collect::<String>(),"state":label(&m["overall_state"])?}));
-            }
-        }
         "metrics" => {
             for s in data["series"].as_array().context("series")?.iter().take(5) {
                 let points: Vec<_> = s["pointlist"]
@@ -110,20 +186,24 @@ fn project(data: &Value, kind: &str, service: &str, env: &str) -> Result<Value> 
             for item in data["data"].as_array().context("events")?.iter().take(10) {
                 let a = &item["attributes"];
                 let b = &a["attributes"];
-                ensure!(a["service"] == service, "wrong service");
-                if kind == "traces" {
-                    ensure!(a["env"] == env, "wrong environment")
-                } else {
-                    ensure!(
-                        a["tags"]
-                            .as_array()
-                            .is_some_and(|tags| tags.contains(&json!(format!("env:{env}")))),
-                        "wrong log environment"
-                    )
+                if let Some(service) = service {
+                    ensure!(a["service"] == service, "wrong service");
+                }
+                if let Some(env) = env {
+                    if kind == "traces" {
+                        ensure!(a["env"] == env, "wrong environment")
+                    } else {
+                        ensure!(
+                            a["tags"]
+                                .as_array()
+                                .is_some_and(|tags| tags.contains(&json!(format!("env:{env}")))),
+                            "wrong log environment"
+                        )
+                    }
                 }
                 rows.push(json!({
                   "id":short(&item["id"]), "time":short(&a["timestamp"]).or_else(||short(&a["start_timestamp"])),
-                  "end":short(&a["end_timestamp"]), "status":short(&a["status"]), "service":service,
+                  "end":short(&a["end_timestamp"]), "status":short(&a["status"]), "service":short(&a["service"]),
                   "span_id":short(&a["span_id"]),"parent_id":short(&a["parent_id"]),"type":short(&a["type"]),
                   "trace_id":short(&a["trace_id"]).or_else(||short(&b["trace_id"])),
                   "http_status":b["http"]["status_code"].as_u64(),"error_kind":short(&b["error"]["kind"])
@@ -133,161 +213,68 @@ fn project(data: &Value, kind: &str, service: &str, env: &str) -> Result<Value> 
     }
     Ok(json!(rows))
 }
-pub(super) async fn query(
-    client: &super::Client,
-    key: &str,
-    value: &str,
-    action: &crate::tools::Action,
-) -> Result<Summary> {
-    use crate::tools::Action::*;
-    monitor(value)?;
-    let (site, service, env) = scope(value)?;
-    let (api, app) = key.split_once(':').context("keys")?;
-    let base = format!("https://api.{site}/api");
-    let host = if site.starts_with("datadoghq.") {
-        format!("app.{site}")
-    } else {
-        site.to_owned()
-    };
-    let now = chrono::Utc::now().timestamp();
-    let tags = format!("service:{service},env:{env}");
-    let (req, kind, path) = match action {
-        Monitors(_) => (
-            client.http.get(format!("{base}/v1/monitor")).query(&[
-                ("tags", tags.as_str()),
-                ("page", "0"),
-                ("page_size", "10"),
-            ]),
-            "monitors",
-            "monitors/manage",
-        ),
-        Metrics(m) => {
-            let query = format!("{}:{}{{{tags}}}", m.aggregation, m.metric);
-            (
-                client.http.get(format!("{base}/v1/query")).query(&[
-                    ("from", (now - i64::from(m.minutes) * 60).to_string()),
-                    ("to", now.to_string()),
-                    ("query", query),
-                ]),
-                "metrics",
-                "metric/explorer",
-            )
-        }
-        Logs(w) | Traces(w) => {
-            let spans = matches!(action, Traces(_));
-            let (endpoint, kind, path) = if spans {
-                ("spans", "traces", "apm/traces")
-            } else {
-                ("logs", "logs", "logs")
-            };
-            let words = if w.query.is_empty() {
-                String::new()
-            } else if spans && w.query.bytes().all(|b| b.is_ascii_hexdigit()) && w.query.len() >= 16
-            {
-                format!("trace_id:{}", w.query)
-            } else {
-                format!("\"{}\"", w.query)
-            };
-            let filter = format!("service:{service} env:{env} {words}");
-            (client.http.post(format!("{base}/v2/{endpoint}/events/search")).json(&json!({"filter":{"query":filter,"from":format!("now-{}m",w.minutes),"to":"now"},"sort":"-timestamp","page":{"limit":10}})),kind,path)
-        }
-        _ => anyhow::bail!("unsupported"),
-    };
-    let data = super::apps::send(
-        req.header("DD-API-KEY", api)
-            .header("DD-APPLICATION-KEY", app),
-    )
-    .await?;
-    Ok(Summary {
-        link: format!("https://{host}/{path}"),
-        data: json!({"source":"datadog","type":kind,"service":service,"environment":env,"as_of_unix":now,"rows":project(&data,kind,service,env)?}),
-    })
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn datadog_checks_site_and_monitor_and_omits_messages() {
-        for bad in [
-            "example.com/45",
-            "datadoghq.com/0",
-            "datadoghq.com/45?full=true",
-        ] {
-            assert!(monitor(bad).is_err());
-        }
-        let data = json!({"id":45,"overall_state":"Alert","name":"Latency","message":"private"});
-        let summary = datadog(&data, "datadoghq.eu", 45).unwrap();
-        assert_eq!(summary.link, "https://app.datadoghq.eu/monitors/45");
-        assert!(!summary.data.to_string().contains("private"));
-        assert!(datadog(&data, "datadoghq.eu", 44).is_err());
-    }
-
-    #[test]
-    fn sends_separate_headers_to_the_selected_regional_endpoint() {
+    fn validate_both_keys_on_selected_site() {
         let http = reqwest::Client::new();
-        for site in [
-            "datadoghq.com",
-            "datadoghq.eu",
-            "us3.datadoghq.com",
-            "us5.datadoghq.com",
-            "ap1.datadoghq.com",
-            "ap2.datadoghq.com",
+        let req = |site| {
+            request(
+                &http,
+                "api:app",
+                site,
+                reqwest::Method::GET,
+                "v2/validate_keys",
+            )
+        };
+        for bad in [
+            "example.org",
+            "datadoghq.com/123",
+            "datadoghq.com@evil.org",
+            "",
         ] {
-            let req = request(&http, "api:application", &format!("{site}/42"))
-                .unwrap()
-                .build()
-                .unwrap();
-            assert_eq!(req.method(), reqwest::Method::GET);
-            assert_eq!(
-                req.url().as_str(),
-                format!("https://api.{site}/api/v1/monitor/42")
-            );
-            assert_eq!(req.headers()["dd-api-key"], "api");
-            assert_eq!(req.headers()["dd-application-key"], "application");
-            assert!(req.body().is_none());
+            assert!(req(bad).is_err());
         }
-        for key in ["api", ":app", "api:", "a:b:c"] {
-            assert!(request(&http, key, "datadoghq.com/42").is_err());
-        }
+        let r = req("datadoghq.eu").unwrap().build().unwrap();
+        assert_eq!(
+            r.url().as_str(),
+            "https://api.datadoghq.eu/api/v2/validate_keys"
+        );
+        assert_eq!(r.headers()["DD-API-KEY"], "api");
+        assert_eq!(r.headers()["DD-APPLICATION-KEY"], "app");
     }
     #[test]
-    fn missing_state_fails_and_no_data_stays_distinct_from_healthy() {
-        let mut data = json!({"id":42,"name":"Checkout"});
-        assert!(datadog(&data, "datadoghq.com", 42).is_err());
-        data["overall_state"] = json!("No Data");
-        let result = datadog(&data, "us3.datadoghq.com", 42).unwrap();
-        assert_eq!(result.data["state"], "No Data");
-        assert_eq!(result.link, "https://us3.datadoghq.com/monitors/42");
+    fn search_is_bounded_and_accepts_empty_results() {
+        assert_eq!(
+            monitors(&json!({"monitors":[]})).unwrap()["monitors"],
+            json!([])
+        );
+        let summary=monitors(&json!({"monitors":vec![json!({"id":1,"name":"api","status":"No Data","query":"private"});15]})).unwrap();
+        assert_eq!(summary["monitors"].as_array().unwrap().len(), 10);
+        assert!(!summary.to_string().contains("private"));
+        assert!(monitors(&json!({})).is_err());
     }
-
     #[test]
     fn scoped_queries_limit_fields_and_enforce_tags() {
-        assert!(valid("datadoghq.eu/123/api/prod"));
-        for bad in [
-            "datadoghq.eu/123/*/prod",
-            "datadoghq.eu/123/api/",
-            "datadoghq.eu/123/api/prod/extra",
-        ] {
-            assert!(!valid(bad))
-        }
         let data = json!({"data":[{"id":"e","attributes":{"service":"api","tags":["env:prod"],"message":"private","env":"prod","trace_id":"123","custom":{"token":"secret"}}}]});
         for kind in ["logs", "traces"] {
-            let rows = project(&data, kind, "api", "prod").unwrap();
+            let rows = project(&data, kind, Some("api"), Some("prod")).unwrap();
             assert_eq!(rows[0]["trace_id"], "123");
             assert!(!rows.to_string().contains("private"));
             assert!(!rows.to_string().contains("secret"));
-            assert!(project(&data, kind, "api", "dev").is_err());
+            assert!(project(&data, kind, Some("api"), Some("dev")).is_err());
         }
         let metrics = json!({"series":[{"pointlist":[[1,3],[2,null],[3,2]]}]});
         assert_eq!(
-            project(&metrics, "metrics", "api", "prod").unwrap()[0]["samples"],
+            project(&metrics, "metrics", Some("api"), Some("prod")).unwrap()[0]["samples"],
             2
         );
-        let monitors = json!([{"tags":["env:dev","service:api"]}]);
+
         assert_eq!(
-            project(&monitors, "monitors", "api", "prod").unwrap(),
-            json!([])
+            project(&data, "logs", None, None).unwrap()[0]["service"],
+            "api"
         );
     }
 }

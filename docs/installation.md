@@ -50,6 +50,7 @@ The repository's `.env.example` lists every variable. Inject values into the Hoo
 
 | Runtime variable | What to set |
 | --- | --- |
+| `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` | Optional pair for the [Linear OAuth app](linear.md). Register `/auth/linear/callback` on the public Hoot origin. |
 | `DATABASE_URL` | Runtime PostgreSQL connection, for example `postgresql://hoot_app@localhost/hoot` with credentials supplied securely. |
 | `HOOT_PUBLIC_URL` | HTTPS origin only, such as `https://hoot.example.com`. Include the port if nonstandard. |
 | `HOOT_BIND` | Default `127.0.0.1:3000` for a reverse proxy on the same host. |

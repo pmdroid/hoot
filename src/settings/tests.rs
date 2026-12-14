@@ -16,6 +16,7 @@ fn config() -> Config {
         app_token: String::new(),
         bot_token: String::new(),
         client_id: String::new(),
+        linear_client: None,
         client_secret: String::new(),
         public_url: "https://example.org".into(),
         key_id: "demo".into(),
@@ -297,4 +298,25 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     .unwrap();
     assert!(secret(&app, "openrouter").await.is_err());
     assert!(check(&app).await.is_err());
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL"]
+async fn datadog_upgrade_pauses_only_the_expanded_scope(db: sqlx::PgPool) -> anyhow::Result<()> {
+    for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 9) {
+        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+    }
+    sqlx::query("INSERT INTO workspace(team_id,generation,active,datadog_monitor,datadog_key_revision) VALUES('T1',1,true,'datadoghq.eu/42/api/prod',4),('T2',1,true,'',0)").execute(&db).await?;
+    sqlx::raw_sql(include_str!("../../migrations/0009_app_connections.sql"))
+        .execute(&db)
+        .await?;
+    let rows:Vec<(bool,String,i64,i64)>=sqlx::query_as("SELECT active,datadog_site,scope_revision,datadog_key_revision FROM workspace ORDER BY team_id").fetch_all(&db).await?;
+    assert_eq!(
+        rows,
+        [
+            (false, "datadoghq.eu".into(), 1, 4),
+            (true, "".into(), 0, 0)
+        ]
+    );
+    Ok(())
 }

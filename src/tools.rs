@@ -36,7 +36,10 @@ args!(Window {
     minutes: u32,
     query: String
 });
+args!(MonitorSearch {query:Option<String>});
+args!(Telemetry {minutes:u32,query:String,service:Option<String>,environment:Option<String>});
 args!(Metric {
+ service:Option<String>,environment:Option<String>,
     minutes: u32,
     metric: String,
     aggregation: String
@@ -64,14 +67,26 @@ pub enum Action {
     Comment(Comment),
     Status(Status),
     Follow(Issue),
-    Monitors(Empty),
-    Logs(Window),
+    Monitors(MonitorSearch),
+    Logs(Telemetry),
     Metrics(Metric),
-    Traces(Window),
+    Traces(Telemetry),
     Details(Detail),
     Stack(Stack),
     Events(Window),
     Releases(Period),
+}
+fn tag(value: &Option<String>) -> bool {
+    value.as_ref().is_none_or(|s| {
+        (1..=60).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    })
+}
+fn words(s: &str) -> bool {
+    s.len() <= 100
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
 }
 impl Action {
     pub fn provider(&self) -> &'static str {
@@ -127,7 +142,14 @@ impl Action {
                     || (m.operation == "disconnect" && m.provider != "openrouter"))
             }
             Self::SlackSearch(a) | Self::Search(a) => text(&a.query, 100),
-            Self::Logs(a) | Self::Events(a) | Self::Traces(a) => {
+            Self::Monitors(m) => m.query.as_deref().is_none_or(words),
+            Self::Logs(a) | Self::Traces(a) => {
+                (1..=1440).contains(&a.minutes)
+                    && words(&a.query)
+                    && tag(&a.service)
+                    && tag(&a.environment)
+            }
+            Self::Events(a) => {
                 (1..=1440).contains(&a.minutes)
                     && a.query.len() <= 100
                     && a.query
@@ -136,6 +158,8 @@ impl Action {
             }
             Self::Metrics(a) => {
                 (1..=1440).contains(&a.minutes)
+                    && tag(&a.service)
+                    && tag(&a.environment)
                     && text(&a.metric, 100)
                     && a.metric
                         .bytes()
@@ -149,7 +173,7 @@ impl Action {
                     && a.event_id.bytes().all(|c| c.is_ascii_hexdigit())
             }
             Self::Releases(a) => (1..=43200).contains(&a.minutes),
-            Self::Projects(_) | Self::Monitors(_) => true,
+            Self::Projects(_) => true,
         }
     }
 }

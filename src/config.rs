@@ -12,6 +12,7 @@ pub struct Config {
     pub app_token: String,
     pub bot_token: String,
     pub client_id: String,
+    pub linear_client: Option<(String, String)>,
     pub client_secret: String,
     pub public_url: String,
     pub key_id: String,
@@ -72,6 +73,16 @@ impl Config {
             app_token: required("SLACK_APP_TOKEN")?,
             bot_token: required("SLACK_BOT_TOKEN")?,
             client_id: required("SLACK_OIDC_CLIENT_ID")?,
+            linear_client: match (
+                env::var_os("LINEAR_CLIENT_ID"),
+                env::var_os("LINEAR_CLIENT_SECRET"),
+            ) {
+                (None, None) => None,
+                _ => Some((
+                    required("LINEAR_CLIENT_ID")?,
+                    required("LINEAR_CLIENT_SECRET")?,
+                )),
+            },
             client_secret: required("SLACK_OIDC_CLIENT_SECRET")?,
         })
     }

@@ -25,8 +25,11 @@ use zeroize::Zeroizing;
 
 use crate::{ApiError, App, Config, Source, Workspace, audit, auth, policy, workspace};
 
+mod linear_oauth;
 pub fn routes() -> Router<App> {
     Router::new()
+        .route("/api/linear/authorize", post(linear_oauth::start))
+        .route("/auth/linear/callback", get(linear_oauth::callback))
         .route("/api/settings", get(settings))
         .route("/api/channel", post(preview))
         .route("/api/channels", get(channels))
@@ -55,7 +58,7 @@ fn stale() -> ApiError {
     )
 }
 
-fn response(w: &Workspace) -> Json<Value> {
+fn response(app: &App, w: &Workspace) -> Json<Value> {
     Json(json!({
         "revision": w.revision,
         "active": w.active,
@@ -64,9 +67,10 @@ fn response(w: &Workspace) -> Json<Value> {
             "model": w.model,
             "tools": w.tools,
         })),
+        "linear_oauth_available":app.config.linear_client.is_some(),"linear_oauth":w.linear_oauth,
         "linear_writes": w.linear_writes, "reply_mode":w.reply_mode,
         "linear": (!w.linear_project.is_empty()).then_some(&w.linear_project),
-        "datadog": (!w.datadog_monitor.is_empty()).then_some(&w.datadog_monitor),
+        "datadog": (!w.datadog_site.is_empty()).then_some(&w.datadog_site),
         "sentry": (!w.project_id.is_empty()).then(|| json!({
             "org": w.org,
             "project": w.project,
@@ -77,7 +81,7 @@ fn response(w: &Workspace) -> Json<Value> {
 
 async fn settings(State(app): State<App>, headers: HeaderMap) -> Response {
     auth::require(&app, &headers, false).await?;
-    Ok(response(&workspace(&app).await?))
+    Ok(response(&app, &workspace(&app).await?))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +200,16 @@ pub async fn run_secret(
 }
 
 async fn load_secret(app: &App, provider: &str, scope: Option<i64>) -> anyhow::Result<String> {
-    let bundle = sqlx::query_as::<_, Bundle>(
+    let bundle = stored_bundle(app, provider, scope).await?;
+    let key = bundle.open(&app.config, provider, "active")?;
+    if provider == "linear" && key.starts_with("oauth:") {
+        return linear_oauth::authorization(app, bundle.revision, &Zeroizing::new(key)).await;
+    }
+    Ok(key)
+}
+
+async fn stored_bundle(app: &App, provider: &str, scope: Option<i64>) -> anyhow::Result<Bundle> {
+    sqlx::query_as::<_, Bundle>(
         "SELECT c.revision, c.nonce, c.ciphertext, c.key_id
            FROM connection_credentials c JOIN workspace w USING (team_id)
           WHERE w.team_id = $1 AND w.generation = $2 AND c.provider = $3
@@ -211,17 +224,18 @@ async fn load_secret(app: &App, provider: &str, scope: Option<i64>) -> anyhow::R
     .bind(scope)
     .fetch_optional(&app.db)
     .await?
-    .context("credential is missing or out of date")?;
-    bundle.open(&app.config, provider, "active")
+    .context("credential is missing or out of date")
 }
 
+// Startup checks local integrity only. An expired or revoked OAuth grant
+// must not keep administrators from opening the dashboard to reconnect.
 pub async fn check(app: &App) -> anyhow::Result<()> {
     let w = workspace(app).await?;
     for (provider, configured) in [
         ("openrouter", !w.model.is_empty()),
         ("sentry", !w.project_id.is_empty()),
         ("linear", !w.linear_project.is_empty()),
-        ("datadog", !w.datadog_monitor.is_empty()),
+        ("datadog", !w.datadog_site.is_empty()),
     ] {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM connection_credentials WHERE team_id=$1 AND provider=$2)",
@@ -232,7 +246,11 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
         .await?;
         ensure!(exists == configured, "inconsistent credential state");
         if configured {
-            drop(Zeroizing::new(secret(app, provider).await?));
+            let bundle = stored_bundle(app, provider, None).await?;
+            let raw = Zeroizing::new(bundle.open(&app.config, provider, "active")?);
+            if provider == "linear" && w.linear_oauth {
+                linear_oauth::decode(&raw)?;
+            }
         }
     }
     Ok(())
@@ -305,9 +323,12 @@ impl Selection {
         let matches = match self {
             Self::App(target) => {
                 if !target.valid() {
-                    return Err(ApiError::bad(
-                        "Check the project UUID or Datadog site and monitor ID.",
-                    ));
+                    return Err(ApiError::bad("Check the project UUID or Datadog site."));
+                }
+                if let Target::Datadog(site) = target {
+                    return app.providers.verify_datadog(key, site).await.map_err(|_| {
+                        ApiError::bad("Check the Datadog site, API key and application key.")
+                    });
                 }
                 app.providers.read_external(key,target,None).await.map_err(|_|ApiError::bad("Could not read the selected resource. Check its ID and service account permissions."))?;
                 true
@@ -407,6 +428,14 @@ async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest
         return Err(stale());
     }
     let supplied = req.key.as_ref().is_some_and(|s| !s.is_empty());
+    if req.provider == Provider::Linear
+        && ((!supplied && w.linear_oauth)
+            || req.key.as_deref().is_some_and(|k| k.starts_with("oauth:")))
+    {
+        return Err(ApiError::bad(
+            "Reconnect with Linear or supply a replacement API key.",
+        ));
+    }
     let key = key_for(&app, req.provider, req.key).await?;
     let selection = match req.provider {
         Provider::Linear | Provider::Datadog => {
@@ -468,17 +497,32 @@ async fn save(State(app): State<App>, headers: HeaderMap, body: Body<SaveRequest
     let id = parse(body)?.test_id;
     let session = auth::require(&app, &headers, true).await?;
     let candidate = app.candidates.take(id, &session.id).await?;
-    let w = workspace(&app).await?;
+    persist(&app, &headers, id, candidate).await
+}
+
+async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate) -> Response {
+    let w = workspace(app).await?;
     if candidate.generation != w.generation || candidate.key.revision != w.revision {
         return Err(stale());
     }
     let provider = candidate.selection.provider().name();
     let key = Zeroizing::new(candidate.key.open(&app.config, provider, &id.to_string())?);
-    candidate.selection.retest(&app, &key).await?;
+    let oauth = provider == "linear" && key.starts_with("oauth:");
+    let token = if oauth {
+        Some(linear_oauth::decode(&key)?)
+    } else {
+        None
+    };
+    let header = token.as_ref().map(|t| Zeroizing::new(t.header()));
+    let credential = header.as_ref().unwrap_or(&key);
+    candidate.selection.retest(app, credential).await?;
     let sealed = Bundle::seal(&app.config, provider, w.revision + 1, "active", &key)?;
-    let linear_writes = key.contains(':');
+    let linear_writes = token
+        .as_ref()
+        .map_or_else(|| key.contains(':'), |t| t.writes);
     drop(key);
-    let session = auth::require(&app, &headers, true).await?;
+    let session = auth::require(app, headers, !oauth).await?;
+
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &session).await?;
     if session.id != candidate.session_id || Instant::now() >= candidate.expires {
@@ -487,14 +531,15 @@ async fn save(State(app): State<App>, headers: HeaderMap, body: Body<SaveRequest
     let saved = match &candidate.selection {
         Selection::App(target)=>{
             sqlx::query_as::<_,Workspace>("UPDATE workspace SET
+            linear_oauth=CASE WHEN $4='linear' THEN $7 ELSE linear_oauth END,
             linear_writes=CASE WHEN $4='linear' THEN $6 ELSE linear_writes END,
             linear_project=CASE WHEN $4='linear' THEN $5 ELSE linear_project END,
-            datadog_monitor=CASE WHEN $4='datadog' THEN $5 ELSE datadog_monitor END,
+            datadog_site=CASE WHEN $4='datadog' THEN $5 ELSE datadog_site END,
             linear_key_revision=CASE WHEN $4='linear' THEN revision+1 ELSE linear_key_revision END,
             datadog_key_revision=CASE WHEN $4='datadog' THEN revision+1 ELSE datadog_key_revision END,
             revision=revision+1,active=false,scope_revision=scope_revision+1
             WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *")
-            .bind(&w.team_id).bind(w.generation).bind(w.revision).bind(provider).bind(target.id()).bind(linear_writes).fetch_optional(&mut *tx).await?
+            .bind(&w.team_id).bind(w.generation).bind(w.revision).bind(provider).bind(target.id()).bind(linear_writes).bind(oauth).fetch_optional(&mut *tx).await?
         }
         Selection::Model { id, tools } => {
             sqlx::query_as::<_, Workspace>(
@@ -549,7 +594,7 @@ async fn save(State(app): State<App>, headers: HeaderMap, body: Body<SaveRequest
     )
     .await?;
     tx.commit().await?;
-    Ok(response(&saved))
+    Ok(response(app, &saved))
 }
 
 #[derive(Deserialize)]
@@ -602,7 +647,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         return Err(stale());
     }
     if w.model.is_empty()
-        || (w.project_id.is_empty() && w.linear_project.is_empty() && w.datadog_monitor.is_empty())
+        || (w.project_id.is_empty() && w.linear_project.is_empty() && w.datadog_site.is_empty())
     {
         return Err(ApiError::bad(
             "Set up OpenRouter and at least one data source first.",
@@ -640,8 +685,8 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     if !w.linear_project.is_empty() {
         connections.push(Selection::App(Target::Linear(w.linear_project)));
     }
-    if !w.datadog_monitor.is_empty() {
-        connections.push(Selection::App(Target::Datadog(w.datadog_monitor)));
+    if !w.datadog_site.is_empty() {
+        connections.push(Selection::App(Target::Datadog(w.datadog_site)));
     }
     for connection in connections {
         let key = Zeroizing::new(secret(&app, connection.provider().name()).await?);
@@ -665,7 +710,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     .ok_or_else(stale)?;
     audit(&mut tx, &w.team_id, &session.actor, "settings.activate").await?;
     tx.commit().await?;
-    Ok(response(&saved))
+    Ok(response(&app, &saved))
 }
 
 #[derive(Deserialize)]
@@ -693,7 +738,7 @@ async fn disconnect(
     auth::check_write(&mut tx, &admin).await?;
     let saved = remove_connection(&app, &mut tx, &admin.actor, req.revision, provider).await?;
     tx.commit().await?;
-    Ok(response(&saved))
+    Ok(response(&app, &saved))
 }
 
 async fn pause(State(app): State<App>, headers: HeaderMap) -> Response {
@@ -710,7 +755,7 @@ async fn pause(State(app): State<App>, headers: HeaderMap) -> Response {
     .await?;
     audit(&mut tx, &saved.team_id, &session.actor, "settings.pause").await?;
     tx.commit().await?;
-    Ok(response(&saved))
+    Ok(response(&app, &saved))
 }
 
 #[cfg(test)]
@@ -733,9 +778,10 @@ pub(crate) async fn remove_connection(
         project_id=CASE WHEN $4='sentry' THEN '' ELSE project_id END,
         environment=CASE WHEN $4='sentry' THEN '' ELSE environment END,
         sentry_key_revision=CASE WHEN $4='sentry' THEN 0 ELSE sentry_key_revision END,
+        linear_oauth=CASE WHEN $4='linear' THEN false ELSE linear_oauth END,
         linear_writes=CASE WHEN $4='linear' THEN false ELSE linear_writes END,
         linear_project=CASE WHEN $4='linear' THEN '' ELSE linear_project END,
-        datadog_monitor=CASE WHEN $4='datadog' THEN '' ELSE datadog_monitor END,
+        datadog_site=CASE WHEN $4='datadog' THEN '' ELSE datadog_site END,
         linear_key_revision=CASE WHEN $4='linear' THEN 0 ELSE linear_key_revision END,
         datadog_key_revision=CASE WHEN $4='datadog' THEN 0 ELSE datadog_key_revision END,
         active=false, scope_revision=scope_revision+1, revision=revision+1
@@ -775,7 +821,7 @@ pub(crate) async fn test_saved(app: &App, w: &Workspace, provider: &str) -> bool
             environment: w.environment.clone(),
         }),
         "linear" => Selection::App(Target::Linear(w.linear_project.clone())),
-        "datadog" => Selection::App(Target::Datadog(w.datadog_monitor.clone())),
+        "datadog" => Selection::App(Target::Datadog(w.datadog_site.clone())),
         _ => return false,
     };
     let Ok(key) = run_secret(app, provider, w.scope_revision).await else {

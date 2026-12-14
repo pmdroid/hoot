@@ -35,7 +35,7 @@ pub(crate) async fn query(
         "sentry" => policy::Request::job(job, Operation::SentryRead),
         "datadog" | "linear" => {
             let (id, op) = if provider == "datadog" {
-                (&w.datadog_monitor, Operation::DatadogRead)
+                (&w.datadog_site, Operation::DatadogRead)
             } else {
                 (
                     &w.linear_project,

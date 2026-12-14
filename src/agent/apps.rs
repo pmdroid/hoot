@@ -94,8 +94,8 @@ pub(super) async fn register(
     if !w.linear_project.is_empty() {
         builder = builder.tool(Linear(read(Target::Linear(w.linear_project))));
     }
-    if !w.datadog_monitor.is_empty() {
-        builder = builder.tool(Datadog(read(Target::Datadog(w.datadog_monitor))));
+    if !w.datadog_site.is_empty() {
+        builder = builder.tool(Datadog(read(Target::Datadog(w.datadog_site))));
     }
     Ok(builder)
 }
@@ -121,7 +121,7 @@ pub(super) async fn explicit(
             let w = queue::live_workspace(app, job)
                 .await
                 .map_err(|_| Failure::Revoked)?;
-            (Target::Datadog(w.datadog_monitor), None)
+            (Target::Datadog(w.datadog_site), None)
         }
         _ => return Ok(None),
     };

@@ -1,0 +1,249 @@
+//! One shared Linear app installation. Slack remains the dashboard identity.
+use super::*;
+use axum::{extract::Query, response::Redirect};
+use chrono::Utc;
+use url::Url;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Start {
+    project: String,
+    revision: i64,
+    writes: bool,
+}
+#[derive(Deserialize)]
+pub(super) struct Callback {
+    state: Option<String>,
+    code: Option<String>,
+}
+
+fn redirect_uri(app: &App) -> String {
+    format!("{}/auth/linear/callback", app.config.public_url)
+}
+
+pub(super) async fn start(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Body<Start>,
+) -> Response {
+    let session = auth::require(&app, &headers, true).await?;
+    let req = parse(body)?;
+    let (client, _) = app
+        .config
+        .linear_client
+        .as_ref()
+        .ok_or_else(|| ApiError::bad("Linear OAuth is disabled."))?;
+    if !crate::providers::linear::valid(&req.project) {
+        return Err(ApiError::bad("Enter a Linear project UUID."));
+    }
+    let state = Uuid::new_v4().to_string();
+    let pending = json!({"state":state,"project":req.project,"writes":req.writes,"revision":req.revision,"expires":Utc::now().timestamp()+600});
+    let saved=sqlx::query("UPDATE dashboard_session s SET linear_authorization=$1 FROM workspace w WHERE s.id=$2 AND s.team_id=w.team_id AND s.generation=w.generation AND w.revision=$3")
+ .bind(pending).bind(session.id).bind(req.revision).execute(&app.db).await?;
+    if saved.rows_affected() != 1 {
+        return Err(stale());
+    }
+    let mut url = Url::parse("https://linear.app/oauth/authorize").expect("fixed Linear URL");
+    url.query_pairs_mut()
+        .append_pair("client_id", client)
+        .append_pair("redirect_uri", &redirect_uri(&app))
+        .append_pair("response_type", "code")
+        .append_pair("actor", "app")
+        .append_pair("scope", if req.writes { "read,write" } else { "read" })
+        .append_pair("state", &state);
+    Ok(Json(json!({"url":url.as_str()})))
+}
+
+pub(super) async fn callback(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<Callback>,
+) -> Redirect {
+    if finish(&app, &headers, q).await.is_ok() {
+        Redirect::to("/?linear=connected")
+    } else {
+        Redirect::to("/?linear=failed")
+    }
+}
+
+async fn finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<(), ApiError> {
+    let session = auth::require(app, headers, false).await?;
+    // Consume before exchanging the code. A second callback cannot modify settings.
+    let pending:Value=sqlx::query_scalar("WITH pending AS (SELECT id,linear_authorization AS data FROM dashboard_session
+ WHERE id=$1 AND linear_authorization->>'state'=$2 AND (linear_authorization->>'expires')::bigint>extract(epoch from now()) FOR UPDATE)
+ UPDATE dashboard_session s SET linear_authorization=NULL FROM pending WHERE s.id=pending.id RETURNING pending.data")
+ .bind(&session.id).bind(q.state).fetch_optional(&app.db).await?.ok_or_else(stale)?;
+    let w = workspace(app).await?;
+    if pending["revision"] != w.revision {
+        return Err(stale());
+    }
+    let project = pending["project"].as_str().ok_or_else(stale)?;
+    let code = q
+        .code
+        .filter(|s| !s.is_empty() && s.len() <= 4096)
+        .ok_or_else(stale)?;
+    let token = exchange(app, Grant::Code(&code), pending["writes"] == true).await?;
+    let id = Uuid::new_v4();
+    let candidate = Candidate {
+        session_id: session.id,
+        generation: w.generation,
+        selection: Selection::App(Target::Linear(project.into())),
+        key: Bundle::seal(
+            &app.config,
+            "linear",
+            w.revision,
+            &id.to_string(),
+            &token.encode()?,
+        )?,
+        expires: Instant::now() + TEST_TTL,
+        supplied: true,
+    };
+    let _ = persist(app, headers, id, candidate).await?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Token {
+    access: String,
+    refresh: String,
+    expires: i64,
+    pub(super) writes: bool,
+}
+impl Drop for Token {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access.zeroize();
+        self.refresh.zeroize();
+    }
+}
+impl Token {
+    fn encode(&self) -> anyhow::Result<Zeroizing<String>> {
+        let mut result = Zeroizing::new("oauth:".to_owned());
+        result.push_str(&Zeroizing::new(serde_json::to_string(self)?));
+        Ok(result)
+    }
+    pub(super) fn header(&self) -> String {
+        format!("Bearer {}", self.access)
+    }
+    fn parse(data: &Value, writes: bool) -> anyhow::Result<Self> {
+        let get = |name: &str| {
+            data[name]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+                .map(str::to_owned)
+                .context("missing token")
+        };
+        let ttl = data["expires_in"]
+            .as_i64()
+            .filter(|n| *n > 120)
+            .context("invalid expiry")?;
+        let expires = Utc::now()
+            .timestamp()
+            .checked_add(ttl)
+            .context("invalid expiry")?;
+        Ok(Self {
+            access: get("access_token")?,
+            refresh: get("refresh_token")?,
+            expires,
+            writes,
+        })
+    }
+}
+pub(super) fn decode(raw: &str) -> anyhow::Result<Token> {
+    Ok(serde_json::from_str(
+        raw.strip_prefix("oauth:")
+            .context("missing OAuth credential")?,
+    )?)
+}
+
+enum Grant<'a> {
+    Code(&'a str),
+    Refresh(&'a str),
+}
+async fn exchange(app: &App, grant: Grant<'_>, writes: bool) -> anyhow::Result<Token> {
+    let (client, secret) = app
+        .config
+        .linear_client
+        .as_ref()
+        .context("Linear OAuth unavailable")?;
+    let uri = redirect_uri(app);
+    let mut form = vec![
+        ("client_id", client.as_str()),
+        ("client_secret", secret.as_str()),
+    ];
+    match grant {
+        Grant::Code(code) => form.extend([
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", &uri),
+        ]),
+        Grant::Refresh(refresh) => {
+            form.extend([("grant_type", "refresh_token"), ("refresh_token", refresh)])
+        }
+    }
+    let data = app.providers.linear_token(&form).await?;
+    Token::parse(&data, writes)
+}
+
+pub(super) async fn authorization(app: &App, revision: i64, raw: &str) -> anyhow::Result<String> {
+    let token = decode(raw)?;
+    if token.expires > Utc::now().timestamp() + 120 {
+        return Ok(token.header());
+    }
+    // Refresh tokens rotate. Serialize only near expiry and reread after locking
+    // so a concurrent worker can use the already refreshed pair.
+    let mut tx = app.db.begin().await?;
+    let bundle=sqlx::query_as::<_,Bundle>("SELECT revision,key_id,nonce,ciphertext FROM connection_credentials WHERE provider='linear' AND team_id=$1 AND revision=$2 FOR UPDATE")
+ .bind(&app.config.team_id).bind(revision).fetch_one(&mut *tx).await?;
+    let current = decode(&Zeroizing::new(bundle.open(
+        &app.config,
+        "linear",
+        "active",
+    )?))?;
+    if current.expires > Utc::now().timestamp() + 120 {
+        return Ok(current.header());
+    }
+    let next = exchange(app, Grant::Refresh(&current.refresh), current.writes).await?;
+    let sealed = Bundle::seal(&app.config, "linear", revision, "active", &next.encode()?)?;
+    sqlx::query("UPDATE connection_credentials SET key_id=$1,nonce=$2,ciphertext=$3 WHERE team_id=$4 AND provider='linear' AND revision=$5")
+ .bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).bind(&app.config.team_id).bind(revision).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(next.header())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn concurrent_refresh_rotates_the_encrypted_pair_once(
+        db: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let mut app = crate::fixtures::app(db).await;
+        let fake = std::sync::Arc::new(crate::fixtures::FakeProviders::default());
+        app.providers = fake.clone();
+        let token = Token {
+            access: "expired".into(),
+            refresh: "refresh1".into(),
+            expires: 0,
+            writes: false,
+        };
+        let sealed = Bundle::seal(&app.config, "linear", 1, "active", &token.encode()?)?;
+        sqlx::query("INSERT INTO connection_credentials(team_id,provider,revision,key_id,nonce,ciphertext) VALUES('T1','linear',1,$1,$2,$3)").bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).execute(&app.db).await?;
+        sqlx::query("UPDATE workspace SET linear_key_revision=1,linear_oauth=true")
+            .execute(&app.db)
+            .await?;
+        let (first, second) = tokio::join!(secret(&app, "linear"), secret(&app, "linear"));
+        assert_eq!(first?, "Bearer rotated");
+        assert_eq!(second?, "Bearer rotated");
+        assert_eq!(*fake.grants.lock().unwrap(), ["refresh_token"]);
+        let stored: Bundle =
+            sqlx::query_as("SELECT * FROM connection_credentials WHERE provider='linear'")
+                .fetch_one(&app.db)
+                .await?;
+        let next = decode(&stored.open(&app.config, "linear", "active")?)?;
+        assert_eq!(next.refresh, "refresh2");
+        assert!(!next.writes);
+        Ok(())
+    }
+}

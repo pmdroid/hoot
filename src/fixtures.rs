@@ -16,6 +16,7 @@ pub async fn app(db: PgPool) -> App {
         app_token: "socket-test".into(),
         bot_token: "bot-test".into(),
         client_id: "client".into(),
+        linear_client: Some(("test-client".into(), "test-secret".into())),
         client_secret: "secret".into(),
         public_url: "https://hoot.example".into(),
         key_id: "key1".into(),
@@ -113,6 +114,7 @@ impl Slack for FakeSlack {
 
 #[derive(Default)]
 pub struct FakeProviders {
+    pub grants: Mutex<Vec<String>>,
     pub choices: Mutex<std::collections::VecDeque<Value>>,
     pub calls: Mutex<Vec<(String, bool)>>,
     pub completed: AtomicBool,
@@ -188,13 +190,45 @@ impl Providers for FakeProviders {
             }],
         })
     }
+    async fn linear_token(&self, form: &[(&str, &str)]) -> Result<Value> {
+        let values: std::collections::HashMap<_, _> = form.iter().copied().collect();
+        ensure!(
+            values["client_id"] == "test-client" && values["client_secret"] == "test-secret",
+            "bad client"
+        );
+        let grant = values["grant_type"];
+        self.grants.lock().unwrap().push(grant.into());
+        match grant {
+            "authorization_code" => {
+                ensure!(
+                    values["code"] == "good"
+                        && values["redirect_uri"] == "https://hoot.example/auth/linear/callback",
+                    "bad callback"
+                );
+                Ok(json!({"access_token":"original","refresh_token":"refresh1","expires_in":86400}))
+            }
+            "refresh_token" => {
+                ensure!(values["refresh_token"] == "refresh1", "bad refresh");
+                Ok(json!({"access_token":"rotated","refresh_token":"refresh2","expires_in":86400}))
+            }
+            _ => anyhow::bail!("bad grant"),
+        }
+    }
+    async fn verify_datadog(&self, key: &str, _site: &str) -> Result<()> {
+        ensure!(key.starts_with("fixture-secret"), "key");
+        Ok(())
+    }
     async fn read_external(
         &self,
         key: &str,
         target: &providers::apps::Target,
         id: Option<&str>,
     ) -> Result<providers::apps::Summary> {
-        ensure!(key.starts_with("fixture-secret"), "bad key");
+        ensure!(
+            key.starts_with("fixture-secret")
+                || matches!(key, "Bearer original" | "Bearer rotated"),
+            "bad key"
+        );
         if let Some(issue) = id {
             ensure!(issue == "ENG-42", "wrong issue");
         }
