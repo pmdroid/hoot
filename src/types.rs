@@ -171,6 +171,12 @@ pub trait Providers: Send + Sync {
     ) -> anyhow::Result<crate::providers::apps::Summary>;
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
     async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
+    async fn sentry_choices(
+        &self,
+        key: &str,
+        org: Option<&str>,
+        project: Option<&str>,
+    ) -> anyhow::Result<Vec<String>>;
     async fn verify_sentry(&self, key: &str, source: &Source) -> anyhow::Result<String>; // return verified project_id
     async fn issues(&self, key: &str, source: &Source, minutes: u32) -> anyhow::Result<Evidence>;
     async fn github_token(&self, form: &[(&str, &str)]) -> anyhow::Result<serde_json::Value>;

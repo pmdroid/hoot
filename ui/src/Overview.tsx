@@ -32,7 +32,7 @@ function useConnections(): ConnectionInfo[] {
       id: "sentry",
       label: "Sentry",
       page: "sentry",
-      detail: sentry ? sourceName(sentry) : "Connect a project and environment.",
+      detail: sentry ? sourceName(sentry) : "Discover projects from a Sentry token.",
       done: !!sentry,
     },
   ];

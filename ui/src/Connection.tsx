@@ -4,7 +4,9 @@ import { Guide, Notice, names, sourceName, useDashboard } from "./shared";
 import type { Provider, Settings, Source } from "./types";
 
 type Props = { provider: Provider };
-type Test = { test_id: string; expires_in: number; tools?: boolean };
+type Test = { test_id: string; expires_in: number; tools?: boolean; source?: Source };
+type Discovery = { choose: keyof Source; options: string[]; scope: Partial<Source> };
+const labels = { org: "Organization", project: "Project", environment: "Environment" };
 
 export function Connection({ provider }: Props) {
   return <ConnectionForm key={provider} provider={provider} />;
@@ -28,9 +30,12 @@ function ConnectionForm({ provider }: Props) {
   const [replace, setReplace] = useState(
     !saved || (provider === "linear" && !!settings.linear_oauth),
   );
-  const [source, setSource] = useState<Source>(
-    settings.sentry ?? { org: "", project: "", environment: "" },
-  );
+  const [discovery, setDiscovery] = useState<Discovery | null>(null);
+  const [choice, setChoice] = useState("");
+  function clearDiscovery() {
+    setChoice("");
+    setDiscovery(null);
+  }
   const secret = useRef<HTMLInputElement>(null);
   const picker = useModelPicker(ai ? settings.openrouter?.model : undefined);
   const [pending, setPending] = useState<"test" | "save" | null>(null);
@@ -76,6 +81,7 @@ function ConnectionForm({ provider }: Props) {
   function toggleCredential() {
     if (secret.current) secret.current.value = "";
     if (appSecret.current) appSecret.current.value = "";
+    clearDiscovery();
     setReplace(!replace);
     clearNotices();
     picker.reset();
@@ -83,6 +89,7 @@ function ConnectionForm({ provider }: Props) {
   }
 
   function reset() {
+    clearDiscovery();
     setProof(null);
     clearNotices();
     if (replace) {
@@ -97,12 +104,6 @@ function ConnectionForm({ provider }: Props) {
     clearNotices();
     void picker.load(replace ? secret.current?.value : undefined, selected?.id);
   }
-
-  const scope: Source = {
-    org: source.org.trim(),
-    project: source.project.trim(),
-    environment: source.environment.trim(),
-  };
 
   async function test(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -138,7 +139,7 @@ function ConnectionForm({ provider }: Props) {
     picker.toggle(false);
     setPending("test");
     try {
-      const result = await request<Test>("settings/test", {
+      const result = await request<Test | Discovery>("settings/test", {
         revision: settings.revision,
         provider,
         ...(replace
@@ -149,9 +150,21 @@ function ConnectionForm({ provider }: Props) {
                   : secret.current?.value,
             }
           : {}),
-        ...(ai ? { model: selected?.id } : dd ? { target } : extra ? {} : scope),
+        ...(ai
+          ? { model: selected?.id }
+          : dd
+            ? { target }
+            : discovery
+              ? { ...discovery.scope, [discovery.choose]: choice }
+              : {}),
       });
       if (signal.aborted) return;
+      if ("choose" in result) {
+        setDiscovery(result);
+        setChoice("");
+        return;
+      }
+      clearDiscovery();
       if (secret.current) secret.current.value = "";
       if (appSecret.current) appSecret.current.value = "";
       setProof(result);
@@ -217,7 +230,9 @@ function ConnectionForm({ provider }: Props) {
       ? selected.id + " · " + mode(!!proof?.tools)
       : extra
         ? target
-        : sourceName(scope);
+        : proof?.source
+          ? sourceName(proof.source)
+          : "";
   const verified = replace ? "New credential verified" : "Saved credential verified";
   const note =
     pending === "test"
@@ -232,25 +247,6 @@ function ConnectionForm({ provider }: Props) {
             Math.ceil(proof.expires_in / 60) +
             " minutes."
           : "";
-
-  function sentryField(key: keyof Source, label: string, placeholder: string) {
-    return (
-      <label className="tight">
-        {label}
-        <input
-          required
-          autoComplete="off"
-          spellCheck={false}
-          placeholder={placeholder}
-          value={source[key]}
-          onChange={(event) => {
-            setSource({ ...source, [key]: event.target.value });
-            clearNotices();
-          }}
-        />
-      </label>
-    );
-  }
 
   return (
     <div className="grid wide">
@@ -323,6 +319,7 @@ function ConnectionForm({ provider }: Props) {
                     : "Paste a dedicated " + heading + " credential"
                 }
                 onInput={() => {
+                  clearDiscovery();
                   picker.reset();
                   clearNotices();
                 }}
@@ -372,9 +369,49 @@ function ConnectionForm({ provider }: Props) {
               <ModelPicker picker={picker} reload={loadCatalog} />
             ) : (
               <div className="stack">
-                {sentryField("org", "Organization", "Organization slug")}
-                {sentryField("project", "Project", "Project slug")}
-                {sentryField("environment", "Environment", "Environment name")}
+                {!proof && !discovery && (
+                  <small>
+                    Test the token to discover accessible Sentry projects and environments. Hoot
+                    will ask you to choose only if there are multiple matches.
+                  </small>
+                )}
+                {discovery && (
+                  <>
+                    {discovery.scope.org && (
+                      <code>
+                        {[discovery.scope.org, discovery.scope.project].filter(Boolean).join(" / ")}
+                      </code>
+                    )}
+                    <label className="tight">
+                      {labels[discovery.choose]}
+                      <select
+                        required
+                        value={choice}
+                        onChange={(e) => {
+                          setChoice(e.target.value);
+                          clearNotices();
+                        }}
+                      >
+                        <option value="">Choose {labels[discovery.choose].toLowerCase()}</option>
+                        {discovery.options.map((value) => (
+                          <option key={value} value={value}>
+                            {value}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={() => {
+                        clearDiscovery();
+                        clearNotices();
+                      }}
+                    >
+                      Start over
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </fieldset>
@@ -486,7 +523,7 @@ function Details({ provider }: Props) {
     : [
         [
           "Read only",
-          "Use a service account scoped to one project with read access to the project and its issues.",
+          "Use a service account with org:read, project:read and event:read. Limit access to the intended project.",
         ],
         [
           "Shared answers",

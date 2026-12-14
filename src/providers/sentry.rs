@@ -16,16 +16,17 @@ fn valid_id(s: &str) -> bool {
     s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s)
 }
 
+fn valid_segment(segment: &str) -> bool {
+    (1..=64).contains(&segment.len())
+        && !matches!(segment, "." | "..")
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 fn validate(source: &Source) -> Result<()> {
     for segment in [&source.org, &source.project, &source.environment] {
-        ensure!(
-            (1..=64).contains(&segment.len())
-                && !matches!(segment.as_str(), "." | "..")
-                && segment
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
-            "invalid Sentry scope"
-        );
+        ensure!(valid_segment(segment), "invalid Sentry scope");
     }
     ensure!(
         !source.org.contains('.') && !source.org.contains('_') && source.environment != "None",
@@ -82,6 +83,105 @@ fn project_id(project: &Value, source: &Source) -> Result<String> {
         "Sentry project mismatch"
     );
     Ok(id.to_owned())
+}
+
+// Sentry returns pagination in Link. Rebuild the URL from our fixed host
+// and an opaque cursor. Never send credentials to a URL from the header.
+fn next_cursor(link: &str) -> Result<Option<&str>> {
+    for entry in link.split(',') {
+        let attrs = entry.split(';').skip(1).filter_map(|attr| {
+            attr.trim()
+                .split_once('=')
+                .map(|(k, v)| (k, v.trim_matches('"')))
+        });
+        let get = |name: &str| attrs.clone().find(|(k, _)| *k == name).map(|(_, v)| v);
+        if get("rel") == Some("next") && get("results") == Some("true") {
+            let cursor = get("cursor").context("missing Sentry cursor")?;
+            ensure!((1..=512).contains(&cursor.len()), "invalid Sentry cursor");
+            return Ok(Some(cursor));
+        }
+    }
+    Ok(None)
+}
+
+fn directory(org: Option<&str>, project: Option<&str>) -> Result<(String, &'static str)> {
+    if let Some(slug) = org {
+        ensure!(
+            valid_segment(slug) && !slug.contains(['.', '_']),
+            "invalid organization"
+        );
+    }
+    Ok(match (org, project) {
+        (None, None) => (format!("{API}/organizations/"), "slug"),
+        (Some(org), None) => (format!("{API}/organizations/{org}/projects/"), "slug"),
+        (Some(org), Some(project)) if valid_segment(project) => (
+            format!("{API}/projects/{org}/{project}/environments/"),
+            "name",
+        ),
+        _ => anyhow::bail!("invalid project"),
+    })
+}
+
+impl Client {
+    pub(super) async fn discover_sentry(
+        &self,
+        key: &str,
+        org: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let (url, field) = directory(org, project)?;
+        self.sentry_pages(key, &url, field, org.is_none(), project.is_some())
+            .await
+    }
+
+    async fn sentry_pages(
+        &self,
+        key: &str,
+        url: &str,
+        field: &str,
+        organization: bool,
+        environment: bool,
+    ) -> Result<Vec<String>> {
+        let _slot = self.slots.try_acquire()?;
+        let mut values = std::collections::BTreeSet::new();
+        let mut cursor = None::<String>;
+        for _ in 0..20 {
+            let mut req = self.http.get(url).bearer_auth(key);
+            if let Some(c) = &cursor {
+                req = req.query(&[("cursor", c)]);
+            }
+            let start = std::time::Instant::now();
+            let result = super::retry::read_page("sentry.discovery", req, 4 * 1024 * 1024).await;
+            tracing::info!(
+                operation = "sentry.discovery",
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                ok = result.is_ok(),
+                "provider request"
+            );
+            let (data, link) = result?;
+            for item in data.as_array().context("invalid Sentry directory")? {
+                let value = item[field].as_str().context("missing Sentry name")?;
+                if valid_segment(value)
+                    && (!organization || !value.contains(['.', '_']))
+                    && (!environment || value != "None")
+                {
+                    values.insert(value.to_owned());
+                }
+            }
+            ensure!(values.len() <= 2000, "Sentry directory too large");
+            cursor = next_cursor(
+                link.as_ref()
+                    .map(|h| h.to_str())
+                    .transpose()?
+                    .unwrap_or_default(),
+            )?
+            .map(str::to_owned);
+            if cursor.is_none() {
+                return Ok(values.into_iter().collect());
+            }
+        }
+        anyhow::bail!("incomplete Sentry directory")
+    }
 }
 
 impl Client {
@@ -418,6 +518,38 @@ mod tests {
             issue[field] = bad;
             assert!(summarize(&json!([issue]), &source(), 10, Utc::now()).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_follows_only_cursors_and_collects_supported_names() -> Result<()> {
+        use axum::{Json, Router, extract::RawQuery, http::HeaderMap, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let router=Router::new().route("/",get(|h:HeaderMap, RawQuery(query):RawQuery| async move {
+            assert_eq!(h["authorization"],"Bearer test");
+            if let Some(cursor)=query {
+                assert_eq!(cursor,"cursor=2%3A0%3A0");
+                ([("link",r#"<https://example.invalid>; rel="next"; results="false""#)], Json(json!([{"name":"prod"},{"name":"dev"}])))
+            } else {
+                ([("link",r#"<https://example.invalid>; rel="next"; results="true"; cursor="2:0:0""#)], Json(json!([{"name":"prod"},{"name":"../oops"},{"name":"None"}])))
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = crate::providers::new(reqwest::Client::new());
+        let names = client
+            .sentry_pages("test", &url, "name", false, true)
+            .await?;
+        server.abort();
+        assert_eq!(names, ["dev", "prod"]);
+        assert!(directory(Some(".."), None).is_err());
+        assert!(directory(Some("team"), Some("bad/path")).is_err());
+        assert!(
+            directory(Some("team"), Some("shop"))?
+                .0
+                .ends_with("/projects/team/shop/environments/")
+        );
+        assert!(next_cursor(r#"<bad>; rel="next"; results="true""#).is_err());
+        Ok(())
     }
 
     #[test]

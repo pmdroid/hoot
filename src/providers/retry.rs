@@ -71,14 +71,22 @@ pub fn graphql_error(data: &Value) -> bool {
     })
 }
 pub async fn read(operation: &'static str, req: RequestBuilder, limit: usize) -> Result<Value> {
+    Ok(read_page(operation, req, limit).await?.0)
+}
+
+pub(super) async fn read_page(
+    operation: &'static str,
+    req: RequestBuilder,
+    limit: usize,
+) -> Result<(Value, Option<reqwest::header::HeaderValue>)> {
     let mut attempt = 1;
     loop {
         let request = req
             .try_clone()
             .ok_or_else(|| anyhow!("cannot repeat read"))?;
-        let result = super::receive(request.send(), limit, Duration::from_secs(12))
+        let result = super::receive_page(request.send(), limit, Duration::from_secs(12))
             .await
-            .and_then(|data| {
+            .and_then(|(data, link)| {
                 if (operation == "linear" && graphql_error(&data))
                     || (operation == "slack"
                         && matches!(
@@ -93,7 +101,7 @@ pub async fn read(operation: &'static str, req: RequestBuilder, limit: usize) ->
                 {
                     return Err(temporary());
                 }
-                Ok(data)
+                Ok((data, link))
             });
         if let Err(e) = &result
             && let Some(temp) = e.downcast_ref::<Temporary>()
