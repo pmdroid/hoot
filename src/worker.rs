@@ -160,6 +160,7 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
             question: &job.text,
             explicit: explicit(&job.text),
         },
+        Some(scope.clone()),
         move |request| {
             let scope = model_scope.clone();
             let key = key.clone();
@@ -187,6 +188,13 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
     )
     .await;
     match result {
+        Ok(answer) if answer.citation.is_some() => {
+            let text = response(&answer.text, &[], None, &source(job))?;
+            Ok(format!("{text}\n{}", answer.citation.unwrap()))
+        }
+        Err(Failure::App(provider)) => Ok(format!(
+            "I couldn't verify the {provider} result in this channel's approved scope."
+        )),
         Ok(answer) => response(
             &answer.text,
             &history,

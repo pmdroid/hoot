@@ -10,6 +10,8 @@ pub enum Operation {
     History,
     Discover,
     SentryRead,
+    LinearRead,
+    DatadogRead,
     ModelInput,
     Deliver,
 }
@@ -61,6 +63,13 @@ impl AccessPolicy for TeamPolicy {
             || r.audience != Audience::SharedChannel
         {
             Some("audience")
+        } else if matches!(r.operation, Operation::LinearRead | Operation::DatadogRead) {
+            let (name, id) = if r.operation == Operation::LinearRead {
+                ("linear", &w.linear_project)
+            } else {
+                ("datadog", &w.datadog_monitor)
+            };
+            (r.connection != name || id.is_empty() || r.project_id != id).then_some("target")
         } else if r.connection != "sentry"
             || r.org != w.org
             || r.project != w.project

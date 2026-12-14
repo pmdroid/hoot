@@ -10,11 +10,34 @@ export function useDashboard() {
   return value;
 }
 
-export const names = { slack: "Slack", openrouter: "OpenRouter", sentry: "Sentry" };
+export const names = {
+  slack: "Slack",
+  openrouter: "OpenRouter",
+  sentry: "Sentry",
+  linear: "Linear",
+  datadog: "Datadog",
+};
 export function sourceName(s: Source) {
   return s.org + " / " + s.project + " · " + s.environment;
 }
 export function Mark({ name, size = 32 }: { name: string; size?: number }) {
+  if (name === "linear" || name === "datadog")
+    return (
+      <svg aria-hidden="true" width={size} height={size} viewBox="0 0 32 32">
+        <rect width="32" height="32" rx="9" fill={name === "linear" ? "#525bc8" : "#7035a3"} />
+        <path
+          stroke="white"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          fill="none"
+          d={
+            name === "linear"
+              ? "M9 13l10 10M8 18l6 6M13 9l10 10M18 8l6 6"
+              : "M5 17h5l4-9 4 16 4-10 2 3h3"
+          }
+        />
+      </svg>
+    );
   return <img src={"/assets/" + name + ".png"} alt="" width={size} height={size} />;
 }
 export function Brand() {

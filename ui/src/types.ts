@@ -1,4 +1,4 @@
-export type Provider = "openrouter" | "sentry";
+export type Provider = "openrouter" | "sentry" | "linear" | "datadog";
 export type Page = "home" | "apps" | "admins" | "activation" | Provider;
 export type Member = { actor: string; name: string; role?: string };
 export type Session = Member & {
@@ -15,6 +15,8 @@ export type Settings = {
   active: boolean;
   revision: number;
   channel: string | null;
+  linear?: string | null;
+  datadog?: string | null;
   sentry: Source | null;
   openrouter: { model: string; tools: boolean } | null;
 };

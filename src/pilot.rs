@@ -521,6 +521,8 @@ async fn guides_are_embedded_and_available_before_sign_in(db: PgPool) -> Result<
         ("installation", "MIGRATION_DATABASE_URL"),
         ("slack", "SLACK_INSTALLATION_GENERATION"),
         ("sentry", "event:read"),
+        ("linear", "project UUID"),
+        ("datadog", "monitors_read"),
         ("openrouter", "Load models"),
     ] {
         let res = router
@@ -616,5 +618,98 @@ async fn an_ineligible_mention_cannot_open_a_thread_for_someone_else(db: PgPool)
     let first = p.take(Stage::Read).await?;
     let second = p.take(Stage::Read).await?;
     assert_eq!((first.actor.as_str(), second.actor.as_str()), ("U1", "U2"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    let apps = [
+        (
+            "linear",
+            "11111111-2222-4333-8444-555555555555",
+            "Linear status",
+            Operation::LinearRead,
+        ),
+        (
+            "datadog",
+            "datadoghq.eu/1234",
+            "Datadog status",
+            Operation::DatadogRead,
+        ),
+    ];
+    for (provider, target, _, _) in apps {
+        let key = if provider == "linear" {
+            "fixture-secret-linear"
+        } else {
+            "fixture-secret-api:fixture-secret-app"
+        };
+        p.configure(json!({"provider":provider,"target":target,"key":key}))
+            .await?;
+        assert!(!workspace(&p.app).await?.active);
+        assert_eq!(settings::secret(&p.app, provider).await?, key);
+        p.activate().await?;
+    }
+    settings::check(&p.app).await?;
+    p.providers.external.lock().unwrap().clear();
+    for (i, (provider, target, text, op)) in apps.into_iter().enumerate() {
+        for denied in [false, true] {
+            let mut q = question(10 + i as u32 * 2 + u32::from(denied), "U2", text);
+            q.mention = true;
+            q.root = q.ts.clone();
+            p.app.policy = if denied {
+                Arc::new(Deny(op))
+            } else {
+                Arc::new(TeamPolicy)
+            };
+            assert!(queue::admit(&p.app, &q).await?);
+            p.step(Stage::Read).await?;
+            if denied {
+                assert!(queue::claim(&p.app).await?.is_none());
+            } else {
+                p.step(Stage::Send).await?;
+                assert!(
+                    p.slack.sent.lock().unwrap()[i]
+                        .3
+                        .ends_with(&format!("https://example.org/{provider}"))
+                );
+            }
+            let calls = p.providers.external.lock().unwrap();
+            assert_eq!(calls.len(), i + 1);
+            assert_eq!(calls[i], target);
+        }
+    }
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
+    assert_eq!(prompts.len(), 6);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn removing_a_monitor_invalidates_pending_work_and_erases_both_keys(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.configure(json!({"provider":"datadog","target":"datadoghq.com/123","key":"fixture-secret-api:fixture-secret-app"})).await?;
+    p.activate().await?;
+    assert!(queue::admit(&p.app, &question(1, "U2", "Datadog status")).await?);
+    let job = p.take(Stage::Read).await?;
+    let w = workspace(&p.app).await?;
+    let result = p
+        .post(
+            "/api/settings/disconnect",
+            json!({"provider":"datadog","revision":w.revision}),
+        )
+        .await?;
+    assert_eq!(result["active"], false);
+    assert!(result["datadog"].is_null());
+    assert!(settings::secret(&p.app, "datadog").await.is_err());
+    p.activate().await?;
+    worker::process(&p.app, &job).await?;
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    assert!(p.slack.sent.lock().unwrap().is_empty());
     Ok(())
 }

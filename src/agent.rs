@@ -1,5 +1,6 @@
 //! One native Rig agent per question. The worker supplies a snapshot of the
 //! thread and scoped callbacks. Neither credentials nor routing come from the model.
+mod apps;
 use std::sync::{Arc, OnceLock};
 
 use rig::{
@@ -25,12 +26,14 @@ pub(crate) struct Input<'a> {
 pub(crate) struct Answer {
     pub text: String,
     pub evidence: Option<Evidence>,
+    pub citation: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     Revoked,
     Unavailable,
+    App(&'static str),
     Model,
 }
 
@@ -56,9 +59,12 @@ struct Lookup {
 // fields or coerce floats. Rig still owns the typed dispatch to Tool::call.
 pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
     // Serde also accepts positional arrays for structs, but tools require objects.
-    name == SENTRY_TOOL
-        && raw.trim_start().starts_with('{')
-        && serde_json::from_str::<Lookup>(raw).is_ok()
+    raw.trim_start().starts_with('{')
+        && if name == SENTRY_TOOL {
+            serde_json::from_str::<Lookup>(raw).is_ok()
+        } else {
+            apps::valid(name, raw)
+        }
 }
 
 struct SentryIssues<F> {
@@ -142,6 +148,7 @@ impl AgentHook for StopOnToolFailure {
 
 pub(crate) async fn run<M, T>(
     input: Input<'_>,
+    scope: Option<Arc<(crate::App, crate::Job)>>,
     complete: impl Fn(Value) -> M + Send + Sync + 'static,
     lookup: impl Fn(u32) -> T + Send + Sync + 'static,
 ) -> Result<Answer, Failure>
@@ -164,8 +171,12 @@ where
     }
     let tools = input.tools && input.explicit.is_none();
     let mut builder = openrouter::builder(input.model, complete, failure.clone())?;
+    let citation = Arc::new(OnceLock::new());
     if tools {
         builder = builder.tool(sentry);
+        if let Some(scope) = scope {
+            builder = apps::register(builder, scope, citation.clone(), failure.clone()).await?;
+        }
     }
     let history = input.history.iter().flat_map(|turn| {
         [
@@ -191,5 +202,6 @@ where
     Ok(Answer {
         text: response.map_err(|_| Failure::Model)?.output(),
         evidence: evidence.get().cloned(),
+        citation: citation.get().cloned(),
     })
 }

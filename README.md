@@ -1,6 +1,6 @@
 # Hoot
 
-Hoot investigates Sentry issues in shared Slack threads in one approved channel. One Rust executable serves the dashboard, connects to Slack over Socket Mode, and runs four PostgreSQL-backed workers. The React dashboard, setup guides, owl artwork and SQLx migrations are embedded. There is no separate frontend server, Redis, MCP server or personal vendor login.
+Hoot investigates Sentry issues, Linear tickets and Datadog monitor status in shared Slack threads in one approved channel. One Rust executable serves the dashboard, connects to Slack over Socket Mode, and runs four PostgreSQL-backed workers. The React dashboard, setup guides, owl artwork and SQLx migrations are embedded. There is no separate frontend server, Redis, MCP server or personal vendor login.
 
 ## Setup guides
 
@@ -12,6 +12,8 @@ Start with installation, then connect Slack, OpenRouter and Sentry in order. The
 | [Slack](docs/slack.md) | App creation, bot scopes, Socket Mode, sign-in, the first owner and channel activation |
 | [OpenRouter](docs/openrouter.md) | Workspace key, cost and privacy limits, model selection, verification and rotation |
 | [Sentry](docs/sentry.md) | Project-scoped service account, read permissions, environment, verification and rotation |
+| [Linear](docs/linear.md) | Optional issue title and status lookup for one approved project |
+| [Datadog](docs/datadog.md) | Optional monitor status for one approved site and monitor ID |
 
 ## Build and test
 
@@ -55,16 +57,16 @@ Ask `@Hoot what checkout errors appeared in the past 30 minutes?` or use `@Hoot 
 
 ### Agent loop and sessions
 
-Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers `SentryIssues` as a typed Rig `Tool` for models that support tools. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. Each run allows one Sentry read and up to two model requests. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
+Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers `SentryIssues` as a typed Rig `Tool` for models that support tools. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, configured projects and monitors also enable `linear_issue` and `datadog_monitors`. Each run allows one provider read and up to two model requests. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
 
 Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, Sentry read and Slack reply. The tool accepts only a time window. Hoot supplies the approved project, environment and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
 
 ### Operating limits and recovery
 
 * Hoot sends admitted question text, bounded same-thread history and eligible summaries to the selected OpenRouter route. Avoid sharing secrets in Slack. Use the dedicated key's spend limit for a hard aggregate cap. The adapter requires parameter support, disables fallback and provider data collection, caps provider prices at USD 20 per million input tokens and USD 80 per million output tokens with no fixed request charge, and allows at most two 700-token completions per run. A listed model can fail testing if it has no qualifying route.
-* Use **Pause Hoot** to stop intake and block queued delivery. An existing admin session can pause during a Slack outage. Resuming requires live verification. An HTTP post that already reached Slack cannot be recalled. Changing the channel, Sentry selection, or a provider key requires review and activation again. A normal model-only change keeps the channel active. The shared [access policy](src/policy.rs) checks the trusted caller, channel, source and delivery scope. The same checks apply to fixed lookups and native tool calls.
+* Use **Pause Hoot** to stop intake and block queued delivery. An existing admin session can pause during a Slack outage. Resuming requires live verification. An HTTP post that already reached Slack cannot be recalled. Changing the channel, source, monitor, project or a provider key requires review and activation again. A normal model-only change keeps the channel active. The shared [access policy](src/policy.rs) checks the trusted caller, channel, source and delivery scope. The same checks apply to fixed lookups and native tool calls.
 * Credentials are sealed using XChaCha20-Poly1305 with fresh nonces and authenticated version metadata. Tests are session-bound and expire after five minutes or a restart. Failed tests keep the working bundle intact. To rotate a service credential, test and save its replacement in Apps, reactivate, verify a lookup, then revoke the old token.
-* For a master-key change, pause and stop Hoot. Keep a protected backup with its corresponding key version. In a DB transaction remove both credential rows for this workspace, clear the corresponding provider settings and key revisions, and increment scope, model and settings revisions. Start with the new external key and ID, re-enter both service credentials and reactivate. There is no automatic re-encryption command.
+* For a master-key change, pause and stop Hoot. Keep a protected backup with its corresponding key version. In a DB transaction remove all credential rows for this workspace, clear the corresponding provider settings and key revisions, and increment scope, model and settings revisions. Start with the new external key and ID, re-enter both service credentials and reactivate. There is no automatic re-encryption command.
 * Back up PostgreSQL and retain corresponding encryption keys separately. Message and reply content is stored in PostgreSQL for up to 24 hours plus cleanup lag. Deduplication identifiers last seven days. Protect the database and backups as sensitive. The audit trail records account IDs, run IDs, operations, policy reasons and admin actions. It does not store raw prompts or credentials.
 * Workers use two-minute leases. Slack acknowledgement follows durable admission. A verified bot echo can confirm a post if the HTTP response was lost. An ambiguous send without any receipt stays unconfirmed and is never blindly replayed. A definite rate limit can be retried. A Sentry outage is reported as unavailable, never treated as a healthy service. Unverified membership or a revoked scope suppresses delivery.
 * To roll back, pause Hoot, stop workers and preserve the database. Reuse the previous binary only if its migration checksums match. Otherwise restore the matching backup and key into an isolated database, start the restored workspace paused and invalidate any restored queue by incrementing its scope revision before accepting traffic. Verify ownership, Slack installation, provider identities and channel before reactivation.

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Badge, Guide, Mark, Notice, Preview, sourceName, useDashboard } from "./shared";
+import { names, Badge, Guide, Mark, Notice, Preview, sourceName, useDashboard } from "./shared";
 import type { Channel, Provider, Settings } from "./types";
 
 function ConnectionSummary({ provider, value }: { provider: Provider; value: string | undefined }) {
@@ -8,7 +8,7 @@ function ConnectionSummary({ provider, value }: { provider: Provider; value: str
     <div className="row selection">
       <Mark name={provider} />
       <div className="tight grow">
-        <strong>{provider === "sentry" ? "Sentry" : "OpenRouter"}</strong>
+        <strong>{names[provider]}</strong>
         <small>{value || "Setup required"}</small>
       </div>
       <button type="button" className="link" disabled={busy} onClick={() => navigate(provider)}>
@@ -195,11 +195,16 @@ export function Activation() {
           </strong>
           <p>
             Answers stay in the shared Slack thread. Everyone who can read the channel history,
-            including future members, can see the same Sentry details.
+            including future members, can see the same details from all connected apps.
           </p>
         </div>
         <ConnectionSummary provider="sentry" value={sentry ? sourceName(sentry) : undefined} />
         <ConnectionSummary provider="openrouter" value={openrouter?.model} />
+        {settings.linear && <ConnectionSummary provider="linear" value={settings.linear} />}
+        {settings.datadog && <ConnectionSummary provider="datadog" value={settings.datadog} />}
+        {(settings.linear || settings.datadog) && !openrouter?.tools && (
+          <small>Linear and Datadog require a model with tool calls.</small>
+        )}
         {active ? (
           <small>Pause Hoot before changing the channel. Pausing also stops queued replies.</small>
         ) : !ready ? (
@@ -209,7 +214,7 @@ export function Activation() {
           error={error}
           message={
             activating
-              ? "Checking Slack, OpenRouter and Sentry…"
+              ? "Checking Slack and connected apps…"
               : verifying
                 ? "Verifying channel membership…"
                 : ""

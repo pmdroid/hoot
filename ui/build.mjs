@@ -30,6 +30,8 @@ const guides = {
   slack: "Slack",
   openrouter: "OpenRouter",
   sentry: "Sentry",
+  linear: "Linear",
+  datadog: "Datadog",
 };
 for (const [slug, title] of Object.entries(guides)) {
   const md = await readFile("../docs/" + slug + ".md", "utf8");

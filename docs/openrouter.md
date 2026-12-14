@@ -9,7 +9,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 3. Under **Key limit**, set a **Credit limit** in USD and choose a reset interval, or leave the interval unset for a lifetime cap. If using your own provider credentials, turn on **Include BYOK usage in limit**. [Workspace-owned keys](https://openrouter.ai/docs/guides/best-practices/capping-shared-agent-keys) need their own limits because individual member budgets do not apply.
 4. Review [privacy settings](https://openrouter.ai/settings/privacy) and apply any required [model, provider and retention restrictions](https://openrouter.ai/docs/guides/features/guardrails) to the key or workspace. Create the key and copy it directly into Hoot over HTTPS. Keep any backup in a secret manager.
 
-**What leaves the workspace?** Hoot sends the question, up to 12 prior confirmed turns from that thread within its input budget, and any approved Sentry summaries to OpenRouter and the selected provider. Everyone who can read channel history can see the resulting replies. Keep secrets out of questions. Hoot requests `data_collection: deny`. If you require [zero data retention](https://openrouter.ai/docs/guides/privacy/provider-logging), enforce it in OpenRouter and review the safety retention setting.
+**What leaves the workspace?** Hoot sends the question, up to 12 prior confirmed turns from that thread within its input budget, and any approved Sentry summaries, Linear issue titles and states, or Datadog monitor names and states to OpenRouter and the selected provider. Everyone who can read channel history can see the resulting replies. Keep secrets out of questions. Hoot requests `data_collection: deny`. If you require [zero data retention](https://openrouter.ai/docs/guides/privacy/provider-logging), enforce it in OpenRouter and review the safety retention setting.
 
 ## Select and verify a model
 
@@ -19,7 +19,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
    | Mode | Behavior in Slack |
    | --- | --- |
-   | **Tool calls** | A question like `@Hoot which errors appeared in the last 30 minutes?` can trigger one approved Sentry lookup. |
+   | **Tool calls** | A question like `@Hoot which errors appeared in the last 30 minutes?` can trigger one approved Sentry lookup. Configured [Linear](linear.md) and [Datadog](datadog.md) tools are also available in this mode. Ask one lookup per question. |
    | **Text only** | Ask `@Hoot sentry 30m` for a lookup. Hoot reads Sentry directly and passes the summary to the model. This command works in both modes. |
    | **No text chat** | Disabled. Hoot requires text input and output through Chat Completions. |
 

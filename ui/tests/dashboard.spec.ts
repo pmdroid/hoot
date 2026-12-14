@@ -58,7 +58,7 @@ const test = base.extend<{ api: Api }>({
         return route.abort();
       };
       if (url.origin !== origin) return reject();
-      if (/^\/docs\/(installation|slack|openrouter|sentry)$/.test(path)) {
+      if (/^\/docs\/(installation|slack|openrouter|sentry|linear|datadog)$/.test(path)) {
         return route.fulfill({ path: resolve(process.cwd(), "dist", path.slice(6) + ".html") });
       }
       if (path === "/" || /^\/assets\/[\w-]+\.(css|png|js)$/.test(path)) {
@@ -257,14 +257,14 @@ test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
   api.role = "admin";
   await page.reload();
   await button(page, /^Apps$/).click();
-  for (const provider of ["Slack", "OpenRouter", "Sentry"]) {
+  for (const provider of ["Slack", "OpenRouter", "Sentry", "Linear", "Datadog"]) {
     const link = page.getByRole("link", { name: new RegExp(provider + " setup guide") });
     await expect(link).toHaveAttribute("href", "/docs/" + provider.toLowerCase());
     await expect(link).toHaveAttribute("target", "_blank");
   }
   await page.setViewportSize({ width: 375, height: 812 });
   await page.goto("/docs/installation");
-  for (const name of ["Installation", "Slack", "OpenRouter", "Sentry"]) {
+  for (const name of ["Installation", "Slack", "OpenRouter", "Sentry", "Linear", "Datadog"]) {
     await page.getByRole("navigation").getByRole("link", { name }).click();
     await expect(page.getByRole("heading", { level: 1 })).toContainText(
       name === "Installation" ? "Install Hoot" : name,
@@ -311,3 +311,46 @@ test("pause preempts a slow activation", async ({ page, api }) => {
   await expect(page.getByText("Setup checklist")).toBeVisible();
   await expect(page.getByText("Hoot is live")).toHaveCount(0);
 });
+
+for (const provider of ["linear", "datadog"] as const) {
+  test("configure and disconnect " + provider, async ({ page, api }) => {
+    api.settings = live;
+    const dd = provider === "datadog";
+    const name = dd ? "Datadog" : "Linear";
+    const target = dd ? "datadoghq.eu/1234" : "11111111-2222-4333-8444-555555555555";
+    api.expectPost(
+      "settings/test",
+      { revision: 4, provider, target, key: dd ? "api:app" : "api" },
+      { test_id: "app-proof", expires_in: 300 },
+    );
+    api.expectPost(
+      "settings/save",
+      { test_id: "app-proof" },
+      { ...configured, [provider]: target, revision: 5 },
+    );
+    api.expectPost(
+      "settings/disconnect",
+      { provider, revision: 5 },
+      { ...configured, revision: 6 },
+    );
+    await page.goto("/");
+    await button(page, /^Apps$/).click();
+    const card = page
+      .locator("section.panel")
+      .filter({ has: page.getByRole("heading", { name, exact: true }) });
+    await card.getByRole("button", { name: "Connect" }).click();
+    await page.getByPlaceholder(/Paste a dedicated/).fill("api");
+    if (dd) {
+      await page.getByPlaceholder("Service account application key").fill("app");
+      await page.getByLabel("Datadog site").selectOption("datadoghq.eu");
+      await page.getByPlaceholder("12345678").fill("1234");
+    } else await page.getByPlaceholder("Linear project UUID").fill(target);
+    await button(page, /Test connection/).click();
+    await button(page, /Save connection/).click();
+    await expect(card).toContainText(target);
+    await card.getByRole("button", { name: "Manage" }).click();
+    page.once("dialog", (dialog) => dialog.accept());
+    await button(page, /Disconnect/).click();
+    await expect(page.getByText(/disconnected/)).toBeVisible();
+  });
+}

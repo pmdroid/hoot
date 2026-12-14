@@ -66,7 +66,7 @@ If a reverse proxy terminates HTTPS, forward requests to the loopback address, p
 1. Follow [Set up Slack](slack.md) for the app, scopes, redirect URL and all eight `SLACK_` variables. The bot token, app-level token and sign-in client secret serve different purposes.
 2. Run `hoot check`. It checks database migrations, the Slack bot and saved credentials. A fresh or paused installation also checks the Socket Mode handshake. A passed check still requires a browser login to verify the redirect and sign-in credentials.
 3. Start one instance with `hoot serve`. Open `HOOT_PUBLIC_URL`. Choose **Sign in with Slack** as an active Slack workspace owner or admin and confirm **Claim ownership**. Hoot starts paused.
-4. In **Apps**, [set up OpenRouter](openrouter.md) and [set up Sentry](sentry.md). Enter service credentials in these forms only. Tests expire after five minutes or a restart. Saving a key does not activate replies.
+4. In **Apps**, [set up OpenRouter](openrouter.md) and [set up Sentry](sentry.md). Optional [Linear](linear.md) and [Datadog](datadog.md) connections require a tool-capable model and outbound HTTPS to `api.linear.app` or the selected Datadog API site. Enter service credentials in these forms only. Tests expire after five minutes or a restart. Saving a key does not activate replies.
 5. Invite Hoot to the chosen channel. Open **Activation**, verify the selected channel and review the audience, model and source. Select **Activate Hoot**. OpenRouter can charge for setup probes and answers.
 
 ## 5. Verify and operate

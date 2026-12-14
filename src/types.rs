@@ -14,6 +14,8 @@ pub struct Workspace {
     pub project_id: String,
     pub environment: String,
     pub revision: i64,
+    pub linear_project: String,
+    pub datadog_monitor: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Member {
@@ -127,6 +129,12 @@ pub trait Providers: Send + Sync {
     async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
     async fn verify_sentry(&self, key: &str, source: &Source) -> anyhow::Result<String>; // return verified project_id
     async fn issues(&self, key: &str, source: &Source, minutes: u32) -> anyhow::Result<Evidence>;
+    async fn read_external(
+        &self,
+        key: &str,
+        target: &crate::providers::apps::Target,
+        id: Option<&str>,
+    ) -> anyhow::Result<crate::providers::apps::Summary>;
     async fn chat(
         &self,
         key: &str,

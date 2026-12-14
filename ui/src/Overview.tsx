@@ -94,7 +94,23 @@ export function Overview() {
 }
 export function Apps() {
   const { settings, navigate, busy } = useDashboard();
-  const providers = useConnections();
+  const providers: ConnectionInfo[] = [
+    ...useConnections(),
+    {
+      id: "linear",
+      page: "linear",
+      label: "Linear",
+      done: !!settings.linear,
+      detail: settings.linear || "Optional · Look up issues in one project.",
+    },
+    {
+      id: "datadog",
+      page: "datadog",
+      label: "Datadog",
+      done: !!settings.datadog,
+      detail: settings.datadog || "Optional · Check a monitor’s current state.",
+    },
+  ];
   return (
     <div className="stack">
       <div className="cards">

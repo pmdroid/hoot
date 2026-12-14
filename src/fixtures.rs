@@ -105,6 +105,7 @@ pub struct FakeProviders {
     pub reads: Mutex<Vec<Source>>,
     pub prompts: Mutex<Vec<Value>>,
     pub fail_issues: AtomicBool,
+    pub external: Mutex<Vec<String>>,
 }
 #[async_trait]
 impl Providers for FakeProviders {
@@ -151,6 +152,22 @@ impl Providers for FakeProviders {
             }],
         })
     }
+    async fn read_external(
+        &self,
+        key: &str,
+        target: &providers::apps::Target,
+        id: Option<&str>,
+    ) -> Result<providers::apps::Summary> {
+        ensure!(key.starts_with("fixture-secret"), "bad key");
+        if let Some(issue) = id {
+            ensure!(issue == "ENG-42", "wrong issue");
+        }
+        self.external.lock().unwrap().push(target.id().into());
+        Ok(providers::apps::Summary {
+            data: json!({"state":"OK"}),
+            link: format!("https://example.org/{}", target.provider()),
+        })
+    }
     async fn chat(&self, _key: &str, request: &Value) -> Result<Value> {
         self.prompts.lock().unwrap().push(request.clone());
         let messages = request["messages"].as_array().unwrap();
@@ -159,8 +176,13 @@ impl Providers for FakeProviders {
             && messages.last().unwrap()["role"] == "user"
             && prior == 0
         {
+            let (name, args) = match messages.last().unwrap()["content"].as_str().unwrap() {
+                "Linear status" => ("linear_issue", r#"{"identifier":"ENG-42"}"#),
+                "Datadog status" => ("datadog_monitors", "{}"),
+                _ => ("sentry_issues", r#"{"minutes":30}"#),
+            };
             json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
-                "id":"call","type":"function","function":{"name":"sentry_issues","arguments":r#"{"minutes":30}"#}
+                "id":"call","type":"function","function":{"name":name,"arguments":args}
             }]}})
         } else {
             json!({"finish_reason":"stop","message":{"role":"assistant",

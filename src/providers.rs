@@ -6,6 +6,7 @@
 //! respect the account's guardrails, deny data collection and cost at most
 //! $20/M input and $80/M output tokens with no fixed request charge. Set
 //! a dedicated key spend limit as the hard cap across calls and retries.
+pub mod apps;
 pub(crate) mod openrouter;
 mod sentry;
 pub use sentry::sentry_url;
@@ -50,6 +51,14 @@ impl Providers for Client {
         self.read_issues(key, source, minutes).await
     }
 
+    async fn read_external(
+        &self,
+        key: &str,
+        target: &apps::Target,
+        id: Option<&str>,
+    ) -> Result<apps::Summary> {
+        self.read_app(key, target, id).await
+    }
     async fn chat(&self, key: &str, request: &Value) -> Result<Value> {
         self.completion(key, request).await
     }
