@@ -134,7 +134,7 @@ where
         question.push_str(&data);
     }
     let tools = input.tools && input.explicit.is_none() && notes.lock().unwrap().links.is_empty();
-    let mut builder = openrouter::builder(input.model, complete, failure.clone())?;
+    let mut builder = openrouter::builder(input.model, tools, complete, failure.clone())?;
 
     if tools {
         if has_sentry {

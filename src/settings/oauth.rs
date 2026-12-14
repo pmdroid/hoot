@@ -1,4 +1,4 @@
-//! One shared Linear app installation. Slack remains the dashboard identity.
+//! Shared GitHub and Linear OAuth grants. Slack remains the dashboard identity.
 use super::*;
 use axum::{extract::Query, response::Redirect};
 use chrono::Utc;
@@ -181,7 +181,12 @@ async fn exchange(app: &App, grant: Grant<'_>, writes: bool) -> anyhow::Result<T
     Token::parse(&data, writes)
 }
 
-pub(super) async fn authorization(app: &App, revision: i64, raw: &str) -> anyhow::Result<String> {
+pub(super) async fn authorization(
+    app: &App,
+    provider: &str,
+    revision: i64,
+    raw: &str,
+) -> anyhow::Result<String> {
     let token = decode(raw)?;
     if token.expires > Utc::now().timestamp() + 120 {
         return Ok(token.header());
@@ -189,20 +194,31 @@ pub(super) async fn authorization(app: &App, revision: i64, raw: &str) -> anyhow
     // Refresh tokens rotate. Serialize only near expiry and reread after locking
     // so a concurrent worker can use the already refreshed pair.
     let mut tx = app.db.begin().await?;
-    let bundle=sqlx::query_as::<_,Bundle>("SELECT revision,key_id,nonce,ciphertext FROM connection_credentials WHERE provider='linear' AND team_id=$1 AND revision=$2 FOR UPDATE")
- .bind(&app.config.team_id).bind(revision).fetch_one(&mut *tx).await?;
+    let bundle=sqlx::query_as::<_,Bundle>("SELECT revision,key_id,nonce,ciphertext FROM connection_credentials WHERE provider=$3 AND team_id=$1 AND revision=$2 FOR UPDATE")
+ .bind(&app.config.team_id).bind(revision).bind(provider).fetch_one(&mut *tx).await?;
     let current = decode(&Zeroizing::new(bundle.open(
         &app.config,
-        "linear",
+        provider,
         "active",
     )?))?;
     if current.expires > Utc::now().timestamp() + 120 {
         return Ok(current.header());
     }
-    let next = exchange(app, Grant::Refresh(&current.refresh), current.writes).await?;
-    let sealed = Bundle::seal(&app.config, "linear", revision, "active", &next.encode()?)?;
-    sqlx::query("UPDATE connection_credentials SET key_id=$1,nonce=$2,ciphertext=$3 WHERE team_id=$4 AND provider='linear' AND revision=$5")
- .bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).bind(&app.config.team_id).bind(revision).execute(&mut *tx).await?;
+    let next = if provider == "github" {
+        github_exchange(
+            app,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &current.refresh),
+            ],
+        )
+        .await?
+    } else {
+        exchange(app, Grant::Refresh(&current.refresh), current.writes).await?
+    };
+    let sealed = Bundle::seal(&app.config, provider, revision, "active", &next.encode()?)?;
+    sqlx::query("UPDATE connection_credentials SET key_id=$1,nonce=$2,ciphertext=$3 WHERE team_id=$4 AND provider=$6 AND revision=$5")
+ .bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).bind(&app.config.team_id).bind(revision).bind(provider).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(next.header())
 }
@@ -210,6 +226,36 @@ pub(super) async fn authorization(app: &App, revision: i64, raw: &str) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn github_refresh_is_serialized_and_stored_encrypted(
+        db: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let mut app = crate::fixtures::app(db).await;
+        let fake = std::sync::Arc::new(crate::fixtures::FakeProviders::default());
+        app.providers = fake.clone();
+        let token = Token {
+            access: "expired".into(),
+            refresh: "gh-refresh".into(),
+            expires: 0,
+            writes: false,
+        };
+        let sealed = Bundle::seal(&app.config, "github", 1, "active", &token.encode()?)?;
+        sqlx::query("INSERT INTO connection_credentials(team_id,provider,revision,key_id,nonce,ciphertext) VALUES('T1','github',1,$1,$2,$3)").bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).execute(&app.db).await?;
+        sqlx::query("UPDATE workspace SET github_owner='acme',github_key_revision=1")
+            .execute(&app.db)
+            .await?;
+        let (a, b) = tokio::try_join!(secret(&app, "github"), secret(&app, "github"))?;
+        assert_eq!(a, "Bearer rotated");
+        assert_eq!(a, b);
+        let raw =
+            stored_bundle(&app, "github", None)
+                .await?
+                .open(&app.config, "github", "active")?;
+        assert_eq!(decode(&raw)?.refresh, "next");
+        assert_eq!(*fake.grants.lock().unwrap(), ["github-refresh"]);
+        Ok(())
+    }
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires disposable PostgreSQL"]
     async fn concurrent_refresh_rotates_the_encrypted_pair_once(
@@ -242,4 +288,121 @@ mod tests {
         assert!(!next.writes);
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GithubStart {
+    revision: i64,
+    owner: String,
+}
+
+fn github_uri(app: &App) -> String {
+    format!("{}/auth/github/callback", app.config.public_url)
+}
+
+pub(super) async fn github_start(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Body<GithubStart>,
+) -> Response {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let session = auth::require(&app, &headers, true).await?;
+    let req = parse(body)?;
+    if !crate::providers::github::owner(&req.owner) {
+        return Err(ApiError::bad("Enter a GitHub organization or user login."));
+    }
+    let (client, _) = app
+        .config
+        .github_client
+        .as_ref()
+        .ok_or_else(|| ApiError::bad("GitHub OAuth is disabled."))?;
+    let state = Uuid::new_v4().to_string();
+    let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let pending = json!({"state":state,"revision":req.revision,"owner":req.owner,"verifier":verifier,"expires":Utc::now().timestamp()+600});
+    let saved=sqlx::query("UPDATE dashboard_session s SET github_authorization=$1 FROM workspace w WHERE s.id=$2 AND s.team_id=w.team_id AND s.generation=w.generation AND w.revision=$3")
+    .bind(pending).bind(session.id).bind(req.revision).execute(&app.db).await?;
+    if saved.rows_affected() != 1 {
+        return Err(stale());
+    }
+    let mut url = Url::parse("https://github.com/login/oauth/authorize").unwrap();
+    url.query_pairs_mut()
+        .append_pair("client_id", client)
+        .append_pair("redirect_uri", &github_uri(&app))
+        .append_pair("state", &state)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
+    Ok(Json(json!({"url":url.as_str()})))
+}
+
+async fn github_exchange(app: &App, params: &[(&str, &str)]) -> anyhow::Result<Token> {
+    let (client, secret) = app
+        .config
+        .github_client
+        .as_ref()
+        .context("missing GitHub client")?;
+    let mut form = vec![
+        ("client_id", client.as_str()),
+        ("client_secret", secret.as_str()),
+    ];
+    form.extend_from_slice(params);
+    Token::parse(&app.providers.github_token(&form).await?, false)
+}
+
+pub(super) async fn github_callback(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<Callback>,
+) -> Redirect {
+    if github_finish(&app, &headers, q).await.is_ok() {
+        Redirect::to("/?github=connected")
+    } else {
+        Redirect::to("/?github=failed")
+    }
+}
+
+async fn github_finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<(), ApiError> {
+    let session = auth::require(app, headers, false).await?;
+    let pending:Value=sqlx::query_scalar("WITH pending AS (SELECT id,github_authorization AS data FROM dashboard_session
+ WHERE id=$1 AND github_authorization->>'state'=$2 AND (github_authorization->>'expires')::bigint>extract(epoch from now()) FOR UPDATE)
+ UPDATE dashboard_session s SET github_authorization=NULL FROM pending WHERE s.id=pending.id RETURNING pending.data")
+    .bind(&session.id).bind(q.state).fetch_optional(&app.db).await?.ok_or_else(stale)?;
+    let w = workspace(app).await?;
+    if pending["revision"] != w.revision {
+        return Err(stale());
+    }
+    let owner = pending["owner"].as_str().ok_or_else(stale)?;
+    let verifier = pending["verifier"].as_str().ok_or_else(stale)?;
+    let code = q
+        .code
+        .filter(|s| !s.is_empty() && s.len() <= 4096)
+        .ok_or_else(stale)?;
+    let token = github_exchange(
+        app,
+        &[
+            ("code", &code),
+            ("redirect_uri", &github_uri(app)),
+            ("code_verifier", verifier),
+        ],
+    )
+    .await?;
+    let id = Uuid::new_v4();
+    let candidate = Candidate {
+        session_id: session.id,
+        generation: w.generation,
+        selection: Selection::App(Target::Github(owner.into())),
+        key: Bundle::seal(
+            &app.config,
+            "github",
+            w.revision,
+            &id.to_string(),
+            &token.encode()?,
+        )?,
+        expires: Instant::now() + TEST_TTL,
+        supplied: true,
+    };
+    let _ = persist(app, headers, id, candidate).await?;
+    Ok(())
 }

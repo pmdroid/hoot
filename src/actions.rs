@@ -48,7 +48,7 @@ pub(crate) async fn local(
                 .map_err(|_| Failure::App("Slack"))?
         }
         Connections(_) => {
-            json!({"model":w.model,"reply_mode":w.reply_mode,"linear":!w.linear_scope.is_empty(),"linear_writes":w.linear_writes,"datadog":!w.datadog_site.is_empty(),"sentry":!w.project_id.is_empty()})
+            json!({"model":w.model,"reply_mode":w.reply_mode,"github":!w.github_owner.is_empty(),"linear":!w.linear_scope.is_empty(),"linear_writes":w.linear_writes,"datadog":!w.datadog_site.is_empty(),"sentry":!w.project_id.is_empty()})
         }
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => json!({}),
         Manage(_) | Behavior(_) => {

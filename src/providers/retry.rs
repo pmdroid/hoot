@@ -116,6 +116,7 @@ mod tests {
     };
     #[tokio::test]
     async fn retries_safe_reads_only() -> Result<()> {
+        let _guard = crate::providers::apps::LOG_TEST.lock().await;
         let count = Arc::new(AtomicUsize::new(0));
         let calls = count.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

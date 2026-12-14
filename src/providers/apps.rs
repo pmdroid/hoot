@@ -7,6 +7,7 @@ use serde_json::Value;
 pub enum Target {
     Linear(String),
     Datadog(String),
+    Github(String),
 }
 
 pub struct Summary {
@@ -18,23 +19,27 @@ impl Target {
     pub fn provider(&self) -> &'static str {
         match self {
             Self::Linear(_) => "linear",
+            Self::Github(_) => "github",
             Self::Datadog(_) => "datadog",
         }
     }
     pub fn operation(&self) -> Operation {
         match self {
             Self::Linear(_) => Operation::LinearRead,
+            Self::Github(_) => Operation::GithubRead,
             Self::Datadog(_) => Operation::DatadogRead,
         }
     }
     pub fn id(&self) -> &str {
         match self {
             Self::Linear(id) | Self::Datadog(id) => id,
+            Self::Github(id) => id,
         }
     }
     pub fn valid(&self) -> bool {
         match self {
             Self::Linear(id) => id == linear::WORKSPACE,
+            Self::Github(id) => super::github::owner(id),
             Self::Datadog(id) => datadog::valid(id),
         }
     }
@@ -71,7 +76,16 @@ pub(super) async fn logged(
         _ => false,
     };
     let result = if safe {
-        super::retry::read(provider, req, 256 * 1024).await
+        super::retry::read(
+            provider,
+            req,
+            if provider == "github" {
+                2 * 1024 * 1024
+            } else {
+                256 * 1024
+            },
+        )
+        .await
     } else {
         send(req).await
     }
@@ -103,3 +117,8 @@ pub(super) fn label(v: &Value) -> Result<&str> {
     );
     Ok(s)
 }
+
+// The tracing subscriber in the log redaction test is thread-local. Avoid
+// concurrent first registration of its callsite from another test runtime.
+#[cfg(test)]
+pub(crate) static LOG_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

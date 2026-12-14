@@ -25,11 +25,13 @@ use zeroize::Zeroizing;
 
 use crate::{ApiError, App, Config, Source, Workspace, audit, auth, policy, workspace};
 
-mod linear_oauth;
+mod oauth;
 pub fn routes() -> Router<App> {
     Router::new()
-        .route("/api/linear/authorize", post(linear_oauth::start))
-        .route("/auth/linear/callback", get(linear_oauth::callback))
+        .route("/api/github/authorize", post(oauth::github_start))
+        .route("/auth/github/callback", get(oauth::github_callback))
+        .route("/api/linear/authorize", post(oauth::start))
+        .route("/auth/linear/callback", get(oauth::callback))
         .route("/api/settings", get(settings))
         .route("/api/channel", post(preview))
         .route("/api/channels", get(channels))
@@ -68,6 +70,8 @@ fn response(app: &App, w: &Workspace) -> Json<Value> {
             "model": w.model,
             "tools": w.tools,
         })),
+        "github_oauth_available": app.config.github_client.is_some(),
+        "github":(!w.github_owner.is_empty()).then_some(&w.github_owner),
         "linear_oauth_available":app.config.linear_client.is_some(),"linear_oauth":w.linear_oauth,
         "linear_writes": w.linear_writes, "reply_mode":w.reply_mode,
         "linear": (!w.linear_scope.is_empty()).then_some("All accessible projects"),
@@ -92,6 +96,7 @@ enum Provider {
     Sentry,
     Linear,
     Datadog,
+    Github,
 }
 
 impl Provider {
@@ -100,6 +105,7 @@ impl Provider {
             Self::OpenRouter => "openrouter",
             Self::Sentry => "sentry",
             Self::Linear => "linear",
+            Self::Github => "github",
             Self::Datadog => "datadog",
         }
     }
@@ -203,8 +209,8 @@ pub async fn run_secret(
 async fn load_secret(app: &App, provider: &str, scope: Option<i64>) -> anyhow::Result<String> {
     let bundle = stored_bundle(app, provider, scope).await?;
     let key = bundle.open(&app.config, provider, "active")?;
-    if provider == "linear" && key.starts_with("oauth:") {
-        return linear_oauth::authorization(app, bundle.revision, &Zeroizing::new(key)).await;
+    if matches!(provider, "linear" | "github") && key.starts_with("oauth:") {
+        return oauth::authorization(app, provider, bundle.revision, &Zeroizing::new(key)).await;
     }
     Ok(key)
 }
@@ -217,7 +223,7 @@ async fn stored_bundle(app: &App, provider: &str, scope: Option<i64>) -> anyhow:
             AND ($4::bigint IS NULL OR (w.active AND w.scope_revision = $4 AND NOT (c.provider=ANY(w.pending_sources))))
             AND c.revision = CASE c.provider WHEN 'openrouter' THEN w.openrouter_key_revision
                                             WHEN 'sentry' THEN w.sentry_key_revision
-                    WHEN 'linear' THEN w.linear_key_revision WHEN 'datadog' THEN w.datadog_key_revision END",
+                    WHEN 'github' THEN w.github_key_revision WHEN 'linear' THEN w.linear_key_revision WHEN 'datadog' THEN w.datadog_key_revision END",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -236,6 +242,7 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
         ("openrouter", !w.model.is_empty()),
         ("sentry", !w.project_id.is_empty()),
         ("linear", !w.linear_scope.is_empty()),
+        ("github", !w.github_owner.is_empty()),
         ("datadog", !w.datadog_site.is_empty()),
     ] {
         let exists: bool = sqlx::query_scalar(
@@ -249,8 +256,8 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
         if configured {
             let bundle = stored_bundle(app, provider, None).await?;
             let raw = Zeroizing::new(bundle.open(&app.config, provider, "active")?);
-            if provider == "linear" && w.linear_oauth {
-                linear_oauth::decode(&raw)?;
+            if provider == "github" || provider == "linear" && w.linear_oauth {
+                oauth::decode(&raw)?;
             }
         }
     }
@@ -316,6 +323,7 @@ impl Selection {
             Self::Model { .. } => Provider::OpenRouter,
             Self::Source(_) => Provider::Sentry,
             Self::App(Target::Linear(_)) => Provider::Linear,
+            Self::App(Target::Github(_)) => Provider::Github,
             Self::App(Target::Datadog(_)) => Provider::Datadog,
         }
     }
@@ -325,6 +333,18 @@ impl Selection {
             Self::App(target) => {
                 if !target.valid() {
                     return Err(ApiError::bad("Check the connection scope or Datadog site."));
+                }
+                if matches!(target, Target::Github(_)) {
+                    return app
+                        .providers
+                        .read_external(key, target, None)
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| {
+                            ApiError::bad(
+                                "Check GitHub App installation, repository access and owner.",
+                            )
+                        });
                 }
                 if let Target::Datadog(site) = target {
                     return app.providers.verify_datadog(key, site).await.map_err(|_| {
@@ -428,6 +448,9 @@ async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest
     if w.revision != req.revision {
         return Err(stale());
     }
+    if req.provider == Provider::Github {
+        return Err(ApiError::bad("Use GitHub authorization."));
+    }
     let supplied = req.key.as_ref().is_some_and(|s| !s.is_empty());
     if req.provider == Provider::Linear
         && ((!supplied && w.linear_oauth)
@@ -439,6 +462,7 @@ async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest
     }
     let key = key_for(&app, req.provider, req.key).await?;
     let selection = match req.provider {
+        Provider::Github => return Err(stale()),
         Provider::Linear | Provider::Datadog => {
             let selection = Selection::App(if req.provider == Provider::Linear {
                 if req.target.is_some() {
@@ -512,9 +536,9 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
     }
     let provider = candidate.selection.provider().name();
     let key = Zeroizing::new(candidate.key.open(&app.config, provider, &id.to_string())?);
-    let oauth = provider == "linear" && key.starts_with("oauth:");
+    let oauth = matches!(provider, "github" | "linear") && key.starts_with("oauth:");
     let token = if oauth {
-        Some(linear_oauth::decode(&key)?)
+        Some(oauth::decode(&key)?)
     } else {
         None
     };
@@ -537,6 +561,7 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
         && (w.pending_sources.iter().any(|p| p == provider)
             || match provider {
                 "sentry" => w.project_id.is_empty(),
+                "github" => w.github_owner.is_empty(),
                 "linear" => w.linear_scope.is_empty(),
                 "datadog" => w.datadog_site.is_empty(),
                 _ => false,
@@ -548,6 +573,8 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
     let saved = match &candidate.selection {
         Selection::App(target)=>{
             sqlx::query_as::<_,Workspace>("UPDATE workspace SET
+            github_owner=CASE WHEN $4='github' THEN $5 ELSE github_owner END,
+            github_key_revision=CASE WHEN $4='github' THEN revision+1 ELSE github_key_revision END,
             linear_oauth=CASE WHEN $4='linear' THEN $7 ELSE linear_oauth END,
             linear_writes=CASE WHEN $4='linear' THEN $6 ELSE linear_writes END,
             linear_scope=CASE WHEN $4='linear' THEN $5 ELSE linear_scope END,
@@ -676,7 +703,10 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         w.pending_sources.clear();
     }
     if w.model.is_empty()
-        || (w.project_id.is_empty() && w.linear_scope.is_empty() && w.datadog_site.is_empty())
+        || (w.project_id.is_empty()
+            && w.linear_scope.is_empty()
+            && w.datadog_site.is_empty()
+            && w.github_owner.is_empty())
     {
         return Err(ApiError::bad(
             "Set up OpenRouter and at least one data source first.",
@@ -710,6 +740,9 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
             project_id: w.project_id,
             environment: w.environment,
         }));
+    }
+    if !w.github_owner.is_empty() {
+        connections.push(Selection::App(Target::Github(w.github_owner)));
     }
     if !w.linear_scope.is_empty() {
         connections.push(Selection::App(Target::Linear(w.linear_scope)));
@@ -766,7 +799,7 @@ async fn disconnect(
     let req = parse(body)?;
     if !matches!(
         req.provider,
-        Provider::Linear | Provider::Datadog | Provider::Sentry
+        Provider::Linear | Provider::Datadog | Provider::Sentry | Provider::Github
     ) {
         return Err(ApiError::bad("Only optional connections can be removed."));
     }
@@ -805,7 +838,7 @@ pub(crate) async fn remove_connection(
     revision: i64,
     provider: &str,
 ) -> Result<Workspace, ApiError> {
-    if !matches!(provider, "linear" | "sentry" | "datadog") {
+    if !matches!(provider, "linear" | "sentry" | "datadog" | "github") {
         return Err(stale());
     }
     let saved = sqlx::query_as::<_, Workspace>(
@@ -815,6 +848,8 @@ pub(crate) async fn remove_connection(
         project_id=CASE WHEN $4='sentry' THEN '' ELSE project_id END,
         environment=CASE WHEN $4='sentry' THEN '' ELSE environment END,
         sentry_key_revision=CASE WHEN $4='sentry' THEN 0 ELSE sentry_key_revision END,
+        github_owner=CASE WHEN $4='github' THEN '' ELSE github_owner END,
+        github_key_revision=CASE WHEN $4='github' THEN 0 ELSE github_key_revision END,
         linear_oauth=CASE WHEN $4='linear' THEN false ELSE linear_oauth END,
         linear_writes=CASE WHEN $4='linear' THEN false ELSE linear_writes END,
         linear_scope=CASE WHEN $4='linear' THEN '' ELSE linear_scope END,
@@ -859,6 +894,7 @@ pub(crate) async fn test_saved(app: &App, w: &Workspace, provider: &str) -> bool
             project_id: w.project_id.clone(),
             environment: w.environment.clone(),
         }),
+        "github" => Selection::App(Target::Github(w.github_owner.clone())),
         "linear" => Selection::App(Target::Linear(w.linear_scope.clone())),
         "datadog" => Selection::App(Target::Datadog(w.datadog_site.clone())),
         _ => return false,

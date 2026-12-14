@@ -58,7 +58,7 @@ const test = base.extend<{ api: Api }>({
         return route.abort();
       };
       if (url.origin !== origin) return reject();
-      if (/^\/docs\/(installation|slack|openrouter|sentry|linear|datadog)$/.test(path)) {
+      if (/^\/docs\/(installation|slack|openrouter|sentry|linear|datadog|github)$/.test(path)) {
         return route.fulfill({ path: resolve(process.cwd(), "dist", path.slice(6) + ".html") });
       }
       if (path === "/" || /^\/assets\/[\w-]+\.(css|png|js)$/.test(path)) {
@@ -449,4 +449,36 @@ test("share one saved source with the active channel", async ({ page, api }) => 
   await button(page, /Add Datadog to #engineering/).click();
   await expect(page.getByText(/Datadog added to #engineering/)).toBeVisible();
   await expect(page.getByText(/Not shared/)).toHaveCount(0);
+});
+
+test("GitHub App OAuth leaves a new installation pending channel review", async ({ page, api }) => {
+  api.settings = { ...live, github_oauth_available: true };
+  api.expectPost(
+    "github/authorize",
+    { owner: "acme", revision: 4 },
+    { url: "https://github.com/login/oauth/authorize?state=test" },
+  );
+  await page.route("https://github.com/login/oauth/authorize**", async (route) => {
+    api.settings = {
+      ...live,
+      github_oauth_available: true,
+      github: "acme",
+      pending_sources: ["github"],
+      revision: 5,
+    };
+    await route.fulfill({
+      status: 303,
+      headers: { location: "https://hoot.local/?github=connected" },
+    });
+  });
+  await page.goto("/");
+  await button(page, /^Apps$/).click();
+  const card = page
+    .locator("section.panel")
+    .filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) });
+  await card.getByRole("button", { name: "Connect" }).click();
+  await page.getByLabel("Organization or user login").fill("acme");
+  await button(page, /^Connect with GitHub$/).click();
+  await expect(card).toContainText("acme");
+  await expect(card).toContainText("Not shared");
 });

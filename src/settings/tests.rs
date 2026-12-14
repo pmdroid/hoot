@@ -17,6 +17,7 @@ fn config() -> Config {
         bot_token: String::new(),
         client_id: String::new(),
         linear_client: None,
+        github_client: None,
         client_secret: String::new(),
         public_url: "https://example.org".into(),
         key_id: "demo".into(),

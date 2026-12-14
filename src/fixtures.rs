@@ -17,6 +17,7 @@ pub async fn app(db: PgPool) -> App {
         bot_token: "bot-test".into(),
         client_id: "client".into(),
         linear_client: Some(("test-client".into(), "test-secret".into())),
+        github_client: Some(("test-client".into(), "test-secret".into())),
         client_secret: "secret".into(),
         public_url: "https://hoot.example".into(),
         key_id: "key1".into(),
@@ -242,6 +243,20 @@ impl Providers for FakeProviders {
                 url: providers::sentry_url(source, "17")?,
             }],
         })
+    }
+    async fn github_token(&self, form: &[(&str, &str)]) -> Result<Value> {
+        if form.contains(&("grant_type", "refresh_token")) {
+            ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
+            self.grants.lock().unwrap().push("github-refresh".into());
+            return Ok(json!({"access_token":"rotated","refresh_token":"next","expires_in":28800}));
+        }
+        ensure!(
+            form.iter()
+                .any(|(k, v)| *k == "code_verifier" && v.len() >= 43),
+            "pkce"
+        );
+        self.grants.lock().unwrap().push("github".into());
+        Ok(json!({"access_token":"original","refresh_token":"gh-refresh","expires_in":28800}))
     }
     async fn linear_token(&self, form: &[(&str, &str)]) -> Result<Value> {
         let values: std::collections::HashMap<_, _> = form.iter().copied().collect();

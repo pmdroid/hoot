@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { GitHub } from "./GitHub";
 import { Activation } from "./Activation";
 import { Admins } from "./Admins";
 import { Connection } from "./Connection";
@@ -9,6 +10,8 @@ import type { Dashboard as Actions, Page, Session, Settings } from "./types";
 
 function content(page: Page) {
   switch (page) {
+    case "github":
+      return <GitHub />;
     case "home":
       return <Overview />;
     case "apps":
@@ -47,7 +50,11 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
   const signal = controller.signal;
   const request = useMemo(() => client(signal, session.csrf), [signal, session.csrf]);
   const selected =
-    page === "openrouter" || page === "sentry" || page === "linear" || page === "datadog"
+    page === "github" ||
+    page === "openrouter" ||
+    page === "sentry" ||
+    page === "linear" ||
+    page === "datadog"
       ? "apps"
       : page;
   const pages: [Page, string][] = [
@@ -67,6 +74,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     ],
     admins: ["Hoot admins", session.team + " · Dashboard roles"],
     openrouter: ["OpenRouter", session.team + " · Chat model"],
+    github: ["GitHub", session.team + " · Repository access"],
     linear: ["Linear", session.team + " · Issue status"],
     datadog: ["Datadog", session.team + " · Service telemetry"],
     sentry: ["Sentry", session.team + " · Issue summaries"],

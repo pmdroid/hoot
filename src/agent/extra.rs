@@ -93,6 +93,7 @@ macro_rules! tools{
 fn enabled(w: &Workspace, gate: &str) -> bool {
     match gate {
         "always" => true,
+        "github" => !w.github_owner.is_empty(),
         "linear" => !w.linear_scope.is_empty(),
         "writer" => w.linear_writes && !w.linear_scope.is_empty(),
         "datadog" => !w.datadog_site.is_empty(),
@@ -101,11 +102,20 @@ fn enabled(w: &Workspace, gate: &str) -> bool {
     }
 }
 tools! {
+    "github_list_repositories",Repos,GhRepos,github,"Discover accessible GitHub repositories and default branches. Page starts at 1. Use the returned repo name in GitHub tools.";
+    "github_search_code",Code,GhSearch,github,"Find matching file paths in one repo on its default branch. Use plain keywords or symbols without search qualifiers.";
+    "github_read_file",ReadFile,GhFile,github,"Read a bounded text excerpt in a repo. Optional git_ref (branch or SHA) and start_line (1-based). Never request secrets.";
+    "github_list_pull_requests",Pulls,GhList,github,"List recent GitHub pull requests in a repo. Optional state open (default), closed or all.";
+    "github_get_pull_request",Pull,GhNumber,github,"Read PR details, merge state and head SHA in a repo by number.";
+    "github_pull_request_files",PullFiles,GhNumber,github,"See changed file names and change counts for a pull request.";
+    "github_checks",Checks,GhChecks,github,"Check CI runs in a repo using the PR head SHA as git_ref.";
+    "github_list_issues",GhIssues,GhList,github,"List recent GitHub issues in a repo. Optional state open (default), closed or all.";
+    "github_get_issue",GhIssue,GhNumber,github,"Read a GitHub issue by repo and issue number.";
     "slack_search_messages",SlackSearch,Search,always,"Find a substring in the last page of up to 100 top-level messages of this channel. Returns up to 10 human posts.";
     "slack_read_channel",SlackHistory,Empty,always,"Read up to ten recent human posts in the current channel.";
     "response_behavior",Behavior,Mode,always,"Propose quiet or resume for this thread. Admin channel modes are mentions, threads or all.";
     "config_connections",Connections,Empty,always,"List installed apps, current model and channel response mode.";
-    "manage_connection",Manage,Manage,always,"Admin operation test for a live check or setup for secure add or rotation, or disconnect to propose removal and pause Hoot. Providers linear, datadog, sentry or openrouter.";
+    "manage_connection",Manage,Manage,always,"Admin operation test for a live check or setup for secure add or rotation, or disconnect to propose removal and pause Hoot. Providers github, linear, datadog, sentry or openrouter.";
     "artifact_html",Mockup,Html,always,"Generate a static mockup fragment under 2400 bytes. Balanced div, span, p, section, main, h1, h2, h3, button, strong, ul, li only. Only attribute style with double quotes, simple CSS. No URLs, scripts or images. Then render or upload.";
     "artifact_render",Render,Empty,always,"Render the current artifact_html to a 1200x900 PNG, then use artifact_upload.";
     "artifact_upload",Upload,File,always,"Propose posting the generated html or rendered png file to this thread. Specify format html or png.";

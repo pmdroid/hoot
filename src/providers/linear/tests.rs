@@ -163,6 +163,7 @@ async fn stub(
 
 #[tokio::test]
 async fn live_directory_search_and_confirmed_creation_use_server_ids() -> Result<()> {
+    let _guard = crate::providers::apps::LOG_TEST.lock().await;
     logs_distinguish_empty_and_partial_without_request_or_response_content().await?;
     let calls = Calls::default();
     let router = Router::new()
@@ -296,6 +297,7 @@ async fn logs_distinguish_empty_and_partial_without_request_or_response_content(
         .with_writer(move || writer.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
     client.linear_endpoint = Some(format!("http://{}", listener.local_addr()?));

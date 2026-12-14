@@ -39,7 +39,7 @@ function useConnections(): ConnectionInfo[] {
 }
 export function Overview() {
   const {
-    settings: { channel, active, linear, datadog, sentry },
+    settings: { channel, active, github, linear, datadog, sentry },
     navigate,
     busy,
   } = useDashboard();
@@ -49,11 +49,11 @@ export function Overview() {
       id: "apps",
       label: "Data sources",
       detail:
-        [sentry && "Sentry", linear && "Linear", datadog && "Datadog"]
+        [github && "GitHub", sentry && "Sentry", linear && "Linear", datadog && "Datadog"]
           .filter(Boolean)
-          .join(" · ") || "Connect Sentry, Linear or Datadog.",
+          .join(" · ") || "Connect GitHub, Sentry, Linear or Datadog.",
       page: "apps" as const,
-      done: !!(linear || sentry || datadog),
+      done: !!(github || linear || sentry || datadog),
     },
     {
       id: "owl",
@@ -106,6 +106,13 @@ export function Apps() {
   const { settings, navigate, busy } = useDashboard();
   const providers: ConnectionInfo[] = [
     ...useConnections(),
+    {
+      id: "github",
+      page: "github",
+      label: "GitHub",
+      done: !!settings.github,
+      detail: settings.github || "Optional · Explore repositories, code, pull requests and checks.",
+    },
     {
       id: "linear",
       page: "linear",
