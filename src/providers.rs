@@ -12,7 +12,7 @@ pub(crate) mod github;
 pub(crate) mod linear;
 pub(crate) mod openrouter;
 pub(crate) mod retry;
-mod sentry;
+pub(crate) mod sentry;
 pub use sentry::sentry_url;
 
 use std::time::{Duration, Instant};

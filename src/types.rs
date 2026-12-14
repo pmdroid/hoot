@@ -131,6 +131,19 @@ pub struct Source {
     pub environment: String,
     pub project_id: String,
 }
+// Numeric project IDs can never collide with this explicit admin-selected scope.
+// Never pass the scope marker to a Sentry API endpoint.
+impl Source {
+    pub const ALL: &'static str = "*";
+    pub fn all_projects() -> Self {
+        Self {
+            org: Self::ALL.into(),
+            project: Self::ALL.into(),
+            project_id: Self::ALL.into(),
+            environment: Self::ALL.into(),
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Issue {
     pub id: String,

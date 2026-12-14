@@ -19,6 +19,7 @@ export const names = {
   datadog: "Datadog",
 };
 export function sourceName(s: Source) {
+  if (s.project === "*") return "All accessible Sentry projects and environments";
   return s.org + " / " + s.project + " · " + s.environment;
 }
 export function Mark({ name, size = 32 }: { name: string; size?: number }) {
@@ -173,7 +174,8 @@ export function Preview() {
   const {
     settings: { sentry, linear, datadog, github },
   } = useDashboard();
-  const scope = sentry ? " in " + sentry.project + " · " + sentry.environment : "";
+  const scope =
+    sentry && sentry.project !== "*" ? " in " + sentry.project + " · " + sentry.environment : "";
   const messages =
     !sentry && github
       ? [

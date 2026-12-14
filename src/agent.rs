@@ -118,7 +118,9 @@ where
     };
     let mut question = input.question.to_owned();
 
-    let has_sentry = scope.as_ref().is_none_or(|s| !s.1.project_id.is_empty());
+    let has_sentry = scope
+        .as_ref()
+        .is_none_or(|s| !s.1.project_id.is_empty() && s.1.project_id != crate::Source::ALL);
     if let Some(minutes) = input.explicit {
         if !has_sentry {
             return Err(Failure::Missing("sentry"));

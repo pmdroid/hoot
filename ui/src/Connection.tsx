@@ -30,6 +30,9 @@ function ConnectionForm({ provider }: Props) {
   const [replace, setReplace] = useState(
     !saved || (provider === "linear" && !!settings.linear_oauth),
   );
+  const [allProjects, setAllProjects] = useState(
+    provider === "sentry" && (!settings.sentry || settings.sentry.project === "*"),
+  );
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
   const [choice, setChoice] = useState("");
   function clearDiscovery() {
@@ -154,9 +157,11 @@ function ConnectionForm({ provider }: Props) {
           ? { model: selected?.id }
           : dd
             ? { target }
-            : discovery
-              ? { ...discovery.scope, [discovery.choose]: choice }
-              : {}),
+            : allProjects
+              ? { target: "all" }
+              : discovery
+                ? { ...discovery.scope, [discovery.choose]: choice }
+                : {}),
       });
       if (signal.aborted) return;
       if ("choose" in result) {
@@ -369,7 +374,28 @@ function ConnectionForm({ provider }: Props) {
               <ModelPicker picker={picker} reload={loadCatalog} />
             ) : (
               <div className="stack">
-                {!proof && !discovery && (
+                <label className="tight">
+                  Sentry access
+                  <select
+                    value={allProjects ? "all" : "one"}
+                    onChange={(e) => {
+                      setAllProjects(e.target.value === "all");
+                      clearDiscovery();
+                      clearNotices();
+                    }}
+                  >
+                    <option value="all">All accessible projects</option>
+                    <option value="one">One project and environment</option>
+                  </select>
+                </label>
+                {allProjects && (
+                  <small>
+                    Hoot can discover all current and future projects and environments accessible to
+                    this token. Use a tool-capable model. Testing checks project visibility. Event
+                    permissions are checked when reading data.
+                  </small>
+                )}
+                {!allProjects && !proof && !discovery && (
                   <small>
                     Test the token to discover accessible Sentry projects and environments. Hoot
                     will ask you to choose only if there are multiple matches.
@@ -527,7 +553,7 @@ function Details({ provider }: Props) {
         ],
         [
           "Shared answers",
-          "Choose a project and environment that everyone in the channel can see.",
+          "Share only projects and environments suitable for everyone in the channel.",
         ],
         [
           "Issue summaries",

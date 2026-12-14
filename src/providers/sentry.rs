@@ -336,6 +336,158 @@ fn symbol(s: &str) -> &str {
     }
 }
 
+fn project_parts(name: &str) -> Result<(&str, &str)> {
+    let (org, project) = name.split_once('/').context("expected org/project")?;
+    directory(Some(org), Some(project))?;
+    Ok((org, project))
+}
+
+fn permitted_project(w: &crate::Workspace, name: &str) -> Result<()> {
+    let (org, project) = project_parts(name)?;
+    ensure!(
+        w.project_id == Source::ALL
+            || (!w.project_id.is_empty() && w.org == org && w.project == project),
+        "outside Sentry scope"
+    );
+    Ok(())
+}
+
+async fn list_projects(
+    provider: &dyn crate::Providers,
+    key: &str,
+    w: &crate::Workspace,
+    d: &crate::tools::SentryProjects,
+) -> Result<Value> {
+    let all = w.project_id == Source::ALL;
+    let orgs = if all {
+        provider.sentry_choices(key, None, None).await?
+    } else {
+        vec![w.org.clone()]
+    };
+    let (start, offset) = match d.after.as_deref() {
+        None => (0, 0),
+        Some(cursor) => {
+            let (a, b) = cursor.split_once(':').context("invalid cursor")?;
+            (a.parse::<usize>()?, b.parse::<usize>()?)
+        }
+    };
+    ensure!(start <= orgs.len() && offset <= 2000, "invalid cursor");
+    let query = d.query.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let mut projects = vec![];
+    let mut next = None;
+    'outer: for (i, org) in orgs.iter().enumerate().skip(start) {
+        if i - start >= 5 {
+            next = Some(format!("{i}:0"));
+            break;
+        }
+        let rows = if all {
+            provider.sentry_choices(key, Some(org), None).await?
+        } else {
+            vec![w.project.clone()]
+        };
+        for (j, project) in rows
+            .iter()
+            .enumerate()
+            .skip(if i == start { offset } else { 0 })
+        {
+            let name = format!("{org}/{project}");
+            if !name.to_ascii_lowercase().contains(&query) {
+                continue;
+            }
+            if projects.len() == 25 {
+                next = Some(format!("{i}:{j}"));
+                break 'outer;
+            }
+            projects.push(name);
+        }
+    }
+    Ok(json!({"projects":projects,"next_cursor":next}))
+}
+
+pub(crate) async fn discovery(
+    provider: &dyn crate::Providers,
+    key: &str,
+    w: &crate::Workspace,
+    action: &crate::tools::Action,
+) -> Result<super::apps::Summary> {
+    ensure!(!w.project_id.is_empty(), "Sentry not shared");
+    let data = match action {
+        crate::tools::Action::SentryProjects(d) => list_projects(provider, key, w, d).await?,
+        crate::tools::Action::SentryEnvironments(d) => {
+            permitted_project(w, &d.project)?;
+            let (org, project) = project_parts(&d.project)?;
+            let environments = if w.project_id == Source::ALL {
+                provider
+                    .sentry_choices(key, Some(org), Some(project))
+                    .await?
+            } else {
+                vec![w.environment.clone()]
+            };
+            json!({"project":d.project,"environments":environments})
+        }
+        _ => anyhow::bail!("not a directory request"),
+    };
+    Ok(super::apps::Summary {
+        data,
+        link: String::new(),
+    })
+}
+
+async fn resolve(
+    client: &Client,
+    key: &str,
+    w: &crate::Workspace,
+    action: &crate::tools::Action,
+) -> Result<Source> {
+    use crate::tools::Action::*;
+    let (name, env) = match action {
+        ProjectIssues(d) => (Some(d.project.as_str()), Some(d.environment.as_str())),
+        Details(d) => (d.project.as_deref(), d.environment.as_deref()),
+        Stack(d) => (d.project.as_deref(), d.environment.as_deref()),
+        Events(d) => (d.project.as_deref(), d.environment.as_deref()),
+        Releases(d) => (d.project.as_deref(), None),
+        _ => anyhow::bail!("unknown Sentry tool"),
+    };
+    if let Some(name) = name {
+        permitted_project(w, name)?;
+    }
+    if w.project_id != Source::ALL {
+        ensure!(
+            env.is_none_or(|e| e == w.environment),
+            "outside approved environment"
+        );
+        return Ok(Source {
+            org: w.org.clone(),
+            project: w.project.clone(),
+            project_id: w.project_id.clone(),
+            environment: w.environment.clone(),
+        });
+    }
+    let (org, project) = project_parts(name.context("select a project")?)?;
+    // Releases are project-wide and do not use an environment query parameter.
+    let environment = if matches!(action, Releases(_)) {
+        "all"
+    } else {
+        env.context("select an environment")?
+    };
+    let mut source = Source {
+        org: org.into(),
+        project: project.into(),
+        environment: environment.into(),
+        project_id: String::new(),
+    };
+    validate(&source)?;
+    let url = format!("{API}/projects/{org}/{project}/");
+    let data = super::retry::read(
+        "sentry.project",
+        client.http.get(url).bearer_auth(key),
+        MAX_BODY,
+    )
+    .await?;
+    source.project_id = project_id(&data, &source)?;
+    Ok(source)
+}
+
 pub(super) async fn query(
     client: &Client,
     key: &str,
@@ -343,12 +495,23 @@ pub(super) async fn query(
     action: &crate::tools::Action,
 ) -> Result<super::apps::Summary> {
     use crate::tools::Action::*;
-    let source = Source {
-        org: w.org.clone(),
-        project: w.project.clone(),
-        environment: w.environment.clone(),
-        project_id: w.project_id.clone(),
-    };
+    let source = resolve(client, key, w, action).await?;
+    let w = &source;
+    if let ProjectIssues(d) = action {
+        let data = client.read_issues(key, &source, d.minutes).await?;
+        let issues: Vec<_> = data
+            .issues
+            .iter()
+            .map(|i| json!({"id":i.id,"category":i.title,"count":i.count}))
+            .collect();
+        return Ok(super::apps::Summary {
+            data: json!({"project":d.project,"environment":d.environment,"from":data.from,"to":data.to,"issues":issues}),
+            link: format!(
+                "https://{}.sentry.io/issues/?project={}&environment={}",
+                source.org, source.project_id, source.environment
+            ),
+        });
+    }
     validate(&source)?;
     ensure!(valid_id(&w.project_id), "project");
     let org = &w.org;

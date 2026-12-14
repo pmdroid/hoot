@@ -1629,3 +1629,61 @@ async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgP
     assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
+    use crate::tools::{Action, SentryEnvironments, SentryProjects};
+    let p = Pilot::new(db).await?;
+    let single = workspace(&p.app).await?;
+    let list = Action::SentryProjects(SentryProjects {
+        query: None,
+        after: None,
+    });
+    let other = Action::SentryEnvironments(SentryEnvironments {
+        project: "northstar/billing".into(),
+    });
+    let visible = providers::sentry::discovery(&*p.providers, "multiple", &single, &list).await?;
+    assert_eq!(visible.data["projects"], json!(["northstar/checkout"]));
+    assert!(
+        providers::sentry::discovery(&*p.providers, "multiple", &single, &other)
+            .await
+            .is_err()
+    );
+    p.configure(json!({"provider":"sentry","key":"multiple","target":"all"}))
+        .await?;
+    assert!(!workspace(&p.app).await?.active);
+    p.activate().await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("sentry_list_projects", json!({}))]),
+        batch(&[(
+            "sentry_list_environments",
+            json!({"project":"northstar/checkout"}),
+        )]),
+        batch(&[(
+            "sentry_project_issues",
+            json!({"project":"northstar/checkout","environment":"production","minutes":30}),
+        )]),
+        smart_reply("Checked checkout"),
+    ]);
+    p.ask(
+        1,
+        "U2",
+        "What Sentry projects are available and is checkout failing?",
+    )
+    .await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    let results = prompts[2]["messages"].to_string();
+    assert!(
+        results.contains("northstar/billing")
+            && results.contains("northstar/checkout")
+            && results.contains("production")
+    );
+    assert!(
+        !prompts[0]["tools"]
+            .to_string()
+            .contains("\"sentry_issues\"")
+    );
+    Ok(())
+}

@@ -192,8 +192,12 @@ test("saving the Sentry project leaves Hoot paused until a verified channel is a
   const key = "synthetic-sentry";
   api.expectPost(
     "settings/test",
-    { provider: "sentry", revision: 2, key },
-    { test_id: "source-proof", expires_in: 300, source },
+    { provider: "sentry", revision: 2, key, target: "all" },
+    {
+      test_id: "source-proof",
+      expires_in: 300,
+      source: { org: "*", project: "*", environment: "*" },
+    },
   );
   api.expectPost("settings/save", { test_id: "source-proof" }, configured);
   api.expectPost("channel", { channel: channel.id }, channel);
@@ -524,6 +528,7 @@ test("Sentry requests only ambiguous choices and clears them on token changes", 
     .click();
   const token = page.getByPlaceholder(/Paste a dedicated/);
   const choice = page.getByRole("combobox", { name: "Environment" });
+  await page.getByLabel("Sentry access").selectOption("one");
   await token.fill(request.key);
   await button(page, /Test connection/).click();
   await expect(choice).toHaveValue("");

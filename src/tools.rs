@@ -60,7 +60,15 @@ args!(Status {
     status: String
 });
 args!(Issue { identifier: String });
+args!(SentryProjects {query:Option<String>,after:Option<String>});
+args!(SentryEnvironments { project: String });
+args!(ProjectIssues {
+    project: String,
+    environment: String,
+    minutes: u32
+});
 args!(Window {
+    project:Option<String>,environment:Option<String>,
     minutes: u32,
     query: String
 });
@@ -72,12 +80,13 @@ args!(Metric {
     metric: String,
     aggregation: String
 });
-args!(Detail { issue_id: String });
+args!(Detail { issue_id: String,project:Option<String>,environment:Option<String> });
 args!(Stack {
+    project:Option<String>,environment:Option<String>,
     issue_id: String,
     event_id: String
 });
-args!(Period { minutes: u32 });
+args!(Period { minutes: u32,project:Option<String> });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {
@@ -111,6 +120,9 @@ pub enum Action {
     Logs(Telemetry),
     Metrics(Metric),
     Traces(Telemetry),
+    SentryProjects(SentryProjects),
+    SentryEnvironments(SentryEnvironments),
+    ProjectIssues(ProjectIssues),
     Details(Detail),
     Stack(Stack),
     Events(Window),
@@ -141,7 +153,13 @@ impl Action {
             | Self::GhIssues(_)
             | Self::GhIssue(_) => "github",
             Self::Monitors(_) | Self::Logs(_) | Self::Metrics(_) | Self::Traces(_) => "datadog",
-            Self::Details(_) | Self::Stack(_) | Self::Events(_) | Self::Releases(_) => "sentry",
+            Self::SentryProjects(_)
+            | Self::SentryEnvironments(_)
+            | Self::ProjectIssues(_)
+            | Self::Details(_)
+            | Self::Stack(_)
+            | Self::Events(_)
+            | Self::Releases(_) => "sentry",
             Self::SlackSearch(_)
             | Self::SlackHistory(_)
             | Self::Behavior(_)
@@ -243,6 +261,14 @@ impl Action {
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"._".contains(&c))
                     && matches!(a.aggregation.as_str(), "avg" | "sum" | "max" | "min")
+            }
+            Self::SentryProjects(a) => {
+                a.query.as_deref().is_none_or(|s| text(s, 130))
+                    && a.after.as_deref().is_none_or(|s| text(s, 32))
+            }
+            Self::SentryEnvironments(a) => text(&a.project, 130),
+            Self::ProjectIssues(a) => {
+                text(&a.project, 130) && text(&a.environment, 64) && (1..=60).contains(&a.minutes)
             }
             Self::Details(a) => id(&a.issue_id),
             Self::Stack(a) => {

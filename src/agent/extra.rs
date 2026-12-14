@@ -98,6 +98,7 @@ fn enabled(w: &Workspace, gate: &str) -> bool {
         "writer" => w.linear_writes && !w.linear_scope.is_empty(),
         "datadog" => !w.datadog_site.is_empty(),
         "sentry" => !w.project_id.is_empty(),
+        "sentry_all" => w.project_id == crate::Source::ALL,
         _ => false,
     }
 }
@@ -132,6 +133,9 @@ tools! {
     "datadog_search_logs",Logs,Telemetry,datadog,"Find log metadata by simple search words (empty for all), 1 to 1440 minutes.";
     "datadog_query_metrics",Metrics,Metric,datadog,"Get metric summaries. Optional service and environment tags. Use a metric name, avg/sum/min/max and 1 to 1440 minutes.";
     "datadog_traces",Traces,Telemetry,datadog,"Search indexed APM spans by simple search words or trace ID, 1 to 1440 minutes. Empty query for recent spans.";
+    "sentry_list_projects",SentryProjects,SentryProjects,sentry,"List visible Sentry projects as org/project. Optional query filters by name. Continue using next_cursor as after. Report partial results.";
+    "sentry_list_environments",SentryEnvironments,SentryEnvironments,sentry,"List available Sentry environments for one discovered org/project.";
+    "sentry_project_issues",ProjectIssues,ProjectIssues,sentry_all,"Read up to five issue summaries from a discovered Sentry org/project and exact environment, over 1 to 60 minutes.";
     "sentry_issue_details",Details,Detail,sentry,"Read status, severity and occurrence metadata for a numeric Sentry issue ID.";
     "sentry_stack_trace",Stack,Stack,sentry,"Read sanitized stack frames for a numeric issue ID and a 32-hex event ID from sentry_search_events.";
     "sentry_search_events",Events,Window,sentry,"Search error events by simple words or empty string for all, 1 to 1440 minutes. Returns event and issue IDs.";
