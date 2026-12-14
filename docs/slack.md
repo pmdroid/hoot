@@ -2,7 +2,7 @@
 
 Hoot uses one internal Slack app in one workspace. Socket Mode receives messages. Sign in with Slack authenticates dashboard operators. You need permission to install an app and an active **Slack workspace owner or admin** to claim Hoot.
 
-Choose one public, internal channel where everyone who can read the history may see the connected apps’ summaries. Hoot sends accepted questions, recent context from that thread and selected summaries to the configured OpenRouter model. Keep secrets out of the channel.
+Choose public, internal channels where everyone who can read the history may see the connected apps’ summaries. Hoot sends accepted questions, recent context from that thread and selected summaries to the configured OpenRouter model. Keep secrets out of the channel.
 
 ## 1. Prepare HTTPS
 
@@ -19,7 +19,7 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 2. Under **OAuth & Permissions → Redirect URLs**, add `https://hoot.example.com/auth/slack/callback` and select **Save URLs**. Hoot requests `openid profile` separately during [Sign in with Slack](https://docs.slack.dev/authentication/sign-in-with-slack/). Leave user token scopes empty.
 3. Enable [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/). Generate an app-level token with only `connections:write` when prompted or under **Basic Information → App-Level Tokens**. Save the token directly in your secret manager.
 4. Under **OAuth & Permissions → Bot Token Scopes**, add the six required scopes below. Include the optional file scope for mockups.
-5. Enable **Interactivity & Shortcuts → Interactivity** for proposal buttons. With Socket Mode enabled, interactions arrive over the same connection without a public request URL. Under **Event Subscriptions**, enable events. Under **Subscribe to bot events**, add [`app_mention`](https://docs.slack.dev/reference/events/app_mention/) and [`message.channels`](https://docs.slack.dev/reference/events/message.channels/). Save changes.
+5. Enable **Interactivity & Shortcuts → Interactivity** for proposal buttons. With Socket Mode enabled, interactions arrive over the same connection without a public request URL. Under **Event Subscriptions**, enable events. Under **Subscribe to bot events**, add [`app_mention`](https://docs.slack.dev/reference/events/app_mention/), [`message.channels`](https://docs.slack.dev/reference/events/message.channels/), `member_joined_channel` and `member_left_channel`. Save changes. Update existing apps too.
 6. Under **OAuth & Permissions**, select **Install to Workspace**, complete any approval step and authorize. Reinstall after changing scopes.
 7. In the chosen Slack channel, run `/invite @Hoot` or use **Channel details → Integrations → Add apps**. Limit the invitation to this channel. Slack can send public-channel message events from every channel the bot joins.
 
@@ -66,11 +66,14 @@ printf 'Authorization: Bearer %s\n' "$SLACK_BOT_TOKEN" |
 
 ## 4. Claim ownership and activate
 
-1. Run `hoot check` with the runtime environment. On a fresh or paused installation it checks the bot identity and opens a short-lived Socket Mode connection to verify the app ID. An active installation skips the socket probe to avoid competing for events.
+1. Run `hoot check` with the runtime environment. On a fresh installation it checks the bot identity and opens a short-lived Socket Mode connection to verify the app ID. An existing installation skips the socket probe to avoid competing for events.
 2. Start one instance with `hoot serve`. Hoot starts paused on first setup.
 3. Open your HTTPS dashboard, select **Sign in with Slack** in the installed workspace and choose **Claim ownership**. The first eligible person to confirm becomes Hoot owner. Signing in alone leaves the claim open.
 4. Under **Apps**, test and save [OpenRouter](openrouter.md) and at least one of [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Choose data appropriate for the entire channel.
-5. Under **Apps → Review activation**, select the channel or enter its ID from Slack channel details and select **Verify channel**. Review the audience and source, then select **Activate Hoot**.
+5. Invite Hoot to a public internal channel. Hoot posts a setup link addressed to Hoot admins. The link preselects the channel after Slack sign-in. It grants no permissions. If the message is missing, open **Activation** and use **Add channel** or enter the channel ID. Hoot verifies Slack membership again.
+6. Review the audience, select sources and choose **Activate Hoot**. Repeat for additional channels. Each channel starts in Mentions mode and gets its own thread context, proposals and source approvals. The model and service accounts are workspace-wide. New connections await approval in each active channel.
+
+Choose **Pause this channel** to stop one channel. Removing Hoot also pauses it when Slack delivers the leave event. Reinviting Hoot requires fresh approval after a pause. **Pause Hoot** blocks answers across all channels. Socket Mode stays connected for setup notices. Hoot attempts each invitation notice once to avoid duplicate posts. It discards unsent notices after one hour and keeps event IDs for seven days.
 
 To add a dashboard admin, the Hoot owner copies the member ID from the person’s Slack profile, enters it under **Admins**, selects **Look up member** and confirms **Add admin**. Channel participants need no dashboard login. Before the owner leaves, transfer ownership to an existing Hoot admin within five minutes of signing in. Both sessions are revoked and the previous owner becomes an admin. Reinstalling preserves ownership.
 
@@ -96,6 +99,10 @@ For a planned rotation, pause Hoot and stop the old instance. Replace the affect
 
 Hoot does not refresh Slack tokens automatically. If you enable [Slack token rotation](https://docs.slack.dev/authentication/using-token-rotation/), arrange external refresh and redeployment before the 12-hour access token expires.
 
+## Reading answers
+
+Hoot formats short headings, bold and italic text, lists, inline code and fenced code for Slack. Supported GitHub, Linear, Sentry and Datadog links appear as labeled sources below the answer. Approval previews keep the exact text of the proposed action.
+
 ## Work in a shared channel
 
 - Ask `@Hoot search this channel for checkout` or `@Hoot summarize recent channel messages`. The bot reads one recent history page with up to 100 top-level messages in the configured channel. It returns up to ten matching human posts of 400 characters each to OpenRouter. It skips edits and bot posts. This search can surface posts outside the current thread. No user search token is required.
@@ -104,7 +111,7 @@ Hoot does not refresh Slack tokens automatically. If you enable [Slack token rot
 - With a tool-capable model, ask in your own words. For example, `@Hoot read all messages in this channel` requests **Smart** mode. Hoot uses the response_behavior tool for ongoing participation and separate Slack tools for one-time history requests. A Hoot admin must request and confirm the change in the same thread. Text-only models support the fixed fallback `@Hoot follow this channel`. Once enabled, eligible human posts and replies in the approved channel go to the selected OpenRouter model even without a mention. Hoot decides whether it can help before reacting or running tools. Ambiguous decisions and triage failures stay silent. Direct mentions bypass this decision. Quiet threads still require a mention.
 - Any eligible member can say `stop reading this channel` as a standalone request. Hoot switches to **Mentions** without confirmation when the tool matches this direct request and cancels pending unmentioned replies. It skips ordinary posts before queueing or inference. Slack still sends events to the bot. Explicitly requested issue watches continue, and a mention can still request a channel history lookup.
 - With a tool-capable model, ask `@Hoot only answer when tagged` to propose mentions only. An admin can ask `@Hoot keep an eye on this channel and jump in when useful`, `@Hoot respond to every message in this channel` (**All**) or `@Hoot switch back to thread follow-ups` (**Threads**, 30 minutes after each accepted question). Confirm the proposal in the same thread within ten minutes. Smart and All can increase costs. Review the mode before activation.
-- Ask `@Hoot which apps are connected?` to check status. Hoot admins can ask to test an existing connection, get setup instructions or disconnect a data source. Confirming disconnection deletes the credential and immediately pauses Hoot, including its confirmation reply. Review the dashboard and reactivate. Always enter or rotate keys through Apps. Never paste them in Slack.
+- Ask `@Hoot which apps are connected?` to check status. Hoot admins can ask to test an existing connection, get setup instructions or disconnect a data source. Confirming disconnection deletes the credential and immediately pauses Hoot, including its confirmation reply. Review the dashboard and reactivate. Manage GitHub App keys on the server and other service credentials in Apps. Never paste them in Slack.
 
 ## Share an HTML mockup
 

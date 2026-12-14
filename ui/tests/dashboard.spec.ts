@@ -485,14 +485,6 @@ test("GitHub App OAuth leaves a new installation pending channel review", async 
     .filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) });
   await card.getByRole("button", { name: "Connect" }).click();
   await page.getByLabel("Organization or user login").fill("acme");
-  await page.getByLabel("Authentication").selectOption("oauth");
-  await expect(button(page, /^Connect with GitHub$/)).toBeDisabled();
-  await page.getByLabel("GitHub App slug").fill("my-hoot");
-  await expect(page.getByRole("link", { name: /Install or configure/ })).toHaveAttribute(
-    "href",
-    "https://github.com/apps/my-hoot/installations/new",
-  );
-  await page.getByLabel(/app is installed/).check();
   await button(page, /^Connect with GitHub$/).click();
   await expect(card).toContainText("acme");
   await expect(card).toContainText("Not shared");
@@ -545,36 +537,68 @@ test("Sentry requests only ambiguous choices and clears them on token changes", 
 });
 
 test("GitHub App uses the installation without user OAuth credentials", async ({ page, api }) => {
-  api.settings = { ...live, github_app_slug: "hoot-team" };
+  api.settings = { ...live, github_app_owner: "acme" };
   api.expectPost(
-    "settings/test",
-    { provider: "github", revision: 4, target: "acme", app_id: "123", key: "synthetic-key" },
-    { test_id: "app-proof" },
+    "github/authorize",
+    { revision: 4 },
+    { url: "https://github.com/apps/hoot-team/installations/new?state=fake" },
   );
-  api.expectPost(
-    "settings/save",
-    { test_id: "app-proof" },
-    { ...live, github: "acme", pending_sources: ["github"], revision: 5 },
-  );
+  await page.route("https://github.com/apps/hoot-team/installations/new**", async (route) => {
+    api.settings = { ...live, github: "acme", pending_sources: ["github"], revision: 5 };
+    await route.fulfill({
+      status: 303,
+      headers: { location: "https://hoot.local/?github=connected" },
+    });
+  });
   await page.goto("/");
   await button(page, /^Apps$/).click();
   const card = page
     .locator("section.panel")
     .filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) });
   await card.getByRole("button", { name: "Connect" }).click();
-  await expect(page.getByRole("link", { name: /Install or configure/ })).toHaveAttribute(
-    "href",
-    "https://github.com/apps/hoot-team/installations/new",
-  );
-  await page.getByLabel(/app is installed/).check();
-  await page.getByLabel("Organization or user login").fill("acme");
-  await page.getByLabel("App ID", { exact: true }).fill("123");
-  await page.getByLabel(/private key/).setInputFiles({
-    name: "test.pem",
-    mimeType: "application/x-pem-file",
-    buffer: Buffer.from("synthetic-key"),
-  });
-  await button(page, /Verify and save GitHub App/).click();
+  await expect(page.locator("input")).toHaveCount(0);
+  await button(page, /Log in with GitHub/).click();
   await expect(card).toContainText("acme");
   await expect(card).toContainText("Not shared");
+});
+
+test("an invitation preselects a second channel for explicit source approval", async ({
+  page,
+  api,
+}) => {
+  const ops = { id: "C456", name: "ops" };
+  const first = { ...channel, active: true, reply_mode: "smart", pending_sources: [] };
+  api.settings = { ...live, linear: "All accessible projects", channels: [first] };
+  api.expectPost("channel", { channel: ops.id }, ops);
+  api.expectPost(
+    "settings/activate",
+    { channel: ops.id, revision: 4, sources: ["sentry"] },
+    {
+      ...api.settings,
+      channel: ops.id,
+      revision: 5,
+      channels: [
+        first,
+        { ...ops, active: true, reply_mode: "mentions", pending_sources: ["linear"] },
+      ],
+    },
+  );
+  await page.goto("/?setup_channel=C456");
+  await expect(page.getByText("#ops · C456")).toBeVisible();
+  await expect(page.getByText("C123 · smart")).toBeVisible();
+  await page.getByRole("checkbox", { name: "Linear" }).uncheck();
+  await button(page, /Activate Hoot →/).click();
+  await expect(page.getByText("2 active · 2 configured")).toBeVisible();
+});
+
+test("a setup link survives Slack login and still waits for activation", async ({ page, api }) => {
+  api.role = "anonymous";
+  api.settings = configured;
+  await page.goto("/?setup_channel=C123");
+  await page.getByRole("link", { name: "Sign in with Slack" }).click();
+  api.expectPost("claim", null, null);
+  api.expectPost("channel", { channel: channel.id }, channel);
+  await button(page, /Claim ownership/).click();
+  await expect(page.getByText("#engineering · C123")).toBeVisible();
+  await expect(button(page, /Activate Hoot →/)).toBeEnabled();
 });

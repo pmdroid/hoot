@@ -39,7 +39,7 @@ function useConnections(): ConnectionInfo[] {
 }
 export function Overview() {
   const {
-    settings: { channel, active, github, linear, datadog, sentry },
+    settings: { channels, channel, active, github, linear, datadog, sentry },
     navigate,
     busy,
   } = useDashboard();
@@ -59,7 +59,9 @@ export function Overview() {
       id: "owl",
       label: active ? "Team replies" : "Review and activate",
       page: "activation" as const,
-      detail: channel || "Choose an internal public channel.",
+      detail: channels?.length
+        ? channels.filter((c) => c.active).length + " active · " + channels.length + " configured"
+        : channel || "Choose an internal public channel.",
       done: active,
     },
   ];
@@ -141,9 +143,12 @@ export function Apps() {
             <p>{item.detail}</p>
             {settings.active &&
               item.id !== "slack" &&
-              settings.pending_sources?.includes(item.id) && (
+              (settings.channels?.some(
+                (c) => c.active && c.pending_sources.includes(item.id as Provider),
+              ) ??
+                settings.pending_sources?.includes(item.id)) && (
                 <>
-                  <small>Connected · Not shared with your channel</small>
+                  <small>Connected · Not shared with every channel</small>
                   <button
                     className="button primary"
                     disabled={busy}

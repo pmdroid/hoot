@@ -160,6 +160,7 @@ pub struct Evidence {
 }
 #[async_trait::async_trait]
 pub trait Slack: Send + Sync {
+    async fn invite(&self, channel: &str, url: &str) -> anyhow::Result<()>;
     async fn recent(&self, channel: &str, query: &str) -> anyhow::Result<serde_json::Value>;
     async fn upload(&self, j: &Job, name: &str, data: Vec<u8>) -> anyhow::Result<()>;
     async fn verify(&self) -> anyhow::Result<()>;

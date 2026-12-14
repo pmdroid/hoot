@@ -13,9 +13,14 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
     }
 
     let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT 1 FROM workspace WHERE team_id=$1 AND generation=$2 FOR SHARE")
+        .bind(&event.team_id)
+        .bind(app.config.generation)
+        .execute(&mut *tx)
+        .await?;
     let ws = sqlx::query_as::<_, Workspace>(
-        "SELECT * FROM workspace WHERE team_id = $1 AND generation = $2
-         AND active AND channel = $3 FOR SHARE",
+        "SELECT * FROM channel_workspace WHERE team_id = $1 AND generation = $2
+         AND active AND channel = $3",
     )
     .bind(&event.team_id)
     .bind(app.config.generation)
@@ -123,7 +128,7 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
     let job: Option<Job> = sqlx::query_as(
         "WITH candidate AS (
             SELECT r.id FROM queue_runs r
-            JOIN workspace w USING (team_id, generation, channel, scope_revision)
+            JOIN channel_workspace w USING (team_id, generation, channel, scope_revision)
             WHERE w.active AND r.team_id=$1 AND r.generation=$2
               AND r.stage IN ('read','send','reconcile') AND r.attempts < 5
               AND r.ready_at <= now() AND r.expires_at > now()
@@ -164,7 +169,7 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
 async fn admit_speaker(app: &App, job: &Job) -> Result<bool> {
     let result = sqlx::query(
         "WITH accepted AS (
-             UPDATE queue_runs r SET admitted=true FROM queue_threads t, workspace w
+             UPDATE queue_runs r SET admitted=true FROM queue_threads t, channel_workspace w
              WHERE r.id=$1 AND r.token=$2 AND r.stage='read'
              AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
              AND (t.team_id,t.generation,t.channel,t.root,t.scope_revision)
@@ -191,7 +196,7 @@ async fn admit_speaker(app: &App, job: &Job) -> Result<bool> {
 /// current settings. A lease can expire while an earlier call is in flight.
 pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
     Ok(sqlx::query_as::<_, Workspace>(
-        "SELECT w.* FROM workspace w
+        "SELECT w.* FROM channel_workspace w
          JOIN queue_runs r USING (team_id, generation, channel, scope_revision)
          WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3 AND r.token=$4
             AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
@@ -211,7 +216,7 @@ pub async fn history(app: &App, job: &Job) -> Result<Vec<Turn>> {
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT prior.actor, prior.text, prior.answer
          FROM queue_runs current_run
-         JOIN workspace w USING (team_id, generation, channel, scope_revision)
+         JOIN channel_workspace w USING (team_id, generation, channel, scope_revision)
          JOIN queue_runs prior USING (team_id, generation, channel, scope_revision, root)
          WHERE w.active AND current_run.id=$1 AND current_run.token=$2
             AND current_run.lease_until > now() AND current_run.expires_at > now()
@@ -239,7 +244,7 @@ pub async fn complete(app: &App, job: &Job, answer: &str) -> Result<()> {
     let updated = sqlx::query(
         "UPDATE queue_runs r SET stage='send', answer=$3, token=NULL, lease_until=NULL,
             attempts=0, ready_at=now()
-         FROM workspace w WHERE r.id=$1 AND r.token=$2 AND r.stage='read'
+         FROM channel_workspace w WHERE r.id=$1 AND r.token=$2 AND r.stage='read'
             AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
             AND w.active AND w.team_id=r.team_id AND w.generation=r.generation
             AND w.channel=r.channel AND w.scope_revision=r.scope_revision",
@@ -258,7 +263,7 @@ pub async fn complete(app: &App, job: &Job, answer: &str) -> Result<()> {
 pub async fn mark_sending(app: &App, job: &Job) -> Result<bool> {
     let updated = sqlx::query(
         "UPDATE queue_runs r SET stage='reconcile'
-         FROM workspace w WHERE r.id=$1 AND r.token=$2 AND r.stage='send'
+         FROM channel_workspace w WHERE r.id=$1 AND r.token=$2 AND r.stage='send'
             AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
             AND w.active AND w.team_id=r.team_id AND w.generation=r.generation
             AND w.channel=r.channel AND w.scope_revision=r.scope_revision",
@@ -405,7 +410,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
     // Enqueue each due watch under a row lock, without holding it while calling Linear.
     sqlx::query("WITH due AS (
       UPDATE queue_runs SET next_poll=now()+interval '5 minutes'
-      WHERE id IN (SELECT r.id FROM queue_runs r JOIN workspace w USING(team_id,generation,channel,scope_revision)
+      WHERE id IN (SELECT r.id FROM queue_runs r JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
        WHERE w.active AND r.team_id=$1 AND r.generation=$2 AND r.stage='sent' AND r.next_poll<=now() AND r.expires_at>now()
        ORDER BY next_poll LIMIT 10 FOR UPDATE OF r SKIP LOCKED) RETURNING *)
       INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,actor,ts,text,cutoff,model_revision,model,tools,org,project,project_id,environment,mention,admitted,watch_parent)
@@ -418,6 +423,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
             SELECT FROM queue_runs r WHERE r.team_id=t.team_id AND r.generation=t.generation
               AND r.channel=t.channel AND r.root=t.root AND r.scope_revision=t.scope_revision
          )",
+        "DELETE FROM channel_invitations WHERE team_id=$1 AND created_at < now() - interval '7 days'",
         "DELETE FROM queue_inbox WHERE team_id=$1 AND received_at < now() - interval '7 days'",
     ] {
         sqlx::query(stmt).bind(&app.config.team_id).execute(&app.db).await?;
@@ -438,6 +444,7 @@ mod tests {
         )
         .execute(&app.db)
         .await?;
+        crate::fixtures::activate_channel(&app).await;
         Ok(app)
     }
 
@@ -611,6 +618,7 @@ mod tests {
         sqlx::query("UPDATE workspace SET active=true")
             .execute(&app.db)
             .await?;
+        crate::fixtures::activate_channel(&app).await;
         make_due(&app, pending.id).await?;
         assert!(claim(&app).await?.is_none());
         assert!(!admit(&app, &event("U2", "5.0", "1.0")).await?);

@@ -126,10 +126,13 @@ fn reply_mentions_only_the_requester_and_does_not_broadcast() {
     assert_eq!(body["thread_ts"], ROOT);
     assert_eq!(body["reply_broadcast"], false);
     assert_eq!(body["blocks"][0]["text"]["text"], "<@U2>");
-    assert_eq!(body["blocks"][2]["text"]["text"], "<!channel> <@U3>");
+    assert_eq!(
+        body["blocks"][2]["text"]["text"],
+        "&lt;!channel&gt; &lt;@U3&gt;"
+    );
     assert_eq!(body["blocks"][1]["expand"], true);
     assert_eq!(body["blocks"][2]["expand"], true);
-    assert_eq!(body["blocks"][2]["text"]["type"], "plain_text");
+    assert_eq!(body["blocks"][2]["text"]["type"], "mrkdwn");
     assert!(reply(Uuid::new_v4(), "U2><!channel", "C1", ROOT, "x", &source()).is_none());
 }
 
@@ -302,6 +305,7 @@ async fn socket_ack_follows_commit_and_replayed_edit_creates_no_work(
     let app = fixtures::app(db).await;
     sqlx::query("UPDATE workspace SET active=true,channel='C1',org='tester',project='api',project_id='42',environment='prod',model='test/model'")
         .execute(&app.db).await?;
+    fixtures::activate_channel(&app).await;
     let (client, server) = tokio::io::duplex(16384);
     let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
     let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
@@ -485,4 +489,37 @@ fn proposal_buttons_use_the_stored_action_and_id() {
     assert_eq!(actions["elements"][0]["value"], id.to_string());
     assert_eq!(actions["elements"][1]["action_id"], "hoot_cancel");
     assert!(!actions.to_string().contains("untrusted"));
+}
+
+#[test]
+fn markdown_investigation_and_verified_github_footer() {
+    let text = "**PR #10** merged on Nov 26.\n\n## What changed\n\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n- Fixes PAS-2535\nhttps://github.com/pmdroid/rulecheck\nhttps://github.com/pmdroid/rulecheck/pull/10";
+    let body = reply(Uuid::new_v4(), "U2", "C1", ROOT, text, &source()).unwrap();
+    let section = &body["blocks"][1]["text"];
+    assert_eq!(section["verbatim"], true);
+    assert_eq!(
+        section["text"],
+        "*PR #10* merged on Nov 26.\n\n*What changed*\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n• Fixes PAS-2535"
+    );
+    let links = &body["blocks"][2]["elements"];
+    assert_eq!(
+        links[0]["text"],
+        "<https://github.com/pmdroid/rulecheck|pmdroid/rulecheck>"
+    );
+    assert_eq!(
+        links[1]["text"],
+        "<https://github.com/pmdroid/rulecheck/pull/10|pmdroid/rulecheck PR #10>"
+    );
+    assert!(markdown::citation("https://github.com/org/repo|fake>").is_none());
+    assert!(markdown::citation("https://app.datadoghq.com/logs").is_some());
+    assert!(markdown::citation("https://app.datadoghq.com.example.org/logs").is_none());
+    assert!(markdown::citation("https://linear.app/acme/issue/PAS-2535").is_some());
+    let unsafe_text = markdown::sections("[click](https://example.org) &#60;!here&#62; <@U1> &");
+    assert_eq!(unsafe_text, ["click &lt;!here&gt; &lt;@U1&gt; &amp;"]);
+    let code = markdown::sections(&format!("```rs\n{}\n```", "🦉".repeat(8000)));
+    assert!(
+        code.iter()
+            .all(|s| s.chars().count() <= 3000 && s.starts_with("```") && s.ends_with("```"))
+    );
+    assert_eq!(code.concat().matches('🦉').count(), 8000);
 }

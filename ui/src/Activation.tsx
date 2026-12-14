@@ -19,13 +19,61 @@ function ConnectionSummary({ provider, value }: { provider: Provider; value: str
 }
 
 export function Activation() {
+  const { settings, busy } = useDashboard();
+  const channels = settings.channels ?? [];
+  const [id, setId] = useState(
+    () => sessionStorage.getItem("hoot-channel") ?? settings.channel ?? "",
+  );
+  useEffect(() => {
+    sessionStorage.removeItem("hoot-channel");
+  }, []);
+  return (
+    <div className="stack">
+      {(channels.length > 0 || id) && (
+        <section className="panel pad stack">
+          <div className="between">
+            <h2>Slack channels</h2>
+            <button className="button" disabled={busy} onClick={() => setId("")}>
+              Add channel
+            </button>
+          </div>
+          {channels.map((c) => (
+            <div className="row selection" key={c.id}>
+              <div className="grow tight">
+                <strong>#{c.name}</strong>
+                <small>
+                  {c.id} · {c.active ? c.reply_mode : "Paused"}
+                  {c.active && c.pending_sources.length
+                    ? " · " + c.pending_sources.length + " unshared"
+                    : ""}
+                </small>
+              </div>
+              <button className="link" disabled={busy || id === c.id} onClick={() => setId(c.id)}>
+                {id === c.id ? "Selected" : "Review"}
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
+      <ChannelEditor key={id} channel={id} />
+    </div>
+  );
+}
+
+function ChannelEditor({ channel }: { channel: string }) {
   const { settings, request, signal, write, navigate, pause, busy } = useDashboard();
-  const { active, channel, revision, sentry, openrouter } = settings;
+  const { revision, sentry, openrouter } = settings;
+  const [verified, setVerified] = useState<Channel | null>(null);
+  const selected = settings.channels?.find((c) => c.id === (verified?.id ?? channel));
+  const active = selected?.active ?? (settings.active && channel === settings.channel);
+  const sources = (["sentry", "linear", "github", "datadog"] as const).filter((p) => settings[p]);
+  const [excluded, setExcluded] = useState<Provider[]>(selected?.pending_sources ?? []);
   const [channels, setChannels] = useState<Channel[]>([]);
   const [choice, setChoice] = useState("");
   const [channelId, setChannelId] = useState(channel || "");
-  const [verified, setVerified] = useState<Channel | null>(null);
-  const responseMode = verified && verified.id !== channel ? "mentions" : settings.reply_mode;
+  const responseMode =
+    selected?.reply_mode ??
+    (channel && channel === settings.channel ? settings.reply_mode : "mentions");
   const [loading, setLoading] = useState(true);
   const [verifying, setVerifying] = useState(false);
   const [activating, setActivating] = useState(false);
@@ -36,13 +84,17 @@ export function Activation() {
     let current = true;
     async function loadChannels() {
       try {
-        if (active) {
+        if (channel) {
           const item = await request<Channel>("channel", { channel });
           if (current) setVerified(item);
         } else {
           const data = await request<{ channels: Channel[] }>("channels");
           if (!current) return;
-          setChannels(data.channels);
+          setChannels(
+            data.channels.filter(
+              (item) => !settings.channels?.some((c) => c.active && c.id === item.id),
+            ),
+          );
           const present = data.channels.some((item) => item.id === channel);
           setChoice(!channel ? "choose" : present ? channel : "");
         }
@@ -56,7 +108,7 @@ export function Activation() {
     return () => {
       current = false;
     };
-  }, [request, signal, active, channel]);
+  }, [request, signal, settings.channels, channel]);
 
   function change(id: string) {
     setChannelId(id);
@@ -69,7 +121,10 @@ export function Activation() {
     setError(undefined);
     try {
       const item = await request<Channel>("channel", { channel: id });
-      if (!signal.aborted) setVerified(item);
+      if (!signal.aborted) {
+        setVerified(item);
+        setExcluded(settings.channels?.find((c) => c.id === item.id)?.pending_sources ?? []);
+      }
     } catch (reason) {
       if (!signal.aborted) setError(reason);
     } finally {
@@ -98,6 +153,10 @@ export function Activation() {
           revision,
           channel: verified.id,
           add_source: addSource,
+          sources:
+            !addSource && excluded.length
+              ? sources.filter((p) => !excluded.includes(p))
+              : undefined,
         }),
       );
       if (!signal.aborted) {
@@ -112,10 +171,21 @@ export function Activation() {
     }
   }
 
+  async function pauseChannel() {
+    try {
+      const data = await write(() =>
+        request<Settings>("settings/pause-channel", { channel: verified?.id ?? channel, revision }),
+      );
+      navigate("home", "Hoot paused in " + (verified?.id ?? channel) + ".", data);
+    } catch (reason) {
+      if (!signal.aborted) setError(reason);
+    }
+  }
+
   const manual = !channels.length || !choice;
-  const pending = active ? (settings.pending_sources ?? []) : [];
+  const pending = active ? (selected?.pending_sources ?? settings.pending_sources ?? []) : [];
   const hasSource = settings.github || sentry || settings.linear || settings.datadog;
-  const ready = hasSource && openrouter;
+  const ready = sources.some((p) => !excluded.includes(p)) && openrouter;
   return (
     <div className="grid">
       <section className="panel pad stack">
@@ -126,7 +196,7 @@ export function Activation() {
         {active ? (
           <div className="tight">
             <strong>{verified ? "#" + verified.name : "Internal public channel"}</strong>
-            <code>{channel}</code>
+            <code>{verified?.id ?? channel}</code>
           </div>
         ) : (
           <small>Invite @Hoot to an internal public Slack channel first.</small>
@@ -139,12 +209,12 @@ export function Activation() {
               ? active
                 ? "Checking the current channel…"
                 : "Loading internal channels…"
-              : !active && !channels.length
+              : !channel && !channels.length
                 ? "No channels found. Invite @Hoot in Slack and enter the channel ID."
                 : ""
           }
         />
-        {!active && !loading && (
+        {!active && !loading && (!channel || !verified) && (
           <form className="stack" autoComplete="off" onSubmit={submit}>
             <fieldset className="stack" disabled={busy || verifying}>
               {!!channels.length && (
@@ -205,7 +275,7 @@ export function Activation() {
           <p>
             Answers stay in the shared Slack thread. Everyone who can read the channel history,
             including future members, can see answers from shared apps.{" "}
-            {!active && "Activating shares every source listed below."}
+            {!active && "Choose which sources to share below."}
           </p>
         </div>
         {responseMode && <small>Channel response mode · {responseMode}</small>}
@@ -222,7 +292,27 @@ export function Activation() {
             audience can say “stop reading this channel” to switch to mentions only.
           </p>
         )}
-        {settings.linear_writes && !pending.includes("linear") && (
+        {!active && sources.length > 0 && (
+          <fieldset className="stack" disabled={busy}>
+            <legend>Share with this channel</legend>
+            {sources.map((p) => (
+              <label key={p} className="row">
+                <input
+                  type="checkbox"
+                  style={{ width: "auto" }}
+                  checked={!excluded.includes(p)}
+                  onChange={(e) =>
+                    setExcluded(
+                      e.target.checked ? excluded.filter((x) => x !== p) : [...excluded, p],
+                    )
+                  }
+                />{" "}
+                {names[p]}
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {settings.linear_writes && !(active ? pending : excluded).includes("linear") && (
           <strong>Any eligible participant can confirm Linear writes in this channel.</strong>
         )}
         {sentry && !pending.includes("sentry") && (
@@ -281,8 +371,10 @@ export function Activation() {
           </div>
         ))}
         {active ? (
-          <small>Pause Hoot before changing the channel. Pausing also stops queued replies.</small>
-        ) : !ready ? (
+          <button className="button pause" disabled={busy} onClick={pauseChannel}>
+            Pause this channel
+          </button>
+        ) : !hasSource || !openrouter ? (
           <small>Connect OpenRouter and at least one data source before activating.</small>
         ) : null}
         <Notice

@@ -22,6 +22,11 @@ use crate::{App, Event, queue};
 
 pub(super) enum Incoming {
     Human(Event),
+    Membership {
+        channel: String,
+        event_id: String,
+        joined: bool,
+    },
     Echo {
         channel: String,
         root: String,
@@ -42,6 +47,24 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
     let kind = event["type"].as_str()?;
     let actor = event["user"].as_str()?;
     let channel = event["channel"].as_str()?;
+    if matches!(kind, "member_joined_channel" | "member_left_channel") {
+        let event_id = payload["event_id"].as_str()?;
+        if actor != bot
+            || !valid_id(channel, "C")
+            || event["channel_type"] != "C"
+            || event.get("team").is_some_and(|t| t != team)
+            || event_id.is_empty()
+            || event_id.len() > 128
+            || !event_id.bytes().all(|c| c.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        return Some(Incoming::Membership {
+            channel: channel.into(),
+            event_id: event_id.into(),
+            joined: kind == "member_joined_channel",
+        });
+    }
     let ts = event["ts"].as_str()?;
     let root = match event.get("thread_ts") {
         Some(thread) => thread.as_str()?,
@@ -163,7 +186,7 @@ async fn button(app: &App, p: &Value) -> Result<()> {
         return Ok(());
     }
     let root:Option<String>=sqlx::query_scalar(
-        "SELECT r.root FROM queue_runs r JOIN workspace w USING(team_id,generation,channel,scope_revision)
+        "SELECT r.root FROM queue_runs r JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
          WHERE w.active AND r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.channel=$4
          AND r.reply_ts=$5 AND r.actor=$6 AND r.stage='sent' AND r.proposal IS NOT NULL
          AND r.consumed_at IS NULL AND r.proposal_until>now()")
@@ -206,6 +229,25 @@ pub(crate) async fn commit(app: &App, envelope: &Value) -> Result<Message> {
             &cfg.app_id,
             &cfg.bot_user_id,
         ) {
+            Some(Incoming::Membership {
+                channel,
+                event_id,
+                joined,
+            }) => {
+                let mut tx = app.db.begin().await?;
+                let inserted=sqlx::query("INSERT INTO channel_invitations(team_id,generation,channel,event_id,claimed)
+                  SELECT team_id,generation,$3,$4,$5 FROM workspace WHERE team_id=$1 AND generation=$2 ON CONFLICT DO NOTHING")
+                    .bind(&cfg.team_id).bind(cfg.generation).bind(&channel).bind(event_id).bind(!joined)
+                    .execute(&mut *tx).await?;
+                if !joined && inserted.rows_affected() == 1 {
+                    crate::settings::deactivate(app, &mut tx, &channel, None)
+                        .await
+                        .map_err(|_| anyhow!("Could not pause channel"))?;
+                    sqlx::query("UPDATE channel_invitations SET claimed=true WHERE team_id=$1 AND generation=$2 AND channel=$3 AND NOT claimed")
+                        .bind(&cfg.team_id).bind(cfg.generation).bind(channel).execute(&mut *tx).await?;
+                }
+                tx.commit().await?;
+            }
             Some(Incoming::Human(event)) => {
                 queue::admit(app, &event).await?;
             }
@@ -295,7 +337,7 @@ async fn hello<S: AsyncRead + AsyncWrite + Unpin>(
     .await?
 }
 
-// For paused installations only. Never enqueue or acknowledge an event on
+// Verify the app handshake. Never enqueue or acknowledge an event on
 // this short-lived connection. A real listener opens its own single-use URL.
 pub(super) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: WebSocketStream<S>,
@@ -373,5 +415,47 @@ pub async fn run(app: App) -> Result<()> {
             delay = 1;
             sleep(Duration::from_millis(250)).await;
         }
+    }
+}
+
+// Claim before posting. An ambiguous Slack timeout must not spam the channel.
+pub(crate) async fn send_invitation(app: &App) -> Result<()> {
+    let cfg = &app.config;
+    let channel: Option<String> = sqlx::query_scalar(
+        "UPDATE channel_invitations SET claimed=true
+        WHERE team_id=$1 AND generation=$2 AND event_id=(
+            SELECT event_id FROM channel_invitations WHERE team_id=$1 AND generation=$2
+            AND NOT claimed AND created_at>now()-interval '1 hour'
+            ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING channel",
+    )
+    .bind(&cfg.team_id)
+    .bind(cfg.generation)
+    .fetch_optional(&app.db)
+    .await?;
+    let Some(channel) = channel else {
+        return Ok(());
+    };
+    let verified = app.slack.channel(&channel, None).await?;
+    ensure!(verified.id == channel, "Unexpected channel");
+    let eligible:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM workspace w WHERE w.team_id=$1 AND w.generation=$2
+        AND NOT EXISTS(SELECT FROM channel_workspace WHERE team_id=$1 AND generation=$2 AND channel=$3 AND active))")
+        .bind(&cfg.team_id).bind(cfg.generation).bind(&channel).fetch_one(&app.db).await?;
+    if eligible {
+        app.slack
+            .invite(
+                &channel,
+                &format!("{}/?setup_channel={channel}", cfg.public_url),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn invitations(app: App) {
+    loop {
+        if send_invitation(&app).await.is_err() {
+            tracing::warn!("Slack channel setup notice skipped or failed");
+        }
+        sleep(Duration::from_secs(1)).await;
     }
 }

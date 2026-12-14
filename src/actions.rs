@@ -411,7 +411,12 @@ async fn apply(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String>
                 anyhow::bail!("workspace paused")
             }
             let Behavior(m) = a else { unreachable!() };
-            let changed=sqlx::query("UPDATE workspace SET reply_mode=$1, revision=revision+1 WHERE team_id=$2 AND generation=$3 AND scope_revision=$4 AND active AND revision=$5").bind(&m.mode).bind(&j.team_id).bind(j.generation).bind(j.scope_revision).bind(revision).execute(&mut *tx).await?;
+            let changed=sqlx::query("WITH bumped AS (
+                UPDATE workspace SET reply_mode=CASE WHEN channel=$4 THEN $1 ELSE reply_mode END,revision=revision+1
+                WHERE team_id=$2 AND generation=$3 AND active AND revision=$5 RETURNING team_id)
+                UPDATE channel_settings SET reply_mode=$1 WHERE team_id IN (SELECT team_id FROM bumped)
+                AND generation=$3 AND channel=$4 AND scope_revision=$6 AND active")
+                .bind(&m.mode).bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(revision).bind(j.scope_revision).execute(&mut *tx).await?;
             ensure!(changed.rows_affected() == 1, "stale settings");
             if restrict {
                 // Fence ambient jobs already queued or in flight, even after a

@@ -19,6 +19,11 @@ fn sign(app_id: &str, pem: &str) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(format!("Bearer {token}")))
 }
 
+pub(crate) fn validate_config(id: &str, pem: &str) -> Result<()> {
+    ensure!(pem.len() <= 8192, "invalid app key");
+    sign(id, pem).map(|_| ())
+}
+
 pub(crate) async fn prepare(
     provider: &dyn crate::Providers,
     login: &str,
