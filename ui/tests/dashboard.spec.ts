@@ -326,10 +326,15 @@ for (const expanded of [false, true]) {
         const dd = provider === "datadog";
         const name = dd ? "Datadog" : "Linear";
         const site = expanded ? "us3.datadoghq.com" : "datadoghq.eu";
-        const target = dd ? site : "11111111-2222-4333-8444-555555555555";
+        const target = dd ? site : "All accessible projects";
         api.expectPost(
           "settings/test",
-          { revision: 4, provider, target, key: dd ? "api:app" : expanded ? "api:writer" : "api" },
+          {
+            revision: 4,
+            provider,
+            ...(dd ? { target } : {}),
+            key: dd ? "api:app" : expanded ? "api:writer" : "api",
+          },
           { test_id: "app-proof", expires_in: 300 },
         );
         api.expectPost(
@@ -354,7 +359,7 @@ for (const expanded of [false, true]) {
           await page.getByLabel("Datadog site").selectOption(site);
           await expect(page.getByLabel("Monitor ID")).toHaveCount(0);
         } else {
-          await page.getByPlaceholder("Linear project UUID").fill(target);
+          await expect(page.getByLabel("Project UUID")).toHaveCount(0);
           if (expanded) await page.getByLabel("Optional separate Linear write key").fill("writer");
         }
         await button(page, /Test connection/).click();
@@ -370,7 +375,7 @@ for (const expanded of [false, true]) {
 }
 for (const provider of ["linear", "datadog"] as const) {
   test("activate a text-only model with only " + provider, async ({ page, api }) => {
-    const target = provider === "linear" ? "11111111-2222-4333-8444-555555555555" : "datadoghq.eu";
+    const target = provider === "linear" ? "All accessible projects" : "datadoghq.eu";
     api.settings = { ...empty, openrouter: { model: chat.id, tools: false }, [provider]: target };
     api.expectPost("channel", { channel: channel.id }, channel);
     api.expectPost(
@@ -393,11 +398,11 @@ for (const provider of ["linear", "datadog"] as const) {
 }
 
 test("connect a shared Linear app without entering API keys", async ({ page, api }) => {
-  const project = "11111111-2222-4333-8444-555555555555";
+  const project = "All accessible projects";
   api.settings = { ...live, linear_oauth_available: true };
   api.expectPost(
     "linear/authorize",
-    { revision: 4, project, writes: false },
+    { revision: 4, writes: false },
     { url: "https://linear.app/oauth/authorize?actor=app&state=test" },
   );
   await page.route("https://linear.app/oauth/authorize**", async (route) => {
@@ -422,7 +427,7 @@ test("connect a shared Linear app without entering API keys", async ({ page, api
   await expect(page.getByLabel("Authentication")).toHaveValue("oauth");
   await expect(page.getByLabel("Allow confirmed issue changes")).not.toBeChecked();
   await expect(page.locator('input[type="password"]:visible')).toHaveCount(0);
-  await page.getByPlaceholder("Linear project UUID").fill(project);
+  await expect(page.getByLabel("Project UUID")).toHaveCount(0);
   await button(page, /^Connect with Linear$/).click();
   await expect(page.getByText(/Linear app connected/)).toBeVisible();
   await expect(card).toContainText(project);

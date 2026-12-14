@@ -72,7 +72,7 @@ impl AccessPolicy for TeamPolicy {
             Operation::LinearRead | Operation::LinearWrite | Operation::DatadogRead
         ) {
             let (name, id) = if r.operation != Operation::DatadogRead {
-                ("linear", &w.linear_project)
+                ("linear", &w.linear_scope)
             } else {
                 ("datadog", &w.datadog_site)
             };
@@ -84,7 +84,7 @@ impl AccessPolicy for TeamPolicy {
         } else if w.project_id.is_empty() {
             (r.operation == Operation::SentryRead
                 || !r.project_id.is_empty()
-                || (w.linear_project.is_empty() && w.datadog_site.is_empty()))
+                || (w.linear_scope.is_empty() && w.datadog_site.is_empty()))
             .then_some("target")
         } else if r.connection != "sentry"
             || r.org != w.org

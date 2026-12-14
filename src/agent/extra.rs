@@ -33,6 +33,14 @@ impl Context {
             }
         };
         let mut notes = self.notes.lock().unwrap();
+        if matches!(
+            action,
+            Action::Create(_) | Action::GetProject(_) | Action::Search(_)
+        ) && let Some(question) = summary.data["clarification"].as_str()
+        {
+            notes.clarification = Some(question.to_owned());
+            return Ok(ToolOutput::text(summary.data.to_string()));
+        }
         if action.preview() {
             if notes.draft.is_some() {
                 return Err(Failure::Model);
@@ -85,8 +93,8 @@ macro_rules! tools{
 fn enabled(w: &Workspace, gate: &str) -> bool {
     match gate {
         "always" => true,
-        "linear" => !w.linear_project.is_empty(),
-        "writer" => w.linear_writes && !w.linear_project.is_empty(),
+        "linear" => !w.linear_scope.is_empty(),
+        "writer" => w.linear_writes && !w.linear_scope.is_empty(),
         "datadog" => !w.datadog_site.is_empty(),
         "sentry" => !w.project_id.is_empty(),
         _ => false,
@@ -101,9 +109,11 @@ tools! {
     "artifact_html",Mockup,Html,always,"Generate a static mockup fragment under 2400 bytes. Balanced div, span, p, section, main, h1, h2, h3, button, strong, ul, li only. Only attribute style with double quotes, simple CSS. No URLs, scripts or images. Then render or upload.";
     "artifact_render",Render,Empty,always,"Render the current artifact_html to a 1200x900 PNG, then use artifact_upload.";
     "artifact_upload",Upload,File,always,"Propose posting the generated html or rendered png file to this thread. Specify format html or png.";
-    "linear_list_projects",Projects,Empty,linear,"List connected Linear projects and their team keys.";
-    "linear_search_issues",Search,Search,linear,"Find up to ten issues by title substring in the connected project.";
-    "linear_create_issue",Create,Create,writer,"Draft a Linear issue for confirmation only on explicit request. Use a project team key.";
+    "linear_list_projects",Projects,Directory,linear,"Discover visible Linear projects with IDs and teams. Optional name query. Pass next_cursor as after for more pages. State when results are partial.";
+    "linear_list_teams",Teams,Directory,linear,"List visible Linear teams and keys. Optional name query and after cursor.";
+    "linear_get_project",GetProject,Project,linear,"Read Linear project details by exact name or discovered ID. Ask which project when multiple match.";
+    "linear_search_issues",Search,IssueSearch,linear,"Find up to ten issues by title across visible teams. Optional project name or ID.";
+    "linear_create_issue",Create,Create,writer,"Draft a Linear issue for confirmation only on explicit request. Use a project name or ID and team key only if clear from the conversation. Never guess. Omit unknown fields and ask the user to clarify ambiguous choices.";
     "linear_comment",Comment,Comment,writer,"Draft a comment on an issue for confirmation only on explicit request.";
     "linear_update_status",Status,Status,writer,"Draft a workflow transition for confirmation on explicit request. Use exact status name.";
     "linear_follow_issue",Follow,Issue,linear,"On request, propose following issue state and linked pull requests in this thread for 24 hours.";

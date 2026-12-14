@@ -18,8 +18,7 @@ function ConnectionForm({ provider }: Props) {
   const extra = dd || provider === "linear";
   const appSecret = useRef<HTMLInputElement>(null);
   const [site, setSite] = useState(settings.datadog || "datadoghq.com");
-  const [resource, setResource] = useState(settings.linear || "");
-  const target = dd ? site : resource.trim();
+  const target = dd ? site : "All accessible projects";
   const saved = settings[provider];
   const canAuthorize = provider === "linear" && settings.linear_oauth_available;
   const [oauth, setOauth] = useState(!!canAuthorize && (!saved || !!settings.linear_oauth));
@@ -112,7 +111,6 @@ function ConnectionForm({ provider }: Props) {
       try {
         const { url } = await request<{ url: string }>("linear/authorize", {
           revision: settings.revision,
-          project: target,
           writes,
         });
         const destination = new URL(url);
@@ -149,7 +147,7 @@ function ConnectionForm({ provider }: Props) {
                   : secret.current?.value,
             }
           : {}),
-        ...(ai ? { model: selected?.id } : extra ? { target } : scope),
+        ...(ai ? { model: selected?.id } : dd ? { target } : extra ? {} : scope),
       });
       if (signal.aborted) return;
       if (secret.current) secret.current.value = "";
@@ -273,8 +271,8 @@ function ConnectionForm({ provider }: Props) {
                 {oauth && (
                   <>
                     <small>
-                      Authorize the shared Linear app for this project. Successful authorization
-                      saves the connection and pauses Hoot for review.
+                      Authorize the shared Linear app for all projects and teams it can access.
+                      Successful authorization saves the connection and pauses Hoot for review.
                     </small>
                     <label>
                       <input
@@ -355,18 +353,6 @@ function ConnectionForm({ provider }: Props) {
                         <option key={v}>{v}</option>
                       ))}
                     </select>
-                  </label>
-                )}
-                {!dd && (
-                  <label className="tight">
-                    Project UUID
-                    <input
-                      required
-                      autoComplete="off"
-                      placeholder="Linear project UUID"
-                      value={resource}
-                      onChange={(e) => setResource(e.target.value)}
-                    />
                   </label>
                 )}
               </div>
@@ -450,7 +436,7 @@ function Details({ provider }: Props) {
         )}
         <p>
           {linear
-            ? "Share issue titles and workflow states from one Linear project."
+            ? "Hoot can discover all projects and teams visible to the connected Linear account, including issues without a project."
             : "Hoot can query monitors, logs, metrics and traces available to this service account."}
         </p>
         <p>
@@ -462,7 +448,7 @@ function Details({ provider }: Props) {
         <strong>Try in Slack</strong>
         <code>
           {linear
-            ? "@Hoot what is the status of ENG-42 in Linear?"
+            ? "@Hoot which Linear projects can you access?"
             : "@Hoot are any Datadog monitors alerting?"}
         </code>
         <small>For a text-only model use {linear ? "@Hoot linear ENG-42" : "@Hoot datadog"}.</small>

@@ -7,7 +7,6 @@ use url::Url;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Start {
-    project: String,
     revision: i64,
     writes: bool,
 }
@@ -33,11 +32,8 @@ pub(super) async fn start(
         .linear_client
         .as_ref()
         .ok_or_else(|| ApiError::bad("Linear OAuth is disabled."))?;
-    if !crate::providers::linear::valid(&req.project) {
-        return Err(ApiError::bad("Enter a Linear project UUID."));
-    }
     let state = Uuid::new_v4().to_string();
-    let pending = json!({"state":state,"project":req.project,"writes":req.writes,"revision":req.revision,"expires":Utc::now().timestamp()+600});
+    let pending = json!({"state":state,"writes":req.writes,"revision":req.revision,"expires":Utc::now().timestamp()+600});
     let saved=sqlx::query("UPDATE dashboard_session s SET linear_authorization=$1 FROM workspace w WHERE s.id=$2 AND s.team_id=w.team_id AND s.generation=w.generation AND w.revision=$3")
  .bind(pending).bind(session.id).bind(req.revision).execute(&app.db).await?;
     if saved.rows_affected() != 1 {
@@ -77,7 +73,7 @@ async fn finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<(), ApiEr
     if pending["revision"] != w.revision {
         return Err(stale());
     }
-    let project = pending["project"].as_str().ok_or_else(stale)?;
+
     let code = q
         .code
         .filter(|s| !s.is_empty() && s.len() <= 4096)
@@ -87,7 +83,7 @@ async fn finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<(), ApiEr
     let candidate = Candidate {
         session_id: session.id,
         generation: w.generation,
-        selection: Selection::App(Target::Linear(project.into())),
+        selection: Selection::App(Target::Linear(crate::providers::linear::WORKSPACE.into())),
         key: Bundle::seal(
             &app.config,
             "linear",

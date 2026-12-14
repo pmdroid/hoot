@@ -24,12 +24,16 @@ use crate::{Evidence, Model, Providers, Source};
 
 #[derive(Clone)]
 pub struct Client {
+    #[cfg(test)]
+    linear_endpoint: Option<String>,
     http: reqwest::Client,
     slots: std::sync::Arc<Semaphore>,
 }
 
 pub fn new(http: reqwest::Client) -> Client {
     Client {
+        #[cfg(test)]
+        linear_endpoint: None,
         http,
         slots: Semaphore::new(8).into(),
     }
@@ -47,7 +51,7 @@ impl Providers for Client {
         ensure!(action.valid(), "invalid request");
         let _slot = self.slots.try_acquire()?;
         match action.provider() {
-            "linear" => linear::query(self, key, &w.linear_project, action, commit).await,
+            "linear" => linear::query(self, key, &w.linear_scope, action, commit).await,
             "datadog" => datadog::query(self, key, &w.datadog_site, action).await,
             _ => sentry::query(self, key, w, action).await,
         }

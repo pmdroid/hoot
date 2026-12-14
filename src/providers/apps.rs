@@ -34,7 +34,7 @@ impl Target {
     }
     pub fn valid(&self) -> bool {
         match self {
-            Self::Linear(id) => linear::valid(id),
+            Self::Linear(id) => id == linear::WORKSPACE,
             Self::Datadog(id) => datadog::valid(id),
         }
     }

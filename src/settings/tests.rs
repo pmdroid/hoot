@@ -320,3 +320,24 @@ async fn datadog_upgrade_pauses_only_the_expanded_scope(db: sqlx::PgPool) -> any
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL"]
+async fn discovery_upgrade_invalidates_old_linear_scope(db: sqlx::PgPool) -> anyhow::Result<()> {
+    for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 10) {
+        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+    }
+    sqlx::query("INSERT INTO workspace(team_id,generation,active,linear_project,linear_key_revision,linear_oauth) VALUES('T1',1,true,'old',4,true),('T2',1,true,'',0,false)").execute(&db).await?;
+    sqlx::raw_sql(include_str!("../../migrations/0010_linear_discovery.sql"))
+        .execute(&db)
+        .await?;
+    let rows:Vec<(bool,String,i64,i64,bool)>=sqlx::query_as("SELECT active,linear_scope,scope_revision,linear_key_revision,linear_oauth FROM workspace ORDER BY team_id").fetch_all(&db).await?;
+    assert_eq!(
+        rows,
+        [
+            (false, "workspace".into(), 1, 4, true),
+            (true, "".into(), 0, 0, false)
+        ]
+    );
+    Ok(())
+}

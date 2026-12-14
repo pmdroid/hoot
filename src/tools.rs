@@ -18,8 +18,12 @@ args!(Manage {
 args!(Html { html: String });
 args!(File { format: String });
 args!(Search { query: String });
+args!(Directory {query:Option<String>,after:Option<String>});
+args!(Project { project: String });
+args!(IssueSearch {query:String,project:Option<String>});
 args!(Create {
-    team: String,
+    project:Option<String>,
+    team: Option<String>,
     title: String,
     description: String
 });
@@ -61,8 +65,10 @@ pub enum Action {
     Mockup(Html),
     Render(Empty),
     Upload(File),
-    Projects(Empty),
-    Search(Search),
+    Projects(Directory),
+    Teams(Directory),
+    GetProject(Project),
+    Search(IssueSearch),
     Create(Create),
     Comment(Comment),
     Status(Status),
@@ -122,7 +128,10 @@ impl Action {
         let id = |s: &str| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s);
         match self {
             Self::Create(a) => {
-                key(&format!("{}-1", a.team)) && text(&a.title, 180) && text(&a.description, 1500)
+                a.team.as_ref().is_none_or(|team| key(&format!("{team}-1")))
+                    && a.project.as_deref().is_none_or(|p| text(p, 256))
+                    && text(&a.title, 180)
+                    && text(&a.description, 1500)
             }
             Self::Comment(a) => key(&a.identifier) && text(&a.body, 1500),
             Self::Status(a) => key(&a.identifier) && text(&a.status, 80),
@@ -141,7 +150,11 @@ impl Action {
                 ) && (matches!(m.operation.as_str(), "test" | "setup")
                     || (m.operation == "disconnect" && m.provider != "openrouter"))
             }
-            Self::SlackSearch(a) | Self::Search(a) => text(&a.query, 100),
+            Self::SlackSearch(a) => text(&a.query, 100),
+            Self::Search(a) => {
+                text(&a.query, 100) && a.project.as_deref().is_none_or(|p| text(p, 256))
+            }
+            Self::GetProject(a) => text(&a.project, 256),
             Self::Monitors(m) => m.query.as_deref().is_none_or(words),
             Self::Logs(a) | Self::Traces(a) => {
                 (1..=1440).contains(&a.minutes)
@@ -173,7 +186,10 @@ impl Action {
                     && a.event_id.bytes().all(|c| c.is_ascii_hexdigit())
             }
             Self::Releases(a) => (1..=43200).contains(&a.minutes),
-            Self::Projects(_) => true,
+            Self::Projects(d) | Self::Teams(d) => {
+                d.query.as_deref().is_none_or(|q| text(q, 100))
+                    && d.after.as_deref().is_none_or(|s| text(s, 512))
+            }
         }
     }
 }

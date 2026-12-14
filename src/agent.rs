@@ -6,6 +6,7 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub(crate) struct Notes {
     pub links: Vec<String>,
+    pub clarification: Option<String>,
     pub draft: Option<(crate::tools::Action, Value)>,
     pub unavailable: Vec<&'static str>,
     pub evidence: Vec<Evidence>,

@@ -14,7 +14,7 @@ pub struct Workspace {
     pub project_id: String,
     pub environment: String,
     pub revision: i64,
-    pub linear_project: String,
+    pub linear_scope: String,
     pub linear_oauth: bool,
     pub linear_writes: bool,
     pub reply_mode: String,
