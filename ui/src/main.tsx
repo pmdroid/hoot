@@ -9,8 +9,15 @@ import type { Page, Settings, LoginSession } from "./types";
 type Destination = { page: Page; message?: string; failedLogin: boolean };
 type State = { session: LoginSession; settings?: Settings } | { error: unknown };
 function App() {
+  const linear = new URLSearchParams(location.search).get("linear");
   const [destination, setDestination] = useState<Destination>(() => ({
-    page: "home",
+    page: linear === "connected" ? "apps" : linear === "failed" ? "linear" : "home",
+    message:
+      linear === "connected"
+        ? "Linear app connected. Review activation to resume Hoot."
+        : linear === "failed"
+          ? "Linear authorization failed. Check project access and try again."
+          : undefined,
     failedLogin: new URLSearchParams(location.search).get("auth") === "denied",
   }));
   const [status, setStatus] = useState<State>();
@@ -19,7 +26,7 @@ function App() {
   const { message, page, failedLogin } = destination;
 
   useEffect(() => {
-    if (failedLogin) history.replaceState(null, "", "/");
+    if (failedLogin || linear) history.replaceState(null, "", "/");
     const { signal } = controller;
     const request = client(signal);
     async function load() {

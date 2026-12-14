@@ -68,7 +68,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     admins: ["Hoot admins", session.team + " · Dashboard roles"],
     openrouter: ["OpenRouter", session.team + " · Chat model"],
     linear: ["Linear", session.team + " · Issue status"],
-    datadog: ["Datadog", session.team + " · Monitor status"],
+    datadog: ["Datadog", session.team + " · Service telemetry"],
     sentry: ["Sentry", session.team + " · Issue summaries"],
   };
   const [heading, subtitle] = headings[page];

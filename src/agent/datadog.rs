@@ -10,7 +10,7 @@ impl Tool for Datadog {
     type Error = Failure;
     type Output = ToolOutput;
     fn description(&self) -> String {
-        "Read the current status of the channel's approved Datadog monitor.".into()
+        "Check for currently alerting Datadog monitors across the connected site.".into()
     }
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{},"additionalProperties":false})

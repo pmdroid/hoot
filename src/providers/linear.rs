@@ -2,7 +2,7 @@ use super::apps::{Summary, label};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use uuid::Uuid;
-pub(super) fn valid(id: &str) -> bool {
+pub(crate) fn valid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == id)
 }
 pub(super) async fn read(
@@ -13,7 +13,7 @@ pub(super) async fn read(
 ) -> Result<Summary> {
     let (key, writer) = credentials(key)?;
     if identifier.is_none()
-        && let Some(writer) = writer
+        && let Some(writer) = writer.filter(|w| *w != key)
     {
         linear(
             &super::apps::send(request(&client.http, writer, project, None)?).await?,
@@ -100,6 +100,10 @@ fn linear(data: &Value, project: &str, identifier: Option<&str>) -> Result<Summa
 }
 
 fn credentials(key: &str) -> Result<(&str, Option<&str>)> {
+    // Only the encrypted OAuth loader can supply a Bearer header. Dashboard keys exclude spaces.
+    if key.starts_with("Bearer ") {
+        return Ok((key, Some(key)));
+    }
     let (reader, writer) = key
         .split_once(':')
         .map_or((key, None), |(r, w)| (r, Some(w)));

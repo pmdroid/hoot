@@ -48,7 +48,7 @@ impl Providers for Client {
         let _slot = self.slots.try_acquire()?;
         match action.provider() {
             "linear" => linear::query(self, key, &w.linear_project, action, commit).await,
-            "datadog" => datadog::query(self, key, &w.datadog_monitor, action).await,
+            "datadog" => datadog::query(self, key, &w.datadog_site, action).await,
             _ => sentry::query(self, key, w, action).await,
         }
     }
@@ -68,6 +68,19 @@ impl Providers for Client {
         self.read_issues(key, source, minutes).await
     }
 
+    async fn linear_token(&self, form: &[(&str, &str)]) -> Result<Value> {
+        let _slot = self.slots.try_acquire()?;
+        apps::send(
+            self.http
+                .post("https://api.linear.app/oauth/token")
+                .form(form),
+        )
+        .await
+    }
+    async fn verify_datadog(&self, key: &str, site: &str) -> Result<()> {
+        let _slot = self.slots.try_acquire()?;
+        datadog::verify(self, key, site).await
+    }
     async fn read_external(
         &self,
         key: &str,

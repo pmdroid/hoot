@@ -118,7 +118,7 @@ export function Apps() {
       page: "datadog",
       label: "Datadog",
       done: !!settings.datadog,
-      detail: settings.datadog || "Optional · Check a monitor’s current state.",
+      detail: settings.datadog || "Optional · Investigate monitors, logs, metrics and traces.",
     },
   ];
   return (

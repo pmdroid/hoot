@@ -634,7 +634,7 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
         ),
         (
             "datadog",
-            "datadoghq.eu/1234",
+            "datadoghq.eu",
             "Datadog status",
             Operation::DatadogRead,
         ),
@@ -689,11 +689,9 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn removing_a_monitor_invalidates_pending_work_and_erases_both_keys(
-    db: PgPool,
-) -> Result<()> {
+async fn removing_datadog_invalidates_pending_work_and_erases_both_keys(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
-    p.configure(json!({"provider":"datadog","target":"datadoghq.com/123","key":"fixture-secret-api:fixture-secret-app"})).await?;
+    p.configure(json!({"provider":"datadog","target":"datadoghq.com","key":"fixture-secret-api:fixture-secret-app"})).await?;
     p.activate().await?;
     assert!(queue::admit(&p.app, &question(1, "U2", "Datadog status")).await?);
     let job = p.take(Stage::Read).await?;
@@ -728,7 +726,7 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
         ),
         (
             "datadog",
-            "datadoghq.eu/1234",
+            "datadoghq.eu",
             "Datadog status",
             "datadog",
             "datadog_monitors",
@@ -802,7 +800,10 @@ fn batch(calls: &[(&str, Value)]) -> Value {
 impl Pilot {
     async fn connected(&self) -> Result<()> {
         self.configure(json!({"provider":"linear","key":"fixture-secret-linear:writer","target":"11111111-2222-4333-8444-555555555555"})).await?;
-        self.configure(json!({"provider":"datadog","key":"fixture-secret-api:app","target":"datadoghq.eu/123/checkout/prod"})).await?;
+        self.configure(
+            json!({"provider":"datadog","key":"fixture-secret-api:app","target":"datadoghq.eu"}),
+        )
+        .await?;
         self.activate().await
     }
     async fn ask(&self, n: u32, actor: &str, text: &str) -> Result<uuid::Uuid> {
@@ -969,5 +970,65 @@ async fn admin_response_mode_and_confirmed_generated_file(db: PgPool) -> Result<
     assert_eq!(files[0].0, root.root);
     assert_eq!(files[0].1, "mockup.html");
     assert!(std::str::from_utf8(&files[0].2)?.contains("default-src 'none'"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn linear_oauth_is_session_bound_and_single_use(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let project = "11111111-2222-4333-8444-555555555555";
+    let start = p
+        .post(
+            "/api/linear/authorize",
+            json!({"revision":workspace(&p.app).await?.revision,"project":project,"writes":true}),
+        )
+        .await?;
+    let url = url::Url::parse(start["url"].as_str().unwrap())?;
+    assert_eq!(url.origin().ascii_serialization(), "https://linear.app");
+    assert!(!url.as_str().contains("test-secret"));
+    let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(params["actor"], "app");
+    assert_eq!(params["scope"], "read,write");
+    let path = format!("/auth/linear/callback?code=good&state={}", params["state"]);
+    let callback = |uri: &str, cookie: &axum::http::HeaderValue| {
+        web::router(p.app.clone()).oneshot(
+            Request::get(uri)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let cookie = &p.headers[header::COOKIE];
+    let (other, _) = auth::fixture_session(&p.app, "U1").await?;
+    assert_eq!(
+        callback(&path, &other.parse()?).await?.headers()[header::LOCATION],
+        "/?linear=failed"
+    );
+    assert_eq!(
+        callback("/auth/linear/callback?code=good&state=no", cookie)
+            .await?
+            .headers()[header::LOCATION],
+        "/?linear=failed"
+    );
+    assert!(p.providers.grants.lock().unwrap().is_empty());
+    assert_eq!(
+        callback(&path, cookie).await?.headers()[header::LOCATION],
+        "/?linear=connected"
+    );
+    assert_eq!(
+        callback(&path, cookie).await?.headers()[header::LOCATION],
+        "/?linear=failed"
+    );
+    let w = workspace(&p.app).await?;
+    assert!(!w.active && w.linear_oauth && w.linear_writes);
+    assert_eq!(w.linear_project, project);
+    assert_eq!(settings::secret(&p.app, "linear").await?, "Bearer original");
+    p.activate().await?;
+    p.ask(1, "U2", "linear ENG-42").await?;
+    assert!(
+        !serde_json::to_string(&*p.providers.prompts.lock().unwrap())?.contains("Bearer original")
+    );
+    assert_eq!(*p.providers.grants.lock().unwrap(), ["authorization_code"]);
     Ok(())
 }

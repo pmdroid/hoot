@@ -87,7 +87,7 @@ fn enabled(w: &Workspace, gate: &str) -> bool {
         "always" => true,
         "linear" => !w.linear_project.is_empty(),
         "writer" => w.linear_writes && !w.linear_project.is_empty(),
-        "datadog" => w.datadog_monitor.split('/').count() == 4,
+        "datadog" => !w.datadog_site.is_empty(),
         "sentry" => !w.project_id.is_empty(),
         _ => false,
     }
@@ -107,10 +107,10 @@ tools! {
     "linear_comment",Comment,Comment,writer,"Draft a comment on an issue for confirmation only on explicit request.";
     "linear_update_status",Status,Status,writer,"Draft a workflow transition for confirmation on explicit request. Use exact status name.";
     "linear_follow_issue",Follow,Issue,linear,"On request, propose following issue state and linked pull requests in this thread for 24 hours.";
-    "datadog_list_monitors",Monitors,Empty,datadog,"List configured service and environment monitors with their current states.";
-    "datadog_search_logs",Logs,Window,datadog,"Find log metadata by simple search words (empty for all), 1 to 1440 minutes.";
-    "datadog_query_metrics",Metrics,Metric,datadog,"Get metric series summaries for this service. Use a metric name, avg/sum/min/max and 1 to 1440 minutes.";
-    "datadog_traces",Traces,Window,datadog,"Search indexed APM spans by simple search words or trace ID, 1 to 1440 minutes. Empty query for recent spans.";
+    "datadog_list_monitors",Monitors,MonitorSearch,datadog,"Find monitors by simple name keywords. Omit query to list up to ten monitors.";
+    "datadog_search_logs",Logs,Telemetry,datadog,"Find log metadata by simple search words (empty for all), 1 to 1440 minutes.";
+    "datadog_query_metrics",Metrics,Metric,datadog,"Get metric summaries. Optional service and environment tags. Use a metric name, avg/sum/min/max and 1 to 1440 minutes.";
+    "datadog_traces",Traces,Telemetry,datadog,"Search indexed APM spans by simple search words or trace ID, 1 to 1440 minutes. Empty query for recent spans.";
     "sentry_issue_details",Details,Detail,sentry,"Read status, severity and occurrence metadata for a numeric Sentry issue ID.";
     "sentry_stack_trace",Stack,Stack,sentry,"Read sanitized stack frames for a numeric issue ID and a 32-hex event ID from sentry_search_events.";
     "sentry_search_events",Events,Window,sentry,"Search error events by simple words or empty string for all, 1 to 1440 minutes. Returns event and issue IDs.";

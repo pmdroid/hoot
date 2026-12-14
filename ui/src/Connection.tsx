@@ -17,13 +17,16 @@ function ConnectionForm({ provider }: Props) {
   const dd = provider === "datadog";
   const extra = dd || provider === "linear";
   const appSecret = useRef<HTMLInputElement>(null);
-  const [site, setSite] = useState(settings.datadog?.split("/")[0] || "datadoghq.com");
-  const [resource, setResource] = useState(
-    (dd ? settings.datadog?.split("/").slice(1).join("/") : settings.linear) || "",
-  );
-  const target = (dd ? site + "/" : "") + resource.trim();
+  const [site, setSite] = useState(settings.datadog || "datadoghq.com");
+  const [resource, setResource] = useState(settings.linear || "");
+  const target = dd ? site : resource.trim();
   const saved = settings[provider];
-  const [replace, setReplace] = useState(!saved);
+  const canAuthorize = provider === "linear" && settings.linear_oauth_available;
+  const [oauth, setOauth] = useState(!!canAuthorize && (!saved || !!settings.linear_oauth));
+  const [writes, setWrites] = useState(!!settings.linear_writes);
+  const [replace, setReplace] = useState(
+    !saved || (provider === "linear" && !!settings.linear_oauth),
+  );
   const [source, setSource] = useState<Source>(
     settings.sentry ?? { org: "", project: "", environment: "" },
   );
@@ -102,7 +105,30 @@ function ConnectionForm({ provider }: Props) {
 
   async function test(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (disabled || proof || (replace && !secret.current?.reportValidity())) return;
+    if (disabled || proof) return;
+    if (oauth) {
+      clearNotices();
+      setPending("test");
+      try {
+        const { url } = await request<{ url: string }>("linear/authorize", {
+          revision: settings.revision,
+          project: target,
+          writes,
+        });
+        const destination = new URL(url);
+        if (
+          destination.origin !== "https://linear.app" ||
+          destination.pathname !== "/oauth/authorize"
+        )
+          throw new Error("Invalid Linear authorization URL");
+        if (!signal.aborted) location.assign(destination.href);
+      } catch (e) {
+        setError(e);
+        setPending(null);
+      }
+      return;
+    }
+    if (replace && !secret.current?.reportValidity()) return;
     clearNotices();
     if (ai && !selected) {
       setValidation("Load the catalog and choose an available chat model before testing.");
@@ -227,7 +253,42 @@ function ConnectionForm({ provider }: Props) {
         </div>
         <form className="stack" autoComplete="off" onSubmit={test}>
           <fieldset className="stack" disabled={disabled || !!proof}>
-            {saved && (
+            {canAuthorize && (
+              <>
+                <label className="tight">
+                  Authentication
+                  <select
+                    value={oauth ? "oauth" : "keys"}
+                    onChange={(e) => {
+                      setOauth(e.target.value === "oauth");
+                      clearNotices();
+                      if (secret.current) secret.current.value = "";
+                      if (appSecret.current) appSecret.current.value = "";
+                    }}
+                  >
+                    <option value="oauth">Linear app · OAuth</option>
+                    <option value="keys">API keys</option>
+                  </select>
+                </label>
+                {oauth && (
+                  <>
+                    <small>
+                      Authorize the shared Linear app for this project. Successful authorization
+                      saves the connection and pauses Hoot for review.
+                    </small>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={writes}
+                        onChange={(e) => setWrites(e.target.checked)}
+                      />{" "}
+                      Allow confirmed issue changes for all channel participants
+                    </label>
+                  </>
+                )}
+              </>
+            )}
+            {saved && !oauth && !(provider === "linear" && settings.linear_oauth) && (
               <div className="between">
                 <strong>{replace ? "Replacement credential" : "Using saved credential"}</strong>
                 <button type="button" className="link" onClick={toggleCredential}>
@@ -235,12 +296,12 @@ function ConnectionForm({ provider }: Props) {
                 </button>
               </div>
             )}
-            <label className="tight" hidden={!replace}>
+            <label className="tight" hidden={!replace || oauth}>
               {ai || extra ? "API key" : "Integration token"}
               <input
                 type="password"
                 ref={secret}
-                disabled={!replace}
+                disabled={!replace || oauth}
                 required
                 autoComplete="off"
                 maxLength={8192}
@@ -264,7 +325,7 @@ function ConnectionForm({ provider }: Props) {
               />
               <small>Encrypted in PostgreSQL. Saved values cannot be viewed.</small>
             </label>
-            {extra && replace && (
+            {extra && replace && !oauth && (
               <label className="tight">
                 {dd ? "Application key" : "Optional separate Linear write key"}
                 <input
@@ -296,22 +357,18 @@ function ConnectionForm({ provider }: Props) {
                     </select>
                   </label>
                 )}
-                <label className="tight">
-                  {dd ? "Monitor ID" : "Project UUID"}
-                  <input
-                    required
-                    autoComplete="off"
-                    placeholder={dd ? "12345678" : "Linear project UUID"}
-                    value={resource}
-                    onChange={(e) => setResource(e.target.value)}
-                  />
-                  {dd && (
-                    <small>
-                      For logs, metrics, traces and monitor lists enter ID/service/environment, e.g.
-                      12345678/checkout/prod.
-                    </small>
-                  )}
-                </label>
+                {!dd && (
+                  <label className="tight">
+                    Project UUID
+                    <input
+                      required
+                      autoComplete="off"
+                      placeholder="Linear project UUID"
+                      value={resource}
+                      onChange={(e) => setResource(e.target.value)}
+                    />
+                  </label>
+                )}
               </div>
             ) : ai ? (
               <ModelPicker picker={picker} reload={loadCatalog} />
@@ -347,7 +404,13 @@ function ConnectionForm({ provider }: Props) {
             </div>
           ) : (
             <button type="submit" className="button primary" disabled={disabled}>
-              {ai ? "Test model →" : "Test connection →"}
+              {oauth
+                ? settings.linear_oauth
+                  ? "Reconnect with Linear"
+                  : "Connect with Linear"
+                : ai
+                  ? "Test model →"
+                  : "Test connection →"}
             </button>
           )}
         </form>
@@ -372,21 +435,27 @@ function Details({ provider }: Props) {
     const linear = provider === "linear";
     return (
       <section className="panel pad stack">
-        <h2>Shared read access</h2>
+        <h2>Shared access</h2>
         {settings[provider] && (
           <div className="selection tight">
             <strong>Currently saved</strong>
             <code>{settings[provider]}</code>
+            {linear && (
+              <small>
+                {settings.linear_oauth ? "Linear app · OAuth" : "API keys"} ·{" "}
+                {settings.linear_writes ? "Confirmed writes" : "Read only"}
+              </small>
+            )}
           </div>
         )}
         <p>
           {linear
             ? "Share issue titles and workflow states from one Linear project."
-            : "Share monitor status and optionally service telemetry."}
+            : "Hoot can query monitors, logs, metrics and traces available to this service account."}
         </p>
         <p>
           {linear
-            ? "Use a read key. A separate writer enables confirmed changes for every participant."
+            ? "Read access is sufficient for investigation. Enabling writes lets every eligible participant confirm changes."
             : "Use a read-only service account."}{" "}
           Everyone who can read the channel can see the answers.
         </p>
@@ -394,7 +463,7 @@ function Details({ provider }: Props) {
         <code>
           {linear
             ? "@Hoot what is the status of ENG-42 in Linear?"
-            : "@Hoot check the Datadog monitor"}
+            : "@Hoot are any Datadog monitors alerting?"}
         </code>
         <small>For a text-only model use {linear ? "@Hoot linear ENG-42" : "@Hoot datadog"}.</small>
         <Guide provider={provider} />
