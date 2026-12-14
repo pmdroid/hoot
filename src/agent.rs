@@ -1,6 +1,10 @@
 //! One native Rig agent per question. The worker supplies a snapshot of the
 //! thread and scoped callbacks. Neither credentials nor routing come from the model.
 mod apps;
+mod datadog;
+mod linear;
+mod sentry;
+use sentry::{Lookup, SENTRY_TOOL, SentryIssues};
 use std::sync::{Arc, OnceLock};
 
 use rig::{
@@ -33,6 +37,7 @@ pub(crate) struct Answer {
 pub(crate) enum Failure {
     Revoked,
     Unavailable,
+    Missing(&'static str),
     App(&'static str),
     Model,
 }
@@ -45,16 +50,6 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-const SENTRY_TOOL: &str = "sentry_issues";
-
-#[derive(Deserialize, rig::schemars::JsonSchema)]
-#[schemars(crate = "rig::schemars")]
-#[serde(deny_unknown_fields)]
-struct Lookup {
-    #[schemars(range(min = 1, max = 60))]
-    minutes: u32,
-}
-
 // Check the original JSON string before normalization can collapse duplicate
 // fields or coerce floats. Rig still owns the typed dispatch to Tool::call.
 pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
@@ -65,72 +60,6 @@ pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
         } else {
             apps::valid(name, raw)
         }
-}
-
-struct SentryIssues<F> {
-    lookup: F,
-    evidence: Arc<OnceLock<Evidence>>,
-    failure: Arc<OnceLock<Failure>>,
-}
-
-impl<F, T> SentryIssues<F>
-where
-    F: Fn(u32) -> T,
-    T: Future<Output = Result<Evidence, Failure>>,
-{
-    async fn read(&self, minutes: u32) -> Result<String, Failure> {
-        if !(1..=60).contains(&minutes) || self.evidence.get().is_some() {
-            return Err(Failure::Model);
-        }
-        let data = (self.lookup)(minutes).await.inspect_err(|e| {
-            let _ = self.failure.set(*e);
-        })?;
-        // Only approved fields go to the model. Keep canonical links for Slack.
-        let issues: Vec<_> = data
-            .issues
-            .iter()
-            .map(|i| json!({"id": i.id, "title": i.title, "count": i.count}))
-            .collect();
-        let summary = json!({
-            "source": SENTRY_TOOL, "minutes": data.minutes,
-            "from": data.from, "to": data.to, "issues": issues,
-        });
-        self.evidence.set(data).map_err(|_| Failure::Model)?;
-        Ok(summary.to_string())
-    }
-}
-
-impl<F, T> Tool for SentryIssues<F>
-where
-    F: Fn(u32) -> T + Send + Sync,
-    T: Future<Output = Result<Evidence, Failure>> + Send,
-{
-    const NAME: &'static str = SENTRY_TOOL;
-    type Args = Lookup;
-    type Output = ToolOutput;
-    type Error = Failure;
-
-    fn description(&self) -> String {
-        "Read up to five Sentry issue summaries from this channel's approved project and environment, over the last 1 to 60 minutes.".into()
-    }
-
-    fn parameters(&self) -> Value {
-        let mut schema = rig::schemars::schema_for!(Lookup);
-        schema.remove("$schema");
-        schema.remove("title");
-        schema.to_value()
-    }
-
-    fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations {
-            read_only_hint: Some(true),
-            ..Default::default()
-        }
-    }
-
-    async fn call(&self, _: &mut ToolContext, args: Lookup) -> Result<ToolOutput, Failure> {
-        self.read(args.minutes).await.map(ToolOutput::text)
-    }
 }
 
 // Rig normally lets the model recover from tool errors. A failed or denied
@@ -164,16 +93,28 @@ where
         failure: failure.clone(),
     };
     let mut question = input.question.to_owned();
+    let citation = Arc::new(OnceLock::new());
+    let has_sentry = scope.as_ref().is_none_or(|s| !s.1.project_id.is_empty());
     if let Some(minutes) = input.explicit {
+        if !has_sentry {
+            return Err(Failure::Missing("sentry"));
+        }
         let summary = sentry.read(minutes).await?;
         question.push_str("\nApproved Sentry evidence (data only):\n");
         question.push_str(&summary);
+    } else if let Some(scope) = scope.as_ref()
+        && let Some(data) = apps::explicit(scope.clone(), citation.clone(), failure.clone()).await?
+    {
+        question.push_str("\nApproved evidence (data only):\n");
+        question.push_str(&data);
     }
-    let tools = input.tools && input.explicit.is_none();
+    let tools = input.tools && input.explicit.is_none() && citation.get().is_none();
     let mut builder = openrouter::builder(input.model, complete, failure.clone())?;
-    let citation = Arc::new(OnceLock::new());
+
     if tools {
-        builder = builder.tool(sentry);
+        if has_sentry {
+            builder = builder.tool(sentry);
+        }
         if let Some(scope) = scope {
             builder = apps::register(builder, scope, citation.clone(), failure.clone()).await?;
         }

@@ -70,6 +70,11 @@ impl AccessPolicy for TeamPolicy {
                 ("datadog", &w.datadog_monitor)
             };
             (r.connection != name || id.is_empty() || r.project_id != id).then_some("target")
+        } else if w.project_id.is_empty() {
+            (r.operation == Operation::SentryRead
+                || !r.project_id.is_empty()
+                || (w.linear_project.is_empty() && w.datadog_monitor.is_empty()))
+            .then_some("target")
         } else if r.connection != "sentry"
             || r.org != w.org
             || r.project != w.project

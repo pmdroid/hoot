@@ -39,12 +39,22 @@ function useConnections(): ConnectionInfo[] {
 }
 export function Overview() {
   const {
-    settings: { channel, active },
+    settings: { channel, active, linear, datadog, sentry },
     navigate,
     busy,
   } = useDashboard();
   const steps = [
-    ...useConnections(),
+    ...useConnections().slice(0, 2),
+    {
+      id: "apps",
+      label: "Data sources",
+      detail:
+        [sentry && "Sentry", linear && "Linear", datadog && "Datadog"]
+          .filter(Boolean)
+          .join(" · ") || "Connect Sentry, Linear or Datadog.",
+      page: "apps" as const,
+      done: !!(linear || sentry || datadog),
+    },
     {
       id: "owl",
       label: active ? "Team replies" : "Review and activate",

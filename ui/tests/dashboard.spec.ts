@@ -199,7 +199,12 @@ test("saving the Sentry project leaves Hoot paused until a verified channel is a
   api.expectPost("settings/activate", { channel: channel.id, revision: 3 }, live);
   api.expectPost("settings/pause", {}, { ...live, active: false, revision: 5 });
   await page.goto("/");
-  await button(page, /Sentry/).click();
+  await button(page, /Data sources/).click();
+  await page
+    .locator("section.panel")
+    .filter({ has: page.getByRole("heading", { name: "Sentry", exact: true }) })
+    .getByRole("button", { name: "Connect" })
+    .click();
   await page.getByPlaceholder(/Paste a dedicated/).fill(key);
   await page.getByPlaceholder("Organization slug").fill(source.org);
   await page.getByPlaceholder("Project slug").fill(source.project);
@@ -352,5 +357,30 @@ for (const provider of ["linear", "datadog"] as const) {
     page.once("dialog", (dialog) => dialog.accept());
     await button(page, /Disconnect/).click();
     await expect(page.getByText(/disconnected/)).toBeVisible();
+  });
+}
+
+for (const provider of ["linear", "datadog"] as const) {
+  test("activate a text-only model with only " + provider, async ({ page, api }) => {
+    const target =
+      provider === "linear" ? "11111111-2222-4333-8444-555555555555" : "datadoghq.eu/1234";
+    api.settings = { ...empty, openrouter: { model: chat.id, tools: false }, [provider]: target };
+    api.expectPost("channel", { channel: channel.id }, channel);
+    api.expectPost(
+      "settings/activate",
+      { revision: 1, channel: channel.id },
+      { ...api.settings, active: true, revision: 2, channel: channel.id },
+    );
+    await page.goto("/");
+    await button(page, /Review and activate/).click();
+    await expect(page.getByText(target, { exact: true })).toBeVisible();
+    await page.getByRole("combobox", { name: "Internal public channel" }).selectOption(channel.id);
+    await button(page, /Activate Hoot/).click();
+    await expect(page.getByText("Hoot is live")).toBeVisible();
+    await expect(
+      page.getByText(provider === "linear" ? "@Hoot linear ENG-42" : "@Hoot datadog", {
+        exact: true,
+      }),
+    ).toBeVisible();
   });
 }

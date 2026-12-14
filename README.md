@@ -4,7 +4,7 @@ Hoot investigates Sentry issues, Linear tickets and Datadog monitor status in sh
 
 ## Setup guides
 
-Start with installation, then connect Slack, OpenRouter and Sentry in order. The guides also ship with the binary under `/docs`. The sign-in screen and **Apps** cards link directly to the relevant instructions.
+Start with installation, then connect Slack, OpenRouter and at least one of Sentry, Linear or Datadog. The guides also ship with the binary under `/docs`. The sign-in screen and **Apps** cards link directly to the relevant instructions.
 
 | Guide | What it covers |
 | --- | --- |
@@ -43,7 +43,7 @@ make test-ui
 CHROMIUM_PATH=/usr/bin/chromium make test-ui
 ```
 
-The PostgreSQL suite includes the [end-to-end pilot](src/pilot.rs). It exercises claim, setup, activation, concurrent questions, an out-of-order reply, history, a live model change, a worker restart, ambiguous delivery, pause and revocation. Slack, Sentry and OpenRouter responses are synthetic. The Socket Mode tests use a local WebSocket. No workspace messages are sent by the tests.
+The PostgreSQL suite includes the [end-to-end pilot](src/pilot.rs). It exercises claim, setup, activation, concurrent questions, an out-of-order reply, history, a live model change, a worker restart, ambiguous delivery, pause and revocation. Slack, Sentry, Linear, Datadog and OpenRouter responses are synthetic. The Socket Mode tests use a local WebSocket. No workspace messages are sent by the tests.
 
 ## Connect the pilot
 
@@ -51,15 +51,25 @@ Hoot starts paused. Sign in as an active Slack workspace owner or admin and conf
 
 * **Apps → OpenRouter** — Enter a dedicated workspace API key with a spend limit. Load the account catalog and search by name, provider or exact ID. Pick a text chat model, test the route and save. The synthetic probe checks native tool use when available. A model change using the existing key takes effect on new requests. In-flight requests retain their model. Hoot never picks a replacement model silently.
 * **Apps → Sentry** — Use a Sentry service account scoped to the selected project with project and issue read access (`project:read` and `event:read`). Choose one organization slug, project slug and environment suitable for everyone who can read this channel. Hoot verifies them at `sentry.io` and returns up to five grouped issue summaries with UTC time bounds, safe error categories, counts and canonical links. Raw events, exception text and stack traces stay in Sentry.
+* **Apps → Linear** — Connect a project UUID and service account API key to read issue titles and workflow states.
+* **Apps → Datadog** — Choose a site and monitor ID, then supply the organization API key and service account application key.
 * **Activation** — Verify the channel and review the audience before enabling Hoot. Everyone eligible in the selected channel has the same read access. Anyone who can read its history can see shared answers. Private channels, DMs and externally shared channels are excluded. Group syncing, per-user rules and private answers are outside this pilot.
 
-Ask `@Hoot what checkout errors appeared in the past 30 minutes?` or use `@Hoot sentry 30m` for an explicit lookup with any chat model. The latter accepts 1–60 minutes. A text-only model can discuss shared evidence. It cannot initiate service reads. Each participant gets a separately addressed reply under the original root. A teammate can follow up without another mention for 30 minutes after the last admitted question. A later question can see up to 12 prior confirmed turns from that root, within the input budget.
+Use one connected source per question. These commands work with any selected chat model.
+
+| Slack message | Answer |
+| --- | --- |
+| `@Hoot sentry 30m` | Up to five issue groups over the last 30 minutes. Choose 1–60 minutes. |
+| `@Hoot linear ENG-42` | Title, current workflow state and issue link. Substitute your issue key. |
+| `@Hoot datadog` | Current monitor state and link. This does not establish past uptime. |
+
+With a tool-capable model, you can also ask naturally, for example `@Hoot what checkout errors appeared in the past 30 minutes?` A text-only model can discuss shared evidence. It cannot initiate service reads. Each participant gets a separately addressed reply under the original root. A teammate can follow up without another mention for 30 minutes after the last admitted question. A later question can see up to 12 prior confirmed turns from that root, within the input budget.
 
 ### Agent loop and sessions
 
-Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers `SentryIssues` as a typed Rig `Tool` for models that support tools. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, configured projects and monitors also enable `linear_issue` and `datadog_monitors`. Each run allows one provider read and up to two model requests. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
+Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, configured projects and monitors also enable `linear_issue` and `datadog_monitors`. Each run allows one provider read and up to two model requests. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
 
-Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, Sentry read and Slack reply. The tool accepts only a time window. Hoot supplies the approved project, environment and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
+Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved project, environment and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
 
 ### Operating limits and recovery
 
@@ -80,5 +90,5 @@ Hoot owns permissions, sessions and delivery. The worker loads confirmed turns f
 | Admin UI, model picker and credential rotation | [React components](ui/src), [static assets](assets), [settings.rs](src/settings.rs) |
 | Socket Mode, membership and posting | [slack.rs](src/slack.rs), [socket.rs](src/slack/socket.rs) |
 | Durable thread history and outbox | [queue.rs](src/queue.rs), [migrations](migrations) |
-| Rig agent, Sentry tool and OpenRouter request limits | [agent.rs](src/agent.rs), [openrouter.rs](src/providers/openrouter.rs) |
+| Rig agent, typed tools and HTTP clients | [agent.rs](src/agent.rs), [tools](src/agent), [providers](src/providers) |
 | Authorization, dispatch and evidence | [policy.rs](src/policy.rs), [worker.rs](src/worker.rs), [providers](src/providers) |

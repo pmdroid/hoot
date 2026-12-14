@@ -21,6 +21,23 @@ export function sourceName(s: Source) {
   return s.org + " / " + s.project + " · " + s.environment;
 }
 export function Mark({ name, size = 32 }: { name: string; size?: number }) {
+  if (name === "apps")
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 32 32"
+        fill="none"
+        stroke="#8769e7"
+        strokeWidth="2.4"
+        aria-hidden="true"
+      >
+        <rect x="4" y="4" width="10" height="10" rx="3" />
+        <rect x="18" y="4" width="10" height="10" rx="3" />
+        <rect x="4" y="18" width="10" height="10" rx="3" />
+        <path d="M18 23h10m-5-5v10" />
+      </svg>
+    );
   if (name === "linear" || name === "datadog")
     return (
       <svg aria-hidden="true" width={size} height={size} viewBox="0 0 32 32">
@@ -141,15 +158,30 @@ export function Notice({
 
 export function Preview() {
   const {
-    settings: { sentry },
+    settings: { sentry, linear, datadog },
   } = useDashboard();
   const scope = sentry ? " in " + sentry.project + " · " + sentry.environment : "";
-  const messages = [
-    ["Alex", "@Hoot sentry 30m"],
-    ["Hoot", "Sentry recorded a timeout" + scope + " in the last 30 minutes."],
-    ["Sam", "How many times did it happen?"],
-    ["Hoot", "Sentry counted seven occurrences in that window."],
-  ];
+  const messages =
+    !sentry && linear
+      ? [
+          ["Alex", "@Hoot linear ENG-42"],
+          ["Hoot", "ENG-42 · Checkout timeout is in progress."],
+          ["Sam", "Is it finished?"],
+          ["Hoot", "No. Linear still shows In Progress."],
+        ]
+      : !sentry && datadog
+        ? [
+            ["Alex", "@Hoot datadog"],
+            ["Hoot", "The checkout monitor is in Alert."],
+            ["Sam", "Does that cover the last hour?"],
+            ["Hoot", "That is its current state only."],
+          ]
+        : [
+            ["Alex", "@Hoot sentry 30m"],
+            ["Hoot", "Sentry recorded a timeout" + scope + " in the last 30 minutes."],
+            ["Sam", "How many times did it happen?"],
+            ["Hoot", "Sentry counted seven occurrences in that window."],
+          ];
   return (
     <aside className="panel preview stack">
       <div className="row">
@@ -171,7 +203,7 @@ export function Preview() {
           <div className="tight">
             <strong>{who}</strong>
             <p>{text}</p>
-            {i === 1 && <small>Sentry · Example issue</small>}
+            {i === 1 && (sentry || (!linear && !datadog)) && <small>Sentry · Example issue</small>}
           </div>
         </div>
       ))}

@@ -1,19 +1,14 @@
 use super::*;
 use crate::{
     App, Job, policy,
-    providers::apps::{Target, issue_key},
+    providers::{apps::Target, linear::issue_key},
     queue, settings,
 };
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IssueArgs {
-    identifier: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MonitorArgs {}
-
+use super::{
+    datadog::{Datadog, MonitorArgs},
+    linear::{IssueArgs, Linear},
+};
 pub(super) fn valid(name: &str, raw: &str) -> bool {
     match name {
         Linear::NAME => serde_json::from_str::<IssueArgs>(raw)
@@ -23,19 +18,22 @@ pub(super) fn valid(name: &str, raw: &str) -> bool {
     }
 }
 
-struct Read {
+pub(super) struct Read {
     scope: Arc<(App, Job)>,
     target: Target,
     citation: Arc<OnceLock<String>>,
     failure: Arc<OnceLock<Failure>>,
 }
 impl Read {
-    async fn execute(&self, id: Option<&str>) -> Result<ToolOutput, Failure> {
-        self.fetch(id).await.inspect_err(|err| {
-            let _ = self.failure.set(*err);
-        })
+    pub(super) async fn execute(&self, id: Option<&str>) -> Result<ToolOutput, Failure> {
+        self.fetch(id)
+            .await
+            .map(ToolOutput::text)
+            .inspect_err(|err| {
+                let _ = self.failure.set(*err);
+            })
     }
-    async fn fetch(&self, id: Option<&str>) -> Result<ToolOutput, Failure> {
+    async fn fetch(&self, id: Option<&str>) -> Result<String, Failure> {
         let (app, job) = &*self.scope;
         let key = settings::run_secret(app, self.target.provider(), job.scope_revision)
             .await
@@ -68,52 +66,7 @@ impl Read {
         self.citation
             .set(summary.link)
             .map_err(|_| Failure::Model)?;
-        Ok(ToolOutput::text(summary.data.to_string()))
-    }
-}
-
-struct Linear(Read);
-impl Tool for Linear {
-    const NAME: &'static str = "linear_issue";
-    type Args = IssueArgs;
-    type Error = Failure;
-    type Output = ToolOutput;
-    fn description(&self) -> String {
-        "Look up a Linear issue title and current status by issue key, such as ENG-42, in the approved project.".into()
-    }
-    fn parameters(&self) -> Value {
-        json!({"type":"object","properties":{"identifier":{"type":"string","pattern":"^[A-Z0-9]{1,32}-[1-9][0-9]*$"}},"required":["identifier"],"additionalProperties":false})
-    }
-    fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations {
-            read_only_hint: Some(true),
-            ..Default::default()
-        }
-    }
-    async fn call(&self, _: &mut ToolContext, args: IssueArgs) -> Result<ToolOutput, Failure> {
-        self.0.execute(Some(&args.identifier)).await
-    }
-}
-struct Datadog(Read);
-impl Tool for Datadog {
-    const NAME: &'static str = "datadog_monitors";
-    type Args = MonitorArgs;
-    type Error = Failure;
-    type Output = ToolOutput;
-    fn description(&self) -> String {
-        "Read the current status of the channel's approved Datadog monitor.".into()
-    }
-    fn parameters(&self) -> Value {
-        json!({"type":"object","properties":{},"additionalProperties":false})
-    }
-    fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations {
-            read_only_hint: Some(true),
-            ..Default::default()
-        }
-    }
-    async fn call(&self, _: &mut ToolContext, _: MonitorArgs) -> Result<ToolOutput, Failure> {
-        self.0.execute(None).await
+        Ok(summary.data.to_string())
     }
 }
 
@@ -140,4 +93,43 @@ pub(super) async fn register(
         builder = builder.tool(Datadog(read(Target::Datadog(w.datadog_monitor))));
     }
     Ok(builder)
+}
+
+/// Only the current human message can select a fixed lookup.
+pub(super) async fn explicit(
+    scope: Arc<(App, Job)>,
+    citation: Arc<OnceLock<String>>,
+    failure: Arc<OnceLock<Failure>>,
+) -> Result<Option<String>, Failure> {
+    let (app, job) = &*scope;
+    let words: Vec<_> = job.text.split_whitespace().collect();
+    let (target, id) = match words.as_slice() {
+        [cmd, key] if cmd.eq_ignore_ascii_case("linear") && key.contains('-') => {
+            let key = key.to_ascii_uppercase();
+            issue_key(&key).map_err(|_| Failure::App("linear"))?;
+            let w = queue::live_workspace(app, job)
+                .await
+                .map_err(|_| Failure::Revoked)?;
+            (Target::Linear(w.linear_project), Some(key))
+        }
+        [cmd] if cmd.eq_ignore_ascii_case("datadog") => {
+            let w = queue::live_workspace(app, job)
+                .await
+                .map_err(|_| Failure::Revoked)?;
+            (Target::Datadog(w.datadog_monitor), None)
+        }
+        _ => return Ok(None),
+    };
+    if target.id().is_empty() {
+        return Err(Failure::Missing(target.provider()));
+    }
+    Read {
+        target,
+        scope,
+        citation,
+        failure,
+    }
+    .fetch(id.as_deref())
+    .await
+    .map(Some)
 }

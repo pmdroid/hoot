@@ -2,7 +2,7 @@
 
 Hoot uses one internal Slack app in one workspace. Socket Mode receives messages. Sign in with Slack authenticates dashboard operators. You need permission to install an app and an active **Slack workspace owner or admin** to claim Hoot.
 
-Choose one public, internal channel where everyone who can read the history may see Sentry summaries. Hoot sends accepted questions, recent context from that thread and selected summaries to the configured OpenRouter model. Keep secrets out of the channel.
+Choose one public, internal channel where everyone who can read the history may see the connected apps’ summaries. Hoot sends accepted questions, recent context from that thread and selected summaries to the configured OpenRouter model. Keep secrets out of the channel.
 
 ## 1. Prepare HTTPS
 
@@ -63,14 +63,14 @@ printf 'Authorization: Bearer %s\n' "$SLACK_BOT_TOKEN" |
 1. Run `hoot check` with the runtime environment. On a fresh or paused installation it checks the bot identity and opens a short-lived Socket Mode connection to verify the app ID. An active installation skips the socket probe to avoid competing for events.
 2. Start one instance with `hoot serve`. Hoot starts paused on first setup.
 3. Open your HTTPS dashboard, select **Sign in with Slack** in the installed workspace and choose **Claim ownership**. The first eligible person to confirm becomes Hoot owner. Signing in alone leaves the claim open.
-4. Under **Apps**, test and save [OpenRouter](openrouter.md) and [Sentry](sentry.md). Choose a project and environment appropriate for the entire channel.
+4. Under **Apps**, test and save [OpenRouter](openrouter.md) and at least one of [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Choose data appropriate for the entire channel.
 5. Under **Apps → Review activation**, select the channel or enter its ID from Slack channel details and select **Verify channel**. Review the audience and source, then select **Activate Hoot**.
 
 To add a dashboard admin, the Hoot owner copies the member ID from the person’s Slack profile, enters it under **Admins**, selects **Look up member** and confirms **Add admin**. Channel participants need no dashboard login. Before the owner leaves, transfer ownership to an existing Hoot admin within five minutes of signing in. Both sessions are revoked and the previous owner becomes an admin. Reinstalling preserves ownership.
 
 ## 5. Verify in Slack
 
-This test shares real results with the channel and may incur OpenRouter charges. Send a new message using a real mention from Slack's picker, such as `@Hoot sentry 30m`. This requests the last 30 minutes of issues and works with any configured chat model. Expect one reply addressed to you in that thread. Have another active workspace member ask a follow-up in the same thread without mentioning Hoot. After 30 minutes without an accepted question, mention Hoot again.
+This test shares real results with the channel and may incur OpenRouter charges. Send a new message using a real mention from Slack's picker, using a connected app. Try `@Hoot sentry 30m`, `@Hoot linear ENG-42` with a real issue key, or `@Hoot datadog`. These work with any configured chat model. Expect one reply addressed to you in that thread. Have another active workspace member ask a follow-up in the same thread without mentioning Hoot. After 30 minutes without an accepted question, mention Hoot again.
 
 Use **Pause Hoot** to stop new questions and block queued replies. An existing admin session can pause during a Slack outage. Messages already sent to Slack cannot be recalled.
 

@@ -7,6 +7,8 @@
 //! $20/M input and $80/M output tokens with no fixed request charge. Set
 //! a dedicated key spend limit as the hard cap across calls and retries.
 pub mod apps;
+mod datadog;
+pub(crate) mod linear;
 pub(crate) mod openrouter;
 mod sentry;
 pub use sentry::sentry_url;
@@ -57,7 +59,11 @@ impl Providers for Client {
         target: &apps::Target,
         id: Option<&str>,
     ) -> Result<apps::Summary> {
-        self.read_app(key, target, id).await
+        let _slot = self.slots.try_acquire()?;
+        match target {
+            apps::Target::Linear(project) => linear::read(self, key, project, id).await,
+            apps::Target::Datadog(value) => datadog::read(self, key, value).await,
+        }
     }
     async fn chat(&self, key: &str, request: &Value) -> Result<Value> {
         self.completion(key, request).await

@@ -713,3 +713,79 @@ async fn removing_a_monitor_invalidates_pending_work_and_erases_both_keys(
     assert!(p.slack.sent.lock().unwrap().is_empty());
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    for (i, (provider, target, ask, command, tool)) in [
+        (
+            "linear",
+            "11111111-2222-4333-8444-555555555555",
+            "Linear status",
+            "linear eng-42",
+            "linear_issue",
+        ),
+        (
+            "datadog",
+            "datadoghq.eu/1234",
+            "Datadog status",
+            "datadog",
+            "datadog_monitors",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let previous = if i == 0 { "sentry" } else { "linear" };
+        p.post(
+            "/api/settings/disconnect",
+            json!({"provider":previous,"revision":workspace(&p.app).await?.revision}),
+        )
+        .await?;
+        p.configure(json!({"provider":provider,"target":target,"key":"fixture-secret-api:fixture-secret-app"})).await?;
+        p.configure(json!({"provider":"openrouter","model":"google/flash"}))
+            .await?;
+        p.activate().await?;
+        p.providers.prompts.lock().unwrap().clear();
+        p.providers.external.lock().unwrap().clear();
+        let mut root = question(20 + i as u32 * 10, "U2", ask);
+        root.mention = true;
+        root.root = root.ts.clone();
+        assert!(queue::admit(&p.app, &root).await?);
+        p.step(Stage::Read).await?;
+        p.step(Stage::Send).await?;
+        p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+            .await?;
+        for (n, text) in [command, "What was its status?", "sentry 30m"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut event = question(21 + i as u32 * 10 + n as u32, "U1", text);
+            event.root = root.ts.clone();
+            assert!(queue::admit(&p.app, &event).await?);
+            p.step(Stage::Read).await?;
+            p.step(Stage::Send).await?;
+        }
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 4);
+        assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(prompts[0]["tools"][0]["function"]["name"], tool);
+        assert!(prompts[2].get("tools").is_none());
+        assert!(
+            prompts[2]["messages"]
+                .to_string()
+                .contains("Approved evidence")
+        );
+        assert!(prompts[3]["messages"].to_string().contains(command));
+        assert_eq!(
+            p.providers.external.lock().unwrap().as_slice(),
+            [target, target]
+        );
+        assert!(p.providers.reads.lock().unwrap().is_empty());
+        let posts = p.slack.sent.lock().unwrap();
+        assert!(posts[i * 4 + 1].3.ends_with(provider));
+        assert!(posts[i * 4 + 3].3.contains("connection is missing"));
+    }
+    Ok(())
+}

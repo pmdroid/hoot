@@ -598,8 +598,12 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     if req.revision != w.revision || w.active {
         return Err(stale());
     }
-    if w.model.is_empty() || w.project_id.is_empty() {
-        return Err(ApiError::bad("Set up OpenRouter and Sentry first."));
+    if w.model.is_empty()
+        || (w.project_id.is_empty() && w.linear_project.is_empty() && w.datadog_monitor.is_empty())
+    {
+        return Err(ApiError::bad(
+            "Set up OpenRouter and at least one data source first.",
+        ));
     }
 
     // No workspace locks during provider I/O. A concurrent pause bumps revision
@@ -621,13 +625,15 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         id: w.model,
         tools: w.tools,
     };
-    let source = Selection::Source(Source {
-        org: w.org,
-        project: w.project,
-        project_id: w.project_id,
-        environment: w.environment,
-    });
-    let mut connections = vec![model, source];
+    let mut connections = vec![model];
+    if !w.project_id.is_empty() {
+        connections.push(Selection::Source(Source {
+            org: w.org,
+            project: w.project,
+            project_id: w.project_id,
+            environment: w.environment,
+        }));
+    }
     if !w.linear_project.is_empty() {
         connections.push(Selection::App(Target::Linear(w.linear_project)));
     }
@@ -673,7 +679,10 @@ async fn disconnect(
 ) -> Response {
     let admin = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
-    if !matches!(req.provider, Provider::Linear | Provider::Datadog) {
+    if !matches!(
+        req.provider,
+        Provider::Linear | Provider::Datadog | Provider::Sentry
+    ) {
         return Err(ApiError::bad("Only optional connections can be removed."));
     }
     let provider = req.provider.name();
@@ -681,6 +690,11 @@ async fn disconnect(
     auth::check_write(&mut tx, &admin).await?;
     let saved = sqlx::query_as::<_, Workspace>(
         "UPDATE workspace SET
+        org=CASE WHEN $4='sentry' THEN '' ELSE org END,
+        project=CASE WHEN $4='sentry' THEN '' ELSE project END,
+        project_id=CASE WHEN $4='sentry' THEN '' ELSE project_id END,
+        environment=CASE WHEN $4='sentry' THEN '' ELSE environment END,
+        sentry_key_revision=CASE WHEN $4='sentry' THEN 0 ELSE sentry_key_revision END,
         linear_project=CASE WHEN $4='linear' THEN '' ELSE linear_project END,
         datadog_monitor=CASE WHEN $4='datadog' THEN '' ELSE datadog_monitor END,
         linear_key_revision=CASE WHEN $4='linear' THEN 0 ELSE linear_key_revision END,

@@ -344,7 +344,7 @@ function ConnectionForm({ provider }: Props) {
             </button>
           )}
         </form>
-        {extra && saved && !proof && (
+        {!ai && saved && !proof && (
           <button type="button" className="link" disabled={disabled} onClick={disconnect}>
             Disconnect {heading}
           </button>
@@ -386,7 +386,7 @@ function Details({ provider }: Props) {
             ? "@Hoot what is the status of ENG-42 in Linear?"
             : "@Hoot check the Datadog monitor"}
         </code>
-        <small>Requires an OpenRouter model with tool calls.</small>
+        <small>For a text-only model use {linear ? "@Hoot linear ENG-42" : "@Hoot datadog"}.</small>
         <Guide provider={provider} />
       </section>
     );
@@ -397,7 +397,7 @@ function Details({ provider }: Props) {
         ["Tool calls", "Hoot can read from the apps approved for this channel."],
         [
           "Text only",
-          "Use @Hoot sentry 30m to ask Hoot for an explicit lookup. The model only sees the approved fields.",
+          "Use @Hoot sentry 30m, @Hoot linear ENG-42 or @Hoot datadog. The model only sees the approved fields.",
         ],
         [
           "One saved model",

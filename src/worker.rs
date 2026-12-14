@@ -192,6 +192,9 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
             let text = response(&answer.text, &[], None, &source(job))?;
             Ok(format!("{text}\n{}", answer.citation.unwrap()))
         }
+        Err(Failure::Missing(provider)) => Ok(format!(
+            "The {provider} connection is missing. Ask a Hoot admin to connect it in Apps."
+        )),
         Err(Failure::App(provider)) => Ok(format!(
             "I couldn't verify the {provider} result in this channel's approved scope."
         )),

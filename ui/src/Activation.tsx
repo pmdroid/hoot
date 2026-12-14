@@ -106,7 +106,8 @@ export function Activation() {
   }
 
   const manual = !channels.length || !choice;
-  const ready = sentry && openrouter;
+  const hasSource = sentry || settings.linear || settings.datadog;
+  const ready = hasSource && openrouter;
   return (
     <div className="grid">
       <section className="panel pad stack">
@@ -198,17 +199,24 @@ export function Activation() {
             including future members, can see the same details from all connected apps.
           </p>
         </div>
-        <ConnectionSummary provider="sentry" value={sentry ? sourceName(sentry) : undefined} />
+        {sentry && <ConnectionSummary provider="sentry" value={sourceName(sentry)} />}
+        {!hasSource && (
+          <button type="button" className="button" onClick={() => navigate("apps")}>
+            Choose a data source
+          </button>
+        )}
         <ConnectionSummary provider="openrouter" value={openrouter?.model} />
         {settings.linear && <ConnectionSummary provider="linear" value={settings.linear} />}
         {settings.datadog && <ConnectionSummary provider="datadog" value={settings.datadog} />}
         {(settings.linear || settings.datadog) && !openrouter?.tools && (
-          <small>Linear and Datadog require a model with tool calls.</small>
+          <small>
+            For text-only models use @Hoot linear ENG-42 or @Hoot datadog with a connected app.
+          </small>
         )}
         {active ? (
           <small>Pause Hoot before changing the channel. Pausing also stops queued replies.</small>
         ) : !ready ? (
-          <small>Connect both apps before activating.</small>
+          <small>Connect OpenRouter and at least one data source before activating.</small>
         ) : null}
         <Notice
           error={error}
