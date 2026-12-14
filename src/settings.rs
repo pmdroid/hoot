@@ -70,6 +70,7 @@ fn response(app: &App, w: &Workspace) -> Json<Value> {
             "model": w.model,
             "tools": w.tools,
         })),
+        "github_app_slug":app.config.github_app_slug,
         "github_oauth_available": app.config.github_client.is_some(),
         "github":(!w.github_owner.is_empty()).then_some(&w.github_owner),
         "linear_oauth_available":app.config.linear_client.is_some(),"linear_oauth":w.linear_oauth,

@@ -17,6 +17,7 @@ export type Settings = {
   revision: number;
   channel: string | null;
   github?: string | null;
+  github_app_slug?: string | null;
   github_oauth_available?: boolean;
   linear_oauth_available?: boolean;
   linear_oauth?: boolean;

@@ -481,6 +481,13 @@ test("GitHub App OAuth leaves a new installation pending channel review", async 
     .filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) });
   await card.getByRole("button", { name: "Connect" }).click();
   await page.getByLabel("Organization or user login").fill("acme");
+  await expect(button(page, /^Connect with GitHub$/)).toBeDisabled();
+  await page.getByLabel("GitHub App slug").fill("my-hoot");
+  await expect(page.getByRole("link", { name: /Install or configure/ })).toHaveAttribute(
+    "href",
+    "https://github.com/apps/my-hoot/installations/new",
+  );
+  await page.getByLabel(/app is installed/).check();
   await button(page, /^Connect with GitHub$/).click();
   await expect(card).toContainText("acme");
   await expect(card).toContainText("Not shared");

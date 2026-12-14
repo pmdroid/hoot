@@ -5,10 +5,17 @@ import type { Settings } from "./types";
 export function GitHub() {
   const { settings, request, write, navigate, signal, busy } = useDashboard();
   const [owner, setOwner] = useState(settings.github || "");
+  const [slug, setSlug] = useState(settings.github_app_slug || "");
+  const [installed, setInstalled] = useState(!!settings.github);
+  const appSlug = slug.trim();
+  const installUrl = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,99}$/.test(appSlug)
+    ? "https://github.com/apps/" + appSlug + "/installations/new"
+    : null;
   const [error, setError] = useState<unknown>();
   const shared =
     settings.active && settings.github && !settings.pending_sources?.includes("github");
   async function connect() {
+    if (!installed) return;
     setError(undefined);
     try {
       const grant = await write(() =>
@@ -54,7 +61,51 @@ export function GitHub() {
         }}
       >
         <h2>GitHub App</h2>
-        <p>Install the app on selected repositories, then authorize the shared account.</p>
+        <h3>1. Choose repositories on GitHub</h3>
+        <p>
+          Open the installation page, choose the account, then select{" "}
+          <strong>Only select repositories</strong>. Install or save your changes and return here.
+        </p>
+        {!settings.github_app_slug && (
+          <label className="tight">
+            GitHub App slug
+            <input
+              value={slug}
+              placeholder="my-hoot-app"
+              onChange={(e) => setSlug(e.target.value)}
+              disabled={busy}
+            />
+            <small>
+              Use the part after github.com/apps/ in your app’s public URL. Find it in{" "}
+              <a href="https://github.com/settings/apps" target="_blank" rel="noopener noreferrer">
+                GitHub App settings
+              </a>
+              .
+            </small>
+          </label>
+        )}
+        {installUrl && (
+          <a className="button primary" href={installUrl} target="_blank" rel="noopener noreferrer">
+            Install or configure repositories ↗
+          </a>
+        )}
+        {appSlug && !installUrl && (
+          <small>Check the app slug. Use letters, numbers and hyphens only.</small>
+        )}
+        <label>
+          <input
+            type="checkbox"
+            checked={installed}
+            onChange={(e) => setInstalled(e.target.checked)}
+            disabled={busy}
+          />{" "}
+          The app is installed on the intended repositories
+        </label>
+        <h3>2. Authorize the shared account</h3>
+        <small>
+          GitHub authorization verifies access to the selected repositories. It does not open the
+          repository picker.
+        </small>
         <label className="tight">
           Organization or user login
           <input
@@ -74,7 +125,7 @@ export function GitHub() {
         <Notice error={error} />
         <button
           className="button primary"
-          disabled={busy || !settings.github_oauth_available || !owner.trim()}
+          disabled={busy || !installed || !settings.github_oauth_available || !owner.trim()}
         >
           {settings.github ? "Reconnect with GitHub" : "Connect with GitHub"}
         </button>
