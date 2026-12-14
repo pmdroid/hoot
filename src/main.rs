@@ -35,14 +35,14 @@ async fn tls(cfg: &Config) -> Result<Option<RustlsConfig>> {
 
 async fn socket(app: App) {
     loop {
-        if workspace(&app).await.is_ok_and(|w| w.active) {
+        if workspace(&app).await.is_ok() {
             let stream = slack::run(app.clone());
             tokio::pin!(stream);
             loop {
                 tokio::select! {
                     _=&mut stream=>break,
                     _=sleep(Duration::from_secs(1))=>{
-                        if !workspace(&app).await.is_ok_and(|w|w.active){ break }
+                        if workspace(&app).await.is_err(){ break }
                     }
                 }
             }
@@ -68,6 +68,7 @@ async fn serve(app: App, tls: Option<RustlsConfig>) -> Result<()> {
     let handle = axum_server::Handle::new();
     let mut tasks = JoinSet::new();
     tasks.spawn(socket(app.clone()));
+    tasks.spawn(slack::invitations(app.clone()));
     let cleanup = app.clone();
     tasks.spawn(async move {
         loop {
@@ -154,26 +155,27 @@ async fn run(command: &str) -> Result<()> {
         .await
         .context("Slack bot verification failed")?;
     if command == "check" {
-        let installed: Option<(i64, bool)> =
-            sqlx::query_as("SELECT generation,active FROM workspace WHERE team_id=$1")
+        let installed: Option<i64> =
+            sqlx::query_scalar("SELECT generation FROM workspace WHERE team_id=$1")
                 .bind(&app.config.team_id)
                 .fetch_optional(&app.db)
                 .await?;
-        if let Some((generation, _)) = installed {
+        if let Some(generation) = installed {
             ensure!(
                 generation <= app.config.generation,
                 "installation generation is stale"
             );
             if generation == app.config.generation {
                 settings::check(&app).await?;
-                let w = workspace(&app).await?;
-                if w.active {
-                    app.slack.channel(&w.channel, None).await?;
+                let channels: Vec<String> = sqlx::query_scalar("SELECT channel FROM channel_workspace WHERE team_id=$1 AND generation=$2 AND active")
+                    .bind(&app.config.team_id).bind(generation).fetch_all(&app.db).await?;
+                for channel in channels {
+                    app.slack.channel(&channel, None).await?;
                 }
             }
         }
         // A second socket on a live installation would compete for events.
-        if !installed.is_some_and(|(_, active)| active) {
+        if installed.is_none() {
             app.slack
                 .verify_socket()
                 .await

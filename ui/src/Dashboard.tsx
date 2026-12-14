@@ -68,10 +68,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
       ? ["Hoot is live", "Your team can ask @Hoot in Slack."]
       : ["Welcome, " + session.name.split(" ")[0], "Set up Hoot for " + session.team + "."],
     apps: ["Apps", session.team + " · Shared workspace connections"],
-    activation: [
-      active ? "Team replies" : "Activate Hoot",
-      session.team + " · One shared Slack channel",
-    ],
+    activation: [active ? "Team replies" : "Activate Hoot", session.team + " · Slack channels"],
     admins: ["Hoot admins", session.team + " · Dashboard roles"],
     openrouter: ["OpenRouter", session.team + " · Chat model"],
     github: ["GitHub", session.team + " · Repository access"],

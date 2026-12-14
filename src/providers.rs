@@ -7,7 +7,7 @@
 //! $20/M input and $80/M output tokens with no fixed request charge. Set
 //! a dedicated key spend limit as the hard cap across calls and retries.
 pub mod apps;
-mod datadog;
+pub(crate) mod datadog;
 pub(crate) mod github;
 pub(crate) mod linear;
 pub(crate) mod openrouter;

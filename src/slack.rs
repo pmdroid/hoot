@@ -9,10 +9,13 @@ use uuid::Uuid;
 
 use crate::{Channel, Config, Delivery, Job, Member, Slack, Source, providers::sentry_url};
 
+mod markdown;
 mod socket;
 #[cfg(test)]
 pub(crate) use socket::commit;
-pub use socket::run;
+#[cfg(test)]
+pub(crate) use socket::send_invitation;
+pub use socket::{invitations, run};
 
 #[cfg(test)]
 mod tests;
@@ -177,8 +180,13 @@ fn parse_channel(channel: &Value, team: &str) -> Option<Channel> {
 fn citations<'a>(text: &'a str, source: &Source) -> (&'a str, Vec<Value>) {
     let mut body = text.trim_end_matches('\n');
     let mut links = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..10 {
         let (prefix, line) = body.rsplit_once('\n').unwrap_or(("", body));
+        if let Some(link) = markdown::citation(line) {
+            links.push(json!({"type":"mrkdwn","verbatim":true,"text":link}));
+            body = prefix;
+            continue;
+        }
         let Some((id, url)) = line
             .strip_prefix("Sentry #")
             .and_then(|s| s.split_once(" · "))
@@ -217,21 +225,29 @@ fn reply(
     {
         return None;
     }
-    // Only the trusted actor ID can trigger a mention. Keep all model output in
-    // plain-text sections, including apparent Slack commands and mass mentions.
+    // Keep the trusted requester mention and echo receipt separate from model text.
     let mut blocks = vec![json!({
         "type":"section", "block_id":format!("hoot:{id}"),
         "text":{"type":"mrkdwn","verbatim":true,"text":format!("<@{actor}>")}
     })];
-    let (body, links) = citations(text, source);
-    let mut chars = body.chars();
-    loop {
-        let part = chars.by_ref().take(3000).collect::<String>();
-        if part.is_empty() {
-            break;
+    // Show the exact proposed payload, including literal Markdown punctuation.
+    let literal = text.starts_with("Proposed action\n");
+    let (body, links) = if literal {
+        (text, vec![])
+    } else {
+        citations(text, source)
+    };
+    if literal {
+        for chars in body.chars().collect::<Vec<_>>().chunks(3000) {
+            let part: String = chars.iter().collect();
+            blocks.push(
+                json!({"type":"section","expand":true,"text":{"type":"plain_text","text":part}}),
+            );
         }
-        blocks
-            .push(json!({"type":"section","expand":true,"text":{"type":"plain_text","text":part}}));
+    } else {
+        for part in markdown::sections(body) {
+            blocks.push(json!({"type":"section","expand":true,"text":{"type":"mrkdwn","verbatim":true,"text":part}}));
+        }
     }
     if !links.is_empty() {
         blocks.push(json!({"type":"context", "elements":links}));
@@ -349,6 +365,20 @@ impl Client {
 
 #[async_trait::async_trait]
 impl Slack for Client {
+    async fn invite(&self, channel: &str, url: &str) -> Result<()> {
+        let body = json!({"channel":channel,"text":format!("Thanks for inviting Hoot! A Hoot admin can <{url}|set up this channel>. I’ll wait for approval before answering questions."),"unfurl_links":false,"unfurl_media":false});
+        let req = self
+            .http
+            .post(format!("{}/chat.postMessage", self.api()))
+            .bearer_auth(&self.config.bot_token)
+            .json(&body);
+        let (_, data) = request(req).await?;
+        ensure!(
+            data["ok"] == true && data["channel"] == channel,
+            "setup message failed"
+        );
+        Ok(())
+    }
     async fn recent(&self, channel: &str, query: &str) -> Result<Value> {
         let data = lookup(
             self.get("conversations.history")

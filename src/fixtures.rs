@@ -17,7 +17,7 @@ pub async fn app(db: PgPool) -> App {
         bot_token: "bot-test".into(),
         client_id: "client".into(),
         linear_client: Some(("test-client".into(), "test-secret".into())),
-        github_app_slug: None,
+        github_app: None,
         github_client: Some(("test-client".into(), "test-secret".into())),
         client_secret: "secret".into(),
         public_url: "https://hoot.example".into(),
@@ -33,8 +33,15 @@ pub async fn app(db: PgPool) -> App {
     app
 }
 
+pub async fn activate_channel(app: &App) {
+    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
+        SELECT team_id,generation,channel,channel,active,scope_revision,reply_mode,pending_sources FROM workspace
+        ON CONFLICT(team_id,generation,channel) DO UPDATE SET active=excluded.active,scope_revision=excluded.scope_revision,reply_mode=excluded.reply_mode")
+        .execute(&app.db).await.unwrap();
+}
 #[derive(Default)]
 pub struct FakeSlack {
+    pub invitations: Mutex<Vec<(String, String)>>,
     pub acknowledgements: Mutex<Vec<(String, String)>>,
     pub reject_reaction: AtomicBool,
     pub statuses: Mutex<Vec<(String, String, bool)>>,
@@ -50,6 +57,13 @@ pub struct FakeSlack {
 
 #[async_trait]
 impl Slack for FakeSlack {
+    async fn invite(&self, channel: &str, url: &str) -> Result<()> {
+        self.invitations
+            .lock()
+            .unwrap()
+            .push((channel.into(), url.into()));
+        Ok(())
+    }
     async fn recent(&self, _: &str, _: &str) -> Result<Value> {
         Ok(serde_json::json!([]))
     }
@@ -84,7 +98,7 @@ impl Slack for FakeSlack {
     async fn channel(&self, id: &str, actor: Option<&str>) -> Result<Channel> {
         self.verify().await?;
         ensure!(
-            id == "C1" && !self.external.load(Ordering::Relaxed),
+            matches!(id, "C1" | "C3") && !self.external.load(Ordering::Relaxed),
             "channel unavailable"
         );
         if let Some(actor) = actor {

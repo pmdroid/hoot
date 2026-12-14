@@ -3,7 +3,7 @@ use crate::tools::Action;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-pub(super) fn valid(site: &str) -> bool {
+pub(crate) fn valid(site: &str) -> bool {
     matches!(
         site,
         "datadoghq.com"

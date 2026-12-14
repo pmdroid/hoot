@@ -24,6 +24,7 @@ impl Pilot {
         sqlx::query("UPDATE workspace SET reply_mode='threads'")
             .execute(&pilot.app.db)
             .await?;
+        fixtures::activate_channel(&pilot.app).await;
         Ok(pilot)
     }
     async fn fresh(pool: PgPool) -> Result<Self> {
@@ -1437,10 +1438,9 @@ fn smart_reply(text: &str) -> Value {
 #[ignore = "requires disposable PostgreSQL"]
 async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Result<()> {
     let p = Pilot::fresh(db).await?;
-    sqlx::query("UPDATE workspace SET reply_mode='smart'")
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
         .execute(&p.app.db)
         .await?;
-    assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
     p.providers.choices.lock().unwrap().extend([
         smart_reply("SILENT"),
         smart_reply("maybe"),
@@ -1464,7 +1464,6 @@ async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Resu
             .fetch_one(&p.app.db)
             .await?
     );
-    assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
     let mut e = question(4, "U2", "Why is checkout failing?");
     e.root = e.ts.clone();
     assert!(queue::admit(&p.app, &e).await?);
@@ -1490,7 +1489,7 @@ async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Resu
 #[ignore = "requires disposable PostgreSQL"]
 async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) -> Result<()> {
     let p = Pilot::fresh(db).await?;
-    sqlx::query("UPDATE workspace SET reply_mode='smart'")
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
         .execute(&p.app.db)
         .await?;
     assert!(queue::admit(&p.app, &question(2, "U2", "stop reading this channel")).await?);
@@ -1556,7 +1555,7 @@ async fn text_only_mentions_default_until_confirmed_channel_follow(db: PgPool) -
     p.ask(7, "U1", &format!("confirm {id}")).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
     assert!(p.providers.prompts.lock().unwrap().is_empty());
-    sqlx::query("UPDATE workspace SET active=false,channel='C2'")
+    sqlx::query("UPDATE channel_settings SET active=false,channel='C2'")
         .execute(&p.app.db)
         .await?;
     p.activate().await?;
@@ -1690,7 +1689,7 @@ async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn github_app_private_key_stays_encrypted_and_pending(db: PgPool) -> Result<()> {
+async fn github_backend_installation_is_bound_once_and_pending(db: PgPool) -> Result<()> {
     use rsa::{
         RsaPrivateKey,
         pkcs1::{EncodeRsaPrivateKey, LineEnding},
@@ -1698,8 +1697,43 @@ async fn github_app_private_key_stays_encrypted_and_pending(db: PgPool) -> Resul
     let mut p = Pilot::new(db).await?;
     Arc::get_mut(&mut p.app.config).unwrap().github_client = None;
     let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?.to_pkcs1_pem(LineEnding::LF)?;
-    p.configure(json!({"provider":"github","target":"acme","app_id":"123","key":pem.as_str()}))
-        .await?;
+    Arc::get_mut(&mut p.app.config).unwrap().github_app = Some(config::GithubApp {
+        id: "123".into(),
+        owner: "acme".into(),
+        slug: "hoot-team".into(),
+        pem,
+    });
+    for install in [8, 7] {
+        let start = p
+            .post(
+                "/api/github/authorize",
+                json!({"revision":workspace(&p.app).await?.revision}),
+            )
+            .await?;
+        let url = url::Url::parse(start["url"].as_str().unwrap())?;
+        assert_eq!(url.path(), "/apps/hoot-team/installations/new");
+        let state = url.query_pairs().find(|p| p.0 == "state").unwrap().1;
+        for retry in [false, true] {
+            let path = format!(
+                "/auth/github/callback?installation_id={install}&setup_action=install&state={state}"
+            );
+            let response = web::router(p.app.clone())
+                .oneshot(
+                    Request::get(path)
+                        .header(header::COOKIE, &p.headers[header::COOKIE])
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                if install == 7 && !retry {
+                    "/?github=connected"
+                } else {
+                    "/?github=failed"
+                }
+            );
+        }
+    }
     let w = workspace(&p.app).await?;
     assert!(w.active && w.github_owner == "acme");
     assert!(
@@ -1721,5 +1755,88 @@ async fn github_app_private_key_stays_encrypted_and_pending(db: PgPool) -> Resul
             .starts_with("app:123:7:")
     );
     assert!(p.providers.grants.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let app = &p.app;
+    let membership = |id: &str, kind: &str, user: &str| {
+        json!({"envelope_id":"e","type":"events_api","payload":{
+            "type":"event_callback","event_id":id,"team_id":"T1","api_app_id":"A1",
+            "event":{"type":kind,"team":"T1","channel":"C3","channel_type":"C","user":user}
+        }})
+    };
+    for user in ["U1", "UHOOT", "UHOOT"] {
+        slack::commit(app, &membership("EvJoin", "member_joined_channel", user)).await?;
+        slack::send_invitation(app).await?;
+        assert_eq!(
+            p.slack.invitations.lock().unwrap().len(),
+            usize::from(user == "UHOOT")
+        );
+    }
+    assert_eq!(
+        p.slack.invitations.lock().unwrap()[0].1,
+        "https://hoot.example/?setup_channel=C3"
+    );
+    let mut second = question(1, "U1", "private to ops");
+    second.channel = "C3".into();
+    second.event_id = "EvOps".into();
+    assert!(!queue::admit(app, &second).await?);
+    assert!(queue::admit(app, &question(1, "U1", "engineering")).await?);
+    let first = p.take(Stage::Read).await?;
+    p.configure(json!({"provider":"datadog","target":"datadoghq.com","key":"fixture-secret-api:fixture-secret-app"})).await?;
+    let activate = || async {
+        p.post(
+            "/api/settings/activate",
+            json!({"channel":"C3","revision":workspace(app).await?.revision,"sources":["datadog"]}),
+        )
+        .await
+    };
+    let saved = activate().await?;
+    assert_eq!(saved["channels"].as_array().unwrap().len(), 2);
+    assert!(queue::admit(app, &second).await?);
+    let ops = p.take(Stage::Read).await?;
+    let a = queue::live_workspace(app, &first).await?;
+    let b = queue::live_workspace(app, &ops).await?;
+    assert_eq!(a.reply_mode, "threads");
+    assert_eq!(b.reply_mode, "mentions");
+    assert_ne!(first.scope_revision, ops.scope_revision);
+    for (job, allowed, blocked) in [(&first, "sentry", "datadog"), (&ops, "datadog", "sentry")] {
+        assert!(
+            settings::run_secret(app, allowed, job.scope_revision)
+                .await
+                .is_ok()
+        );
+        assert!(
+            settings::run_secret(app, blocked, job.scope_revision)
+                .await
+                .is_err()
+        );
+    }
+    let result = p
+        .post(
+            "/api/settings/pause-channel",
+            json!({"channel":"C3","revision":saved["revision"]}),
+        )
+        .await?;
+    assert_eq!(result["active"], true);
+    assert!(queue::live_workspace(app, &ops).await.is_err());
+    activate().await?;
+    assert!(queue::live_workspace(app, &ops).await.is_err());
+    slack::commit(app, &membership("EvLeave", "member_left_channel", "UHOOT")).await?;
+    assert_eq!(workspace(app).await?.channel, "C1");
+    queue::live_workspace(app, &first).await?;
+    p.post("/api/settings/pause", json!({})).await?;
+    assert!(queue::live_workspace(app, &first).await.is_err());
+    slack::commit(
+        app,
+        &membership("EvAgain", "member_joined_channel", "UHOOT"),
+    )
+    .await?;
+    slack::send_invitation(app).await?;
+    assert_eq!(p.slack.invitations.lock().unwrap().len(), 2);
     Ok(())
 }

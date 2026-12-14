@@ -138,6 +138,12 @@ fn response(
     let mut answer = text
         .lines()
         .map(|line| {
+            if !["://", "www.", "<@", "<!"]
+                .iter()
+                .any(|needle| line.contains(needle))
+            {
+                return line.to_owned();
+            }
             line.split_whitespace()
                 .filter(|part| {
                     !part.contains("://")

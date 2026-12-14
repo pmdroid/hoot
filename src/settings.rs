@@ -41,6 +41,7 @@ pub fn routes() -> Router<App> {
         .route("/api/settings/disconnect", post(disconnect))
         .route("/api/settings/activate", post(activate))
         .route("/api/settings/pause", post(pause))
+        .route("/api/settings/pause-channel", post(pause_channel))
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
 
@@ -60,8 +61,12 @@ fn stale() -> ApiError {
     )
 }
 
-fn response(app: &App, w: &Workspace) -> Json<Value> {
-    Json(json!({
+async fn response(app: &App, w: &Workspace) -> Response {
+    let channels:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',channel,'name',name,'active',active,'reply_mode',reply_mode,'pending_sources',pending_sources)
+        FROM channel_settings WHERE team_id=$1 AND generation=$2 ORDER BY name,channel")
+        .bind(&w.team_id).bind(w.generation).fetch_all(&app.db).await?;
+    Ok(Json(json!({
+        "channels":channels,
         "revision": w.revision,
         "active": w.active,
         "pending_sources":w.pending_sources,
@@ -70,7 +75,7 @@ fn response(app: &App, w: &Workspace) -> Json<Value> {
             "model": w.model,
             "tools": w.tools,
         })),
-        "github_app_slug":app.config.github_app_slug,
+        "github_app_owner":app.config.github_app.as_ref().map(|a| &a.owner),
         "github_oauth_available": app.config.github_client.is_some(),
         "github":(!w.github_owner.is_empty()).then_some(&w.github_owner),
         "linear_oauth_available":app.config.linear_client.is_some(),"linear_oauth":w.linear_oauth,
@@ -82,12 +87,12 @@ fn response(app: &App, w: &Workspace) -> Json<Value> {
             "project": w.project,
             "environment": w.environment,
         })),
-    }))
+    })))
 }
 
 async fn settings(State(app): State<App>, headers: HeaderMap) -> Response {
     auth::require(&app, &headers, false).await?;
-    Ok(response(&app, &workspace(&app).await?))
+    response(&app, &workspace(&app).await?).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,9 +212,32 @@ pub async fn run_secret(
         .map(Zeroizing::new)
 }
 
+// PostgreSQL keeps only the verified binding for a server-managed GitHub App.
+fn github_key(app: &App, binding: &str) -> anyhow::Result<String> {
+    let cfg = app
+        .config
+        .github_app
+        .as_ref()
+        .context("GitHub App disabled")?;
+    let prefix = format!("server:{}:{}:", cfg.id, cfg.owner);
+    let installation = binding
+        .strip_prefix(&prefix)
+        .context("GitHub App changed")?
+        .parse::<u64>()?;
+    ensure!(installation > 0, "Invalid installation");
+    Ok(format!(
+        "app:{}:{installation}:{}",
+        cfg.id,
+        cfg.pem.as_str()
+    ))
+}
+
 async fn load_secret(app: &App, provider: &str, scope: Option<i64>) -> anyhow::Result<String> {
     let bundle = stored_bundle(app, provider, scope).await?;
     let key = bundle.open(&app.config, provider, "active")?;
+    if provider == "github" && key.starts_with("server:") {
+        return github_key(app, &key);
+    }
     if matches!(provider, "linear" | "github") && key.starts_with("oauth:") {
         return oauth::authorization(app, provider, bundle.revision, &Zeroizing::new(key)).await;
     }
@@ -221,7 +249,9 @@ async fn stored_bundle(app: &App, provider: &str, scope: Option<i64>) -> anyhow:
         "SELECT c.revision, c.nonce, c.ciphertext, c.key_id
            FROM connection_credentials c JOIN workspace w USING (team_id)
           WHERE w.team_id = $1 AND w.generation = $2 AND c.provider = $3
-            AND ($4::bigint IS NULL OR (w.active AND w.scope_revision = $4 AND NOT (c.provider=ANY(w.pending_sources))))
+            AND ($4::bigint IS NULL OR (w.active AND EXISTS (
+                SELECT 1 FROM channel_settings s WHERE s.team_id=w.team_id AND s.generation=w.generation
+                AND s.active AND s.scope_revision=$4 AND NOT (c.provider=ANY(s.pending_sources)))))
             AND c.revision = CASE c.provider WHEN 'openrouter' THEN w.openrouter_key_revision
                                             WHEN 'sentry' THEN w.sentry_key_revision
                     WHEN 'github' THEN w.github_key_revision WHEN 'linear' THEN w.linear_key_revision WHEN 'datadog' THEN w.datadog_key_revision END",
@@ -257,7 +287,9 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
         if configured {
             let bundle = stored_bundle(app, provider, None).await?;
             let raw = Zeroizing::new(bundle.open(&app.config, provider, "active")?);
-            if provider == "github" && raw.starts_with("app:") {
+            if provider == "github" && raw.starts_with("server:") {
+                drop(Zeroizing::new(github_key(app, &raw)?));
+            } else if provider == "github" && raw.starts_with("app:") {
                 crate::providers::github::installation::validate(&raw)?;
             } else if provider == "github" || provider == "linear" && w.linear_oauth {
                 oauth::decode(&raw)?;
@@ -304,7 +336,6 @@ async fn models(State(app): State<App>, headers: HeaderMap, body: Body<ModelRequ
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TestRequest {
-    app_id: Option<String>,
     revision: i64,
     provider: Provider,
     key: Option<String>,
@@ -483,30 +514,12 @@ async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest
             "Reconnect with Linear or supply a replacement API key.",
         ));
     }
-    let key = if req.provider == Provider::Github {
-        let pem = Zeroizing::new(
-            req.key
-                .ok_or_else(|| ApiError::bad("Select the GitHub App private key."))?,
-        );
-        crate::providers::github::installation::prepare(
-            &*app.providers,
-            req.target.as_deref().unwrap_or_default(),
-            &field(req.app_id)?,
-            &pem,
-        )
-        .await
-        .map_err(|_| {
-            ApiError::bad("Check the GitHub App ID, private key, installation and account login.")
-        })?
-    } else {
-        key_for(&app, req.provider, req.key).await?
-    };
+    if req.provider == Provider::Github {
+        return Err(ApiError::bad("Log in with GitHub in Apps."));
+    }
+    let key = key_for(&app, req.provider, req.key).await?;
     let selection = match req.provider {
-        Provider::Github => {
-            let selection = Selection::App(Target::Github(field(req.target)?));
-            selection.retest(&app, &key).await?;
-            selection
-        }
+        Provider::Github => unreachable!(),
         Provider::Linear | Provider::Datadog => {
             let selection = Selection::App(if req.provider == Provider::Linear {
                 if req.target.is_some() {
@@ -650,7 +663,12 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
     } else {
         None
     };
-    let header = token.as_ref().map(|t| Zeroizing::new(t.header()));
+    let server = provider == "github" && key.starts_with("server:");
+    let header = if server {
+        Some(Zeroizing::new(github_key(app, &key)?))
+    } else {
+        token.as_ref().map(|t| Zeroizing::new(t.header()))
+    };
     let credential = header.as_ref().unwrap_or(&key);
     candidate.selection.retest(app, credential).await?;
     let sealed = Bundle::seal(&app.config, provider, w.revision + 1, "active", &key)?;
@@ -658,15 +676,25 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
         .as_ref()
         .map_or_else(|| key.contains(':'), |t| t.writes);
     drop(key);
-    let session = auth::require(app, headers, !oauth).await?;
+    let session = auth::require(app, headers, !oauth && !server).await?;
 
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &session).await?;
     if session.id != candidate.session_id || Instant::now() >= candidate.expires {
         return Err(stale());
     }
+    let unshared: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM channel_settings
+        WHERE team_id=$1 AND generation=$2 AND active AND NOT ($3=ANY(pending_sources)))",
+    )
+    .bind(&w.team_id)
+    .bind(w.generation)
+    .bind(provider)
+    .fetch_one(&mut *tx)
+    .await?;
     let stage = w.active
-        && (w.pending_sources.iter().any(|p| p == provider)
+        && provider != "openrouter"
+        && (unshared
             || match provider {
                 "sentry" => w.project_id.is_empty(),
                 "github" => w.github_owner.is_empty(),
@@ -730,6 +758,19 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
         }
     }
     .ok_or_else(stale)?;
+    if stage {
+        sqlx::query(
+            "UPDATE channel_settings SET pending_sources=array_append(pending_sources,$3)
+          WHERE team_id=$1 AND generation=$2 AND active AND NOT ($3=ANY(pending_sources))",
+        )
+        .bind(&w.team_id)
+        .bind(w.generation)
+        .bind(provider)
+        .execute(&mut *tx)
+        .await?;
+    } else if !saved.active {
+        pause_all(&mut tx, &saved).await?;
+    }
     sqlx::query(
         "INSERT INTO connection_credentials (team_id, provider, revision, key_id, nonce, ciphertext)
          VALUES ($1,$2,$3,$4,$5,$6)
@@ -746,7 +787,7 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
     )
     .await?;
     tx.commit().await?;
-    Ok(response(app, &saved))
+    response(app, &saved).await
 }
 
 #[derive(Deserialize)]
@@ -787,6 +828,7 @@ async fn preview(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Activation {
+    sources: Option<Vec<Provider>>,
     revision: i64,
     add_source: Option<Provider>,
     channel: String,
@@ -797,18 +839,43 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     let req = parse(body)?;
     let mut w = workspace(&app).await?;
     let add = req.add_source.map(|p| p.name());
-    if req.revision != w.revision || w.active != add.is_some() {
+    let channel_state: Option<(bool, String, Vec<String>)> = sqlx::query_as(
+        "SELECT active,reply_mode,pending_sources FROM channel_settings
+        WHERE team_id=$1 AND generation=$2 AND channel=$3",
+    )
+    .bind(&w.team_id)
+    .bind(w.generation)
+    .bind(&req.channel)
+    .fetch_optional(&app.db)
+    .await?;
+    let active = channel_state.as_ref().is_some_and(|c| c.0);
+    if req.revision != w.revision || active != add.is_some() {
         return Err(stale());
     }
+    let (_, mode, pending) = channel_state.unwrap_or((false, "mentions".into(), vec![]));
+    w.channel = req.channel.clone();
+    w.pending_sources = pending;
     if let Some(name) = add {
-        if w.channel != req.channel || !w.pending_sources.iter().any(|p| p == name) {
+        if !w.pending_sources.iter().any(|p| p == name) {
             return Err(stale());
         }
         w.pending_sources.retain(|p| p != name);
         w = w.for_channel();
     } else {
-        // The full activation screen reviews the complete list.
         w.pending_sources.clear();
+        if let Some(selected) = req.sources {
+            for (provider, connected) in [
+                (Provider::Sentry, !w.project_id.is_empty()),
+                (Provider::Linear, !w.linear_scope.is_empty()),
+                (Provider::Datadog, !w.datadog_site.is_empty()),
+                (Provider::Github, !w.github_owner.is_empty()),
+            ] {
+                if connected && !selected.contains(&provider) {
+                    w.pending_sources.push(provider.name().into());
+                }
+            }
+            w = w.for_channel();
+        }
     }
     if w.model.is_empty()
         || (w.project_id.is_empty()
@@ -865,31 +932,37 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         let key = Zeroizing::new(secret(&app, connection.provider().name()).await?);
         connection.retest(&app, &key).await?;
     }
-    channel(&app, &req.channel).await?;
+    let verified = channel(&app, &req.channel).await?;
     let session = auth::require(&app, &headers, true).await?;
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &session).await?;
     let saved = sqlx::query_as::<_, Workspace>(
         "UPDATE workspace SET active=true, channel=$4, pending_sources=$5,
-             reply_mode=CASE WHEN channel=$4 THEN reply_mode ELSE 'mentions' END,
+             reply_mode=$6,
              revision=revision+1, scope_revision=scope_revision+1
-         WHERE team_id=$1 AND generation=$2 AND revision=$3 AND active=$6 RETURNING *",
+         WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
     )
     .bind(&w.team_id)
     .bind(w.generation)
     .bind(w.revision)
     .bind(&req.channel)
     .bind(&w.pending_sources)
-    .bind(w.active)
+    .bind(&mode)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(stale)?;
+    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
+        VALUES($1,$2,$3,$4,true,$5,$6,$7) ON CONFLICT(team_id,generation,channel)
+        DO UPDATE SET active=true,name=excluded.name,scope_revision=excluded.scope_revision,
+        reply_mode=excluded.reply_mode,pending_sources=excluded.pending_sources")
+        .bind(&saved.team_id).bind(saved.generation).bind(&saved.channel).bind(verified.name)
+        .bind(saved.scope_revision).bind(&saved.reply_mode).bind(&saved.pending_sources).execute(&mut *tx).await?;
     let action = add
         .map(|p| format!("settings.share.{p}"))
         .unwrap_or_else(|| "settings.activate".to_owned());
     audit(&mut tx, &w.team_id, &session.actor, &action).await?;
     tx.commit().await?;
-    Ok(response(&app, &saved))
+    response(&app, &saved).await
 }
 
 #[derive(Deserialize)]
@@ -917,7 +990,85 @@ async fn disconnect(
     auth::check_write(&mut tx, &admin).await?;
     let saved = remove_connection(&app, &mut tx, &admin.actor, req.revision, provider).await?;
     tx.commit().await?;
-    Ok(response(&app, &saved))
+    response(&app, &saved).await
+}
+
+async fn pause_all(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    w: &Workspace,
+) -> Result<(), ApiError> {
+    sqlx::query("UPDATE channel_settings SET active=false WHERE team_id=$1 AND generation=$2")
+        .bind(&w.team_id)
+        .bind(w.generation)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelPause {
+    channel: String,
+    revision: i64,
+}
+
+async fn pause_channel(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Body<ChannelPause>,
+) -> Response {
+    let session = auth::require_pause(&app, &headers).await?;
+    let req = parse(body)?;
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &session).await?;
+    let saved = deactivate(&app, &mut tx, &req.channel, Some(req.revision))
+        .await?
+        .ok_or_else(stale)?;
+    audit(
+        &mut tx,
+        &saved.team_id,
+        &session.actor,
+        &format!("settings.pause.{}", req.channel),
+    )
+    .await?;
+    tx.commit().await?;
+    response(&app, &saved).await
+}
+
+// Serialize with activation and credential rotation. Keep workspace.active as
+// the global emergency gate and its channel as the dashboard's default tab.
+pub(crate) async fn deactivate(
+    app: &App,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    channel: &str,
+    revision: Option<i64>,
+) -> Result<Option<Workspace>, ApiError> {
+    let team = &app.config.team_id;
+    let generation = app.config.generation;
+    let current: i64 = sqlx::query_scalar(
+        "SELECT revision FROM workspace WHERE team_id=$1 AND generation=$2 FOR UPDATE",
+    )
+    .bind(team)
+    .bind(generation)
+    .fetch_one(&mut **tx)
+    .await?;
+    if revision.is_some_and(|r| r != current) {
+        return Err(stale());
+    }
+    let changed=sqlx::query("UPDATE channel_settings SET active=false WHERE team_id=$1 AND generation=$2 AND channel=$3 AND active")
+        .bind(team).bind(generation).bind(channel).execute(&mut **tx).await?;
+    if changed.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let saved=sqlx::query_as::<_,Workspace>("WITH remaining AS
+        (SELECT * FROM channel_settings WHERE team_id=$1 AND generation=$2 AND active ORDER BY scope_revision DESC LIMIT 1)
+        UPDATE workspace SET active=EXISTS(SELECT FROM remaining),revision=revision+1,
+            channel=COALESCE((SELECT channel FROM remaining),channel),
+            pending_sources=COALESCE((SELECT pending_sources FROM remaining),pending_sources),
+            reply_mode=COALESCE((SELECT reply_mode FROM remaining),reply_mode)
+        WHERE team_id=$1 AND generation=$2 RETURNING *")
+        .bind(team).bind(generation).fetch_one(&mut **tx).await?;
+    Ok(Some(saved))
 }
 
 async fn pause(State(app): State<App>, headers: HeaderMap) -> Response {
@@ -932,9 +1083,10 @@ async fn pause(State(app): State<App>, headers: HeaderMap) -> Response {
     .bind(app.config.generation)
     .fetch_one(&mut *tx)
     .await?;
+    pause_all(&mut tx, &saved).await?;
     audit(&mut tx, &saved.team_id, &session.actor, "settings.pause").await?;
     tx.commit().await?;
-    Ok(response(&app, &saved))
+    response(&app, &saved).await
 }
 
 #[cfg(test)]
@@ -965,7 +1117,8 @@ pub(crate) async fn remove_connection(
         datadog_site=CASE WHEN $4='datadog' THEN '' ELSE datadog_site END,
         linear_key_revision=CASE WHEN $4='linear' THEN 0 ELSE linear_key_revision END,
         datadog_key_revision=CASE WHEN $4='datadog' THEN 0 ELSE datadog_key_revision END,
-        active=active AND $4=ANY(pending_sources),
+        active=active AND NOT EXISTS(SELECT 1 FROM channel_settings s WHERE s.team_id=$1 AND s.generation=$2
+           AND s.active AND NOT ($4=ANY(s.pending_sources))),
         scope_revision=scope_revision+($4<>ALL(pending_sources))::int,
         pending_sources=array_remove(pending_sources,$4), revision=revision+1
         WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
@@ -977,6 +1130,8 @@ pub(crate) async fn remove_connection(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(stale)?;
+    sqlx::query("UPDATE channel_settings SET active=active AND $4, pending_sources=array_remove(pending_sources,$3)
+        WHERE team_id=$1 AND generation=$2").bind(&saved.team_id).bind(saved.generation).bind(provider).bind(saved.active).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM connection_credentials WHERE team_id=$1 AND provider=$2")
         .bind(&saved.team_id)
         .bind(provider)

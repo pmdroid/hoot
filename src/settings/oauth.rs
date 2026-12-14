@@ -14,6 +14,8 @@ pub(super) struct Start {
 pub(super) struct Callback {
     state: Option<String>,
     code: Option<String>,
+    installation_id: Option<u64>,
+    setup_action: Option<String>,
 }
 
 fn redirect_uri(app: &App) -> String {
@@ -294,7 +296,7 @@ mod tests {
 #[serde(deny_unknown_fields)]
 pub(super) struct GithubStart {
     revision: i64,
-    owner: String,
+    owner: Option<String>,
 }
 
 fn github_uri(app: &App) -> String {
@@ -310,30 +312,44 @@ pub(super) async fn github_start(
     use sha2::{Digest, Sha256};
     let session = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
-    if !crate::providers::github::owner(&req.owner) {
-        return Err(ApiError::bad("Enter a GitHub organization or user login."));
-    }
-    let (client, _) = app
-        .config
-        .github_client
-        .as_ref()
-        .ok_or_else(|| ApiError::bad("GitHub OAuth is disabled."))?;
     let state = Uuid::new_v4().to_string();
-    let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let pending = json!({"state":state,"revision":req.revision,"owner":req.owner,"verifier":verifier,"expires":Utc::now().timestamp()+600});
+    let (url, mut pending) = if let Some(cfg) = &app.config.github_app {
+        let mut url = Url::parse(&format!(
+            "https://github.com/apps/{}/installations/new",
+            cfg.slug
+        ))
+        .unwrap();
+        url.query_pairs_mut().append_pair("state", &state);
+        (url, json!({"owner":cfg.owner,"app":cfg.id}))
+    } else {
+        let owner = req
+            .owner
+            .filter(|o| crate::providers::github::owner(o))
+            .ok_or_else(|| ApiError::bad("Enter a GitHub organization or user login."))?;
+        let (client, _) = app
+            .config
+            .github_client
+            .as_ref()
+            .ok_or_else(|| ApiError::bad("GitHub OAuth is disabled."))?;
+        let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let mut url = Url::parse("https://github.com/login/oauth/authorize").unwrap();
+        url.query_pairs_mut()
+            .append_pair("client_id", client)
+            .append_pair("redirect_uri", &github_uri(&app))
+            .append_pair("state", &state)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256");
+        (url, json!({"owner":owner,"verifier":verifier}))
+    };
+    pending["state"] = json!(state);
+    pending["revision"] = json!(req.revision);
+    pending["expires"] = json!(Utc::now().timestamp() + 600);
     let saved=sqlx::query("UPDATE dashboard_session s SET github_authorization=$1 FROM workspace w WHERE s.id=$2 AND s.team_id=w.team_id AND s.generation=w.generation AND w.revision=$3")
     .bind(pending).bind(session.id).bind(req.revision).execute(&app.db).await?;
     if saved.rows_affected() != 1 {
         return Err(stale());
     }
-    let mut url = Url::parse("https://github.com/login/oauth/authorize").unwrap();
-    url.query_pairs_mut()
-        .append_pair("client_id", client)
-        .append_pair("redirect_uri", &github_uri(&app))
-        .append_pair("state", &state)
-        .append_pair("code_challenge", &challenge)
-        .append_pair("code_challenge_method", "S256");
     Ok(Json(json!({"url":url.as_str()})))
 }
 
@@ -374,32 +390,47 @@ async fn github_finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<()
         return Err(stale());
     }
     let owner = pending["owner"].as_str().ok_or_else(stale)?;
-    let verifier = pending["verifier"].as_str().ok_or_else(stale)?;
-    let code = q
-        .code
-        .filter(|s| !s.is_empty() && s.len() <= 4096)
-        .ok_or_else(stale)?;
-    let token = github_exchange(
-        app,
-        &[
-            ("code", &code),
-            ("redirect_uri", &github_uri(app)),
-            ("code_verifier", verifier),
-        ],
-    )
-    .await?;
+    let binding = if let Some(id) = pending["app"].as_str() {
+        let cfg = app
+            .config
+            .github_app
+            .as_ref()
+            .filter(|c| c.owner == owner && c.id == id)
+            .ok_or_else(stale)?;
+        let install = q.installation_id.filter(|i| *i > 0).ok_or_else(stale)?;
+        if !matches!(q.setup_action.as_deref(), Some("install" | "update")) {
+            return Err(stale());
+        }
+        let key =
+            crate::providers::github::installation::prepare(&*app.providers, owner, id, &cfg.pem)
+                .await?;
+        if !key.starts_with(&format!("app:{id}:{install}:")) {
+            return Err(stale());
+        }
+        Zeroizing::new(format!("server:{id}:{owner}:{install}"))
+    } else {
+        let verifier = pending["verifier"].as_str().ok_or_else(stale)?;
+        let code = q
+            .code
+            .filter(|s| !s.is_empty() && s.len() <= 4096)
+            .ok_or_else(stale)?;
+        let token = github_exchange(
+            app,
+            &[
+                ("code", &code),
+                ("redirect_uri", &github_uri(app)),
+                ("code_verifier", verifier),
+            ],
+        )
+        .await?;
+        token.encode()?
+    };
     let id = Uuid::new_v4();
     let candidate = Candidate {
         session_id: session.id,
         generation: w.generation,
         selection: Selection::App(Target::Github(owner.into())),
-        key: Bundle::seal(
-            &app.config,
-            "github",
-            w.revision,
-            &id.to_string(),
-            &token.encode()?,
-        )?,
+        key: Bundle::seal(&app.config, "github", w.revision, &id.to_string(), &binding)?,
         expires: Instant::now() + TEST_TTL,
         supplied: true,
     };

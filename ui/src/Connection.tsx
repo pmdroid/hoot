@@ -22,7 +22,9 @@ function ConnectionForm({ provider }: Props) {
   const [site, setSite] = useState(settings.datadog || "datadoghq.com");
   const target = dd ? site : "All accessible projects";
   const saved = settings[provider];
-  const unshared = settings.pending_sources?.includes(provider);
+  const unshared =
+    settings.channels?.every((c) => !c.active || c.pending_sources.includes(provider)) ??
+    settings.pending_sources?.includes(provider);
   const staging = !ai && (!saved || unshared);
   const canAuthorize = provider === "linear" && settings.linear_oauth_available;
   const [oauth, setOauth] = useState(!!canAuthorize && (!saved || !!settings.linear_oauth));

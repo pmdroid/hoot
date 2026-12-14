@@ -6,6 +6,12 @@ import { SignIn } from "./SignIn";
 import { Mark } from "./shared";
 import type { Page, Settings, LoginSession } from "./types";
 
+const invited = new URLSearchParams(location.search).get("setup_channel");
+if (invited && /^C[A-Z0-9]{1,63}$/.test(invited)) {
+  sessionStorage.setItem("hoot-channel", invited);
+  history.replaceState(null, "", "/");
+}
+
 type Destination = { page: Page; message?: string; failedLogin: boolean };
 type State = { session: LoginSession; settings?: Settings } | { error: unknown };
 function App() {
@@ -26,7 +32,7 @@ function App() {
       github === "connected"
         ? "GitHub connected. Review channel access in Apps."
         : github === "failed"
-          ? "GitHub authorization failed. Check the app installation, owner and token expiration settings."
+          ? "GitHub connection failed. Check the setup URL, installation owner and repository access, then try again."
           : linear === "connected"
             ? "Linear app connected. Review channel access in Apps."
             : linear === "failed"
@@ -71,7 +77,7 @@ function App() {
     return (
       <Dashboard
         initialMessage={message}
-        initialPage={safePage}
+        initialPage={sessionStorage.getItem("hoot-channel") ? "activation" : safePage}
         session={status.session}
         initial={status.settings}
         reload={reload}

@@ -4,6 +4,51 @@ use std::{env, net::SocketAddr};
 use url::Url;
 
 // Never derive Debug: tokens, the database URL and the encryption key are secrets.
+pub struct GithubApp {
+    pub slug: String,
+    pub id: String,
+    pub owner: String,
+    pub pem: zeroize::Zeroizing<String>,
+}
+
+impl GithubApp {
+    fn from_env() -> Result<Option<Self>> {
+        if ![
+            "GITHUB_APP_ID",
+            "GITHUB_APP_OWNER",
+            "GITHUB_APP_PRIVATE_KEY_FILE",
+        ]
+        .iter()
+        .any(|key| env::var_os(key).is_some())
+        {
+            return Ok(None);
+        }
+        let slug = required("GITHUB_APP_SLUG")?;
+        let id = required("GITHUB_APP_ID")?;
+        let owner = required("GITHUB_APP_OWNER")?;
+        ensure!(
+            slug.len() <= 100 && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+            "Invalid GITHUB_APP_SLUG"
+        );
+        ensure!(
+            crate::providers::github::owner(&owner),
+            "Invalid GITHUB_APP_OWNER"
+        );
+        let pem = zeroize::Zeroizing::new(
+            std::fs::read_to_string(required("GITHUB_APP_PRIVATE_KEY_FILE")?)
+                .context("Cannot read GitHub App private key")?,
+        );
+        crate::providers::github::installation::validate_config(&id, &pem)
+            .context("Invalid GitHub App ID or private key")?;
+        Ok(Some(Self {
+            slug,
+            id,
+            owner,
+            pem,
+        }))
+    }
+}
+
 pub struct Config {
     pub team_id: String,
     pub app_id: String,
@@ -13,7 +58,7 @@ pub struct Config {
     pub bot_token: String,
     pub client_id: String,
     pub linear_client: Option<(String, String)>,
-    pub github_app_slug: Option<String>,
+    pub github_app: Option<GithubApp>,
     pub github_client: Option<(String, String)>,
     pub client_secret: String,
     pub public_url: String,
@@ -85,7 +130,7 @@ impl Config {
                     required("LINEAR_CLIENT_SECRET")?,
                 )),
             },
-            github_app_slug: env::var("GITHUB_APP_SLUG").ok().filter(|v| !v.is_empty()),
+            github_app: GithubApp::from_env()?,
             github_client: match (
                 env::var_os("GITHUB_CLIENT_ID"),
                 env::var_os("GITHUB_CLIENT_SECRET"),

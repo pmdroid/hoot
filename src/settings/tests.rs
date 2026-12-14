@@ -17,7 +17,7 @@ fn config() -> Config {
         bot_token: String::new(),
         client_id: String::new(),
         linear_client: None,
-        github_app_slug: None,
+        github_app: None,
         github_client: None,
         client_secret: String::new(),
         public_url: "https://example.org".into(),
@@ -414,4 +414,29 @@ async fn sentry_discovery_proves_only_a_verified_target(db: PgPool) {
     )
     .await;
     assert_eq!(again, choices);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL"]
+async fn channel_upgrade_preserves_approvals_and_existing_scope(db: PgPool) -> anyhow::Result<()> {
+    for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 14) {
+        sqlx::raw_sql(&migration.sql).execute(&db).await?;
+    }
+    sqlx::query("INSERT INTO workspace(team_id,generation,channel,active,reply_mode,scope_revision,pending_sources) VALUES
+        ('T1',2,'C1',true,'smart',8,'{github}'),('T2',1,'C2',false,'threads',22,'{}'),('T3',1,'',false,'mentions',0,'{}')")
+        .execute(&db).await?;
+    sqlx::raw_sql(include_str!("../../migrations/0014_channels.sql"))
+        .execute(&db)
+        .await?;
+    let channels =
+        sqlx::query_as::<_, Workspace>("SELECT * FROM channel_workspace ORDER BY team_id")
+            .fetch_all(&db)
+            .await?;
+    assert_eq!(channels.len(), 2);
+    assert!(channels[0].active && channels[0].channel == "C1");
+    assert_eq!(channels[0].pending_sources, ["github"]);
+    assert_eq!(channels[0].scope_revision, 8);
+    assert_eq!(channels[0].reply_mode, "smart");
+    assert!(!channels[1].active && channels[1].reply_mode == "threads");
+    Ok(())
 }

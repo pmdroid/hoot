@@ -1,28 +1,32 @@
 # GitHub setup
 
-Use a dedicated **GitHub App** with read-only access. By default Hoot authenticates as the installation using an App ID and private key. This path needs no user OAuth, client secret, callback URL or webhook.
+Use a dedicated GitHub App for one account or organization. Hoot signs requests on the server and uses short-lived read-only installation tokens. Slack remains the dashboard login.
 
-## Install and select repositories
+## Configure the server
 
-1. In [GitHub developer settings](https://github.com/settings/apps), open your GitHub App. For an organization-owned app use the organization's developer settings. Set the homepage to the Hoot dashboard. Leave **Request user authorization (OAuth) during installation** off.
-2. Grant **Read-only** repository permissions for **Contents**, **Issues**, **Pull requests** and **Checks**. Metadata access is included. Keep other permissions disabled.
-3. Find the app slug in its public URL, `https://github.com/apps/your-app-slug`. In Hoot, open **Apps → GitHub** and enter the slug. Setting `GITHUB_APP_SLUG` on the server prefills this field.
-4. Click **Install or configure repositories**. GitHub opens in a new tab. Choose the intended user or organization and **Only select repositories**. Pick the repositories, then **Install** or **Save**. For an existing installation, use **Configure** in the account's installed GitHub Apps settings. If GitHub requests organization approval, wait for an owner to approve it.
+1. In [GitHub developer settings](https://github.com/settings/apps), open your GitHub App. Set **Setup URL** under **Post installation** to `https://hoot.example.com/auth/github/callback` using your public Hoot origin. Enable redirect on update. Leave **Request user authorization (OAuth) during installation** off. No webhook is needed.
+2. Give **Contents**, **Issues**, **Pull requests** and **Checks** read-only repository permissions. Metadata comes with the app.
+3. Generate an RSA private key. Mount the PEM file read-only for the Hoot service account. Never upload it to the dashboard, paste it into Slack or commit it.
+4. Configure the following variables and restart Hoot. Use the numeric App ID from General, the slug from `github.com/apps/<slug>` and the login of the intended installation account.
 
-The GitHub installation controls which repositories Hoot can read. Adding repositories later expands access in the shared channel. Choose repositories safe for everyone with channel history access and for the selected OpenRouter provider.
+```sh
+GITHUB_APP_ID=123456
+GITHUB_APP_SLUG=hoot-team
+GITHUB_APP_OWNER=your-organization
+GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/hoot-github.pem
+```
 
-## Connect without user OAuth
+## Connect in Apps
 
-1. On the app's **General** page, copy the numeric **App ID**. Under **Private keys**, generate a private key and securely store the downloaded PEM file. This credential can authenticate the app across installations. Use a separate app for Hoot. Never paste the key into Slack or commit it to a repository.
-2. Return to the Hoot dashboard over HTTPS. Confirm installation, enter the **organization or user login** where the app was installed, select **GitHub App installation** if a choice appears, enter the **App ID** and select the PEM file.
-3. Click **Verify and save GitHub App**. Hoot verifies at least one repository is accessible, binds the installation ID and encrypts the credential in PostgreSQL. Hoot signs short-lived JWTs locally and requests read-only installation tokens from GitHub. The PEM file is never sent to OpenRouter or GitHub.
-4. Choose a tool-capable model. In **Apps → Review channel access**, add GitHub to the current channel. If Hoot is paused, review all sources and activate. Replacing a shared credential pauses replies for review.
+1. As a Hoot admin, choose **Apps → GitHub → Log in with GitHub**. Select the configured account on GitHub, choose **Only select repositories**, pick repositories and install. For an existing installation choose **Configure**, update access and save. Organization approval may be required.
+2. Return via GitHub's redirect within ten minutes. Hoot checks the session, installation ID, account and repository visibility. If authorization expires or the workspace settings changed, start again in Apps.
+3. Use a tool-capable model and approve GitHub separately for each channel under **Activation**. Replacing a shared connection pauses replies for review. Changes to repository selection on GitHub affect every channel sharing the installation.
 
-To rotate a key, generate a replacement, reconnect, verify access, then delete the old key on GitHub. To remove access, disconnect GitHub in Hoot and uninstall or revoke the app in GitHub.
+PostgreSQL stores an encrypted installation binding for new connections. To rotate the key, mount its replacement, restart, verify access and revoke the old key. Older encrypted App credentials remain usable until reconnected. Disconnect in Apps before removing server configuration. Revoke access in GitHub to uninstall.
 
-## Optional GitHub App user OAuth
+## Optional user OAuth
 
-For access limited to the intersection of the installation and a dedicated user account, set a callback URL of `https://hoot.example.com/auth/github/callback` using your real HTTPS origin and keep expiring user tokens enabled. Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` on the server and restart. After installing the app, choose **GitHub App user authorization (OAuth)** in Hoot. Enter the installation owner and select **Connect with GitHub**. Authorize within ten minutes. This second step never opens a repository picker.
+Existing deployments using only `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` can still authorize a user for an installed app. Register the same path as an OAuth callback, enable expiring tokens and enter the installation owner in Apps. Server-managed installation credentials take precedence when configured.
 
 ## Ask Hoot
 
