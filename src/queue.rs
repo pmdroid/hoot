@@ -1,0 +1,610 @@
+//! The PostgreSQL inbox, worker leases and Slack outbox share one timeline.
+//! None of these functions holds a database lock across a provider call.
+use anyhow::{Result, ensure};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::{App, Event, Job, Stage, Turn, Workspace, policy};
+
+/// Called before acknowledging an envelope. Only an explicit mention can
+/// create or reopen a thread. Retries must not extend the follow-up window.
+pub async fn admit(app: &App, event: &Event) -> Result<bool> {
+    if event.team_id != app.config.team_id || (!event.mention && event.root == event.ts) {
+        return Ok(false);
+    }
+
+    let mut tx = app.db.begin().await?;
+    let ws = sqlx::query_as::<_, Workspace>(
+        "SELECT * FROM workspace WHERE team_id = $1 AND generation = $2
+         AND active AND channel = $3 FOR SHARE",
+    )
+    .bind(&event.team_id)
+    .bind(app.config.generation)
+    .bind(&event.channel)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(ws) = ws else { return Ok(false) };
+
+    let inserted = sqlx::query(
+        "INSERT INTO queue_inbox (team_id, generation, event_id, channel, ts)
+         VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+    )
+    .bind(&event.team_id)
+    .bind(ws.generation)
+    .bind(&event.event_id)
+    .bind(&event.channel)
+    .bind(&event.ts)
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(false);
+    }
+
+    let id = Uuid::new_v4();
+    let request = policy::Request::admission(&ws, event, id);
+    if !policy::allow(app, &ws, &request, &mut *tx).await? {
+        tx.commit().await?;
+        return Ok(false);
+    }
+
+    // Reserve a position for overlapping turns. Only a verified speaker may
+    // extend the session. Pending predecessors are resolved in cutoff order.
+    let allocate = if event.mention {
+        "INSERT INTO queue_threads (team_id, generation, channel, root, scope_revision, seq, active_until)
+         VALUES ($1,$2,$3,$4,$5,1,'-infinity')
+         ON CONFLICT (team_id, generation, channel, root, scope_revision) DO UPDATE
+         SET seq = queue_threads.seq + 1
+         RETURNING seq"
+    } else {
+        "UPDATE queue_threads SET seq = seq + 1
+         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
+         AND (active_until > clock_timestamp() OR EXISTS (
+             SELECT 1 FROM queue_runs WHERE team_id=$1 AND generation=$2 AND channel=$3
+              AND root=$4 AND scope_revision=$5 AND stage='read' AND NOT admitted
+              AND received_at > clock_timestamp() - interval '30 minutes'
+         )) RETURNING seq"
+    };
+    let cutoff: Option<i64> = sqlx::query_scalar(allocate)
+        .bind(&event.team_id)
+        .bind(ws.generation)
+        .bind(&event.channel)
+        .bind(&event.root)
+        .bind(ws.scope_revision)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(cutoff) = cutoff else {
+        // Keep only the retry identifiers. A later mention must not turn a
+        // replay of this ignored follow-up into a newly admitted question.
+        tx.commit().await?;
+        return Ok(false);
+    };
+
+    sqlx::query(
+        "INSERT INTO queue_runs (id, team_id, generation, channel, root, scope_revision,
+          actor, ts, text, cutoff, model_revision, model, tools, org, project, project_id, environment, mention)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
+    )
+    .bind(id)
+    .bind(&event.team_id)
+    .bind(ws.generation)
+    .bind(&event.channel)
+    .bind(&event.root)
+    .bind(ws.scope_revision)
+    .bind(&event.actor)
+    .bind(&event.ts)
+    .bind(&event.text)
+    .bind(cutoff)
+    .bind(ws.model_revision)
+    .bind(ws.model)
+    .bind(ws.tools)
+    .bind(ws.org)
+    .bind(ws.project)
+    .bind(ws.project_id)
+    .bind(ws.environment)
+    .bind(event.mention)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// One atomic claim, including recovery of expired leases. A run keeps the
+/// model chosen at admission even if the workspace switches models mid-turn.
+pub async fn claim(app: &App) -> Result<Option<Job>> {
+    let job: Option<Job> = sqlx::query_as(
+        "WITH candidate AS (
+            SELECT r.id FROM queue_runs r
+            JOIN workspace w USING (team_id, generation, channel, scope_revision)
+            WHERE w.active AND r.team_id=$1 AND r.generation=$2
+              AND r.stage IN ('read','send','reconcile') AND r.attempts < 5
+              AND r.ready_at <= now() AND r.expires_at > now()
+              AND (r.lease_until IS NULL OR r.lease_until <= now())
+              AND (r.stage <> 'read' OR r.admitted OR NOT EXISTS (
+                SELECT 1 FROM queue_runs prev
+                 WHERE (prev.team_id,prev.generation,prev.channel,prev.root,prev.scope_revision)
+                     = (r.team_id,r.generation,r.channel,r.root,r.scope_revision)
+                   AND prev.cutoff < r.cutoff AND NOT prev.admitted AND prev.stage='read'
+                   AND prev.expires_at > now() AND (prev.attempts < 5 OR prev.lease_until > now())
+              ))
+            ORDER BY r.ready_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
+         )
+         UPDATE queue_runs r SET token=$3, lease_until=clock_timestamp() + interval '2 minutes',
+             attempts=r.attempts+1
+         FROM candidate WHERE r.id=candidate.id RETURNING r.*",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(Uuid::new_v4())
+    .fetch_optional(&app.db)
+    .await?;
+    let Some(job) = job else { return Ok(None) };
+    if job.stage == Stage::Read
+        && (policy::verify_audience(app, &job).await.is_err() || !admit_speaker(app, &job).await?)
+    {
+        cancel(app, &job).await?;
+        return Ok(None);
+    }
+    Ok(Some(job))
+}
+
+// Only the initial eligibility check is ordered per root. Once it commits,
+// either worker may finish its investigation first. Use ingress time so a
+// delayed worker or a restarted lease cannot keep the conversation open.
+async fn admit_speaker(app: &App, job: &Job) -> Result<bool> {
+    let result = sqlx::query(
+        "WITH accepted AS (
+             UPDATE queue_runs r SET admitted=true FROM queue_threads t, workspace w
+             WHERE r.id=$1 AND r.token=$2 AND r.stage='read'
+             AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
+             AND (t.team_id,t.generation,t.channel,t.root,t.scope_revision)
+               = (r.team_id,r.generation,r.channel,r.root,r.scope_revision)
+             AND w.active AND (w.team_id,w.generation,w.channel,w.scope_revision)
+               = (r.team_id,r.generation,r.channel,r.scope_revision)
+             AND (r.admitted OR r.mention OR t.active_until > r.received_at)
+             RETURNING r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.received_at
+        )
+        UPDATE queue_threads t
+           SET active_until=greatest(t.active_until,a.received_at + interval '30 minutes')
+          FROM accepted a
+         WHERE (t.team_id,t.generation,t.channel,t.root,t.scope_revision)
+             = (a.team_id,a.generation,a.channel,a.root,a.scope_revision)",
+    )
+    .bind(job.id)
+    .bind(job.token)
+    .execute(&app.db)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Recheck the attempt as well as the data scope before a worker uses the
+/// current settings. A lease can expire while an earlier call is in flight.
+pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
+    Ok(sqlx::query_as(
+        "SELECT w.* FROM workspace w
+         JOIN queue_runs r USING (team_id, generation, channel, scope_revision)
+         WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3 AND r.token=$4
+            AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(job.id)
+    .bind(job.token)
+    .fetch_one(&app.db)
+    .await?)
+}
+
+/// A late answer to an earlier question is still invisible at an earlier
+/// cutoff. Pending questions, unconfirmed posts and expired turns are omitted.
+pub async fn history(app: &App, job: &Job) -> Result<Vec<Turn>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT prior.actor, prior.text, prior.answer
+         FROM queue_runs current_run
+         JOIN workspace w USING (team_id, generation, channel, scope_revision)
+         JOIN queue_runs prior USING (team_id, generation, channel, scope_revision, root)
+         WHERE w.active AND current_run.id=$1 AND current_run.token=$2
+            AND current_run.lease_until > now() AND current_run.expires_at > now()
+            AND prior.stage='sent' AND prior.reply_seq < current_run.cutoff
+            AND prior.expires_at > now()
+         ORDER BY prior.reply_seq DESC LIMIT 12",
+    )
+    .bind(job.id)
+    .bind(job.token)
+    .fetch_all(&app.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .rev()
+        .map(|(actor, question, answer)| Turn {
+            actor,
+            question,
+            answer,
+        })
+        .collect())
+}
+
+/// Save the answer and enqueue exactly one delivery in the same update.
+pub async fn complete(app: &App, job: &Job, answer: &str) -> Result<()> {
+    let updated = sqlx::query(
+        "UPDATE queue_runs r SET stage='send', answer=$3, token=NULL, lease_until=NULL,
+            attempts=0, ready_at=now()
+         FROM workspace w WHERE r.id=$1 AND r.token=$2 AND r.stage='read'
+            AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
+            AND w.active AND w.team_id=r.team_id AND w.generation=r.generation
+            AND w.channel=r.channel AND w.scope_revision=r.scope_revision",
+    )
+    .bind(job.id)
+    .bind(job.token)
+    .bind(answer)
+    .execute(&app.db)
+    .await?;
+    ensure!(updated.rows_affected() == 1, "read lease or scope lost");
+    Ok(())
+}
+
+/// Write the uncertainty marker *before* chat.postMessage. An expired send
+/// lease can now only be reconciled, never blindly sent a second time.
+pub async fn mark_sending(app: &App, job: &Job) -> Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE queue_runs r SET stage='reconcile'
+         FROM workspace w WHERE r.id=$1 AND r.token=$2 AND r.stage='send'
+            AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
+            AND w.active AND w.team_id=r.team_id AND w.generation=r.generation
+            AND w.channel=r.channel AND w.scope_revision=r.scope_revision",
+    )
+    .bind(job.id)
+    .bind(job.token)
+    .execute(&app.db)
+    .await?;
+    Ok(updated.rows_affected() == 1)
+}
+
+pub async fn confirm(app: &App, job: &Job, reply_ts: &str) -> Result<()> {
+    let changed = record_receipt(
+        &app.db,
+        job.id,
+        reply_ts,
+        Some(job.token),
+        (&job.team_id, job.generation, &job.channel, &job.root),
+    )
+    .await?;
+    if !changed {
+        // The echo and HTTP response describe a single Slack post. Whichever
+        // arrives second is a no-op only when both receipts match exactly.
+        let confirmed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM queue_runs WHERE id=$1 AND stage='sent'
+                AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5 AND reply_ts=$6)",
+        )
+        .bind(job.id)
+        .bind(&job.team_id)
+        .bind(job.generation)
+        .bind(&job.channel)
+        .bind(&job.root)
+        .bind(reply_ts)
+        .fetch_one(&app.db)
+        .await?;
+        ensure!(confirmed, "delivery lease lost or receipt mismatch");
+    }
+    Ok(())
+}
+
+/// Socket Mode has verified that this message was posted by our own bot.
+/// An echo may win the race with the HTTP response or arrive after a crash.
+pub async fn confirm_echo(
+    db: &PgPool,
+    team: &str,
+    generation: i64,
+    channel: &str,
+    root: &str,
+    id: Uuid,
+    ts: &str,
+) -> Result<bool> {
+    record_receipt(db, id, ts, None, (team, generation, channel, root)).await
+}
+
+async fn record_receipt(
+    db: &PgPool,
+    id: Uuid,
+    ts: &str,
+    token: Option<Uuid>,
+    (team, generation, channel, root): (&str, i64, &str, &str),
+) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    let scope: Option<i64> = sqlx::query_scalar(
+        "SELECT scope_revision FROM queue_runs
+         WHERE id=$1 AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5
+            AND stage='reconcile' AND expires_at > now() FOR UPDATE",
+    )
+    .bind(id)
+    .bind(team)
+    .bind(generation)
+    .bind(channel)
+    .bind(root)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(scope) = scope else { return Ok(false) };
+
+    let seq: i64 = sqlx::query_scalar(
+        "UPDATE queue_threads SET seq=seq+1
+         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
+         RETURNING seq",
+    )
+    .bind(team)
+    .bind(generation)
+    .bind(channel)
+    .bind(root)
+    .bind(scope)
+    .fetch_one(&mut *tx)
+    .await?;
+    let result = sqlx::query(
+        "UPDATE queue_runs SET stage='sent', reply_seq=$2, reply_ts=$3, token=NULL, lease_until=NULL
+         WHERE id=$1 AND ($4::uuid IS NULL OR (token=$4 AND lease_until > clock_timestamp()))",
+    )
+    .bind(id)
+    .bind(seq)
+    .bind(ts)
+    .bind(token)
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Only for retryable reads and *definitive* Slack rejections (e.g. 429).
+pub async fn retry(app: &App, job: &Job) -> Result<()> {
+    let next = match job.stage {
+        Stage::Read => "read",
+        Stage::Send => "send",
+        Stage::Reconcile => "reconcile",
+    };
+    release(app, job, next).await
+}
+
+pub async fn cancel(app: &App, job: &Job) -> Result<()> {
+    release(app, job, "cancelled").await
+}
+
+pub async fn uncertain(app: &App, job: &Job) -> Result<()> {
+    release(app, job, "reconcile").await
+}
+
+async fn release(app: &App, job: &Job, next: &str) -> Result<()> {
+    let updated = sqlx::query(
+        "UPDATE queue_runs SET stage=$3, token=NULL, lease_until=NULL,
+            ready_at=clock_timestamp() + (interval '1 second' * (1 << attempts)),
+            text=CASE WHEN $3='cancelled' THEN '' ELSE text END,
+            answer=CASE WHEN $3='cancelled' THEN NULL ELSE answer END
+         WHERE id=$1 AND token=$2 AND lease_until > clock_timestamp()
+            AND expires_at > clock_timestamp()",
+    )
+    .bind(job.id)
+    .bind(job.token)
+    .bind(next)
+    .execute(&app.db)
+    .await?;
+    ensure!(updated.rows_affected() == 1, "job lease lost");
+    Ok(())
+}
+
+/// Conversation content has a shorter lifetime than delivery deduplication.
+pub async fn cleanup(app: &App) -> Result<()> {
+    for stmt in [
+        "DELETE FROM queue_runs WHERE team_id=$1 AND expires_at <= now()",
+        "DELETE FROM queue_threads t WHERE team_id=$1 AND active_until < now() - interval '24 hours'
+         AND NOT EXISTS (
+            SELECT FROM queue_runs r WHERE r.team_id=t.team_id AND r.generation=t.generation
+              AND r.channel=t.channel AND r.root=t.root AND r.scope_revision=t.scope_revision
+         )",
+        "DELETE FROM queue_inbox WHERE team_id=$1 AND received_at < now() - interval '7 days'",
+    ] {
+        sqlx::query(stmt).bind(&app.config.team_id).execute(&app.db).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn active(pool: PgPool) -> Result<App> {
+        let app = crate::fixtures::app(pool).await;
+        sqlx::query(
+            "UPDATE workspace SET active=true, channel='C1', org='northstar',
+                project='checkout', project_id='42', environment='production',
+                model='google/flash', tools=true WHERE team_id='T1'",
+        )
+        .execute(&app.db)
+        .await?;
+        Ok(app)
+    }
+
+    fn event(actor: &str, ts: &str, root: &str) -> Event {
+        Event {
+            team_id: "T1".into(),
+            event_id: format!("E{ts}"),
+            actor: actor.into(),
+            channel: "C1".into(),
+            root: root.into(),
+            ts: ts.into(),
+            text: format!("Question from {actor}"),
+            mention: root == ts,
+        }
+    }
+
+    async fn next(app: &App, stage: Stage) -> Result<Job> {
+        let job = claim(app).await?.expect("one job should be ready");
+        assert_eq!(job.stage, stage);
+        Ok(job)
+    }
+
+    async fn answer(app: &App, job: &Job, text: &str, ts: &str) -> Result<()> {
+        complete(app, job, text).await?;
+        let out = next(app, Stage::Send).await?;
+        assert_eq!(out.id, job.id);
+        assert!(mark_sending(app, &out).await?);
+        confirm(app, &out, ts).await
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn history_uses_confirmation_order_and_immutable_cutoffs(pool: PgPool) -> Result<()> {
+        let app = active(pool).await?;
+        let first = event("U1", "1.0", "1.0");
+        let mut duplicate = first.clone();
+        duplicate.event_id = "different-id-same-message".into();
+        let (a, b) = tokio::try_join!(admit(&app, &first), admit(&app, &duplicate))?;
+        assert_ne!(a, b);
+        let one = next(&app, Stage::Read).await?;
+        assert!(claim(&app).await?.is_none());
+
+        assert!(admit(&app, &event("U2", "2.0", "1.0")).await?);
+        let two = next(&app, Stage::Read).await?;
+        assert!(history(&app, &two).await?.is_empty());
+        answer(&app, &two, "Second finishes first", "3.0").await?;
+        assert!(history(&app, &one).await?.is_empty());
+
+        assert!(admit(&app, &event("U3", "4.0", "1.0")).await?);
+        let three = next(&app, Stage::Read).await?;
+        answer(&app, &one, "First finishes second", "5.0").await?;
+        let snapshot = history(&app, &three).await?;
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].actor, "U2");
+
+        assert!(admit(&app, &event("U1", "6.0", "1.0")).await?);
+        let four = next(&app, Stage::Read).await?;
+        let both = history(&app, &four).await?;
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].question, "Question from U2");
+        assert_eq!(both[0].answer, "Second finishes first");
+        assert_eq!(both[1].actor, "U1");
+        assert_eq!(both[1].answer, "First finishes second");
+        assert!(admit(&app, &event("U1", "7.0", "7.0")).await?);
+        let isolated = next(&app, Stage::Read).await?;
+        assert!(history(&app, &isolated).await?.is_empty());
+        Ok(())
+    }
+
+    async fn make_due(app: &App, id: Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE queue_runs SET ready_at=now() - interval '1 second',
+               lease_until=now() - interval '1 second' WHERE id=$1",
+        )
+        .bind(id)
+        .execute(&app.db)
+        .await?;
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn leases_fence_stale_workers_and_recover_ambiguous_sends(pool: PgPool) -> Result<()> {
+        let app = active(pool).await?;
+        assert!(admit(&app, &event("U1", "1.0", "1.0")).await?);
+        let (a, b) = tokio::try_join!(claim(&app), claim(&app))?;
+        let stale = a
+            .xor(b)
+            .expect("exactly one worker should acquire this lease");
+        let id = stale.id;
+        assert_eq!(live_workspace(&app, &stale).await?.model, "google/flash");
+        make_due(&app, id).await?;
+        assert!(live_workspace(&app, &stale).await.is_err());
+        assert!(complete(&app, &stale, "late").await.is_err());
+        sqlx::query("UPDATE workspace SET model='other', model_revision=model_revision+1")
+            .execute(&app.db)
+            .await?;
+        let current = next(&app, Stage::Read).await?;
+        assert_eq!(current.id, id);
+        assert_ne!(current.token, stale.token);
+        assert_eq!(current.model, "google/flash");
+        assert_eq!(live_workspace(&app, &current).await?.model, "other");
+        assert!(live_workspace(&app, &stale).await.is_err());
+        assert_eq!(current.attempts, 2);
+        assert!(cancel(&app, &stale).await.is_err());
+        complete(&app, &current, "one answer").await?;
+
+        let send = next(&app, Stage::Send).await?;
+        assert_eq!(send.attempts, 1);
+        assert!(mark_sending(&app, &send).await?);
+        assert!(!mark_sending(&app, &send).await?);
+        retry(&app, &send).await?; // definitive rejection
+        assert!(claim(&app).await?.is_none());
+        make_due(&app, id).await?;
+        let second = next(&app, Stage::Send).await?;
+        assert!(mark_sending(&app, &second).await?);
+        make_due(&app, id).await?; // crashed after the network write
+        let recovery = next(&app, Stage::Reconcile).await?;
+        assert!(confirm(&app, &second, "2.0").await.is_err());
+        assert!(retry(&app, &second).await.is_err());
+        uncertain(&app, &recovery).await?;
+        make_due(&app, id).await?;
+        let reconciler = next(&app, Stage::Reconcile).await?;
+        assert!(!mark_sending(&app, &reconciler).await?);
+        assert!(!confirm_echo(&app.db, "T1", 1, "C1", "OTHER", id, "2.0").await?);
+        assert!(!confirm_echo(&app.db, "T1", 2, "C1", "1.0", id, "2.0").await?);
+        assert!(confirm_echo(&app.db, "T1", 1, "C1", "1.0", id, "2.0").await?);
+        assert!(!confirm_echo(&app.db, "T1", 1, "C1", "1.0", id, "2.0").await?);
+        confirm(&app, &reconciler, "2.0").await?;
+        assert!(confirm(&app, &reconciler, "9.0").await.is_err());
+        assert!(claim(&app).await?.is_none());
+        assert!(admit(&app, &event("U2", "3.0", "1.0")).await?);
+        let follow = next(&app, Stage::Read).await?;
+        assert_eq!(follow.model, "other");
+        assert_eq!(history(&app, &follow).await?[0].answer, "one answer");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn windows_scope_changes_and_expiry_are_independent(pool: PgPool) -> Result<()> {
+        let app = active(pool).await?;
+        let q = event("U1", "1.0", "1.0");
+        let mut foreign = q.clone();
+        foreign.channel = "C2".into();
+        assert!(!admit(&app, &foreign).await?);
+        assert!(admit(&app, &q).await?);
+        let run = next(&app, Stage::Read).await?;
+        answer(&app, &run, "prior answer", "2.0").await?;
+        sqlx::query("UPDATE queue_threads SET active_until=now()-interval '1 second'")
+            .execute(&app.db)
+            .await?;
+        assert!(!admit(&app, &q).await?);
+        assert!(!admit(&app, &event("U2", "3.0", "1.0")).await?);
+        let mut restart = event("U2", "4.0", "1.0");
+        restart.mention = true;
+        assert!(admit(&app, &restart).await?);
+        assert!(!admit(&app, &event("U2", "3.0", "1.0")).await?);
+        let current = next(&app, Stage::Read).await?;
+        assert_eq!(history(&app, &current).await?.len(), 1);
+        complete(&app, &current, "queued before pause").await?;
+        let pending = next(&app, Stage::Send).await?;
+        sqlx::query("UPDATE workspace SET active=false, scope_revision=scope_revision+1")
+            .execute(&app.db)
+            .await?;
+        assert!(!mark_sending(&app, &pending).await?);
+        assert!(live_workspace(&app, &pending).await.is_err());
+        sqlx::query("UPDATE workspace SET active=true")
+            .execute(&app.db)
+            .await?;
+        make_due(&app, pending.id).await?;
+        assert!(claim(&app).await?.is_none());
+        assert!(!admit(&app, &event("U2", "5.0", "1.0")).await?);
+        let mut fresh = event("U2", "6.0", "1.0");
+        fresh.mention = true;
+        assert!(admit(&app, &fresh).await?);
+        let after = next(&app, Stage::Read).await?;
+        assert!(history(&app, &after).await?.is_empty());
+
+        sqlx::query("UPDATE queue_runs SET expires_at=now()-interval '1 second'")
+            .execute(&app.db)
+            .await?;
+        cleanup(&app).await?;
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_runs")
+            .fetch_one(&app.db)
+            .await?;
+        assert_eq!(n, 0);
+        assert!(!admit(&app, &fresh).await?);
+        Ok(())
+    }
+}

@@ -1,0 +1,101 @@
+use crate::{App, auth, settings};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Request},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::get,
+};
+
+#[derive(Debug)]
+pub struct ApiError(StatusCode, &'static str);
+impl ApiError {
+    pub fn new(status: StatusCode, message: &'static str) -> Self {
+        Self(status, message)
+    }
+    pub fn bad(message: &'static str) -> Self {
+        Self(StatusCode::BAD_REQUEST, message)
+    }
+    pub fn forbidden() -> Self {
+        Self(
+            StatusCode::FORBIDDEN,
+            "You do not have permission for this action.",
+        )
+    }
+    pub fn internal() -> Self {
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Hoot could not complete that request.",
+        )
+    }
+}
+impl From<anyhow::Error> for ApiError {
+    fn from(_: anyhow::Error) -> Self {
+        Self::internal()
+    }
+}
+impl From<sqlx::Error> for ApiError {
+    fn from(_: sqlx::Error) -> Self {
+        Self::internal()
+    }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({"error":self.1}))).into_response()
+    }
+}
+
+async fn secure(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static(
+        "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));
+    response
+}
+
+async fn asset(Path(name): Path<String>) -> Response {
+    macro_rules! serve {
+        ($mime:literal,$name:literal) => {
+            (
+                [(header::CONTENT_TYPE, $mime)],
+                include_bytes!(concat!("../assets/", $name)).as_slice(),
+            )
+                .into_response()
+        };
+    }
+    match name.as_str() {
+        "app.js" => serve!("text/javascript; charset=utf-8", "app.js"),
+        "style.css" => serve!("text/css; charset=utf-8", "style.css"),
+        "owl.png" => serve!("image/png", "owl.png"),
+        "portrait.png" => serve!("image/png", "portrait.png"),
+        "forest.png" => serve!("image/png", "forest.png"),
+        "slack.png" => serve!("image/png", "slack.png"),
+        "openrouter.png" => serve!("image/png", "openrouter.png"),
+        "sentry.png" => serve!("image/png", "sentry.png"),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+pub fn router(app: App) -> Router {
+    Router::new()
+        .route(
+            "/",
+            get(|| async { Html(include_str!("../assets/index.html")) }),
+        )
+        .route("/assets/{name}", get(asset))
+        .merge(auth::routes())
+        .merge(settings::routes())
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(middleware::from_fn(secure))
+        .with_state(app)
+}

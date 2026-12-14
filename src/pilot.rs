@@ -1,0 +1,402 @@
+//! Run the actual dashboard router, storage, policy and worker with synthetic
+//! identities, Slack deliveries, Sentry issues and model responses.
+use super::*;
+use crate::fixtures::{FakeProviders, FakeSlack};
+use crate::policy::{Decision, Request as AccessRequest};
+use axum::{
+    body::{Body, to_bytes},
+    http::{HeaderMap, Request, StatusCode, header},
+};
+use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
+use tower::ServiceExt;
+
+struct Pilot {
+    app: App,
+    slack: Arc<FakeSlack>,
+    providers: Arc<FakeProviders>,
+    headers: HeaderMap,
+}
+impl Pilot {
+    async fn new(pool: PgPool) -> Result<Self> {
+        let mut app = fixtures::app(pool).await;
+        let slack = Arc::new(FakeSlack::default());
+        let providers = Arc::new(FakeProviders::default());
+        app.slack = slack.clone();
+        app.providers = providers.clone();
+        let (cookie, csrf) = auth::fixture_session(&app, "U1").await?;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookie.parse()?);
+        headers.insert(header::ORIGIN, app.config.public_url.parse()?);
+        headers.insert("x-csrf-token", csrf.parse()?);
+        let pilot = Self {
+            app,
+            slack,
+            providers,
+            headers,
+        };
+        assert!(!workspace(&pilot.app).await?.active);
+        pilot.post("/api/claim", json!({})).await?;
+        let models = pilot
+            .post("/api/models", json!({"key":"fixture-secret-or"}))
+            .await?;
+        assert_eq!(models["models"][0]["id"], "google/flash");
+        pilot
+            .configure(
+                json!({"provider":"openrouter","key":"fixture-secret-or","model":"google/flash"}),
+            )
+            .await?;
+        pilot.configure(json!({"provider":"sentry","key":"fixture-secret-sentry","org":"northstar","project":"checkout","environment":"production"})).await?;
+        assert!(!workspace(&pilot.app).await?.active);
+        pilot.activate().await?;
+        Ok(pilot)
+    }
+    async fn post(&self, path: &str, body: Value) -> Result<Value> {
+        let mut req = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))?;
+        req.headers_mut().extend(self.headers.clone());
+        let response = web::router(self.app.clone()).oneshot(req).await?;
+        let status = response.status();
+        if status == StatusCode::NO_CONTENT {
+            return Ok(Value::Null);
+        }
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await?;
+        let value: Value = serde_json::from_slice(&bytes)?;
+        assert!(!value.to_string().contains("fixture-secret"));
+        assert_eq!(status, StatusCode::OK, "{path}: {value}");
+        Ok(value)
+    }
+    async fn configure(&self, mut req: Value) -> Result<()> {
+        req["revision"] = json!(workspace(&self.app).await?.revision);
+        let proof = self.post("/api/settings/test", req).await?;
+        self.post("/api/settings/save", json!({"test_id":proof["test_id"]}))
+            .await?;
+        Ok(())
+    }
+    async fn activate(&self) -> Result<()> {
+        let rev = workspace(&self.app).await?.revision;
+        self.post(
+            "/api/settings/activate",
+            json!({"channel":"C1","revision":rev}),
+        )
+        .await?;
+        Ok(())
+    }
+    async fn take(&self, stage: Stage) -> Result<Job> {
+        let job = queue::claim(&self.app).await?.expect("pending job");
+        assert_eq!(job.stage, stage);
+        Ok(job)
+    }
+    async fn step(&self, stage: Stage) -> Result<()> {
+        worker::process(&self.app, &self.take(stage).await?).await
+    }
+}
+fn question(n: u32, actor: &str, text: &str) -> Event {
+    Event {
+        team_id: "T1".into(),
+        channel: "C1".into(),
+        actor: actor.into(),
+        text: text.into(),
+        root: "100.000001".into(),
+        ts: format!("100.{n:06}"),
+        event_id: format!("Ev{n}"),
+        mention: n == 1,
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    let first = question(1, "U1", "Any checkout errors?");
+    assert!(queue::admit(&p.app, &first).await?);
+    assert!(!queue::admit(&p.app, &first).await?);
+    // Both speakers have independent leases. Finish the second first.
+    let one = p.take(Stage::Read).await?;
+    assert!(queue::admit(&p.app, &question(2, "U2", "How many timeouts?")).await?);
+    let two = p.take(Stage::Read).await?;
+    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+        .await?;
+    assert!(workspace(&p.app).await?.active);
+    worker::process(&p.app, &two).await?;
+    p.slack.lost.store(true, Ordering::Relaxed);
+    p.step(Stage::Send).await?;
+    // Replace the process-local state, recover a reader and reconcile an
+    // already sent message via the test transport. A retry must not post twice.
+    let mut restart = fixtures::app(p.app.db.clone()).await;
+    restart.providers = p.providers.clone();
+    restart.slack = p.slack.clone();
+    p.app = restart;
+    sqlx::query("UPDATE queue_runs SET ready_at=now() WHERE stage='reconcile'")
+        .execute(&p.app.db)
+        .await?;
+    p.step(Stage::Reconcile).await?;
+    sqlx::query("UPDATE queue_runs SET lease_until=now() WHERE id=$1")
+        .bind(one.id)
+        .execute(&p.app.db)
+        .await?;
+    assert!(queue::complete(&p.app, &one, "stale").await.is_err());
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert!(
+        p.providers
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| p.model == "google/flash" && p.history.is_empty())
+    );
+    assert!(queue::admit(&p.app, &question(3, "U3", "Summarize these findings")).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    {
+        let calls = p.providers.prompts.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last.model, "other/chat");
+        assert!(!last.tools);
+        assert_eq!(last.history.len(), 2);
+        assert_eq!(last.history[0].actor, "U2");
+        assert_eq!(last.history[1].actor, "U1");
+        assert!(!serde_json::to_string(&*calls)?.contains("fixture-secret"));
+        let posts = p.slack.sent.lock().unwrap();
+        assert_eq!(posts.len(), 3);
+        assert_eq!(posts[0].1, "U2");
+        assert_eq!(posts[1].1, "U1");
+        assert!(posts[2].3.contains("Earlier answers: 2"));
+        assert!(
+            posts.iter().all(
+                |v| v.2 == first.root && v.3.contains("https://northstar.sentry.io/issues/17/")
+            )
+        );
+    }
+    assert!(queue::admit(&p.app, &question(4, "U2", "sentry 30m")).await?);
+    p.step(Stage::Read).await?;
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 3);
+    p.post("/api/settings/pause", json!({})).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    p.configure(json!({"provider":"openrouter","model":"other/chat","key":"fixture-secret-new"}))
+        .await?;
+    p.activate().await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert!(!queue::admit(&p.app, &question(5, "U2", "old follow-up")).await?);
+    let events: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_log")
+        .fetch_all(&p.app.db)
+        .await?;
+    assert!(events.iter().any(|a| a == "settings.pause"));
+    assert!(
+        !events
+            .iter()
+            .any(|a| a.contains("fixture-secret") || a.contains("checkout errors"))
+    );
+    Ok(())
+}
+
+struct Deny(Operation);
+impl AccessPolicy for Deny {
+    fn decide(&self, w: &Workspace, req: &AccessRequest<'_>) -> Decision {
+        if req.operation == self.0 && req.actor == "U2" {
+            return Decision {
+                allowed: false,
+                reason: "actor_denied",
+                revision: w.scope_revision,
+            };
+        }
+        TeamPolicy.decide(w, req)
+    }
+}
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn rechecks_actor_source_and_delivery(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    let ask = |i| Event {
+        mention: true,
+        ..question(i, "U2", "sentry 30m")
+    };
+    p.app.policy = Arc::new(Deny(Operation::SentryRead));
+    assert!(queue::admit(&p.app, &ask(1)).await?);
+    p.step(Stage::Read).await?;
+    assert!(p.providers.reads.lock().unwrap().is_empty());
+    p.app.policy = Arc::new(TeamPolicy);
+    assert!(queue::admit(&p.app, &ask(2)).await?);
+    let mut wrong = p.take(Stage::Read).await?;
+    wrong.project_id = "99".into();
+    worker::process(&p.app, &wrong).await?;
+    assert!(p.providers.reads.lock().unwrap().is_empty());
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+
+    for (i, denied) in [(3, Operation::History), (4, Operation::ModelInput)] {
+        p.app.policy = Arc::new(Deny(denied));
+        assert!(queue::admit(&p.app, &ask(i)).await?);
+        p.step(Stage::Read).await?;
+        assert!(p.providers.prompts.lock().unwrap().is_empty());
+    }
+    for i in 5..=7 {
+        p.app.policy = Arc::new(TeamPolicy);
+        p.slack.external.store(false, Ordering::Relaxed);
+        assert!(queue::admit(&p.app, &ask(i)).await?);
+        p.step(Stage::Read).await?;
+        match i {
+            5 => p.app.policy = Arc::new(Deny(Operation::Deliver)),
+            6 => p.slack.external.store(true, Ordering::Relaxed),
+            _ => p.slack.removed.store(true, Ordering::Relaxed),
+        }
+        p.step(Stage::Send).await?;
+    }
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    assert!(queue::claim(&p.app).await?.is_none());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn embedded_dashboard_starts_at_slack_sign_in(db: PgPool) -> Result<()> {
+    let app = fixtures::app(db).await;
+    let router = web::router(app);
+    for (path, mime) in [
+        ("/", "text/html"),
+        ("/assets/app.js", "text/javascript"),
+        ("/assets/style.css", "text/css"),
+        ("/assets/owl.png", "image/png"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()?
+                .starts_with(mime)
+        );
+        assert!(
+            response.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()?
+                .contains("frame-ancestors 'none'")
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
+        assert!(!bytes.is_empty());
+        if path == "/" {
+            let html = std::str::from_utf8(&bytes)?;
+            assert!(html.contains("/assets/app.js") && html.contains("/assets/style.css"));
+        }
+    }
+    let res = router
+        .clone()
+        .oneshot(Request::get("/api/session").body(Body::empty())?)
+        .await?;
+    let session: Value = serde_json::from_slice(&to_bytes(res.into_body(), 2048).await?)?;
+    assert_eq!(session["role"], "anonymous");
+    assert!(session.get("csrf").is_none());
+    let res = router
+        .clone()
+        .oneshot(Request::post("/api/settings/pause").body(Body::empty())?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let res = router
+        .oneshot(Request::get("/auth/slack").body(Body::empty())?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let cookie = res.headers()[header::SET_COOKIE].to_str()?;
+    assert!(cookie.contains("Secure; HttpOnly; SameSite=Lax"));
+    let login = url::Url::parse(res.headers()[header::LOCATION].to_str()?)?;
+    assert_eq!(login.origin().ascii_serialization(), "https://slack.com");
+    assert_eq!(login.path(), "/openid/connect/authorize");
+    let params: std::collections::HashMap<_, _> = login.query_pairs().collect();
+    assert_eq!(
+        params["redirect_uri"],
+        "https://hoot.example/auth/slack/callback"
+    );
+    assert_eq!(params["scope"], "openid profile");
+    assert_eq!(params["team"], "T1");
+    assert_ne!(params["state"], params["nonce"]);
+    Ok(())
+}
+
+struct DenyActivation;
+impl AccessPolicy for DenyActivation {
+    fn decide(&self, w: &Workspace, req: &AccessRequest<'_>) -> Decision {
+        assert_eq!(req.operation, Operation::Activate);
+        assert_eq!(req.channel, "C1");
+        assert_eq!(req.project, "checkout");
+        Decision {
+            allowed: false,
+            reason: "channel_denied",
+            revision: w.scope_revision,
+        }
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn emergency_pause_needs_no_slack_and_restart_requires_fresh_checks(
+    db: PgPool,
+) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.slack.offline.store(true, Ordering::Relaxed);
+    let settings = p.post("/api/settings/pause", json!({})).await?;
+    assert_eq!(settings["active"], false);
+    assert!(!workspace(&p.app).await?.active);
+    p.slack.offline.store(false, Ordering::Relaxed);
+    let payload = json!({"channel":"C1", "revision":settings["revision"]});
+    let activate = |app: App| -> Result<_> {
+        let mut req = Request::post("/api/settings/activate")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))?;
+        req.headers_mut().extend(p.headers.clone());
+        Ok(web::router(app).oneshot(req))
+    };
+    p.slack.socket_unavailable.store(true, Ordering::Relaxed);
+    assert_eq!(
+        activate(p.app.clone())?.await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    p.slack.socket_unavailable.store(false, Ordering::Relaxed);
+    p.app.policy = Arc::new(DenyActivation);
+    assert_eq!(
+        activate(p.app.clone())?.await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(!workspace(&p.app).await?.active);
+    let reason: String = sqlx::query_scalar(
+        "SELECT reason FROM audit_log WHERE action='access.deny' AND operation='Activate'",
+    )
+    .fetch_one(&p.app.db)
+    .await?;
+    assert_eq!(reason, "channel_denied");
+    p.app.policy = Arc::new(TeamPolicy);
+    p.activate().await?;
+    assert!(workspace(&p.app).await?.active);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn an_ineligible_mention_cannot_open_a_thread_for_someone_else(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    // Both envelopes are durable before Slack returns membership for the first.
+    assert!(queue::admit(&p.app, &question(1, "UGUEST", "sentry 30m")).await?);
+    assert!(queue::admit(&p.app, &question(2, "U2", "a private follow-up")).await?);
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert!(!queue::admit(&p.app, &question(3, "U2", "unaddressed reply")).await?);
+    let cleared: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM queue_runs WHERE NOT admitted AND stage='cancelled' AND text=''",
+    )
+    .fetch_one(&p.app.db)
+    .await?;
+    assert_eq!(cleared, 2);
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    assert!(p.providers.reads.lock().unwrap().is_empty());
+    let real = Event {
+        mention: true,
+        ..question(4, "U1", "sentry 30m")
+    };
+    assert!(queue::admit(&p.app, &real).await?);
+    assert!(queue::admit(&p.app, &question(5, "U2", "Related issues?")).await?);
+    let first = p.take(Stage::Read).await?;
+    let second = p.take(Stage::Read).await?;
+    assert_eq!((first.actor.as_str(), second.actor.as_str()), ("U1", "U2"));
+    Ok(())
+}

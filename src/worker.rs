@@ -1,0 +1,249 @@
+//! A claimed job is a snapshot, never an authorization grant. Recheck the live
+//! audience and scope at provider and delivery boundaries without holding locks.
+use anyhow::{Result, ensure};
+use std::{fmt::Write, time::Duration};
+use tokio::time::{sleep, timeout};
+
+use crate::{
+    App, Delivery, Evidence, Job, Operation, Prompt, Reply, Source, Stage, policy,
+    providers::sentry_url, queue, settings,
+};
+
+fn source(job: &Job) -> Source {
+    Source {
+        org: job.org.clone(),
+        project: job.project.clone(),
+        project_id: job.project_id.clone(),
+        environment: job.environment.clone(),
+    }
+}
+
+async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Result<()> {
+    policy::verify_audience(app, job).await?;
+    let live = queue::live_workspace(app, job).await?;
+    for &op in ops {
+        if !policy::allow(app, &live, &policy::Request::job(job, op), &app.db).await? {
+            tracing::info!(run=%job.id,operation=?op,"access denied");
+            anyhow::bail!("access denied")
+        }
+    }
+    Ok(())
+}
+
+/// A person can request a deterministic lookup even on a text-only route.
+/// This parser is called only on the current human's message.
+fn explicit(text: &str) -> Option<u32> {
+    let mut words = text.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("sentry") {
+        return None;
+    }
+    let minutes = words.next()?.strip_suffix('m')?.parse().ok()?;
+    ((1..=60).contains(&minutes) && words.next().is_none()).then_some(minutes)
+}
+
+// Keep bounded complete turns, newest first for selection, then chronological.
+fn trim_history(history: &mut Vec<crate::Turn>) {
+    let mut budget = 12_000usize;
+    let count = history
+        .iter()
+        .rev()
+        .take_while(|t| {
+            let Some(left) = budget.checked_sub(t.question.len() + t.answer.len()) else {
+                return false;
+            };
+            budget = left;
+            true
+        })
+        .count();
+    history.drain(..history.len() - count);
+}
+
+fn response(text: &str, prompt: &Prompt, target: &Source) -> Result<String> {
+    // Model text is never interpreted as a link, command or upload. Citations
+    // come from this run or confirmed, same-scope turns at the immutable cutoff.
+    let mut answer = text
+        .split_whitespace()
+        .filter(|part| {
+            !part.contains("://")
+                && !part.contains("www.")
+                && !part.contains("<@")
+                && !part.contains("<!")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    ensure!(
+        !answer.is_empty() && answer.len() <= 8192 && !answer.contains('\0'),
+        "invalid response"
+    );
+    let mut references = Vec::new();
+    if let Some(evidence) = &prompt.evidence {
+        write!(answer, "\nSentry · {} – {}", evidence.from, evidence.to)?;
+        for issue in &evidence.issues {
+            let url = sentry_url(target, &issue.id)?;
+            references.push(format!("Sentry #{} · {url}", issue.id));
+        }
+    } else {
+        for turn in prompt.history.iter().rev() {
+            for line in turn.answer.lines() {
+                let Some((id, url)) = line
+                    .strip_prefix("Sentry #")
+                    .and_then(|s| s.split_once(" · "))
+                else {
+                    continue;
+                };
+                if sentry_url(target, id).is_ok_and(|canonical| canonical == url)
+                    && references.len() < 5
+                    && !references.iter().any(|s| s == line)
+                {
+                    references.push(line.to_owned());
+                }
+            }
+        }
+    }
+    for link in references {
+        write!(answer, "\n{link}")?;
+    }
+    Ok(answer)
+}
+
+async fn lookup(app: &App, job: &Job, minutes: u32) -> Result<Option<Evidence>> {
+    ensure!((1..=60).contains(&minutes), "invalid window");
+    let key = settings::run_secret(app, "sentry", job.scope_revision).await?;
+    authorized(app, job, &[Operation::SentryRead]).await?;
+    let target = source(job);
+    let Ok(evidence) = app.providers.issues(&key, &target, minutes).await else {
+        return Ok(None);
+    };
+    ensure!(
+        evidence.minutes == minutes && evidence.issues.len() <= 5,
+        "invalid evidence"
+    );
+    for issue in &evidence.issues {
+        ensure!(
+            sentry_url(&target, &issue.id)? == issue.url,
+            "invalid evidence link"
+        );
+    }
+    Ok(Some(evidence))
+}
+
+const NO_DATA: &str =
+    "I couldn't verify the Sentry results. Try again or ask an admin to check the connection.";
+const NO_MODEL: &str =
+    "The selected OpenRouter model couldn't answer. Ask an admin to test it in Apps.";
+
+async fn investigate(app: &App, job: &Job) -> Result<String> {
+    authorized(app, job, &[Operation::History, Operation::Discover]).await?;
+    if job.text.len() > 6000 {
+        return Ok("Please shorten the question and try again.".into());
+    }
+    let mut history = queue::history(app, job).await?;
+    trim_history(&mut history);
+    let mut prompt = Prompt {
+        model: job.model.clone(),
+        tools: job.tools,
+        history,
+        question: job.text.clone(),
+        evidence: None,
+        tool_call: None,
+    };
+    if let Some(minutes) = explicit(&job.text) {
+        prompt.evidence = lookup(app, job, minutes).await?;
+        if prompt.evidence.is_none() {
+            return Ok(NO_DATA.into());
+        }
+    }
+    let key = settings::run_secret(app, "openrouter", job.scope_revision).await?;
+    for _ in 0..2 {
+        authorized(app, job, &[Operation::ModelInput]).await?;
+        match app.providers.chat(&key, &prompt).await {
+            Ok(Reply::Text(text)) => return response(&text, &prompt, &source(job)),
+            Ok(Reply::Lookup {
+                minutes,
+                message,
+                call_id,
+            }) if prompt.tools && prompt.evidence.is_none() => {
+                prompt.evidence = lookup(app, job, minutes).await?;
+                if prompt.evidence.is_none() {
+                    return Ok(NO_DATA.into());
+                }
+                prompt.tool_call = Some((message, call_id));
+            }
+            _ => return Ok(NO_MODEL.into()),
+        }
+    }
+    Ok(NO_MODEL.into())
+}
+
+pub async fn process(app: &App, job: &Job) -> Result<()> {
+    match job.stage {
+        Stage::Read => {
+            match timeout(Duration::from_secs(90), investigate(app, job)).await {
+                Ok(Ok(answer)) => queue::complete(app, job, &answer).await,
+                // A new lease is needed after a worker crash. A denied or unverifiable
+                // actor must never receive a fallback message or enter shared history.
+                _ => queue::cancel(app, job).await,
+            }
+        }
+        Stage::Send => {
+            let Some(answer) = job.answer.as_deref() else {
+                return queue::cancel(app, job).await;
+            };
+            if authorized(app, job, &[Operation::Deliver]).await.is_err() {
+                return queue::cancel(app, job).await;
+            }
+            if !queue::mark_sending(app, job).await? {
+                return Ok(());
+            }
+            match app.slack.post(job, answer).await {
+                Delivery::Sent(ts) => queue::confirm(app, job, &ts).await,
+                Delivery::Rejected => queue::cancel(app, job).await,
+                Delivery::Retry => queue::retry(app, job).await,
+                Delivery::Uncertain => queue::uncertain(app, job).await,
+            }
+        }
+        Stage::Reconcile => {
+            // Never re-post after an ambiguous write. A verified Socket Mode
+            // receipt also closes the run, even if the worker has restarted.
+            if let Ok(Some(ts)) = app.slack.reconcile(job).await {
+                queue::confirm(app, job, &ts).await
+            } else {
+                queue::uncertain(app, job).await
+            }
+        }
+    }
+}
+
+pub async fn run(app: App) {
+    loop {
+        match queue::claim(&app).await {
+            Ok(Some(job)) => {
+                if process(&app, &job).await.is_err() {
+                    tracing::warn!(run=%job.id,stage=?job.stage,"work interrupted or lease invalidated");
+                }
+            }
+            Ok(None) => sleep(Duration::from_millis(400)).await,
+            Err(_) => {
+                tracing::error!("queue unavailable");
+                sleep(Duration::from_secs(3)).await;
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fixed_command_only() {
+        assert_eq!(explicit("Sentry 30m"), Some(30));
+        for input in [
+            "sentry 0m",
+            "sentry 61m",
+            "sentry 2m other",
+            "quote: sentry 30m",
+            "sentry 24h",
+        ] {
+            assert_eq!(explicit(input), None)
+        }
+    }
+}

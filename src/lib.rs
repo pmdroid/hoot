@@ -1,0 +1,114 @@
+//! Single-workspace Hoot service. The network adapters are replaceable in tests.
+use std::sync::Arc;
+
+use anyhow::{Result, ensure};
+use sqlx::{PgPool, Postgres, Transaction};
+
+pub mod auth;
+pub mod config;
+pub mod policy;
+pub mod providers;
+pub mod queue;
+pub mod settings;
+pub mod slack;
+mod types;
+pub mod web;
+pub mod worker;
+
+#[cfg(test)]
+pub mod fixtures;
+#[cfg(test)]
+mod pilot;
+
+pub use config::Config;
+pub use policy::{AccessPolicy, Operation, TeamPolicy};
+pub use types::*;
+pub use web::ApiError;
+
+pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
+
+#[derive(Clone)]
+pub struct App {
+    pub db: PgPool,
+    pub config: Arc<Config>,
+    pub http: reqwest::Client,
+    pub slack: Arc<dyn Slack>,
+    pub providers: Arc<dyn Providers>,
+    pub policy: Arc<dyn AccessPolicy>,
+    pub candidates: Arc<settings::Candidates>,
+}
+
+impl App {
+    pub fn new(db: PgPool, config: Config) -> Result<Self> {
+        use std::time::Duration;
+        let http = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(25))
+            .user_agent(concat!("Hoot/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let config = Arc::new(config);
+        Ok(Self {
+            db,
+            slack: Arc::new(slack::new(http.clone(), config.clone())),
+            providers: Arc::new(providers::new(http.clone())),
+            config,
+            http,
+            policy: Arc::new(TeamPolicy),
+            candidates: Arc::default(),
+        })
+    }
+}
+
+/// Installation changes invalidate outstanding work without reopening the owner claim.
+/// A process started with stale configuration cannot roll back the generation.
+pub async fn initialize(app: &App) -> Result<()> {
+    let mut tx = app.db.begin().await?;
+    let generation: i64 = sqlx::query_scalar(
+        "INSERT INTO workspace(team_id,generation) VALUES ($1,$2)
+        ON CONFLICT(team_id) DO UPDATE SET
+          active=CASE WHEN workspace.generation < $2 THEN false ELSE workspace.active END,
+          channel=CASE WHEN workspace.generation < $2 THEN '' ELSE workspace.channel END,
+          scope_revision=workspace.scope_revision+(workspace.generation < $2)::int,
+          revision=workspace.revision+(workspace.generation < $2)::int,
+          generation=GREATEST(workspace.generation,$2)
+        RETURNING generation",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_one(&mut *tx)
+    .await?;
+    ensure!(
+        generation == app.config.generation,
+        "installation generation is stale"
+    );
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn workspace(app: &App) -> Result<Workspace> {
+    Ok(
+        sqlx::query_as("SELECT * FROM workspace WHERE team_id=$1 AND generation=$2")
+            .bind(&app.config.team_id)
+            .bind(app.config.generation)
+            .fetch_one(&app.db)
+            .await?,
+    )
+}
+
+pub async fn audit(
+    tx: &mut Transaction<'_, Postgres>,
+    team: &str,
+    actor: &str,
+    action: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO audit_log(team_id,actor,action) VALUES ($1,$2,$3)")
+        .bind(team)
+        .bind(actor)
+        .bind(action)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
