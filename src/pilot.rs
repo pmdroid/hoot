@@ -1,0 +1,973 @@
+//! Run the actual dashboard router, storage, policy and worker with synthetic
+//! identities, Slack deliveries, Sentry issues and model responses.
+use super::*;
+use crate::fixtures::{FakeProviders, FakeSlack};
+use crate::policy::{Decision, Request as AccessRequest};
+use axum::{
+    body::{Body, to_bytes},
+    http::{HeaderMap, Request, StatusCode, header},
+};
+use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
+use tower::ServiceExt;
+
+struct Pilot {
+    app: App,
+    slack: Arc<FakeSlack>,
+    providers: Arc<FakeProviders>,
+    headers: HeaderMap,
+}
+impl Pilot {
+    async fn new(pool: PgPool) -> Result<Self> {
+        let mut app = fixtures::app(pool).await;
+        let slack = Arc::new(FakeSlack::default());
+        let providers = Arc::new(FakeProviders::default());
+        app.slack = slack.clone();
+        app.providers = providers.clone();
+        let (cookie, csrf) = auth::fixture_session(&app, "U1").await?;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookie.parse()?);
+        headers.insert(header::ORIGIN, app.config.public_url.parse()?);
+        headers.insert("x-csrf-token", csrf.parse()?);
+        let pilot = Self {
+            app,
+            slack,
+            providers,
+            headers,
+        };
+        assert!(!workspace(&pilot.app).await?.active);
+        pilot.post("/api/claim", json!({})).await?;
+        let models = pilot
+            .post("/api/models", json!({"key":"fixture-secret-or"}))
+            .await?;
+        assert_eq!(models["models"][0]["id"], "google/flash");
+        pilot
+            .configure(
+                json!({"provider":"openrouter","key":"fixture-secret-or","model":"google/flash"}),
+            )
+            .await?;
+        pilot.configure(json!({"provider":"sentry","key":"fixture-secret-sentry","org":"northstar","project":"checkout","environment":"production"})).await?;
+        assert!(!workspace(&pilot.app).await?.active);
+        pilot.activate().await?;
+        Ok(pilot)
+    }
+    async fn post(&self, path: &str, body: Value) -> Result<Value> {
+        let mut req = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))?;
+        req.headers_mut().extend(self.headers.clone());
+        let response = web::router(self.app.clone()).oneshot(req).await?;
+        let status = response.status();
+        if status == StatusCode::NO_CONTENT {
+            return Ok(Value::Null);
+        }
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await?;
+        let value: Value = serde_json::from_slice(&bytes)?;
+        assert!(!value.to_string().contains("fixture-secret"));
+        assert_eq!(status, StatusCode::OK, "{path}: {value}");
+        Ok(value)
+    }
+    async fn configure(&self, mut req: Value) -> Result<()> {
+        req["revision"] = json!(workspace(&self.app).await?.revision);
+        let proof = self.post("/api/settings/test", req).await?;
+        self.post("/api/settings/save", json!({"test_id":proof["test_id"]}))
+            .await?;
+        Ok(())
+    }
+    async fn activate(&self) -> Result<()> {
+        let rev = workspace(&self.app).await?.revision;
+        self.post(
+            "/api/settings/activate",
+            json!({"channel":"C1","revision":rev}),
+        )
+        .await?;
+        Ok(())
+    }
+    async fn take(&self, stage: Stage) -> Result<Job> {
+        let job = queue::claim(&self.app).await?.expect("pending job");
+        assert_eq!(job.stage, stage);
+        Ok(job)
+    }
+    async fn step(&self, stage: Stage) -> Result<()> {
+        worker::process(&self.app, &self.take(stage).await?).await
+    }
+}
+fn question(n: u32, actor: &str, text: &str) -> Event {
+    Event {
+        team_id: "T1".into(),
+        channel: "C1".into(),
+        actor: actor.into(),
+        text: text.into(),
+        root: "100.000001".into(),
+        ts: format!("100.{n:06}"),
+        event_id: format!("Ev{n}"),
+        mention: n == 1,
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    let first = question(1, "U1", "Any checkout errors?");
+    assert!(queue::admit(&p.app, &first).await?);
+    assert!(!queue::admit(&p.app, &first).await?);
+    // Both speakers have independent leases. Finish the second first.
+    let one = p.take(Stage::Read).await?;
+    assert!(queue::admit(&p.app, &question(2, "U2", "How many timeouts?")).await?);
+    let two = p.take(Stage::Read).await?;
+    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+        .await?;
+    assert!(workspace(&p.app).await?.active);
+    worker::process(&p.app, &two).await?;
+    p.slack.lost.store(true, Ordering::Relaxed);
+    p.step(Stage::Send).await?;
+    // Replace the process-local state, recover a reader and reconcile an
+    // already sent message via the test transport. A retry must not post twice.
+    let mut restart = fixtures::app(p.app.db.clone()).await;
+    restart.providers = p.providers.clone();
+    restart.slack = p.slack.clone();
+    p.app = restart;
+    sqlx::query("UPDATE queue_runs SET ready_at=now() WHERE stage='reconcile'")
+        .execute(&p.app.db)
+        .await?;
+    p.step(Stage::Reconcile).await?;
+    sqlx::query("UPDATE queue_runs SET lease_until=now() WHERE id=$1")
+        .bind(one.id)
+        .execute(&p.app.db)
+        .await?;
+    assert!(queue::complete(&p.app, &one, "stale").await.is_err());
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert!(p.providers.prompts.lock().unwrap().iter().all(|p| {
+        p["model"] == "google/flash"
+            && p["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "user")
+                .count()
+                == 1
+    }));
+    assert!(queue::admit(&p.app, &question(3, "U3", "Summarize these findings")).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    {
+        let calls = p.providers.prompts.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!(last["model"], "other/chat");
+        assert!(last.get("tools").is_none());
+        let history = last["messages"].as_array().unwrap();
+        assert_eq!(history.len(), 6);
+        assert_eq!(history[1]["content"], "U2: How many timeouts?");
+        assert_eq!(history[3]["content"], "U1: Any checkout errors?");
+        assert!(!serde_json::to_string(&*calls)?.contains("fixture-secret"));
+        let posts = p.slack.sent.lock().unwrap();
+        assert_eq!(posts.len(), 3);
+        assert_eq!(posts[0].1, "U2");
+        assert_eq!(posts[1].1, "U1");
+        assert!(posts[2].3.contains("Earlier answers: 2"));
+        assert!(
+            posts.iter().all(
+                |v| v.2 == first.root && v.3.contains("https://northstar.sentry.io/issues/17/")
+            )
+        );
+    }
+    assert!(queue::admit(&p.app, &question(4, "U2", "sentry 30m")).await?);
+    p.step(Stage::Read).await?;
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 3);
+    p.post("/api/settings/pause", json!({})).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    p.configure(json!({"provider":"openrouter","model":"other/chat","key":"fixture-secret-new"}))
+        .await?;
+    p.activate().await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert!(!queue::admit(&p.app, &question(5, "U2", "old follow-up")).await?);
+    let events: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_log")
+        .fetch_all(&p.app.db)
+        .await?;
+    assert!(events.iter().any(|a| a == "settings.pause"));
+    assert!(
+        !events
+            .iter()
+            .any(|a| a.contains("fixture-secret") || a.contains("checkout errors"))
+    );
+    Ok(())
+}
+
+struct Deny(Operation);
+impl AccessPolicy for Deny {
+    fn decide(&self, w: &Workspace, req: &AccessRequest<'_>) -> Decision {
+        if req.operation == self.0 && req.actor == "U2" {
+            return Decision {
+                allowed: false,
+                reason: "actor_denied",
+                revision: w.scope_revision,
+            };
+        }
+        TeamPolicy.decide(w, req)
+    }
+}
+
+// Revoke access only once the provider has returned its native tool request.
+// Discovery and the first prompt must succeed for these tests to be meaningful.
+struct RevokeAfterFirstPrompt {
+    providers: Arc<FakeProviders>,
+    operation: Operation,
+}
+
+impl AccessPolicy for RevokeAfterFirstPrompt {
+    fn decide(&self, w: &Workspace, req: &AccessRequest<'_>) -> Decision {
+        if req.operation == self.operation && self.providers.prompts.lock().unwrap().len() == 1 {
+            return Deny(self.operation).decide(w, req);
+        }
+        TeamPolicy.decide(w, req)
+    }
+}
+
+async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.app.policy = Arc::new(RevokeAfterFirstPrompt {
+        providers: p.providers.clone(),
+        operation,
+    });
+    assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
+    let run = p.take(Stage::Read).await?;
+    worker::process(&p.app, &run).await?;
+
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
+    assert_eq!(p.providers.reads.lock().unwrap().len(), reads);
+    let denied: String = sqlx::query_scalar(
+        "SELECT operation FROM audit_log WHERE run_id=$1 AND action='access.deny'",
+    )
+    .bind(run.id)
+    .fetch_one(&p.app.db)
+    .await?;
+    assert_eq!(denied, format!("{operation:?}"));
+    let cancelled: bool = sqlx::query_scalar(
+        "SELECT stage='cancelled' AND answer IS NULL FROM queue_runs WHERE id=$1",
+    )
+    .bind(run.id)
+    .fetch_one(&p.app.db)
+    .await?;
+    assert!(cancelled);
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn native_tool_request_rechecks_access_before_sentry_fetch(db: PgPool) -> Result<()> {
+    check_native_revocation(db, Operation::SentryRead, 0).await
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn native_result_rechecks_access_before_second_prompt(db: PgPool) -> Result<()> {
+    check_native_revocation(db, Operation::ModelInput, 1).await
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+
+    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+        .await?;
+    assert!(queue::admit(&p.app, &question(2, "U1", "sentry 30m")).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
+    let posts = p.slack.sent.lock().unwrap();
+    assert_eq!(posts.len(), 2);
+    assert_eq!((posts[0].1.as_str(), posts[1].1.as_str()), ("U2", "U1"));
+    for (_, _, _, answer) in posts.iter() {
+        assert!(answer.contains("https://northstar.sentry.io/issues/17/"));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
+    db: PgPool,
+) -> Result<()> {
+    async fn run_pair(p: &Pilot, left: &Event, right: &Event) -> Result<()> {
+        assert!(queue::admit(&p.app, left).await?);
+        assert!(queue::admit(&p.app, right).await?);
+        let (a, b) = tokio::try_join!(p.take(Stage::Read), p.take(Stage::Read))?;
+        tokio::try_join!(worker::process(&p.app, &a), worker::process(&p.app, &b))?;
+        tokio::try_join!(p.step(Stage::Send), p.step(Stage::Send))?;
+        let posts = p.slack.sent.lock().unwrap();
+        for run in [&a, &b] {
+            let (_, actor, root, text) = posts.iter().find(|post| post.0 == run.id).unwrap();
+            assert_eq!(actor, &run.actor);
+            assert_eq!(root, &run.root);
+            assert!(text.contains("https://northstar.sentry.io/issues/17/"));
+        }
+        Ok(())
+    }
+
+    let p = Pilot::new(db).await?;
+    let native = question(1, "U1", "Which checkout errors appeared?");
+    let mut explicit = question(2, "U2", "sentry 5m");
+    explicit.root = explicit.ts.clone();
+    explicit.mention = true;
+    run_pair(&p, &native, &explicit).await?;
+    {
+        let calls = p.providers.prompts.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        let content = |c: &Value| c["messages"][1]["content"].as_str().unwrap().to_owned();
+        let mut native_calls = calls.iter().filter(|c| content(c) == native.text);
+        assert_eq!(
+            native_calls.next().unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(native_calls.next().unwrap()["messages"][3]["role"], "tool");
+        let fixed = calls
+            .iter()
+            .find(|c| content(c).contains(&explicit.text))
+            .unwrap();
+        assert_eq!(fixed["messages"].as_array().unwrap().len(), 2);
+        assert!(fixed.get("tools").is_none());
+        assert!(!content(fixed).contains(&native.text));
+    }
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
+
+    // Swap speakers. History follows the root, even with the same model,
+    // workspace, channel and Sentry project on both requests.
+    let left = question(3, "U2", "Summarize the checkout errors.");
+    let right = Event {
+        root: explicit.root.clone(),
+        ..question(4, "U1", "Summarize the five-minute window.")
+    };
+    run_pair(&p, &left, &right).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
+    let calls = p.providers.prompts.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    for (followup, original) in [(&left, &native), (&right, &explicit)] {
+        let call = calls
+            .iter()
+            .find(|c| c["messages"][3]["content"] == followup.text)
+            .unwrap();
+        let messages = call["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages[1]["content"],
+            format!("{}: {}", original.actor, original.text)
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn failed_native_read_never_reaches_a_second_model_request(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.providers.fail_issues.store(true, Ordering::Relaxed);
+    assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
+    let posts = p.slack.sent.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].3.contains("couldn't verify the Sentry results"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn rechecks_actor_source_and_delivery(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    let ask = |i| Event {
+        mention: true,
+        ..question(i, "U2", "sentry 30m")
+    };
+    p.app.policy = Arc::new(Deny(Operation::SentryRead));
+    assert!(queue::admit(&p.app, &ask(1)).await?);
+    p.step(Stage::Read).await?;
+    assert!(p.providers.reads.lock().unwrap().is_empty());
+    p.app.policy = Arc::new(TeamPolicy);
+    assert!(queue::admit(&p.app, &ask(2)).await?);
+    let mut wrong = p.take(Stage::Read).await?;
+    wrong.project_id = "99".into();
+    worker::process(&p.app, &wrong).await?;
+    assert!(p.providers.reads.lock().unwrap().is_empty());
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+
+    for (i, denied) in [(3, Operation::History), (4, Operation::ModelInput)] {
+        p.app.policy = Arc::new(Deny(denied));
+        assert!(queue::admit(&p.app, &ask(i)).await?);
+        p.step(Stage::Read).await?;
+        assert!(p.providers.prompts.lock().unwrap().is_empty());
+    }
+    for i in 5..=7 {
+        p.app.policy = Arc::new(TeamPolicy);
+        p.slack.external.store(false, Ordering::Relaxed);
+        assert!(queue::admit(&p.app, &ask(i)).await?);
+        p.step(Stage::Read).await?;
+        match i {
+            5 => p.app.policy = Arc::new(Deny(Operation::Deliver)),
+            6 => p.slack.external.store(true, Ordering::Relaxed),
+            _ => p.slack.removed.store(true, Ordering::Relaxed),
+        }
+        p.step(Stage::Send).await?;
+    }
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    assert!(queue::claim(&p.app).await?.is_none());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn embedded_dashboard_starts_at_slack_sign_in(db: PgPool) -> Result<()> {
+    let app = fixtures::app(db).await;
+    let router = web::router(app);
+    for (path, mime) in [
+        ("/", "text/html"),
+        ("/assets/app.js", "text/javascript"),
+        ("/assets/style.css", "text/css"),
+        ("/assets/owl.png", "image/png"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()?
+                .starts_with(mime)
+        );
+        assert!(
+            response.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()?
+                .contains("frame-ancestors 'none'")
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
+        assert!(!bytes.is_empty());
+        if path == "/" {
+            let html = std::str::from_utf8(&bytes)?;
+            assert!(html.contains("/assets/app.js") && html.contains("/assets/style.css"));
+        }
+    }
+    let res = router
+        .clone()
+        .oneshot(Request::get("/api/session").body(Body::empty())?)
+        .await?;
+    let session: Value = serde_json::from_slice(&to_bytes(res.into_body(), 2048).await?)?;
+    assert_eq!(session["role"], "anonymous");
+    assert!(session.get("csrf").is_none());
+    let res = router
+        .clone()
+        .oneshot(Request::post("/api/settings/pause").body(Body::empty())?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let res = router
+        .oneshot(Request::get("/auth/slack").body(Body::empty())?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let cookie = res.headers()[header::SET_COOKIE].to_str()?;
+    assert!(cookie.contains("Secure; HttpOnly; SameSite=Lax"));
+    let login = url::Url::parse(res.headers()[header::LOCATION].to_str()?)?;
+    assert_eq!(login.origin().ascii_serialization(), "https://slack.com");
+    assert_eq!(login.path(), "/openid/connect/authorize");
+    let params: std::collections::HashMap<_, _> = login.query_pairs().collect();
+    assert_eq!(
+        params["redirect_uri"],
+        "https://hoot.example/auth/slack/callback"
+    );
+    assert_eq!(params["scope"], "openid profile");
+    assert_eq!(params["team"], "T1");
+    assert_ne!(params["state"], params["nonce"]);
+    Ok(())
+}
+
+struct DenyActivation;
+impl AccessPolicy for DenyActivation {
+    fn decide(&self, w: &Workspace, req: &AccessRequest<'_>) -> Decision {
+        assert_eq!(req.operation, Operation::Activate);
+        assert_eq!(req.channel, "C1");
+        assert_eq!(req.project, "checkout");
+        Decision {
+            allowed: false,
+            reason: "channel_denied",
+            revision: w.scope_revision,
+        }
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn guides_are_embedded_and_available_before_sign_in(db: PgPool) -> Result<()> {
+    let router = web::router(fixtures::app(db).await);
+    for (page, expected) in [
+        ("installation", "MIGRATION_DATABASE_URL"),
+        ("slack", "SLACK_INSTALLATION_GENERATION"),
+        ("sentry", "event:read"),
+        ("linear", "project UUID"),
+        ("datadog", "monitors_read"),
+        ("openrouter", "Load models"),
+    ] {
+        let res = router
+            .clone()
+            .oneshot(Request::get(format!("/docs/{page}")).body(Body::empty())?)
+            .await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            res.headers()[header::CONTENT_TYPE]
+                .to_str()?
+                .starts_with("text/html")
+        );
+        let bytes = to_bytes(res.into_body(), 128 * 1024).await?;
+        let body = std::str::from_utf8(&bytes)?;
+        assert!(body.contains(expected));
+        assert!(body.contains("href=\"/docs/slack\""));
+        assert!(!body.contains(".md\"") && !body.contains("<script"));
+    }
+    let missing = router
+        .oneshot(Request::get("/docs/unknown").body(Body::empty())?)
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn emergency_pause_needs_no_slack_and_restart_requires_fresh_checks(
+    db: PgPool,
+) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.slack.offline.store(true, Ordering::Relaxed);
+    let settings = p.post("/api/settings/pause", json!({})).await?;
+    assert_eq!(settings["active"], false);
+    assert!(!workspace(&p.app).await?.active);
+    p.slack.offline.store(false, Ordering::Relaxed);
+    let payload = json!({"channel":"C1", "revision":settings["revision"]});
+    let activate = |app: App| -> Result<_> {
+        let mut req = Request::post("/api/settings/activate")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))?;
+        req.headers_mut().extend(p.headers.clone());
+        Ok(web::router(app).oneshot(req))
+    };
+    p.slack.socket_unavailable.store(true, Ordering::Relaxed);
+    assert_eq!(
+        activate(p.app.clone())?.await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    p.slack.socket_unavailable.store(false, Ordering::Relaxed);
+    p.app.policy = Arc::new(DenyActivation);
+    assert_eq!(
+        activate(p.app.clone())?.await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(!workspace(&p.app).await?.active);
+    let reason: String = sqlx::query_scalar(
+        "SELECT reason FROM audit_log WHERE action='access.deny' AND operation='Activate'",
+    )
+    .fetch_one(&p.app.db)
+    .await?;
+    assert_eq!(reason, "channel_denied");
+    p.app.policy = Arc::new(TeamPolicy);
+    p.activate().await?;
+    assert!(workspace(&p.app).await?.active);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn an_ineligible_mention_cannot_open_a_thread_for_someone_else(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    // Both envelopes are durable before Slack returns membership for the first.
+    assert!(queue::admit(&p.app, &question(1, "UGUEST", "sentry 30m")).await?);
+    assert!(queue::admit(&p.app, &question(2, "U2", "a private follow-up")).await?);
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert!(!queue::admit(&p.app, &question(3, "U2", "unaddressed reply")).await?);
+    let cleared: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM queue_runs WHERE NOT admitted AND stage='cancelled' AND text=''",
+    )
+    .fetch_one(&p.app.db)
+    .await?;
+    assert_eq!(cleared, 2);
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    assert!(p.providers.reads.lock().unwrap().is_empty());
+    let real = Event {
+        mention: true,
+        ..question(4, "U1", "sentry 30m")
+    };
+    assert!(queue::admit(&p.app, &real).await?);
+    assert!(queue::admit(&p.app, &question(5, "U2", "Related issues?")).await?);
+    let first = p.take(Stage::Read).await?;
+    let second = p.take(Stage::Read).await?;
+    assert_eq!((first.actor.as_str(), second.actor.as_str()), ("U1", "U2"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    let apps = [
+        (
+            "linear",
+            "11111111-2222-4333-8444-555555555555",
+            "Linear status",
+            Operation::LinearRead,
+        ),
+        (
+            "datadog",
+            "datadoghq.eu/1234",
+            "Datadog status",
+            Operation::DatadogRead,
+        ),
+    ];
+    for (provider, target, _, _) in apps {
+        let key = if provider == "linear" {
+            "fixture-secret-linear"
+        } else {
+            "fixture-secret-api:fixture-secret-app"
+        };
+        p.configure(json!({"provider":provider,"target":target,"key":key}))
+            .await?;
+        assert!(!workspace(&p.app).await?.active);
+        assert_eq!(settings::secret(&p.app, provider).await?, key);
+        p.activate().await?;
+    }
+    settings::check(&p.app).await?;
+    p.providers.external.lock().unwrap().clear();
+    for (i, (provider, target, text, op)) in apps.into_iter().enumerate() {
+        for denied in [false, true] {
+            let mut q = question(10 + i as u32 * 2 + u32::from(denied), "U2", text);
+            q.mention = true;
+            q.root = q.ts.clone();
+            p.app.policy = if denied {
+                Arc::new(Deny(op))
+            } else {
+                Arc::new(TeamPolicy)
+            };
+            assert!(queue::admit(&p.app, &q).await?);
+            p.step(Stage::Read).await?;
+            if denied {
+                assert!(queue::claim(&p.app).await?.is_none());
+            } else {
+                p.step(Stage::Send).await?;
+                assert!(
+                    p.slack.sent.lock().unwrap()[i]
+                        .3
+                        .ends_with(&format!("https://example.org/{provider}"))
+                );
+            }
+            let calls = p.providers.external.lock().unwrap();
+            assert_eq!(calls.len(), i + 1);
+            assert_eq!(calls[i], target);
+        }
+    }
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
+    assert_eq!(prompts.len(), 6);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn removing_a_monitor_invalidates_pending_work_and_erases_both_keys(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.configure(json!({"provider":"datadog","target":"datadoghq.com/123","key":"fixture-secret-api:fixture-secret-app"})).await?;
+    p.activate().await?;
+    assert!(queue::admit(&p.app, &question(1, "U2", "Datadog status")).await?);
+    let job = p.take(Stage::Read).await?;
+    let w = workspace(&p.app).await?;
+    let result = p
+        .post(
+            "/api/settings/disconnect",
+            json!({"provider":"datadog","revision":w.revision}),
+        )
+        .await?;
+    assert_eq!(result["active"], false);
+    assert!(result["datadog"].is_null());
+    assert!(settings::secret(&p.app, "datadog").await.is_err());
+    p.activate().await?;
+    worker::process(&p.app, &job).await?;
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    for (i, (provider, target, ask, command, tool)) in [
+        (
+            "linear",
+            "11111111-2222-4333-8444-555555555555",
+            "Linear status",
+            "linear eng-42",
+            "linear_issue",
+        ),
+        (
+            "datadog",
+            "datadoghq.eu/1234",
+            "Datadog status",
+            "datadog",
+            "datadog_monitors",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let previous = if i == 0 { "sentry" } else { "linear" };
+        p.post(
+            "/api/settings/disconnect",
+            json!({"provider":previous,"revision":workspace(&p.app).await?.revision}),
+        )
+        .await?;
+        p.configure(json!({"provider":provider,"target":target,"key":"fixture-secret-api:fixture-secret-app"})).await?;
+        p.configure(json!({"provider":"openrouter","model":"google/flash"}))
+            .await?;
+        p.activate().await?;
+        p.providers.prompts.lock().unwrap().clear();
+        p.providers.external.lock().unwrap().clear();
+        let mut root = question(20 + i as u32 * 10, "U2", ask);
+        root.mention = true;
+        root.root = root.ts.clone();
+        assert!(queue::admit(&p.app, &root).await?);
+        p.step(Stage::Read).await?;
+        p.step(Stage::Send).await?;
+        p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+            .await?;
+        for (n, text) in [command, "What was its status?", "sentry 30m"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut event = question(21 + i as u32 * 10 + n as u32, "U1", text);
+            event.root = root.ts.clone();
+            assert!(queue::admit(&p.app, &event).await?);
+            p.step(Stage::Read).await?;
+            p.step(Stage::Send).await?;
+        }
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 4);
+        let offered = prompts[0]["tools"].as_array().unwrap();
+        assert!(offered.iter().any(|t| t["function"]["name"] == tool));
+        assert!(
+            !offered
+                .iter()
+                .any(|t| t["function"]["name"] == "sentry_issues")
+        );
+        assert!(prompts[2].get("tools").is_none());
+        assert!(
+            prompts[2]["messages"]
+                .to_string()
+                .contains("Approved evidence")
+        );
+        assert!(prompts[3]["messages"].to_string().contains(command));
+        assert_eq!(
+            p.providers.external.lock().unwrap().as_slice(),
+            [target, target]
+        );
+        assert!(p.providers.reads.lock().unwrap().is_empty());
+        let posts = p.slack.sent.lock().unwrap();
+        assert!(posts[i * 4 + 1].3.ends_with(provider));
+        assert!(posts[i * 4 + 3].3.contains("connection is missing"));
+    }
+    Ok(())
+}
+
+fn batch(calls: &[(&str, Value)]) -> Value {
+    let calls:Vec<_>=calls.iter().map(|(name,args)|json!({"id":format!("id_{name}"),"type":"function","function":{"name":name,"arguments":args.to_string()}})).collect();
+    json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":calls}})
+}
+impl Pilot {
+    async fn connected(&self) -> Result<()> {
+        self.configure(json!({"provider":"linear","key":"fixture-secret-linear:writer","target":"11111111-2222-4333-8444-555555555555"})).await?;
+        self.configure(json!({"provider":"datadog","key":"fixture-secret-api:app","target":"datadoghq.eu/123/checkout/prod"})).await?;
+        self.activate().await
+    }
+    async fn ask(&self, n: u32, actor: &str, text: &str) -> Result<uuid::Uuid> {
+        let mut event = question(n, actor, text);
+        event.mention = true;
+        assert!(queue::admit(&self.app, &event).await?);
+        self.step(Stage::Read).await?;
+        self.step(Stage::Send).await?;
+        Ok(self.slack.sent.lock().unwrap().last().unwrap().0)
+    }
+}
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[
+            ("linear_search_issues", json!({"query":"timeout"})),
+            (
+                "datadog_search_logs",
+                json!({"query":"timeout","minutes":30}),
+            ),
+        ]),
+        batch(&[
+            ("sentry_issue_details", json!({"issue_id":"17"})),
+            ("slack_read_channel", json!({})),
+            ("config_connections", json!({})),
+        ]),
+    ]);
+    p.ask(1, "U1", "Investigate timeouts").await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    assert_eq!(
+        prompts[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .count(),
+        5
+    );
+    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 25);
+    assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
+    let calls = p.providers.calls.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+        ["linear", "datadog", "sentry"]
+    );
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    Ok(())
+}
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn proposal_is_bound_to_actor_thread_and_single_use(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_comment",
+        json!({"identifier":"ENG-42","body":"Please review"}),
+    )]));
+    let id = p.ask(1, "U1", "Comment").await?;
+    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Please review"));
+    let confirm = format!("confirm {id}");
+    p.ask(2, "U2", &confirm).await?;
+    let mut wrong = question(3, "U1", &confirm);
+    wrong.root = wrong.ts.clone();
+    wrong.mention = true;
+    assert!(queue::admit(&p.app, &wrong).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(p.providers.calls.lock().unwrap().len(), 1);
+    p.ask(4, "U1", &confirm).await?;
+    p.ask(5, "U1", &confirm).await?;
+    assert_eq!(
+        p.providers
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|x| x.1)
+            .count(),
+        1
+    );
+    Ok(())
+}
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn watch_suppresses_unchanged_and_stops_on_completion(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_follow_issue",
+        json!({"identifier":"ENG-42"}),
+    )]));
+    let id = p.ask(1, "U1", "Follow ENG-42").await?;
+    p.ask(2, "U1", &format!("confirm {id}")).await?;
+    for done in [false, true] {
+        p.providers.completed.store(done, Ordering::Relaxed);
+        sqlx::query("UPDATE queue_runs SET next_poll=now() WHERE watch IS NOT NULL")
+            .execute(&p.app.db)
+            .await?;
+        queue::cleanup(&p.app).await?;
+        queue::cleanup(&p.app).await?;
+        p.step(Stage::Read).await?;
+        if done {
+            p.step(Stage::Send).await?
+        }
+        assert!(queue::claim(&p.app).await?.is_none());
+    }
+    assert!(
+        p.slack.sent.lock().unwrap()[2]
+            .3
+            .contains("github.com/team/repo/pull/2")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue_runs WHERE next_poll IS NOT NULL")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+    Ok(())
+}
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn admin_response_mode_and_confirmed_generated_file(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let mode = batch(&[("response_behavior", json!({"mode":"all"}))]);
+    p.providers.choices.lock().unwrap().extend([
+        mode.clone(),
+        json!({"finish_reason":"stop","message":{"role":"assistant","content":"Admin required"}}),
+        mode,
+        json!({"finish_reason":"stop","message":{"role":"assistant","content":"Draft only"}}),
+        batch(&[
+            ("artifact_html", json!({"html":"<h1>Preview</h1>"})),
+            ("artifact_upload", json!({"format":"html"})),
+        ]),
+    ]);
+    let denied = p.ask(1, "U2", "Answer all").await?;
+    p.ask(2, "U2", &format!("confirm {denied}")).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "threads");
+    let id = p.ask(3, "U1", "Answer all").await?;
+    p.ask(4, "U1", &format!("confirm {id}")).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "all");
+    p.ask(5, "U2", "be quiet").await?;
+    let quiet = question(6, "U1", "silence");
+    if queue::admit(&p.app, &quiet).await? {
+        assert!(queue::claim(&p.app).await?.is_none())
+    }
+    p.ask(7, "U2", "resume").await?;
+    let mut root = question(8, "U2", "Send HTML");
+    root.root = root.ts.clone();
+    assert!(queue::admit(&p.app, &root).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert!(p.slack.uploads.lock().unwrap().is_empty());
+    let id = p.slack.sent.lock().unwrap().last().unwrap().0;
+    let mut approve = question(9, "U2", &format!("confirm {id}"));
+    approve.root = root.root.clone();
+    assert!(queue::admit(&p.app, &approve).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    let files = p.slack.uploads.lock().unwrap();
+    assert_eq!(files[0].0, root.root);
+    assert_eq!(files[0].1, "mockup.html");
+    assert!(std::str::from_utf8(&files[0].2)?.contains("default-src 'none'"));
+    Ok(())
+}

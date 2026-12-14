@@ -1,40 +1,107 @@
 # Hoot
 
-Hoot is a Rust binary for investigating issues together in a Slack thread.
-The first build supports `--help` and `--version`. Slack connections and
-PostgreSQL storage through SQLx are planned.
+Hoot investigates Sentry issues, Linear tickets and Datadog telemetry in shared Slack threads in one approved channel. One Rust executable serves the dashboard, connects to Slack over Socket Mode, and runs four PostgreSQL-backed workers. The React dashboard, setup guides, owl artwork and SQLx migrations are embedded. There is no separate frontend server, Redis, MCP server or personal vendor login.
 
-## Get started
+## Setup guides
 
-Install [rustup](https://rustup.rs/), Make and a C linker. On Debian or
-Ubuntu, `build-essential` provides Make and the linker.
+Start with installation, then connect Slack, OpenRouter and at least one of Sentry, Linear or Datadog. The guides also ship with the binary under `/docs`. The sign-in screen and **Apps** cards link directly to the relevant instructions.
+
+| Guide | What it covers |
+| --- | --- |
+| [Installation](docs/installation.md) | PostgreSQL roles and grants, migrations, HTTPS, encryption and first start |
+| [Slack](docs/slack.md) | App creation, bot scopes, Socket Mode, sign-in, the first owner and channel activation |
+| [OpenRouter](docs/openrouter.md) | Workspace key, cost and privacy limits, model selection, verification and rotation |
+| [Sentry](docs/sentry.md) | Project-scoped service account, read permissions, environment, verification and rotation |
+| [Linear](docs/linear.md) | Project search, confirmed issue changes and follow-ups |
+| [Datadog](docs/datadog.md) | Monitor checks and service-scoped logs, metrics and APM |
+
+## Build and test
+
+Install stable Rust via rustup, Make, a C toolchain, system CA certificates and Node.js 22.12 or newer with npm. The repository pins Node 24 in `mise.toml`. On Debian, install `build-essential` and `ca-certificates`. Rustup reads [rust-toolchain.toml](rust-toolchain.toml).
 
 ```sh
-git clone https://github.com/pmdroid/hoot.git
-cd hoot
 make bootstrap
-cargo run --locked -- --help
 make check
+cargo build --release --locked
+./target/release/hoot --help
 ```
 
-Rustup reads [rust-toolchain.toml](rust-toolchain.toml) to select stable
-Rust with rustfmt and Clippy. The current build needs no service credentials.
+`make bootstrap` installs locked dependencies with `npm ci` in `ui/` and runs Cargo. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Node.js is only needed at build and test time.
 
-## Development
+`make check` runs Prettier, TypeScript, rustfmt, Clippy with warnings denied and the offline Rust test suite. Use `make format` to apply formatting. The PostgreSQL suite needs a **disposable** server and a role with permission to create test databases. It creates and drops isolated databases through SQLx. Never point it at a production instance.
 
-| Command | Effect |
+```sh
+DATABASE_URL=postgresql://localhost/hoot_test make test-db
+```
+
+To test the production React bundle, install Playwright Chromium once or supply an existing Chromium executable. The tests intercept all browser requests and use synthetic workspace data.
+
+```sh
+(cd ui && npx playwright install chromium)
+make test-ui
+# With a system browser, use this instead of the two commands above
+CHROMIUM_PATH=/usr/bin/chromium make test-ui
+```
+
+The PostgreSQL suite includes the [end-to-end pilot](src/pilot.rs). It exercises claim, setup, activation, concurrent questions, an out-of-order reply, history, a live model change, a worker restart, ambiguous delivery, pause and revocation. Slack, Sentry, Linear, Datadog and OpenRouter responses are synthetic. The Socket Mode tests use a local WebSocket. No workspace messages are sent by the tests.
+
+## Connect the pilot
+
+Hoot starts paused. Sign in as an active Slack workspace owner or admin and confirm the first claim. The atomic claim stays closed across reinstalls. The Hoot owner can add and remove dashboard admins and transfer ownership to an existing admin after a recent login. These roles control settings only.
+
+* **Apps → OpenRouter** — Enter a dedicated workspace API key with a spend limit. Load the account catalog and search by name, provider or exact ID. Pick a text chat model, test the route and save. The synthetic probe checks native tool use when available. A model change using the existing key takes effect on new requests. In-flight requests retain their model. Hoot never picks a replacement model silently.
+* **Apps → Sentry** — Use a Sentry service account scoped to the selected project with project and issue read access (`project:read` and `event:read`). Choose one organization slug, project slug and environment suitable for everyone who can read this channel. Hoot verifies them at `sentry.io` and returns up to five grouped issue summaries with UTC time bounds, safe error categories, counts and canonical links. Tool-capable models can also request sanitized in-app frames, event metadata, project releases and issue details.
+* **Apps → Linear** — Connect a project UUID and service account API key to search issues and read workflow states. Add a separate writer only if everyone in the channel can request changes.
+* **Apps → Datadog** — Choose a site and monitor ID, then supply the organization API key and service account application key.
+* **Activation** — Verify the channel and review the audience before enabling Hoot. Everyone eligible in the selected channel has the same read access. Anyone who can read its history can see shared answers. Private channels, DMs and externally shared channels are excluded. Group syncing, per-user rules and private answers are outside this pilot.
+
+These single-source commands work with any selected chat model.
+
+| Slack message | Answer |
 | --- | --- |
-| `make bootstrap` | Verify rustfmt and Clippy, then build the binary using `Cargo.lock`. |
-| `make format` | Format Rust sources in place. |
-| `make format-check` | Report formatting differences without changing files. |
-| `make lint` | Run Clippy on all targets and treat warnings as errors. |
-| `make test` | Run the Rust tests. |
-| `make check` | Check formatting, lint and run tests. |
+| `@Hoot sentry 30m` | Up to five issue groups over the last 30 minutes. Choose 1–60 minutes. |
+| `@Hoot linear ENG-42` | Title, current workflow state and issue link. Substitute your issue key. |
+| `@Hoot datadog` | Current monitor state and link. This does not establish past uptime. |
 
-## Paws and Closeout
+With a tool-capable model, you can also ask naturally, for example `@Hoot what checkout errors appeared in the past 30 minutes?` A text-only model can discuss shared evidence. It cannot initiate service reads. Each participant gets a separately addressed reply under the original root. A teammate can follow up without another mention for 30 minutes after the last admitted question. A later question can see up to 12 prior confirmed turns from that root, within the input budget.
 
-Paws reads [mise.toml](mise.toml) to provision Rust and
-[.agents/paws.yaml](.agents/paws.yaml) to run tests on the runner.
-The [Closeout policy](.agents/closeout.yaml) runs bootstrap once before
-the `beforePR` checks. It invokes `cargo test` directly so Paws can select
-affected crates. With one crate, this runs the full suite.
+### Agent loop and sessions
+
+Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, configured projects and monitors also enable `linear_issue` and `datadog_monitors`. A run allows up to six distinct tool calls across providers and seven model requests. Rig can request a batch or use earlier results to plan the next lookup. Calls run serially within the 90-second investigation deadline. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
+
+Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentry errors with Datadog traces and find related Linear issues.`
+
+| Capability | Rig tools |
+| --- | --- |
+| Linear | `linear_list_projects`, `linear_search_issues`, `linear_issue`, `linear_create_issue`, `linear_comment`, `linear_update_status`, `linear_follow_issue` |
+| Datadog | `datadog_monitors`, `datadog_list_monitors`, `datadog_search_logs`, `datadog_query_metrics`, `datadog_traces` |
+| Sentry | `sentry_issues`, `sentry_issue_details`, `sentry_search_events`, `sentry_stack_trace`, `sentry_releases` |
+| Slack | `slack_read_channel`, `slack_search_messages`, `response_behavior` |
+| Artifacts | `artifact_html`, `artifact_render`, `artifact_upload` |
+| Configuration | `config_connections`, `manage_connection` |
+
+Hoot previews one action per investigation. The requester must mention Hoot with `confirm <id>` or `cancel <id>` in the original thread within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management and file uploads.
+
+Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved project, environment and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
+
+### Operating limits and recovery
+
+* Hoot sends admitted question text, bounded same-thread history and eligible summaries to the selected OpenRouter route. Avoid sharing secrets in Slack. Use the dedicated key's spend limit for a hard aggregate cap. The adapter requires parameter support, disables fallback and provider data collection, caps provider prices at USD 20 per million input tokens and USD 80 per million output tokens with no fixed request charge, and allows at most seven 1,800-token completions per run. A listed model can fail testing if it has no qualifying route.
+* Use **Pause Hoot** to stop intake and block queued delivery. An existing admin session can pause during a Slack outage. Resuming requires live verification. An HTTP post that already reached Slack cannot be recalled. Changing the channel, source, monitor, project or a provider key requires review and activation again. A normal model-only change keeps the channel active. The shared [access policy](src/policy.rs) checks the trusted caller, channel, source and delivery scope. The same checks apply to fixed lookups and native tool calls.
+* Credentials are sealed using XChaCha20-Poly1305 with fresh nonces and authenticated version metadata. Tests are session-bound and expire after five minutes or a restart. Failed tests keep the working bundle intact. To rotate a service credential, test and save its replacement in Apps, reactivate, verify a lookup, then revoke the old token.
+* For a master-key change, pause and stop Hoot. Keep a protected backup with its corresponding key version. In a DB transaction remove all credential rows for this workspace, clear the corresponding provider settings and key revisions, and increment scope, model and settings revisions. Start with the new external key and ID, re-enter both service credentials and reactivate. There is no automatic re-encryption command.
+* Back up PostgreSQL and retain corresponding encryption keys separately. Message and reply content is stored in PostgreSQL for up to 24 hours plus cleanup lag. Deduplication identifiers last seven days. Protect the database and backups as sensitive. The audit trail records account IDs, run IDs, operations, policy reasons and admin actions. It does not store raw prompts or credentials.
+* Workers use two-minute leases. Slack acknowledgement follows durable admission. A verified bot echo can confirm a post if the HTTP response was lost. An ambiguous send without any receipt stays unconfirmed and is never blindly replayed. A definite rate limit can be retried. A Sentry outage is reported as unavailable, never treated as a healthy service. Unverified membership or a revoked scope suppresses delivery.
+* To roll back, pause Hoot, stop workers and preserve the database. Reuse the previous binary only if its migration checksums match. Otherwise restore the matching backup and key into an isolated database, start the restored workspace paused and invalidate any restored queue by incrementing its scope revision before accepting traffic. Verify ownership, Slack installation, provider identities and channel before reactivation.
+
+## Implementation map
+
+| Responsibility | Code |
+| --- | --- |
+| Configuration, CLI and HTTPS server | [config.rs](src/config.rs), [main.rs](src/main.rs), [web.rs](src/web.rs) |
+| Slack OIDC, ownership and sessions | [auth.rs](src/auth.rs) |
+| Admin UI, model picker and credential rotation | [React components](ui/src), [static assets](assets), [settings.rs](src/settings.rs) |
+| Socket Mode, membership and posting | [slack.rs](src/slack.rs), [socket.rs](src/slack/socket.rs) |
+| Durable thread history and outbox | [queue.rs](src/queue.rs), [migrations](migrations) |
+| Rig agent, typed tools and HTTP clients | [agent.rs](src/agent.rs), [tools](src/agent), [providers](src/providers) |
+| Authorization, dispatch and evidence | [policy.rs](src/policy.rs), [worker.rs](src/worker.rs), [providers](src/providers) |

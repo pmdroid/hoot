@@ -1,0 +1,496 @@
+//! Slack Web API adapter. Slack owns the identities and channel membership.
+//! The application policy decides what a verified participant may do.
+use std::{sync::Arc, time::Duration};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use reqwest::{RequestBuilder, StatusCode};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{Channel, Config, Delivery, Job, Member, Slack, Source, providers::sentry_url};
+
+mod socket;
+pub use socket::run;
+
+#[cfg(test)]
+mod tests;
+
+const API: &str = "https://slack.com/api";
+const MAX_PAGES: usize = 100;
+const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+
+pub struct Client {
+    http: reqwest::Client,
+    config: Arc<Config>,
+    #[cfg(test)]
+    test_api: Option<String>,
+}
+
+pub fn new(http: reqwest::Client, config: Arc<Config>) -> Client {
+    Client {
+        http,
+        config,
+        #[cfg(test)]
+        test_api: None,
+    }
+}
+
+fn valid_id(id: &str, prefixes: &str) -> bool {
+    (2..=32).contains(&id.len())
+        && id.starts_with(|c| prefixes.contains(c))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn timestamp(ts: &str) -> bool {
+    ts.split_once('.').is_some_and(|(seconds, micros)| {
+        (1..=12).contains(&seconds.len())
+            && micros.len() == 6
+            && seconds
+                .bytes()
+                .chain(micros.bytes())
+                .all(|b| b.is_ascii_digit())
+    })
+}
+
+async fn request(builder: RequestBuilder) -> Result<(StatusCode, Value)> {
+    // Never carry a Slack error body, request URL, or bearer token into an error.
+    let mut response = builder
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|_| anyhow!("Slack unavailable"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Ok((status, Value::Null));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow!("Slack response interrupted"))?
+    {
+        ensure!(
+            bytes.len() + chunk.len() <= MAX_RESPONSE,
+            "Slack response too large"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let value = serde_json::from_slice(&bytes).map_err(|_| anyhow!("Invalid Slack response"))?;
+    Ok((status, value))
+}
+
+async fn read(builder: RequestBuilder) -> Result<Value> {
+    let (status, value) = request(builder).await?;
+    ensure!(
+        status.is_success() && value["ok"] == true,
+        "Slack verification failed"
+    );
+    Ok(value)
+}
+
+fn parse_member(user: &Value, team: &str, id: &str) -> Result<Member> {
+    ensure!(
+        user["id"] == id && user["team_id"] == team,
+        "Slack member identity mismatch"
+    );
+    let eligible = id != "USLACKBOT"
+        && user["deleted"] == false
+        && user["is_bot"] == false
+        && user["is_restricted"] == false
+        && user["is_ultra_restricted"] == false
+        && user["is_app_user"] != true
+        && user["is_stranger"] != true
+        && user["profile"]["bot_id"].is_null()
+        && user["profile"]["team"].as_str().is_none_or(|t| t == team);
+    let name = [
+        &user["profile"]["display_name"],
+        &user["real_name"],
+        &user["name"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|s| !s.trim().is_empty())
+    .unwrap_or(id);
+    Ok(Member {
+        id: id.into(),
+        team_id: team.into(),
+        name: name.chars().take(100).collect(),
+        eligible,
+        admin: eligible
+            && (user["is_owner"] == true
+                || user["is_primary_owner"] == true
+                || user["is_admin"] == true),
+    })
+}
+
+fn installed_bot(bot: &Value, id: &str, user: &str, app: &str) -> bool {
+    bot["id"] == id && bot["app_id"] == app && bot["deleted"] == false && bot["user_id"] == user
+}
+
+fn parse_channel(channel: &Value, team: &str) -> Option<Channel> {
+    let id = channel["id"].as_str()?;
+    let name = channel["name"].as_str()?;
+    if !valid_id(id, "C")
+        || name.is_empty()
+        || channel["is_channel"] != true
+        || channel["is_member"] == false
+        || channel["is_archived"] != false
+        || channel["is_frozen"] == true
+        || channel["is_private"] != false
+        || channel["is_shared"] != false
+        || channel["is_ext_shared"] != false
+        || channel["is_org_shared"] != false
+        || channel["is_pending_ext_shared"] == true
+        || channel["context_team_id"]
+            .as_str()
+            .is_some_and(|t| t != team)
+        || channel["shared_team_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|t| t != team))
+        || channel["pending_connected_team_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+        || channel["pending_shared"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+    {
+        return None;
+    }
+    Some(Channel {
+        id: id.into(),
+        name: name.into(),
+    })
+}
+
+// Only the worker's trailing citation format gets a clickable link. Rebuild
+// both the label and the target from a validated ID and the job's scope.
+fn citations<'a>(text: &'a str, source: &Source) -> (&'a str, Vec<Value>) {
+    let mut body = text.trim_end_matches('\n');
+    let mut links = Vec::new();
+    for _ in 0..5 {
+        let (prefix, line) = body.rsplit_once('\n').unwrap_or(("", body));
+        let Some((id, url)) = line
+            .strip_prefix("Sentry #")
+            .and_then(|s| s.split_once(" · "))
+        else {
+            break;
+        };
+        let Ok(expected) = sentry_url(source, id) else {
+            break;
+        };
+        if url != expected {
+            break;
+        }
+        let target = expected.replace('&', "&amp;");
+        links.push(
+            json!({"type":"mrkdwn", "verbatim":true, "text":format!("<{target}|Sentry #{id}>")}),
+        );
+        body = prefix;
+    }
+    links.reverse();
+    (body.trim_end(), links)
+}
+
+fn reply(
+    id: Uuid,
+    actor: &str,
+    channel: &str,
+    root: &str,
+    text: &str,
+    source: &Source,
+) -> Option<Value> {
+    if !valid_id(actor, "UW")
+        || !valid_id(channel, "C")
+        || !timestamp(root)
+        || text.trim().is_empty()
+        || text.chars().count() > 12_000
+    {
+        return None;
+    }
+    // Only the trusted actor ID can trigger a mention. Keep all model output in
+    // plain-text sections, including apparent Slack commands and mass mentions.
+    let mut blocks = vec![json!({
+        "type":"section", "block_id":format!("hoot:{id}"),
+        "text":{"type":"mrkdwn","verbatim":true,"text":format!("<@{actor}>")}
+    })];
+    let (body, links) = citations(text, source);
+    let mut chars = body.chars();
+    loop {
+        let part = chars.by_ref().take(3000).collect::<String>();
+        if part.is_empty() {
+            break;
+        }
+        blocks.push(json!({"type":"section","text":{"type":"plain_text","text":part}}));
+    }
+    if !links.is_empty() {
+        blocks.push(json!({"type":"context", "elements":links}));
+    }
+    Some(json!({
+        "channel": channel, "thread_ts":root, "blocks":blocks,
+        "unfurl_links":false, "unfurl_media":false, "reply_broadcast":false
+    }))
+}
+
+fn delivery(status: StatusCode, data: &Value, channel: &str) -> Delivery {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Delivery::Retry;
+    }
+    if !status.is_success() {
+        return Delivery::Uncertain;
+    }
+    if data["ok"] == false {
+        return match data["error"].as_str() {
+            Some("ratelimited" | "rate_limited") => Delivery::Retry,
+            Some(
+                "not_in_channel" | "channel_not_found" | "is_archived" | "invalid_auth"
+                | "token_revoked" | "missing_scope" | "invalid_blocks" | "thread_not_found"
+                | "msg_too_long" | "account_inactive" | "no_permission",
+            ) => Delivery::Rejected,
+            _ => Delivery::Uncertain,
+        };
+    }
+    match data["ts"].as_str() {
+        Some(ts) if data["ok"] == true && data["channel"] == channel && timestamp(ts) => {
+            Delivery::Sent(ts.to_owned())
+        }
+        _ => Delivery::Uncertain,
+    }
+}
+
+impl Client {
+    fn api(&self) -> &str {
+        #[cfg(test)]
+        if let Some(api) = &self.test_api {
+            return api;
+        }
+        API
+    }
+
+    fn get(&self, method: &str) -> RequestBuilder {
+        self.http
+            .get(format!("{}/{method}", self.api()))
+            .bearer_auth(&self.config.bot_token)
+    }
+
+    async fn pages(
+        &self,
+        method: &str,
+        params: &[(&str, &str)],
+        mut visit: impl FnMut(&Value) -> Result<bool>,
+    ) -> Result<()> {
+        let mut cursor = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        for _ in 0..MAX_PAGES {
+            let mut req = self.get(method).query(params).query(&[("limit", "200")]);
+            if !cursor.is_empty() {
+                req = req.query(&[("cursor", cursor.as_str())]);
+            }
+            let page = tokio::time::timeout_at(deadline, read(req)).await??;
+            if visit(&page)? {
+                return Ok(());
+            }
+            cursor = page["response_metadata"]["next_cursor"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if cursor.is_empty() {
+                return Ok(());
+            }
+        }
+        bail!("Slack pagination limit reached")
+    }
+}
+
+#[async_trait::async_trait]
+impl Slack for Client {
+    async fn recent(&self, channel: &str, query: &str) -> Result<Value> {
+        let data = read(
+            self.get("conversations.history")
+                .query(&[("channel", channel), ("limit", "100")]),
+        )
+        .await?;
+        let query = query.to_lowercase();
+        let mut messages = Vec::new();
+        for m in data["messages"]
+            .as_array()
+            .context("missing history")?
+            .iter()
+            .take(100)
+        {
+            let (Some(user), Some(ts), Some(text)) =
+                (m["user"].as_str(), m["ts"].as_str(), m["text"].as_str())
+            else {
+                continue;
+            };
+            if m["type"] == "message"
+                && m["subtype"].is_null()
+                && m["bot_id"].is_null()
+                && m["edited"].is_null()
+                && m["app_id"].is_null()
+                && user != self.config.bot_user_id
+                && valid_id(user, "UW")
+                && timestamp(ts)
+                && text.to_lowercase().contains(&query)
+            {
+                messages.push(
+                    json!({"user":user,"ts":ts,"text":text.chars().take(400).collect::<String>()}),
+                );
+                if messages.len() == 10 {
+                    break;
+                }
+            }
+        }
+        Ok(json!(messages))
+    }
+    async fn upload(&self, j: &Job, name: &str, data: Vec<u8>) -> Result<()> {
+        let post = |method: &str| {
+            self.http
+                .post(format!("{}/{method}", self.api()))
+                .bearer_auth(&self.config.bot_token)
+        };
+        let ticket = read(
+            post("files.getUploadURLExternal")
+                .form(&[("filename", name), ("length", &data.len().to_string())]),
+        )
+        .await?;
+        let url = url::Url::parse(ticket["upload_url"].as_str().context("upload URL")?)?;
+        ensure!(
+            url.origin().ascii_serialization() == "https://files.slack.com"
+                && url.path().starts_with("/upload/"),
+            "unexpected file host"
+        );
+        let id = ticket["file_id"].as_str().context("upload ID")?;
+        self.http
+            .post(url)
+            .header("Content-Type", "application/octet-stream")
+            .body(data)
+            .send()
+            .await?
+            .error_for_status()?;
+        read(post("files.completeUploadExternal").json(
+            &json!({"files":[{"id":id,"title":name}],"channel_id":j.channel,"thread_ts":j.root}),
+        ))
+        .await?;
+        Ok(())
+    }
+    async fn verify(&self) -> Result<()> {
+        let data = read(
+            self.http
+                .post(format!("{}/auth.test", self.api()))
+                .bearer_auth(&self.config.bot_token),
+        )
+        .await?;
+        let id = data["bot_id"].as_str().unwrap_or_default();
+        ensure!(
+            data["team_id"] == self.config.team_id
+                && data["user_id"] == self.config.bot_user_id
+                && valid_id(id, "B"),
+            "Slack bot identity mismatch"
+        );
+        // auth.test identifies the workspace and bot user. bots.info binds
+        // that bot to the configured app, which also owns the event stream.
+        let info = read(self.get("bots.info").query(&[("bot", id)])).await?;
+        ensure!(
+            installed_bot(
+                &info["bot"],
+                id,
+                &self.config.bot_user_id,
+                &self.config.app_id
+            ),
+            "Slack bot installation mismatch"
+        );
+        Ok(())
+    }
+
+    async fn verify_socket(&self) -> Result<()> {
+        let stream = socket::open(&self.http, &self.config.app_token).await?;
+        socket::probe(stream, &self.config.app_id).await
+    }
+
+    async fn member(&self, id: &str) -> Result<Member> {
+        ensure!(valid_id(id, "UW"), "Invalid Slack user");
+        let data = read(self.get("users.info").query(&[("user", id)])).await?;
+        parse_member(&data["user"], &self.config.team_id, id)
+    }
+
+    async fn channel(&self, id: &str, actor: Option<&str>) -> Result<Channel> {
+        ensure!(valid_id(id, "C"), "Invalid Slack channel");
+        let data = read(self.get("conversations.info").query(&[("channel", id)])).await?;
+        let channel = parse_channel(&data["channel"], &self.config.team_id)
+            .filter(|c| c.id == id)
+            .ok_or_else(|| anyhow!("Ineligible Slack channel"))?;
+        // conversations.info can omit is_member. Require positive proof
+        // for both identities across the paginated channel roster.
+        let mut required = vec![self.config.bot_user_id.as_str()];
+        if let Some(actor) = actor {
+            ensure!(valid_id(actor, "UW"), "Invalid Slack user");
+            required.push(actor);
+        }
+        self.pages("conversations.members", &[("channel", id)], |page| {
+            let users = page["members"]
+                .as_array()
+                .ok_or_else(|| anyhow!("Invalid member list"))?;
+            required.retain(|id| !users.iter().any(|v| v == *id));
+            Ok(required.is_empty())
+        })
+        .await?;
+        ensure!(required.is_empty(), "Slack channel membership required");
+        Ok(channel)
+    }
+
+    async fn channels(&self) -> Result<Vec<Channel>> {
+        let mut result = Vec::new();
+        self.pages(
+            "conversations.list",
+            &[("types", "public_channel"), ("exclude_archived", "true")],
+            |page| {
+                let channels = page["channels"]
+                    .as_array()
+                    .ok_or_else(|| anyhow!("Invalid channel list"))?;
+                result.extend(
+                    channels
+                        .iter()
+                        .filter(|c| c["is_member"] == true)
+                        .filter_map(|c| parse_channel(c, &self.config.team_id)),
+                );
+                Ok(false)
+            },
+        )
+        .await?;
+        result.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(result)
+    }
+
+    async fn post(&self, job: &Job, text: &str) -> Delivery {
+        if job.team_id != self.config.team_id || job.generation != self.config.generation {
+            return Delivery::Rejected;
+        }
+        let source = Source {
+            org: job.org.clone(),
+            project: job.project.clone(),
+            project_id: job.project_id.clone(),
+            environment: job.environment.clone(),
+        };
+        let Some(body) = reply(job.id, &job.actor, &job.channel, &job.root, text, &source) else {
+            return Delivery::Rejected;
+        };
+        let req = self
+            .http
+            .post(format!("{}/chat.postMessage", self.api()))
+            .bearer_auth(&self.config.bot_token)
+            .json(&body);
+        match request(req).await {
+            Ok((status, data)) => delivery(status, &data, &job.channel),
+            Err(_) => Delivery::Uncertain,
+        }
+    }
+
+    async fn reconcile(&self, _job: &Job) -> Result<Option<String>> {
+        // Slack bot tokens cannot read public-channel threads via
+        // conversations.replies. Socket Mode confirms our bot's own message
+        // echo transactionally. A missing echo never authorizes a second send.
+        Ok(None)
+    }
+}

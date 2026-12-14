@@ -1,0 +1,43 @@
+export type Provider = "openrouter" | "sentry" | "linear" | "datadog";
+export type Page = "home" | "apps" | "admins" | "activation" | Provider;
+export type Member = { actor: string; name: string; role?: string };
+export type Session = Member & {
+  role: "owner" | "admin" | "claim" | "denied";
+  csrf: string;
+  admins: Member[];
+  team: string;
+  team_id: string;
+  slack_role: string;
+};
+export type LoginSession = Session | { role: "anonymous"; team_id: string };
+export type Source = { org: string; project: string; environment: string };
+export type Settings = {
+  active: boolean;
+  revision: number;
+  channel: string | null;
+  linear_writes?: boolean;
+  reply_mode?: "mentions" | "threads" | "all";
+  linear?: string | null;
+  datadog?: string | null;
+  sentry: Source | null;
+  openrouter: { model: string; tools: boolean } | null;
+};
+export type Model = { id: string; name: string; tools: boolean; chat: boolean };
+export type Channel = { id: string; name: string };
+// Paths are relative to /api/. Omit the body to GET, or supply an object or null to POST.
+export type Request = <T = void>(
+  path: string,
+  body?: object | null,
+  signal?: AbortSignal,
+) => Promise<T>;
+export type Dashboard = {
+  session: Session;
+  settings: Settings;
+  request: Request;
+  signal: AbortSignal;
+  busy: boolean;
+  write: <T>(task: () => Promise<T>) => Promise<T>;
+  navigate: (page: Page, message?: string, updated?: Settings) => void;
+  reload: (message?: string, page?: Page) => void;
+  pause: () => void;
+};

@@ -1,0 +1,155 @@
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct Workspace {
+    pub team_id: String,
+    pub generation: i64,
+    pub active: bool,
+    pub channel: String,
+    pub scope_revision: i64,
+    pub model_revision: i64,
+    pub model: String,
+    pub tools: bool,
+    pub org: String,
+    pub project: String,
+    pub project_id: String,
+    pub environment: String,
+    pub revision: i64,
+    pub linear_project: String,
+    pub linear_writes: bool,
+    pub reply_mode: String,
+    pub datadog_monitor: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Member {
+    pub id: String,
+    pub name: String,
+    pub team_id: String,
+    pub eligible: bool,
+    pub admin: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Delivery {
+    Sent(String),
+    Retry,
+    Rejected,
+    Uncertain,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Event {
+    pub event_id: String,
+    pub team_id: String,
+    pub channel: String,
+    pub root: String,
+    pub actor: String,
+    pub ts: String,
+    pub text: String,
+    pub mention: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum Stage {
+    Read,
+    Send,
+    Reconcile,
+}
+#[derive(Clone, sqlx::FromRow)]
+pub struct Job {
+    pub watch_parent: Option<uuid::Uuid>,
+    pub id: uuid::Uuid,
+    pub token: uuid::Uuid,
+    pub team_id: String,
+    pub generation: i64,
+    pub channel: String,
+    pub root: String,
+    pub actor: String,
+    pub ts: String,
+    pub text: String,
+    pub scope_revision: i64,
+    pub model_revision: i64,
+    pub model: String,
+    pub tools: bool,
+    pub org: String,
+    pub project: String,
+    pub project_id: String,
+    pub environment: String,
+    pub stage: Stage,
+    pub answer: Option<String>,
+    pub attempts: i32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Turn {
+    pub actor: String,
+    pub question: String,
+    pub answer: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    pub tools: bool,
+    pub chat: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Source {
+    pub org: String,
+    pub project: String,
+    pub environment: String,
+    pub project_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Issue {
+    pub id: String,
+    pub title: String,
+    pub count: u64,
+    pub url: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Evidence {
+    pub issues: Vec<Issue>,
+    pub minutes: u32,
+    pub from: String,
+    pub to: String,
+}
+#[async_trait::async_trait]
+pub trait Slack: Send + Sync {
+    async fn recent(&self, channel: &str, query: &str) -> anyhow::Result<serde_json::Value>;
+    async fn upload(&self, j: &Job, name: &str, data: Vec<u8>) -> anyhow::Result<()>;
+    async fn verify(&self) -> anyhow::Result<()>;
+    async fn verify_socket(&self) -> anyhow::Result<()>;
+    async fn member(&self, id: &str) -> anyhow::Result<Member>;
+    async fn channel(&self, id: &str, actor: Option<&str>) -> anyhow::Result<Channel>; // verify actor channel membership too if Some
+    async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
+    async fn post(&self, job: &Job, text: &str) -> Delivery;
+    async fn reconcile(&self, job: &Job) -> anyhow::Result<Option<String>>; // Some(reply_ts) or leave uncertain
+}
+
+#[async_trait::async_trait]
+pub trait Providers: Send + Sync {
+    async fn query(
+        &self,
+        key: &str,
+        w: &Workspace,
+        action: &crate::tools::Action,
+        commit: Option<&serde_json::Value>,
+    ) -> anyhow::Result<crate::providers::apps::Summary>;
+    async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
+    async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
+    async fn verify_sentry(&self, key: &str, source: &Source) -> anyhow::Result<String>; // return verified project_id
+    async fn issues(&self, key: &str, source: &Source, minutes: u32) -> anyhow::Result<Evidence>;
+    async fn read_external(
+        &self,
+        key: &str,
+        target: &crate::providers::apps::Target,
+        id: Option<&str>,
+    ) -> anyhow::Result<crate::providers::apps::Summary>;
+    async fn chat(
+        &self,
+        key: &str,
+        request: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value>;
+}

@@ -1,0 +1,176 @@
+//! Fixed-host provider adapters. Callers authorize every investigation read.
+//! The shared HTTP client disables redirects. Credentials are per request.
+//!
+//! Up to eight simultaneous requests, 12 seconds per call. Chat has a 64 KiB
+//! request ceiling and 1,800 generated tokens per round. OpenRouter routes must
+//! respect the account's guardrails, deny data collection and cost at most
+//! $20/M input and $80/M output tokens with no fixed request charge. Set
+//! a dedicated key spend limit as the hard cap across calls and retries.
+pub mod apps;
+mod datadog;
+pub(crate) mod linear;
+pub(crate) mod openrouter;
+mod sentry;
+pub use sentry::sentry_url;
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, ensure};
+use reqwest::{RequestBuilder, Response};
+use serde_json::Value;
+use tokio::sync::Semaphore;
+
+use crate::{Evidence, Model, Providers, Source};
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    slots: std::sync::Arc<Semaphore>,
+}
+
+pub fn new(http: reqwest::Client) -> Client {
+    Client {
+        http,
+        slots: Semaphore::new(8).into(),
+    }
+}
+
+#[async_trait::async_trait]
+impl Providers for Client {
+    async fn query(
+        &self,
+        key: &str,
+        w: &crate::Workspace,
+        action: &crate::tools::Action,
+        commit: Option<&Value>,
+    ) -> Result<apps::Summary> {
+        ensure!(action.valid(), "invalid request");
+        let _slot = self.slots.try_acquire()?;
+        match action.provider() {
+            "linear" => linear::query(self, key, &w.linear_project, action, commit).await,
+            "datadog" => datadog::query(self, key, &w.datadog_monitor, action).await,
+            _ => sentry::query(self, key, w, action).await,
+        }
+    }
+    async fn models(&self, key: &str) -> Result<Vec<Model>> {
+        self.catalog(key).await
+    }
+
+    async fn test_model(&self, key: &str, model: &Model) -> Result<()> {
+        self.probe(key, model).await
+    }
+
+    async fn verify_sentry(&self, key: &str, source: &Source) -> Result<String> {
+        self.verify_project(key, source).await
+    }
+
+    async fn issues(&self, key: &str, source: &Source, minutes: u32) -> Result<Evidence> {
+        self.read_issues(key, source, minutes).await
+    }
+
+    async fn read_external(
+        &self,
+        key: &str,
+        target: &apps::Target,
+        id: Option<&str>,
+    ) -> Result<apps::Summary> {
+        let _slot = self.slots.try_acquire()?;
+        match target {
+            apps::Target::Linear(project) => linear::read(self, key, project, id).await,
+            apps::Target::Datadog(value) => datadog::read(self, key, value).await,
+        }
+    }
+    async fn chat(&self, key: &str, request: &Value) -> Result<Value> {
+        self.completion(key, request).await
+    }
+}
+
+impl Client {
+    // No retries here: a timed-out generation can already have incurred charges.
+    // Never surface reqwest errors, which may include URLs, headers or vendor text.
+    async fn request(
+        &self,
+        operation: &'static str,
+        request: RequestBuilder,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Value> {
+        ensure!(!key.trim().is_empty(), "missing provider credential");
+        let _slot = self
+            .slots
+            .try_acquire()
+            .map_err(|_| anyhow!("provider busy"))?;
+        let start = Instant::now();
+        let result = receive(
+            request.bearer_auth(key).send(),
+            max_bytes,
+            Duration::from_secs(12),
+        )
+        .await;
+        tracing::info!(
+            operation,
+            elapsed_ms = start.elapsed().as_millis() as u64,
+            ok = result.is_ok(),
+            "provider request"
+        );
+        result
+    }
+}
+
+// Bound the entire response, including a slow or chunked body after headers.
+async fn receive(
+    pending: impl Future<Output = reqwest::Result<Response>>,
+    limit: usize,
+    deadline: Duration,
+) -> Result<Value> {
+    tokio::time::timeout(deadline, async {
+        let response = pending
+            .await
+            .map_err(|_| anyhow!("provider request failed"))?;
+        read_json(response, limit).await
+    })
+    .await
+    .map_err(|_| anyhow!("provider timeout"))?
+}
+
+async fn read_json(mut response: Response, limit: usize) -> Result<Value> {
+    ensure!(response.status().is_success(), "provider rejected request");
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow!("provider body unavailable"))?
+    {
+        ensure!(chunk.len() <= limit - body.len(), "provider body too large");
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| anyhow!("invalid provider response"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http;
+
+    #[tokio::test]
+    async fn timeout_after_headers_is_unavailable_not_empty() {
+        let stream = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+        let stalled = http::Response::new(reqwest::Body::wrap_stream(stream));
+        let error = receive(async { Ok(stalled.into()) }, 100, Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "provider timeout");
+    }
+
+    #[tokio::test]
+    async fn vendor_errors_and_oversized_bodies_are_not_echoed() {
+        for status in [200, 302, 403, 429, 500] {
+            let response = http::Response::builder()
+                .status(status)
+                .body("secret vendor text")
+                .unwrap();
+            let error = read_json(response.into(), 10).await.unwrap_err();
+            assert!(!error.to_string().contains("secret"));
+        }
+    }
+}

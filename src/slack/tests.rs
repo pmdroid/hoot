@@ -1,0 +1,448 @@
+use super::socket::{Incoming, parse, slack_url};
+use super::*;
+
+const ROOT: &str = "1731234710.123456";
+const TS: &str = "1731234720.654321";
+
+fn source() -> Source {
+    Source {
+        org: "northstar".into(),
+        project: "checkout".into(),
+        project_id: "42".into(),
+        environment: "production".into(),
+    }
+}
+
+fn human() -> Value {
+    json!({"type":"event_callback","team_id":"T1","api_app_id":"A1","event_id":"Ev01",
+        "event":{"type":"app_mention","channel":"C1","user":"U2","team":"T1","text":"<@UHOOT> sentry 30m","ts":ROOT}})
+}
+
+fn incoming(payload: &Value) -> Option<Incoming> {
+    parse(payload, "T1", "A1", "UHOOT")
+}
+
+fn echo(id: Uuid) -> Value {
+    let mut payload = human();
+    let mut body = reply(id, "U2", "C1", ROOT, "all clear", &source()).unwrap();
+    body.as_object_mut().unwrap().extend(
+        json!({
+            "type":"message","ts":TS,"user":"UHOOT","app_id":"A1","bot_id":"B1"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    payload["event"] = body;
+    payload["event_id"] = json!("Ev02");
+    payload
+}
+
+#[test]
+fn mention_and_message_topics_use_the_same_message_identity() {
+    let mut payload = human();
+    for kind in ["app_mention", "message"] {
+        payload["event"]["type"] = json!(kind);
+        let Some(Incoming::Human(e)) = incoming(&payload) else {
+            panic!()
+        };
+        assert!(e.mention);
+        assert_eq!(e.text, "sentry 30m");
+        assert_eq!(e.ts, ROOT);
+        assert_eq!(e.root, ROOT);
+        assert_eq!(e.actor, "U2");
+    }
+    payload["event"] = json!({"type":"message","user":"U3","channel":"C1",
+        "channel_type":"channel","ts":TS,"thread_ts":ROOT,"text":"what changed?"});
+    let Some(Incoming::Human(e)) = incoming(&payload) else {
+        panic!()
+    };
+    assert!(!e.mention);
+    assert_eq!(e.actor, "U3");
+    assert_eq!(e.ts, TS);
+    assert_eq!(e.root, ROOT);
+}
+
+#[test]
+fn reject_edits_automations_private_and_cross_workspace_messages() {
+    for (field, value) in [
+        ("subtype", json!("message_changed")),
+        ("subtype", json!("thread_broadcast")),
+        ("message", json!({"user":"U2","text":"<@UHOOT> replay"})),
+        ("edited", json!({"ts":TS})),
+        ("bot_id", json!("B2")),
+        ("app_id", json!("A2")),
+        ("hidden", json!(true)),
+        ("user", json!("USLACKBOT")),
+        ("user", json!("UHOOT")),
+        ("team", json!("T2")),
+        ("user_team", json!("T2")),
+        ("channel_type", json!("group")),
+        ("channel", json!("D1")),
+        ("channel", json!("G1")),
+        ("ts", json!("not_timestamp")),
+    ] {
+        let mut payload = human();
+        payload["event"]["type"] = json!("message");
+        payload["event"][field] = value;
+        assert!(incoming(&payload).is_none(), "{field}");
+    }
+    for (field, value) in [
+        ("api_app_id", json!("A2")),
+        ("team_id", json!("T2")),
+        ("is_ext_shared_channel", json!(true)),
+    ] {
+        let mut payload = human();
+        payload[field] = value;
+        assert!(incoming(&payload).is_none(), "{field}");
+    }
+}
+
+#[test]
+fn a_receipt_requires_our_bot_and_round_trips_the_run_id() {
+    let id = Uuid::new_v4();
+    let valid = echo(id);
+    assert!(matches!(incoming(&valid),
+        Some(Incoming::Echo {id: run_id,channel,root,ts})
+        if run_id == id && channel=="C1" && root==ROOT && ts==TS));
+    for (field, value) in [
+        ("user", json!("U2")),
+        ("app_id", json!("A2")),
+        ("bot_id", Value::Null),
+        ("subtype", json!("message_changed")),
+        ("thread_ts", Value::Null),
+    ] {
+        let mut invalid = valid.clone();
+        invalid["event"][field] = value;
+        assert!(incoming(&invalid).is_none());
+    }
+}
+
+#[test]
+fn reply_mentions_only_the_requester_and_does_not_broadcast() {
+    let untrusted = format!("{}<!channel> <@U3>", "🦉".repeat(3000));
+    let body = reply(Uuid::new_v4(), "U2", "C1", ROOT, &untrusted, &source()).unwrap();
+    assert_eq!(body["channel"], "C1");
+    assert_eq!(body["thread_ts"], ROOT);
+    assert_eq!(body["reply_broadcast"], false);
+    assert_eq!(body["blocks"][0]["text"]["text"], "<@U2>");
+    assert_eq!(body["blocks"][2]["text"]["text"], "<!channel> <@U3>");
+    assert_eq!(body["blocks"][2]["text"]["type"], "plain_text");
+    assert!(reply(Uuid::new_v4(), "U2><!channel", "C1", ROOT, "x", &source()).is_none());
+}
+
+#[test]
+fn only_canonical_scoped_sentry_citations_become_links() {
+    let answer = "Timeouts.\n\nSentry #17 · https://northstar.sentry.io/issues/17/?project=42&environment=production";
+    let body = reply(Uuid::new_v4(), "U2", "C1", ROOT, answer, &source()).unwrap();
+    let blocks = &body["blocks"];
+    assert_eq!(blocks[1]["text"]["text"], "Timeouts.");
+    assert_eq!(blocks[2]["type"], "context");
+    assert_eq!(
+        blocks[2]["elements"][0]["text"],
+        "<https://northstar.sentry.io/issues/17/?project=42&amp;environment=production|Sentry #17>"
+    );
+    for unsafe_text in [
+        answer.replace("42", "84"),
+        answer.replace("production", "staging"),
+        answer.replace("#17", "#18"),
+        answer.replace("northstar", "somewhere"),
+        format!("{answer}|fake>"),
+        format!("{answer}\ncontinued"),
+    ] {
+        let (text, links) = citations(&unsafe_text, &source());
+        assert!(links.is_empty());
+        assert_eq!(text, unsafe_text);
+    }
+}
+
+#[test]
+fn ambiguous_responses_never_permit_a_second_post() {
+    let ok = json!({"ok":true,"channel":"C1","ts":TS});
+    assert!(matches!(delivery(StatusCode::OK,&ok,"C1"),Delivery::Sent(ts) if ts==TS));
+    assert!(matches!(
+        delivery(StatusCode::OK, &ok, "C2"),
+        Delivery::Uncertain
+    ));
+    assert!(matches!(
+        delivery(StatusCode::BAD_GATEWAY, &ok, "C1"),
+        Delivery::Uncertain
+    ));
+    assert!(matches!(
+        delivery(
+            StatusCode::OK,
+            &json!({"ok":false,"error":"internal_error"}),
+            "C1"
+        ),
+        Delivery::Uncertain
+    ));
+    assert!(matches!(
+        delivery(
+            StatusCode::OK,
+            &json!({"ok":false,"error":"not_in_channel"}),
+            "C1"
+        ),
+        Delivery::Rejected
+    ));
+    assert!(matches!(
+        delivery(StatusCode::TOO_MANY_REQUESTS, &Value::Null, "C1"),
+        Delivery::Retry
+    ));
+}
+
+#[test]
+fn require_live_local_humans_and_verified_administrator_flags() {
+    let user = json!({"id":"U2","team_id":"T1","is_owner":true,"is_bot":false,"deleted":false,
+        "is_restricted":false,"is_ultra_restricted":false,"profile":{"display_name":"Lee"}});
+    let owner = parse_member(&user, "T1", "U2").unwrap();
+    assert!(owner.admin && owner.eligible);
+    let mut primary = user.clone();
+    primary["is_owner"] = json!(false);
+    primary["is_primary_owner"] = json!(true);
+    assert!(parse_member(&primary, "T1", "U2").unwrap().admin);
+    assert_eq!(owner.name, "Lee");
+    assert!(parse_member(&user, "T2", "U2").is_err());
+    assert!(parse_member(&user, "T1", "U3").is_err());
+    for flag in [
+        "is_bot",
+        "is_restricted",
+        "is_ultra_restricted",
+        "deleted",
+        "is_stranger",
+        "is_app_user",
+    ] {
+        let mut bad = user.clone();
+        bad[flag] = json!(true);
+        let member = parse_member(&bad, "T1", "U2").unwrap();
+        assert!(!member.admin && !member.eligible, "{flag}");
+    }
+}
+
+#[test]
+fn only_internal_public_channels_joined_by_the_bot_are_eligible() {
+    let channel = json!({"id":"C1","name":"ops","is_channel":true,"is_member":true,"is_archived":false,
+        "is_private":false,"is_shared":false,"is_ext_shared":false,"is_org_shared":false});
+    assert!(parse_channel(&channel, "T1").is_some());
+    for (field, value) in [
+        ("is_member", json!(false)),
+        ("is_archived", json!(true)),
+        ("is_private", json!(true)),
+        ("is_shared", json!(true)),
+        ("is_ext_shared", json!(true)),
+        ("is_org_shared", json!(true)),
+        ("is_ext_shared", Value::Null),
+        ("context_team_id", json!("T2")),
+        ("shared_team_ids", json!(["T1", "T2"])),
+        ("is_pending_ext_shared", json!(true)),
+    ] {
+        let mut invalid = channel.clone();
+        invalid[field] = value;
+        assert!(parse_channel(&invalid, "T1").is_none(), "{field}");
+    }
+}
+
+#[test]
+fn require_slack_tls_socket_origin() {
+    assert!(slack_url("wss://wss-primary.slack.com/link?ticket=test"));
+    for url in [
+        "ws://wss.slack.com/",
+        "wss://slack.com.example.org/",
+        "wss://host@foo.slack.com/",
+        "wss://fakeslack.com/",
+    ] {
+        assert!(!slack_url(url));
+    }
+}
+
+#[tokio::test]
+async fn socket_probe_binds_the_app_and_closes_without_acknowledging_events() -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::{Message, protocol::Role},
+    };
+    for (first, expected) in [
+        (
+            json!({"type":"hello","connection_info":{"app_id":"A1"}}),
+            true,
+        ),
+        (
+            json!({"type":"hello","connection_info":{"app_id":"A2"}}),
+            false,
+        ),
+        (json!({"type":"hello"}), false),
+        (
+            json!({"type":"events_api","envelope_id":"no-ack","payload":human()}),
+            false,
+        ),
+    ] {
+        let (client, server) = tokio::io::duplex(8192);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        server.send(Message::text(first.to_string())).await?;
+        assert_eq!(socket::probe(client, "A1").await.is_ok(), expected);
+        assert!(matches!(server.next().await, Some(Ok(Message::Close(_)))));
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn socket_ack_follows_commit_and_replayed_edit_creates_no_work(
+    db: sqlx::PgPool,
+) -> Result<()> {
+    use crate::{fixtures, queue};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::{Message, protocol::Role},
+    };
+    let app = fixtures::app(db).await;
+    sqlx::query("UPDATE workspace SET active=true,channel='C1',org='tester',project='api',project_id='42',environment='prod',model='test/model'")
+        .execute(&app.db).await?;
+    let (client, server) = tokio::io::duplex(16384);
+    let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let copy = app.clone();
+    let worker = tokio::spawn(async move { socket::session(&copy, client).await });
+    server
+        .send(Message::text(
+            json!({"type":"hello","connection_info":{"app_id":"A1"}}).to_string(),
+        ))
+        .await?;
+    async fn emit(
+        server: &mut WebSocketStream<tokio::io::DuplexStream>,
+        data: Value,
+    ) -> Result<()> {
+        let envelope_id = Uuid::new_v4().to_string();
+        let envelope = json!({"type":"events_api","envelope_id":envelope_id,"payload":data});
+        server.send(Message::text(envelope.to_string())).await?;
+        let ack = tokio::time::timeout(Duration::from_secs(3), server.next())
+            .await?
+            .unwrap()?;
+        assert_eq!(
+            ack.to_text()?,
+            json!({"envelope_id":envelope_id}).to_string()
+        );
+        Ok(())
+    }
+    emit(&mut server, human()).await?;
+    let read = queue::claim(&app).await?.unwrap();
+    assert_eq!(read.text, "sentry 30m");
+    emit(&mut server, human()).await?;
+    let mut overlap = human();
+    overlap["event_id"] = json!("Ev03");
+    overlap["event"]["type"] = json!("message");
+    emit(&mut server, overlap.clone()).await?;
+    queue::complete(&app, &read, "all clear").await?;
+    let post = queue::claim(&app).await?.unwrap();
+    assert!(queue::mark_sending(&app, &post).await?);
+    // Simulate losing the HTTP response. The independent Slack event
+    // confirms delivery without opening up a second post.
+    emit(&mut server, echo(post.id)).await?;
+    overlap["event_id"] = json!("Ev04");
+    overlap["event"]["subtype"] = json!("message_changed");
+    overlap["event"]["ts"] = json!("1731234730.000000");
+    overlap["event"]["message"] = human()["event"].clone();
+    emit(&mut server, overlap).await?;
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT stage,reply_ts FROM queue_runs")
+        .fetch_all(&app.db)
+        .await?;
+    assert_eq!(rows, vec![("sent".into(), TS.into())]);
+    // Storage failure must close the stream before a positive receipt.
+    app.db.close().await;
+    let pending = json!({"type":"events_api","envelope_id":"retry","payload":human()});
+    server.send(Message::text(pending.to_string())).await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), worker)
+            .await??
+            .is_err()
+    );
+    assert!(!matches!(server.next().await, Some(Ok(Message::Text(_)))));
+    Ok(())
+}
+
+#[test]
+fn a_bot_from_another_installation_is_rejected() {
+    let mut bot = json!({"id":"B1","user_id":"UHOOT","app_id":"A1","deleted":false});
+    assert!(installed_bot(&bot, "B1", "UHOOT", "A1"));
+    assert!(!installed_bot(&bot, "B1", "UHOOT", "A2"));
+    assert!(!installed_bot(&bot, "B2", "UHOOT", "A1"));
+    assert!(!installed_bot(&bot, "B1", "UOTHER", "A1"));
+    bot["deleted"] = json!(true);
+    assert!(!installed_bot(&bot, "B1", "UHOOT", "A1"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn web_api_verifies_paginated_membership_for_bot_and_actor(db: sqlx::PgPool) -> Result<()> {
+    use axum::{
+        Json, Router,
+        extract::Query,
+        http::{HeaderMap, Method, Uri},
+    };
+    use std::collections::HashMap;
+    async fn slack(
+        method: Method,
+        uri: Uri,
+        headers: HeaderMap,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> Json<Value> {
+        assert_eq!(headers["authorization"], "Bearer bot-test");
+        let body = match (method, uri.path()) {
+            (Method::POST, "/auth.test") => {
+                json!({"ok":true,"team_id":"T1","user_id":"UHOOT","bot_id":"B1"})
+            }
+            (Method::GET, "/bots.info") => {
+                json!({"ok":true,"bot":{"id":params["bot"],"user_id":"UHOOT","app_id":"A1","deleted":false}})
+            }
+            (Method::GET, "/conversations.history") => {
+                assert_eq!(params["channel"], "C1");
+                json!({"ok":true,"messages":[
+                 {"type":"message","user":"U2","ts":"100.000001","text":"Checkout timeout"},
+                 {"type":"message","user":"U2","ts":"100.000002","text":"checkout private","edited":{}},
+                 {"type":"message","user":"U2","ts":"100.000003","text":"other"},
+                 {"type":"message","user":"UHOOT","ts":"100.000004","text":"checkout bot"}
+                ]})
+            }
+            // Real conversations.info responses can omit is_member.
+            (Method::GET, "/conversations.info") => json!({"ok":true,"channel":{
+                "id":params["channel"],"name":"ops","is_channel":true,"is_private":false,"is_archived":false,
+                "is_shared":false,"is_org_shared":false,"is_ext_shared":false}}),
+            (Method::GET, "/conversations.members") => {
+                if params["channel"] == "C2" {
+                    json!({"ok":true,"members":["U2"]})
+                } else if let Some(cursor) = params.get("cursor") {
+                    assert_eq!(cursor, "second==");
+                    json!({"ok":true,"members":["UHOOT"]})
+                } else {
+                    json!({"ok":true,"members":["U2"],"response_metadata":{"next_cursor":"second=="}})
+                }
+            }
+            _ => json!({"ok":false,"error":"example private error body"}),
+        };
+        Json(body)
+    }
+
+    let app = crate::fixtures::app(db).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = new(reqwest::Client::builder().no_proxy().build()?, app.config);
+    client.test_api = Some(format!("http://{}", listener.local_addr()?));
+    let server =
+        tokio::spawn(async move { axum::serve(listener, Router::new().fallback(slack)).await });
+    client.verify().await?;
+    let hits = client.recent("C1", "checkout").await?;
+    assert_eq!(
+        hits,
+        json!([{"user":"U2","ts":"100.000001","text":"Checkout timeout"}])
+    );
+    assert_eq!(client.recent("C1", "").await?.as_array().unwrap().len(), 2);
+    assert_eq!(client.channel("C1", Some("U2")).await?.name, "ops");
+    assert!(client.channel("C1", Some("U3")).await.is_err());
+    assert!(client.channel("C2", Some("U2")).await.is_err());
+    assert!(client.channel("C2", None).await.is_err());
+    let error = client.member("U1").await.unwrap_err().to_string();
+    assert!(!error.contains("example private"));
+    server.abort();
+    Ok(())
+}

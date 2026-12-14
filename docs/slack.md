@@ -1,0 +1,105 @@
+# Set up Slack
+
+Hoot uses one internal Slack app in one workspace. Socket Mode receives messages. Sign in with Slack authenticates dashboard operators. You need permission to install an app and an active **Slack workspace owner or admin** to claim Hoot.
+
+Choose one public, internal channel where everyone who can read the history may see the connected apps’ summaries. Hoot sends accepted questions, recent context from that thread and selected summaries to the configured OpenRouter model. Keep secrets out of the channel.
+
+## 1. Prepare HTTPS
+
+Follow the [installation guide](installation.md) to migrate PostgreSQL and set the runtime database and encryption variables. Choose a browser-accessible HTTPS origin. Replace the example hostname throughout.
+
+- Set `HOOT_PUBLIC_URL=https://hoot.example.com` without a path, query or fragment.
+- Terminate HTTPS at a reverse proxy in front of `HOOT_BIND=127.0.0.1:3000` or set both `HOOT_TLS_CERT` and `HOOT_TLS_KEY` to PEM file paths and bind Hoot to your HTTPS listener.
+- Preserve the browser's `Origin`, cookies and callback query string. Disable logging of callback queries, cookies, authorization headers and request bodies.
+- Allow outbound HTTPS to `slack.com` and secure WebSockets to Slack's Socket Mode hosts on port 443. Slack events need no inbound request URL, signing secret or webhook. The browser still needs access to the login callback.
+
+## 2. Create and install the app
+
+1. In [Your Apps](https://api.slack.com/apps), select **Create New App → From scratch**, name it **Hoot** and choose the intended workspace.
+2. Under **OAuth & Permissions → Redirect URLs**, add `https://hoot.example.com/auth/slack/callback` and select **Save URLs**. Hoot requests `openid profile` separately during [Sign in with Slack](https://docs.slack.dev/authentication/sign-in-with-slack/). Leave user token scopes empty.
+3. Enable [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/). Generate an app-level token with only `connections:write` when prompted or under **Basic Information → App-Level Tokens**. Save the token directly in your secret manager.
+4. Under **OAuth & Permissions → Bot Token Scopes**, add the five required scopes below. Include the optional file scope for mockups.
+5. Under **Event Subscriptions**, enable events. Under **Subscribe to bot events**, add [`app_mention`](https://docs.slack.dev/reference/events/app_mention/) and [`message.channels`](https://docs.slack.dev/reference/events/message.channels/). Save changes.
+6. Under **OAuth & Permissions**, select **Install to Workspace**, complete any approval step and authorize. Reinstall after changing scopes.
+7. In the chosen Slack channel, run `/invite @Hoot` or use **Channel details → Integrations → Add apps**. Limit the invitation to this channel. Slack can send public-channel message events from every channel the bot joins.
+
+| Bot scope | Purpose |
+| --- | --- |
+| `app_mentions:read` | Receive mentions that start conversations. |
+| `channels:history` | Read recent channel posts, receive follow-ups and recognize posted replies. |
+| `channels:read` | List channels and check visibility and membership. |
+| `users:read` | Verify bot identity, active members and workspace roles. |
+| `chat:write` | Post replies in the original thread. |
+| `files:write` | Optional. Upload confirmed HTML or PNG mockups. |
+
+## 3. Pin the installation
+
+Hoot reads these eight environment variables at startup. Inject them into the process through your deployment's secret manager. The example environment file is a template. Keep tokens and the client secret out of Git, shell history and logs.
+
+| Variable | Where to get the value |
+| --- | --- |
+| `SLACK_APP_ID` | **Basic Information → App Credentials → App ID**. |
+| `SLACK_OIDC_CLIENT_ID` | **App Credentials → Client ID** for this same app. |
+| `SLACK_OIDC_CLIENT_SECRET` | **App Credentials → Client Secret**. Use **Show** to copy it securely. |
+| `SLACK_APP_TOKEN` | App-level token from Socket Mode setup, with prefix `xapp-`. |
+| `SLACK_BOT_TOKEN` | **OAuth & Permissions → Bot User OAuth Token**, with prefix `xoxb-`. |
+| `SLACK_TEAM_ID` | `team_id` from the bot's `auth.test` result. |
+| `SLACK_BOT_USER_ID` | `user_id` from the same result. The separate `bot_id` identifies a different Slack object. |
+| `SLACK_INSTALLATION_GENERATION` | Set to `1` initially. Increase on every reinstall and never decrease it. |
+
+To get both IDs, inject `SLACK_BOT_TOKEN` into a trusted Bash session with curl and jq installed. This [auth.test](https://docs.slack.dev/reference/methods/auth.test/) request passes the token over standard input and prints only the IDs. Confirm the workspace before saving them.
+
+```bash
+set +x
+set -o pipefail
+printf 'Authorization: Bearer %s\n' "$SLACK_BOT_TOKEN" |
+  curl --disable --silent --show-error --fail --request POST --header @- https://slack.com/api/auth.test |
+  jq -er 'if .ok and .bot_id and .team_id and .user_id then
+    "SLACK_TEAM_ID=\(.team_id)\nSLACK_BOT_USER_ID=\(.user_id)"
+    else error("Slack bot verification failed") end'
+```
+
+## 4. Claim ownership and activate
+
+1. Run `hoot check` with the runtime environment. On a fresh or paused installation it checks the bot identity and opens a short-lived Socket Mode connection to verify the app ID. An active installation skips the socket probe to avoid competing for events.
+2. Start one instance with `hoot serve`. Hoot starts paused on first setup.
+3. Open your HTTPS dashboard, select **Sign in with Slack** in the installed workspace and choose **Claim ownership**. The first eligible person to confirm becomes Hoot owner. Signing in alone leaves the claim open.
+4. Under **Apps**, test and save [OpenRouter](openrouter.md) and at least one of [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Choose data appropriate for the entire channel.
+5. Under **Apps → Review activation**, select the channel or enter its ID from Slack channel details and select **Verify channel**. Review the audience and source, then select **Activate Hoot**.
+
+To add a dashboard admin, the Hoot owner copies the member ID from the person’s Slack profile, enters it under **Admins**, selects **Look up member** and confirms **Add admin**. Channel participants need no dashboard login. Before the owner leaves, transfer ownership to an existing Hoot admin within five minutes of signing in. Both sessions are revoked and the previous owner becomes an admin. Reinstalling preserves ownership.
+
+## 5. Verify in Slack
+
+This test shares real results with the channel and may incur OpenRouter charges. Send a new message using a real mention from Slack's picker, using a connected app. Try `@Hoot sentry 30m`, `@Hoot linear ENG-42` with a real issue key, or `@Hoot datadog`. These work with any configured chat model. Expect one reply addressed to you in that thread. Have another active workspace member ask a follow-up in the same thread without mentioning Hoot. After 30 minutes without an accepted question, mention Hoot again.
+
+Use **Pause Hoot** to stop new questions and block queued replies. An existing admin session can pause during a Slack outage. Messages already sent to Slack cannot be recalled.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Bot identity or socket check fails | Verify all IDs and both tokens belong to this installation. Check `connections:write`, outbound WebSocket access and the installation generation. |
+| Sign-in fails or loops | Match the registered callback to `HOOT_PUBLIC_URL` exactly, including any nonstandard port. Verify client credentials, workspace, secure cookies and proxy headers. Finish login within five minutes. |
+| Claim unavailable | Confirm the Slack account is an active workspace owner or admin. If Hoot is already claimed, ask its owner for dashboard access. |
+| Channel missing or verification denied | Check the invitation. Hoot excludes private, archived, shared, pending-share and cross-workspace channels as well as direct messages. |
+| No thread reply | Check activation, bot membership, both saved event subscriptions and a single running instance. Try a fresh mention from a full workspace member. Edits, guest and bot messages do not trigger answers. |
+
+## Rotate Slack credentials
+
+For a planned rotation, pause Hoot and stop the old instance. Replace the affected secret in the runtime environment. On reinstall, retrieve the IDs again and increase `SLACK_INSTALLATION_GENERATION` to invalidate previous sessions. Run `hoot check`, restart with `hoot serve`, sign in, reactivate and repeat the thread test. Revoke superseded credentials as soon as possible. Revoke compromised credentials immediately.
+
+Hoot does not refresh Slack tokens automatically. If you enable [Slack token rotation](https://docs.slack.dev/authentication/using-token-rotation/), arrange external refresh and redeployment before the 12-hour access token expires.
+
+## Work in a shared channel
+
+- Ask `@Hoot search this channel for checkout` or `@Hoot summarize recent channel messages`. The bot reads one recent history page with up to 100 top-level messages in the configured channel. It returns up to ten matching human posts of 400 characters each to OpenRouter. It skips edits and bot posts. This search can surface posts outside the current thread. No user search token is required.
+- Use `@Hoot be quiet` and `@Hoot resume` for the current thread. While quiet, Hoot answers direct mentions. Thread settings expire with inactive thread data.
+- A Hoot admin can ask `@Hoot respond to every message in this channel`, `@Hoot only respond to mentions` or `@Hoot switch back to thread follow-ups`. Confirm in the same thread within ten minutes. The default is 30-minute thread follow-ups. **All** sends every eligible post to the model and can significantly increase cost. Review this setting at activation.
+- Ask `@Hoot which apps are connected?` to check status. Hoot admins can ask to test an existing connection, get setup instructions or disconnect a data source. Confirming disconnection deletes the credential and immediately pauses Hoot, including its confirmation reply. Review the dashboard and reactivate. Always enter or rotate keys through Apps. Never paste them in Slack.
+
+## Share an HTML mockup
+
+Install Chromium at `/usr/bin/chromium` on Linux and run Hoot as a non-root user with the browser sandbox available. Give the service a writable temporary directory. Reinstall Slack with `files:write` and allow HTTPS to `files.slack.com`. Run `HOOT_TEST_RENDER=1 cargo test --lib artifacts::tests::screenshot` on the host to verify rendering.
+
+Try `@Hoot create a checkout mockup and upload a PNG screenshot` or ask for the HTML file. Review the proposed HTML and filename. Mention Hoot with `confirm <id>` or `cancel <id>` in that thread within ten minutes. Only the requester can approve. Hoot accepts one static fragment up to 2,400 bytes with simple inline styles. It rejects scripts, external resources and file paths as inputs. PNG capture uses a fresh sandboxed Chromium profile at 1200 × 900. Hoot can upload only generated files to the originating thread. Uploaded files follow Slack retention.

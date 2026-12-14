@@ -1,0 +1,305 @@
+//! One authenticated Socket Mode stream, with serial, bounded inbox admission.
+//! Network lookups and answering happen separately after durable admission.
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail, ensure};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
+use url::Url;
+use uuid::Uuid;
+
+use super::{API, read, timestamp, valid_id};
+use crate::{App, Event, queue};
+
+pub(super) enum Incoming {
+    Human(Event),
+    Echo {
+        channel: String,
+        root: String,
+        id: Uuid,
+        ts: String,
+    },
+}
+
+pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Option<Incoming> {
+    if payload["type"] != "event_callback"
+        || payload["team_id"] != team
+        || payload["api_app_id"] != app_id
+        || payload["is_ext_shared_channel"] == true
+    {
+        return None;
+    }
+    let event = &payload["event"];
+    let kind = event["type"].as_str()?;
+    let actor = event["user"].as_str()?;
+    let channel = event["channel"].as_str()?;
+    let ts = event["ts"].as_str()?;
+    let root = match event.get("thread_ts") {
+        Some(thread) => thread.as_str()?,
+        None => ts,
+    };
+    if !matches!(kind, "message" | "app_mention")
+        || !valid_id(actor, "UW")
+        || !valid_id(channel, "C")
+        || !timestamp(ts)
+        || !timestamp(root)
+        || event["hidden"] == true
+        || !event["edited"].is_null()
+        || event.get("channel_type").is_some_and(|s| s != "channel")
+        || ["team", "source_team", "user_team"]
+            .iter()
+            .any(|key| event.get(*key).is_some_and(|t| t != team))
+    {
+        return None;
+    }
+    // An echo is a receipt, never a new question. Verify the Slack-supplied
+    // sender before looking at a block ID, which other apps can also choose.
+    if actor == bot {
+        if kind != "message"
+            || root == ts
+            || !valid_id(event["bot_id"].as_str()?, "B")
+            || event.get("app_id").is_some_and(|id| id != app_id)
+            || event.get("subtype").is_some_and(|s| s != "bot_message")
+        {
+            return None;
+        }
+        let tag = event["blocks"][0]["block_id"]
+            .as_str()?
+            .strip_prefix("hoot:")?;
+        return Some(Incoming::Echo {
+            channel: channel.into(),
+            root: root.into(),
+            id: Uuid::parse_str(tag).ok()?,
+            ts: ts.into(),
+        });
+    }
+    // message_changed can name the original author and still contain the
+    // app mention. Accept only top-level creations, never nested messages.
+    if actor == "USLACKBOT"
+        || !event["subtype"].is_null()
+        || !event["bot_id"].is_null()
+        || !event["bot_profile"].is_null()
+        || !event["app_id"].is_null()
+        || !event["message"].is_null()
+    {
+        return None;
+    }
+    let event_id = payload["event_id"].as_str()?;
+    let text = event["text"].as_str()?;
+    if event_id.is_empty()
+        || event_id.len() > 128
+        || !event_id.bytes().all(|c| c.is_ascii_alphanumeric())
+        || text.contains('\0')
+        || text.chars().count() > 40_000
+    {
+        return None;
+    }
+    let marker = format!("<@{bot}>");
+    let mention = text.contains(&marker);
+    let question = text.replace(&marker, " ");
+    if question.trim().is_empty() || (kind == "app_mention" && !mention) {
+        return None;
+    }
+    Some(Incoming::Human(Event {
+        event_id: event_id.into(),
+        team_id: team.into(),
+        actor: actor.into(),
+        channel: channel.into(),
+        root: root.into(),
+        ts: ts.into(),
+        text: question.trim().into(),
+        mention,
+    }))
+}
+
+async fn commit(app: &App, envelope: &Value) -> Result<Message> {
+    let cfg = &app.config;
+    let envelope_id = envelope["envelope_id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .ok_or_else(|| anyhow!("Invalid Slack envelope"))?;
+    if envelope["type"] == "events_api" {
+        match parse(
+            &envelope["payload"],
+            &cfg.team_id,
+            &cfg.app_id,
+            &cfg.bot_user_id,
+        ) {
+            Some(Incoming::Human(event)) => {
+                queue::admit(app, &event).await?;
+            }
+            Some(Incoming::Echo {
+                channel,
+                root,
+                id,
+                ts,
+            }) => {
+                queue::confirm_echo(
+                    &app.db,
+                    &cfg.team_id,
+                    cfg.generation,
+                    &channel,
+                    &root,
+                    id,
+                    &ts,
+                )
+                .await?;
+            }
+            None => {}
+        }
+    }
+    Ok(Message::text(
+        json!({"envelope_id":envelope_id}).to_string(),
+    ))
+}
+
+pub(super) fn slack_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "wss"
+            && u.host_str().is_some_and(|h| h.ends_with(".slack.com"))
+            && u.port().is_none()
+            && u.username().is_empty()
+            && u.password().is_none()
+    })
+}
+
+pub(super) async fn open(
+    http: &reqwest::Client,
+    token: &str,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    let data = read(
+        http.post(format!("{API}/apps.connections.open"))
+            .bearer_auth(token)
+            .header("Content-Type", "application/x-www-form-urlencoded"),
+    )
+    .await?;
+    let url = data["url"]
+        .as_str()
+        .filter(|s| slack_url(s))
+        .ok_or_else(|| anyhow!("Invalid Socket Mode URL"))?;
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(1024 * 1024))
+        .max_frame_size(Some(1024 * 1024));
+    let (stream, _) = timeout(
+        Duration::from_secs(10),
+        connect_async_with_config(url, Some(limits), true),
+    )
+    .await?
+    .map_err(|_| anyhow!("Slack connection failed"))?;
+    Ok(stream)
+}
+
+async fn hello<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut WebSocketStream<S>,
+    app_id: &str,
+) -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Text(raw))) => {
+                    let msg: Value =
+                        serde_json::from_str(&raw).map_err(|_| anyhow!("Invalid Slack hello"))?;
+                    ensure!(
+                        msg["type"] == "hello" && msg["connection_info"]["app_id"] == app_id,
+                        "Slack socket app mismatch"
+                    );
+                    return Ok(());
+                }
+                Some(Ok(Message::Ping(_))) => stream.flush().await?,
+                Some(Ok(Message::Pong(_))) => {}
+                _ => bail!("Missing Slack hello"),
+            }
+        }
+    })
+    .await?
+}
+
+// For paused installations only. Never enqueue or acknowledge an event on
+// this short-lived connection. A real listener opens its own single-use URL.
+pub(super) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: WebSocketStream<S>,
+    app_id: &str,
+) -> Result<()> {
+    let result = hello(&mut stream, app_id).await;
+    timeout(Duration::from_secs(2), stream.close(None)).await??;
+    result
+}
+
+async fn connect(app: &App) -> Result<()> {
+    app.slack.verify().await?;
+    let stream = open(&app.http, &app.config.app_token).await?;
+    session(app, stream).await
+}
+
+pub(super) async fn session<S>(app: &App, mut stream: WebSocketStream<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    hello(&mut stream, &app.config.app_id).await?;
+    let mut pinged = false;
+    loop {
+        let wait = if pinged { 10 } else { 45 };
+        let frame = match timeout(Duration::from_secs(wait), stream.next()).await {
+            Ok(Some(Ok(msg))) => msg,
+            Err(_) if !pinged => {
+                timeout(
+                    Duration::from_secs(3),
+                    stream.send(Message::Ping(Default::default())),
+                )
+                .await??;
+                pinged = true;
+                continue;
+            }
+            _ => bail!("Slack connection interrupted"),
+        };
+        pinged = false;
+        match frame {
+            Message::Text(raw) => {
+                let msg: Value =
+                    serde_json::from_str(&raw).map_err(|_| anyhow!("Invalid Slack JSON"))?;
+                if msg["type"] == "disconnect" {
+                    return Ok(());
+                }
+                // On timeout or storage error, drop the connection
+                // without acknowledging. Slack may redeliver safely.
+                timeout(Duration::from_millis(2500), async {
+                    let ack = commit(app, &msg).await?;
+                    stream.send(ack).await?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
+            }
+            Message::Ping(_) => {
+                // tungstenite queues a Pong automatically.
+                timeout(Duration::from_secs(3), stream.flush()).await??;
+            }
+            Message::Close(_) => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+/// Socket Mode URLs are short-lived and single-use. Open a new URL after
+/// planned refreshes as well as failures. Never log errors that may contain it.
+pub async fn run(app: App) -> Result<()> {
+    let mut delay = 1;
+    loop {
+        if connect(&app).await.is_err() {
+            tracing::warn!("Slack connection unavailable, reconnecting");
+            sleep(Duration::from_secs(delay)).await;
+            delay = (delay * 2).min(30);
+        } else {
+            delay = 1;
+            sleep(Duration::from_millis(250)).await;
+        }
+    }
+}

@@ -1,0 +1,300 @@
+use super::*;
+use crate::fixtures;
+use axum::{
+    body::{Body as HttpBody, to_bytes},
+    http::{Request, header},
+};
+use sqlx::PgPool;
+use tower::ServiceExt;
+
+fn config() -> Config {
+    Config {
+        team_id: "T1".into(),
+        app_id: "A1".into(),
+        bot_user_id: "UHOOT".into(),
+        generation: 1,
+        app_token: String::new(),
+        bot_token: String::new(),
+        client_id: String::new(),
+        client_secret: String::new(),
+        public_url: "https://example.org".into(),
+        key_id: "demo".into(),
+        key: [3; 32],
+        database_url: String::new(),
+        bind: "127.0.0.1:3000".parse().unwrap(),
+    }
+}
+
+#[test]
+fn credentials_are_bound_to_connection_and_key_version() {
+    let mut cfg = config();
+    let seal = || Bundle::seal(&cfg, "sentry", 5, "active", "private").unwrap();
+    let mut b = seal();
+    assert_ne!(b.nonce, seal().nonce);
+    assert_eq!(b.open(&cfg, "sentry", "active").unwrap(), "private");
+    assert!(b.open(&cfg, "openrouter", "active").is_err());
+    assert!(b.open(&cfg, "sentry", "candidate").is_err());
+    cfg.team_id.push('2');
+    assert!(b.open(&cfg, "sentry", "active").is_err());
+    cfg = config();
+    cfg.key[0] ^= 1;
+    assert!(b.open(&cfg, "sentry", "active").is_err());
+    cfg = config();
+    cfg.key_id = "new".into();
+    assert!(b.open(&cfg, "sentry", "active").is_err());
+    b.key_id = "new".into();
+    assert!(b.open(&cfg, "sentry", "active").is_err());
+    b.key_id = "demo".into();
+    cfg = config();
+    b.revision += 1;
+    assert!(b.open(&cfg, "sentry", "active").is_err());
+    b.revision -= 1;
+    b.ciphertext[0] ^= 1;
+    assert!(b.open(&cfg, "sentry", "active").is_err());
+}
+
+#[tokio::test]
+async fn candidates_are_ephemeral_session_bound_and_single_use() {
+    let vault = Candidates::default();
+    let make = |id: Uuid, expires| Candidate {
+        session_id: "first".into(),
+        generation: 1,
+        selection: Selection::Model {
+            id: "google/flash".into(),
+            tools: true,
+        },
+        key: Bundle::seal(&config(), "openrouter", 1, &id.to_string(), "key").unwrap(),
+        supplied: true,
+        expires,
+    };
+    let id = Uuid::new_v4();
+    assert!(vault.insert(id, make(id, Instant::now())).await.is_ok());
+    assert!(vault.take(id, "first").await.is_err());
+    assert!(
+        vault
+            .insert(id, make(id, Instant::now() + TEST_TTL))
+            .await
+            .is_ok()
+    );
+    assert!(vault.take(id, "second").await.is_err());
+    let (a, b) = tokio::join!(vault.take(id, "first"), vault.take(id, "first"));
+    assert_ne!(a.is_ok(), b.is_ok());
+}
+
+async fn post_json(
+    app: &App,
+    headers: &HeaderMap,
+    endpoint: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut request = Request::post(format!("/api/settings/{endpoint}"))
+        .body(HttpBody::from(body.to_string()))
+        .unwrap();
+    request.headers_mut().extend(headers.clone());
+    request
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    let response = routes()
+        .with_state(app.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let data = serde_json::from_slice::<Value>(&bytes).unwrap();
+    assert!(!data.to_string().contains("private"));
+    (status, data)
+}
+
+async fn start(app: &App, headers: &HeaderMap, revision: i64, key: &str) -> Value {
+    let req = json!({"provider":"openrouter","revision":revision,"model":"google/flash","key":key});
+    let (status, data) = post_json(app, headers, "test", req).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["tools"], true);
+    json!({"test_id":data["test_id"]})
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn credential_rotation_and_concurrent_edits(db: PgPool) {
+    let app = fixtures::app(db).await;
+    let h = auth::admin_headers(&app).await;
+    let revision = workspace(&app).await.unwrap().revision;
+    let malformed = json!({"provider":"private-input","revision":revision});
+    assert_eq!(
+        post_json(&app, &h, "test", malformed).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let save = start(&app, &h, revision, "private1").await;
+    let mut tampered = save.clone();
+    tampered["key"] = json!("private-override");
+    assert_eq!(
+        post_json(&app, &h, "save", tampered).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(secret(&app, "openrouter").await.is_err());
+    let (status, first) = post_json(&app, &h, "save", save.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["active"], false);
+    assert_eq!(first["revision"], revision + 1);
+    assert_eq!(
+        post_json(&app, &h, "save", save).await.0,
+        StatusCode::CONFLICT
+    );
+    check(&app).await.unwrap();
+
+    let bad =
+        json!({"provider":"openrouter","model":"google/flash","revision":revision+1,"key":"bad"});
+    assert_eq!(
+        post_json(&app, &h, "test", bad).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(secret(&app, "openrouter").await.unwrap(), "private1");
+
+    let save = start(&app, &h, revision + 1, "private2").await;
+    let source = json!({"provider":"sentry","revision":revision+1,"org":"northstar","project":"checkout","environment":"production","key":"private3"});
+    let (status, test) = post_json(&app, &h, "test", source).await;
+    assert_eq!(status, StatusCode::OK, "{test}");
+    let second = json!({"test_id":test["test_id"]});
+    let ((a, _), (b, _)) = tokio::join!(
+        post_json(&app, &h, "save", save),
+        post_json(&app, &h, "save", second)
+    );
+    assert!(matches!(
+        (a, b),
+        (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+    ));
+    let current = workspace(&app).await.unwrap();
+    assert_eq!(current.revision, revision + 2);
+    assert_eq!(
+        secret(&app, "openrouter").await.unwrap(),
+        if a == StatusCode::OK {
+            "private2"
+        } else {
+            "private1"
+        }
+    );
+    assert_eq!(secret(&app, "sentry").await.is_ok(), b == StatusCode::OK);
+    let next = start(&app, &h, current.revision, "private4").await;
+    assert_eq!(post_json(&app, &h, "save", next).await.0, StatusCode::OK);
+    assert_eq!(secret(&app, "openrouter").await.unwrap(), "private4");
+
+    let cipher: Vec<u8> = sqlx::query_scalar(
+        "SELECT ciphertext FROM connection_credentials WHERE provider='openrouter'",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert!(!cipher.windows(7).any(|win| win == b"private"));
+    sqlx::query(
+        "UPDATE connection_credentials SET revision=revision-1 WHERE provider='openrouter'",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    assert!(check(&app).await.is_err());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn pause_invalidates_old_tests_and_blocks_stale_activation(db: PgPool) {
+    let app = fixtures::app(db).await;
+    let h = auth::admin_headers(&app).await;
+    let revision = workspace(&app).await.unwrap().revision;
+    let save = start(&app, &h, revision, "private1").await;
+    let (status, paused) = post_json(&app, &h, "pause", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paused["revision"], revision + 1);
+    assert_eq!(
+        post_json(&app, &h, "save", save).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(secret(&app, "openrouter").await.is_err());
+    let old = json!({"revision":revision,"channel":"C1"});
+    assert_eq!(
+        post_json(&app, &h, "activate", old).await.0,
+        StatusCode::CONFLICT
+    );
+    let fresh = json!({"revision":revision+1,"channel":"C1"});
+    assert_eq!(
+        post_json(&app, &h, "activate", fresh).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!workspace(&app).await.unwrap().active);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPool) {
+    let app = fixtures::app(db).await;
+    let h = auth::admin_headers(&app).await;
+    let revision = workspace(&app).await.unwrap().revision;
+    let first = start(&app, &h, revision, "private-key").await;
+    let (status, _) = post_json(&app, &h, "save", first).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let source = json!({"provider":"sentry","revision":revision+1,"org":"northstar",
+        "project":"checkout","environment":"production","key":"private-token"});
+    let (status, proof) = post_json(&app, &h, "test", source).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post_json(&app, &h, "save", json!({"test_id":proof["test_id"]})).await;
+    assert_eq!(status, StatusCode::OK);
+    let w = workspace(&app).await.unwrap();
+    assert!(run_secret(&app, "sentry", w.scope_revision).await.is_err());
+
+    let bad_channel = json!({"channel":"C2", "revision": w.revision});
+    assert_eq!(
+        post_json(&app, &h, "activate", bad_channel).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let valid = json!({"channel":"C1","revision":w.revision});
+    let (status, _) = post_json(&app, &h, "activate", valid).await;
+    assert_eq!(status, StatusCode::OK);
+    let active = workspace(&app).await.unwrap();
+    assert!(active.active);
+    assert_eq!(
+        *run_secret(&app, "sentry", active.scope_revision)
+            .await
+            .unwrap(),
+        "private-token"
+    );
+
+    let model = json!({"provider":"openrouter","revision":active.revision,"model":"other/chat"});
+    let (status, proof) = post_json(&app, &h, "test", model).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(proof["tools"], false);
+    let (status, _) = post_json(&app, &h, "save", json!({"test_id":proof["test_id"]})).await;
+    assert_eq!(status, StatusCode::OK);
+    let changed = workspace(&app).await.unwrap();
+    assert!(changed.active);
+    assert_eq!(active.scope_revision, changed.scope_revision);
+    assert!(changed.model_revision > active.model_revision);
+    assert_eq!(
+        *run_secret(&app, "openrouter", active.scope_revision)
+            .await
+            .unwrap(),
+        "private-key"
+    );
+
+    let rotated = start(&app, &h, changed.revision, "private-new").await;
+    let (status, _) = post_json(&app, &h, "save", rotated).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        run_secret(&app, "openrouter", active.scope_revision)
+            .await
+            .is_err()
+    );
+    assert_eq!(secret(&app, "openrouter").await.unwrap(), "private-new");
+    assert!(!workspace(&app).await.unwrap().active);
+
+    // A valid ciphertext copied from another row cannot be opened here.
+    sqlx::query(
+        "UPDATE connection_credentials c SET nonce=s.nonce,ciphertext=s.ciphertext
+        FROM connection_credentials s WHERE c.provider='openrouter' AND s.provider='sentry'",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    assert!(secret(&app, "openrouter").await.is_err());
+    assert!(check(&app).await.is_err());
+}
