@@ -51,6 +51,9 @@ pub(crate) async fn local(
             json!({"model":w.model,"reply_mode":w.reply_mode,"github":!w.github_owner.is_empty(),"linear":!w.linear_scope.is_empty(),"linear_writes":w.linear_writes,"datadog":!w.datadog_site.is_empty(),"sentry":!w.project_id.is_empty()})
         }
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => json!({}),
+        Behavior(m) if m.mode == w.reply_mode => {
+            json!({"clarification":format!("This channel is already using {} mode.",w.reply_mode)})
+        }
         Behavior(m) if m.mode == "mentions" => json!({"revision":w.revision}),
         Manage(_) | Behavior(_) => {
             let allowed = admin(
@@ -59,6 +62,12 @@ pub(crate) async fn local(
             )
             .await
             .map_err(|_| Failure::Revoked)?;
+            if !allowed && matches!(a, Behavior(_)) {
+                return Ok(Summary {
+                    data: json!({"clarification":"A Hoot admin needs to request and confirm this change in the channel."}),
+                    link,
+                });
+            }
             if !allowed {
                 return Err(Failure::App("Hoot admin operation"));
             }
@@ -106,6 +115,22 @@ pub(crate) async fn local(
 
 pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<String> {
     ensure!(a.valid() && a.preview(), "invalid proposal");
+    // A model prediction is never enough to change settings. Only preserve
+    // immediate controls when the current speaker independently requested them.
+    if let Action::Behavior(mode) = &a {
+        let direct = match mode.mode.as_str() {
+            "mentions" => stop_reading(&j.text),
+            "quiet" => matches!(
+                j.text.trim().to_ascii_lowercase().as_str(),
+                "quiet" | "be quiet"
+            ),
+            "resume" => j.text.trim().eq_ignore_ascii_case("resume"),
+            _ => false,
+        };
+        if direct {
+            return apply(app, j, &a, &target).await;
+        }
+    }
     let detail = match &a {
         Action::Create(c) if c.project.is_none() => format!(
             "Create a Linear issue for team {} without a project\n{}\n{}",
@@ -134,7 +159,7 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
             "Set this channel to {}. Eligible human posts and replies will go to OpenRouter even without a mention, which can increase costs. {} Anyone can say “stop reading this channel” to return to mentions only.",
             m.mode,
             if m.mode == "smart" {
-                "Hoot decides when to help."
+                "Hoot reads new messages and replies only when useful."
             } else {
                 "Hoot answers every message."
             }
@@ -268,10 +293,14 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         return poll(app, j, parent).await.map(Some);
     }
     let text = j.text.trim();
-    if j.mention
+    // Only text-only routes need fixed commands. Rig chooses the participation
+    // tool for all natural-language requests on tool-capable routes.
+    if !j.tools
+        && j.mention
         && matches!(
             channel_request(text).as_str(),
             "follow this channel"
+                | "read all messages in this channel"
                 | "start following this channel"
                 | "start reading this channel"
                 | "enable smart mode"
@@ -297,7 +326,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
             .await
             .map(Some);
     }
-    if stop_reading(text) {
+    if !j.tools && stop_reading(text) {
         let action = Action::Behavior(crate::tools::Mode {
             mode: "mentions".into(),
         });
@@ -306,10 +335,12 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
             .await
             .map(Some);
     }
-    if matches!(
-        text.to_ascii_lowercase().as_str(),
-        "be quiet" | "quiet" | "resume"
-    ) {
+    if !j.tools
+        && matches!(
+            text.to_ascii_lowercase().as_str(),
+            "be quiet" | "quiet" | "resume"
+        )
+    {
         return mute(app, j, !text.eq_ignore_ascii_case("resume"))
             .await
             .map(Some);

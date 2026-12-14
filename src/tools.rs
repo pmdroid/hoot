@@ -25,7 +25,15 @@ args!(GhChecks {
     repo: String,
     git_ref: String
 });
-args!(Mode { mode: String });
+const MODES: [&str; 6] = ["smart", "mentions", "all", "threads", "quiet", "resume"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(crate = "rig::schemars")]
+pub struct Mode {
+    #[schemars(extend("enum" = MODES))]
+    pub mode: String,
+}
 args!(Manage {
     provider: String,
     operation: String
@@ -199,10 +207,7 @@ impl Action {
             Self::Connections(_) | Self::Render(_) | Self::SlackHistory(_) => true,
             Self::Upload(f) => matches!(f.format.as_str(), "html" | "png"),
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
-            Self::Behavior(m) => matches!(
-                m.mode.as_str(),
-                "quiet" | "resume" | "smart" | "threads" | "mentions" | "all"
-            ),
+            Self::Behavior(m) => MODES.contains(&m.mode.as_str()),
             Self::Manage(m) => {
                 matches!(
                     m.provider.as_str(),

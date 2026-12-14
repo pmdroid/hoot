@@ -972,6 +972,10 @@ async fn admin_response_mode_and_confirmed_generated_file(db: PgPool) -> Result<
         json!({"finish_reason":"stop","message":{"role":"assistant","content":"Admin required"}}),
         mode,
         json!({"finish_reason":"stop","message":{"role":"assistant","content":"Draft only"}}),
+        batch(&[("response_behavior", json!({"mode":"quiet"}))]),
+        smart_reply("Quiet"),
+        batch(&[("response_behavior", json!({"mode":"resume"}))]),
+        smart_reply("Resume"),
         batch(&[
             ("artifact_html", json!({"html":"<h1>Preview</h1>"})),
             ("artifact_upload", json!({"format":"html"})),
@@ -1490,6 +1494,10 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
         .execute(&p.app.db)
         .await?;
     assert!(queue::admit(&p.app, &question(2, "U2", "stop reading this channel")).await?);
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("response_behavior", json!({"mode":"mentions"}))]),
+        smart_reply("Draft"),
+    ]);
     let stop = p.take(Stage::Read).await?;
     assert!(queue::admit(&p.app, &question(3, "U1", "queued")).await?);
     let stale = p.take(Stage::Read).await?;
@@ -1498,7 +1506,7 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
     p.step(Stage::Send).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     assert!(!queue::admit(&p.app, &question(4, "U2", "private chatter")).await?);
-    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     let restore = batch(&[("response_behavior", json!({"mode":"smart"}))]);
     p.providers.choices.lock().unwrap().extend([
         restore.clone(),
@@ -1532,8 +1540,10 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn mentions_default_until_confirmed_channel_follow(db: PgPool) -> Result<()> {
+async fn text_only_mentions_default_until_confirmed_channel_follow(db: PgPool) -> Result<()> {
     let p = Pilot::fresh(db).await?;
+    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+        .await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     assert!(!queue::admit(&p.app, &question(2, "U2", "follow this channel")).await?);
     let denied = p.ask(3, "U2", "follow this channel").await?;
@@ -1551,5 +1561,71 @@ async fn mentions_default_until_confirmed_channel_follow(db: PgPool) -> Result<(
         .await?;
     p.activate().await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("response_behavior", json!({"mode":"smart"}))]),
+        smart_reply("Draft"),
+    ]);
+    slack::commit(
+        &p.app,
+        &json!({
+            "type":"events_api","envelope_id":"env","payload":{
+                "type":"event_callback","team_id":"T1","api_app_id":"A1","event_id":"Ev01",
+                "event":{"type":"app_mention","channel":"C1","user":"U1","team":"T1",
+                "text":"<@UHOOT> read all messages in this channel","ts":"1731234710.123456"}
+            }
+        }),
+    )
+    .await?;
+    p.step(Stage::Read).await?;
+    let send = p.take(Stage::Send).await?;
+    let id = send.id;
+    assert!(send.proposal.is_some());
+    assert!(
+        send.answer
+            .as_deref()
+            .unwrap()
+            .contains("replies only when useful")
+    );
+    worker::process(&p.app, &send).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        let first = &prompts[0];
+        assert!(
+            first["messages"][0]
+                .to_string()
+                .contains("Read all messages in this channel")
+        );
+        assert!(
+            first["messages"]
+                .to_string()
+                .contains("read all messages in this channel")
+        );
+        let tool = first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "response_behavior")
+            .unwrap();
+        assert_eq!(
+            tool["function"]["parameters"]["properties"]["mode"]["enum"],
+            json!(["smart", "mentions", "all", "threads", "quiet", "resume"])
+        );
+    }
+    slack::commit(&p.app,&json!({"type":"interactive","envelope_id":"approval","payload":{
+        "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U1"},
+        "container":{"type":"message","channel_id":"C1","message_ts":"200.000001"},
+        "actions":[{"type":"button","action_id":"hoot_confirm","block_id":format!("proposal:{id}"),"value":id}]
+    }})).await?;
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
     Ok(())
 }
