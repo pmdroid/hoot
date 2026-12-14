@@ -6,7 +6,7 @@
 //! respect the account's guardrails, deny data collection and cost at most
 //! $20/M input and $80/M output tokens with no fixed request charge. Set
 //! a dedicated key spend limit as the hard cap across calls and retries.
-mod openrouter;
+pub(crate) mod openrouter;
 mod sentry;
 pub use sentry::sentry_url;
 
@@ -17,17 +17,18 @@ use reqwest::{RequestBuilder, Response};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
-use crate::{Evidence, Model, Prompt, Providers, Reply, Source};
+use crate::{Evidence, Model, Providers, Source};
 
+#[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    slots: Semaphore,
+    slots: std::sync::Arc<Semaphore>,
 }
 
 pub fn new(http: reqwest::Client) -> Client {
     Client {
         http,
-        slots: Semaphore::new(8),
+        slots: Semaphore::new(8).into(),
     }
 }
 
@@ -49,8 +50,8 @@ impl Providers for Client {
         self.read_issues(key, source, minutes).await
     }
 
-    async fn chat(&self, key: &str, prompt: &Prompt) -> Result<Reply> {
-        self.completion(key, prompt).await
+    async fn chat(&self, key: &str, request: &Value) -> Result<Value> {
+        self.completion(key, request).await
     }
 }
 

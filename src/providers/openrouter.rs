@@ -1,11 +1,19 @@
 use anyhow::{Result, anyhow, ensure};
-use serde::Deserialize;
+use rig::{
+    AgentBuilder,
+    http_client::{
+        self as http, Bytes, HttpClientExt, LazyBody, MultipartForm, Request, Response,
+        StreamingResponse,
+    },
+    providers::openai::{OpenAIConfig, wire::OPENROUTER},
+};
 use serde_json::{Value, json};
+use std::sync::{Arc, OnceLock};
 
 use super::Client;
 use crate::{
-    Evidence, Issue, Model, Prompt, Reply,
-    agent::{self, Failure, SENTRY_TOOL},
+    Evidence, Issue, Model,
+    agent::{self, Failure},
 };
 
 const MODELS: &str = "https://openrouter.ai/api/v1/models/user?output_modalities=all";
@@ -46,12 +54,19 @@ impl Client {
         };
         // The same Rig exchange as a live question, with no path to Slack,
         // stored thread history, or the organization's actual Sentry data.
+        let client = self.clone();
+        let key = Arc::new(zeroize::Zeroizing::new(key.to_owned()));
         let answer = agent::run(
             input,
-            |request| async move {
-                self.completion(key, &request)
-                    .await
-                    .map_err(|_| Failure::Model)
+            move |request| {
+                let key = key.clone();
+                let client = client.clone();
+                async move {
+                    client
+                        .completion(&key, &request)
+                        .await
+                        .map_err(|_| Failure::Model)
+                }
             },
             |minutes| async move {
                 if minutes != 30 {
@@ -79,17 +94,14 @@ impl Client {
         Ok(())
     }
 
-    pub(super) async fn completion(&self, key: &str, prompt: &Prompt) -> Result<Reply> {
-        let body = request_body(prompt)?;
-        let data = self
-            .request(
-                "openrouter.chat",
-                self.http.post(CHAT).json(&body),
-                key,
-                128 * 1024,
-            )
-            .await?;
-        reply(data, prompt.tools && prompt.exchange.is_none())
+    pub(super) async fn completion(&self, key: &str, body: &Value) -> Result<Value> {
+        self.request(
+            "openrouter.chat",
+            self.http.post(CHAT).json(body),
+            key,
+            128 * 1024,
+        )
+        .await
     }
 }
 
@@ -136,71 +148,97 @@ fn valid_model(id: &str) -> bool {
     (1..=256).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
-fn request_body(prompt: &Prompt) -> Result<Value> {
-    ensure!(valid_model(&prompt.model), "invalid model ID");
-    ensure!(
-        prompt.history.len() <= 12 && prompt.question.len() <= REQUEST_CAP,
-        "input too large"
-    );
-    let mut messages = vec![json!({"role":"system", "content":INSTRUCTIONS})];
-    for turn in &prompt.history {
-        messages
-            .push(json!({"role":"user", "content": format!("{}: {}",turn.actor,turn.question)}));
-        messages.push(json!({"role":"assistant", "content":turn.answer}));
+// Rig owns OpenRouter chat encoding, decoding, call IDs and tool-result replay.
+// Only unary chat requests cross Hoot's fixed-host, authenticated transport.
+pub(crate) fn builder<F, M>(
+    model: &str,
+    send: F,
+    failure: Arc<OnceLock<Failure>>,
+) -> Result<AgentBuilder, Failure>
+where
+    F: Fn(Value) -> M + Send + Sync + 'static,
+    M: Future<Output = Result<Value, Failure>> + Send + 'static,
+{
+    if !valid_model(model) {
+        return Err(Failure::Model);
     }
-    messages.push(json!({"role":"user","content":prompt.question}));
-    if let Some(exchange) = &prompt.exchange {
-        ensure!(prompt.tools, "tool exchange on text-only model");
-        messages.push(exchange.assistant.clone());
-        messages.push(
-            json!({"role":"tool", "tool_call_id":exchange.call_id,"content":exchange.content}),
-        );
-    }
-    let mut body = json!({
-        "model":prompt.model,
-        "messages":messages,
-        "max_tokens":MAX_OUTPUT,
-        "provider":{
-            "allow_fallbacks":false,
-            "require_parameters":true,
-            "data_collection":"deny",
-            "max_price":{
-                "prompt":PROMPT_USD_PER_MILLION.to_string(),
-                "completion":OUTPUT_USD_PER_MILLION.to_string(),
-                "request":"0"
-            }
-        }
-    });
-    // OpenRouter validates the tool schema again when receiving the result.
-    // Only the first round may request a read, enforced in completion().
-    if prompt.tools {
-        body["tools"] = json!([{
-            "type":"function",
-            "function":{
-                "name":SENTRY_TOOL,
-                "description":"Read up to five Sentry issue summaries from this channel's approved project and environment, over the last 1 to 60 minutes.",
-                "parameters":{
-                    "type":"object",
-                    "properties":{"minutes":{"type":"integer","minimum":1,"maximum":60}},
-                    "required":["minutes"],"additionalProperties":false
+    let transport = Transport {
+        send: Arc::new(send),
+        failure,
+    };
+    // Hoot attaches the credential only after the live authorization check.
+    let wire = OpenAIConfig::with_key(&OPENROUTER, "").chat(model);
+    Ok(
+        AgentBuilder::new(rig::Model::new(wire, http::DynHttpClient::new(transport)))
+            .preamble(INSTRUCTIONS)
+            .max_tokens(MAX_OUTPUT)
+            .additional_params(json!({
+                "provider":{
+                    "allow_fallbacks":false,
+                    "require_parameters":true,
+                    "data_collection":"deny",
+                    "max_price":{
+                        "prompt":PROMPT_USD_PER_MILLION.to_string(),
+                        "completion":OUTPUT_USD_PER_MILLION.to_string(),
+                        "request":"0"
+                    }
                 }
+            })),
+    )
+}
+
+struct Transport<F> {
+    send: Arc<F>,
+    failure: Arc<OnceLock<Failure>>,
+}
+
+impl<F, M> HttpClientExt for Transport<F>
+where
+    F: Fn(Value) -> M + Send + Sync + 'static,
+    M: Future<Output = Result<Value, Failure>> + Send + 'static,
+{
+    fn send(
+        &self,
+        request: Request<Bytes>,
+    ) -> impl Future<Output = http::Result<Response<LazyBody>>> + Send + 'static {
+        let send = self.send.clone();
+        let failure = self.failure.clone();
+        async move {
+            let reject = || http::Error::permanent("OpenRouter exchange failed");
+            if failure.get().is_some()
+                || request.method() != http::Method::POST
+                || request.uri() != CHAT
+                || request.body().len() > REQUEST_CAP
+            {
+                return Err(reject());
             }
-        }]);
+            let body: Value = serde_json::from_slice(request.body()).map_err(|_| reject())?;
+            let data = send(body.clone()).await.map_err(|err| {
+                let _ = failure.set(err);
+                reject()
+            })?;
+            validate_reply(&data, &body).map_err(|_| reject())?;
+            let bytes = Bytes::from(serde_json::to_vec(&data).map_err(|_| reject())?);
+            let body: LazyBody = Box::pin(async move { Ok(bytes) });
+            Ok(Response::builder()
+                .header("content-type", "application/json")
+                .body(body)?)
+        }
     }
-    ensure!(
-        serde_json::to_vec(&body)?.len() <= REQUEST_CAP,
-        "prompt exceeds byte budget"
-    );
-    Ok(body)
+
+    fn send_multipart(
+        &self,
+        _: Request<MultipartForm>,
+    ) -> impl Future<Output = http::Result<Response<LazyBody>>> + Send + 'static {
+        std::future::ready(Err(http::Error::permanent("Unsupported multipart request")))
+    }
+
+    async fn send_streaming(&self, _: Request<Bytes>) -> http::Result<StreamingResponse> {
+        Err(http::Error::permanent("Unsupported streaming request"))
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Lookup {
-    minutes: u32,
-}
-
-fn reply(mut data: Value, allow_lookup: bool) -> Result<Reply> {
+fn validate_reply(data: &Value, request: &Value) -> Result<()> {
     ensure!(
         data["error"].is_null() && data["choices"].as_array().is_some_and(|a| a.len() == 1),
         "missing model reply"
@@ -229,11 +267,8 @@ fn reply(mut data: Value, allow_lookup: bool) -> Result<Reply> {
     tracing::info!(input, output, cost, estimated, "OpenRouter usage");
     ensure!((0.0..=0.72).contains(&cost), "generation budget exceeded");
 
-    let choice = &mut data["choices"][0];
-    let message = choice
-        .get_mut("message")
-        .ok_or_else(|| anyhow!("missing assistant message"))?
-        .take();
+    let choice = &data["choices"][0];
+    let message = &choice["message"];
     ensure!(message["role"] == "assistant", "missing assistant message");
     let calls = &message["tool_calls"];
     if calls.is_null() || calls.as_array().is_some_and(Vec::is_empty) {
@@ -247,47 +282,34 @@ fn reply(mut data: Value, allow_lookup: bool) -> Result<Reply> {
             "invalid model response"
         );
         // A string never authorizes an operation, even if it contains JSON.
-        return Ok(Reply::Text(text.to_owned()));
+        return Ok(());
     }
-    ensure!(
-        allow_lookup
-            && choice["finish_reason"] == "tool_calls"
-            && calls.as_array().is_some_and(|a| a.len() == 1),
-        "unexpected tool request"
-    );
+    // Limit the entire run to one read of a tool actually offered on this request.
     let call = &calls[0];
     let id = call["id"].as_str().unwrap_or_default();
+    let name = call["function"]["name"].as_str().unwrap_or_default();
+    let raw = call["function"]["arguments"].as_str().unwrap_or_default();
     ensure!(
-        !id.is_empty()
+        choice["finish_reason"] == "tool_calls"
+            && calls.as_array().is_some_and(|a| a.len() == 1)
+            && !id.is_empty()
             && id.len() <= 256
             && call["type"] == "function"
-            && call["function"]["name"] == SENTRY_TOOL,
-        "unknown tool"
+            && agent::valid_arguments(name, raw)
+            && request["messages"]
+                .as_array()
+                .is_some_and(|m| m.last().is_some_and(|v| v["role"] == "user"))
+            && request["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == name)),
+        "unexpected tool request"
     );
-    let arguments = call["function"]["arguments"].as_str().unwrap_or_default();
-    let args: Lookup =
-        serde_json::from_str(arguments).map_err(|_| anyhow!("invalid tool arguments"))?;
-    ensure!((1..=60).contains(&args.minutes), "invalid window");
-    Ok(Reply::Lookup {
-        minutes: args.minutes,
-        call_id: id.to_owned(),
-        message,
-    })
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn prompt(tools: bool) -> Prompt {
-        Prompt {
-            model: "provider/test:free".into(),
-            tools,
-            question: "How many timeouts?".into(),
-            history: vec![],
-            exchange: None,
-        }
-    }
 
     fn evidence() -> Evidence {
         Evidence {
@@ -304,7 +326,7 @@ mod tests {
     }
 
     fn text() -> Value {
-        json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"sentry_issues({minutes:30})"}}],
+        json!({"model":"provider/test:free","id":"fixture","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"sentry_issues({minutes:30})"}}],
             "usage":{"prompt_tokens":100,"completion_tokens":10,"cost":0.001}})
     }
 
@@ -359,63 +381,89 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct Calls {
+        requests: std::sync::Mutex<Vec<Value>>,
+        reads: std::sync::Mutex<Vec<u32>>,
+    }
+
+    // Exercise the native Agent, Tool, and OpenRouter wire through to the
+    // final HTTP boundary. Only the external network responses are synthetic.
+    async fn exercise(
+        job: agent::Input<'_>,
+        replies: Vec<Value>,
+        lookup: Result<Evidence, Failure>,
+    ) -> (Arc<Calls>, Result<agent::Answer, Failure>) {
+        let calls = Arc::new(Calls::default());
+        let models = calls.clone();
+        let reads = calls.clone();
+        let answer = agent::run(
+            job,
+            move |request| {
+                let mut requests = models.requests.lock().unwrap();
+                let data = replies[requests.len()].clone();
+                requests.push(request);
+                async move { Ok(data) }
+            },
+            move |minutes| {
+                reads.reads.lock().unwrap().push(minutes);
+                std::future::ready(lookup.clone())
+            },
+        )
+        .await;
+        (calls, answer)
+    }
+
     #[tokio::test]
     async fn chat_only_mode_never_executes_text_and_receives_selected_fields() {
         for tools in [false, true] {
             let mut job = input(tools);
             job.explicit = Some(30);
-            let answer = agent::run(
-                job,
-                |prompt| async move {
-                    let body = request_body(&prompt).unwrap();
-                    assert!(body.get("tools").is_none());
-                    assert!(!body.to_string().contains("example.invalid"));
-                    assert!(body.to_string().contains("Timeout"));
-                    Ok(reply(text(), false).unwrap())
-                },
-                |minutes| async move {
-                    assert_eq!(minutes, 30);
-                    Ok(evidence())
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(answer.text, "sentry_issues({minutes:30})");
+            let (calls, answer) = exercise(job, vec![text()], Ok(evidence())).await;
+            assert_eq!(answer.unwrap().text, "sentry_issues({minutes:30})");
+            assert_eq!(*calls.reads.lock().unwrap(), [30]);
+            let requests = calls.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let body = &requests[0];
+            assert!(body.get("tools").is_none());
+            assert!(!body.to_string().contains("example.invalid"));
+            assert!(body.to_string().contains("Timeout"));
         }
-        assert!(matches!(reply(text(), true).unwrap(), Reply::Text(_)));
-        assert!(reply(tool(r#"{"minutes":30}"#), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn direct_answers_do_not_execute_tool_looking_text() {
+        for tools in [false, true] {
+            let (calls, answer) = exercise(input(tools), vec![text()], Ok(evidence())).await;
+            assert_eq!(answer.unwrap().text, "sentry_issues({minutes:30})");
+            assert!(calls.reads.lock().unwrap().is_empty());
+            assert_eq!(calls.requests.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
     async fn single_native_call_keeps_provider_metadata_and_cannot_chain_reads() {
-        let requests = std::sync::Mutex::new(Vec::new());
-        let answer = agent::run(
+        let (calls, answer) = exercise(
             input(true),
-            |request| {
-                requests
-                    .lock()
-                    .unwrap()
-                    .push(request_body(&request).unwrap());
-                async move {
-                    let first = request.exchange.is_none();
-                    let wire = if first {
-                        tool(r#"{"minutes":30}"#)
-                    } else {
-                        text()
-                    };
-                    Ok(reply(wire, first).unwrap())
-                }
-            },
-            |minutes| async move {
-                assert_eq!(minutes, 30);
-                Ok(evidence())
-            },
+            vec![tool(r#"{"minutes":30}"#), text()],
+            Ok(evidence()),
         )
-        .await
-        .unwrap();
-        assert_eq!(answer.text, "sentry_issues({minutes:30})");
-        let [initial, next]: [Value; 2] = requests.into_inner().unwrap().try_into().unwrap();
+        .await;
+        assert_eq!(answer.unwrap().text, "sentry_issues({minutes:30})");
+        assert_eq!(*calls.reads.lock().unwrap(), [30]);
+        let requests = calls.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let (initial, next) = (&requests[0], &requests[1]);
         assert_eq!(initial["tools"][0]["function"]["name"], "sentry_issues");
+        let params = &initial["tools"][0]["function"]["parameters"];
+        assert_eq!(params["required"], json!(["minutes"]));
+        assert_eq!(params["properties"]["minutes"]["minimum"], 1);
+        assert_eq!(params["properties"]["minutes"]["maximum"], 60);
+        assert_eq!(
+            initial["tools"][0]["function"]["parameters"]["additionalProperties"],
+            false
+        );
+        assert_eq!(initial["max_tokens"], 700);
         assert_eq!(initial["provider"]["data_collection"], "deny");
         assert_eq!(initial["provider"]["allow_fallbacks"], false);
         assert_eq!(initial["provider"]["require_parameters"], true);
@@ -436,111 +484,119 @@ mod tests {
             serde_json::from_str::<Value>(content).unwrap()["issues"][0]["count"],
             5
         );
-        assert!(reply(tool(r#"{"minutes":30}"#), false).is_err());
     }
 
-    #[test]
-    fn refuses_extra_arguments_repeated_reads_and_arbitrary_tools() {
-        for args in [
-            r#"{"minutes":0}"#,
-            r#"{"minutes":61}"#,
-            r#"{"minutes":5,"project":"other"}"#,
-            r#"{"minutes":1,"minutes":2}"#,
-            "null",
-        ] {
-            assert!(reply(tool(args), true).is_err());
+    #[tokio::test]
+    async fn flash_alias_stays_pinned_when_openrouter_reports_a_resolved_model_id() {
+        let mut request = input(true);
+        request.model = "google/gemini-2.5-flash";
+        let mut first = tool(r#"{"minutes":30}"#);
+        first["model"] = json!("google/gemini-2.5-flash-001");
+        let (calls, result) = exercise(request, vec![first, text()], Ok(evidence())).await;
+        assert!(result.is_ok());
+        let requests = calls.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for body in requests.iter() {
+            assert_eq!(body["model"], "google/gemini-2.5-flash");
+            assert_eq!(body["max_tokens"], MAX_OUTPUT);
         }
+        assert_eq!(
+            requests[1]["messages"][2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "opaque"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_extra_arguments_repeated_reads_and_arbitrary_tools() {
         let mut unknown = tool(r#"{"minutes":2}"#);
         unknown["choices"][0]["message"]["tool_calls"][0]["function"]["name"] = json!("send_slack");
-        assert!(reply(unknown, true).is_err());
         let mut repeated = tool(r#"{"minutes":2}"#);
         repeated["choices"][0]["message"]["tool_calls"]
             .as_array_mut()
             .unwrap()
             .push(json!({}));
-        assert!(reply(repeated, true).is_err());
+        for wire in [
+            unknown,
+            repeated,
+            tool(r#"{"minutes":0}"#),
+            tool(r#"{"minutes":61}"#),
+            tool(r#"{"minutes":5,"project":"other"}"#),
+            tool(r#"{"minutes":1,"minutes":2}"#),
+            tool(r#"{"minutes":5.0}"#),
+            tool("[30]"),
+            tool("null"),
+        ] {
+            let (calls, result) =
+                exercise(input(true), vec![wire.clone(), text()], Ok(evidence())).await;
+            assert!(matches!(result, Err(Failure::Model)), "{wire}");
+            assert!(calls.reads.lock().unwrap().is_empty(), "{wire}");
+            assert_eq!(calls.requests.lock().unwrap().len(), 1, "{wire}");
+        }
     }
 
     #[tokio::test]
-    async fn rig_run_rejects_disabled_and_repeated_lookups_even_if_the_adapter_allows_them() {
+    async fn rig_run_rejects_disabled_and_repeated_lookups() {
         for tools in [false, true] {
-            let requests = std::cell::Cell::new(0);
-            let reads = std::cell::Cell::new(0);
-            let result = agent::run(
+            let (calls, result) = exercise(
                 input(tools),
-                |_| {
-                    requests.set(requests.get() + 1);
-                    async { Ok(reply(tool(r#"{"minutes":30}"#), true).unwrap()) }
-                },
-                |_| {
-                    reads.set(reads.get() + 1);
-                    async { Ok(evidence()) }
-                },
+                vec![tool(r#"{"minutes":30}"#); 2],
+                Ok(evidence()),
             )
             .await;
             assert!(matches!(result, Err(Failure::Model)));
             assert_eq!(
-                (requests.get(), reads.get()),
-                if tools { (2, 1) } else { (1, 0) }
+                calls.requests.lock().unwrap().len(),
+                if tools { 2 } else { 1 }
             );
+            assert_eq!(calls.reads.lock().unwrap().len(), usize::from(tools));
         }
     }
 
     #[tokio::test]
     async fn failed_read_ends_the_run_without_a_retry_or_another_model_request() {
-        let requests = std::cell::Cell::new(0);
-        let reads = std::cell::Cell::new(0);
-        let result = agent::run(
-            input(true),
-            |_| {
-                requests.set(requests.get() + 1);
-                async { Ok(reply(tool(r#"{"minutes":30}"#), true).unwrap()) }
-            },
-            |_| {
-                reads.set(reads.get() + 1);
-                async { Err(Failure::Unavailable) }
-            },
-        )
-        .await;
-        assert!(matches!(result, Err(Failure::Unavailable)));
-        assert_eq!((requests.get(), reads.get()), (1, 1));
+        for error in [Failure::Unavailable, Failure::Revoked] {
+            let (calls, result) =
+                exercise(input(true), vec![tool(r#"{"minutes":30}"#)], Err(error)).await;
+            assert!(matches!(result, Err(e) if e == error));
+            assert_eq!(calls.requests.lock().unwrap().len(), 1);
+            assert_eq!(*calls.reads.lock().unwrap(), [30]);
+        }
     }
 
     #[test]
     fn missing_or_null_cost_uses_price_caps_but_token_counts_are_required() {
         let mut data = text();
         data["usage"].as_object_mut().unwrap().remove("cost");
-        assert!(matches!(
-            reply(data.clone(), false).unwrap(),
-            Reply::Text(_)
-        ));
+        assert!(validate_reply(&data, &Value::Null).is_ok());
         data["usage"]["cost"] = Value::Null;
-        assert!(matches!(
-            reply(data.clone(), false).unwrap(),
-            Reply::Text(_)
-        ));
+        assert!(validate_reply(&data, &Value::Null).is_ok());
         for key in ["prompt_tokens", "completion_tokens"] {
             let mut missing = data.clone();
             missing["usage"].as_object_mut().unwrap().remove(key);
-            assert!(reply(missing, false).is_err());
+            assert!(validate_reply(&missing, &Value::Null).is_err());
         }
         data["usage"]["cost"] = json!("malformed");
-        assert!(reply(data, false).is_err());
+        assert!(validate_reply(&data, &Value::Null).is_err());
     }
 
-    #[test]
-    fn enforces_budgets_and_never_accepts_partial_or_failed_results() {
-        let mut over = prompt(false);
-        over.question = "x".repeat(REQUEST_CAP);
-        assert!(request_body(&over).is_err());
+    #[tokio::test]
+    async fn enforces_budgets_and_never_accepts_partial_or_failed_results() {
+        let question = "x".repeat(REQUEST_CAP);
+        let over = agent::Input {
+            question: &question,
+            ..input(false)
+        };
+        let (calls, result) = exercise(over, vec![], Ok(evidence())).await;
+        assert!(matches!(result, Err(Failure::Model)));
+        assert!(calls.requests.lock().unwrap().is_empty());
         for field in ["cost", "prompt_tokens", "completion_tokens"] {
             let mut high = text();
             high["usage"][field] = json!(100000);
-            assert!(reply(high, false).is_err());
+            assert!(validate_reply(&high, &Value::Null).is_err());
         }
         let mut partial = text();
         partial["choices"][0]["finish_reason"] = json!("length");
-        assert!(reply(partial, false).is_err());
-        assert!(reply(json!({"error":{"message":"unsafe text"}}), false).is_err());
+        assert!(validate_reply(&partial, &Value::Null).is_err());
+        assert!(validate_reply(&json!({"error":{"message":"unsafe text"}}), &Value::Null).is_err());
     }
 }

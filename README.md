@@ -55,9 +55,9 @@ Ask `@Hoot what checkout errors appeared in the past 30 minutes?` or use `@Hoot 
 
 ### Agent loop and sessions
 
-Each question starts a fresh [Rig](https://github.com/0xPlaygrounds/rig) `AgentRun`. Rig decides when to request a model response, process a tool call or finish. Hoot's OpenRouter adapter handles model requests and preserves the selected route, price limits and privacy settings. A run can make one Sentry read and up to two model requests. The OpenRouter setup test uses the same loop with synthetic evidence and an empty history.
+Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers `SentryIssues` as a typed Rig `Tool` for models that support tools. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. Each run allows one Sentry read and up to two model requests. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
 
-Hoot owns authorization, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and checks the caller, audience and job scope before each model request, Sentry read and Slack reply. Revoking access stops the run. Rig's temporary messages and tool results are discarded when the question ends.
+Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, Sentry read and Slack reply. The tool accepts only a time window. Hoot supplies the approved project, environment and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
 
 ### Operating limits and recovery
 
@@ -78,5 +78,5 @@ Hoot owns authorization, sessions and delivery. The worker loads confirmed turns
 | Admin UI, model picker and credential rotation | [React components](ui/src), [static assets](assets), [settings.rs](src/settings.rs) |
 | Socket Mode, membership and posting | [slack.rs](src/slack.rs), [socket.rs](src/slack/socket.rs) |
 | Durable thread history and outbox | [queue.rs](src/queue.rs), [migrations](migrations) |
-| Rig agent loop and tool results | [agent.rs](src/agent.rs) |
+| Rig agent, Sentry tool and OpenRouter request limits | [agent.rs](src/agent.rs), [openrouter.rs](src/providers/openrouter.rs) |
 | Authorization, dispatch and evidence | [policy.rs](src/policy.rs), [worker.rs](src/worker.rs), [providers](src/providers) |

@@ -139,25 +139,28 @@ async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<(
     assert!(queue::complete(&p.app, &one, "stale").await.is_err());
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
-    assert!(
-        p.providers
-            .prompts
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|p| p.model == "google/flash" && p.history.is_empty())
-    );
+    assert!(p.providers.prompts.lock().unwrap().iter().all(|p| {
+        p["model"] == "google/flash"
+            && p["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "user")
+                .count()
+                == 1
+    }));
     assert!(queue::admit(&p.app, &question(3, "U3", "Summarize these findings")).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     {
         let calls = p.providers.prompts.lock().unwrap();
         let last = calls.last().unwrap();
-        assert_eq!(last.model, "other/chat");
-        assert!(!last.tools);
-        assert_eq!(last.history.len(), 2);
-        assert_eq!(last.history[0].actor, "U2");
-        assert_eq!(last.history[1].actor, "U1");
+        assert_eq!(last["model"], "other/chat");
+        assert!(last.get("tools").is_none());
+        let history = last["messages"].as_array().unwrap();
+        assert_eq!(history.len(), 6);
+        assert_eq!(history[1]["content"], "U2: How many timeouts?");
+        assert_eq!(history[3]["content"], "U1: Any checkout errors?");
         assert!(!serde_json::to_string(&*calls)?.contains("fixture-secret"));
         let posts = p.slack.sent.lock().unwrap();
         assert_eq!(posts.len(), 3);
@@ -290,6 +293,100 @@ async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) 
     for (_, _, _, answer) in posts.iter() {
         assert!(answer.contains("https://northstar.sentry.io/issues/17/"));
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
+    db: PgPool,
+) -> Result<()> {
+    async fn run_pair(p: &Pilot, left: &Event, right: &Event) -> Result<()> {
+        assert!(queue::admit(&p.app, left).await?);
+        assert!(queue::admit(&p.app, right).await?);
+        let (a, b) = tokio::try_join!(p.take(Stage::Read), p.take(Stage::Read))?;
+        tokio::try_join!(worker::process(&p.app, &a), worker::process(&p.app, &b))?;
+        tokio::try_join!(p.step(Stage::Send), p.step(Stage::Send))?;
+        let posts = p.slack.sent.lock().unwrap();
+        for run in [&a, &b] {
+            let (_, actor, root, text) = posts.iter().find(|post| post.0 == run.id).unwrap();
+            assert_eq!(actor, &run.actor);
+            assert_eq!(root, &run.root);
+            assert!(text.contains("https://northstar.sentry.io/issues/17/"));
+        }
+        Ok(())
+    }
+
+    let p = Pilot::new(db).await?;
+    let native = question(1, "U1", "Which checkout errors appeared?");
+    let mut explicit = question(2, "U2", "sentry 5m");
+    explicit.root = explicit.ts.clone();
+    explicit.mention = true;
+    run_pair(&p, &native, &explicit).await?;
+    {
+        let calls = p.providers.prompts.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        let content = |c: &Value| c["messages"][1]["content"].as_str().unwrap().to_owned();
+        let mut native_calls = calls.iter().filter(|c| content(c) == native.text);
+        assert_eq!(
+            native_calls.next().unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(native_calls.next().unwrap()["messages"][3]["role"], "tool");
+        let fixed = calls
+            .iter()
+            .find(|c| content(c).contains(&explicit.text))
+            .unwrap();
+        assert_eq!(fixed["messages"].as_array().unwrap().len(), 2);
+        assert!(fixed.get("tools").is_none());
+        assert!(!content(fixed).contains(&native.text));
+    }
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
+
+    // Swap speakers. History follows the root, even with the same model,
+    // workspace, channel and Sentry project on both requests.
+    let left = question(3, "U2", "Summarize the checkout errors.");
+    let right = Event {
+        root: explicit.root.clone(),
+        ..question(4, "U1", "Summarize the five-minute window.")
+    };
+    run_pair(&p, &left, &right).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
+    let calls = p.providers.prompts.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    for (followup, original) in [(&left, &native), (&right, &explicit)] {
+        let call = calls
+            .iter()
+            .find(|c| c["messages"][3]["content"] == followup.text)
+            .unwrap();
+        let messages = call["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages[1]["content"],
+            format!("{}: {}", original.actor, original.text)
+        );
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn failed_native_read_never_reaches_a_second_model_request(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.providers.fail_issues.store(true, Ordering::Relaxed);
+    assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
+    let posts = p.slack.sent.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].3.contains("couldn't verify the Sentry results"));
     Ok(())
 }
 

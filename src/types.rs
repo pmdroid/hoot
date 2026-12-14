@@ -110,29 +110,6 @@ pub struct Evidence {
     pub from: String,
     pub to: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Reply {
-    Text(String),
-    Lookup {
-        minutes: u32,
-        message: serde_json::Value,
-        call_id: String,
-    },
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolExchange {
-    pub assistant: serde_json::Value,
-    pub call_id: String,
-    pub content: String,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Prompt {
-    pub model: String,
-    pub tools: bool,
-    pub question: String,
-    pub history: Vec<Turn>,
-    pub exchange: Option<ToolExchange>,
-}
 #[async_trait::async_trait]
 pub trait Slack: Send + Sync {
     async fn verify(&self) -> anyhow::Result<()>;
@@ -150,5 +127,9 @@ pub trait Providers: Send + Sync {
     async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
     async fn verify_sentry(&self, key: &str, source: &Source) -> anyhow::Result<String>; // return verified project_id
     async fn issues(&self, key: &str, source: &Source, minutes: u32) -> anyhow::Result<Evidence>;
-    async fn chat(&self, key: &str, prompt: &Prompt) -> anyhow::Result<Reply>;
+    async fn chat(
+        &self,
+        key: &str,
+        request: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value>;
 }

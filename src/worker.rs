@@ -1,7 +1,7 @@
 //! A claimed job is a snapshot, never an authorization grant. Recheck the live
 //! audience and scope at provider and delivery boundaries without holding locks.
 use anyhow::{Result, ensure};
-use std::{fmt::Write, time::Duration};
+use std::{fmt::Write, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 
 use crate::{
@@ -148,7 +148,10 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
     let mut history = queue::history(app, job).await?;
     trim_history(&mut history);
     let key = settings::run_secret(app, "openrouter", job.scope_revision).await?;
-    let key = key.as_str();
+    // Rig owns the handlers for this run. Capture trusted scope here, never in tool arguments.
+    let key = Arc::new(key);
+    let scope = Arc::new((app.clone(), job.clone()));
+    let model_scope = scope.clone();
     let result = agent::run(
         agent::Input {
             model: &job.model,
@@ -157,20 +160,29 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
             question: &job.text,
             explicit: explicit(&job.text),
         },
-        |prompt| async move {
-            authorized(app, job, &[Operation::ModelInput])
-                .await
-                .map_err(|_| Failure::Revoked)?;
-            app.providers
-                .chat(key, &prompt)
-                .await
-                .map_err(|_| Failure::Model)
+        move |request| {
+            let scope = model_scope.clone();
+            let key = key.clone();
+            async move {
+                let (app, job) = &*scope;
+                authorized(app, job, &[Operation::ModelInput])
+                    .await
+                    .map_err(|_| Failure::Revoked)?;
+                app.providers
+                    .chat(&key, &request)
+                    .await
+                    .map_err(|_| Failure::Model)
+            }
         },
-        |minutes| async move {
-            lookup(app, job, minutes)
-                .await
-                .map_err(|_| Failure::Revoked)?
-                .ok_or(Failure::Unavailable)
+        move |minutes| {
+            let scope = scope.clone();
+            async move {
+                let (app, job) = &*scope;
+                lookup(app, job, minutes)
+                    .await
+                    .map_err(|_| Failure::Revoked)?
+                    .ok_or(Failure::Unavailable)
+            }
         },
     )
     .await;

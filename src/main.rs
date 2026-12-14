@@ -109,9 +109,11 @@ async fn serve(app: App, tls: Option<RustlsConfig>) -> Result<()> {
 }
 
 async fn run(command: &str) -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_target(false)
-        .with_max_level(tracing::Level::INFO)
+    use tracing_subscriber::prelude::*;
+    // Framework diagnostics can contain model-supplied call IDs and tool errors.
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::Targets::new().with_target("hoot", tracing::Level::INFO))
+        .with(tracing_subscriber::fmt::layer().with_target(false))
         .init();
     let pool = PgPoolOptions::new()
         .max_connections(12)

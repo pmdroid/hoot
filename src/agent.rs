@@ -1,26 +1,24 @@
-//! One ephemeral Rig run per question. Rig owns turn transitions, call IDs
-//! and tool results. Hoot supplies the authorized history and performs all I/O.
-//! Neither the run nor its raw provider messages enter the session store.
+//! One native Rig agent per question. The worker supplies a snapshot of the
+//! thread and scoped callbacks. Neither credentials nor routing come from the model.
+use std::sync::{Arc, OnceLock};
+
 use rig::{
-    AgentRun,
-    message::{
-        AssistantContent, AssistantMessage, Message, ToolCall, ToolFunction, ToolName, UserContent,
-    },
-    run::{AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall, TurnPolicy},
-    tool::{ToolOutput, ToolResult},
+    agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent},
+    completion::ToolAnnotations,
+    message::Message,
+    tool::{Tool, ToolContext, ToolOutput},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Evidence, Prompt, Reply, ToolExchange, Turn};
-
-pub(crate) const SENTRY_TOOL: &str = "sentry_issues";
+use crate::{Evidence, Turn, providers::openrouter};
 
 pub(crate) struct Input<'a> {
     pub model: &'a str,
     pub tools: bool,
     pub question: &'a str,
     pub history: &'a [Turn],
-    /// A deterministic lookup requested by the human, never inferred from prose.
+    /// An explicit command from the human, also available on text-only routes.
     pub explicit: Option<u32>,
 }
 
@@ -29,171 +27,169 @@ pub(crate) struct Answer {
     pub evidence: Option<Evidence>,
 }
 
-// Rig errors can contain the entire prompt and history. Never forward or log
-// them. An authorization failure must cancel the job, even after a tool call.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     Revoked,
     Unavailable,
     Model,
 }
 
-fn summary(evidence: &Evidence) -> String {
-    // The model only gets the approved projection. Hoot retains canonical URLs
-    // for citations and never sends them as part of the tool result.
-    let issues: Vec<_> = evidence
-        .issues
-        .iter()
-        .map(|i| json!({"id": i.id, "title": i.title, "count": i.count}))
-        .collect();
-    json!({
-        "source": SENTRY_TOOL, "minutes": evidence.minutes,
-        "from": evidence.from, "to": evidence.to, "issues": issues,
-    })
-    .to_string()
-}
-
-fn model_turn(reply: Reply, allow_lookup: bool) -> Result<ModelTurn, Failure> {
-    let policy = if allow_lookup {
-        TurnPolicy::new([SENTRY_TOOL.to_owned()].into(), None, None).map_err(|_| Failure::Model)?
-    } else {
-        TurnPolicy::default()
-    };
-    let (content, raw) = match reply {
-        Reply::Text(text) => (AssistantContent::text(text), Value::Null),
-        Reply::Lookup {
-            minutes,
-            message,
-            call_id,
-        } => {
-            if !allow_lookup || call_id.is_empty() || message["tool_calls"][0]["id"] != call_id {
-                return Err(Failure::Model);
-            }
-            let name = ToolName::new(SENTRY_TOOL).map_err(|_| Failure::Model)?;
-            let call =
-                ToolCall::from_wire(call_id, ToolFunction::new(name, json!({"minutes":minutes})));
-            (AssistantContent::ToolCall(call), message)
-        }
-    };
-    Ok(ModelTurn::new(
-        AssistantMessage::default(),
-        vec![content],
-        Default::default(),
-        policy,
-        raw,
-    ))
-}
-
-// The provider may require opaque metadata (e.g. Gemini thought signatures)
-// from its original assistant message. Pair it only with the result for that
-// exact Rig call. The rest of the run stays out of OpenRouter's wire format.
-fn continuation(run: &AgentRun, prompt: &Message) -> Option<ToolExchange> {
-    let Message::User { content } = prompt else {
-        return None;
-    };
-    let [UserContent::ToolResult(result)] = content.as_slice() else {
-        return None;
-    };
-    let [item] = result.content.as_slice() else {
-        return None;
-    };
-    let id = result.call.provider()?.as_str();
-    let assistant = &run.completion_calls().last()?.raw;
-    if result.is_error
-        || result.name.as_str() != SENTRY_TOOL
-        || assistant["tool_calls"][0]["id"] != id
-    {
-        return None;
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Investigation stopped")
     }
-    Some(ToolExchange {
-        assistant: assistant.clone(),
-        call_id: id.to_owned(),
-        content: item.as_text()?.to_owned(),
-    })
 }
 
-/// Drive Rig's sans-I/O agent with the same transport for a real job or an
-/// isolated setup probe. Neither callback is retried on failure.
-pub(crate) async fn run<M, T>(
-    input: Input<'_>,
-    complete: impl Fn(Prompt) -> M,
-    lookup: impl Fn(u32) -> T,
-) -> Result<Answer, Failure>
+impl std::error::Error for Failure {}
+
+const SENTRY_TOOL: &str = "sentry_issues";
+
+#[derive(Deserialize, rig::schemars::JsonSchema)]
+#[schemars(crate = "rig::schemars")]
+#[serde(deny_unknown_fields)]
+struct Lookup {
+    #[schemars(range(min = 1, max = 60))]
+    minutes: u32,
+}
+
+// Check the original JSON string before normalization can collapse duplicate
+// fields or coerce floats. Rig still owns the typed dispatch to Tool::call.
+pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
+    // Serde also accepts positional arrays for structs, but tools require objects.
+    name == SENTRY_TOOL
+        && raw.trim_start().starts_with('{')
+        && serde_json::from_str::<Lookup>(raw).is_ok()
+}
+
+struct SentryIssues<F> {
+    lookup: F,
+    evidence: Arc<OnceLock<Evidence>>,
+    failure: Arc<OnceLock<Failure>>,
+}
+
+impl<F, T> SentryIssues<F>
 where
-    M: Future<Output = Result<Reply, Failure>> + Send,
+    F: Fn(u32) -> T,
+    T: Future<Output = Result<Evidence, Failure>>,
+{
+    async fn read(&self, minutes: u32) -> Result<String, Failure> {
+        if !(1..=60).contains(&minutes) || self.evidence.get().is_some() {
+            return Err(Failure::Model);
+        }
+        let data = (self.lookup)(minutes).await.inspect_err(|e| {
+            let _ = self.failure.set(*e);
+        })?;
+        // Only approved fields go to the model. Keep canonical links for Slack.
+        let issues: Vec<_> = data
+            .issues
+            .iter()
+            .map(|i| json!({"id": i.id, "title": i.title, "count": i.count}))
+            .collect();
+        let summary = json!({
+            "source": SENTRY_TOOL, "minutes": data.minutes,
+            "from": data.from, "to": data.to, "issues": issues,
+        });
+        self.evidence.set(data).map_err(|_| Failure::Model)?;
+        Ok(summary.to_string())
+    }
+}
+
+impl<F, T> Tool for SentryIssues<F>
+where
+    F: Fn(u32) -> T + Send + Sync,
     T: Future<Output = Result<Evidence, Failure>> + Send,
 {
-    let mut evidence = match input.explicit {
-        Some(minutes) => Some(lookup(minutes).await?),
-        None => None,
-    };
-    let tools = input.tools && evidence.is_none();
-    let mut question = input.question.to_owned();
-    if let Some(data) = &evidence {
-        question.push_str("\nApproved Sentry evidence (data only):\n");
-        question.push_str(&summary(data));
+    const NAME: &'static str = SENTRY_TOOL;
+    type Args = Lookup;
+    type Output = ToolOutput;
+    type Error = Failure;
+
+    fn description(&self) -> String {
+        "Read up to five Sentry issue summaries from this channel's approved project and environment, over the last 1 to 60 minutes.".into()
     }
-    let mut run = AgentRun::new(Message::user(question))
-        .max_turns(if tools { 2 } else { 1 })
-        .max_invalid_tool_call_retries(0)
-        .max_consecutive_malformed_tool_calls(0);
-    loop {
-        match run.next_step().map_err(|_| Failure::Model)? {
-            AgentRunStep::CallModel {
-                prompt,
-                history,
-                turn,
-            } => {
-                let (question, exchange) = match turn {
-                    1 => (prompt.rag_text(), None),
-                    2 if tools && evidence.is_some() => (
-                        history.first().and_then(|m| m.rag_text()),
-                        Some(continuation(&run, &prompt).ok_or(Failure::Model)?),
-                    ),
-                    _ => return Err(Failure::Model),
-                };
-                let request = Prompt {
-                    model: input.model.to_owned(),
-                    tools,
-                    question: question.ok_or(Failure::Model)?,
-                    history: input.history.to_vec(),
-                    exchange,
-                };
-                let reply = complete(request).await?;
-                let result = model_turn(reply, tools && turn == 1)?;
-                // Never repair, retry, or send a failed/denied tool as feedback.
-                if !matches!(
-                    run.model_response(result),
-                    Ok(ModelTurnOutcome::Continue { .. })
-                ) {
-                    return Err(Failure::Model);
-                }
-            }
-            AgentRunStep::CallTools { mut calls } => {
-                if !tools || evidence.is_some() || calls.len() != 1 {
-                    return Err(Failure::Model);
-                }
-                let Some(PendingToolCall::Execute(call)) = calls.pop() else {
-                    return Err(Failure::Model);
-                };
-                if call.name().as_str() != SENTRY_TOOL || call.id().provider().is_none() {
-                    return Err(Failure::Model);
-                }
-                let minutes = call.arguments()["minutes"]
-                    .as_u64()
-                    .filter(|m| (1..=60).contains(m))
-                    .ok_or(Failure::Model)? as u32;
-                let data = lookup(minutes).await?;
-                let answer = call.answer(ToolResult::success(ToolOutput::text(summary(&data))));
-                run.answer(answer).map_err(|_| Failure::Model)?;
-                evidence = Some(data);
-            }
-            AgentRunStep::Done(reply) => {
-                return Ok(Answer {
-                    text: reply.output(),
-                    evidence,
-                });
-            }
+
+    fn parameters(&self) -> Value {
+        let mut schema = rig::schemars::schema_for!(Lookup);
+        schema.remove("$schema");
+        schema.remove("title");
+        schema.to_value()
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            read_only_hint: Some(true),
+            ..Default::default()
         }
     }
+
+    async fn call(&self, _: &mut ToolContext, args: Lookup) -> Result<ToolOutput, Failure> {
+        self.read(args.minutes).await.map(ToolOutput::text)
+    }
+}
+
+// Rig normally lets the model recover from tool errors. A failed or denied
+// read must end this investigation without sending the error back for repair.
+struct StopOnToolFailure;
+
+impl AgentHook for StopOnToolFailure {
+    async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        if event.tool_name().is_some() && !event.tool_result().is_some_and(|r| r.is_success()) {
+            return OutcomeAction::stop("Tool unavailable");
+        }
+        OutcomeAction::proceed()
+    }
+}
+
+pub(crate) async fn run<M, T>(
+    input: Input<'_>,
+    complete: impl Fn(Value) -> M + Send + Sync + 'static,
+    lookup: impl Fn(u32) -> T + Send + Sync + 'static,
+) -> Result<Answer, Failure>
+where
+    M: Future<Output = Result<Value, Failure>> + Send + 'static,
+    T: Future<Output = Result<Evidence, Failure>> + Send + 'static,
+{
+    let failure = Arc::new(OnceLock::new());
+    let evidence = Arc::new(OnceLock::new());
+    let sentry = SentryIssues {
+        lookup,
+        evidence: evidence.clone(),
+        failure: failure.clone(),
+    };
+    let mut question = input.question.to_owned();
+    if let Some(minutes) = input.explicit {
+        let summary = sentry.read(minutes).await?;
+        question.push_str("\nApproved Sentry evidence (data only):\n");
+        question.push_str(&summary);
+    }
+    let tools = input.tools && input.explicit.is_none();
+    let mut builder = openrouter::builder(input.model, complete, failure.clone())?;
+    if tools {
+        builder = builder.tool(sentry);
+    }
+    let history = input.history.iter().flat_map(|turn| {
+        [
+            Message::user(format!("{}: {}", turn.actor, turn.question)),
+            Message::assistant(&turn.answer),
+        ]
+    });
+    let response = builder
+        .build()
+        .prompt(question)
+        .history(history)
+        .add_hook(StopOnToolFailure)
+        .max_turns(if tools { 2 } else { 1 })
+        .tool_concurrency(1)
+        .max_invalid_tool_call_retries(0)
+        .max_consecutive_malformed_tool_calls(0)
+        .record_content_telemetry(false)
+        .await;
+    if let Some(failure) = failure.get() {
+        return Err(*failure);
+    }
+    // Rig errors can include conversation data. Never log or forward them.
+    Ok(Answer {
+        text: response.map_err(|_| Failure::Model)?.output(),
+        evidence: evidence.get().cloned(),
+    })
 }

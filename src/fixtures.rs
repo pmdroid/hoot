@@ -1,6 +1,7 @@
 //! Synthetic data for offline request, authorization and database tests.
 use crate::*;
 use async_trait::async_trait;
+use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -102,7 +103,8 @@ impl Slack for FakeSlack {
 #[derive(Default)]
 pub struct FakeProviders {
     pub reads: Mutex<Vec<Source>>,
-    pub prompts: Mutex<Vec<Prompt>>,
+    pub prompts: Mutex<Vec<Value>>,
+    pub fail_issues: AtomicBool,
 }
 #[async_trait]
 impl Providers for FakeProviders {
@@ -136,6 +138,7 @@ impl Providers for FakeProviders {
     async fn issues(&self, key: &str, source: &Source, minutes: u32) -> Result<Evidence> {
         self.verify_sentry(key, source).await?;
         self.reads.lock().unwrap().push(source.clone());
+        ensure!(!self.fail_issues.load(Ordering::Relaxed), "unavailable");
         Ok(Evidence {
             minutes,
             from: "2026-01-01T00:00:00Z".into(),
@@ -148,20 +151,24 @@ impl Providers for FakeProviders {
             }],
         })
     }
-    async fn chat(&self, _key: &str, prompt: &Prompt) -> Result<Reply> {
-        self.prompts.lock().unwrap().push(prompt.clone());
-        if prompt.tools && prompt.exchange.is_none() && prompt.history.is_empty() {
-            return Ok(Reply::Lookup {
-                minutes: 30,
-                message: serde_json::json!({"role":"assistant","tool_calls":[{
-                    "id":"call","type":"function","function":{"name":"sentry_issues","arguments":"{\"minutes\":30}"}
-                }]}),
-                call_id: "call".into(),
-            });
-        }
-        Ok(Reply::Text(format!(
-            "42 timeouts. Earlier answers: {}",
-            prompt.history.len()
-        )))
+    async fn chat(&self, _key: &str, request: &Value) -> Result<Value> {
+        self.prompts.lock().unwrap().push(request.clone());
+        let messages = request["messages"].as_array().unwrap();
+        let prior = messages.iter().filter(|m| m["role"] == "user").count() - 1;
+        let choice = if request.get("tools").is_some()
+            && messages.last().unwrap()["role"] == "user"
+            && prior == 0
+        {
+            json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
+                "id":"call","type":"function","function":{"name":"sentry_issues","arguments":r#"{"minutes":30}"#}
+            }]}})
+        } else {
+            json!({"finish_reason":"stop","message":{"role":"assistant",
+                "content":format!("42 timeouts. Earlier answers: {prior}")}})
+        };
+        Ok(
+            json!({"choices":[choice],"model":request["model"],"id":"simulated",
+            "usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"cost":0.001}}),
+        )
     }
 }
