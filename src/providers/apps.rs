@@ -72,7 +72,7 @@ pub(super) async fn logged(
             operation,
             "validate" | "monitors" | "metrics" | "logs" | "traces"
         ),
-        "github" => operation != "oauth",
+        "github" => !matches!(operation, "oauth" | "installation_token"),
         _ => false,
     };
     let result = if safe {

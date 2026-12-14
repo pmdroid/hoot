@@ -1,4 +1,5 @@
-//! GitHub App user tokens are restricted again to the approved installation's repositories.
+//! Check approved repository membership for both GitHub App and user access tokens.
+pub(crate) mod installation;
 use super::{
     Client,
     apps::{Summary, logged},
@@ -39,6 +40,13 @@ pub fn path(s: &str) -> bool {
                 || p.ends_with(".pem")
         })
 }
+fn endpoint(_client: &Client) -> &str {
+    #[cfg(test)]
+    if let Some(base) = &_client.github_endpoint {
+        return base;
+    }
+    "https://api.github.com"
+}
 async fn get(
     client: &Client,
     key: &str,
@@ -46,9 +54,7 @@ async fn get(
     path: &str,
     params: &[(&str, &str)],
 ) -> Result<Value> {
-    let base = "https://api.github.com";
-    #[cfg(test)]
-    let base = client.github_endpoint.as_deref().unwrap_or(base);
+    let base = endpoint(client);
     let req = client
         .http
         .get(format!("{base}/{path}"))
@@ -84,7 +90,7 @@ async fn installation(client: &Client, key: &str, login: &str) -> Result<u64> {
 async fn repositories(
     client: &Client,
     key: &str,
-    install: u64,
+    install: Option<u64>,
     login: &str,
     page: u32,
 ) -> Result<Vec<Value>> {
@@ -92,7 +98,9 @@ async fn repositories(
         client,
         key,
         "repositories",
-        &format!("user/installations/{install}/repositories"),
+        &install
+            .map(|id| format!("user/installations/{id}/repositories"))
+            .unwrap_or_else(|| "installation/repositories".into()),
         &[("per_page", "30"), ("page", &page.to_string())],
     )
     .await?;
@@ -116,7 +124,8 @@ fn summary(data: Value) -> Summary {
     }
 }
 pub(super) async fn verify(client: &Client, key: &str, login: &str) -> Result<Summary> {
-    let install = installation(client, key, login).await?;
+    let (header, install) = installation::authorize(client, key, login).await?;
+    let key = header.as_str();
     ensure!(
         !repositories(client, key, install, login, 1)
             .await?
@@ -152,7 +161,8 @@ fn brief(v: &Value) -> Value {
 pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -> Result<Summary> {
     use Action::*;
     ensure!(a.valid(), "invalid arguments");
-    let install = installation(client, key, login).await?;
+    let (header, install) = installation::authorize(client, key, login).await?;
+    let key = header.as_str();
     let name = match a {
         Repos(d) => {
             let page = d.page.unwrap_or(1);

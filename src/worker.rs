@@ -65,6 +65,14 @@ pub(crate) async fn query(
     {
         return Err(Failure::Revoked);
     }
+    if matches!(
+        action,
+        crate::tools::Action::SentryProjects(_) | crate::tools::Action::SentryEnvironments(_)
+    ) {
+        return crate::providers::sentry::discovery(&*app.providers, &key, &w, action)
+            .await
+            .map_err(|_| Failure::App("sentry"));
+    }
     app.providers
         .query(&key, &w, action, commit)
         .await
@@ -225,7 +233,11 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
             tools: job.tools,
             history: &history,
             question: &job.text,
-            explicit: explicit(&job.text),
+            explicit: if job.project_id == Source::ALL {
+                None
+            } else {
+                explicit(&job.text)
+            },
         },
         Some(scope.clone()),
         move |request| {

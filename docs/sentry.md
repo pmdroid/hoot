@@ -1,6 +1,6 @@
 # Set up Sentry
 
-Hoot reads one Sentry Cloud project and one environment for one internal public Slack channel. Choose data suitable for **everyone who can read that channel’s history**, including future members. People can see summaries in Slack without a Sentry account. Opening issue links still requires the corresponding Sentry access.
+Hoot can discover all Sentry Cloud projects and environments visible to a shared token or use one approved project and environment. Choose data suitable for **everyone who can read that channel’s history**, including future members. People can see summaries in Slack without a Sentry account. Opening issue links still requires the corresponding Sentry access.
 
 Before connecting, complete [installation](installation.md) and [Slack setup](slack.md). Sign in as a Hoot owner or admin. You can test Sentry while Hoot is paused.
 
@@ -10,18 +10,22 @@ Connecting a new source leaves Hoot active. The new connection stays private unt
 
 ## Automatic discovery
 
-Paste a token and select **Test connection**. Hoot lists the [organizations](https://docs.sentry.io/api/organizations/list-your-organizations/), [projects](https://docs.sentry.io/api/organizations/list-an-organizations-projects/) and [environments](https://docs.sentry.io/api/environments/list-a-projects-environments/) visible to that credential. It automatically uses a single supported match at each step. If more than one matches, choose from the list and select **Test connection** again. Use **Start over** to change an earlier selection. No slug entry is required.
+New connections default to **All accessible projects**. Paste a token and select **Test connection**. The test checks project visibility. Issue and event permissions are checked during investigations. Approving this source shares current and future projects visible to the token. Choose a model with tools and ask `@Hoot which Sentry projects can you see?` or `@Hoot investigate checkout errors in staging`. Hoot discovers project names live and selects a project and environment for each read.
 
-Hoot verifies one target before saving. New projects or environments do not automatically become visible in Slack. Discovery stops at 20 pages or 2,000 names per list. Use a narrower credential if the directory exceeds these limits.
+Previously saved connections keep their existing access. To expand one, open **Apps → Sentry → Manage**, select **All accessible projects**, test the saved token, save and review activation again. The token needs organization read access.
+
+For **One project and environment**, select **Test connection**. Hoot lists the [organizations](https://docs.sentry.io/api/organizations/list-your-organizations/), [projects](https://docs.sentry.io/api/organizations/list-an-organizations-projects/) and [environments](https://docs.sentry.io/api/environments/list-a-projects-environments/) visible to that credential. It automatically uses a single supported match at each step. If more than one matches, choose from the list and select **Test connection** again. Use **Start over** to change an earlier selection. No slug entry is required.
+
+In single-project mode Hoot verifies one target before saving. New projects or environments do not automatically become visible in Slack. Discovery stops at 20 pages or 2,000 names per list. Use a narrower credential if the directory exceeds these limits.
 
 Hoot accepts 1–64 ASCII letters, digits or hyphens per field. Project and environment also accept underscores and periods, except standalone `.` and `..`. The environment `None` is reserved. The API host is fixed to `sentry.io`. Self-hosted installations are outside this pilot.
 
 ## Create a read-only credential
 
-Use a [Sentry service account](https://docs.sentry.io/organization/service-accounts/) to restrict the credential to one project. A Sentry organization **Manager** or **Owner** with access to that project can create it.
+Use a [Sentry service account](https://docs.sentry.io/organization/service-accounts/) to restrict the credential to approved projects. A Sentry organization **Manager** or **Owner** with access to those projects can create it.
 
 1. In Sentry, open **Organization Settings → Service Accounts → New Service Account**. Name it `Hoot`.
-2. Choose **Specific projects** under **Project Access** and select only the intended project. The credential can cover all environments in that project. Hoot filters issues and events by environment. Release metadata covers the project.
+2. Choose **Specific projects** under **Project Access** and select the projects Hoot should see. The credential can cover all environments in those projects. Hoot filters issues and events by environment. Release metadata covers the project.
 3. Under **Permissions**, set **Organization**, **Project** and **Issue & Event** to **Read**. Set every other resource to **No Access**, including any preselected defaults. Save the account.
 4. Under **Access Tokens**, select **Create Token**, name the token, choose scopes and keep only `org:read`, `project:read` and `event:read`. Set an expiration and schedule rotation. Create the token and copy it while visible. Sentry shows it once.
 
@@ -30,10 +34,10 @@ If your organization uses [internal integrations](https://docs.sentry.io/integra
 ## Connect and verify
 
 1. In Hoot, open **Apps → Sentry → Connect**. Paste just the token into **Integration token**. A project DSN cannot authorize these reads.
-2. Select **Test connection**. After discovery, Hoot verifies the [project](https://docs.sentry.io/api/projects/retrieve-a-project/) and [environment](https://docs.sentry.io/api/environments/retrieve-a-project-environment/), then requests the last minute of [issues](https://docs.sentry.io/api/events/list-an-organizations-issues/) for that exact project ID and environment. An empty result can still verify access.
+2. Select **Test connection**. For a single target, Hoot verifies the [project](https://docs.sentry.io/api/projects/retrieve-a-project/) and [environment](https://docs.sentry.io/api/environments/retrieve-a-project-environment/), then requests the last minute of [issues](https://docs.sentry.io/api/events/list-an-organizations-issues/) for that exact project ID and environment. An empty result can still verify access.
 3. Check the source shown, then select **Save connection** within five minutes in the same session. Hoot repeats the checks and stores the token encrypted in PostgreSQL. The saved token cannot be displayed. Changing a shared Sentry connection pauses replies.
 4. [Set up OpenRouter](openrouter.md) if needed. Invite Hoot to the approved channel. In **Apps → Review activation**, select that channel or enter its ID and select **Verify channel**. Check the channel name, audience, model and source before selecting **Activate Hoot**.
-5. In that channel, send `@Hoot sentry 30m`. This is a real shared lookup and can incur OpenRouter charges. Expect a thread reply with the UTC window and links for matching issues. Compare with the same project, environment and time range in Sentry.
+5. In that channel, ask for the available projects and then for recent errors in a named project and environment. For single-project mode you can also send `@Hoot sentry 30m`. This is a real shared lookup and can incur OpenRouter charges. Expect a thread reply with the UTC window and links for matching issues. Compare with the same project, environment and time range in Sentry.
 
 Hoot accepts a whole number from 1 to 60 followed by `m`. It reads up to five issue groups, most recently seen first, across statuses. It passes only IDs, generic error categories, counts and time bounds to the model for this lookup. Hoot builds links from verified IDs. It excludes exception messages, stack traces and raw events. The five groups are a sample. An empty window cannot establish service health.
 

@@ -192,8 +192,12 @@ test("saving the Sentry project leaves Hoot paused until a verified channel is a
   const key = "synthetic-sentry";
   api.expectPost(
     "settings/test",
-    { provider: "sentry", revision: 2, key },
-    { test_id: "source-proof", expires_in: 300, source },
+    { provider: "sentry", revision: 2, key, target: "all" },
+    {
+      test_id: "source-proof",
+      expires_in: 300,
+      source: { org: "*", project: "*", environment: "*" },
+    },
   );
   api.expectPost("settings/save", { test_id: "source-proof" }, configured);
   api.expectPost("channel", { channel: channel.id }, channel);
@@ -481,6 +485,14 @@ test("GitHub App OAuth leaves a new installation pending channel review", async 
     .filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) });
   await card.getByRole("button", { name: "Connect" }).click();
   await page.getByLabel("Organization or user login").fill("acme");
+  await page.getByLabel("Authentication").selectOption("oauth");
+  await expect(button(page, /^Connect with GitHub$/)).toBeDisabled();
+  await page.getByLabel("GitHub App slug").fill("my-hoot");
+  await expect(page.getByRole("link", { name: /Install or configure/ })).toHaveAttribute(
+    "href",
+    "https://github.com/apps/my-hoot/installations/new",
+  );
+  await page.getByLabel(/app is installed/).check();
   await button(page, /^Connect with GitHub$/).click();
   await expect(card).toContainText("acme");
   await expect(card).toContainText("Not shared");
@@ -517,6 +529,7 @@ test("Sentry requests only ambiguous choices and clears them on token changes", 
     .click();
   const token = page.getByPlaceholder(/Paste a dedicated/);
   const choice = page.getByRole("combobox", { name: "Environment" });
+  await page.getByLabel("Sentry access").selectOption("one");
   await token.fill(request.key);
   await button(page, /Test connection/).click();
   await expect(choice).toHaveValue("");
@@ -529,4 +542,39 @@ test("Sentry requests only ambiguous choices and clears them on token changes", 
   await button(page, /Test connection/).click();
   await expect(button(page, /Save connection/)).toBeVisible();
   await expect(page.getByText(/verified for northstar \/ checkout-api · production/)).toBeVisible();
+});
+
+test("GitHub App uses the installation without user OAuth credentials", async ({ page, api }) => {
+  api.settings = { ...live, github_app_slug: "hoot-team" };
+  api.expectPost(
+    "settings/test",
+    { provider: "github", revision: 4, target: "acme", app_id: "123", key: "synthetic-key" },
+    { test_id: "app-proof" },
+  );
+  api.expectPost(
+    "settings/save",
+    { test_id: "app-proof" },
+    { ...live, github: "acme", pending_sources: ["github"], revision: 5 },
+  );
+  await page.goto("/");
+  await button(page, /^Apps$/).click();
+  const card = page
+    .locator("section.panel")
+    .filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) });
+  await card.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByRole("link", { name: /Install or configure/ })).toHaveAttribute(
+    "href",
+    "https://github.com/apps/hoot-team/installations/new",
+  );
+  await page.getByLabel(/app is installed/).check();
+  await page.getByLabel("Organization or user login").fill("acme");
+  await page.getByLabel("App ID", { exact: true }).fill("123");
+  await page.getByLabel(/private key/).setInputFiles({
+    name: "test.pem",
+    mimeType: "application/x-pem-file",
+    buffer: Buffer.from("synthetic-key"),
+  });
+  await button(page, /Verify and save GitHub App/).click();
+  await expect(card).toContainText("acme");
+  await expect(card).toContainText("Not shared");
 });

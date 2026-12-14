@@ -17,6 +17,7 @@ pub async fn app(db: PgPool) -> App {
         bot_token: "bot-test".into(),
         client_id: "client".into(),
         linear_client: Some(("test-client".into(), "test-secret".into())),
+        github_app_slug: None,
         github_client: Some(("test-client".into(), "test-secret".into())),
         client_secret: "secret".into(),
         public_url: "https://hoot.example".into(),
@@ -262,6 +263,13 @@ impl Providers for FakeProviders {
             }],
         })
     }
+    async fn github_installation(&self, jwt: &str, login: &str) -> Result<u64> {
+        ensure!(
+            jwt.starts_with("Bearer ey") && login == "acme",
+            "invalid installation"
+        );
+        Ok(7)
+    }
     async fn github_token(&self, form: &[(&str, &str)]) -> Result<Value> {
         if form.contains(&("grant_type", "refresh_token")) {
             ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
@@ -312,6 +320,7 @@ impl Providers for FakeProviders {
     ) -> Result<providers::apps::Summary> {
         ensure!(
             key.starts_with("fixture-secret")
+                || key.starts_with("app:123:7:")
                 || matches!(key, "Bearer original" | "Bearer rotated"),
             "bad key"
         );

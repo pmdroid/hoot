@@ -35,7 +35,7 @@ impl Context {
         let mut notes = self.notes.lock().unwrap();
         if matches!(
             action,
-            Action::Create(_) | Action::GetProject(_) | Action::Search(_)
+            Action::Create(_) | Action::GetProject(_) | Action::Search(_) | Action::Behavior(_)
         ) && let Some(question) = summary.data["clarification"].as_str()
         {
             notes.clarification = Some(question.to_owned());
@@ -98,6 +98,7 @@ fn enabled(w: &Workspace, gate: &str) -> bool {
         "writer" => w.linear_writes && !w.linear_scope.is_empty(),
         "datadog" => !w.datadog_site.is_empty(),
         "sentry" => !w.project_id.is_empty(),
+        "sentry_all" => w.project_id == crate::Source::ALL,
         _ => false,
     }
 }
@@ -112,8 +113,8 @@ tools! {
     "github_list_issues",GhIssues,GhList,github,"List recent GitHub issues in a repo. Optional state open (default), closed or all.";
     "github_get_issue",GhIssue,GhNumber,github,"Read a GitHub issue by repo and issue number.";
     "slack_search_messages",SlackSearch,Search,always,"Find a substring in the last page of up to 100 top-level messages of this channel. Returns up to 10 human posts.";
-    "slack_read_channel",SlackHistory,Empty,always,"Read up to ten recent human posts in the current channel.";
-    "response_behavior",Behavior,Mode,always,"Propose quiet or resume for this thread. For this channel, any participant may request mentions (stop reading, only reply to @Hoot). Admins may choose smart (follow this channel and reply selectively), threads (30-minute follow-ups) or all (every message). Only act on an explicit current request.";
+    "slack_read_channel",SlackHistory,Empty,always,"One-time lookup of up to ten recent human posts for history questions. For ongoing reading use response_behavior.";
+    "response_behavior",Behavior,Mode,always,"Change participation on the current speaker’s request. Channel modes: smart = read all new messages and help when useful, mentions = stop following and wait for tags, all = reply to every message, threads = 30-minute follow-ups. Thread only: quiet = mute, resume = unmute. Hoot verifies permissions and handles confirmation.";
     "config_connections",Connections,Empty,always,"List installed apps, current model and channel response mode.";
     "manage_connection",Manage,Manage,always,"Admin operation test for a live check or setup for secure add or rotation, or disconnect to propose removal and pause Hoot. Providers github, linear, datadog, sentry or openrouter.";
     "artifact_html",Mockup,Html,always,"Generate a static mockup fragment under 2400 bytes. Balanced div, span, p, section, main, h1, h2, h3, button, strong, ul, li only. Only attribute style with double quotes, simple CSS. No URLs, scripts or images. Then render or upload.";
@@ -132,6 +133,9 @@ tools! {
     "datadog_search_logs",Logs,Telemetry,datadog,"Find log metadata by simple search words (empty for all), 1 to 1440 minutes.";
     "datadog_query_metrics",Metrics,Metric,datadog,"Get metric summaries. Optional service and environment tags. Use a metric name, avg/sum/min/max and 1 to 1440 minutes.";
     "datadog_traces",Traces,Telemetry,datadog,"Search indexed APM spans by simple search words or trace ID, 1 to 1440 minutes. Empty query for recent spans.";
+    "sentry_list_projects",SentryProjects,SentryProjects,sentry,"List visible Sentry projects as org/project. Optional query filters by name. Continue using next_cursor as after. Report partial results.";
+    "sentry_list_environments",SentryEnvironments,SentryEnvironments,sentry,"List available Sentry environments for one discovered org/project.";
+    "sentry_project_issues",ProjectIssues,ProjectIssues,sentry_all,"Read up to five issue summaries from a discovered Sentry org/project and exact environment, over 1 to 60 minutes.";
     "sentry_issue_details",Details,Detail,sentry,"Read status, severity and occurrence metadata for a numeric Sentry issue ID.";
     "sentry_stack_trace",Stack,Stack,sentry,"Read sanitized stack frames for a numeric issue ID and a 32-hex event ID from sentry_search_events.";
     "sentry_search_events",Events,Window,sentry,"Search error events by simple words or empty string for all, 1 to 1440 minutes. Returns event and issue IDs.";

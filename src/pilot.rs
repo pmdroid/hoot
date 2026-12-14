@@ -879,7 +879,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
             .count(),
         5
     );
-    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 30);
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
     let calls = p.providers.calls.lock().unwrap();
     assert_eq!(
@@ -972,6 +972,10 @@ async fn admin_response_mode_and_confirmed_generated_file(db: PgPool) -> Result<
         json!({"finish_reason":"stop","message":{"role":"assistant","content":"Admin required"}}),
         mode,
         json!({"finish_reason":"stop","message":{"role":"assistant","content":"Draft only"}}),
+        batch(&[("response_behavior", json!({"mode":"quiet"}))]),
+        smart_reply("Quiet"),
+        batch(&[("response_behavior", json!({"mode":"resume"}))]),
+        smart_reply("Resume"),
         batch(&[
             ("artifact_html", json!({"html":"<h1>Preview</h1>"})),
             ("artifact_upload", json!({"format":"html"})),
@@ -1490,6 +1494,10 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
         .execute(&p.app.db)
         .await?;
     assert!(queue::admit(&p.app, &question(2, "U2", "stop reading this channel")).await?);
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("response_behavior", json!({"mode":"mentions"}))]),
+        smart_reply("Draft"),
+    ]);
     let stop = p.take(Stage::Read).await?;
     assert!(queue::admit(&p.app, &question(3, "U1", "queued")).await?);
     let stale = p.take(Stage::Read).await?;
@@ -1498,7 +1506,7 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
     p.step(Stage::Send).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     assert!(!queue::admit(&p.app, &question(4, "U2", "private chatter")).await?);
-    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     let restore = batch(&[("response_behavior", json!({"mode":"smart"}))]);
     p.providers.choices.lock().unwrap().extend([
         restore.clone(),
@@ -1532,8 +1540,10 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn mentions_default_until_confirmed_channel_follow(db: PgPool) -> Result<()> {
+async fn text_only_mentions_default_until_confirmed_channel_follow(db: PgPool) -> Result<()> {
     let p = Pilot::fresh(db).await?;
+    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+        .await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     assert!(!queue::admit(&p.app, &question(2, "U2", "follow this channel")).await?);
     let denied = p.ask(3, "U2", "follow this channel").await?;
@@ -1551,5 +1561,165 @@ async fn mentions_default_until_confirmed_channel_follow(db: PgPool) -> Result<(
         .await?;
     p.activate().await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("response_behavior", json!({"mode":"smart"}))]),
+        smart_reply("Draft"),
+    ]);
+    slack::commit(
+        &p.app,
+        &json!({
+            "type":"events_api","envelope_id":"env","payload":{
+                "type":"event_callback","team_id":"T1","api_app_id":"A1","event_id":"Ev01",
+                "event":{"type":"app_mention","channel":"C1","user":"U1","team":"T1",
+                "text":"<@UHOOT> read all messages in this channel","ts":"1731234710.123456"}
+            }
+        }),
+    )
+    .await?;
+    p.step(Stage::Read).await?;
+    let send = p.take(Stage::Send).await?;
+    let id = send.id;
+    assert!(send.proposal.is_some());
+    assert!(
+        send.answer
+            .as_deref()
+            .unwrap()
+            .contains("replies only when useful")
+    );
+    worker::process(&p.app, &send).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        let first = &prompts[0];
+        assert!(
+            first["messages"][0]
+                .to_string()
+                .contains("Read all messages in this channel")
+        );
+        assert!(
+            first["messages"]
+                .to_string()
+                .contains("read all messages in this channel")
+        );
+        let tool = first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "response_behavior")
+            .unwrap();
+        assert_eq!(
+            tool["function"]["parameters"]["properties"]["mode"]["enum"],
+            json!(["smart", "mentions", "all", "threads", "quiet", "resume"])
+        );
+    }
+    slack::commit(&p.app,&json!({"type":"interactive","envelope_id":"approval","payload":{
+        "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U1"},
+        "container":{"type":"message","channel_id":"C1","message_ts":"200.000001"},
+        "actions":[{"type":"button","action_id":"hoot_confirm","block_id":format!("proposal:{id}"),"value":id}]
+    }})).await?;
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
+    use crate::tools::{Action, SentryEnvironments, SentryProjects};
+    let p = Pilot::new(db).await?;
+    let single = workspace(&p.app).await?;
+    let list = Action::SentryProjects(SentryProjects {
+        query: None,
+        after: None,
+    });
+    let other = Action::SentryEnvironments(SentryEnvironments {
+        project: "northstar/billing".into(),
+    });
+    let visible = providers::sentry::discovery(&*p.providers, "multiple", &single, &list).await?;
+    assert_eq!(visible.data["projects"], json!(["northstar/checkout"]));
+    assert!(
+        providers::sentry::discovery(&*p.providers, "multiple", &single, &other)
+            .await
+            .is_err()
+    );
+    p.configure(json!({"provider":"sentry","key":"multiple","target":"all"}))
+        .await?;
+    assert!(!workspace(&p.app).await?.active);
+    p.activate().await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("sentry_list_projects", json!({}))]),
+        batch(&[(
+            "sentry_list_environments",
+            json!({"project":"northstar/checkout"}),
+        )]),
+        batch(&[(
+            "sentry_project_issues",
+            json!({"project":"northstar/checkout","environment":"production","minutes":30}),
+        )]),
+        smart_reply("Checked checkout"),
+    ]);
+    p.ask(
+        1,
+        "U2",
+        "What Sentry projects are available and is checkout failing?",
+    )
+    .await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    let results = prompts[2]["messages"].to_string();
+    assert!(
+        results.contains("northstar/billing")
+            && results.contains("northstar/checkout")
+            && results.contains("production")
+    );
+    assert!(
+        !prompts[0]["tools"]
+            .to_string()
+            .contains("\"sentry_issues\"")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn github_app_private_key_stays_encrypted_and_pending(db: PgPool) -> Result<()> {
+    use rsa::{
+        RsaPrivateKey,
+        pkcs1::{EncodeRsaPrivateKey, LineEnding},
+    };
+    let mut p = Pilot::new(db).await?;
+    Arc::get_mut(&mut p.app.config).unwrap().github_client = None;
+    let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?.to_pkcs1_pem(LineEnding::LF)?;
+    p.configure(json!({"provider":"github","target":"acme","app_id":"123","key":pem.as_str()}))
+        .await?;
+    let w = workspace(&p.app).await?;
+    assert!(w.active && w.github_owner == "acme");
+    assert!(
+        settings::run_secret(&p.app, "github", w.scope_revision)
+            .await
+            .is_err()
+    );
+    let ciphertext: Vec<u8> =
+        sqlx::query_scalar("SELECT ciphertext FROM connection_credentials WHERE provider='github'")
+            .fetch_one(&p.app.db)
+            .await?;
+    assert!(!String::from_utf8_lossy(&ciphertext).contains("PRIVATE KEY"));
+    settings::check(&p.app).await?;
+    p.share("github").await?;
+    let w = workspace(&p.app).await?;
+    assert!(
+        settings::run_secret(&p.app, "github", w.scope_revision)
+            .await?
+            .starts_with("app:123:7:")
+    );
+    assert!(p.providers.grants.lock().unwrap().is_empty());
     Ok(())
 }

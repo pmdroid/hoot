@@ -131,6 +131,19 @@ pub struct Source {
     pub environment: String,
     pub project_id: String,
 }
+// Numeric project IDs can never collide with this explicit admin-selected scope.
+// Never pass the scope marker to a Sentry API endpoint.
+impl Source {
+    pub const ALL: &'static str = "*";
+    pub fn all_projects() -> Self {
+        Self {
+            org: Self::ALL.into(),
+            project: Self::ALL.into(),
+            project_id: Self::ALL.into(),
+            environment: Self::ALL.into(),
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Issue {
     pub id: String,
@@ -179,6 +192,7 @@ pub trait Providers: Send + Sync {
     ) -> anyhow::Result<Vec<String>>;
     async fn verify_sentry(&self, key: &str, source: &Source) -> anyhow::Result<String>; // return verified project_id
     async fn issues(&self, key: &str, source: &Source, minutes: u32) -> anyhow::Result<Evidence>;
+    async fn github_installation(&self, jwt: &str, login: &str) -> anyhow::Result<u64>;
     async fn github_token(&self, form: &[(&str, &str)]) -> anyhow::Result<serde_json::Value>;
     async fn linear_token(&self, form: &[(&str, &str)]) -> anyhow::Result<serde_json::Value>;
     async fn verify_datadog(&self, key: &str, site: &str) -> anyhow::Result<()>;

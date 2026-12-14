@@ -138,3 +138,69 @@ async fn github_tools_read_only_installed_repositories() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn app_installation_uses_jwt_and_read_only_tokens() -> Result<()> {
+    use rsa::{
+        RsaPrivateKey,
+        pkcs1::{EncodeRsaPrivateKey, LineEnding},
+    };
+    let _guard = crate::providers::apps::LOG_TEST.lock().await;
+    let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?.to_pkcs1_pem(LineEnding::LF)?;
+    async fn endpoint(
+        method: Method,
+        uri: Uri,
+        headers: HeaderMap,
+        body: axum::body::Bytes,
+    ) -> Json<Value> {
+        let auth = headers["authorization"].to_str().unwrap();
+        match (method, uri.path()) {
+            (Method::GET, "/app/installations") => {
+                assert!(auth.starts_with("Bearer ey"));
+                Json(
+                    json!([{"id":6,"account":{"login":"other"}},{"id":7,"account":{"login":"acme"}}]),
+                )
+            }
+            (Method::POST, "/app/installations/7/access_tokens") => {
+                assert!(auth.starts_with("Bearer ey"));
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    req,
+                    json!({"permissions":{"contents":"read","issues":"read","pull_requests":"read","checks":"read"}})
+                );
+                Json(json!({"token":"installation-test"}))
+            }
+            (Method::GET, "/installation/repositories") => {
+                assert_eq!(auth, "Bearer installation-test");
+                Json(json!({"repositories":[{"name":"hoot","owner":{"login":"acme"}}]}))
+            }
+            _ => panic!("unexpected GitHub request"),
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
+    client.github_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(endpoint))
+            .await
+            .unwrap()
+    });
+    assert!(
+        installation::prepare(&client, "missing", "123", &pem)
+            .await
+            .is_err()
+    );
+    let key = installation::prepare(&client, "acme", "123", &pem).await?;
+    verify(&client, &key, "acme").await?;
+    assert!(verify(&client, &key, "wrong").await.is_err());
+    let result = query(
+        &client,
+        &key,
+        "acme",
+        &Action::Repos(GhRepos { page: None }),
+    )
+    .await?;
+    assert_eq!(result.data["repositories"][0]["repo"], "hoot");
+    server.abort();
+    Ok(())
+}
