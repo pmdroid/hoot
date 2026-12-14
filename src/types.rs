@@ -86,6 +86,7 @@ pub enum Stage {
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
     pub watch_parent: Option<uuid::Uuid>,
+    pub proposal: Option<serde_json::Value>,
     pub id: uuid::Uuid,
     pub token: uuid::Uuid,
     pub team_id: String,

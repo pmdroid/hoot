@@ -10,6 +10,8 @@ use uuid::Uuid;
 use crate::{Channel, Config, Delivery, Job, Member, Slack, Source, providers::sentry_url};
 
 mod socket;
+#[cfg(test)]
+pub(crate) use socket::commit;
 pub use socket::run;
 
 #[cfg(test)]
@@ -232,6 +234,26 @@ fn reply(
         "channel": channel, "thread_ts":root, "blocks":blocks,
         "unfurl_links":false, "unfurl_media":false, "reply_broadcast":false
     }))
+}
+
+// Buttons come only from persisted proposals. Model output cannot create controls.
+fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
+    let label = match &proposal["action"] {
+        a if a.get("Create").is_some() => "Create issue",
+        a if a.get("Comment").is_some() => "Post comment",
+        a if a.get("Status").is_some() => "Update status",
+        a if a.get("Follow").is_some() => "Follow issue",
+        a if a.get("Upload").is_some() => "Upload file",
+        a if a.get("Manage").is_some() => "Disconnect",
+        _ => "Approve",
+    };
+    body["blocks"].as_array_mut().expect("reply blocks").push(json!({
+        "type":"actions","block_id":format!("proposal:{id}"),
+        "elements":[
+            {"type":"button","action_id":"hoot_confirm","value":id,"style":"primary","text":{"type":"plain_text","text":label}},
+            {"type":"button","action_id":"hoot_cancel","value":id,"text":{"type":"plain_text","text":"Cancel"}}
+        ]
+    }));
 }
 
 fn delivery(status: StatusCode, data: &Value, channel: &str) -> Delivery {
@@ -517,9 +539,13 @@ impl Slack for Client {
             project_id: job.project_id.clone(),
             environment: job.environment.clone(),
         };
-        let Some(body) = reply(job.id, &job.actor, &job.channel, &job.root, text, &source) else {
+        let Some(mut body) = reply(job.id, &job.actor, &job.channel, &job.root, text, &source)
+        else {
             return Delivery::Rejected;
         };
+        if let Some(proposal) = &job.proposal {
+            add_controls(&mut body, job.id, proposal);
+        }
         let req = self
             .http
             .post(format!("{}/chat.postMessage", self.api()))

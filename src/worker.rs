@@ -322,6 +322,7 @@ async fn read_turn(app: &App, job: &Job) -> Result<String> {
     // The thread status delay must not include time spent waiting for reactions.add.
     let acknowledge = async {
         if job.watch_parent.is_none()
+            && !job.ts.starts_with("button:")
             && !matches!(
                 timeout(Duration::from_secs(2), app.slack.acknowledge(job)).await,
                 Ok(Ok(()))

@@ -135,6 +135,8 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
             ORDER BY r.ready_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
          )
          UPDATE queue_runs r SET token=$3, lease_until=clock_timestamp() + interval '2 minutes',
+             proposal=CASE WHEN r.stage='read' THEN NULL ELSE r.proposal END,
+             proposal_until=CASE WHEN r.stage='read' THEN NULL ELSE r.proposal_until END,
              attempts=r.attempts+1
          FROM candidate WHERE r.id=candidate.id RETURNING r.*",
     )
@@ -523,6 +525,8 @@ mod tests {
             .xor(b)
             .expect("exactly one worker should acquire this lease");
         let id = stale.id;
+        // A crash after staging must not attach stale controls to a different answer.
+        sqlx::query("UPDATE queue_runs SET proposal='{}',proposal_until=now()+interval '10 minutes' WHERE id=$1").bind(id).execute(&app.db).await?;
         assert_eq!(live_workspace(&app, &stale).await?.model, "google/flash");
         make_due(&app, id).await?;
         assert!(live_workspace(&app, &stale).await.is_err());
@@ -531,6 +535,7 @@ mod tests {
             .execute(&app.db)
             .await?;
         let current = next(&app, Stage::Read).await?;
+        assert!(current.proposal.is_none());
         assert_eq!(current.id, id);
         assert_ne!(current.token, stale.token);
         assert_eq!(current.model, "google/flash");

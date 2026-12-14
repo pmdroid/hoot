@@ -121,7 +121,7 @@ impl Slack for FakeSlack {
         if self.lost.swap(false, Ordering::Relaxed) {
             Delivery::Uncertain
         } else {
-            Delivery::Sent(format!("200.{}", sent.len()))
+            Delivery::Sent(format!("200.{:06}", sent.len()))
         }
     }
     async fn reconcile(&self, j: &Job) -> Result<Option<String>> {
@@ -131,7 +131,7 @@ impl Slack for FakeSlack {
             .unwrap()
             .iter()
             .position(|s| s.0 == j.id)
-            .map(|i| format!("200.{}", i + 1)))
+            .map(|i| format!("200.{:06}", i + 1)))
     }
 }
 

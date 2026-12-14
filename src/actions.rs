@@ -1,4 +1,4 @@
-//! Only a fresh message from the same Slack actor can redeem a proposal.
+//! Only the requester can redeem a proposal in the originating thread.
 use crate::{
     App, Job, Operation,
     agent::{Failure, Notes},
@@ -148,8 +148,7 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
  .bind(j.id).bind(j.token).bind(json!({"action":a,"target":target})).execute(&app.db).await?;
     ensure!(result.rows_affected() == 1, "expired");
     Ok(format!(
-        "Proposed action\n{detail}\nTo approve, mention Hoot with confirm {} in this thread within 10 minutes. To decline, use cancel {}.",
-        j.id, j.id
+        "Proposed action\n{detail}\nOnly you can approve or cancel this request within 10 minutes."
     ))
 }
 

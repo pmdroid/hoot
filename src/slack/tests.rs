@@ -468,3 +468,21 @@ async fn web_api_verifies_paginated_membership_for_bot_and_actor(db: sqlx::PgPoo
     server.abort();
     Ok(())
 }
+
+#[test]
+fn proposal_buttons_use_the_stored_action_and_id() {
+    let id = Uuid::new_v4();
+    let mut body = reply(id, "U2", "C1", ROOT, "Proposed action", &source()).unwrap();
+    assert_eq!(body["blocks"].as_array().unwrap().len(), 2);
+    add_controls(
+        &mut body,
+        id,
+        &json!({"action":{"Create":{"title":"untrusted"}}}),
+    );
+    let actions = &body["blocks"][2];
+    assert_eq!(actions["block_id"], format!("proposal:{id}"));
+    assert_eq!(actions["elements"][0]["text"]["text"], "Create issue");
+    assert_eq!(actions["elements"][0]["value"], id.to_string());
+    assert_eq!(actions["elements"][1]["action_id"], "hoot_cancel");
+    assert!(!actions.to_string().contains("untrusted"));
+}

@@ -121,13 +121,85 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
     }))
 }
 
-async fn commit(app: &App, envelope: &Value) -> Result<Message> {
+// Only the socket authenticated for this app supplies the clicker's identity.
+// Recover the thread and destination from our sent receipt, never button text.
+async fn button(app: &App, p: &Value) -> Result<()> {
+    let cfg = &app.config;
+    if p["type"] != "block_actions"
+        || p["team"]["id"] != cfg.team_id
+        || p["api_app_id"] != cfg.app_id
+        || p["container"]["type"] != "message"
+        || p["container"]["is_ephemeral"] == true
+    {
+        return Ok(());
+    }
+    let Some([action]) = p["actions"].as_array().map(Vec::as_slice) else {
+        return Ok(());
+    };
+    let verb = match action["action_id"].as_str() {
+        Some("hoot_confirm") => "confirm",
+        Some("hoot_cancel") => "cancel",
+        _ => return Ok(()),
+    };
+    let Some(id) = action["value"]
+        .as_str()
+        .and_then(|v| Uuid::parse_str(v).ok())
+    else {
+        return Ok(());
+    };
+    let (Some(actor), Some(channel), Some(message)) = (
+        p["user"]["id"].as_str(),
+        p["container"]["channel_id"].as_str(),
+        p["container"]["message_ts"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    if !valid_id(actor, "UW")
+        || !valid_id(channel, "C")
+        || !timestamp(message)
+        || action["type"] != "button"
+        || action["block_id"] != format!("proposal:{id}")
+    {
+        return Ok(());
+    }
+    let root:Option<String>=sqlx::query_scalar(
+        "SELECT r.root FROM queue_runs r JOIN workspace w USING(team_id,generation,channel,scope_revision)
+         WHERE w.active AND r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.channel=$4
+         AND r.reply_ts=$5 AND r.actor=$6 AND r.stage='sent' AND r.proposal IS NOT NULL
+         AND r.consumed_at IS NULL AND r.proposal_until>now()")
+        .bind(id).bind(&cfg.team_id).bind(cfg.generation).bind(channel).bind(message).bind(actor)
+        .fetch_optional(&app.db).await?;
+    if let Some(root) = root {
+        // Both buttons share an inbox key. The first accepted click wins even
+        // before the worker has consumed the proposal.
+        let key = format!("button:{id}");
+        queue::admit(
+            app,
+            &Event {
+                team_id: cfg.team_id.clone(),
+                channel: channel.into(),
+                actor: actor.into(),
+                root,
+                ts: key.clone(),
+                event_id: key,
+                text: format!("{verb} {id}"),
+                mention: true,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn commit(app: &App, envelope: &Value) -> Result<Message> {
     let cfg = &app.config;
     let envelope_id = envelope["envelope_id"]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .ok_or_else(|| anyhow!("Invalid Slack envelope"))?;
-    if envelope["type"] == "events_api" {
+    if envelope["type"] == "interactive" {
+        button(app, &envelope["payload"]).await?;
+    } else if envelope["type"] == "events_api" {
         match parse(
             &envelope["payload"],
             &cfg.team_id,
