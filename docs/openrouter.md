@@ -9,7 +9,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 3. Under **Key limit**, set a **Credit limit** in USD and choose a reset interval, or leave the interval unset for a lifetime cap. If using your own provider credentials, turn on **Include BYOK usage in limit**. [Workspace-owned keys](https://openrouter.ai/docs/guides/best-practices/capping-shared-agent-keys) need their own limits because individual member budgets do not apply.
 4. Review [privacy settings](https://openrouter.ai/settings/privacy) and apply any required [model, provider and retention restrictions](https://openrouter.ai/docs/guides/features/guardrails) to the key or workspace. Create the key and copy it directly into Hoot over HTTPS. Keep any backup in a secret manager.
 
-**What leaves the workspace?** Hoot sends the question, up to 12 prior confirmed turns from that thread within its input budget, and any approved Sentry summaries to OpenRouter and the selected provider. Everyone who can read channel history can see the resulting replies. Keep secrets out of questions. Hoot requests `data_collection: deny`. If you require [zero data retention](https://openrouter.ai/docs/guides/privacy/provider-logging), enforce it in OpenRouter and review the safety retention setting.
+**What leaves the workspace?** Hoot sends the question, up to 12 prior confirmed turns from that thread within its input budget, and any approved Sentry summaries, Linear issue titles and states, or Datadog monitor names and states to OpenRouter and the selected provider. Everyone who can read channel history can see the resulting replies. Keep secrets out of questions. Hoot requests `data_collection: deny`. If you require [zero data retention](https://openrouter.ai/docs/guides/privacy/provider-logging), enforce it in OpenRouter and review the safety retention setting.
 
 ## Select and verify a model
 
@@ -19,17 +19,17 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
    | Mode | Behavior in Slack |
    | --- | --- |
-   | **Tool calls** | A question like `@Hoot which errors appeared in the last 30 minutes?` can trigger one approved Sentry lookup. |
-   | **Text only** | Ask `@Hoot sentry 30m` for a lookup. Hoot reads Sentry directly and passes the summary to the model. This command works in both modes. |
+   | **Tool calls** | A question like `@Hoot which errors appeared in the last 30 minutes?` can trigger one approved Sentry lookup. Configured [Linear](linear.md) and [Datadog](datadog.md) tools are also available in this mode. Combine up to six distinct calls per investigation. Try asking Hoot to compare errors, trace metadata and related issues. |
+   | **Text only** | Use `@Hoot sentry 30m`, `@Hoot linear ENG-42` or `@Hoot datadog`. Hoot reads the connected source and passes a summary to the model. These commands work in both modes. |
    | **No text chat** | Disabled. Hoot requires text input and output through Chat Completions. |
 
 4. Select **Test model**. Hoot checks a synthetic conversation. For tool-capable models it also tests a tool call and sends a fictional result back to the model. This uses no live Sentry data.
 5. Verify the ID and mode, then select **Save model** in the same session within five minutes. Saving repeats the test and encrypts the key in PostgreSQL. Hoot cannot display the saved value. Editing the selection or restarting Hoot requires a new test.
-6. [Connect Sentry](sentry.md), then open **Apps → Review activation**. Select an internal public channel the bot has joined or enter its ID and select **Verify channel**. Review the audience and choose **Activate Hoot**. Try the explicit lookup in that channel.
+6. Connect at least one of [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md), then open **Apps → Review activation**. Select an internal public channel the bot has joined or enter its ID and select **Verify channel**. Review the audience and choose **Activate Hoot**. Try the explicit lookup in that channel.
 
 ## Control costs and change settings
 
-**Tests, saves and activation can all incur charges.** Each model check makes one completion for text only or two for a successful tool exchange. A question can use up to two completions. Each has a 32 KiB request limit, 700 output tokens and a 12-second provider timeout. Hoot limits [provider prices](https://openrouter.ai/docs/guides/routing/provider-selection) to USD 20 per million input tokens and USD 80 per million output tokens, with no fixed request fee. Use the key limit to cap aggregate spend.
+**Tests, saves and activation can all incur charges.** Each model check makes one completion for text only or two for a successful tool exchange. A question can use up to seven completions. Each has a 64 KiB request limit, 1,800 output tokens and a 12-second provider timeout. Hoot limits [provider prices](https://openrouter.ai/docs/guides/routing/provider-selection) to USD 20 per million input tokens and USD 80 per million output tokens, with no fixed request fee. Use the key limit to cap aggregate spend.
 
 - **Change models.** Open **Apps → OpenRouter → Manage**. Keep **Using saved credential**, select a new ID, test and save. An active channel stays active. New questions use the new model and in-flight questions keep their original selection.
 - **Rotate the key.** Create a replacement with the same limits and restrictions. In **Manage**, select **Replace**, paste the new key, load models, select the ID, test and save. Saving a replacement pauses Hoot. Reactivate, verify an answer, then revoke the old key in OpenRouter. No restart is needed. For a suspected leak, pause Hoot and revoke the exposed key immediately.

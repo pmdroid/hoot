@@ -2,7 +2,7 @@
 //! The application policy decides what a verified participant may do.
 use std::{sync::Arc, time::Duration};
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -305,6 +305,76 @@ impl Client {
 
 #[async_trait::async_trait]
 impl Slack for Client {
+    async fn recent(&self, channel: &str, query: &str) -> Result<Value> {
+        let data = read(
+            self.get("conversations.history")
+                .query(&[("channel", channel), ("limit", "100")]),
+        )
+        .await?;
+        let query = query.to_lowercase();
+        let mut messages = Vec::new();
+        for m in data["messages"]
+            .as_array()
+            .context("missing history")?
+            .iter()
+            .take(100)
+        {
+            let (Some(user), Some(ts), Some(text)) =
+                (m["user"].as_str(), m["ts"].as_str(), m["text"].as_str())
+            else {
+                continue;
+            };
+            if m["type"] == "message"
+                && m["subtype"].is_null()
+                && m["bot_id"].is_null()
+                && m["edited"].is_null()
+                && m["app_id"].is_null()
+                && user != self.config.bot_user_id
+                && valid_id(user, "UW")
+                && timestamp(ts)
+                && text.to_lowercase().contains(&query)
+            {
+                messages.push(
+                    json!({"user":user,"ts":ts,"text":text.chars().take(400).collect::<String>()}),
+                );
+                if messages.len() == 10 {
+                    break;
+                }
+            }
+        }
+        Ok(json!(messages))
+    }
+    async fn upload(&self, j: &Job, name: &str, data: Vec<u8>) -> Result<()> {
+        let post = |method: &str| {
+            self.http
+                .post(format!("{}/{method}", self.api()))
+                .bearer_auth(&self.config.bot_token)
+        };
+        let ticket = read(
+            post("files.getUploadURLExternal")
+                .form(&[("filename", name), ("length", &data.len().to_string())]),
+        )
+        .await?;
+        let url = url::Url::parse(ticket["upload_url"].as_str().context("upload URL")?)?;
+        ensure!(
+            url.origin().ascii_serialization() == "https://files.slack.com"
+                && url.path().starts_with("/upload/"),
+            "unexpected file host"
+        );
+        let id = ticket["file_id"].as_str().context("upload ID")?;
+        self.http
+            .post(url)
+            .header("Content-Type", "application/octet-stream")
+            .body(data)
+            .send()
+            .await?
+            .error_for_status()?;
+        read(post("files.completeUploadExternal").json(
+            &json!({"files":[{"id":id,"title":name}],"channel_id":j.channel,"thread_ts":j.root}),
+        ))
+        .await?;
+        Ok(())
+    }
     async fn verify(&self) -> Result<()> {
         let data = read(
             self.http

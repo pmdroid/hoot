@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Badge, Guide, Mark, Notice, Preview, sourceName, useDashboard } from "./shared";
+import { names, Badge, Guide, Mark, Notice, Preview, sourceName, useDashboard } from "./shared";
 import type { Channel, Provider, Settings } from "./types";
 
 function ConnectionSummary({ provider, value }: { provider: Provider; value: string | undefined }) {
@@ -8,7 +8,7 @@ function ConnectionSummary({ provider, value }: { provider: Provider; value: str
     <div className="row selection">
       <Mark name={provider} />
       <div className="tight grow">
-        <strong>{provider === "sentry" ? "Sentry" : "OpenRouter"}</strong>
+        <strong>{names[provider]}</strong>
         <small>{value || "Setup required"}</small>
       </div>
       <button type="button" className="link" disabled={busy} onClick={() => navigate(provider)}>
@@ -106,7 +106,8 @@ export function Activation() {
   }
 
   const manual = !channels.length || !choice;
-  const ready = sentry && openrouter;
+  const hasSource = sentry || settings.linear || settings.datadog;
+  const ready = hasSource && openrouter;
   return (
     <div className="grid">
       <section className="panel pad stack">
@@ -195,21 +196,37 @@ export function Activation() {
           </strong>
           <p>
             Answers stay in the shared Slack thread. Everyone who can read the channel history,
-            including future members, can see the same Sentry details.
+            including future members, can see the same details from all connected apps.
           </p>
         </div>
-        <ConnectionSummary provider="sentry" value={sentry ? sourceName(sentry) : undefined} />
+        {settings.reply_mode && <small>Channel response mode · {settings.reply_mode}</small>}
+        {settings.linear_writes && (
+          <strong>Any eligible participant can confirm Linear writes in this channel.</strong>
+        )}
+        {sentry && <ConnectionSummary provider="sentry" value={sourceName(sentry)} />}
+        {!hasSource && (
+          <button type="button" className="button" onClick={() => navigate("apps")}>
+            Choose a data source
+          </button>
+        )}
         <ConnectionSummary provider="openrouter" value={openrouter?.model} />
+        {settings.linear && <ConnectionSummary provider="linear" value={settings.linear} />}
+        {settings.datadog && <ConnectionSummary provider="datadog" value={settings.datadog} />}
+        {(settings.linear || settings.datadog) && !openrouter?.tools && (
+          <small>
+            For text-only models use @Hoot linear ENG-42 or @Hoot datadog with a connected app.
+          </small>
+        )}
         {active ? (
           <small>Pause Hoot before changing the channel. Pausing also stops queued replies.</small>
         ) : !ready ? (
-          <small>Connect both apps before activating.</small>
+          <small>Connect OpenRouter and at least one data source before activating.</small>
         ) : null}
         <Notice
           error={error}
           message={
             activating
-              ? "Checking Slack, OpenRouter and Sentry…"
+              ? "Checking Slack and connected apps…"
               : verifying
                 ? "Verifying channel membership…"
                 : ""

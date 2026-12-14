@@ -46,7 +46,10 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
   useEffect(() => () => controller.abort(), [controller]);
   const signal = controller.signal;
   const request = useMemo(() => client(signal, session.csrf), [signal, session.csrf]);
-  const selected = page === "openrouter" || page === "sentry" ? "apps" : page;
+  const selected =
+    page === "openrouter" || page === "sentry" || page === "linear" || page === "datadog"
+      ? "apps"
+      : page;
   const pages: [Page, string][] = [
     ["home", active ? "Overview" : "Setup"],
     ["apps", "Apps"],
@@ -64,6 +67,8 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     ],
     admins: ["Hoot admins", session.team + " · Dashboard roles"],
     openrouter: ["OpenRouter", session.team + " · Chat model"],
+    linear: ["Linear", session.team + " · Issue status"],
+    datadog: ["Datadog", session.team + " · Monitor status"],
     sentry: ["Sentry", session.team + " · Issue summaries"],
   };
   const [heading, subtitle] = headings[page];

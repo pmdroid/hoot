@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::providers::apps::Target;
 use anyhow::{Context, anyhow, ensure};
 use axum::{
     Json, Router,
@@ -32,6 +33,7 @@ pub fn routes() -> Router<App> {
         .route("/api/models", post(models))
         .route("/api/settings/test", post(test))
         .route("/api/settings/save", post(save))
+        .route("/api/settings/disconnect", post(disconnect))
         .route("/api/settings/activate", post(activate))
         .route("/api/settings/pause", post(pause))
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -62,6 +64,9 @@ fn response(w: &Workspace) -> Json<Value> {
             "model": w.model,
             "tools": w.tools,
         })),
+        "linear_writes": w.linear_writes, "reply_mode":w.reply_mode,
+        "linear": (!w.linear_project.is_empty()).then_some(&w.linear_project),
+        "datadog": (!w.datadog_monitor.is_empty()).then_some(&w.datadog_monitor),
         "sentry": (!w.project_id.is_empty()).then(|| json!({
             "org": w.org,
             "project": w.project,
@@ -80,6 +85,8 @@ async fn settings(State(app): State<App>, headers: HeaderMap) -> Response {
 enum Provider {
     OpenRouter,
     Sentry,
+    Linear,
+    Datadog,
 }
 
 impl Provider {
@@ -87,6 +94,8 @@ impl Provider {
         match self {
             Self::OpenRouter => "openrouter",
             Self::Sentry => "sentry",
+            Self::Linear => "linear",
+            Self::Datadog => "datadog",
         }
     }
 }
@@ -193,7 +202,8 @@ async fn load_secret(app: &App, provider: &str, scope: Option<i64>) -> anyhow::R
           WHERE w.team_id = $1 AND w.generation = $2 AND c.provider = $3
             AND ($4::bigint IS NULL OR (w.active AND w.scope_revision = $4))
             AND c.revision = CASE c.provider WHEN 'openrouter' THEN w.openrouter_key_revision
-                                            WHEN 'sentry' THEN w.sentry_key_revision END",
+                                            WHEN 'sentry' THEN w.sentry_key_revision
+                    WHEN 'linear' THEN w.linear_key_revision WHEN 'datadog' THEN w.datadog_key_revision END",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -210,6 +220,8 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
     for (provider, configured) in [
         ("openrouter", !w.model.is_empty()),
         ("sentry", !w.project_id.is_empty()),
+        ("linear", !w.linear_project.is_empty()),
+        ("datadog", !w.datadog_monitor.is_empty()),
     ] {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM connection_credentials WHERE team_id=$1 AND provider=$2)",
@@ -270,11 +282,13 @@ struct TestRequest {
     org: Option<String>,
     project: Option<String>,
     environment: Option<String>,
+    target: Option<String>,
 }
 
 enum Selection {
     Model { id: String, tools: bool },
     Source(Source),
+    App(Target),
 }
 
 impl Selection {
@@ -282,11 +296,22 @@ impl Selection {
         match self {
             Self::Model { .. } => Provider::OpenRouter,
             Self::Source(_) => Provider::Sentry,
+            Self::App(Target::Linear(_)) => Provider::Linear,
+            Self::App(Target::Datadog(_)) => Provider::Datadog,
         }
     }
 
     async fn retest(&self, app: &App, key: &str) -> Result<(), ApiError> {
         let matches = match self {
+            Self::App(target) => {
+                if !target.valid() {
+                    return Err(ApiError::bad(
+                        "Check the project UUID or Datadog site and monitor ID.",
+                    ));
+                }
+                app.providers.read_external(key,target,None).await.map_err(|_|ApiError::bad("Could not read the selected resource. Check its ID and service account permissions."))?;
+                true
+            }
             Self::Model { id, tools } => verify_model(app, key, id).await? == *tools,
             Self::Source(source) => verify_source(app, key, source).await? == source.project_id,
         };
@@ -384,6 +409,16 @@ async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest
     let supplied = req.key.as_ref().is_some_and(|s| !s.is_empty());
     let key = key_for(&app, req.provider, req.key).await?;
     let selection = match req.provider {
+        Provider::Linear | Provider::Datadog => {
+            let target = field(req.target)?;
+            let selection = Selection::App(if req.provider == Provider::Linear {
+                Target::Linear(target)
+            } else {
+                Target::Datadog(target)
+            });
+            selection.retest(&app, &key).await?;
+            selection
+        }
         Provider::OpenRouter => {
             let id = field(req.model)?;
             let tools = verify_model(&app, &key, &id).await?;
@@ -441,6 +476,7 @@ async fn save(State(app): State<App>, headers: HeaderMap, body: Body<SaveRequest
     let key = Zeroizing::new(candidate.key.open(&app.config, provider, &id.to_string())?);
     candidate.selection.retest(&app, &key).await?;
     let sealed = Bundle::seal(&app.config, provider, w.revision + 1, "active", &key)?;
+    let linear_writes = key.contains(':');
     drop(key);
     let session = auth::require(&app, &headers, true).await?;
     let mut tx = app.db.begin().await?;
@@ -449,6 +485,17 @@ async fn save(State(app): State<App>, headers: HeaderMap, body: Body<SaveRequest
         return Err(stale());
     }
     let saved = match &candidate.selection {
+        Selection::App(target)=>{
+            sqlx::query_as::<_,Workspace>("UPDATE workspace SET
+            linear_writes=CASE WHEN $4='linear' THEN $6 ELSE linear_writes END,
+            linear_project=CASE WHEN $4='linear' THEN $5 ELSE linear_project END,
+            datadog_monitor=CASE WHEN $4='datadog' THEN $5 ELSE datadog_monitor END,
+            linear_key_revision=CASE WHEN $4='linear' THEN revision+1 ELSE linear_key_revision END,
+            datadog_key_revision=CASE WHEN $4='datadog' THEN revision+1 ELSE datadog_key_revision END,
+            revision=revision+1,active=false,scope_revision=scope_revision+1
+            WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *")
+            .bind(&w.team_id).bind(w.generation).bind(w.revision).bind(provider).bind(target.id()).bind(linear_writes).fetch_optional(&mut *tx).await?
+        }
         Selection::Model { id, tools } => {
             sqlx::query_as::<_, Workspace>(
                 "UPDATE workspace
@@ -554,8 +601,12 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     if req.revision != w.revision || w.active {
         return Err(stale());
     }
-    if w.model.is_empty() || w.project_id.is_empty() {
-        return Err(ApiError::bad("Set up OpenRouter and Sentry first."));
+    if w.model.is_empty()
+        || (w.project_id.is_empty() && w.linear_project.is_empty() && w.datadog_monitor.is_empty())
+    {
+        return Err(ApiError::bad(
+            "Set up OpenRouter and at least one data source first.",
+        ));
     }
 
     // No workspace locks during provider I/O. A concurrent pause bumps revision
@@ -577,13 +628,22 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         id: w.model,
         tools: w.tools,
     };
-    let source = Selection::Source(Source {
-        org: w.org,
-        project: w.project,
-        project_id: w.project_id,
-        environment: w.environment,
-    });
-    for connection in [model, source] {
+    let mut connections = vec![model];
+    if !w.project_id.is_empty() {
+        connections.push(Selection::Source(Source {
+            org: w.org,
+            project: w.project,
+            project_id: w.project_id,
+            environment: w.environment,
+        }));
+    }
+    if !w.linear_project.is_empty() {
+        connections.push(Selection::App(Target::Linear(w.linear_project)));
+    }
+    if !w.datadog_monitor.is_empty() {
+        connections.push(Selection::App(Target::Datadog(w.datadog_monitor)));
+    }
+    for connection in connections {
         let key = Zeroizing::new(secret(&app, connection.provider().name()).await?);
         connection.retest(&app, &key).await?;
     }
@@ -608,6 +668,34 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     Ok(response(&saved))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Disconnect {
+    provider: Provider,
+    revision: i64,
+}
+
+async fn disconnect(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Body<Disconnect>,
+) -> Response {
+    let admin = auth::require(&app, &headers, true).await?;
+    let req = parse(body)?;
+    if !matches!(
+        req.provider,
+        Provider::Linear | Provider::Datadog | Provider::Sentry
+    ) {
+        return Err(ApiError::bad("Only optional connections can be removed."));
+    }
+    let provider = req.provider.name();
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &admin).await?;
+    let saved = remove_connection(&app, &mut tx, &admin.actor, req.revision, provider).await?;
+    tx.commit().await?;
+    Ok(response(&saved))
+}
+
 async fn pause(State(app): State<App>, headers: HeaderMap) -> Response {
     let session = auth::require_pause(&app, &headers).await?;
     let mut tx = app.db.begin().await?;
@@ -627,3 +715,71 @@ async fn pause(State(app): State<App>, headers: HeaderMap) -> Response {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) async fn remove_connection(
+    app: &App,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: &str,
+    revision: i64,
+    provider: &str,
+) -> Result<Workspace, ApiError> {
+    if !matches!(provider, "linear" | "sentry" | "datadog") {
+        return Err(stale());
+    }
+    let saved = sqlx::query_as::<_, Workspace>(
+        "UPDATE workspace SET
+        org=CASE WHEN $4='sentry' THEN '' ELSE org END,
+        project=CASE WHEN $4='sentry' THEN '' ELSE project END,
+        project_id=CASE WHEN $4='sentry' THEN '' ELSE project_id END,
+        environment=CASE WHEN $4='sentry' THEN '' ELSE environment END,
+        sentry_key_revision=CASE WHEN $4='sentry' THEN 0 ELSE sentry_key_revision END,
+        linear_writes=CASE WHEN $4='linear' THEN false ELSE linear_writes END,
+        linear_project=CASE WHEN $4='linear' THEN '' ELSE linear_project END,
+        datadog_monitor=CASE WHEN $4='datadog' THEN '' ELSE datadog_monitor END,
+        linear_key_revision=CASE WHEN $4='linear' THEN 0 ELSE linear_key_revision END,
+        datadog_key_revision=CASE WHEN $4='datadog' THEN 0 ELSE datadog_key_revision END,
+        active=false, scope_revision=scope_revision+1, revision=revision+1
+        WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(revision)
+    .bind(provider)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(stale)?;
+    sqlx::query("DELETE FROM connection_credentials WHERE team_id=$1 AND provider=$2")
+        .bind(&saved.team_id)
+        .bind(provider)
+        .execute(&mut **tx)
+        .await?;
+    audit(
+        tx,
+        &saved.team_id,
+        actor,
+        &format!("settings.disconnect.{provider}"),
+    )
+    .await?;
+    Ok(saved)
+}
+pub(crate) async fn test_saved(app: &App, w: &Workspace, provider: &str) -> bool {
+    let selection = match provider {
+        "openrouter" => Selection::Model {
+            id: w.model.clone(),
+            tools: w.tools,
+        },
+        "sentry" => Selection::Source(Source {
+            org: w.org.clone(),
+            project: w.project.clone(),
+            project_id: w.project_id.clone(),
+            environment: w.environment.clone(),
+        }),
+        "linear" => Selection::App(Target::Linear(w.linear_project.clone())),
+        "datadog" => Selection::App(Target::Datadog(w.datadog_monitor.clone())),
+        _ => return false,
+    };
+    let Ok(key) = run_secret(app, provider, w.scope_revision).await else {
+        return false;
+    };
+    selection.retest(app, &key).await.is_ok()
+}

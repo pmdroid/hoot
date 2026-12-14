@@ -396,6 +396,15 @@ async fn web_api_verifies_paginated_membership_for_bot_and_actor(db: sqlx::PgPoo
             (Method::GET, "/bots.info") => {
                 json!({"ok":true,"bot":{"id":params["bot"],"user_id":"UHOOT","app_id":"A1","deleted":false}})
             }
+            (Method::GET, "/conversations.history") => {
+                assert_eq!(params["channel"], "C1");
+                json!({"ok":true,"messages":[
+                 {"type":"message","user":"U2","ts":"100.000001","text":"Checkout timeout"},
+                 {"type":"message","user":"U2","ts":"100.000002","text":"checkout private","edited":{}},
+                 {"type":"message","user":"U2","ts":"100.000003","text":"other"},
+                 {"type":"message","user":"UHOOT","ts":"100.000004","text":"checkout bot"}
+                ]})
+            }
             // Real conversations.info responses can omit is_member.
             (Method::GET, "/conversations.info") => json!({"ok":true,"channel":{
                 "id":params["channel"],"name":"ops","is_channel":true,"is_private":false,"is_archived":false,
@@ -422,6 +431,12 @@ async fn web_api_verifies_paginated_membership_for_bot_and_actor(db: sqlx::PgPoo
     let server =
         tokio::spawn(async move { axum::serve(listener, Router::new().fallback(slack)).await });
     client.verify().await?;
+    let hits = client.recent("C1", "checkout").await?;
+    assert_eq!(
+        hits,
+        json!([{"user":"U2","ts":"100.000001","text":"Checkout timeout"}])
+    );
+    assert_eq!(client.recent("C1", "").await?.as_array().unwrap().len(), 2);
     assert_eq!(client.channel("C1", Some("U2")).await?.name, "ops");
     assert!(client.channel("C1", Some("U3")).await.is_err());
     assert!(client.channel("C2", Some("U2")).await.is_err());

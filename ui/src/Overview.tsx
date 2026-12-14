@@ -39,12 +39,22 @@ function useConnections(): ConnectionInfo[] {
 }
 export function Overview() {
   const {
-    settings: { channel, active },
+    settings: { channel, active, linear, datadog, sentry },
     navigate,
     busy,
   } = useDashboard();
   const steps = [
-    ...useConnections(),
+    ...useConnections().slice(0, 2),
+    {
+      id: "apps",
+      label: "Data sources",
+      detail:
+        [sentry && "Sentry", linear && "Linear", datadog && "Datadog"]
+          .filter(Boolean)
+          .join(" · ") || "Connect Sentry, Linear or Datadog.",
+      page: "apps" as const,
+      done: !!(linear || sentry || datadog),
+    },
     {
       id: "owl",
       label: active ? "Team replies" : "Review and activate",
@@ -94,7 +104,23 @@ export function Overview() {
 }
 export function Apps() {
   const { settings, navigate, busy } = useDashboard();
-  const providers = useConnections();
+  const providers: ConnectionInfo[] = [
+    ...useConnections(),
+    {
+      id: "linear",
+      page: "linear",
+      label: "Linear",
+      done: !!settings.linear,
+      detail: settings.linear || "Optional · Look up issues in one project.",
+    },
+    {
+      id: "datadog",
+      page: "datadog",
+      label: "Datadog",
+      done: !!settings.datadog,
+      detail: settings.datadog || "Optional · Check a monitor’s current state.",
+    },
+  ];
   return (
     <div className="stack">
       <div className="cards">

@@ -58,7 +58,7 @@ const test = base.extend<{ api: Api }>({
         return route.abort();
       };
       if (url.origin !== origin) return reject();
-      if (/^\/docs\/(installation|slack|openrouter|sentry)$/.test(path)) {
+      if (/^\/docs\/(installation|slack|openrouter|sentry|linear|datadog)$/.test(path)) {
         return route.fulfill({ path: resolve(process.cwd(), "dist", path.slice(6) + ".html") });
       }
       if (path === "/" || /^\/assets\/[\w-]+\.(css|png|js)$/.test(path)) {
@@ -199,7 +199,12 @@ test("saving the Sentry project leaves Hoot paused until a verified channel is a
   api.expectPost("settings/activate", { channel: channel.id, revision: 3 }, live);
   api.expectPost("settings/pause", {}, { ...live, active: false, revision: 5 });
   await page.goto("/");
-  await button(page, /Sentry/).click();
+  await button(page, /Data sources/).click();
+  await page
+    .locator("section.panel")
+    .filter({ has: page.getByRole("heading", { name: "Sentry", exact: true }) })
+    .getByRole("button", { name: "Connect" })
+    .click();
   await page.getByPlaceholder(/Paste a dedicated/).fill(key);
   await page.getByPlaceholder("Organization slug").fill(source.org);
   await page.getByPlaceholder("Project slug").fill(source.project);
@@ -257,14 +262,14 @@ test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
   api.role = "admin";
   await page.reload();
   await button(page, /^Apps$/).click();
-  for (const provider of ["Slack", "OpenRouter", "Sentry"]) {
+  for (const provider of ["Slack", "OpenRouter", "Sentry", "Linear", "Datadog"]) {
     const link = page.getByRole("link", { name: new RegExp(provider + " setup guide") });
     await expect(link).toHaveAttribute("href", "/docs/" + provider.toLowerCase());
     await expect(link).toHaveAttribute("target", "_blank");
   }
   await page.setViewportSize({ width: 375, height: 812 });
   await page.goto("/docs/installation");
-  for (const name of ["Installation", "Slack", "OpenRouter", "Sentry"]) {
+  for (const name of ["Installation", "Slack", "OpenRouter", "Sentry", "Linear", "Datadog"]) {
     await page.getByRole("navigation").getByRole("link", { name }).click();
     await expect(page.getByRole("heading", { level: 1 })).toContainText(
       name === "Installation" ? "Install Hoot" : name,
@@ -311,3 +316,79 @@ test("pause preempts a slow activation", async ({ page, api }) => {
   await expect(page.getByText("Setup checklist")).toBeVisible();
   await expect(page.getByText("Hoot is live")).toHaveCount(0);
 });
+
+for (const expanded of [false, true]) {
+  for (const provider of ["linear", "datadog"] as const) {
+    test(
+      (expanded ? "configure expanded tools for " : "configure and disconnect ") + provider,
+      async ({ page, api }) => {
+        api.settings = live;
+        const dd = provider === "datadog";
+        const name = dd ? "Datadog" : "Linear";
+        const monitor = expanded ? "1234/api/prod" : "1234";
+        const target = dd ? "datadoghq.eu/" + monitor : "11111111-2222-4333-8444-555555555555";
+        api.expectPost(
+          "settings/test",
+          { revision: 4, provider, target, key: dd ? "api:app" : expanded ? "api:writer" : "api" },
+          { test_id: "app-proof", expires_in: 300 },
+        );
+        api.expectPost(
+          "settings/save",
+          { test_id: "app-proof" },
+          { ...configured, [provider]: target, revision: 5 },
+        );
+        api.expectPost(
+          "settings/disconnect",
+          { provider, revision: 5 },
+          { ...configured, revision: 6 },
+        );
+        await page.goto("/");
+        await button(page, /^Apps$/).click();
+        const card = page
+          .locator("section.panel")
+          .filter({ has: page.getByRole("heading", { name, exact: true }) });
+        await card.getByRole("button", { name: "Connect" }).click();
+        await page.getByPlaceholder(/Paste a dedicated/).fill("api");
+        if (dd) {
+          await page.getByPlaceholder("Service account application key").fill("app");
+          await page.getByLabel("Datadog site").selectOption("datadoghq.eu");
+          await page.getByPlaceholder("12345678").fill(monitor);
+        } else {
+          await page.getByPlaceholder("Linear project UUID").fill(target);
+          if (expanded) await page.getByLabel("Optional separate Linear write key").fill("writer");
+        }
+        await button(page, /Test connection/).click();
+        await button(page, /Save connection/).click();
+        await expect(card).toContainText(target);
+        await card.getByRole("button", { name: "Manage" }).click();
+        page.once("dialog", (dialog) => dialog.accept());
+        await button(page, /Disconnect/).click();
+        await expect(page.getByText(/disconnected/)).toBeVisible();
+      },
+    );
+  }
+}
+for (const provider of ["linear", "datadog"] as const) {
+  test("activate a text-only model with only " + provider, async ({ page, api }) => {
+    const target =
+      provider === "linear" ? "11111111-2222-4333-8444-555555555555" : "datadoghq.eu/1234";
+    api.settings = { ...empty, openrouter: { model: chat.id, tools: false }, [provider]: target };
+    api.expectPost("channel", { channel: channel.id }, channel);
+    api.expectPost(
+      "settings/activate",
+      { revision: 1, channel: channel.id },
+      { ...api.settings, active: true, revision: 2, channel: channel.id },
+    );
+    await page.goto("/");
+    await button(page, /Review and activate/).click();
+    await expect(page.getByText(target, { exact: true })).toBeVisible();
+    await page.getByRole("combobox", { name: "Internal public channel" }).selectOption(channel.id);
+    await button(page, /Activate Hoot/).click();
+    await expect(page.getByText("Hoot is live")).toBeVisible();
+    await expect(
+      page.getByText(provider === "linear" ? "@Hoot linear ENG-42" : "@Hoot datadog", {
+        exact: true,
+      }),
+    ).toBeVisible();
+  });
+}

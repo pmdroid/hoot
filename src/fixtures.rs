@@ -32,6 +32,7 @@ pub async fn app(db: PgPool) -> App {
 
 #[derive(Default)]
 pub struct FakeSlack {
+    pub uploads: Mutex<Vec<(String, String, Vec<u8>)>>,
     pub external: AtomicBool,
     pub removed: AtomicBool,
     pub offline: AtomicBool,
@@ -42,6 +43,16 @@ pub struct FakeSlack {
 
 #[async_trait]
 impl Slack for FakeSlack {
+    async fn recent(&self, _: &str, _: &str) -> Result<Value> {
+        Ok(serde_json::json!([]))
+    }
+    async fn upload(&self, j: &Job, name: &str, data: Vec<u8>) -> Result<()> {
+        self.uploads
+            .lock()
+            .unwrap()
+            .push((j.root.clone(), name.into(), data));
+        Ok(())
+    }
     async fn verify(&self) -> Result<()> {
         ensure!(!self.removed.load(Ordering::Relaxed), "bot removed");
         Ok(())
@@ -102,12 +113,38 @@ impl Slack for FakeSlack {
 
 #[derive(Default)]
 pub struct FakeProviders {
+    pub choices: Mutex<std::collections::VecDeque<Value>>,
+    pub calls: Mutex<Vec<(String, bool)>>,
+    pub completed: AtomicBool,
     pub reads: Mutex<Vec<Source>>,
     pub prompts: Mutex<Vec<Value>>,
     pub fail_issues: AtomicBool,
+    pub external: Mutex<Vec<String>>,
 }
 #[async_trait]
 impl Providers for FakeProviders {
+    async fn query(
+        &self,
+        _key: &str,
+        _w: &crate::Workspace,
+        a: &crate::tools::Action,
+        commit: Option<&Value>,
+    ) -> Result<crate::providers::apps::Summary> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((a.provider().into(), commit.is_some()));
+        if matches!(a, crate::tools::Action::Follow(_)) && self.completed.load(Ordering::Relaxed) {
+            return Ok(crate::providers::apps::Summary {
+                data: json!({"type":"completed","state":"Done","prs":["https://github.com/team/repo/pull/2"]}),
+                link: String::new(),
+            });
+        }
+        Ok(crate::providers::apps::Summary {
+            data: serde_json::json!({"source":a.provider(),"committed":commit.is_some()}),
+            link: String::new(),
+        })
+    }
     async fn models(&self, key: &str) -> Result<Vec<Model>> {
         ensure!(key != "bad", "invalid key");
         Ok(["google/flash", "other/chat", "bad/model"]
@@ -151,16 +188,39 @@ impl Providers for FakeProviders {
             }],
         })
     }
+    async fn read_external(
+        &self,
+        key: &str,
+        target: &providers::apps::Target,
+        id: Option<&str>,
+    ) -> Result<providers::apps::Summary> {
+        ensure!(key.starts_with("fixture-secret"), "bad key");
+        if let Some(issue) = id {
+            ensure!(issue == "ENG-42", "wrong issue");
+        }
+        self.external.lock().unwrap().push(target.id().into());
+        Ok(providers::apps::Summary {
+            data: json!({"state":"OK"}),
+            link: format!("https://example.org/{}", target.provider()),
+        })
+    }
     async fn chat(&self, _key: &str, request: &Value) -> Result<Value> {
         self.prompts.lock().unwrap().push(request.clone());
         let messages = request["messages"].as_array().unwrap();
         let prior = messages.iter().filter(|m| m["role"] == "user").count() - 1;
-        let choice = if request.get("tools").is_some()
+        let choice = if let Some(choice) = self.choices.lock().unwrap().pop_front() {
+            choice
+        } else if request.get("tools").is_some()
             && messages.last().unwrap()["role"] == "user"
             && prior == 0
         {
+            let (name, args) = match messages.last().unwrap()["content"].as_str().unwrap() {
+                "Linear status" => ("linear_issue", r#"{"identifier":"ENG-42"}"#),
+                "Datadog status" => ("datadog_monitors", "{}"),
+                _ => ("sentry_issues", r#"{"minutes":30}"#),
+            };
             json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
-                "id":"call","type":"function","function":{"name":"sentry_issues","arguments":r#"{"minutes":30}"#}
+                "id":"call","type":"function","function":{"name":name,"arguments":args}
             }]}})
         } else {
             json!({"finish_reason":"stop","message":{"role":"assistant",

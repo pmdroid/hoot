@@ -199,8 +199,8 @@ export function ModelPicker({ picker, reload }: Props) {
           <strong>{mode(selected.tools)}</strong>
           <p>
             {selected.tools
-              ? "This model can request a Sentry lookup."
-              : "Ask @Hoot sentry 30m for a fixed lookup. This model cannot initiate reads."}
+              ? "This model can request lookups from connected apps."
+              : "Use explicit commands such as @Hoot sentry 30m. This model cannot initiate reads."}
           </p>
         </div>
       )}

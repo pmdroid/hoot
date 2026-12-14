@@ -1,11 +1,14 @@
 //! Fixed-host provider adapters. Callers authorize every investigation read.
 //! The shared HTTP client disables redirects. Credentials are per request.
 //!
-//! Up to eight simultaneous requests, 12 seconds per call. Chat has a 32 KiB
-//! request ceiling and 700 generated tokens per round. OpenRouter routes must
+//! Up to eight simultaneous requests, 12 seconds per call. Chat has a 64 KiB
+//! request ceiling and 1,800 generated tokens per round. OpenRouter routes must
 //! respect the account's guardrails, deny data collection and cost at most
 //! $20/M input and $80/M output tokens with no fixed request charge. Set
 //! a dedicated key spend limit as the hard cap across calls and retries.
+pub mod apps;
+mod datadog;
+pub(crate) mod linear;
 pub(crate) mod openrouter;
 mod sentry;
 pub use sentry::sentry_url;
@@ -34,6 +37,21 @@ pub fn new(http: reqwest::Client) -> Client {
 
 #[async_trait::async_trait]
 impl Providers for Client {
+    async fn query(
+        &self,
+        key: &str,
+        w: &crate::Workspace,
+        action: &crate::tools::Action,
+        commit: Option<&Value>,
+    ) -> Result<apps::Summary> {
+        ensure!(action.valid(), "invalid request");
+        let _slot = self.slots.try_acquire()?;
+        match action.provider() {
+            "linear" => linear::query(self, key, &w.linear_project, action, commit).await,
+            "datadog" => datadog::query(self, key, &w.datadog_monitor, action).await,
+            _ => sentry::query(self, key, w, action).await,
+        }
+    }
     async fn models(&self, key: &str) -> Result<Vec<Model>> {
         self.catalog(key).await
     }
@@ -50,6 +68,18 @@ impl Providers for Client {
         self.read_issues(key, source, minutes).await
     }
 
+    async fn read_external(
+        &self,
+        key: &str,
+        target: &apps::Target,
+        id: Option<&str>,
+    ) -> Result<apps::Summary> {
+        let _slot = self.slots.try_acquire()?;
+        match target {
+            apps::Target::Linear(project) => linear::read(self, key, project, id).await,
+            apps::Target::Datadog(value) => datadog::read(self, key, value).await,
+        }
+    }
     async fn chat(&self, key: &str, request: &Value) -> Result<Value> {
         self.completion(key, request).await
     }

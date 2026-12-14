@@ -1,6 +1,8 @@
+use anyhow::Context;
 use anyhow::{Result, anyhow, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
+use serde_json::json;
 use url::Url;
 
 use super::Client;
@@ -187,6 +189,149 @@ fn summarize(data: &Value, source: &Source, minutes: u32, end: DateTime<Utc>) ->
     })
 }
 
+fn frames(data: &Value) -> Result<Value> {
+    let mut out = vec![];
+    for entry in data["entries"].as_array().context("missing entries")? {
+        if entry["type"] != "exception" {
+            continue;
+        }
+        for ex in entry["data"]["values"]
+            .as_array()
+            .context("missing exceptions")?
+            .iter()
+            .rev()
+        {
+            if let Some(frames) = ex["stacktrace"]["frames"].as_array() {
+                for f in frames.iter().rev().filter(|f| f["inApp"] == true).take(12) {
+                    let file = f["filename"]
+                        .as_str()
+                        .unwrap_or("")
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("");
+                    out.push(json!({"file":symbol(file),"line":f["lineNo"].as_u64(),"function":symbol(f["function"].as_str().unwrap_or(""))}));
+                    if out.len() == 12 {
+                        break;
+                    }
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    Ok(json!(out))
+}
+fn symbol(s: &str) -> &str {
+    if s.len() <= 120
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-$: /".contains(&b))
+    {
+        s
+    } else {
+        "[redacted]"
+    }
+}
+
+pub(super) async fn query(
+    client: &Client,
+    key: &str,
+    w: &crate::Workspace,
+    action: &crate::tools::Action,
+) -> Result<super::apps::Summary> {
+    use crate::tools::Action::*;
+    let source = Source {
+        org: w.org.clone(),
+        project: w.project.clone(),
+        environment: w.environment.clone(),
+        project_id: w.project_id.clone(),
+    };
+    validate(&source)?;
+    ensure!(valid_id(&w.project_id), "project");
+    let org = &w.org;
+    let project = &w.project;
+    let base = format!("{API}/organizations/{org}");
+    let mut link = format!("https://{org}.sentry.io/issues/?project={}", w.project_id);
+    let now = Utc::now();
+    let mut url = match action {
+        Details(d) => {
+            link = sentry_url(&source, &d.issue_id)?;
+            Url::parse(&format!("{base}/issues/{}/", d.issue_id))?
+        }
+        Stack(s) => {
+            link = sentry_url(&source, &s.issue_id)?;
+            Url::parse(&format!(
+                "{API}/projects/{org}/{project}/events/{}/",
+                s.event_id
+            ))?
+        }
+        Events(e) => {
+            let mut url = Url::parse(&format!("{base}/events/"))?;
+            let (from, to) = bounds(e.minutes, now);
+            url.query_pairs_mut()
+                .append_pair("dataset", "errors")
+                .append_pair("project", &w.project_id)
+                .append_pair("start", &from)
+                .append_pair("end", &to)
+                .append_pair("query", &e.query)
+                .append_pair("sort", "-timestamp")
+                .append_pair("per_page", "10");
+            for field in ["id", "issue.id", "timestamp", "error.type", "release"] {
+                url.query_pairs_mut().append_pair("field", field);
+            }
+            url
+        }
+        Releases(_) => {
+            link = format!("https://{org}.sentry.io/releases/?project={}", w.project_id);
+            let mut url = Url::parse(&format!("{API}/projects/{org}/{project}/releases/"))?;
+            url.query_pairs_mut().append_pair("per_page", "25");
+            url
+        }
+        _ => anyhow::bail!("unsupported"),
+    };
+    if !matches!(action, Releases(_)) {
+        url.query_pairs_mut()
+            .append_pair("environment", &w.environment);
+    }
+    let data = super::apps::send(client.http.get(url).bearer_auth(key)).await?;
+    let projected = match action {
+        Details(d) => {
+            ensure!(
+                data["id"] == d.issue_id
+                    && data["project"]["id"] == w.project_id
+                    && data["project"]["slug"] == w.project,
+                "scope mismatch"
+            );
+            json!({"issue":d.issue_id,"category":safe_title(&data),"level":data["level"].as_str(),"status":data["status"].as_str(),"first_seen":data["firstSeen"].as_str(),"last_seen":data["lastSeen"].as_str(),"count":data["count"].as_str()})
+        }
+        Stack(s) => {
+            ensure!(
+                data["groupID"] == s.issue_id
+                    && data["eventID"] == s.event_id
+                    && data["tags"].as_array().is_some_and(|a| a
+                        .iter()
+                        .any(|t| t["key"] == "environment" && t["value"] == w.environment)),
+                "scope mismatch"
+            );
+            json!({"event":s.event_id,"in_app_frames":frames(&data)?})
+        }
+        Events(_) => {
+            json!({"events":data["data"].as_array().context("events")?.iter().take(10).map(|row|json!({"event_id":row["id"].as_str(),"issue_id":row["issue.id"].as_str().map(String::from).or_else(||row["issue.id"].as_u64().map(|i|i.to_string())),"timestamp":row["timestamp"].as_str(),"type":symbol(row["error.type"].as_str().unwrap_or("")),"release":symbol(row["release"].as_str().unwrap_or(""))})).collect::<Vec<_>>()})
+        }
+        Releases(p) => {
+            json!({"project_releases":data.as_array().context("releases")?.iter().filter(|r|r["dateCreated"].as_str().and_then(|d|DateTime::parse_from_rfc3339(d).ok()).is_some_and(|t|t>=now-chrono::Duration::minutes(p.minutes.into()))).take(10).map(|r|json!({"version":r["version"].as_str().map(|s|s.chars().take(100).collect::<String>()),"created":r["dateCreated"].as_str()})).collect::<Vec<_>>()})
+        }
+        _ => unreachable!(),
+    };
+    Ok(super::apps::Summary {
+        data: projected,
+        link,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +444,14 @@ mod tests {
         ] {
             assert!(issue_url(&invalid, 1, end).is_err());
         }
+    }
+
+    #[test]
+    fn stack_omits_private_context_and_dependencies() {
+        let event = json!({"entries":[{"type":"exception","data":{"values":[{"stacktrace":{"frames":[{"inApp":false,"filename":"remote"},{"inApp":true,"filename":"/private/service.rs","lineNo":7,"function":"checkout","vars":{"secret":"private"},"context":["private"]}]}}]}}]});
+        assert_eq!(
+            frames(&event).unwrap(),
+            json!([{"file":"service.rs","line":7,"function":"checkout"}])
+        );
     }
 }

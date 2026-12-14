@@ -14,6 +14,14 @@ function ConnectionForm({ provider }: Props) {
   const { settings, signal, request, write, navigate, busy } = useDashboard();
   const ai = provider === "openrouter";
   const heading = names[provider];
+  const dd = provider === "datadog";
+  const extra = dd || provider === "linear";
+  const appSecret = useRef<HTMLInputElement>(null);
+  const [site, setSite] = useState(settings.datadog?.split("/")[0] || "datadoghq.com");
+  const [resource, setResource] = useState(
+    (dd ? settings.datadog?.split("/").slice(1).join("/") : settings.linear) || "",
+  );
+  const target = (dd ? site + "/" : "") + resource.trim();
   const saved = settings[provider];
   const [replace, setReplace] = useState(!saved);
   const [source, setSource] = useState<Source>(
@@ -37,6 +45,7 @@ function ConnectionForm({ provider }: Props) {
     const input = secret.current;
     function clear() {
       if (input) input.value = "";
+      if (appSecret.current) appSecret.current.value = "";
     }
     signal.addEventListener("abort", clear, { once: true });
     return () => {
@@ -62,6 +71,7 @@ function ConnectionForm({ provider }: Props) {
 
   function toggleCredential() {
     if (secret.current) secret.current.value = "";
+    if (appSecret.current) appSecret.current.value = "";
     setReplace(!replace);
     clearNotices();
     picker.reset();
@@ -73,6 +83,7 @@ function ConnectionForm({ provider }: Props) {
     clearNotices();
     if (replace) {
       if (secret.current) secret.current.value = "";
+      if (appSecret.current) appSecret.current.value = "";
       picker.reset();
     }
   }
@@ -104,16 +115,44 @@ function ConnectionForm({ provider }: Props) {
       const result = await request<Test>("settings/test", {
         revision: settings.revision,
         provider,
-        ...(replace ? { key: secret.current?.value } : {}),
-        ...(ai ? { model: selected?.id } : scope),
+        ...(replace
+          ? {
+              key:
+                dd || (provider === "linear" && appSecret.current?.value)
+                  ? secret.current?.value + ":" + appSecret.current?.value
+                  : secret.current?.value,
+            }
+          : {}),
+        ...(ai ? { model: selected?.id } : extra ? { target } : scope),
       });
       if (signal.aborted) return;
       if (secret.current) secret.current.value = "";
+      if (appSecret.current) appSecret.current.value = "";
       setProof(result);
     } catch (failure) {
       if (!signal.aborted) setError(failure);
     } finally {
       if (!signal.aborted) setPending(null);
+    }
+  }
+
+  async function disconnect() {
+    if (
+      disabled ||
+      !window.confirm(
+        "Disconnect " +
+          heading +
+          " and delete its saved credential? Hoot will pause until you activate it again.",
+      )
+    )
+      return;
+    try {
+      const updated = await write(() =>
+        request<Settings>("settings/disconnect", { provider, revision: settings.revision }),
+      );
+      if (!signal.aborted) navigate("apps", heading + " disconnected. Hoot is paused.", updated);
+    } catch (failure) {
+      if (!signal.aborted) setError(failure);
     }
   }
 
@@ -137,7 +176,12 @@ function ConnectionForm({ provider }: Props) {
     }
   }
 
-  const selection = ai && selected ? selected.id + " · " + mode(!!proof?.tools) : sourceName(scope);
+  const selection =
+    ai && selected
+      ? selected.id + " · " + mode(!!proof?.tools)
+      : extra
+        ? target
+        : sourceName(scope);
   const verified = replace ? "New credential verified" : "Saved credential verified";
   const note =
     pending === "test"
@@ -192,7 +236,7 @@ function ConnectionForm({ provider }: Props) {
               </div>
             )}
             <label className="tight" hidden={!replace}>
-              {ai ? "API key" : "Integration token"}
+              {ai || extra ? "API key" : "Integration token"}
               <input
                 type="password"
                 ref={secret}
@@ -205,7 +249,7 @@ function ConnectionForm({ provider }: Props) {
                 placeholder={
                   proof
                     ? "Verified for this connection"
-                    : "Paste a dedicated " + (ai ? "OpenRouter key" : "Sentry token")
+                    : "Paste a dedicated " + heading + " credential"
                 }
                 onInput={() => {
                   picker.reset();
@@ -220,7 +264,56 @@ function ConnectionForm({ provider }: Props) {
               />
               <small>Encrypted in PostgreSQL. Saved values cannot be viewed.</small>
             </label>
-            {ai ? (
+            {extra && replace && (
+              <label className="tight">
+                {dd ? "Application key" : "Optional separate Linear write key"}
+                <input
+                  type="password"
+                  ref={appSecret}
+                  required={dd}
+                  autoComplete="off"
+                  pattern="[A-Za-z0-9_]+"
+                  placeholder={dd ? "Service account application key" : "Leave blank for read only"}
+                />
+              </label>
+            )}
+            {extra ? (
+              <div className="stack">
+                {dd && (
+                  <label className="tight">
+                    Datadog site
+                    <select value={site} onChange={(e) => setSite(e.target.value)}>
+                      {[
+                        "datadoghq.com",
+                        "datadoghq.eu",
+                        "us3.datadoghq.com",
+                        "us5.datadoghq.com",
+                        "ap1.datadoghq.com",
+                        "ap2.datadoghq.com",
+                      ].map((v) => (
+                        <option key={v}>{v}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label className="tight">
+                  {dd ? "Monitor ID" : "Project UUID"}
+                  <input
+                    required
+                    autoComplete="off"
+                    placeholder={dd ? "12345678" : "Linear project UUID"}
+                    value={resource}
+                    onChange={(e) => setResource(e.target.value)}
+                  />
+                  {dd && (
+                    <small>
+                      For logs, metrics, traces and monitor lists enter ID/service/environment, e.g.
+                      12345678/checkout/prod.
+                    </small>
+                  )}
+                </label>
+              </div>
+            ) : ai ? (
               <ModelPicker picker={picker} reload={loadCatalog} />
             ) : (
               <div className="stack">
@@ -258,6 +351,11 @@ function ConnectionForm({ provider }: Props) {
             </button>
           )}
         </form>
+        {!ai && saved && !proof && (
+          <button type="button" className="link" disabled={disabled} onClick={disconnect}>
+            Disconnect {heading}
+          </button>
+        )}
       </section>
       <Details provider={provider} />
     </div>
@@ -269,13 +367,47 @@ function Details({ provider }: Props) {
     settings: { openrouter, sentry },
   } = useDashboard();
   const ai = provider === "openrouter";
+  const { settings } = useDashboard();
+  if (provider === "datadog" || provider === "linear") {
+    const linear = provider === "linear";
+    return (
+      <section className="panel pad stack">
+        <h2>Shared read access</h2>
+        {settings[provider] && (
+          <div className="selection tight">
+            <strong>Currently saved</strong>
+            <code>{settings[provider]}</code>
+          </div>
+        )}
+        <p>
+          {linear
+            ? "Share issue titles and workflow states from one Linear project."
+            : "Share monitor status and optionally service telemetry."}
+        </p>
+        <p>
+          {linear
+            ? "Use a read key. A separate writer enables confirmed changes for every participant."
+            : "Use a read-only service account."}{" "}
+          Everyone who can read the channel can see the answers.
+        </p>
+        <strong>Try in Slack</strong>
+        <code>
+          {linear
+            ? "@Hoot what is the status of ENG-42 in Linear?"
+            : "@Hoot check the Datadog monitor"}
+        </code>
+        <small>For a text-only model use {linear ? "@Hoot linear ENG-42" : "@Hoot datadog"}.</small>
+        <Guide provider={provider} />
+      </section>
+    );
+  }
   const saved = ai ? openrouter?.model : sentry && sourceName(sentry);
   const details = ai
     ? [
-        ["Tool calls", "Hoot can ask Sentry for a summary when the model requests it."],
+        ["Tool calls", "Hoot can read from the apps approved for this channel."],
         [
           "Text only",
-          "Use @Hoot sentry 30m to ask Hoot for an explicit lookup. The model only sees the approved fields.",
+          "Use @Hoot sentry 30m, @Hoot linear ENG-42 or @Hoot datadog. The model only sees the approved fields.",
         ],
         [
           "One saved model",
