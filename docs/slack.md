@@ -29,8 +29,10 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 | `channels:history` | Read recent channel posts, receive follow-ups and recognize posted replies. |
 | `channels:read` | List channels and check visibility and membership. |
 | `users:read` | Verify bot identity, active members and workspace roles. |
-| `chat:write` | Post replies in the original thread. |
+| `chat:write` | Show progress and post replies in the original thread. |
 | `files:write` | Optional. Upload confirmed HTML or PNG mockups. |
+
+For requests taking longer than half a second, Hoot shows **Hoot is working…** in the original thread using [Slack’s native status indicator](https://docs.slack.dev/reference/methods/assistant.threads.setStatus/). Hoot clears it when the investigation ends. Slack also clears it on reply or after two minutes. If the workspace rejects status updates, replies still work. No extra scopes are needed.
 
 ## 3. Pin the installation
 

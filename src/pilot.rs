@@ -1088,3 +1088,29 @@ async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) 
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.ask(1, "U1", "Hello").await?;
+    assert!(p.slack.statuses.lock().unwrap().is_empty());
+
+    p.providers.slow_chat.store(true, Ordering::Relaxed);
+    for n in 2..=3 {
+        p.slack.reject_status.store(n == 3, Ordering::Relaxed);
+        p.ask(n, "U2", "Explain further").await?;
+        assert_eq!(
+            std::mem::take(&mut *p.slack.statuses.lock().unwrap()),
+            [true, false].map(|busy| ("C1".to_owned(), "100.000001".to_owned(), busy))
+        );
+    }
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
+    p.app.policy = Arc::new(Deny(Operation::Deliver));
+    assert!(queue::admit(&p.app, &question(4, "U2", "Tell me more")).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert!(p.slack.statuses.lock().unwrap().is_empty());
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
+    Ok(())
+}

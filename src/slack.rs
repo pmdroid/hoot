@@ -463,6 +463,24 @@ impl Slack for Client {
         Ok(result)
     }
 
+    async fn working(&self, job: &Job, busy: bool) -> Result<()> {
+        ensure!(
+            job.team_id == self.config.team_id && job.generation == self.config.generation,
+            "stale Slack installation"
+        );
+        let req = self
+            .http
+            .post(format!("{}/assistant.threads.setStatus", self.api()))
+            .bearer_auth(&self.config.bot_token)
+            .json(&json!({
+                "channel_id":job.channel,
+                "thread_ts":job.root,
+                "status":if busy {"is working…"} else {""}
+            }));
+        read(req).await?;
+        Ok(())
+    }
+
     async fn post(&self, job: &Job, text: &str) -> Delivery {
         if job.team_id != self.config.team_id || job.generation != self.config.generation {
             return Delivery::Rejected;

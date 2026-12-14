@@ -197,7 +197,6 @@ const NO_MODEL: &str =
     "The selected OpenRouter model couldn't answer. Ask an admin to test it in Apps.";
 
 async fn investigate(app: &App, job: &Job) -> Result<String> {
-    authorized(app, job, &[Operation::History, Operation::Discover]).await?;
     if let Some(reply) = crate::actions::handle(app, job).await? {
         return Ok(reply);
     }
@@ -295,11 +294,42 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
     }
 }
 
+// Keep the status inside the read lease. A detached update could arrive
+// after delivery or clear another participant's next turn.
+async fn read_turn(app: &App, job: &Job) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    tokio::time::timeout_at(
+        deadline,
+        authorized(app, job, &[Operation::History, Operation::Discover]),
+    )
+    .await??;
+    let work = tokio::time::timeout_at(deadline, investigate(app, job));
+    tokio::pin!(work);
+    if job.watch_parent.is_some() {
+        return work.await?;
+    }
+    let ready = async {
+        sleep(Duration::from_millis(500)).await;
+        authorized(app, job, &[Operation::Deliver]).await
+    };
+    tokio::select! {
+        biased;
+        answer = &mut work => return answer?,
+        access = ready => if access.is_err() { return work.await?; }
+    }
+    // Cosmetic calls have a short independent deadline. Even on a network
+    // timeout the first request may have reached Slack, so always clear it.
+    let status = |busy| timeout(Duration::from_secs(1), app.slack.working(job, busy));
+    let (_, answer) = tokio::join!(status(true), work);
+    let _ = status(false).await;
+    answer?
+}
+
 pub async fn process(app: &App, job: &Job) -> Result<()> {
     match job.stage {
         Stage::Read => {
-            match timeout(Duration::from_secs(90), investigate(app, job)).await {
-                Ok(Ok(answer)) => queue::complete(app, job, &answer).await,
+            match read_turn(app, job).await {
+                Ok(answer) => queue::complete(app, job, &answer).await,
                 // A new lease is needed after a worker crash. A denied or unverifiable
                 // actor must never receive a fallback message or enter shared history.
                 _ => queue::cancel(app, job).await,
