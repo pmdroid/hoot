@@ -8,8 +8,10 @@
 //! a dedicated key spend limit as the hard cap across calls and retries.
 pub mod apps;
 mod datadog;
+pub(crate) mod github;
 pub(crate) mod linear;
 pub(crate) mod openrouter;
+pub(crate) mod retry;
 mod sentry;
 pub use sentry::sentry_url;
 
@@ -26,6 +28,8 @@ use crate::{Evidence, Model, Providers, Source};
 pub struct Client {
     #[cfg(test)]
     linear_endpoint: Option<String>,
+    #[cfg(test)]
+    github_endpoint: Option<String>,
     http: reqwest::Client,
     slots: std::sync::Arc<Semaphore>,
 }
@@ -34,6 +38,8 @@ pub fn new(http: reqwest::Client) -> Client {
     Client {
         #[cfg(test)]
         linear_endpoint: None,
+        #[cfg(test)]
+        github_endpoint: None,
         http,
         slots: Semaphore::new(8).into(),
     }
@@ -51,6 +57,7 @@ impl Providers for Client {
         ensure!(action.valid(), "invalid request");
         let _slot = self.slots.try_acquire()?;
         match action.provider() {
+            "github" => github::query(self, key, &w.github_owner, action).await,
             "linear" => linear::query(self, key, &w.linear_scope, action, commit).await,
             "datadog" => datadog::query(self, key, &w.datadog_site, action).await,
             _ => sentry::query(self, key, w, action).await,
@@ -72,6 +79,22 @@ impl Providers for Client {
         self.read_issues(key, source, minutes).await
     }
 
+    async fn github_token(&self, form: &[(&str, &str)]) -> Result<Value> {
+        let _slot = self.slots.try_acquire()?;
+        apps::logged(
+            "github",
+            "oauth",
+            self.http
+                .post("https://github.com/login/oauth/access_token")
+                .header("Accept", "application/json")
+                .form(form),
+            |data| {
+                ensure!(data["access_token"].is_string(), "GitHub grant failed");
+                Ok(data)
+            },
+        )
+        .await
+    }
     async fn linear_token(&self, form: &[(&str, &str)]) -> Result<Value> {
         let _slot = self.slots.try_acquire()?;
         apps::logged(
@@ -99,6 +122,7 @@ impl Providers for Client {
     ) -> Result<apps::Summary> {
         let _slot = self.slots.try_acquire()?;
         match target {
+            apps::Target::Github(owner) => github::verify(self, key, owner).await,
             apps::Target::Linear(project) => linear::read(self, key, project, id).await,
             apps::Target::Datadog(value) => datadog::read(self, key, value).await,
         }
@@ -109,7 +133,7 @@ impl Providers for Client {
 }
 
 impl Client {
-    // No retries here: a timed-out generation can already have incurred charges.
+    // Rig owns generation retries so each attempt rechecks access and budget.
     // Never surface reqwest errors, which may include URLs, headers or vendor text.
     async fn request(
         &self,
@@ -119,17 +143,14 @@ impl Client {
         max_bytes: usize,
     ) -> Result<Value> {
         ensure!(!key.trim().is_empty(), "missing provider credential");
-        let _slot = self
-            .slots
-            .try_acquire()
-            .map_err(|_| anyhow!("provider busy"))?;
+        let _slot = self.slots.try_acquire().map_err(|_| retry::temporary())?;
         let start = Instant::now();
-        let result = receive(
-            request.bearer_auth(key).send(),
-            max_bytes,
-            Duration::from_secs(12),
-        )
-        .await;
+        let req = request.bearer_auth(key);
+        let result = if operation == "openrouter.chat" {
+            receive(req.send(), max_bytes, Duration::from_secs(12)).await
+        } else {
+            retry::read(operation, req, max_bytes).await
+        };
         tracing::info!(
             operation,
             elapsed_ms = start.elapsed().as_millis() as u64,
@@ -147,27 +168,48 @@ async fn receive(
     deadline: Duration,
 ) -> Result<Value> {
     tokio::time::timeout(deadline, async {
-        let response = pending
-            .await
-            .map_err(|_| anyhow!("provider request failed"))?;
+        let response = pending.await.map_err(|e| {
+            if e.is_timeout() || e.is_connect() || e.is_request() {
+                retry::temporary()
+            } else {
+                anyhow!("provider request failed")
+            }
+        })?;
         read_json(response, limit).await
     })
     .await
-    .map_err(|_| anyhow!("provider timeout"))?
+    .map_err(|_| retry::temporary().context("provider timeout"))?
 }
 
 async fn read_json(mut response: Response, limit: usize) -> Result<Value> {
-    ensure!(response.status().is_success(), "provider rejected request");
+    let status = response.status();
+    let delay = retry::after(&response);
+    if retry::status(status.as_u16().into()) {
+        return Err(retry::Temporary(delay).into());
+    }
+    // Linear also reports rate limits as a GraphQL error with HTTP 400.
+    let linear_400 = status.as_u16() == 400 && response.url().host_str() == Some("api.linear.app");
+    ensure!(
+        status.is_success() || linear_400,
+        "provider rejected request"
+    );
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| anyhow!("provider body unavailable"))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|_| retry::temporary())? {
         ensure!(chunk.len() <= limit - body.len(), "provider body too large");
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| anyhow!("invalid provider response"))
+    let data = serde_json::from_slice(&body).map_err(|e| {
+        if e.is_eof() {
+            retry::temporary()
+        } else {
+            anyhow!("invalid provider response")
+        }
+    })?;
+    if retry::graphql_error(&data) && response.url().host_str() == Some("api.linear.app") {
+        return Err(retry::Temporary(delay).into());
+    }
+    ensure!(!linear_400, "provider rejected request");
+    Ok(data)
 }
 
 #[cfg(test)]

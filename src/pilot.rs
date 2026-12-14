@@ -1335,3 +1335,82 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
     assert_eq!(p.slack.acknowledgements.lock().unwrap().len(), 3);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let start = p
+        .post(
+            "/api/github/authorize",
+            json!({"revision":workspace(&p.app).await?.revision,"owner":"acme"}),
+        )
+        .await?;
+    let url = url::Url::parse(start["url"].as_str().unwrap())?;
+    assert_eq!(url.origin().ascii_serialization(), "https://github.com");
+    let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(params["code_challenge_method"], "S256");
+    assert!(!url.as_str().contains("test-secret"));
+    let path = format!("/auth/github/callback?code=good&state={}", params["state"]);
+    let callback = |cookie: &header::HeaderValue| {
+        web::router(p.app.clone()).oneshot(
+            Request::get(&path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let (other, _) = auth::fixture_session(&p.app, "U1").await?;
+    assert_eq!(
+        callback(&other.parse()?).await?.headers()[header::LOCATION],
+        "/?github=failed"
+    );
+    let cookie = &p.headers[header::COOKIE];
+    assert_eq!(
+        callback(cookie).await?.headers()[header::LOCATION],
+        "/?github=connected"
+    );
+    assert_eq!(
+        callback(cookie).await?.headers()[header::LOCATION],
+        "/?github=failed"
+    );
+    assert_eq!(*p.providers.grants.lock().unwrap(), ["github"]);
+    let w = workspace(&p.app).await?;
+    assert_eq!(w.github_owner, "acme");
+    assert!(
+        settings::run_secret(&p.app, "github", w.scope_revision)
+            .await
+            .is_err()
+    );
+    settings::check(&p.app).await?;
+    p.ask(1, "U2", "What is connected?").await?;
+    assert!(
+        !p.providers.prompts.lock().unwrap()[0]["tools"]
+            .to_string()
+            .contains("github_list_repositories")
+    );
+    p.share("github").await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(batch(&[("github_list_repositories", json!({}))]));
+    p.ask(2, "U2", "Which repositories can you see?").await?;
+    assert!(
+        p.providers
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, commit)| name == "github" && !commit)
+    );
+    let data = serde_json::to_string(&*p.providers.prompts.lock().unwrap())?;
+    assert!(data.contains("github_read_file") && !data.contains("Bearer original"));
+    p.post(
+        "/api/settings/disconnect",
+        json!({"provider":"github","revision":workspace(&p.app).await?.revision}),
+    )
+    .await?;
+    assert!(settings::secret(&p.app, "github").await.is_err());
+    Ok(())
+}

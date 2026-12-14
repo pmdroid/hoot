@@ -33,8 +33,10 @@ pub(crate) async fn query(
         .map_err(|_| Failure::Revoked)?;
     let request = match provider {
         "sentry" => policy::Request::job(job, Operation::SentryRead),
-        "datadog" | "linear" => {
-            let (id, op) = if provider == "datadog" {
+        "datadog" | "linear" | "github" => {
+            let (id, op) = if provider == "github" {
+                (&w.github_owner, Operation::GithubRead)
+            } else if provider == "datadog" {
                 (&w.datadog_site, Operation::DatadogRead)
             } else {
                 (
@@ -237,7 +239,7 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
                 app.providers
                     .chat(&key, &request)
                     .await
-                    .map_err(|_| Failure::Model)
+                    .map_err(Failure::model_error)
             }
         },
         move |minutes| {
@@ -295,6 +297,9 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
         Err(Failure::App(provider)) => Ok(format!(
             "I couldn't verify the {provider} result in this channel's approved scope."
         )),
+        Err(Failure::Temporary(_)) => {
+            Ok("The model is temporarily unavailable. Please try again in a moment.".into())
+        }
         Err(Failure::Model) => Ok(NO_MODEL.into()),
         Err(Failure::Unavailable) => Ok(NO_DATA.into()),
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),

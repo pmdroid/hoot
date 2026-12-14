@@ -9,15 +9,29 @@ import type { Page, Settings, LoginSession } from "./types";
 type Destination = { page: Page; message?: string; failedLogin: boolean };
 type State = { session: LoginSession; settings?: Settings } | { error: unknown };
 function App() {
+  const github = new URLSearchParams(location.search).get("github");
   const linear = new URLSearchParams(location.search).get("linear");
   const [destination, setDestination] = useState<Destination>(() => ({
-    page: linear === "connected" ? "apps" : linear === "failed" ? "linear" : "home",
+    page:
+      github === "connected"
+        ? "apps"
+        : github === "failed"
+          ? "github"
+          : linear === "connected"
+            ? "apps"
+            : linear === "failed"
+              ? "linear"
+              : "home",
     message:
-      linear === "connected"
-        ? "Linear app connected. Review channel access in Apps."
-        : linear === "failed"
-          ? "Linear authorization failed. Check workspace access and try again."
-          : undefined,
+      github === "connected"
+        ? "GitHub connected. Review channel access in Apps."
+        : github === "failed"
+          ? "GitHub authorization failed. Check the app installation, owner and token expiration settings."
+          : linear === "connected"
+            ? "Linear app connected. Review channel access in Apps."
+            : linear === "failed"
+              ? "Linear authorization failed. Check workspace access and try again."
+              : undefined,
     failedLogin: new URLSearchParams(location.search).get("auth") === "denied",
   }));
   const [status, setStatus] = useState<State>();
@@ -26,7 +40,7 @@ function App() {
   const { message, page, failedLogin } = destination;
 
   useEffect(() => {
-    if (failedLogin || linear) history.replaceState(null, "", "/");
+    if (failedLogin || linear || github) history.replaceState(null, "", "/");
     const { signal } = controller;
     const request = client(signal);
     async function load() {

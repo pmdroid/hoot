@@ -113,7 +113,7 @@ export function Activation() {
 
   const manual = !channels.length || !choice;
   const pending = active ? (settings.pending_sources ?? []) : [];
-  const hasSource = sentry || settings.linear || settings.datadog;
+  const hasSource = settings.github || sentry || settings.linear || settings.datadog;
   const ready = hasSource && openrouter;
   return (
     <div className="grid">
@@ -220,6 +220,12 @@ export function Activation() {
           </button>
         )}
         <ConnectionSummary provider="openrouter" value={openrouter?.model} />
+        {settings.github && !pending.includes("github") && (
+          <ConnectionSummary provider="github" value={settings.github} />
+        )}
+        {settings.github && !openrouter?.tools && (
+          <small>Choose a tool-capable OpenRouter model for GitHub questions.</small>
+        )}
         {settings.linear && !pending.includes("linear") && (
           <ConnectionSummary provider="linear" value={settings.linear} />
         )}
@@ -237,9 +243,11 @@ export function Activation() {
             <small>
               {provider === "sentry" && sentry
                 ? sourceName(sentry)
-                : provider === "linear"
-                  ? settings.linear
-                  : settings.datadog}
+                : provider === "github"
+                  ? settings.github
+                  : provider === "linear"
+                    ? settings.linear
+                    : settings.datadog}
             </small>
             {provider === "linear" && settings.linear_writes && (
               <strong>Participants can confirm Linear changes.</strong>

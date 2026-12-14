@@ -18,6 +18,7 @@ pub struct Workspace {
     pub linear_oauth: bool,
     pub linear_writes: bool,
     pub reply_mode: String,
+    pub github_owner: String,
     pub datadog_site: String,
     pub pending_sources: Vec<String>,
 }
@@ -33,6 +34,7 @@ impl Workspace {
                     self.project_id.clear();
                     self.environment.clear();
                 }
+                "github" => self.github_owner.clear(),
                 "linear" => {
                     self.linear_scope.clear();
                     self.linear_writes = false;
@@ -170,6 +172,7 @@ pub trait Providers: Send + Sync {
     async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
     async fn verify_sentry(&self, key: &str, source: &Source) -> anyhow::Result<String>; // return verified project_id
     async fn issues(&self, key: &str, source: &Source, minutes: u32) -> anyhow::Result<Evidence>;
+    async fn github_token(&self, form: &[(&str, &str)]) -> anyhow::Result<serde_json::Value>;
     async fn linear_token(&self, form: &[(&str, &str)]) -> anyhow::Result<serde_json::Value>;
     async fn verify_datadog(&self, key: &str, site: &str) -> anyhow::Result<()>;
     async fn read_external(

@@ -31,6 +31,7 @@ const guides = {
   openrouter: "OpenRouter",
   sentry: "Sentry",
   linear: "Linear",
+  github: "GitHub",
   datadog: "Datadog",
 };
 for (const [slug, title] of Object.entries(guides)) {

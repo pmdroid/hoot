@@ -16,6 +16,7 @@ pub enum Operation {
     Upload,
     Configure,
     DatadogRead,
+    GithubRead,
     ModelInput,
     Deliver,
 }
@@ -69,9 +70,14 @@ impl AccessPolicy for TeamPolicy {
             Some("audience")
         } else if matches!(
             r.operation,
-            Operation::LinearRead | Operation::LinearWrite | Operation::DatadogRead
+            Operation::LinearRead
+                | Operation::LinearWrite
+                | Operation::DatadogRead
+                | Operation::GithubRead
         ) {
-            let (name, id) = if r.operation != Operation::DatadogRead {
+            let (name, id) = if r.operation == Operation::GithubRead {
+                ("github", &w.github_owner)
+            } else if r.operation != Operation::DatadogRead {
                 ("linear", &w.linear_scope)
             } else {
                 ("datadog", &w.datadog_site)
@@ -84,7 +90,9 @@ impl AccessPolicy for TeamPolicy {
         } else if w.project_id.is_empty() {
             (r.operation == Operation::SentryRead
                 || !r.project_id.is_empty()
-                || (w.linear_scope.is_empty() && w.datadog_site.is_empty()))
+                || (w.linear_scope.is_empty()
+                    && w.datadog_site.is_empty()
+                    && w.github_owner.is_empty()))
             .then_some("target")
         } else if r.connection != "sentry"
             || r.org != w.org

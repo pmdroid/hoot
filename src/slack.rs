@@ -83,6 +83,12 @@ async fn request(builder: RequestBuilder) -> Result<(StatusCode, Value)> {
     Ok((status, value))
 }
 
+async fn lookup(builder: RequestBuilder) -> Result<Value> {
+    let data = crate::providers::retry::read("slack", builder, MAX_RESPONSE).await?;
+    ensure!(data["ok"] == true, "Slack verification failed");
+    Ok(data)
+}
+
 async fn read(builder: RequestBuilder) -> Result<Value> {
     let (status, value) = request(builder).await?;
     ensure!(
@@ -325,7 +331,7 @@ impl Client {
             if !cursor.is_empty() {
                 req = req.query(&[("cursor", cursor.as_str())]);
             }
-            let page = tokio::time::timeout_at(deadline, read(req)).await??;
+            let page = tokio::time::timeout_at(deadline, lookup(req)).await??;
             if visit(&page)? {
                 return Ok(());
             }
@@ -344,7 +350,7 @@ impl Client {
 #[async_trait::async_trait]
 impl Slack for Client {
     async fn recent(&self, channel: &str, query: &str) -> Result<Value> {
-        let data = read(
+        let data = lookup(
             self.get("conversations.history")
                 .query(&[("channel", channel), ("limit", "100")]),
         )
@@ -414,7 +420,7 @@ impl Slack for Client {
         Ok(())
     }
     async fn verify(&self) -> Result<()> {
-        let data = read(
+        let data = lookup(
             self.http
                 .post(format!("{}/auth.test", self.api()))
                 .bearer_auth(&self.config.bot_token),
@@ -429,7 +435,7 @@ impl Slack for Client {
         );
         // auth.test identifies the workspace and bot user. bots.info binds
         // that bot to the configured app, which also owns the event stream.
-        let info = read(self.get("bots.info").query(&[("bot", id)])).await?;
+        let info = lookup(self.get("bots.info").query(&[("bot", id)])).await?;
         ensure!(
             installed_bot(
                 &info["bot"],
@@ -449,13 +455,13 @@ impl Slack for Client {
 
     async fn member(&self, id: &str) -> Result<Member> {
         ensure!(valid_id(id, "UW"), "Invalid Slack user");
-        let data = read(self.get("users.info").query(&[("user", id)])).await?;
+        let data = lookup(self.get("users.info").query(&[("user", id)])).await?;
         parse_member(&data["user"], &self.config.team_id, id)
     }
 
     async fn channel(&self, id: &str, actor: Option<&str>) -> Result<Channel> {
         ensure!(valid_id(id, "C"), "Invalid Slack channel");
-        let data = read(self.get("conversations.info").query(&[("channel", id)])).await?;
+        let data = lookup(self.get("conversations.info").query(&[("channel", id)])).await?;
         let channel = parse_channel(&data["channel"], &self.config.team_id)
             .filter(|c| c.id == id)
             .ok_or_else(|| anyhow!("Ineligible Slack channel"))?;

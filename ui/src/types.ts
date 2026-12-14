@@ -1,4 +1,4 @@
-export type Provider = "openrouter" | "sentry" | "linear" | "datadog";
+export type Provider = "openrouter" | "sentry" | "github" | "linear" | "datadog";
 export type Page = "home" | "apps" | "admins" | "activation" | Provider;
 export type Member = { actor: string; name: string; role?: string };
 export type Session = Member & {
@@ -16,6 +16,8 @@ export type Settings = {
   active: boolean;
   revision: number;
   channel: string | null;
+  github?: string | null;
+  github_oauth_available?: boolean;
   linear_oauth_available?: boolean;
   linear_oauth?: boolean;
   linear_writes?: boolean;

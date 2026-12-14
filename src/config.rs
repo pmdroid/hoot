@@ -13,6 +13,7 @@ pub struct Config {
     pub bot_token: String,
     pub client_id: String,
     pub linear_client: Option<(String, String)>,
+    pub github_client: Option<(String, String)>,
     pub client_secret: String,
     pub public_url: String,
     pub key_id: String,
@@ -81,6 +82,16 @@ impl Config {
                 _ => Some((
                     required("LINEAR_CLIENT_ID")?,
                     required("LINEAR_CLIENT_SECRET")?,
+                )),
+            },
+            github_client: match (
+                env::var_os("GITHUB_CLIENT_ID"),
+                env::var_os("GITHUB_CLIENT_SECRET"),
+            ) {
+                (None, None) => None,
+                _ => Some((
+                    required("GITHUB_CLIENT_ID")?,
+                    required("GITHUB_CLIENT_SECRET")?,
                 )),
             },
             client_secret: required("SLACK_OIDC_CLIENT_SECRET")?,

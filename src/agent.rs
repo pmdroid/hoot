@@ -54,9 +54,18 @@ pub(crate) enum Failure {
     Unavailable,
     Missing(&'static str),
     App(&'static str),
+    Temporary(crate::providers::retry::Temporary),
     Model,
 }
 
+impl Failure {
+    pub fn model_error(e: anyhow::Error) -> Self {
+        e.downcast_ref::<crate::providers::retry::Temporary>()
+            .copied()
+            .map(Self::Temporary)
+            .unwrap_or(Self::Model)
+    }
+}
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Investigation stopped")
@@ -125,7 +134,7 @@ where
         question.push_str(&data);
     }
     let tools = input.tools && input.explicit.is_none() && notes.lock().unwrap().links.is_empty();
-    let mut builder = openrouter::builder(input.model, complete, failure.clone())?;
+    let mut builder = openrouter::builder(input.model, tools, complete, failure.clone())?;
 
     if tools {
         if has_sentry {

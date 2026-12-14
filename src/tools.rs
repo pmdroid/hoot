@@ -10,6 +10,21 @@ macro_rules! args {
     }
 }
 args!(Empty {});
+args!(GhRepos {page:Option<u32>});
+args!(GhSearch {
+    repo: String,
+    query: String
+});
+args!(GhFile {repo:String,path:String,start_line:Option<u32>,git_ref:Option<String>});
+args!(GhNumber {
+    repo: String,
+    number: u32
+});
+args!(GhList {repo:String,state:Option<String>});
+args!(GhChecks {
+    repo: String,
+    git_ref: String
+});
 args!(Mode { mode: String });
 args!(Manage {
     provider: String,
@@ -58,6 +73,15 @@ args!(Period { minutes: u32 });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {
+    Repos(GhRepos),
+    Code(GhSearch),
+    ReadFile(GhFile),
+    Pulls(GhList),
+    Pull(GhNumber),
+    PullFiles(GhNumber),
+    Checks(GhChecks),
+    GhIssues(GhList),
+    GhIssue(GhNumber),
     SlackSearch(Search),
     SlackHistory(Empty),
     Behavior(Mode),
@@ -99,6 +123,15 @@ fn words(s: &str) -> bool {
 impl Action {
     pub fn provider(&self) -> &'static str {
         match self {
+            Self::Repos(_)
+            | Self::Code(_)
+            | Self::ReadFile(_)
+            | Self::Pulls(_)
+            | Self::Pull(_)
+            | Self::PullFiles(_)
+            | Self::Checks(_)
+            | Self::GhIssues(_)
+            | Self::GhIssue(_) => "github",
             Self::Monitors(_) | Self::Logs(_) | Self::Metrics(_) | Self::Traces(_) => "datadog",
             Self::Details(_) | Self::Stack(_) | Self::Events(_) | Self::Releases(_) => "sentry",
             Self::SlackSearch(_)
@@ -129,6 +162,31 @@ impl Action {
         let key = |s: &str| crate::providers::linear::issue_key(s).is_ok();
         let id = |s: &str| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s);
         match self {
+            Self::Repos(a) => (1..=10).contains(&a.page.unwrap_or(1)),
+            Self::Pulls(a) | Self::GhIssues(a) => {
+                crate::providers::github::repo(&a.repo)
+                    && matches!(a.state.as_deref(), None | Some("open" | "closed" | "all"))
+            }
+            Self::Pull(a) | Self::PullFiles(a) | Self::GhIssue(a) => {
+                crate::providers::github::repo(&a.repo) && a.number > 0
+            }
+            Self::Code(a) => {
+                crate::providers::github::repo(&a.repo)
+                    && words(&a.query)
+                    && !a.query.trim().is_empty()
+            }
+            Self::ReadFile(a) => {
+                crate::providers::github::repo(&a.repo)
+                    && crate::providers::github::path(&a.path)
+                    && a.git_ref
+                        .as_deref()
+                        .is_none_or(crate::providers::github::git_ref)
+                    && a.start_line.unwrap_or(1) > 0
+            }
+            Self::Checks(a) => {
+                crate::providers::github::repo(&a.repo)
+                    && crate::providers::github::git_ref(&a.git_ref)
+            }
             Self::Create(a) => {
                 a.team.as_ref().is_none_or(|team| key(&format!("{team}-1")))
                     && a.project.as_deref().is_none_or(|p| text(p, 256))
@@ -148,7 +206,7 @@ impl Action {
             Self::Manage(m) => {
                 matches!(
                     m.provider.as_str(),
-                    "sentry" | "datadog" | "linear" | "openrouter"
+                    "sentry" | "datadog" | "linear" | "github" | "openrouter"
                 ) && (matches!(m.operation.as_str(), "test" | "setup")
                     || (m.operation == "disconnect" && m.provider != "openrouter"))
             }

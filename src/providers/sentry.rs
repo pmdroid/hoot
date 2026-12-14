@@ -296,7 +296,8 @@ pub(super) async fn query(
         url.query_pairs_mut()
             .append_pair("environment", &w.environment);
     }
-    let data = super::apps::send(client.http.get(url).bearer_auth(key)).await?;
+    let data =
+        super::retry::read("sentry", client.http.get(url).bearer_auth(key), 256 * 1024).await?;
     let projected = match action {
         Details(d) => {
             ensure!(
