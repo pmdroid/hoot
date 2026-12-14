@@ -10,6 +10,8 @@ use uuid::Uuid;
 use crate::{Channel, Config, Delivery, Job, Member, Slack, Source, providers::sentry_url};
 
 mod socket;
+#[cfg(test)]
+pub(crate) use socket::commit;
 pub use socket::run;
 
 #[cfg(test)]
@@ -234,6 +236,26 @@ fn reply(
     }))
 }
 
+// Buttons come only from persisted proposals. Model output cannot create controls.
+fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
+    let label = match &proposal["action"] {
+        a if a.get("Create").is_some() => "Create issue",
+        a if a.get("Comment").is_some() => "Post comment",
+        a if a.get("Status").is_some() => "Update status",
+        a if a.get("Follow").is_some() => "Follow issue",
+        a if a.get("Upload").is_some() => "Upload file",
+        a if a.get("Manage").is_some() => "Disconnect",
+        _ => "Approve",
+    };
+    body["blocks"].as_array_mut().expect("reply blocks").push(json!({
+        "type":"actions","block_id":format!("proposal:{id}"),
+        "elements":[
+            {"type":"button","action_id":"hoot_confirm","value":id,"style":"primary","text":{"type":"plain_text","text":label}},
+            {"type":"button","action_id":"hoot_cancel","value":id,"text":{"type":"plain_text","text":"Cancel"}}
+        ]
+    }));
+}
+
 fn delivery(status: StatusCode, data: &Value, channel: &str) -> Delivery {
     if status == StatusCode::TOO_MANY_REQUESTS {
         return Delivery::Retry;
@@ -273,6 +295,21 @@ impl Client {
         self.http
             .get(format!("{}/{method}", self.api()))
             .bearer_auth(&self.config.bot_token)
+    }
+
+    async fn add_owl(&self, channel: &str, ts: &str) -> Result<()> {
+        let req = self
+            .http
+            .post(format!("{}/reactions.add", self.api()))
+            .bearer_auth(&self.config.bot_token)
+            .json(&json!({"channel":channel,"timestamp":ts,"name":"owl"}));
+        let (status, data) = request(req).await?;
+        // Slack deduplicates a bot's reaction if we recover a read lease.
+        ensure!(
+            status.is_success() && (data["ok"] == true || data["error"] == "already_reacted"),
+            "Slack reaction unavailable"
+        );
+        Ok(())
     }
 
     async fn pages(
@@ -464,6 +501,16 @@ impl Slack for Client {
         Ok(result)
     }
 
+    async fn acknowledge(&self, job: &Job) -> Result<()> {
+        ensure!(
+            job.team_id == self.config.team_id
+                && job.generation == self.config.generation
+                && job.watch_parent.is_none(),
+            "invalid reaction target"
+        );
+        self.add_owl(&job.channel, &job.ts).await
+    }
+
     async fn working(&self, job: &Job, busy: bool) -> Result<()> {
         ensure!(
             job.team_id == self.config.team_id && job.generation == self.config.generation,
@@ -492,9 +539,13 @@ impl Slack for Client {
             project_id: job.project_id.clone(),
             environment: job.environment.clone(),
         };
-        let Some(body) = reply(job.id, &job.actor, &job.channel, &job.root, text, &source) else {
+        let Some(mut body) = reply(job.id, &job.actor, &job.channel, &job.root, text, &source)
+        else {
             return Delivery::Rejected;
         };
+        if let Some(proposal) = &job.proposal {
+            add_controls(&mut body, job.id, proposal);
+        }
         let req = self
             .http
             .post(format!("{}/chat.postMessage", self.api()))

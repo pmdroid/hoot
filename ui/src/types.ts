@@ -12,6 +12,7 @@ export type Session = Member & {
 export type LoginSession = Session | { role: "anonymous"; team_id: string };
 export type Source = { org: string; project: string; environment: string };
 export type Settings = {
+  pending_sources?: Provider[];
   active: boolean;
   revision: number;
   channel: string | null;

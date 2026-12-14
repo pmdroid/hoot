@@ -307,9 +307,39 @@ async fn read_turn(app: &App, job: &Job) -> Result<String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     tokio::time::timeout_at(
         deadline,
-        authorized(app, job, &[Operation::History, Operation::Discover]),
+        authorized(
+            app,
+            job,
+            if job.watch_parent.is_some() {
+                &[Operation::History, Operation::Discover]
+            } else {
+                &[Operation::History, Operation::Discover, Operation::Deliver]
+            },
+        ),
     )
     .await??;
+    // Acknowledge the individual human message in parallel with the investigation.
+    // The thread status delay must not include time spent waiting for reactions.add.
+    let acknowledge = async {
+        if job.watch_parent.is_none()
+            && !job.ts.starts_with("button:")
+            && !matches!(
+                timeout(Duration::from_secs(2), app.slack.acknowledge(job)).await,
+                Ok(Ok(()))
+            )
+        {
+            tracing::warn!(run=%job.id,"Slack owl reaction unavailable. Check reactions:write");
+        }
+    };
+    let (_, answer) = tokio::join!(acknowledge, investigate_with_status(app, job, deadline));
+    answer
+}
+
+async fn investigate_with_status(
+    app: &App,
+    job: &Job,
+    deadline: tokio::time::Instant,
+) -> Result<String> {
     let work = tokio::time::timeout_at(deadline, investigate(app, job));
     tokio::pin!(work);
     if job.watch_parent.is_some() {

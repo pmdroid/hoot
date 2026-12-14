@@ -62,6 +62,7 @@ fn response(app: &App, w: &Workspace) -> Json<Value> {
     Json(json!({
         "revision": w.revision,
         "active": w.active,
+        "pending_sources":w.pending_sources,
         "channel": (!w.channel.is_empty()).then_some(&w.channel),
         "openrouter": (!w.model.is_empty()).then(|| json!({
             "model": w.model,
@@ -213,7 +214,7 @@ async fn stored_bundle(app: &App, provider: &str, scope: Option<i64>) -> anyhow:
         "SELECT c.revision, c.nonce, c.ciphertext, c.key_id
            FROM connection_credentials c JOIN workspace w USING (team_id)
           WHERE w.team_id = $1 AND w.generation = $2 AND c.provider = $3
-            AND ($4::bigint IS NULL OR (w.active AND w.scope_revision = $4))
+            AND ($4::bigint IS NULL OR (w.active AND w.scope_revision = $4 AND NOT (c.provider=ANY(w.pending_sources))))
             AND c.revision = CASE c.provider WHEN 'openrouter' THEN w.openrouter_key_revision
                                             WHEN 'sentry' THEN w.sentry_key_revision
                     WHEN 'linear' THEN w.linear_key_revision WHEN 'datadog' THEN w.datadog_key_revision END",
@@ -532,6 +533,18 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
     if session.id != candidate.session_id || Instant::now() >= candidate.expires {
         return Err(stale());
     }
+    let stage = w.active
+        && (w.pending_sources.iter().any(|p| p == provider)
+            || match provider {
+                "sentry" => w.project_id.is_empty(),
+                "linear" => w.linear_scope.is_empty(),
+                "datadog" => w.datadog_site.is_empty(),
+                _ => false,
+            });
+    let mut pending = w.pending_sources.clone();
+    if stage && !pending.iter().any(|p| p == provider) {
+        pending.push(provider.to_owned());
+    }
     let saved = match &candidate.selection {
         Selection::App(target)=>{
             sqlx::query_as::<_,Workspace>("UPDATE workspace SET
@@ -541,9 +554,9 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
             datadog_site=CASE WHEN $4='datadog' THEN $5 ELSE datadog_site END,
             linear_key_revision=CASE WHEN $4='linear' THEN revision+1 ELSE linear_key_revision END,
             datadog_key_revision=CASE WHEN $4='datadog' THEN revision+1 ELSE datadog_key_revision END,
-            revision=revision+1,active=false,scope_revision=scope_revision+1
+            revision=revision+1,active=$8, pending_sources=$9,scope_revision=scope_revision+(NOT $8)::int
             WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *")
-            .bind(&w.team_id).bind(w.generation).bind(w.revision).bind(provider).bind(target.id()).bind(linear_writes).bind(oauth).fetch_optional(&mut *tx).await?
+            .bind(&w.team_id).bind(w.generation).bind(w.revision).bind(provider).bind(target.id()).bind(linear_writes).bind(oauth).bind(stage).bind(&pending).fetch_optional(&mut *tx).await?
         }
         Selection::Model { id, tools } => {
             sqlx::query_as::<_, Workspace>(
@@ -567,7 +580,7 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
                 "UPDATE workspace
                 SET org=$4, project=$5, project_id=$6, environment=$7,
                     sentry_key_revision=revision+1, revision=revision+1,
-                    active=false, scope_revision=scope_revision+1
+                    active=$8, pending_sources=$9, scope_revision=scope_revision+(NOT $8)::int
               WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
             )
             .bind(&w.team_id)
@@ -576,7 +589,7 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
             .bind(&source.org)
             .bind(&source.project)
             .bind(&source.project_id)
-            .bind(&source.environment)
+            .bind(&source.environment).bind(stage).bind(&pending)
             .fetch_optional(&mut *tx)
             .await?
         }
@@ -640,15 +653,27 @@ async fn preview(
 #[serde(deny_unknown_fields)]
 struct Activation {
     revision: i64,
+    add_source: Option<Provider>,
     channel: String,
 }
 
 async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activation>) -> Response {
     let admin = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
-    let w = workspace(&app).await?;
-    if req.revision != w.revision || w.active {
+    let mut w = workspace(&app).await?;
+    let add = req.add_source.map(|p| p.name());
+    if req.revision != w.revision || w.active != add.is_some() {
         return Err(stale());
+    }
+    if let Some(name) = add {
+        if w.channel != req.channel || !w.pending_sources.iter().any(|p| p == name) {
+            return Err(stale());
+        }
+        w.pending_sources.retain(|p| p != name);
+        w = w.for_channel();
+    } else {
+        // The full activation screen reviews the complete list.
+        w.pending_sources.clear();
     }
     if w.model.is_empty()
         || (w.project_id.is_empty() && w.linear_scope.is_empty() && w.datadog_site.is_empty())
@@ -693,6 +718,9 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         connections.push(Selection::App(Target::Datadog(w.datadog_site)));
     }
     for connection in connections {
+        if add.is_some_and(|name| name != connection.provider().name()) {
+            continue;
+        }
         let key = Zeroizing::new(secret(&app, connection.provider().name()).await?);
         connection.retest(&app, &key).await?;
     }
@@ -701,18 +729,23 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &session).await?;
     let saved = sqlx::query_as::<_, Workspace>(
-        "UPDATE workspace SET active=true, channel=$4,
+        "UPDATE workspace SET active=true, channel=$4, pending_sources=$5,
              revision=revision+1, scope_revision=scope_revision+1
-         WHERE team_id=$1 AND generation=$2 AND revision=$3 AND NOT active RETURNING *",
+         WHERE team_id=$1 AND generation=$2 AND revision=$3 AND active=$6 RETURNING *",
     )
     .bind(&w.team_id)
     .bind(w.generation)
     .bind(w.revision)
     .bind(&req.channel)
+    .bind(&w.pending_sources)
+    .bind(w.active)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(stale)?;
-    audit(&mut tx, &w.team_id, &session.actor, "settings.activate").await?;
+    let action = add
+        .map(|p| format!("settings.share.{p}"))
+        .unwrap_or_else(|| "settings.activate".to_owned());
+    audit(&mut tx, &w.team_id, &session.actor, &action).await?;
     tx.commit().await?;
     Ok(response(&app, &saved))
 }
@@ -788,7 +821,9 @@ pub(crate) async fn remove_connection(
         datadog_site=CASE WHEN $4='datadog' THEN '' ELSE datadog_site END,
         linear_key_revision=CASE WHEN $4='linear' THEN 0 ELSE linear_key_revision END,
         datadog_key_revision=CASE WHEN $4='datadog' THEN 0 ELSE datadog_key_revision END,
-        active=false, scope_revision=scope_revision+1, revision=revision+1
+        active=active AND $4=ANY(pending_sources),
+        scope_revision=scope_revision+($4<>ALL(pending_sources))::int,
+        pending_sources=array_remove(pending_sources,$4), revision=revision+1
         WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
     )
     .bind(&app.config.team_id)

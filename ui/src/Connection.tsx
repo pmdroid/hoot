@@ -20,6 +20,8 @@ function ConnectionForm({ provider }: Props) {
   const [site, setSite] = useState(settings.datadog || "datadoghq.com");
   const target = dd ? site : "All accessible projects";
   const saved = settings[provider];
+  const unshared = settings.pending_sources?.includes(provider);
+  const staging = !ai && (!saved || unshared);
   const canAuthorize = provider === "linear" && settings.linear_oauth_available;
   const [oauth, setOauth] = useState(!!canAuthorize && (!saved || !!settings.linear_oauth));
   const [writes, setWrites] = useState(!!settings.linear_writes);
@@ -166,7 +168,9 @@ function ConnectionForm({ provider }: Props) {
       !window.confirm(
         "Disconnect " +
           heading +
-          " and delete its saved credential? Hoot will pause until you activate it again.",
+          (unshared
+            ? " and delete its saved credential?"
+            : " and delete its saved credential? Hoot will pause until you activate it again."),
       )
     )
       return;
@@ -174,7 +178,15 @@ function ConnectionForm({ provider }: Props) {
       const updated = await write(() =>
         request<Settings>("settings/disconnect", { provider, revision: settings.revision }),
       );
-      if (!signal.aborted) navigate("apps", heading + " disconnected. Hoot is paused.", updated);
+      if (!signal.aborted)
+        navigate(
+          "apps",
+          heading +
+            (updated.active
+              ? " disconnected. Your channel is still active."
+              : " disconnected. Hoot is paused."),
+          updated,
+        );
     } catch (failure) {
       if (!signal.aborted) setError(failure);
     }
@@ -272,7 +284,7 @@ function ConnectionForm({ provider }: Props) {
                   <>
                     <small>
                       Authorize the shared Linear app for all projects and teams it can access.
-                      Successful authorization saves the connection and pauses Hoot for review.
+                      Review access in Apps after authorization.
                     </small>
                     <label>
                       <input
@@ -370,7 +382,9 @@ function ConnectionForm({ provider }: Props) {
             <small>
               {ai
                 ? "A model change applies to new questions. Replacing the API key pauses Hoot until you activate it again."
-                : "Saving a token or source pauses Hoot until you review the channel and activate it again."}
+                : staging
+                  ? "Your channel stays active. After saving, choose whether to share this source in Apps."
+                  : "Saving a token or source pauses Hoot until you review the channel and activate it again."}
             </small>
           )}
           {validation && (

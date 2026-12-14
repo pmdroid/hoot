@@ -24,6 +24,7 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
     .fetch_optional(&mut *tx)
     .await?;
     let Some(ws) = ws else { return Ok(false) };
+    let ws = ws.for_channel();
 
     if !event.mention
         && (ws.reply_mode == "mentions" || (event.root == event.ts && ws.reply_mode != "all"))
@@ -134,6 +135,8 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
             ORDER BY r.ready_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
          )
          UPDATE queue_runs r SET token=$3, lease_until=clock_timestamp() + interval '2 minutes',
+             proposal=CASE WHEN r.stage='read' THEN NULL ELSE r.proposal END,
+             proposal_until=CASE WHEN r.stage='read' THEN NULL ELSE r.proposal_until END,
              attempts=r.attempts+1
          FROM candidate WHERE r.id=candidate.id RETURNING r.*",
     )
@@ -184,7 +187,7 @@ async fn admit_speaker(app: &App, job: &Job) -> Result<bool> {
 /// Recheck the attempt as well as the data scope before a worker uses the
 /// current settings. A lease can expire while an earlier call is in flight.
 pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as::<_, Workspace>(
         "SELECT w.* FROM workspace w
          JOIN queue_runs r USING (team_id, generation, channel, scope_revision)
          WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3 AND r.token=$4
@@ -195,7 +198,8 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
     .bind(job.id)
     .bind(job.token)
     .fetch_one(&app.db)
-    .await?)
+    .await?
+    .for_channel())
 }
 
 /// A late answer to an earlier question is still invisible at an earlier
@@ -521,6 +525,8 @@ mod tests {
             .xor(b)
             .expect("exactly one worker should acquire this lease");
         let id = stale.id;
+        // A crash after staging must not attach stale controls to a different answer.
+        sqlx::query("UPDATE queue_runs SET proposal='{}',proposal_until=now()+interval '10 minutes' WHERE id=$1").bind(id).execute(&app.db).await?;
         assert_eq!(live_workspace(&app, &stale).await?.model, "google/flash");
         make_due(&app, id).await?;
         assert!(live_workspace(&app, &stale).await.is_err());
@@ -529,6 +535,7 @@ mod tests {
             .execute(&app.db)
             .await?;
         let current = next(&app, Stage::Read).await?;
+        assert!(current.proposal.is_none());
         assert_eq!(current.id, id);
         assert_ne!(current.token, stale.token);
         assert_eq!(current.model, "google/flash");

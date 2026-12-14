@@ -132,6 +132,20 @@ export function Apps() {
             </div>
             <h2>{names[item.id]}</h2>
             <p>{item.detail}</p>
+            {settings.active &&
+              item.id !== "slack" &&
+              settings.pending_sources?.includes(item.id) && (
+                <>
+                  <small>Connected · Not shared with your channel</small>
+                  <button
+                    className="button primary"
+                    disabled={busy}
+                    onClick={() => navigate("activation")}
+                  >
+                    Review channel access
+                  </button>
+                </>
+              )}
             <Guide provider={item.id} />
             <button className="button" disabled={busy} onClick={() => navigate(item.page)}>
               {item.id === "slack" ? "Choose channel" : item.done ? "Manage" : "Connect"}

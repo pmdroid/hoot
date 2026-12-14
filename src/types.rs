@@ -19,6 +19,31 @@ pub struct Workspace {
     pub linear_writes: bool,
     pub reply_mode: String,
     pub datadog_site: String,
+    pub pending_sources: Vec<String>,
+}
+
+impl Workspace {
+    // Worker snapshots must never advertise a saved but unapproved connection.
+    pub(crate) fn for_channel(mut self) -> Self {
+        for provider in &self.pending_sources {
+            match provider.as_str() {
+                "sentry" => {
+                    self.org.clear();
+                    self.project.clear();
+                    self.project_id.clear();
+                    self.environment.clear();
+                }
+                "linear" => {
+                    self.linear_scope.clear();
+                    self.linear_writes = false;
+                    self.linear_oauth = false;
+                }
+                "datadog" => self.datadog_site.clear(),
+                _ => unreachable!("constrained source"),
+            }
+        }
+        self
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Member {
@@ -61,6 +86,7 @@ pub enum Stage {
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
     pub watch_parent: Option<uuid::Uuid>,
+    pub proposal: Option<serde_json::Value>,
     pub id: uuid::Uuid,
     pub token: uuid::Uuid,
     pub team_id: String,
@@ -125,6 +151,7 @@ pub trait Slack: Send + Sync {
     async fn member(&self, id: &str) -> anyhow::Result<Member>;
     async fn channel(&self, id: &str, actor: Option<&str>) -> anyhow::Result<Channel>; // verify actor channel membership too if Some
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
+    async fn acknowledge(&self, job: &Job) -> anyhow::Result<()>;
     async fn working(&self, job: &Job, busy: bool) -> anyhow::Result<()>;
     async fn post(&self, job: &Job, text: &str) -> Delivery;
     async fn reconcile(&self, job: &Job) -> anyhow::Result<Option<String>>; // Some(reply_ts) or leave uncertain

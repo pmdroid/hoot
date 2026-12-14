@@ -2,6 +2,10 @@
 
 Hoot discovers teams and projects directly from Linear each time you ask. Everyone eligible in the activated Slack channel shares the access of the connected app or service account. Choose an identity whose data is safe to share with that audience and the selected OpenRouter route.
 
+## Add to a live channel
+
+Connecting a new source leaves Hoot active. The new connection stays private until an admin selects **Apps → Review channel access** and adds it to the current channel. This starts fresh thread context and expires previous proposals and queued replies. Replacing a shared credential still pauses Hoot. Full activation after a pause shares all sources on the review screen.
+
 ## Connect a Linear app with OAuth
 
 Slack authenticates Hoot dashboard admins. One admin authorizes the shared Linear app for the workspace. Hoot requests the [app actor](https://linear.app/developers/oauth-2-0-authentication) so actions appear under the Linear app identity. Teammates do not need individual Linear tokens.
@@ -9,14 +13,14 @@ Slack authenticates Hoot dashboard admins. One admin authorizes the shared Linea
 1. In Linear, open **Settings → API** and create an OAuth application for Hoot. Register the exact HTTPS callback on the Hoot origin, for example `https://hoot.example.com/auth/linear/callback`. Limit app access to the intended teams.
 2. Set `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` in the Hoot runtime environment. Restart Hoot after changing these values. Keep the client secret out of Slack and the browser.
 3. In **Apps → Linear → Connect**, choose **Linear app · OAuth**. Leave confirmed changes unchecked for read-only access. Checking the option requests `read,write` for the shared app.
-4. Select **Connect with Linear**. Approve in the correct workspace within ten minutes in the same browser. Hoot checks workspace, project list and team list access, stores the access and refresh tokens encrypted in PostgreSQL and pauses replies. Review **Activation** and reactivate.
+4. Select **Connect with Linear**. Approve in the correct workspace within ten minutes in the same browser. Hoot checks workspace, project list and team list access, stores the access and refresh tokens encrypted in PostgreSQL and saves the connection.
 5. With a tool-capable model, try `@Hoot how is ENG-42 going?` with a real issue key. If access is revoked, use **Manage → Reconnect with Linear**. Hoot rotates the refresh token automatically before access expires. Disconnecting erases the local credentials. Revoke the app in Linear when retiring it.
 
 ## Connect using API keys
 
 1. Create a dedicated account in the Linear workspace. Limit it to the relevant teams. Under **Settings → Security & access** create a [personal API key](https://linear.app/developers/graphql) for that account with read access only. Workspace admins may need to enable API keys.
 2. In **Apps → Linear → Connect**, choose **API keys** if prompted. Paste the read key without a Bearer prefix. No project ID is required.
-3. **Test connection** verifies workspace and discovery access. **Save connection** retests, encrypts the key and pauses Hoot.
+3. **Test connection** verifies workspace and discovery access. **Save connection** retests and encrypts the key.
 4. Select an [OpenRouter model](openrouter.md). Review the audience under **Activation** and activate the channel.
 
 If a lookup fails, check the account’s current workspace and team access. To rotate a key, select **Manage → Replace**, test, save and reactivate before revoking the old key.
@@ -35,7 +39,7 @@ To draft a team issue without a project, try `@Hoot create an issue for team PAS
 
 For API key connections, enable changes by adding a **separate** API key in the optional writer field while entering or replacing the read key. Restrict the writer to the intended teams and grant project read, issue creation, comment creation and issue update permissions as needed. Hoot checks that both keys access the same Linear workspace. The test makes no changes, so write access is checked when used. Leaving the writer blank on replacement restores read-only access. Both keys are encrypted together.
 
-Every eligible channel participant can propose and confirm their own changes. Try `@Hoot create an ENG issue in Checkout for the payment regression`, `@Hoot comment on ENG-42 asking for a review` or `@Hoot move ENG-42 to In Progress`. Review the exact proposal before replying with `@Hoot confirm <id>` within ten minutes in the same thread. Use `@Hoot cancel <id>` to discard it.
+Every eligible channel participant can propose and confirm their own changes. Try `@Hoot create an ENG issue in Checkout for the payment regression`, `@Hoot comment on ENG-42 asking for a review` or `@Hoot move ENG-42 to In Progress`. Review the proposal, then select **Create issue**, **Post comment** or **Update status** within ten minutes. Use **Cancel** to discard it. Only the requester can approve or cancel.
 
 With either authentication method, try `@Hoot follow ENG-42` and confirm. Hoot polls Linear about every five minutes for up to 24 hours. It posts changes in state and GitHub pull request URLs found among the first 20 attachments. Tracking ends on completion, cancellation, scope change or `@Hoot unfollow ENG-42` from the requester. The Linear integration must attach the PR for Hoot to see it. Review and merge remain human steps in GitHub.
 

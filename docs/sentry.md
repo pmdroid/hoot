@@ -4,6 +4,10 @@ Hoot reads one Sentry Cloud project and one environment for one internal public 
 
 Before connecting, complete [installation](installation.md) and [Slack setup](slack.md). Sign in as a Hoot owner or admin. You can test Sentry while Hoot is paused.
 
+## Add to a live channel
+
+Connecting a new source leaves Hoot active. The new connection stays private until an admin selects **Apps → Review channel access** and adds it to the current channel. This starts fresh thread context and expires previous proposals and queued replies. Replacing a shared credential still pauses Hoot. Full activation after a pause shares all sources on the review screen.
+
 ## Find the target
 
 Open the intended organization and project in Sentry. Record the following values. The examples are fictional.
@@ -31,7 +35,7 @@ If your organization uses [internal integrations](https://docs.sentry.io/integra
 
 1. In Hoot, open **Apps → Sentry → Connect**. Paste just the token into **Integration token**. Enter the three values above. A project DSN cannot authorize these reads.
 2. Select **Test connection**. Hoot verifies the [project](https://docs.sentry.io/api/projects/retrieve-a-project/) and [environment](https://docs.sentry.io/api/environments/retrieve-a-project-environment/), then requests the last minute of [issues](https://docs.sentry.io/api/events/list-an-organizations-issues/) for that exact project ID and environment. An empty result can still verify access.
-3. Check the source shown, then select **Save connection** within five minutes in the same session. Hoot repeats the checks and stores the token encrypted in PostgreSQL. The saved token cannot be displayed. Every Sentry save pauses replies.
+3. Check the source shown, then select **Save connection** within five minutes in the same session. Hoot repeats the checks and stores the token encrypted in PostgreSQL. The saved token cannot be displayed. Changing a shared Sentry connection pauses replies.
 4. [Set up OpenRouter](openrouter.md) if needed. Invite Hoot to the approved channel. In **Apps → Review activation**, select that channel or enter its ID and select **Verify channel**. Check the channel name, audience, model and source before selecting **Activate Hoot**.
 5. In that channel, send `@Hoot sentry 30m`. This is a real shared lookup and can incur OpenRouter charges. Expect a thread reply with the UTC window and links for matching issues. Compare with the same project, environment and time range in Sentry.
 
