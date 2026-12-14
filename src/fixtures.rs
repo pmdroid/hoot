@@ -217,6 +217,24 @@ impl Providers for FakeProviders {
         ensure!(key != "bad" && model.chat, "invalid chat model");
         Ok(())
     }
+    async fn sentry_choices(
+        &self,
+        key: &str,
+        org: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Vec<String>> {
+        ensure!(key != "bad", "invalid token");
+        Ok(match (org, project) {
+            (None, None) if key == "empty" => vec![],
+            (None, None) => vec!["northstar".into()],
+            (Some("northstar"), None) if key == "multiple" => {
+                vec!["billing".into(), "checkout".into()]
+            }
+            (Some("northstar"), None) => vec!["checkout".into()],
+            (Some("northstar"), Some("checkout")) => vec!["production".into()],
+            _ => anyhow::bail!("unknown target"),
+        })
+    }
     async fn verify_sentry(&self, key: &str, source: &Source) -> Result<String> {
         ensure!(
             key != "bad"

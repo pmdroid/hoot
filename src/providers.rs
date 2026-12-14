@@ -71,6 +71,15 @@ impl Providers for Client {
         self.probe(key, model).await
     }
 
+    async fn sentry_choices(
+        &self,
+        key: &str,
+        org: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<Vec<String>> {
+        self.discover_sentry(key, org, project).await
+    }
+
     async fn verify_sentry(&self, key: &str, source: &Source) -> Result<String> {
         self.verify_project(key, source).await
     }
@@ -167,6 +176,14 @@ async fn receive(
     limit: usize,
     deadline: Duration,
 ) -> Result<Value> {
+    Ok(receive_page(pending, limit, deadline).await?.0)
+}
+
+async fn receive_page(
+    pending: impl Future<Output = reqwest::Result<Response>>,
+    limit: usize,
+    deadline: Duration,
+) -> Result<(Value, Option<reqwest::header::HeaderValue>)> {
     tokio::time::timeout(deadline, async {
         let response = pending.await.map_err(|e| {
             if e.is_timeout() || e.is_connect() || e.is_request() {
@@ -175,7 +192,8 @@ async fn receive(
                 anyhow!("provider request failed")
             }
         })?;
-        read_json(response, limit).await
+        let link = response.headers().get(reqwest::header::LINK).cloned();
+        Ok((read_json(response, limit).await?, link))
     })
     .await
     .map_err(|_| retry::temporary().context("provider timeout"))?

@@ -368,3 +368,49 @@ async fn mentions_default_preserves_installed_channel_modes(db: PgPool) -> anyho
     assert_eq!(modes, ["mentions", "threads", "all", "mentions"]);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn sentry_discovery_proves_only_a_verified_target(db: PgPool) {
+    let app = fixtures::app(db).await;
+    let h = auth::admin_headers(&app).await;
+    let revision = workspace(&app).await.unwrap().revision;
+    let mut req = json!({"provider":"sentry","revision":revision,"key":"multiple"});
+    let (status, choices) = post_json(&app, &h, "test", req.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        choices,
+        json!({"choose":"project","scope":{"org":"northstar"},"options":["billing","checkout"]})
+    );
+    assert!(secret(&app, "sentry").await.is_err());
+    req["org"] = json!("northstar");
+    req["project"] = json!("checkout");
+    let (status, proof) = post_json(&app, &h, "test", req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        proof["source"],
+        json!({"org":"northstar","project":"checkout","environment":"production"})
+    );
+    for key in ["bad", "empty"] {
+        let (status, data) = post_json(
+            &app,
+            &h,
+            "test",
+            json!({"provider":"sentry","revision":revision,"key":key}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(data.get("test_id").is_none());
+    }
+    let (status, saved) = post_json(&app, &h, "save", json!({"test_id":proof["test_id"]})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["sentry"], proof["source"]);
+    let (_, again) = post_json(
+        &app,
+        &h,
+        "test",
+        json!({"provider":"sentry","revision":saved["revision"]}),
+    )
+    .await;
+    assert_eq!(again, choices);
+}

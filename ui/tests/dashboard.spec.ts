@@ -192,8 +192,8 @@ test("saving the Sentry project leaves Hoot paused until a verified channel is a
   const key = "synthetic-sentry";
   api.expectPost(
     "settings/test",
-    { provider: "sentry", revision: 2, key, ...source },
-    { test_id: "source-proof", expires_in: 300 },
+    { provider: "sentry", revision: 2, key },
+    { test_id: "source-proof", expires_in: 300, source },
   );
   api.expectPost("settings/save", { test_id: "source-proof" }, configured);
   api.expectPost("channel", { channel: channel.id }, channel);
@@ -207,9 +207,9 @@ test("saving the Sentry project leaves Hoot paused until a verified channel is a
     .getByRole("button", { name: "Connect" })
     .click();
   await page.getByPlaceholder(/Paste a dedicated/).fill(key);
-  await page.getByPlaceholder("Organization slug").fill(source.org);
-  await page.getByPlaceholder("Project slug").fill(source.project);
-  await page.getByPlaceholder("Environment name").fill(source.environment);
+  await expect(
+    page.getByPlaceholder(/Organization slug|Project slug|Environment name/),
+  ).toHaveCount(0);
   await button(page, /Test connection/).click();
   await button(page, /Save connection/).click();
   await expect(page.getByText(/Sentry saved/)).toBeVisible();
@@ -450,6 +450,7 @@ test("share one saved source with the active channel", async ({ page, api }) => 
   await button(page, /^Review channel access$/).click();
   await button(page, /Add Datadog to #engineering/).click();
   await expect(page.getByText(/Datadog added to #engineering/)).toBeVisible();
+  await expect(page.getByText("#engineering", { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/Not shared/)).toHaveCount(0);
 });
 
@@ -483,4 +484,49 @@ test("GitHub App OAuth leaves a new installation pending channel review", async 
   await button(page, /^Connect with GitHub$/).click();
   await expect(card).toContainText("acme");
   await expect(card).toContainText("Not shared");
+});
+
+test("Sentry requests only ambiguous choices and clears them on token changes", async ({
+  page,
+  api,
+}) => {
+  api.settings = { ...empty, revision: 2, openrouter: configured.openrouter };
+  const request = { provider: "sentry", revision: 2, key: "synthetic-token" };
+  const scope = { org: source.org, project: source.project };
+  api.expectPost("settings/test", request, {
+    choose: "environment",
+    options: ["production", "staging"],
+    scope,
+  });
+  api.expectPost(
+    "settings/test",
+    { ...request, key: "another-token" },
+    { choose: "environment", options: ["production", "staging"], scope },
+  );
+  api.expectPost(
+    "settings/test",
+    { ...request, key: "another-token", ...source },
+    { test_id: "verified", expires_in: 300, source },
+  );
+  await page.goto("/");
+  await button(page, /Data sources/).click();
+  await page
+    .locator("section.panel")
+    .filter({ has: page.getByRole("heading", { name: "Sentry", exact: true }) })
+    .getByRole("button", { name: "Connect" })
+    .click();
+  const token = page.getByPlaceholder(/Paste a dedicated/);
+  const choice = page.getByRole("combobox", { name: "Environment" });
+  await token.fill(request.key);
+  await button(page, /Test connection/).click();
+  await expect(choice).toHaveValue("");
+  await expect(button(page, /Save connection/)).toHaveCount(0);
+  await choice.selectOption("staging");
+  await token.fill("another-token");
+  await expect(choice).toHaveCount(0);
+  await button(page, /Test connection/).click();
+  await choice.selectOption("production");
+  await button(page, /Test connection/).click();
+  await expect(button(page, /Save connection/)).toBeVisible();
+  await expect(page.getByText(/verified for northstar \/ checkout-api · production/)).toBeVisible();
 });

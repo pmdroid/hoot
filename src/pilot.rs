@@ -54,7 +54,9 @@ impl Pilot {
                 json!({"provider":"openrouter","key":"fixture-secret-or","model":"google/flash"}),
             )
             .await?;
-        pilot.configure(json!({"provider":"sentry","key":"fixture-secret-sentry","org":"northstar","project":"checkout","environment":"production"})).await?;
+        pilot
+            .configure(json!({"provider":"sentry","key":"fixture-secret-sentry"}))
+            .await?;
         assert!(!workspace(&pilot.app).await?.active);
         pilot.activate().await?;
         Ok(pilot)

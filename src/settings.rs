@@ -483,10 +483,57 @@ async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest
             Selection::Model { id, tools }
         }
         Provider::Sentry => {
+            // Resolve one level at a time. Only a complete, verified source
+            // creates a test proof. Never silently choose among multiple matches.
+            let mut scope = HashMap::<&str, String>::new();
+            for (name, supplied, failure, empty) in [
+                (
+                    "org",
+                    req.org,
+                    "Cannot list Sentry organizations. Check the token and org:read.",
+                    "No supported Sentry organizations are visible to this token.",
+                ),
+                (
+                    "project",
+                    req.project,
+                    "Cannot list Sentry projects. Check organization access and org:read.",
+                    "No supported Sentry projects are visible in this organization.",
+                ),
+                (
+                    "environment",
+                    req.environment,
+                    "Cannot list Sentry environments. Check project access and project:read.",
+                    "No supported Sentry environments found. Check that the project has received events.",
+                ),
+            ] {
+                let value = if supplied.is_some() {
+                    field(supplied)?
+                } else {
+                    let mut options = app
+                        .providers
+                        .sentry_choices(
+                            &key,
+                            scope.get("org").map(String::as_str),
+                            scope.get("project").map(String::as_str),
+                        )
+                        .await
+                        .map_err(|_| ApiError::bad(failure))?;
+                    match options.len() {
+                        0 => return Err(ApiError::bad(empty)),
+                        1 => options.remove(0),
+                        _ => {
+                            return Ok(Json(
+                                json!({"choose":name,"options":options,"scope":scope}),
+                            ));
+                        }
+                    }
+                };
+                scope.insert(name, value);
+            }
             let mut source = Source {
-                org: field(req.org)?,
-                project: field(req.project)?,
-                environment: field(req.environment)?,
+                org: field(scope.remove("org"))?,
+                project: field(scope.remove("project"))?,
+                environment: field(scope.remove("environment"))?,
                 project_id: String::new(),
             };
             source.project_id = verify_source(&app, &key, &source).await?;
@@ -497,6 +544,10 @@ async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest
     let mut reply = json!({"test_id":id, "expires_in":TEST_TTL.as_secs()});
     if let Selection::Model { tools, .. } = &selection {
         reply["tools"] = json!(tools);
+    }
+    if let Selection::Source(source) = &selection {
+        reply["source"] =
+            json!({"org":source.org,"project":source.project,"environment":source.environment});
     }
     let candidate = Candidate {
         session_id: session.id,
