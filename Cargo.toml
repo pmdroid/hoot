@@ -1,0 +1,7 @@
+[package]
+name = "hoot"
+version = "0.1.0"
+edition = "2024"
+description = "A Slack agent for shared team investigations"
+repository = "https://github.com/pmdroid/hoot"
+publish = false

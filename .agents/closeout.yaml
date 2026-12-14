@@ -1,0 +1,27 @@
+specVersion: "0.1"
+description: Build Hoot, check formatting, run Clippy and test the Rust binary before a pull request.
+retry:
+  maxFailedAttemptsPerItem: 3
+  scope: task
+setup:
+  - id: bootstrap
+    exec: ["make", "bootstrap"]
+    timeoutSeconds: 600
+items:
+  - id: format
+    kind: command
+    gate: beforePR
+    exec: ["make", "format-check"]
+    timeoutSeconds: 120
+  - id: lint
+    kind: command
+    gate: beforePR
+    exec: ["make", "lint"]
+    timeoutSeconds: 300
+  - id: test
+    kind: command
+    gate: beforePR
+    exec: ["cargo", "test", "--locked", "--all-features"]
+    select:
+      runner: cargo
+    timeoutSeconds: 600
