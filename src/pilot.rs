@@ -879,7 +879,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
             .count(),
         5
     );
-    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 30);
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
     let calls = p.providers.calls.lock().unwrap();
     assert_eq!(
@@ -1685,5 +1685,41 @@ async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
             .to_string()
             .contains("\"sentry_issues\"")
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn github_app_private_key_stays_encrypted_and_pending(db: PgPool) -> Result<()> {
+    use rsa::{
+        RsaPrivateKey,
+        pkcs1::{EncodeRsaPrivateKey, LineEnding},
+    };
+    let mut p = Pilot::new(db).await?;
+    Arc::get_mut(&mut p.app.config).unwrap().github_client = None;
+    let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?.to_pkcs1_pem(LineEnding::LF)?;
+    p.configure(json!({"provider":"github","target":"acme","app_id":"123","key":pem.as_str()}))
+        .await?;
+    let w = workspace(&p.app).await?;
+    assert!(w.active && w.github_owner == "acme");
+    assert!(
+        settings::run_secret(&p.app, "github", w.scope_revision)
+            .await
+            .is_err()
+    );
+    let ciphertext: Vec<u8> =
+        sqlx::query_scalar("SELECT ciphertext FROM connection_credentials WHERE provider='github'")
+            .fetch_one(&p.app.db)
+            .await?;
+    assert!(!String::from_utf8_lossy(&ciphertext).contains("PRIVATE KEY"));
+    settings::check(&p.app).await?;
+    p.share("github").await?;
+    let w = workspace(&p.app).await?;
+    assert!(
+        settings::run_secret(&p.app, "github", w.scope_revision)
+            .await?
+            .starts_with("app:123:7:")
+    );
+    assert!(p.providers.grants.lock().unwrap().is_empty());
     Ok(())
 }

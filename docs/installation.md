@@ -50,6 +50,7 @@ The repository's `.env.example` lists every variable. Inject values into the Hoo
 
 | Runtime variable | What to set |
 | --- | --- |
+| `GITHUB_APP_SLUG` | Optional slug to prefill the GitHub installation link. Enter the GitHub App ID and PEM file in Apps. |
 | `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` | Optional pair for [GitHub App OAuth](github.md). Register `/auth/github/callback` on the public origin. |
 | `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` | Optional pair for the [Linear OAuth app](linear.md). Register `/auth/linear/callback` on the public Hoot origin. |
 | `DATABASE_URL` | Runtime PostgreSQL connection, for example `postgresql://hoot_app@localhost/hoot` with credentials supplied securely. |

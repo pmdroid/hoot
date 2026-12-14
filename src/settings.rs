@@ -257,7 +257,9 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
         if configured {
             let bundle = stored_bundle(app, provider, None).await?;
             let raw = Zeroizing::new(bundle.open(&app.config, provider, "active")?);
-            if provider == "github" || provider == "linear" && w.linear_oauth {
+            if provider == "github" && raw.starts_with("app:") {
+                crate::providers::github::installation::validate(&raw)?;
+            } else if provider == "github" || provider == "linear" && w.linear_oauth {
                 oauth::decode(&raw)?;
             }
         }
@@ -302,6 +304,7 @@ async fn models(State(app): State<App>, headers: HeaderMap, body: Body<ModelRequ
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TestRequest {
+    app_id: Option<String>,
     revision: i64,
     provider: Provider,
     key: Option<String>,
@@ -471,9 +474,6 @@ async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest
     if w.revision != req.revision {
         return Err(stale());
     }
-    if req.provider == Provider::Github {
-        return Err(ApiError::bad("Use GitHub authorization."));
-    }
     let supplied = req.key.as_ref().is_some_and(|s| !s.is_empty());
     if req.provider == Provider::Linear
         && ((!supplied && w.linear_oauth)
@@ -483,9 +483,30 @@ async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest
             "Reconnect with Linear or supply a replacement API key.",
         ));
     }
-    let key = key_for(&app, req.provider, req.key).await?;
+    let key = if req.provider == Provider::Github {
+        let pem = Zeroizing::new(
+            req.key
+                .ok_or_else(|| ApiError::bad("Select the GitHub App private key."))?,
+        );
+        crate::providers::github::installation::prepare(
+            &*app.providers,
+            req.target.as_deref().unwrap_or_default(),
+            &field(req.app_id)?,
+            &pem,
+        )
+        .await
+        .map_err(|_| {
+            ApiError::bad("Check the GitHub App ID, private key, installation and account login.")
+        })?
+    } else {
+        key_for(&app, req.provider, req.key).await?
+    };
     let selection = match req.provider {
-        Provider::Github => return Err(stale()),
+        Provider::Github => {
+            let selection = Selection::App(Target::Github(field(req.target)?));
+            selection.retest(&app, &key).await?;
+            selection
+        }
         Provider::Linear | Provider::Datadog => {
             let selection = Selection::App(if req.provider == Provider::Linear {
                 if req.target.is_some() {

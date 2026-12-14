@@ -88,6 +88,10 @@ impl Providers for Client {
         self.read_issues(key, source, minutes).await
     }
 
+    async fn github_installation(&self, jwt: &str, login: &str) -> Result<u64> {
+        let _slot = self.slots.try_acquire()?;
+        github::installation::find(self, jwt, login).await
+    }
     async fn github_token(&self, form: &[(&str, &str)]) -> Result<Value> {
         let _slot = self.slots.try_acquire()?;
         apps::logged(

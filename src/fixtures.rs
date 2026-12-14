@@ -263,6 +263,13 @@ impl Providers for FakeProviders {
             }],
         })
     }
+    async fn github_installation(&self, jwt: &str, login: &str) -> Result<u64> {
+        ensure!(
+            jwt.starts_with("Bearer ey") && login == "acme",
+            "invalid installation"
+        );
+        Ok(7)
+    }
     async fn github_token(&self, form: &[(&str, &str)]) -> Result<Value> {
         if form.contains(&("grant_type", "refresh_token")) {
             ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
@@ -313,6 +320,7 @@ impl Providers for FakeProviders {
     ) -> Result<providers::apps::Summary> {
         ensure!(
             key.starts_with("fixture-secret")
+                || key.starts_with("app:123:7:")
                 || matches!(key, "Bearer original" | "Bearer rotated"),
             "bad key"
         );

@@ -12,7 +12,7 @@ Start with installation, then connect Slack, OpenRouter and at least one of GitH
 | [Slack](docs/slack.md) | App creation, bot scopes, Socket Mode, sign-in, the first owner and channel activation |
 | [OpenRouter](docs/openrouter.md) | Workspace key, cost and privacy limits, model selection, verification and rotation |
 | [Sentry](docs/sentry.md) | Project-scoped service account, read permissions, environment, verification and rotation |
-| [GitHub](docs/github.md) | GitHub App OAuth, selected repositories and read-only tools |
+| [GitHub](docs/github.md) | GitHub App installation, optional user OAuth, selected repositories and read-only tools |
 | [Linear](docs/linear.md) | Project search, confirmed issue changes and follow-ups |
 | [Datadog](docs/datadog.md) | Monitor discovery, logs, metrics and APM |
 
@@ -52,7 +52,7 @@ Hoot starts paused. Sign in as an active Slack workspace owner or admin and conf
 
 * **Apps → OpenRouter** — Enter a dedicated workspace API key with a spend limit. Load the account catalog and search by name, provider or exact ID. Pick a text chat model, test the route and save. The synthetic probe checks native tool use when available. A model change using the existing key takes effect on new requests. In-flight requests retain their model. Hoot never picks a replacement model silently.
 * **Apps → Sentry** — Use a Sentry service account scoped to the selected project with `org:read`, `project:read` and `event:read`. Test the token to discover the organization, project and environment. New connections expose all token-visible projects and environments after channel approval. Choose single-project mode to restrict access. Review the verified target before sharing it with the channel. Hoot verifies them at `sentry.io` and returns up to five grouped issue summaries with UTC time bounds, safe error categories, counts and canonical links. Tool-capable models can also request sanitized in-app frames, event metadata, project releases and issue details.
-* **Apps → GitHub** — Authorize the GitHub App for one organization or user login. Select repositories in GitHub, then review sharing with your Slack channel. Requires a tool-capable model.
+* **Apps → GitHub** — Install the app on selected repositories in GitHub. Connect with its numeric App ID and PEM file, then review sharing with your Slack channel. Requires a tool-capable model.
 * **Apps → Linear** — Connect a shared Linear OAuth app or service account API keys to discover visible projects and teams. Migration 0010 pauses existing Linear workspaces for access review. Enable writes only if every eligible participant can request changes.
 * **Apps → Datadog** — Choose a site, then supply the organization API key and service account application key.
 * **Activation** — Verify the channel and review the audience before enabling Hoot. Everyone eligible in the selected channel has the same read access. Anyone who can read its history can see shared answers. Private channels, DMs and externally shared channels are excluded. Group syncing, per-user rules and private answers are outside this pilot.

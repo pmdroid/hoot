@@ -192,6 +192,7 @@ pub trait Providers: Send + Sync {
     ) -> anyhow::Result<Vec<String>>;
     async fn verify_sentry(&self, key: &str, source: &Source) -> anyhow::Result<String>; // return verified project_id
     async fn issues(&self, key: &str, source: &Source, minutes: u32) -> anyhow::Result<Evidence>;
+    async fn github_installation(&self, jwt: &str, login: &str) -> anyhow::Result<u64>;
     async fn github_token(&self, form: &[(&str, &str)]) -> anyhow::Result<serde_json::Value>;
     async fn linear_token(&self, form: &[(&str, &str)]) -> anyhow::Result<serde_json::Value>;
     async fn verify_datadog(&self, key: &str, site: &str) -> anyhow::Result<()>;

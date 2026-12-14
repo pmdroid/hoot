@@ -22,10 +22,10 @@ Hoot accepts 1–64 ASCII letters, digits or hyphens per field. Project and envi
 
 ## Create a read-only credential
 
-Use a [Sentry service account](https://docs.sentry.io/organization/service-accounts/) to restrict the credential to one project. A Sentry organization **Manager** or **Owner** with access to that project can create it.
+Use a [Sentry service account](https://docs.sentry.io/organization/service-accounts/) to restrict the credential to approved projects. A Sentry organization **Manager** or **Owner** with access to those projects can create it.
 
 1. In Sentry, open **Organization Settings → Service Accounts → New Service Account**. Name it `Hoot`.
-2. Choose **Specific projects** under **Project Access** and select only the intended project. The credential can cover all environments in that project. Hoot filters issues and events by environment. Release metadata covers the project.
+2. Choose **Specific projects** under **Project Access** and select the projects Hoot should see. The credential can cover all environments in those projects. Hoot filters issues and events by environment. Release metadata covers the project.
 3. Under **Permissions**, set **Organization**, **Project** and **Issue & Event** to **Read**. Set every other resource to **No Access**, including any preselected defaults. Save the account.
 4. Under **Access Tokens**, select **Create Token**, name the token, choose scopes and keep only `org:read`, `project:read` and `event:read`. Set an expiration and schedule rotation. Create the token and copy it while visible. Sentry shows it once.
 
