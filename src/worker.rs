@@ -308,7 +308,7 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
 
 // Keep the status inside the read lease. A detached update could arrive
 // after delivery or clear another participant's next turn.
-async fn read_turn(app: &App, job: &Job) -> Result<String> {
+async fn read_turn(app: &App, job: &Job) -> Result<Option<String>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     tokio::time::timeout_at(
         deadline,
@@ -323,6 +323,25 @@ async fn read_turn(app: &App, job: &Job) -> Result<String> {
         ),
     )
     .await??;
+    if !job.mention
+        && job.watch_parent.is_none()
+        && !crate::actions::stop_reading(&job.text)
+        && queue::live_workspace(app, job).await?.reply_mode == "smart"
+    {
+        match timeout(
+            Duration::from_secs(12),
+            crate::providers::openrouter::should_engage(app, job),
+        )
+        .await
+        {
+            Ok(Ok(true)) => authorized(app, job, &[Operation::Deliver]).await?,
+            Ok(Ok(false)) => return Ok(None),
+            _ => {
+                tracing::warn!(run=%job.id, "Smart decision unavailable, staying silent");
+                return Ok(None);
+            }
+        }
+    }
     // Acknowledge the individual human message in parallel with the investigation.
     // The thread status delay must not include time spent waiting for reactions.add.
     let acknowledge = async {
@@ -337,7 +356,7 @@ async fn read_turn(app: &App, job: &Job) -> Result<String> {
         }
     };
     let (_, answer) = tokio::join!(acknowledge, investigate_with_status(app, job, deadline));
-    answer
+    answer.map(Some)
 }
 
 async fn investigate_with_status(
@@ -371,7 +390,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
     match job.stage {
         Stage::Read => {
             match read_turn(app, job).await {
-                Ok(answer) => queue::complete(app, job, &answer).await,
+                Ok(Some(answer)) => queue::complete(app, job, &answer).await,
                 // A new lease is needed after a worker crash. A denied or unverifiable
                 // actor must never receive a fallback message or enter shared history.
                 _ => queue::cancel(app, job).await,

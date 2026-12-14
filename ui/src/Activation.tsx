@@ -208,6 +208,13 @@ export function Activation() {
           </p>
         </div>
         {settings.reply_mode && <small>Channel response mode · {settings.reply_mode}</small>}
+        {settings.reply_mode === "smart" && (
+          <p>
+            Smart mode sends eligible human messages and replies to OpenRouter, even without a
+            mention. Hoot replies only when useful. This can increase costs. Anyone in the shared
+            audience can say “stop reading this channel” to switch to mentions only.
+          </p>
+        )}
         {settings.linear_writes && !pending.includes("linear") && (
           <strong>Any eligible participant can confirm Linear writes in this channel.</strong>
         )}

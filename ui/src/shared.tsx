@@ -231,8 +231,7 @@ export function Preview() {
       ))}
       <div className="divider">
         <small>
-          Channel members can follow up in this thread for 30 minutes after each question. Mention
-          @Hoot again after that.
+          Mention @Hoot for a direct reply. In Smart mode, Hoot can also help without a mention.
         </small>
       </div>
     </aside>

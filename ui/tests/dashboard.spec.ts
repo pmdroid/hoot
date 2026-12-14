@@ -20,6 +20,7 @@ const empty: Settings = {
   channel: null,
 };
 const configured: Settings = {
+  reply_mode: "smart",
   ...empty,
   revision: 3,
   openrouter: { model: flash.id, tools: true },
@@ -216,6 +217,7 @@ test("saving the Sentry project leaves Hoot paused until a verified channel is a
   await button(page, /Review activation/).click();
   await page.getByRole("combobox", { name: "Internal public channel" }).selectOption(channel.id);
   await expect(page.getByText(/Full members in #engineering/)).toBeVisible();
+  await expect(page.getByText(/Smart mode sends eligible human messages/)).toBeVisible();
   await button(page, /Activate Hoot/).click();
   await expect(page.getByText("Hoot is live")).toBeVisible();
   await button(page, /Pause Hoot/).click();
