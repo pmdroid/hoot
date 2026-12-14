@@ -14,7 +14,7 @@ function App() {
     page: linear === "connected" ? "apps" : linear === "failed" ? "linear" : "home",
     message:
       linear === "connected"
-        ? "Linear app connected. Review activation to resume Hoot."
+        ? "Linear app connected. Review channel access in Apps."
         : linear === "failed"
           ? "Linear authorization failed. Check workspace access and try again."
           : undefined,

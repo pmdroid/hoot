@@ -74,6 +74,19 @@ impl Pilot {
             .await?;
         Ok(())
     }
+    async fn share(&self, provider: &str) -> Result<()> {
+        let w = workspace(&self.app).await?;
+        assert!(w.active && w.pending_sources.iter().any(|p| p == provider));
+        let result = self
+            .post(
+                "/api/settings/activate",
+                json!({"channel":w.channel,"revision":w.revision,"add_source":provider}),
+            )
+            .await?;
+        assert_eq!(result["active"], true);
+        assert_eq!(result["channel"], "C1");
+        Ok(())
+    }
     async fn activate(&self) -> Result<()> {
         let rev = workspace(&self.app).await?.revision;
         self.post(
@@ -649,9 +662,15 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             json!({"provider":provider,"target":(provider=="datadog").then_some(target),"key":key}),
         )
         .await?;
-        assert!(!workspace(&p.app).await?.active);
+        let w = workspace(&p.app).await?;
+        assert!(w.active);
+        assert!(
+            settings::run_secret(&p.app, provider, w.scope_revision)
+                .await
+                .is_err()
+        );
         assert_eq!(settings::secret(&p.app, provider).await?, key);
-        p.activate().await?;
+        p.share(provider).await?;
     }
     settings::check(&p.app).await?;
     p.providers.external.lock().unwrap().clear();
@@ -694,7 +713,7 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
 async fn removing_datadog_invalidates_pending_work_and_erases_both_keys(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.configure(json!({"provider":"datadog","target":"datadoghq.com","key":"fixture-secret-api:fixture-secret-app"})).await?;
-    p.activate().await?;
+    p.share("datadog").await?;
     assert!(queue::admit(&p.app, &question(1, "U2", "Datadog status")).await?);
     let job = p.take(Stage::Read).await?;
     let w = workspace(&p.app).await?;
@@ -807,7 +826,8 @@ impl Pilot {
             json!({"provider":"datadog","key":"fixture-secret-api:app","target":"datadoghq.eu"}),
         )
         .await?;
-        self.activate().await
+        self.share("linear").await?;
+        self.share("datadog").await
     }
     async fn ask(&self, n: u32, actor: &str, text: &str) -> Result<uuid::Uuid> {
         let mut event = question(n, actor, text);
@@ -1026,10 +1046,10 @@ async fn linear_oauth_is_session_bound_and_single_use(db: PgPool) -> Result<()> 
         "/?linear=failed"
     );
     let w = workspace(&p.app).await?;
-    assert!(!w.active && w.linear_oauth && w.linear_writes);
+    assert!(w.active && w.linear_oauth && w.linear_writes);
     assert_eq!(w.linear_scope, project);
     assert_eq!(settings::secret(&p.app, "linear").await?, "Bearer original");
-    p.activate().await?;
+    p.share("linear").await?;
     p.providers
         .choices
         .lock()
@@ -1198,5 +1218,50 @@ async fn linear_team_issue_listing_and_draft_without_a_project(db: PgPool) -> Re
             .iter()
             .any(|(_, write)| *write)
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn adding_sources_preserves_live_channel_until_individual_approval(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let before = workspace(&p.app).await?;
+    assert!(queue::admit(&p.app, &question(1, "U2", "Check errors")).await?);
+    let job = p.take(Stage::Read).await?;
+    p.configure(json!({"provider":"linear","key":"fixture-secret-linear:writer"}))
+        .await?;
+    p.configure(
+        json!({"provider":"datadog","key":"fixture-secret-api:app","target":"datadoghq.eu"}),
+    )
+    .await?;
+    let w = queue::live_workspace(&p.app, &job).await?;
+    assert_eq!(w.scope_revision, before.scope_revision);
+    assert!(w.active && w.linear_scope.is_empty() && !w.linear_writes && w.datadog_site.is_empty());
+    worker::process(&p.app, &job).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    let tools = p.providers.prompts.lock().unwrap()[0]["tools"].to_string();
+    assert!(!tools.contains("linear_list_projects") && !tools.contains("datadog_monitors"));
+    p.share("linear").await?;
+    let w = workspace(&p.app).await?;
+    assert_eq!(w.pending_sources, ["datadog"]);
+    assert!(
+        settings::run_secret(&p.app, "linear", w.scope_revision)
+            .await
+            .is_ok()
+    );
+    assert!(
+        settings::run_secret(&p.app, "datadog", w.scope_revision)
+            .await
+            .is_err()
+    );
+    let updated = p
+        .post(
+            "/api/settings/disconnect",
+            json!({"provider":"datadog","revision":w.revision}),
+        )
+        .await?;
+    assert_eq!(updated["active"], true);
+    assert_eq!(updated["pending_sources"], json!([]));
     Ok(())
 }

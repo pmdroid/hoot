@@ -87,16 +87,22 @@ export function Activation() {
     if (id) void verify(id);
   }
 
-  async function activate() {
+  async function activate(addSource?: Provider) {
     if (!verified || busy || activating) return;
     setActivating(true);
     setError(undefined);
     try {
       const data = await write(() =>
-        request<Settings>("settings/activate", { revision, channel: verified.id }),
+        request<Settings>("settings/activate", {
+          revision,
+          channel: verified.id,
+          add_source: addSource,
+        }),
       );
       if (!signal.aborted) {
-        navigate("home", "Hoot is active. Mention @Hoot in the selected Slack channel.", data);
+        if (addSource)
+          navigate("activation", names[addSource] + " added to #" + verified.name + ".", data);
+        else navigate("home", "Hoot is active. Mention @Hoot in the selected Slack channel.", data);
       }
     } catch (reason) {
       if (!signal.aborted) setError(reason);
@@ -106,6 +112,7 @@ export function Activation() {
   }
 
   const manual = !channels.length || !choice;
+  const pending = active ? (settings.pending_sources ?? []) : [];
   const hasSource = sentry || settings.linear || settings.datadog;
   const ready = hasSource && openrouter;
   return (
@@ -196,27 +203,61 @@ export function Activation() {
           </strong>
           <p>
             Answers stay in the shared Slack thread. Everyone who can read the channel history,
-            including future members, can see the same details from all connected apps.
+            including future members, can see answers from shared apps.{" "}
+            {!active && "Activating shares every source listed below."}
           </p>
         </div>
         {settings.reply_mode && <small>Channel response mode · {settings.reply_mode}</small>}
-        {settings.linear_writes && (
+        {settings.linear_writes && !pending.includes("linear") && (
           <strong>Any eligible participant can confirm Linear writes in this channel.</strong>
         )}
-        {sentry && <ConnectionSummary provider="sentry" value={sourceName(sentry)} />}
+        {sentry && !pending.includes("sentry") && (
+          <ConnectionSummary provider="sentry" value={sourceName(sentry)} />
+        )}
         {!hasSource && (
           <button type="button" className="button" onClick={() => navigate("apps")}>
             Choose a data source
           </button>
         )}
         <ConnectionSummary provider="openrouter" value={openrouter?.model} />
-        {settings.linear && <ConnectionSummary provider="linear" value={settings.linear} />}
-        {settings.datadog && <ConnectionSummary provider="datadog" value={settings.datadog} />}
+        {settings.linear && !pending.includes("linear") && (
+          <ConnectionSummary provider="linear" value={settings.linear} />
+        )}
+        {settings.datadog && !pending.includes("datadog") && (
+          <ConnectionSummary provider="datadog" value={settings.datadog} />
+        )}
         {(settings.linear || settings.datadog) && !openrouter?.tools && (
           <small>
             For text-only models use @Hoot linear ENG-42 or @Hoot datadog with a connected app.
           </small>
         )}
+        {pending.map((provider) => (
+          <div key={provider} className="stack selection">
+            <strong>{names[provider]} · Not shared</strong>
+            <small>
+              {provider === "sentry" && sentry
+                ? sourceName(sentry)
+                : provider === "linear"
+                  ? settings.linear
+                  : settings.datadog}
+            </small>
+            {provider === "linear" && settings.linear_writes && (
+              <strong>Participants can confirm Linear changes.</strong>
+            )}
+            <small>
+              Adding this source keeps the channel active and starts fresh thread context. Pending
+              replies and proposals expire.
+            </small>
+            <button
+              type="button"
+              className="button primary"
+              disabled={busy || !verified || activating}
+              onClick={() => activate(provider)}
+            >
+              Add {names[provider]} to {verified ? "#" + verified.name : "channel"}
+            </button>
+          </div>
+        ))}
         {active ? (
           <small>Pause Hoot before changing the channel. Pausing also stops queued replies.</small>
         ) : !ready ? (
@@ -237,12 +278,12 @@ export function Activation() {
             type="button"
             className="button primary"
             disabled={!ready || busy || activating}
-            onClick={activate}
+            onClick={() => activate()}
           >
             Activate Hoot →
           </button>
         )}
-        {activating && (
+        {activating && !active && (
           <button type="button" className="button pause" onClick={pause}>
             Cancel activation and pause Hoot
           </button>

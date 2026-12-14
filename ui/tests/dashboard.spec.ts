@@ -432,3 +432,21 @@ test("connect a shared Linear app without entering API keys", async ({ page, api
   await expect(page.getByText(/Linear app connected/)).toBeVisible();
   await expect(card).toContainText(project);
 });
+
+test("share one saved source with the active channel", async ({ page, api }) => {
+  const saved: Settings = { ...live, datadog: "datadoghq.eu", pending_sources: ["datadog"] };
+  api.settings = saved;
+  api.expectPost("channel", { channel: channel.id }, channel);
+  api.expectPost(
+    "settings/activate",
+    { revision: 4, channel: channel.id, add_source: "datadog" },
+    { ...saved, pending_sources: [], revision: 5 },
+  );
+  api.expectPost("channel", { channel: channel.id }, channel);
+  await page.goto("/");
+  await button(page, /^Apps$/).click();
+  await button(page, /^Review channel access$/).click();
+  await button(page, /Add Datadog to #engineering/).click();
+  await expect(page.getByText(/Datadog added to #engineering/)).toBeVisible();
+  await expect(page.getByText(/Not shared/)).toHaveCount(0);
+});

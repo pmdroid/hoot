@@ -24,6 +24,7 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
     .fetch_optional(&mut *tx)
     .await?;
     let Some(ws) = ws else { return Ok(false) };
+    let ws = ws.for_channel();
 
     if !event.mention
         && (ws.reply_mode == "mentions" || (event.root == event.ts && ws.reply_mode != "all"))
@@ -184,7 +185,7 @@ async fn admit_speaker(app: &App, job: &Job) -> Result<bool> {
 /// Recheck the attempt as well as the data scope before a worker uses the
 /// current settings. A lease can expire while an earlier call is in flight.
 pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as::<_, Workspace>(
         "SELECT w.* FROM workspace w
          JOIN queue_runs r USING (team_id, generation, channel, scope_revision)
          WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3 AND r.token=$4
@@ -195,7 +196,8 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
     .bind(job.id)
     .bind(job.token)
     .fetch_one(&app.db)
-    .await?)
+    .await?
+    .for_channel())
 }
 
 /// A late answer to an earlier question is still invisible at an earlier
