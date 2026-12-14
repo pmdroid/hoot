@@ -5,8 +5,11 @@ use std::{fmt::Write, time::Duration};
 use tokio::time::{sleep, timeout};
 
 use crate::{
-    App, Delivery, Evidence, Job, Operation, Prompt, Reply, Source, Stage, policy,
-    providers::sentry_url, queue, settings,
+    App, Delivery, Evidence, Job, Operation, Source, Stage, Turn,
+    agent::{self, Failure},
+    policy,
+    providers::sentry_url,
+    queue, settings,
 };
 
 fn source(job: &Job) -> Source {
@@ -58,7 +61,12 @@ fn trim_history(history: &mut Vec<crate::Turn>) {
     history.drain(..history.len() - count);
 }
 
-fn response(text: &str, prompt: &Prompt, target: &Source) -> Result<String> {
+fn response(
+    text: &str,
+    history: &[Turn],
+    evidence: Option<&Evidence>,
+    target: &Source,
+) -> Result<String> {
     // Model text is never interpreted as a link, command or upload. Citations
     // come from this run or confirmed, same-scope turns at the immutable cutoff.
     let mut answer = text
@@ -76,14 +84,14 @@ fn response(text: &str, prompt: &Prompt, target: &Source) -> Result<String> {
         "invalid response"
     );
     let mut references = Vec::new();
-    if let Some(evidence) = &prompt.evidence {
+    if let Some(evidence) = evidence {
         write!(answer, "\nSentry · {} – {}", evidence.from, evidence.to)?;
         for issue in &evidence.issues {
             let url = sentry_url(target, &issue.id)?;
             references.push(format!("Sentry #{} · {url}", issue.id));
         }
     } else {
-        for turn in prompt.history.iter().rev() {
+        for turn in history.iter().rev() {
             for line in turn.answer.lines() {
                 let Some((id, url)) = line
                     .strip_prefix("Sentry #")
@@ -139,40 +147,44 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
     }
     let mut history = queue::history(app, job).await?;
     trim_history(&mut history);
-    let mut prompt = Prompt {
-        model: job.model.clone(),
-        tools: job.tools,
-        history,
-        question: job.text.clone(),
-        evidence: None,
-        tool_call: None,
-    };
-    if let Some(minutes) = explicit(&job.text) {
-        prompt.evidence = lookup(app, job, minutes).await?;
-        if prompt.evidence.is_none() {
-            return Ok(NO_DATA.into());
-        }
-    }
     let key = settings::run_secret(app, "openrouter", job.scope_revision).await?;
-    for _ in 0..2 {
-        authorized(app, job, &[Operation::ModelInput]).await?;
-        match app.providers.chat(&key, &prompt).await {
-            Ok(Reply::Text(text)) => return response(&text, &prompt, &source(job)),
-            Ok(Reply::Lookup {
-                minutes,
-                message,
-                call_id,
-            }) if prompt.tools && prompt.evidence.is_none() => {
-                prompt.evidence = lookup(app, job, minutes).await?;
-                if prompt.evidence.is_none() {
-                    return Ok(NO_DATA.into());
-                }
-                prompt.tool_call = Some((message, call_id));
-            }
-            _ => return Ok(NO_MODEL.into()),
-        }
+    let key = key.as_str();
+    let result = agent::run(
+        agent::Input {
+            model: &job.model,
+            tools: job.tools,
+            history: &history,
+            question: &job.text,
+            explicit: explicit(&job.text),
+        },
+        |prompt| async move {
+            authorized(app, job, &[Operation::ModelInput])
+                .await
+                .map_err(|_| Failure::Revoked)?;
+            app.providers
+                .chat(key, &prompt)
+                .await
+                .map_err(|_| Failure::Model)
+        },
+        |minutes| async move {
+            lookup(app, job, minutes)
+                .await
+                .map_err(|_| Failure::Revoked)?
+                .ok_or(Failure::Unavailable)
+        },
+    )
+    .await;
+    match result {
+        Ok(answer) => response(
+            &answer.text,
+            &history,
+            answer.evidence.as_ref(),
+            &source(job),
+        ),
+        Err(Failure::Model) => Ok(NO_MODEL.into()),
+        Err(Failure::Unavailable) => Ok(NO_DATA.into()),
+        Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),
     }
-    Ok(NO_MODEL.into())
 }
 
 pub async fn process(app: &App, job: &Job) -> Result<()> {

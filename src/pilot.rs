@@ -205,6 +205,94 @@ impl AccessPolicy for Deny {
         TeamPolicy.decide(w, req)
     }
 }
+
+// Revoke access only once the provider has returned its native tool request.
+// Discovery and the first prompt must succeed for these tests to be meaningful.
+struct RevokeAfterFirstPrompt {
+    providers: Arc<FakeProviders>,
+    operation: Operation,
+}
+
+impl AccessPolicy for RevokeAfterFirstPrompt {
+    fn decide(&self, w: &Workspace, req: &AccessRequest<'_>) -> Decision {
+        if req.operation == self.operation && self.providers.prompts.lock().unwrap().len() == 1 {
+            return Deny(self.operation).decide(w, req);
+        }
+        TeamPolicy.decide(w, req)
+    }
+}
+
+async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.app.policy = Arc::new(RevokeAfterFirstPrompt {
+        providers: p.providers.clone(),
+        operation,
+    });
+    assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
+    let run = p.take(Stage::Read).await?;
+    worker::process(&p.app, &run).await?;
+
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
+    assert_eq!(p.providers.reads.lock().unwrap().len(), reads);
+    let denied: String = sqlx::query_scalar(
+        "SELECT operation FROM audit_log WHERE run_id=$1 AND action='access.deny'",
+    )
+    .bind(run.id)
+    .fetch_one(&p.app.db)
+    .await?;
+    assert_eq!(denied, format!("{operation:?}"));
+    let cancelled: bool = sqlx::query_scalar(
+        "SELECT stage='cancelled' AND answer IS NULL FROM queue_runs WHERE id=$1",
+    )
+    .bind(run.id)
+    .fetch_one(&p.app.db)
+    .await?;
+    assert!(cancelled);
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn native_tool_request_rechecks_access_before_sentry_fetch(db: PgPool) -> Result<()> {
+    check_native_revocation(db, Operation::SentryRead, 0).await
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn native_result_rechecks_access_before_second_prompt(db: PgPool) -> Result<()> {
+    check_native_revocation(db, Operation::ModelInput, 1).await
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+
+    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+        .await?;
+    assert!(queue::admit(&p.app, &question(2, "U1", "sentry 30m")).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
+    let posts = p.slack.sent.lock().unwrap();
+    assert_eq!(posts.len(), 2);
+    assert_eq!((posts[0].1.as_str(), posts[1].1.as_str()), ("U2", "U1"));
+    for (_, _, _, answer) in posts.iter() {
+        assert!(answer.contains("https://northstar.sentry.io/issues/17/"));
+    }
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn rechecks_actor_source_and_delivery(db: PgPool) -> Result<()> {

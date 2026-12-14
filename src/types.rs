@@ -120,13 +120,18 @@ pub enum Reply {
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolExchange {
+    pub assistant: serde_json::Value,
+    pub call_id: String,
+    pub content: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prompt {
     pub model: String,
     pub tools: bool,
     pub question: String,
     pub history: Vec<Turn>,
-    pub evidence: Option<Evidence>,
-    pub tool_call: Option<(serde_json::Value, String)>,
+    pub exchange: Option<ToolExchange>,
 }
 #[async_trait::async_trait]
 pub trait Slack: Send + Sync {

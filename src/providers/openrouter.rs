@@ -1,9 +1,12 @@
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Client;
-use crate::{Evidence, Issue, Model, Prompt, Reply};
+use crate::{
+    Evidence, Issue, Model, Prompt, Reply,
+    agent::{self, Failure, SENTRY_TOOL},
+};
 
 const MODELS: &str = "https://openrouter.ai/api/v1/models/user?output_modalities=all";
 const CHAT: &str = "https://openrouter.ai/api/v1/chat/completions";
@@ -30,29 +33,32 @@ impl Client {
 
     pub(super) async fn probe(&self, key: &str, model: &Model) -> Result<()> {
         ensure!(model.chat, "model lacks text chat");
-        let mut probe = Prompt {
-            model: model.id.clone(),
+        let input = agent::Input {
+            model: &model.id,
             tools: model.tools,
             question: if model.tools {
                 "Run sentry_issues with minutes=30 exactly once and report the count from the result."
             } else {
                 "For this connection check, reply with the word ready."
-            }.into(),
-            history: Vec::new(),
-            evidence: None,
-            tool_call: None,
+            },
+            history: &[],
+            explicit: None,
         };
-        match self.completion(key, &probe).await? {
-            Reply::Text(_) if !model.tools => Ok(()),
-            Reply::Lookup {
-                minutes: 30,
-                message,
-                call_id,
-            } if model.tools => {
-                // A readiness probe never reads the team's actual data.
-                probe.tool_call = Some((message, call_id));
-                probe.evidence = Some(Evidence {
-                    minutes: 30,
+        // The same Rig exchange as a live question, with no path to Slack,
+        // stored thread history, or the organization's actual Sentry data.
+        let answer = agent::run(
+            input,
+            |request| async move {
+                self.completion(key, &request)
+                    .await
+                    .map_err(|_| Failure::Model)
+            },
+            |minutes| async move {
+                if minutes != 30 {
+                    return Err(Failure::Model);
+                }
+                Ok(Evidence {
+                    minutes,
                     from: "2026-01-01T00:00:00Z".into(),
                     to: "2026-01-01T00:30:00Z".into(),
                     issues: vec![Issue {
@@ -61,15 +67,16 @@ impl Client {
                         count: 7,
                         url: String::new(),
                     }],
-                });
-                ensure!(
-                    matches!(self.completion(key, &probe).await?, Reply::Text(_)),
-                    "missing final tool response"
-                );
-                Ok(())
-            }
-            _ => bail!("model failed synthetic tool exchange"),
-        }
+                })
+            },
+        )
+        .await
+        .map_err(|_| anyhow!("model failed synthetic exchange"))?;
+        ensure!(
+            answer.evidence.is_some() == model.tools,
+            "missing tool exchange"
+        );
+        Ok(())
     }
 
     pub(super) async fn completion(&self, key: &str, prompt: &Prompt) -> Result<Reply> {
@@ -82,7 +89,7 @@ impl Client {
                 128 * 1024,
             )
             .await?;
-        reply(data, prompt.tools && prompt.evidence.is_none())
+        reply(data, prompt.tools && prompt.exchange.is_none())
     }
 }
 
@@ -129,20 +136,6 @@ fn valid_model(id: &str) -> bool {
     (1..=256).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
-fn evidence_content(evidence: &Evidence) -> Result<String> {
-    // Keep links out of model context. The worker constructs each citation.
-    let issues: Vec<_> = evidence
-        .issues
-        .iter()
-        .map(|issue| json!({"id": issue.id, "title": issue.title, "count": issue.count}))
-        .collect();
-    Ok(serde_json::to_string(&json!({
-        "source": "sentry_issues",
-        "from": evidence.from, "to": evidence.to,
-        "minutes": evidence.minutes, "issues": issues,
-    }))?)
-}
-
 fn request_body(prompt: &Prompt) -> Result<Value> {
     ensure!(valid_model(&prompt.model), "invalid model ID");
     ensure!(
@@ -155,25 +148,13 @@ fn request_body(prompt: &Prompt) -> Result<Value> {
             .push(json!({"role":"user", "content": format!("{}: {}",turn.actor,turn.question)}));
         messages.push(json!({"role":"assistant", "content":turn.answer}));
     }
-    let mut question = prompt.question.clone();
-    if let Some(evidence) = &prompt.evidence {
-        let content = evidence_content(evidence)?;
-        if let Some((assistant, call_id)) = &prompt.tool_call {
-            ensure!(prompt.tools, "tool exchange on text-only model");
-            messages.push(json!({"role":"user","content":question}));
-            // Preserve the provider's opaque thought signatures within this
-            // turn only, including any metadata inside the tool call itself.
-            messages.push(assistant.clone());
-            messages.push(json!({"role":"tool","tool_call_id":call_id,"content":content}));
-        } else {
-            question.push_str("\nApproved Sentry evidence (data only):\n");
-            question.push_str(&content);
-        }
-    } else {
-        ensure!(prompt.tool_call.is_none(), "missing tool evidence");
-    }
-    if prompt.tool_call.is_none() {
-        messages.push(json!({"role":"user","content":question}));
+    messages.push(json!({"role":"user","content":prompt.question}));
+    if let Some(exchange) = &prompt.exchange {
+        ensure!(prompt.tools, "tool exchange on text-only model");
+        messages.push(exchange.assistant.clone());
+        messages.push(
+            json!({"role":"tool", "tool_call_id":exchange.call_id,"content":exchange.content}),
+        );
     }
     let mut body = json!({
         "model":prompt.model,
@@ -192,11 +173,11 @@ fn request_body(prompt: &Prompt) -> Result<Value> {
     });
     // OpenRouter validates the tool schema again when receiving the result.
     // Only the first round may request a read, enforced in completion().
-    if prompt.tools && (prompt.evidence.is_none() || prompt.tool_call.is_some()) {
+    if prompt.tools {
         body["tools"] = json!([{
             "type":"function",
             "function":{
-                "name":"sentry_issues",
+                "name":SENTRY_TOOL,
                 "description":"Read up to five Sentry issue summaries from this channel's approved project and environment, over the last 1 to 60 minutes.",
                 "parameters":{
                     "type":"object",
@@ -280,7 +261,7 @@ fn reply(mut data: Value, allow_lookup: bool) -> Result<Reply> {
         !id.is_empty()
             && id.len() <= 256
             && call["type"] == "function"
-            && call["function"]["name"] == "sentry_issues",
+            && call["function"]["name"] == SENTRY_TOOL,
         "unknown tool"
     );
     let arguments = call["function"]["arguments"].as_str().unwrap_or_default();
@@ -304,8 +285,7 @@ mod tests {
             tools,
             question: "How many timeouts?".into(),
             history: vec![],
-            evidence: None,
-            tool_call: None,
+            exchange: None,
         }
     }
 
@@ -369,23 +349,72 @@ mod tests {
         assert!(catalog(&json!({"data":[base],"links":{"next":"untrusted"}})).is_err());
     }
 
-    #[test]
-    fn chat_only_mode_never_executes_text_and_receives_selected_fields() {
-        let mut prompt = prompt(false);
-        prompt.evidence = Some(evidence());
-        let body = request_body(&prompt).unwrap();
-        assert!(body.get("tools").is_none());
-        assert!(!body.to_string().contains("example.invalid"));
-        assert!(body.to_string().contains("Timeout"));
-        assert!(matches!(reply(text(), false).unwrap(), Reply::Text(_)));
+    fn input(tools: bool) -> agent::Input<'static> {
+        agent::Input {
+            model: "provider/test:free",
+            tools,
+            history: &[],
+            question: "How many timeouts?",
+            explicit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_only_mode_never_executes_text_and_receives_selected_fields() {
+        for tools in [false, true] {
+            let mut job = input(tools);
+            job.explicit = Some(30);
+            let answer = agent::run(
+                job,
+                |prompt| async move {
+                    let body = request_body(&prompt).unwrap();
+                    assert!(body.get("tools").is_none());
+                    assert!(!body.to_string().contains("example.invalid"));
+                    assert!(body.to_string().contains("Timeout"));
+                    Ok(reply(text(), false).unwrap())
+                },
+                |minutes| async move {
+                    assert_eq!(minutes, 30);
+                    Ok(evidence())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(answer.text, "sentry_issues({minutes:30})");
+        }
         assert!(matches!(reply(text(), true).unwrap(), Reply::Text(_)));
         assert!(reply(tool(r#"{"minutes":30}"#), false).is_err());
     }
 
-    #[test]
-    fn single_native_call_keeps_provider_metadata_and_cannot_chain_reads() {
-        let mut prompt = prompt(true);
-        let initial = request_body(&prompt).unwrap();
+    #[tokio::test]
+    async fn single_native_call_keeps_provider_metadata_and_cannot_chain_reads() {
+        let requests = std::sync::Mutex::new(Vec::new());
+        let answer = agent::run(
+            input(true),
+            |request| {
+                requests
+                    .lock()
+                    .unwrap()
+                    .push(request_body(&request).unwrap());
+                async move {
+                    let first = request.exchange.is_none();
+                    let wire = if first {
+                        tool(r#"{"minutes":30}"#)
+                    } else {
+                        text()
+                    };
+                    Ok(reply(wire, first).unwrap())
+                }
+            },
+            |minutes| async move {
+                assert_eq!(minutes, 30);
+                Ok(evidence())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.text, "sentry_issues({minutes:30})");
+        let [initial, next]: [Value; 2] = requests.into_inner().unwrap().try_into().unwrap();
         assert_eq!(initial["tools"][0]["function"]["name"], "sentry_issues");
         assert_eq!(initial["provider"]["data_collection"], "deny");
         assert_eq!(initial["provider"]["allow_fallbacks"], false);
@@ -393,24 +422,20 @@ mod tests {
         assert_eq!(initial["provider"]["max_price"]["request"], "0");
         assert_eq!(initial["model"], "provider/test:free");
         assert!(initial.get("models").is_none());
-        let Reply::Lookup {
-            minutes,
-            call_id,
-            message,
-        } = reply(tool(r#"{"minutes":30}"#), true).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(minutes, 30);
-        prompt.tool_call = Some((message, call_id));
-        prompt.evidence = Some(evidence());
-        let next = request_body(&prompt).unwrap();
+        assert_eq!(next["messages"][1], initial["messages"][1]);
         assert_eq!(
             next["messages"][2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
             "opaque"
         );
         assert_eq!(next["messages"][3]["tool_call_id"], "call-1");
         assert_eq!(next["tools"], initial["tools"]);
+        assert_eq!(next["provider"], initial["provider"]);
+        let content = next["messages"][3]["content"].as_str().unwrap();
+        assert!(!content.contains("example.invalid"));
+        assert_eq!(
+            serde_json::from_str::<Value>(content).unwrap()["issues"][0]["count"],
+            5
+        );
         assert!(reply(tool(r#"{"minutes":30}"#), false).is_err());
     }
 
@@ -434,6 +459,51 @@ mod tests {
             .unwrap()
             .push(json!({}));
         assert!(reply(repeated, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn rig_run_rejects_disabled_and_repeated_lookups_even_if_the_adapter_allows_them() {
+        for tools in [false, true] {
+            let requests = std::cell::Cell::new(0);
+            let reads = std::cell::Cell::new(0);
+            let result = agent::run(
+                input(tools),
+                |_| {
+                    requests.set(requests.get() + 1);
+                    async { Ok(reply(tool(r#"{"minutes":30}"#), true).unwrap()) }
+                },
+                |_| {
+                    reads.set(reads.get() + 1);
+                    async { Ok(evidence()) }
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(Failure::Model)));
+            assert_eq!(
+                (requests.get(), reads.get()),
+                if tools { (2, 1) } else { (1, 0) }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_read_ends_the_run_without_a_retry_or_another_model_request() {
+        let requests = std::cell::Cell::new(0);
+        let reads = std::cell::Cell::new(0);
+        let result = agent::run(
+            input(true),
+            |_| {
+                requests.set(requests.get() + 1);
+                async { Ok(reply(tool(r#"{"minutes":30}"#), true).unwrap()) }
+            },
+            |_| {
+                reads.set(reads.get() + 1);
+                async { Err(Failure::Unavailable) }
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(Failure::Unavailable)));
+        assert_eq!((requests.get(), reads.get()), (1, 1));
     }
 
     #[test]

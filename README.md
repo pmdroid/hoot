@@ -53,6 +53,12 @@ Hoot starts paused. Sign in as an active Slack workspace owner or admin and conf
 
 Ask `@Hoot what checkout errors appeared in the past 30 minutes?` or use `@Hoot sentry 30m` for an explicit lookup with any chat model. The latter accepts 1–60 minutes. A text-only model can discuss shared evidence. It cannot initiate service reads. Each participant gets a separately addressed reply under the original root. A teammate can follow up without another mention for 30 minutes after the last admitted question. A later question can see up to 12 prior confirmed turns from that root, within the input budget.
 
+### Agent loop and sessions
+
+Each question starts a fresh [Rig](https://github.com/0xPlaygrounds/rig) `AgentRun`. Rig decides when to request a model response, process a tool call or finish. Hoot's OpenRouter adapter handles model requests and preserves the selected route, price limits and privacy settings. A run can make one Sentry read and up to two model requests. The OpenRouter setup test uses the same loop with synthetic evidence and an empty history.
+
+Hoot owns authorization, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and checks the caller, audience and job scope before each model request, Sentry read and Slack reply. Revoking access stops the run. Rig's temporary messages and tool results are discarded when the question ends.
+
 ### Operating limits and recovery
 
 * Hoot sends admitted question text, bounded same-thread history and eligible summaries to the selected OpenRouter route. Avoid sharing secrets in Slack. Use the dedicated key's spend limit for a hard aggregate cap. The adapter requires parameter support, disables fallback and provider data collection, caps provider prices at USD 20 per million input tokens and USD 80 per million output tokens with no fixed request charge, and allows at most two 700-token completions per run. A listed model can fail testing if it has no qualifying route.
@@ -72,4 +78,5 @@ Ask `@Hoot what checkout errors appeared in the past 30 minutes?` or use `@Hoot 
 | Admin UI, model picker and credential rotation | [React components](ui/src), [static assets](assets), [settings.rs](src/settings.rs) |
 | Socket Mode, membership and posting | [slack.rs](src/slack.rs), [socket.rs](src/slack/socket.rs) |
 | Durable thread history and outbox | [queue.rs](src/queue.rs), [migrations](migrations) |
+| Rig agent loop and tool results | [agent.rs](src/agent.rs) |
 | Authorization, dispatch and evidence | [policy.rs](src/policy.rs), [worker.rs](src/worker.rs), [providers](src/providers) |

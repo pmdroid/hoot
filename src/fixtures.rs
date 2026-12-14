@@ -150,10 +150,12 @@ impl Providers for FakeProviders {
     }
     async fn chat(&self, _key: &str, prompt: &Prompt) -> Result<Reply> {
         self.prompts.lock().unwrap().push(prompt.clone());
-        if prompt.tools && prompt.evidence.is_none() && prompt.history.is_empty() {
+        if prompt.tools && prompt.exchange.is_none() && prompt.history.is_empty() {
             return Ok(Reply::Lookup {
                 minutes: 30,
-                message: serde_json::json!({"role":"assistant"}),
+                message: serde_json::json!({"role":"assistant","tool_calls":[{
+                    "id":"call","type":"function","function":{"name":"sentry_issues","arguments":"{\"minutes\":30}"}
+                }]}),
                 call_id: "call".into(),
             });
         }

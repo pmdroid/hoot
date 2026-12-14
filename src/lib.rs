@@ -4,6 +4,7 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 use sqlx::{PgPool, Postgres, Transaction};
 
+mod agent;
 pub mod auth;
 pub mod config;
 pub mod policy;
