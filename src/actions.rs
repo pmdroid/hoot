@@ -230,7 +230,7 @@ async fn directory(app: &App, j: &Job, field: &str, filter: Option<String>) -> R
 }
 // Only match standalone human requests. A quote, code snippet or model
 // suggestion must never bypass the normal proposal and confirmation path.
-pub(crate) fn stop_reading(text: &str) -> bool {
+fn channel_request(text: &str) -> String {
     let normalized = text
         .trim()
         .trim_end_matches(['.', '!', '?'])
@@ -247,8 +247,15 @@ pub(crate) fn stop_reading(text: &str) -> bool {
     ] {
         request = request.strip_prefix(prefix).unwrap_or(request);
     }
+    request
+        .trim_end_matches(" please")
+        .trim_end_matches(',')
+        .to_owned()
+}
+
+pub(crate) fn stop_reading(text: &str) -> bool {
     matches!(
-        request.trim_end_matches(" please").trim_end_matches(','),
+        channel_request(text).as_str(),
         "stop reading this channel"
             | "stop listening to this channel"
             | "only respond to mentions"
@@ -261,6 +268,35 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         return poll(app, j, parent).await.map(Some);
     }
     let text = j.text.trim();
+    if j.mention
+        && matches!(
+            channel_request(text).as_str(),
+            "follow this channel"
+                | "start following this channel"
+                | "start reading this channel"
+                | "enable smart mode"
+                | "turn on smart mode"
+        )
+    {
+        worker::authorized(app, j, &[Operation::Configure]).await?;
+        let w = queue::live_workspace(app, j).await?;
+        if w.reply_mode == "smart" {
+            return Ok(Some(
+                "I’m already following this channel in Smart mode.".into(),
+            ));
+        }
+        if !admin(&mut *app.db.acquire().await?, j).await? {
+            return Ok(Some(
+                "A Hoot admin can ask me to follow this channel and confirm Smart mode.".into(),
+            ));
+        }
+        let action = Action::Behavior(crate::tools::Mode {
+            mode: "smart".into(),
+        });
+        return stage(app, j, action, json!({"revision":w.revision}))
+            .await
+            .map(Some);
+    }
     if stop_reading(text) {
         let action = Action::Behavior(crate::tools::Mode {
             mode: "mentions".into(),

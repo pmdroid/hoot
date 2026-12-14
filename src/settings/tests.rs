@@ -345,7 +345,7 @@ async fn discovery_upgrade_invalidates_old_linear_scope(db: sqlx::PgPool) -> any
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL"]
-async fn smart_default_preserves_installed_channel_modes(db: PgPool) -> anyhow::Result<()> {
+async fn mentions_default_preserves_installed_channel_modes(db: PgPool) -> anyhow::Result<()> {
     for migration in crate::MIGRATIONS.iter().filter(|m| m.version < 13) {
         sqlx::raw_sql(&migration.sql).execute(&db).await?;
     }
@@ -365,6 +365,6 @@ async fn smart_default_preserves_installed_channel_modes(db: PgPool) -> anyhow::
         sqlx::query_scalar("SELECT reply_mode FROM workspace ORDER BY team_id")
             .fetch_all(&db)
             .await?;
-    assert_eq!(modes, ["mentions", "threads", "all", "smart"]);
+    assert_eq!(modes, ["mentions", "threads", "all", "mentions"]);
     Ok(())
 }

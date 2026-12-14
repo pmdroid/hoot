@@ -763,6 +763,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     auth::check_write(&mut tx, &session).await?;
     let saved = sqlx::query_as::<_, Workspace>(
         "UPDATE workspace SET active=true, channel=$4, pending_sources=$5,
+             reply_mode=CASE WHEN channel=$4 THEN reply_mode ELSE 'mentions' END,
              revision=revision+1, scope_revision=scope_revision+1
          WHERE team_id=$1 AND generation=$2 AND revision=$3 AND active=$6 RETURNING *",
     )

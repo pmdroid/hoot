@@ -113,7 +113,7 @@ tools! {
     "github_get_issue",GhIssue,GhNumber,github,"Read a GitHub issue by repo and issue number.";
     "slack_search_messages",SlackSearch,Search,always,"Find a substring in the last page of up to 100 top-level messages of this channel. Returns up to 10 human posts.";
     "slack_read_channel",SlackHistory,Empty,always,"Read up to ten recent human posts in the current channel.";
-    "response_behavior",Behavior,Mode,always,"Propose quiet or resume for this thread. For this channel, any participant may request mentions (stop reading, only reply to @Hoot). Admins may choose smart (judge when useful), threads (30-minute follow-ups) or all (every message). Only act on an explicit current request.";
+    "response_behavior",Behavior,Mode,always,"Propose quiet or resume for this thread. For this channel, any participant may request mentions (stop reading, only reply to @Hoot). Admins may choose smart (follow this channel and reply selectively), threads (30-minute follow-ups) or all (every message). Only act on an explicit current request.";
     "config_connections",Connections,Empty,always,"List installed apps, current model and channel response mode.";
     "manage_connection",Manage,Manage,always,"Admin operation test for a live check or setup for secure add or rotation, or disconnect to propose removal and pause Hoot. Providers github, linear, datadog, sentry or openrouter.";
     "artifact_html",Mockup,Html,always,"Generate a static mockup fragment under 2400 bytes. Balanced div, span, p, section, main, h1, h2, h3, button, strong, ul, li only. Only attribute style with double quotes, simple CSS. No URLs, scripts or images. Then render or upload.";
