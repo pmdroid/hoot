@@ -222,7 +222,8 @@ fn reply(
         if part.is_empty() {
             break;
         }
-        blocks.push(json!({"type":"section","text":{"type":"plain_text","text":part}}));
+        blocks
+            .push(json!({"type":"section","expand":true,"text":{"type":"plain_text","text":part}}));
     }
     if !links.is_empty() {
         blocks.push(json!({"type":"context", "elements":links}));
@@ -463,6 +464,24 @@ impl Slack for Client {
         Ok(result)
     }
 
+    async fn working(&self, job: &Job, busy: bool) -> Result<()> {
+        ensure!(
+            job.team_id == self.config.team_id && job.generation == self.config.generation,
+            "stale Slack installation"
+        );
+        let req = self
+            .http
+            .post(format!("{}/assistant.threads.setStatus", self.api()))
+            .bearer_auth(&self.config.bot_token)
+            .json(&json!({
+                "channel_id":job.channel,
+                "thread_ts":job.root,
+                "status":if busy {"is working…"} else {""}
+            }));
+        read(req).await?;
+        Ok(())
+    }
+
     async fn post(&self, job: &Job, text: &str) -> Delivery {
         if job.team_id != self.config.team_id || job.generation != self.config.generation {
             return Delivery::Rejected;
@@ -482,7 +501,13 @@ impl Slack for Client {
             .bearer_auth(&self.config.bot_token)
             .json(&body);
         match request(req).await {
-            Ok((status, data)) => delivery(status, &data, &job.channel),
+            Ok((status, data)) => {
+                let truncated = data["response_metadata"]["warnings"]
+                    .as_array()
+                    .is_some_and(|warnings| warnings.iter().any(|w| w == "message_truncated"));
+                tracing::info!(run=%job.id, reply_chars=text.chars().count(), truncated, ok=data["ok"]==true, "Slack reply");
+                delivery(status, &data, &job.channel)
+            }
             Err(_) => Delivery::Uncertain,
         }
     }

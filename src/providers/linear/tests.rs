@@ -17,7 +17,7 @@ fn create() -> Create {
         project: Some("Checkout".into()),
         team: None,
         title: "Timeout".into(),
-        description: "Fix".into(),
+        description: Some("Fix".into()),
     }
 }
 fn projects(nodes: Vec<Value>) -> Value {
@@ -130,7 +130,12 @@ async fn stub(
         } else {
             json!({"projects":{"nodes":[project(ONE,"Checkout")],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}})
         }
-    } else if query.contains("HootTeams") {
+    } else if query.contains("HootOpen") {
+        let mut i = issue();
+        i["project"] = Value::Null;
+        i["state"] = json!({"name":"Todo","type":"unstarted"});
+        json!({"issues":{"nodes":[i],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}})
+    } else if query.contains("HootTeam") {
         json!({"teams":{"nodes":[{"id":TEAM,"key":"ENG","name":"Engineering"}],"pageInfo":{"hasNextPage":false}}})
     } else if query.contains("HootProject") {
         projects(vec![project(ONE, "Checkout")])
@@ -145,7 +150,11 @@ async fn stub(
     } else if query.contains("HootIssue") {
         json!({"issue":issue()})
     } else if query.contains("issueCreate") {
-        json!({"issueCreate":{"issue":issue(),"success":true}})
+        let mut i = issue();
+        if body["variables"]["input"].get("projectId").is_none() {
+            i["project"] = Value::Null;
+        }
+        json!({"issueCreate":{"issue":i,"success":true}})
     } else {
         return Json(json!({"errors":[{"message":"private"}]}));
     };
@@ -154,6 +163,7 @@ async fn stub(
 
 #[tokio::test]
 async fn live_directory_search_and_confirmed_creation_use_server_ids() -> Result<()> {
+    logs_distinguish_empty_and_partial_without_request_or_response_content().await?;
     let calls = Calls::default();
     let router = Router::new()
         .route("/", post(stub))
@@ -201,6 +211,41 @@ async fn live_directory_search_and_confirmed_creation_use_server_ids() -> Result
         let rows = query(&client, key, WORKSPACE, &action, None).await?;
         assert_eq!(rows.data["issues"].as_array().unwrap().len(), count);
     }
+    let open = |team: &str| {
+        Action::OpenIssues(crate::tools::OpenIssues {
+            team: Some(team.into()),
+            after: Some("cursor".into()),
+        })
+    };
+    let page = query(&client, key, WORKSPACE, &open("ENG"), None)
+        .await?
+        .data;
+    assert_eq!(page["issues"][0]["identifier"], "ENG-42");
+    assert!(page["issues"][0]["project"].is_null());
+    assert_eq!(page["next_cursor"], "next");
+    assert!(
+        query(&client, key, WORKSPACE, &open("QA"), None)
+            .await
+            .is_err()
+    );
+    let team_only = Action::Create(Create {
+        project: None,
+        team: Some("ENG".into()),
+        ..create()
+    });
+    let destination = query(&client, key, WORKSPACE, &team_only, None).await?.data;
+    assert_eq!(destination["team_id"], TEAM);
+    query(&client, key, WORKSPACE, &team_only, Some(&destination)).await?;
+    {
+        let log = calls.lock().unwrap();
+        let input = &log.last().unwrap().1["variables"]["input"];
+        assert_eq!(input["teamId"], TEAM);
+        assert!(input.get("projectId").is_none());
+        assert!(log.iter().any(|(_, b)| b["variables"]["after"] == "cursor"
+            && b["variables"]["filter"]["team"]["key"]["eq"] == "ENG"
+            && b["variables"]["filter"]["state"]["type"]["in"]
+                == json!(["triage", "backlog", "unstarted", "started"])));
+    }
     let a = Action::Create(create());
     let target = query(&client, key, WORKSPACE, &a, None).await?.data;
     assert!(
@@ -227,5 +272,59 @@ async fn live_directory_search_and_confirmed_creation_use_server_ids() -> Result
             .any(|(_, b)| b["variables"]["filter"]["id"]["eq"] == ONE)
     );
     server.abort();
+    Ok(())
+}
+
+// Run before the other HTTP cases so they cannot race registration of the same tracing callsite.
+async fn logs_distinguish_empty_and_partial_without_request_or_response_content() -> Result<()> {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Capture::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
+    client.linear_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    let router = Router::new().route(
+        "/",
+        post(|Json(body): Json<Value>| async move {
+            let mut res = json!({"data":projects(vec![])});
+            if body["partial"] == true {
+                res["errors"] = json!([{"message":"private-error"}]);
+            }
+            Json(res)
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    for partial in [false, true] {
+        let r = graphql(
+            &client,
+            "Bearer private-secret",
+            "projects",
+            json!({"partial":partial,"query":"private-filter"}),
+        )
+        .await;
+        assert_eq!(r.is_err(), partial);
+    }
+    server.abort();
+    let output = String::from_utf8(log.0.lock().unwrap().clone())?;
+    assert!(
+        output.contains("ok=true") && output.contains("empty=true") && output.contains("ok=false")
+    );
+    assert!(!output.contains("private-"));
     Ok(())
 }

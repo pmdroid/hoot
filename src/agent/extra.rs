@@ -112,8 +112,9 @@ tools! {
     "linear_list_projects",Projects,Directory,linear,"Discover visible Linear projects with IDs and teams. Optional name query. Pass next_cursor as after for more pages. State when results are partial.";
     "linear_list_teams",Teams,Directory,linear,"List visible Linear teams and keys. Optional name query and after cursor.";
     "linear_get_project",GetProject,Project,linear,"Read Linear project details by exact name or discovered ID. Ask which project when multiple match.";
+    "linear_list_open_issues",OpenIssues,OpenIssues,linear,"List open issues across visible teams or pass a team key. No project or keyword required. Includes backlog, triage and in-progress work. Use next_cursor as after to continue.";
     "linear_search_issues",Search,IssueSearch,linear,"Find up to ten issues by title across visible teams. Optional project name or ID.";
-    "linear_create_issue",Create,Create,writer,"Draft a Linear issue for confirmation only on explicit request. Use a project name or ID and team key only if clear from the conversation. Never guess. Omit unknown fields and ask the user to clarify ambiguous choices.";
+    "linear_create_issue",Create,Create,writer,"Draft a Linear issue for confirmation only on explicit request. Supply a title summarizing the user request. Description is optional. A team key alone creates an issue without a project. Include a project only when requested. Never guess. Omit unknown fields and ask the user to clarify ambiguous choices.";
     "linear_comment",Comment,Comment,writer,"Draft a comment on an issue for confirmation only on explicit request.";
     "linear_update_status",Status,Status,writer,"Draft a workflow transition for confirmation on explicit request. Use exact status name.";
     "linear_follow_issue",Follow,Issue,linear,"On request, propose following issue state and linked pull requests in this thread for 24 hours.";

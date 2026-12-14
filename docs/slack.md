@@ -29,8 +29,10 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 | `channels:history` | Read recent channel posts, receive follow-ups and recognize posted replies. |
 | `channels:read` | List channels and check visibility and membership. |
 | `users:read` | Verify bot identity, active members and workspace roles. |
-| `chat:write` | Post replies in the original thread. |
+| `chat:write` | Show progress and post replies in the original thread. |
 | `files:write` | Optional. Upload confirmed HTML or PNG mockups. |
+
+For requests taking longer than half a second, Hoot shows **Hoot is working…** in the original thread using [Slack’s native status indicator](https://docs.slack.dev/reference/methods/assistant.threads.setStatus/). Hoot clears it when the investigation ends. Slack also clears it on reply or after two minutes. If the workspace rejects status updates, replies still work. No extra scopes are needed.
 
 ## 3. Pin the installation
 
@@ -71,7 +73,7 @@ To add a dashboard admin, the Hoot owner copies the member ID from the person’
 
 ## 5. Verify in Slack
 
-This test shares real results with the channel and may incur OpenRouter charges. Send a new message using a real mention from Slack's picker, using a connected app. Try `@Hoot sentry 30m`, `@Hoot linear ENG-42` with a real issue key, or `@Hoot datadog`. These work with any configured chat model. Expect one reply addressed to you in that thread. Have another active workspace member ask a follow-up in the same thread without mentioning Hoot. After 30 minutes without an accepted question, mention Hoot again.
+This test shares real results with the channel and may incur OpenRouter charges. Send a new message using a real mention from Slack's picker, using a connected app. With a tool-capable model, try `@Hoot what's still open for the Engineering team in Linear?` or `@Hoot which Datadog monitors are alerting?` Expect one reply addressed to you in that thread. Have another active workspace member ask a follow-up in the same thread without mentioning Hoot. After 30 minutes without an accepted question, mention Hoot again.
 
 Use **Pause Hoot** to stop new questions and block queued replies. An existing admin session can pause during a Slack outage. Messages already sent to Slack cannot be recalled.
 

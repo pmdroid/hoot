@@ -20,7 +20,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
    | Mode | Behavior in Slack |
    | --- | --- |
    | **Tool calls** | A question like `@Hoot which errors appeared in the last 30 minutes?` can trigger one approved Sentry lookup. Configured [Linear](linear.md) and [Datadog](datadog.md) tools are also available in this mode. Combine up to six distinct calls per investigation. Try asking Hoot to compare errors, trace metadata and related issues. |
-   | **Text only** | Use `@Hoot sentry 30m`, `@Hoot linear ENG-42` or `@Hoot datadog`. Hoot reads the connected source and passes a summary to the model. These commands work in both modes. Use `@Hoot linear projects` or `@Hoot linear teams` for direct directory results. |
+   | **Text only** | Use `@Hoot sentry 30m`, `@Hoot linear ENG-42` or `@Hoot datadog`. Hoot reads the connected source and passes a summary to the model. These shortcuts support text-only models. Use `@Hoot linear projects` or `@Hoot linear teams` for direct directory results. |
    | **No text chat** | Disabled. Hoot requires text input and output through Chat Completions. |
 
 4. Select **Test model**. Hoot checks a synthetic conversation. For tool-capable models it also tests a tool call and sends a fictional result back to the model. This uses no live Sentry data.

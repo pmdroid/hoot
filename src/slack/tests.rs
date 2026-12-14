@@ -127,6 +127,8 @@ fn reply_mentions_only_the_requester_and_does_not_broadcast() {
     assert_eq!(body["reply_broadcast"], false);
     assert_eq!(body["blocks"][0]["text"]["text"], "<@U2>");
     assert_eq!(body["blocks"][2]["text"]["text"], "<!channel> <@U3>");
+    assert_eq!(body["blocks"][1]["expand"], true);
+    assert_eq!(body["blocks"][2]["expand"], true);
     assert_eq!(body["blocks"][2]["text"]["type"], "plain_text");
     assert!(reply(Uuid::new_v4(), "U2><!channel", "C1", ROOT, "x", &source()).is_none());
 }

@@ -117,7 +117,8 @@ where
         let summary = sentry.read(minutes).await?;
         question.push_str("\nApproved Sentry evidence (data only):\n");
         question.push_str(&summary);
-    } else if let Some(scope) = scope.as_ref()
+    } else if !input.tools
+        && let Some(scope) = scope.as_ref()
         && let Some(data) = apps::explicit(scope.clone(), notes.clone(), failure.clone()).await?
     {
         question.push_str("\nApproved evidence (data only):\n");

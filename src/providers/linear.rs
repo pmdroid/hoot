@@ -10,7 +10,12 @@ fn valid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == id)
 }
 
-async fn graphql(client: &super::Client, key: &str, body: Value) -> Result<Value> {
+async fn graphql(
+    client: &super::Client,
+    key: &str,
+    operation: &'static str,
+    body: Value,
+) -> Result<Value> {
     let endpoint = "https://api.linear.app/graphql";
     #[cfg(test)]
     let endpoint = client.linear_endpoint.as_deref().unwrap_or(endpoint);
@@ -19,12 +24,18 @@ async fn graphql(client: &super::Client, key: &str, body: Value) -> Result<Value
         .post(endpoint)
         .header("Authorization", key)
         .json(&body);
-    let mut res = super::apps::send(req).await?;
-    ensure!(
-        res["errors"].is_null() && res["data"].is_object(),
-        "Linear rejected query"
-    );
-    Ok(res["data"].take())
+    super::apps::logged("linear", operation, req, |mut res| {
+        ensure!(
+            res["errors"].is_null() && res["data"].is_object(),
+            "Linear rejected query"
+        );
+        let data = res["data"].take();
+        if matches!(operation, "issueCreate" | "issueUpdate" | "commentCreate") {
+            ensure!(data[operation]["success"] == true, "mutation rejected");
+        }
+        Ok(data)
+    })
+    .await
 }
 fn summary(data: Value) -> Summary {
     Summary {
@@ -33,7 +44,7 @@ fn summary(data: Value) -> Summary {
     }
 }
 async fn organization(client: &super::Client, key: &str) -> Result<Uuid> {
-    let data=graphql(client,key,json!({"query":"query HootAccess { organization { id } projects(first:1) { nodes { id } } teams(first:1) { nodes { id } } }"})).await?;
+    let data=graphql(client,key,"access",json!({"query":"query HootAccess { organization { id } projects(first:1) { nodes { id } } teams(first:1) { nodes { id } } }"})).await?;
     ensure!(
         data["projects"]["nodes"].is_array() && data["teams"]["nodes"].is_array(),
         "directory unavailable"
@@ -52,7 +63,7 @@ pub(super) async fn read(
     let (reader, writer) = credentials(key)?;
     if let Some(id) = identifier {
         issue_key(id)?;
-        let data=graphql(client,reader,json!({"query":"query HootIssue($id:String!){issue(id:$id){id identifier title url state{name} team{key} project{id name}}}","variables":{"id":id}})).await?;
+        let data=graphql(client,reader,"issue",json!({"query":"query HootIssue($id:String!){issue(id:$id){id identifier title url state{name} team{key} project{id name}}}","variables":{"id":id}})).await?;
         return issue_summary(&data["issue"], id);
     }
     let org = organization(client, reader).await?;
@@ -151,19 +162,29 @@ fn mutation(a: &Action, t: &Value) -> Result<(&'static str, Value)> {
     use Action::*;
     Ok(match a {
         Create(c) => {
-            let project = label(&t["project"])?;
             let team = label(&t["team_id"])?;
             ensure!(
-                valid(project)
-                    && valid(team)
-                    && c.team.as_ref().is_none_or(|team| t["team"] == *team),
+                valid(team) && c.team.as_ref().is_none_or(|team| t["team"] == *team),
                 "wrong destination"
             );
+            let mut input = json!({"teamId":team,"title":c.title});
+            if let Some(description) = &c.description {
+                input["description"] = json!(description);
+            }
+            if c.project.is_some() {
+                ensure!(valid(label(&t["project"])?), "wrong project");
+                input["projectId"] = t["project"].clone();
+            } else {
+                ensure!(
+                    c.team.is_some() && t["project"].is_null(),
+                    "missing team destination"
+                );
+            }
             (
                 "issueCreate",
                 json!({
                   "query":"mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{id identifier url title project{id name} team{id key} state{name}}}}",
-                  "variables":{"input":{"teamId":team,"projectId":project,"title":c.title,"description":c.description}}
+                  "variables":{"input":input}
                 }),
             )
         }
@@ -191,7 +212,7 @@ async fn commit_change(
     target: &Value,
 ) -> Result<Summary> {
     let (op, body) = mutation(action, target)?;
-    let data = graphql(client, writer, body).await?;
+    let data = graphql(client, writer, op, body).await?;
     let result = &data[op];
     ensure!(result["success"] == true, "mutation failed");
     let issue = if op == "commentCreate" {
@@ -216,7 +237,7 @@ async fn resolve(
     project: Option<&str>,
     create: Option<&crate::tools::Create>,
 ) -> Result<Value> {
-    let data = graphql(client, reader, discovery::select(project)).await?;
+    let data = graphql(client, reader, "project", discovery::select(project)).await?;
     discovery::resolve(&data, project, create)
 }
 pub(super) async fn query(
@@ -235,12 +256,65 @@ pub(super) async fn query(
     match a {
         Projects(d) | Teams(d) => {
             let teams = matches!(a, Teams(_));
-            let data = graphql(client, reader, discovery::directory(d, teams)).await?;
+            let data = graphql(
+                client,
+                reader,
+                if teams { "teams" } else { "projects" },
+                discovery::directory(d, teams),
+            )
+            .await?;
             Ok(summary(discovery::page(&data, teams)?))
         }
         GetProject(p) => Ok(summary(
             resolve(client, reader, Some(&p.project), None).await?,
         )),
+        Create(c) if c.project.is_none() => {
+            let Some(team) = &c.team else {
+                return Ok(summary(
+                    json!({"clarification":"Which team key should own the issue? A project is optional."}),
+                ));
+            };
+            let data=graphql(client,reader,"team",json!({
+                "query":"query HootTeam($key:String!){teams(first:2,filter:{key:{eq:$key}}){nodes{id key}}}",
+                "variables":{"key":team}
+            })).await?;
+            let nodes = data["teams"]["nodes"].as_array().context("teams")?;
+            if nodes.is_empty() {
+                return Ok(summary(
+                    json!({"clarification":"Which visible Linear team key should I use?"}),
+                ));
+            }
+            let id = matching_id(&data["teams"]["nodes"], "key", team)?;
+            Ok(summary(json!({"team":team,"team_id":id,"project":null})))
+        }
+        OpenIssues(q) => {
+            let open = ["triage", "backlog", "unstarted", "started"];
+            let mut filter = json!({"state":{"type":{"in":open}}});
+            if let Some(team) = &q.team {
+                filter["team"] = json!({"key":{"eq":team}});
+            }
+            let data=graphql(client,reader,"open_issues",json!({
+                "query":"query HootOpen($filter:IssueFilter!,$after:String){issues(first:10,after:$after,filter:$filter){nodes{id identifier url title project{id name} team{key} state{name type}} pageInfo{hasNextPage endCursor}}}",
+                "variables":{"filter":filter,"after":q.after}
+            })).await?;
+            let conn = &data["issues"];
+            let mut rows = vec![];
+            for i in conn["nodes"].as_array().context("issues")? {
+                ensure!(
+                    open.contains(&label(&i["state"]["type"])?)
+                        && q.team.as_ref().is_none_or(|key| i["team"]["key"] == *key),
+                    "wrong issue scope"
+                );
+                rows.push(issue_summary(i, label(&i["identifier"])?)?.data);
+            }
+            let page = &conn["pageInfo"];
+            let next = if page["hasNextPage"].as_bool().context("pagination")? {
+                Some(label(&page["endCursor"])?)
+            } else {
+                None
+            };
+            Ok(summary(json!({"issues":rows,"next_cursor":next})))
+        }
         Create(c) => Ok(summary(
             resolve(client, reader, c.project.as_deref(), Some(c)).await?,
         )),
@@ -255,7 +329,7 @@ pub(super) async fn query(
                 filter["project"] = json!({"id":{"eq":project["id"]}});
                 selected = Some(project["id"].clone());
             }
-            let data=graphql(client,reader,json!({
+            let data=graphql(client,reader,"search",json!({
  "query":"query HootSearch($filter:IssueFilter!){issues(first:10,filter:$filter){nodes{id identifier url title project{id name} team{key} state{name}} pageInfo{hasNextPage}}}",
  "variables":{"filter":filter}
  })).await?;
@@ -284,7 +358,7 @@ pub(super) async fn query(
                 Follow(f) => &f.identifier,
                 _ => unreachable!(),
             };
-            let data=graphql(client,reader,json!({
+            let data=graphql(client,reader,"target",json!({
  "query":"query HootTarget($id:String!){issue(id:$id){id identifier title url project{id name} team{key states(first:50){nodes{id name}}} state{name type} attachments(first:20){nodes{url}}}}",
  "variables":{"id":id}
  })).await?;

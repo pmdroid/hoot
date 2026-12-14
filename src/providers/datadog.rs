@@ -1,4 +1,4 @@
-use super::apps::{Summary, label, send};
+use super::apps::{Summary, label, logged};
 use crate::tools::Action;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -33,15 +33,22 @@ fn request(
         .header("DD-APPLICATION-KEY", app))
 }
 pub(super) async fn verify(client: &super::Client, key: &str, site: &str) -> Result<()> {
-    let data = send(request(
-        &client.http,
-        key,
-        site,
-        reqwest::Method::GET,
-        "v2/validate_keys",
-    )?)
+    logged(
+        "datadog",
+        "validate",
+        request(
+            &client.http,
+            key,
+            site,
+            reqwest::Method::GET,
+            "v2/validate_keys",
+        )?,
+        |data| {
+            ensure!(data["status"] == "ok", "invalid credentials");
+            Ok(data)
+        },
+    )
     .await?;
-    ensure!(data["status"] == "ok", "invalid credentials");
     Ok(())
 }
 fn link(site: &str, path: &str) -> String {
@@ -73,7 +80,7 @@ async fn search(client: &super::Client, key: &str, site: &str, q: &str) -> Resul
         "v1/monitor/search",
     )?
     .query(&[("query", q), ("per_page", "10")]);
-    let data = send(req).await?;
+    let data = logged("datadog", "monitors", req, Ok).await?;
     Ok(Summary {
         data: monitors(&data)?,
         link: link(site, "monitors/manage"),
@@ -156,7 +163,7 @@ pub(super) async fn query(
         }
         _ => anyhow::bail!("unsupported"),
     };
-    let data = send(req).await?;
+    let data = logged("datadog", kind, req, Ok).await?;
     Ok(Summary {
         link: link(site, path),
         data: json!({"source":"datadog","type":kind,"service":service,"environment":env,"minutes":minutes,"as_of_unix":now,"rows":project(&data,kind,service.as_deref(),env.as_deref())?}),

@@ -10,7 +10,7 @@ Slack authenticates Hoot dashboard admins. One admin authorizes the shared Linea
 2. Set `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` in the Hoot runtime environment. Restart Hoot after changing these values. Keep the client secret out of Slack and the browser.
 3. In **Apps → Linear → Connect**, choose **Linear app · OAuth**. Leave confirmed changes unchecked for read-only access. Checking the option requests `read,write` for the shared app.
 4. Select **Connect with Linear**. Approve in the correct workspace within ten minutes in the same browser. Hoot checks workspace, project list and team list access, stores the access and refresh tokens encrypted in PostgreSQL and pauses replies. Review **Activation** and reactivate.
-5. Try `@Hoot linear ENG-42` with a real project issue. If access is revoked, use **Manage → Reconnect with Linear**. Hoot rotates the refresh token automatically before access expires. Disconnecting erases the local credentials. Revoke the app in Linear when retiring it.
+5. With a tool-capable model, try `@Hoot how is ENG-42 going?` with a real issue key. If access is revoked, use **Manage → Reconnect with Linear**. Hoot rotates the refresh token automatically before access expires. Disconnecting erases the local credentials. Revoke the app in Linear when retiring it.
 
 ## Connect using API keys
 
@@ -25,13 +25,13 @@ To remove this connection, choose **Manage → Disconnect** and confirm. Hoot de
 
 ## Search, change and follow issues
 
-Use `@Hoot linear projects` or `@Hoot linear teams` with any chat model. These commands show one page of up to 20 projects or 30 teams. Append a name filter such as `@Hoot linear projects checkout` to narrow results. Lists exclude archived entries by default.
+Choose a model with tool calling in Apps → OpenRouter. Ask `@Hoot which Linear teams and projects can you see?` Hoot can look up each independently. Rig can follow page cursors within its six-call budget. The tools are `linear_list_projects`, `linear_list_teams` and `linear_get_project`.
 
-With tool calling enabled, ask `@Hoot which Linear projects can you access?` or `@Hoot show me the status and teams for Checkout`. Rig can follow the next page cursor within its six-call budget. The tools are `linear_list_projects`, `linear_list_teams` and `linear_get_project`.
+Ask `@Hoot what’s still open for PAS?` or use a team name. Hoot can discover the team key and call `linear_list_open_issues` in the same turn. Each page contains up to ten issues in triage, backlog, unstarted or started states. Issues without a project are included. Try following up with `Can you create a test issue for that team?` A description is optional.
 
-Search up to ten matching issue titles across all accessible projects or a specific project. Try `@Hoot find Linear issues about timeouts in Checkout`. A direct lookup like `@Hoot linear ENG-42` also works on accessible issues without a project.
+Search up to ten matching issue titles across all accessible projects or a specific project. Try `@Hoot find Linear issues about timeouts in Checkout`. An issue lookup like `@Hoot is ENG-42 done?` also works on accessible issues without a project.
 
-When creating an issue, specify the project and team if known. Hoot checks the destination against Linear before drafting. If names collide or more than one team could own the issue, it asks for clarification. Review the project name, ID and team in the preview. Hoot checks them again before applying a confirmation.
+To draft a team issue without a project, try `@Hoot create an issue for team PAS without a project titled Test checkout. Description is Verify checkout on staging.` Include the project name or ID if you want one. Hoot checks the destination against Linear before drafting. If names collide or more than one team could own the issue, it asks for clarification. Check the team and whether the preview names a project or says “without a project”. Hoot checks them again before applying a confirmation.
 
 For API key connections, enable changes by adding a **separate** API key in the optional writer field while entering or replacing the read key. Restrict the writer to the intended teams and grant project read, issue creation, comment creation and issue update permissions as needed. Hoot checks that both keys access the same Linear workspace. The test makes no changes, so write access is checked when used. Leaving the writer blank on replacement restores read-only access. Both keys are encrypted together.
 
@@ -42,3 +42,9 @@ With either authentication method, try `@Hoot follow ENG-42` and confirm. Hoot p
 ## Upgrading an existing connection
 
 Migration 0010 preserves encrypted credentials, removes the previous single-project restriction and pauses workspaces connected to Linear. Previous runs and pending confirmations lose access. Review the teams and projects visible to the installation before reactivating Hoot. Start a new authorization if an OAuth flow was in progress.
+
+## Diagnose missing results
+
+Ask which teams and projects Hoot can see, then ask what is open for a specific team. An empty project list only describes the projects visible to this connection. Teams can own issues independently.
+
+For a systemd service named hoot, use `journalctl -u hoot -f` and look for `provider request`. Linear and Datadog record the provider, operation, elapsed milliseconds and success. Linear list requests include an empty flag. For example, `operation="projects" ok=true empty=true` means Linear returned an empty page. A GraphQL error, including a partial result with errors, produces `ok=false`. A missing log line means no completed request was recorded. The logs omit tokens, filters, response bodies and issue text.

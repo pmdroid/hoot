@@ -33,6 +33,8 @@ pub async fn app(db: PgPool) -> App {
 
 #[derive(Default)]
 pub struct FakeSlack {
+    pub statuses: Mutex<Vec<(String, String, bool)>>,
+    pub reject_status: AtomicBool,
     pub uploads: Mutex<Vec<(String, String, Vec<u8>)>>,
     pub external: AtomicBool,
     pub removed: AtomicBool,
@@ -92,6 +94,14 @@ impl Slack for FakeSlack {
     async fn channels(&self) -> Result<Vec<Channel>> {
         Ok(vec![self.channel("C1", None).await?])
     }
+    async fn working(&self, j: &Job, busy: bool) -> Result<()> {
+        self.statuses
+            .lock()
+            .unwrap()
+            .push((j.channel.clone(), j.root.clone(), busy));
+        ensure!(!self.reject_status.load(Ordering::Relaxed), "unsupported");
+        Ok(())
+    }
     async fn post(&self, j: &Job, text: &str) -> Delivery {
         let mut sent = self.sent.lock().unwrap();
         sent.push((j.id, j.actor.clone(), j.root.clone(), text.to_owned()));
@@ -114,6 +124,7 @@ impl Slack for FakeSlack {
 
 #[derive(Default)]
 pub struct FakeProviders {
+    pub slow_chat: AtomicBool,
     pub grants: Mutex<Vec<String>>,
     pub choices: Mutex<std::collections::VecDeque<Value>>,
     pub calls: Mutex<Vec<(String, bool)>>,
@@ -145,9 +156,15 @@ impl Providers for FakeProviders {
                 Some(json!({"teams":[{"name":"Engineering","key":"ENG"}],"next_cursor":null}))
             }
             Action::GetProject(_) => Some(json!({"name":"Checkout","teams":["ENG"]})),
-            Action::Create(c) if c.project.is_none() => {
-                Some(json!({"clarification":"Which project, Checkout or Search?"}))
+            Action::OpenIssues(_) => Some(
+                json!({"issues":[{"identifier":"ENG-42","title":"Timeout","state":"Todo"}],"next_cursor":null}),
+            ),
+            Action::Create(c) if c.project.is_none() && c.team.is_some() => {
+                Some(json!({"team":c.team,"team_id":"team","project":null}))
             }
+            Action::Create(c) if c.project.is_none() => Some(
+                json!({"clarification":"Which team key should own the issue? A project is optional."}),
+            ),
             Action::Create(_) if commit.is_none() => Some(
                 json!({"project_name":"Checkout","team":"ENG","project":if self.completed.load(Ordering::Relaxed){"changed"}else{"original"}}),
             ),
@@ -262,6 +279,9 @@ impl Providers for FakeProviders {
         })
     }
     async fn chat(&self, _key: &str, request: &Value) -> Result<Value> {
+        if self.slow_chat.load(Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        }
         self.prompts.lock().unwrap().push(request.clone());
         let messages = request["messages"].as_array().unwrap();
         let prior = messages.iter().filter(|m| m["role"] == "user").count() - 1;

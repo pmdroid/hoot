@@ -849,7 +849,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
             .count(),
         5
     );
-    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 27);
+    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 28);
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
     let calls = p.providers.calls.lock().unwrap();
     assert_eq!(
@@ -1028,7 +1028,12 @@ async fn linear_oauth_is_session_bound_and_single_use(db: PgPool) -> Result<()> 
     assert_eq!(w.linear_scope, project);
     assert_eq!(settings::secret(&p.app, "linear").await?, "Bearer original");
     p.activate().await?;
-    p.ask(1, "U2", "linear ENG-42").await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(batch(&[("linear_issue", json!({"identifier":"ENG-42"}))]));
+    p.ask(1, "U2", "How is ENG-42 going?").await?;
     assert!(
         !serde_json::to_string(&*p.providers.prompts.lock().unwrap())?.contains("Bearer original")
     );
@@ -1041,11 +1046,28 @@ async fn linear_oauth_is_session_bound_and_single_use(db: PgPool) -> Result<()> 
 async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
-    p.ask(1, "U1", "linear projects").await?;
-    p.ask(2, "U2", "linear teams ENG").await?;
-    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Checkout"));
-    assert!(p.slack.sent.lock().unwrap()[1].3.contains("Engineering"));
-    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    for (n, question, tool, expected) in [
+        (
+            1,
+            "Which Linear projects can you see?",
+            "linear_list_projects",
+            "Checkout",
+        ),
+        (2, "What about teams?", "linear_list_teams", "Engineering"),
+    ] {
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(batch(&[(tool, json!({}))]));
+        p.ask(n, "U1", question).await?;
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert!(
+            prompts.last().unwrap()["messages"]
+                .to_string()
+                .contains(expected)
+        );
+    }
     p.providers.choices.lock().unwrap().push_back(batch(&[
         ("linear_list_projects", json!({})),
         ("linear_list_teams", json!({})),
@@ -1055,7 +1077,7 @@ async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) 
         ),
     ]));
     let ambiguous = p.ask(3, "U2", "Create a ticket for the timeout").await?;
-    assert!(p.slack.sent.lock().unwrap()[2].3.contains("Which project"));
+    assert!(p.slack.sent.lock().unwrap()[2].3.contains("Which team key"));
     assert!(
         sqlx::query_scalar::<_, bool>("SELECT proposal IS NULL FROM queue_runs WHERE id=$1")
             .bind(ambiguous)
@@ -1085,6 +1107,86 @@ async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) 
             .unwrap()
             .iter()
             .any(|(_, commit)| *commit)
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.ask(1, "U1", "Hello").await?;
+    assert!(p.slack.statuses.lock().unwrap().is_empty());
+
+    p.providers.slow_chat.store(true, Ordering::Relaxed);
+    for n in 2..=3 {
+        p.slack.reject_status.store(n == 3, Ordering::Relaxed);
+        p.ask(n, "U2", "Explain further").await?;
+        assert_eq!(
+            std::mem::take(&mut *p.slack.statuses.lock().unwrap()),
+            [true, false].map(|busy| ("C1".to_owned(), "100.000001".to_owned(), busy))
+        );
+    }
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
+    p.app.policy = Arc::new(Deny(Operation::Deliver));
+    assert!(queue::admit(&p.app, &question(4, "U2", "Tell me more")).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert!(p.slack.statuses.lock().unwrap().is_empty());
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn linear_team_issue_listing_and_draft_without_a_project(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("linear_list_teams",json!({}))]),
+        batch(&[("linear_list_open_issues",json!({"team":"ENG"}))]),
+        json!({"finish_reason":"stop","message":{"role":"assistant","content":"Engineering (ENG) has ENG-42 open."}}),
+    ]);
+    p.ask(1, "U2", "What’s still open for Engineering?").await?;
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[1]["messages"].to_string().contains("Engineering"));
+        assert!(prompts[2]["messages"].to_string().contains("ENG-42"));
+    }
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_create_issue",
+        json!({"team":"ENG","title":"Test issue"}),
+    )]));
+    let id = p
+        .ask(2, "U2", "Can you create a test issue for that team?")
+        .await?;
+    assert!(
+        p.providers.prompts.lock().unwrap()[3]["messages"]
+            .to_string()
+            .contains("Engineering (ENG)")
+    );
+    assert!(
+        p.slack.sent.lock().unwrap()[1]
+            .3
+            .contains("team ENG without a project")
+    );
+    assert!(
+        !p.providers
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, write)| *write)
+    );
+    p.ask(3, "U2", &format!("confirm {id}")).await?;
+    assert!(
+        p.providers
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, write)| *write)
     );
     Ok(())
 }

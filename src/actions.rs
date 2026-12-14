@@ -106,13 +106,19 @@ pub(crate) async fn local(
 pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<String> {
     ensure!(a.valid() && a.preview(), "invalid proposal");
     let detail = match &a {
+        Action::Create(c) if c.project.is_none() => format!(
+            "Create a Linear issue for team {} without a project\n{}\n{}",
+            target["team"].as_str().context("team")?,
+            c.title,
+            c.description.as_deref().unwrap_or_default()
+        ),
         Action::Create(c) => format!(
             "Create a Linear issue in {} ({}) for team {}\n{}\n{}",
             target["project_name"].as_str().context("project")?,
             target["project"].as_str().context("project ID")?,
             target["team"].as_str().context("team")?,
             c.title,
-            c.description
+            c.description.as_deref().unwrap_or_default()
         ),
         Action::Upload(f) => format!(
             "Upload mockup.{} from this HTML fragment\n{}",
@@ -227,7 +233,8 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
             .map(Some);
     }
     let words: Vec<_> = text.split_whitespace().collect();
-    if let [cmd, kind, rest @ ..] = words.as_slice()
+    if !j.tools
+        && let [cmd, kind, rest @ ..] = words.as_slice()
         && cmd.eq_ignore_ascii_case("linear")
         && matches!(kind.to_ascii_lowercase().as_str(), "teams" | "projects")
     {
