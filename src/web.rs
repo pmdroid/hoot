@@ -4,7 +4,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Request},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
 
@@ -74,7 +74,11 @@ async fn asset(Path(name): Path<String>) -> Response {
         };
     }
     match name.as_str() {
-        "app.js" => serve!("text/javascript; charset=utf-8", "app.js"),
+        "app.js" => (
+            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            include_bytes!(concat!(env!("OUT_DIR"), "/app.js")).as_slice(),
+        )
+            .into_response(),
         "style.css" => serve!("text/css; charset=utf-8", "style.css"),
         "owl.png" => serve!("image/png", "owl.png"),
         "portrait.png" => serve!("image/png", "portrait.png"),
@@ -86,6 +90,19 @@ async fn asset(Path(name): Path<String>) -> Response {
     }
 }
 
+// These static pages include only setup instructions, so they are also
+// available to an operator who has yet to configure Slack sign-in.
+async fn guide(Path(name): Path<String>) -> Response {
+    let page = match name.as_str() {
+        "installation" => include_str!(concat!(env!("OUT_DIR"), "/installation.html")),
+        "slack" => include_str!(concat!(env!("OUT_DIR"), "/slack.html")),
+        "openrouter" => include_str!(concat!(env!("OUT_DIR"), "/openrouter.html")),
+        "sentry" => include_str!(concat!(env!("OUT_DIR"), "/sentry.html")),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    Html(page).into_response()
+}
+
 pub fn router(app: App) -> Router {
     Router::new()
         .route(
@@ -93,6 +110,11 @@ pub fn router(app: App) -> Router {
             get(|| async { Html(include_str!("../assets/index.html")) }),
         )
         .route("/assets/{name}", get(asset))
+        .route(
+            "/docs",
+            get(|| async { Redirect::to("/docs/installation") }),
+        )
+        .route("/docs/{name}", get(guide))
         .merge(auth::routes())
         .merge(settings::routes())
         .layer(DefaultBodyLimit::max(32 * 1024))

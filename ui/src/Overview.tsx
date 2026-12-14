@@ -1,0 +1,124 @@
+import { Badge, Guide, Mark, Preview, names, sourceName, useDashboard } from "./shared";
+import type { Page, Provider } from "./types";
+
+type ConnectionInfo = {
+  id: Provider | "slack";
+  label: string;
+  page: Page;
+  detail: string;
+  done: boolean;
+};
+function useConnections(): ConnectionInfo[] {
+  const {
+    session,
+    settings: { openrouter, sentry },
+  } = useDashboard();
+  return [
+    {
+      id: "slack",
+      label: "Slack workspace",
+      page: "activation",
+      detail: session.team + " · " + session.team_id,
+      done: true,
+    },
+    {
+      id: "openrouter",
+      label: "OpenRouter",
+      page: "openrouter",
+      detail: openrouter?.model || "Choose and test a chat model.",
+      done: !!openrouter,
+    },
+    {
+      id: "sentry",
+      label: "Sentry",
+      page: "sentry",
+      detail: sentry ? sourceName(sentry) : "Connect a project and environment.",
+      done: !!sentry,
+    },
+  ];
+}
+export function Overview() {
+  const {
+    settings: { channel, active },
+    navigate,
+    busy,
+  } = useDashboard();
+  const steps = [
+    ...useConnections(),
+    {
+      id: "owl",
+      label: active ? "Team replies" : "Review and activate",
+      page: "activation" as const,
+      detail: channel || "Choose an internal public channel.",
+      done: active,
+    },
+  ];
+  const next = steps.findIndex((step) => !step.done);
+  return (
+    <div className="grid">
+      <section className="stack">
+        <div className="between">
+          <h2>{active ? "Workspace settings" : "Setup checklist"}</h2>
+          <Badge on={active}>{active ? "Active" : "Paused"}</Badge>
+        </div>
+        <div className="progress" aria-hidden="true">
+          {steps.map((step) => (
+            <span key={step.id} className={step.done ? "done" : ""} />
+          ))}
+        </div>
+        <div className="steps">
+          {steps.map((step, index) => (
+            <button
+              key={step.id}
+              className="step"
+              disabled={busy}
+              onClick={() => navigate(step.id === "slack" ? "apps" : step.page)}
+            >
+              <Mark name={step.id} />
+              <span className="grow tight">
+                <strong>{step.label}</strong>
+                <small>{step.detail}</small>
+              </span>
+              {index === next ? (
+                <Badge on>Set up →</Badge>
+              ) : (
+                <span className="link">{step.done ? "✓" : "→"}</span>
+              )}
+            </button>
+          ))}
+        </div>
+      </section>
+      <Preview />
+    </div>
+  );
+}
+export function Apps() {
+  const { settings, navigate, busy } = useDashboard();
+  const providers = useConnections();
+  return (
+    <div className="stack">
+      <div className="cards">
+        {providers.map((item) => (
+          <section key={item.id} className="panel pad">
+            <div className="between">
+              <Mark name={item.id} />
+              <Badge on={item.done}>{item.done ? "Connected" : "Set up"}</Badge>
+            </div>
+            <h2>{names[item.id]}</h2>
+            <p>{item.detail}</p>
+            <Guide provider={item.id} />
+            <button className="button" disabled={busy} onClick={() => navigate(item.page)}>
+              {item.id === "slack" ? "Choose channel" : item.done ? "Manage" : "Connect"}
+            </button>
+          </section>
+        ))}
+      </div>
+      <div className="between divider">
+        <p>{settings.active ? "Hoot is active." : "Saving credentials leaves Hoot paused."}</p>
+        <button className="button primary" disabled={busy} onClick={() => navigate("activation")}>
+          Review activation →
+        </button>
+      </div>
+    </div>
+  );
+}

@@ -285,3 +285,60 @@ select {
   font-weight: 400;
   min-height: 42px;
 }
+
+.guide-link { color: var(--accent); font-size: 13px; text-decoration: none; justify-self: start }
+.guide-link svg { vertical-align: -1px; width: .88em; height: .88em }
+.guide-link:hover { text-decoration: underline }
+nav .guide-link { align-self: center; white-space: nowrap; font-weight: 500; color: var(--muted) }
+.cards .guide-link { font-size: 12px }
+.auth .guide-link { justify-self: center }
+.docs header { justify-content: space-between; padding-block: 10px }
+.docs .brand { color: var(--ink); text-decoration: none }
+.docs .banner { min-height: 168px }
+.docs .banner strong { font-size: clamp(25px, 3.3vw, 36px); letter-spacing: -.04em }
+.docs nav { padding: 0 var(--edge); border-bottom: 1px solid var(--line); background: var(--paper) }
+.docs nav a {
+  display: flex; align-items: center; padding-block: 15px;
+  text-decoration: none; color: var(--muted); font-weight: 500;
+  border-bottom: 2px solid transparent;
+}
+.docs nav a[aria-current], .docs nav a:hover { color: var(--accent); border-color: var(--accent) }
+.docs article {
+  max-width: 860px; margin-inline: auto; background: var(--paper);
+  padding: clamp(24px, 4vw, 48px) var(--edge);
+  font-size: 15px; line-height: 1.7; overflow-wrap: anywhere;
+}
+.docs main { background: var(--paper) }
+.docs article h1 { font-size: 30px }
+.docs article h2 { font-size: 21px; margin: 36px 0 12px; padding-top: 22px; border-top: 1px solid var(--line) }
+.docs article p { margin: 13px 0; font-size: inherit; color: inherit }
+.docs article > p:first-of-type { color: var(--muted); font-size: 16px }
+.docs article a { text-underline-offset: 3px }
+.docs article ol, .docs article ul { padding-left: 1.35em }
+.docs article li { padding-left: .35em; margin-block: 10px }
+.docs article li::marker { font-weight: 700; color: var(--accent) }
+.docs article code { font-size: .9em; color: var(--action); background: var(--tint); border-radius: 4px; padding: 2px 4px }
+.docs article pre { padding: 17px; border-radius: 10px; background: var(--ink); overflow-x: auto; line-height: 1.45 }
+.docs article pre code { color: var(--base); background: transparent; padding: 0 }
+.docs table { width: 100%; font-size: 14px; border-collapse: collapse; margin: 18px 0; text-align: left }
+.docs th { color: var(--action); background: var(--tint) }
+.docs th, .docs td { padding: 10px; vertical-align: top; border: 1px solid var(--line) }
+.docs th:first-child { width: 30% }
+.docs th:nth-child(2):not(:last-child) { width: 20% }
+@media (max-width: 700px) {
+  .docs nav { font-size: 12px; gap: 5px; height: auto; flex-wrap: wrap }
+  .docs .banner { min-height: 130px }
+  .docs table, .docs tbody, .docs tr, .docs td { display: block }
+  .docs thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
+  .docs tr { margin: 12px 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden }
+  .docs td { border: 0 }
+  .docs td:first-child { background: var(--tint); font-weight: 600 }
+  .docs td + td { padding-top: 6px }
+  .cards .guide-link { grid-column: 1 }
+  nav .guide-link { font-size: 12px }
+}
+@media (max-width: 390px) {
+  nav { gap: 5px }
+  nav button { font-size: 12px }
+  nav .guide-link svg { display: none }
+}

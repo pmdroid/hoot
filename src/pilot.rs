@@ -330,6 +330,39 @@ impl AccessPolicy for DenyActivation {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn guides_are_embedded_and_available_before_sign_in(db: PgPool) -> Result<()> {
+    let router = web::router(fixtures::app(db).await);
+    for (page, expected) in [
+        ("installation", "MIGRATION_DATABASE_URL"),
+        ("slack", "SLACK_INSTALLATION_GENERATION"),
+        ("sentry", "event:read"),
+        ("openrouter", "Load models"),
+    ] {
+        let res = router
+            .clone()
+            .oneshot(Request::get(format!("/docs/{page}")).body(Body::empty())?)
+            .await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            res.headers()[header::CONTENT_TYPE]
+                .to_str()?
+                .starts_with("text/html")
+        );
+        let bytes = to_bytes(res.into_body(), 128 * 1024).await?;
+        let body = std::str::from_utf8(&bytes)?;
+        assert!(body.contains(expected));
+        assert!(body.contains("href=\"/docs/slack\""));
+        assert!(!body.contains(".md\"") && !body.contains("<script"));
+    }
+    let missing = router
+        .oneshot(Request::get("/docs/unknown").body(Body::empty())?)
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn emergency_pause_needs_no_slack_and_restart_requires_fresh_checks(
     db: PgPool,
 ) -> Result<()> {

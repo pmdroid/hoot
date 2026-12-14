@@ -1,0 +1,320 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { ModelPicker, mode, useModelPicker } from "./ModelPicker";
+import { Guide, Notice, names, sourceName, useDashboard } from "./shared";
+import type { Provider, Settings, Source } from "./types";
+
+type Props = { provider: Provider };
+type Test = { test_id: string; expires_in: number; tools?: boolean };
+
+export function Connection({ provider }: Props) {
+  return <ConnectionForm key={provider} provider={provider} />;
+}
+
+function ConnectionForm({ provider }: Props) {
+  const { settings, signal, request, write, navigate, busy } = useDashboard();
+  const ai = provider === "openrouter";
+  const heading = names[provider];
+  const saved = settings[provider];
+  const [replace, setReplace] = useState(!saved);
+  const [source, setSource] = useState<Source>(
+    settings.sentry ?? { org: "", project: "", environment: "" },
+  );
+  const secret = useRef<HTMLInputElement>(null);
+  const picker = useModelPicker(ai ? settings.openrouter?.model : undefined);
+  const [pending, setPending] = useState<"test" | "save" | null>(null);
+  const [proof, setProof] = useState<Test | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [validation, setValidation] = useState("");
+  const disabled = busy || !!pending || !!picker.catalog.loading;
+  const selected = picker.catalog.selected;
+
+  useEffect(() => {
+    if (saved && replace) secret.current?.focus();
+  }, [saved, replace]);
+
+  // Keep the original key out of props, state, storage and navigation history.
+  useEffect(() => {
+    const input = secret.current;
+    function clear() {
+      if (input) input.value = "";
+    }
+    signal.addEventListener("abort", clear, { once: true });
+    return () => {
+      signal.removeEventListener("abort", clear);
+      clear();
+    };
+  }, [signal]);
+
+  useEffect(() => {
+    if (!proof || pending === "save") return;
+    const timer = window.setTimeout(() => {
+      if (signal.aborted) return;
+      reset();
+      setValidation("This test expired. Test again before saving.");
+    }, proof.expires_in * 1000);
+    return () => window.clearTimeout(timer);
+  }, [proof, pending, signal]);
+
+  function clearNotices() {
+    setError(null);
+    setValidation("");
+  }
+
+  function toggleCredential() {
+    if (secret.current) secret.current.value = "";
+    setReplace(!replace);
+    clearNotices();
+    picker.reset();
+    if (replace && ai) void picker.load();
+  }
+
+  function reset() {
+    setProof(null);
+    clearNotices();
+    if (replace) {
+      if (secret.current) secret.current.value = "";
+      picker.reset();
+    }
+  }
+
+  function loadCatalog() {
+    if (disabled || proof || (replace && !secret.current?.reportValidity())) return;
+    clearNotices();
+    void picker.load(replace ? secret.current?.value : undefined, selected?.id);
+  }
+
+  const scope: Source = {
+    org: source.org.trim(),
+    project: source.project.trim(),
+    environment: source.environment.trim(),
+  };
+
+  async function test(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (disabled || proof || (replace && !secret.current?.reportValidity())) return;
+    clearNotices();
+    if (ai && !selected) {
+      setValidation("Load the catalog and choose an available chat model before testing.");
+      return;
+    }
+
+    picker.toggle(false);
+    setPending("test");
+    try {
+      const result = await request<Test>("settings/test", {
+        revision: settings.revision,
+        provider,
+        ...(replace ? { key: secret.current?.value } : {}),
+        ...(ai ? { model: selected?.id } : scope),
+      });
+      if (signal.aborted) return;
+      if (secret.current) secret.current.value = "";
+      setProof(result);
+    } catch (failure) {
+      if (!signal.aborted) setError(failure);
+    } finally {
+      if (!signal.aborted) setPending(null);
+    }
+  }
+
+  async function save() {
+    if (!proof || disabled) return;
+    setPending("save");
+    try {
+      const updated = await write(() =>
+        request<Settings>("settings/save", { test_id: proof.test_id }),
+      );
+      if (signal.aborted) return;
+      const pause =
+        settings.active && !updated.active ? " Hoot paused. Review activation to resume." : "";
+      navigate("apps", heading + " saved." + pause, updated);
+    } catch (failure) {
+      if (signal.aborted) return;
+      // The server consumes the proof even if its second provider check fails.
+      reset();
+      setPending(null);
+      setError(failure);
+    }
+  }
+
+  const selection = ai && selected ? selected.id + " · " + mode(!!proof?.tools) : sourceName(scope);
+  const verified = replace ? "New credential verified" : "Saved credential verified";
+  const note =
+    pending === "test"
+      ? "Checking " + heading + "…"
+      : pending === "save"
+        ? "Retesting and saving…"
+        : proof
+          ? verified +
+            " for " +
+            selection +
+            ". Save within " +
+            Math.ceil(proof.expires_in / 60) +
+            " minutes."
+          : "";
+
+  function sentryField(key: keyof Source, label: string, placeholder: string) {
+    return (
+      <label className="tight">
+        {label}
+        <input
+          required
+          autoComplete="off"
+          spellCheck={false}
+          placeholder={placeholder}
+          value={source[key]}
+          onChange={(event) => {
+            setSource({ ...source, [key]: event.target.value });
+            clearNotices();
+          }}
+        />
+      </label>
+    );
+  }
+
+  return (
+    <div className="grid wide">
+      <section className="panel pad stack">
+        <div className="between">
+          <h2>Connection</h2>
+          <button type="button" className="link" disabled={busy} onClick={() => navigate("apps")}>
+            Back to apps
+          </button>
+        </div>
+        <form className="stack" autoComplete="off" onSubmit={test}>
+          <fieldset className="stack" disabled={disabled || !!proof}>
+            {saved && (
+              <div className="between">
+                <strong>{replace ? "Replacement credential" : "Using saved credential"}</strong>
+                <button type="button" className="link" onClick={toggleCredential}>
+                  {replace ? "Use saved" : "Replace"}
+                </button>
+              </div>
+            )}
+            <label className="tight" hidden={!replace}>
+              {ai ? "API key" : "Integration token"}
+              <input
+                type="password"
+                ref={secret}
+                disabled={!replace}
+                required
+                autoComplete="off"
+                maxLength={8192}
+                pattern="[!-~]+"
+                spellCheck={false}
+                placeholder={
+                  proof
+                    ? "Verified for this connection"
+                    : "Paste a dedicated " + (ai ? "OpenRouter key" : "Sentry token")
+                }
+                onInput={() => {
+                  picker.reset();
+                  clearNotices();
+                }}
+                onKeyDown={(event) => {
+                  if (ai && event.key === "Enter") {
+                    event.preventDefault();
+                    loadCatalog();
+                  }
+                }}
+              />
+              <small>Encrypted in PostgreSQL. Saved values cannot be viewed.</small>
+            </label>
+            {ai ? (
+              <ModelPicker picker={picker} reload={loadCatalog} />
+            ) : (
+              <div className="stack">
+                {sentryField("org", "Organization", "Organization slug")}
+                {sentryField("project", "Project", "Project slug")}
+                {sentryField("environment", "Environment", "Environment name")}
+              </div>
+            )}
+          </fieldset>
+          {settings.active && (
+            <small>
+              {ai
+                ? "A model change applies to new questions. Replacing the API key pauses Hoot until you activate it again."
+                : "Saving a token or source pauses Hoot until you review the channel and activate it again."}
+            </small>
+          )}
+          {validation && (
+            <div className="notice error" role="alert">
+              {validation}
+            </div>
+          )}
+          <Notice error={error} message={note} good={!!proof && !pending} />
+          {proof ? (
+            <div className="actions">
+              <button type="button" className="button" onClick={reset} disabled={disabled}>
+                Change
+              </button>
+              <button type="button" className="button primary" onClick={save} disabled={disabled}>
+                {ai ? "Save model" : "Save connection"}
+              </button>
+            </div>
+          ) : (
+            <button type="submit" className="button primary" disabled={disabled}>
+              {ai ? "Test model →" : "Test connection →"}
+            </button>
+          )}
+        </form>
+      </section>
+      <Details provider={provider} />
+    </div>
+  );
+}
+
+function Details({ provider }: Props) {
+  const {
+    settings: { openrouter, sentry },
+  } = useDashboard();
+  const ai = provider === "openrouter";
+  const saved = ai ? openrouter?.model : sentry && sourceName(sentry);
+  const details = ai
+    ? [
+        ["Tool calls", "Hoot can ask Sentry for a summary when the model requests it."],
+        [
+          "Text only",
+          "Use @Hoot sentry 30m to ask Hoot for an explicit lookup. The model only sees the approved fields.",
+        ],
+        [
+          "One saved model",
+          "Hoot does not switch models automatically. Refresh the catalog and test a new choice if the route is unavailable.",
+        ],
+      ]
+    : [
+        [
+          "Read only",
+          "Use a service account scoped to one project with read access to the project and its issues.",
+        ],
+        [
+          "Shared answers",
+          "Choose a project and environment that everyone in the channel can see.",
+        ],
+        [
+          "Issue summaries",
+          "Hoot reads issue IDs, approved titles, counts and times. Raw events and stack traces stay in Sentry.",
+        ],
+      ];
+  return (
+    <section className="panel pad stack">
+      <h2>{ai ? "Model behavior" : "Connection details"}</h2>
+      {saved && (
+        <div className="selection tight">
+          <strong>Currently saved</strong>
+          <code>{saved}</code>
+          {ai && openrouter && <small>{mode(openrouter.tools)}</small>}
+        </div>
+      )}
+      {details.map(([label, body]) => (
+        <div className="tight" key={label}>
+          <strong>{label}</strong>
+          <p>{body}</p>
+        </div>
+      ))}
+      {ai && <small>Testing uses synthetic prompts. OpenRouter may charge for test calls.</small>}
+      <small>A failed test leaves the saved connection unchanged.</small>
+      <Guide provider={provider} />
+    </section>
+  );
+}

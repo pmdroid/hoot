@@ -1,10 +1,21 @@
 # Hoot
 
-Hoot investigates Sentry issues in shared Slack threads in one approved channel. One Rust executable serves the dashboard, connects to Slack over Socket Mode, and runs four PostgreSQL-backed workers. The dashboard, owl artwork and SQLx migrations are embedded. There is no separate frontend server, Redis, MCP server or personal vendor login.
+Hoot investigates Sentry issues in shared Slack threads in one approved channel. One Rust executable serves the dashboard, connects to Slack over Socket Mode, and runs four PostgreSQL-backed workers. The React dashboard, setup guides, owl artwork and SQLx migrations are embedded. There is no separate frontend server, Redis, MCP server or personal vendor login.
+
+## Setup guides
+
+Start with installation, then connect Slack, OpenRouter and Sentry in order. The guides also ship with the binary under `/docs`. The sign-in screen and **Apps** cards link directly to the relevant instructions.
+
+| Guide | What it covers |
+| --- | --- |
+| [Installation](docs/installation.md) | PostgreSQL roles and grants, migrations, HTTPS, encryption and first start |
+| [Slack](docs/slack.md) | App creation, bot scopes, Socket Mode, sign-in, the first owner and channel activation |
+| [OpenRouter](docs/openrouter.md) | Workspace key, cost and privacy limits, model selection, verification and rotation |
+| [Sentry](docs/sentry.md) | Project-scoped service account, read permissions, environment, verification and rotation |
 
 ## Build and test
 
-Install stable Rust via rustup, Make, a C toolchain and system CA certificates. On Debian, install `build-essential` and `ca-certificates`. Rustup reads [rust-toolchain.toml](rust-toolchain.toml).
+Install stable Rust via rustup, Make, a C toolchain, system CA certificates and Node.js 22.12 or newer with npm. The repository pins Node 24 in `mise.toml`. On Debian, install `build-essential` and `ca-certificates`. Rustup reads [rust-toolchain.toml](rust-toolchain.toml).
 
 ```sh
 make bootstrap
@@ -13,42 +24,31 @@ cargo build --release --locked
 ./target/release/hoot --help
 ```
 
-`make check` runs rustfmt, Clippy with warnings denied and the offline test suite. Use `make format` to apply formatting. The PostgreSQL suite needs a **disposable** server and a role with permission to create test databases. It creates and drops isolated databases through SQLx. Never point it at a production instance.
+`make bootstrap` installs locked dependencies with `npm ci` in `ui/` and runs Cargo. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Node.js is only needed at build and test time.
+
+`make check` runs Prettier, TypeScript, rustfmt, Clippy with warnings denied and the offline Rust test suite. Use `make format` to apply formatting. The PostgreSQL suite needs a **disposable** server and a role with permission to create test databases. It creates and drops isolated databases through SQLx. Never point it at a production instance.
 
 ```sh
 DATABASE_URL=postgresql://localhost/hoot_test make test-db
 ```
 
-That suite includes the [end-to-end pilot](src/pilot.rs). It exercises claim, setup, activation, concurrent questions, an out-of-order reply, history, a live model change, a worker restart, ambiguous delivery, pause and revocation. Slack, Sentry and OpenRouter responses are synthetic. The Socket Mode tests use a local WebSocket. No workspace messages are sent by the tests.
+To test the production React bundle, install Playwright Chromium once or supply an existing Chromium executable. The tests intercept all browser requests and use synthetic workspace data.
 
-## Install
-
-1. Provision PostgreSQL with a dedicated database and distinct migration and application roles. Run `hoot migrate` with only the migration role's `MIGRATION_DATABASE_URL`. Re-running checks the embedded migrations. Use PostgreSQL TLS when crossing a network.
-2. Grant the application role access to the tables and sequences. Keep schema changes and the migration credentials out of the runtime. See the example below.
-3. Create an internal Slack app for one workspace. Enable Socket Mode. Generate an app token with `connections:write`. Grant the bot `users:read`, `app_mentions:read`, `channels:read`, `channels:history` and `chat:write`. Subscribe to the bot events `app_mention` and `message.channels`. Install the app and invite the bot to an internal public channel.
-4. Enable Sign in with Slack using the separate `openid profile` login flow. Register the exact redirect URI `https://hoot.example.com/auth/slack/callback` under your public origin. The login client ID and secret are Slack app credentials. Pin the workspace ID, app ID, and bot **user** ID obtained from the installation. Use a positive installation generation and increment it on reinstall.
-5. Inject the values in [.env.example](.env.example) as environment variables. Generate a unique encryption key using `openssl rand -base64 32`. Store it and the version in a secret manager, separate from database backups. Keep the service behind an HTTPS reverse proxy on loopback, or configure both TLS PEM paths for direct HTTPS. Forward the original browser origin. Disable request body and callback query logging at the proxy.
-6. Run `hoot check` and then `hoot serve`. The former checks the DB migration checksums, Slack bot identity, configured credential decryptability and any active channel. Provider keys can be absent on first start. On first setup and while paused, the check opens a short-lived Socket Mode connection and validates the Slack app ID. Activation repeats the handshake. An active installation skips this probe to avoid competing for incoming events. Use one service instance so short-lived credential tests and saves reach the same process.
-
-Example runtime grants for a dedicated database, run as the schema owner after migration. Adapt the role names and repeat grants after adding tables.
-
-```sql
-GRANT CONNECT ON DATABASE hoot TO hoot_app;
-GRANT USAGE ON SCHEMA public TO hoot_app;
-GRANT SELECT ON _sqlx_migrations TO hoot_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
-    dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
-    queue_threads, queue_inbox, queue_runs TO hoot_app;
-GRANT INSERT ON audit_log TO hoot_app;
-GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
+```sh
+(cd ui && npx playwright install chromium)
+make test-ui
+# With a system browser, use this instead of the two commands above
+CHROMIUM_PATH=/usr/bin/chromium make test-ui
 ```
+
+The PostgreSQL suite includes the [end-to-end pilot](src/pilot.rs). It exercises claim, setup, activation, concurrent questions, an out-of-order reply, history, a live model change, a worker restart, ambiguous delivery, pause and revocation. Slack, Sentry and OpenRouter responses are synthetic. The Socket Mode tests use a local WebSocket. No workspace messages are sent by the tests.
 
 ## Connect the pilot
 
 Hoot starts paused. Sign in as an active Slack workspace owner or admin and confirm the first claim. The atomic claim stays closed across reinstalls. The Hoot owner can add and remove dashboard admins and transfer ownership to an existing admin after a recent login. These roles control settings only.
 
 * **Apps → OpenRouter** — Enter a dedicated workspace API key with a spend limit. Load the account catalog and search by name, provider or exact ID. Pick a text chat model, test the route and save. The synthetic probe checks native tool use when available. A model change using the existing key takes effect on new requests. In-flight requests retain their model. Hoot never picks a replacement model silently.
-* **Apps → Sentry** — Use a dedicated Sentry integration with project and issue read access (`project:read` and `event:read`). Choose one organization slug, project slug and environment suitable for everyone who can read this channel. Hoot verifies them at `sentry.io` and returns up to five grouped issue summaries with UTC time bounds, safe error categories, counts and canonical links. Raw events, exception text and stack traces stay in Sentry.
+* **Apps → Sentry** — Use a Sentry service account scoped to the selected project with project and issue read access (`project:read` and `event:read`). Choose one organization slug, project slug and environment suitable for everyone who can read this channel. Hoot verifies them at `sentry.io` and returns up to five grouped issue summaries with UTC time bounds, safe error categories, counts and canonical links. Raw events, exception text and stack traces stay in Sentry.
 * **Activation** — Verify the channel and review the audience before enabling Hoot. Everyone eligible in the selected channel has the same read access. Anyone who can read its history can see shared answers. Private channels, DMs and externally shared channels are excluded. Group syncing, per-user rules and private answers are outside this pilot.
 
 Ask `@Hoot what checkout errors appeared in the past 30 minutes?` or use `@Hoot sentry 30m` for an explicit lookup with any chat model. The latter accepts 1–60 minutes. A text-only model can discuss shared evidence. It cannot initiate service reads. Each participant gets a separately addressed reply under the original root. A teammate can follow up without another mention for 30 minutes after the last admitted question. A later question can see up to 12 prior confirmed turns from that root, within the input budget.
@@ -69,7 +69,7 @@ Ask `@Hoot what checkout errors appeared in the past 30 minutes?` or use `@Hoot 
 | --- | --- |
 | Configuration, CLI and HTTPS server | [config.rs](src/config.rs), [main.rs](src/main.rs), [web.rs](src/web.rs) |
 | Slack OIDC, ownership and sessions | [auth.rs](src/auth.rs) |
-| Admin UI, model picker and credential rotation | [assets](assets), [settings.rs](src/settings.rs) |
+| Admin UI, model picker and credential rotation | [React components](ui/src), [static assets](assets), [settings.rs](src/settings.rs) |
 | Socket Mode, membership and posting | [slack.rs](src/slack.rs), [socket.rs](src/slack/socket.rs) |
 | Durable thread history and outbox | [queue.rs](src/queue.rs), [migrations](migrations) |
 | Authorization, dispatch and evidence | [policy.rs](src/policy.rs), [worker.rs](src/worker.rs), [providers](src/providers) |

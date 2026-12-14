@@ -1,0 +1,237 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { Badge, Guide, Mark, Notice, Preview, sourceName, useDashboard } from "./shared";
+import type { Channel, Provider, Settings } from "./types";
+
+function ConnectionSummary({ provider, value }: { provider: Provider; value: string | undefined }) {
+  const { navigate, busy } = useDashboard();
+  return (
+    <div className="row selection">
+      <Mark name={provider} />
+      <div className="tight grow">
+        <strong>{provider === "sentry" ? "Sentry" : "OpenRouter"}</strong>
+        <small>{value || "Setup required"}</small>
+      </div>
+      <button type="button" className="link" disabled={busy} onClick={() => navigate(provider)}>
+        {value ? "Edit" : "Set up"}
+      </button>
+    </div>
+  );
+}
+
+export function Activation() {
+  const { settings, request, signal, write, navigate, pause, busy } = useDashboard();
+  const { active, channel, revision, sentry, openrouter } = settings;
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [choice, setChoice] = useState("");
+  const [channelId, setChannelId] = useState(channel || "");
+  const [verified, setVerified] = useState<Channel | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [verifying, setVerifying] = useState(false);
+  const [activating, setActivating] = useState(false);
+  const [listError, setListError] = useState<unknown>();
+  const [error, setError] = useState<unknown>();
+
+  useEffect(() => {
+    let current = true;
+    async function loadChannels() {
+      try {
+        if (active) {
+          const item = await request<Channel>("channel", { channel });
+          if (current) setVerified(item);
+        } else {
+          const data = await request<{ channels: Channel[] }>("channels");
+          if (!current) return;
+          setChannels(data.channels);
+          const present = data.channels.some((item) => item.id === channel);
+          setChoice(!channel ? "choose" : present ? channel : "");
+        }
+      } catch (reason) {
+        if (current && !signal.aborted) setListError(reason);
+      } finally {
+        if (current) setLoading(false);
+      }
+    }
+    void loadChannels();
+    return () => {
+      current = false;
+    };
+  }, [request, signal, active, channel]);
+
+  function change(id: string) {
+    setChannelId(id);
+    setVerified(null);
+    setError(undefined);
+  }
+
+  async function verify(id: string) {
+    setVerifying(true);
+    setError(undefined);
+    try {
+      const item = await request<Channel>("channel", { channel: id });
+      if (!signal.aborted) setVerified(item);
+    } catch (reason) {
+      if (!signal.aborted) setError(reason);
+    } finally {
+      setVerifying(false);
+    }
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!busy && !loading && !verifying && !verified && channelId) void verify(channelId.trim());
+  }
+
+  function select(id: string) {
+    setChoice(id);
+    change(id);
+    if (id) void verify(id);
+  }
+
+  async function activate() {
+    if (!verified || busy || activating) return;
+    setActivating(true);
+    setError(undefined);
+    try {
+      const data = await write(() =>
+        request<Settings>("settings/activate", { revision, channel: verified.id }),
+      );
+      if (!signal.aborted) {
+        navigate("home", "Hoot is active. Mention @Hoot in the selected Slack channel.", data);
+      }
+    } catch (reason) {
+      if (!signal.aborted) setError(reason);
+    } finally {
+      setActivating(false);
+    }
+  }
+
+  const manual = !channels.length || !choice;
+  const ready = sentry && openrouter;
+  return (
+    <div className="grid">
+      <section className="panel pad stack">
+        <div className="between">
+          <h2>Team replies</h2>
+          <Badge on={active}>{active ? "Active" : "Paused"}</Badge>
+        </div>
+        {active ? (
+          <div className="tight">
+            <strong>{verified ? "#" + verified.name : "Internal public channel"}</strong>
+            <code>{channel}</code>
+          </div>
+        ) : (
+          <small>Invite @Hoot to an internal public Slack channel first.</small>
+        )}
+        <Guide provider="slack" />
+        <Notice
+          error={listError}
+          message={
+            loading
+              ? active
+                ? "Checking the current channel…"
+                : "Loading internal channels…"
+              : !active && !channels.length
+                ? "No channels found. Invite @Hoot in Slack and enter the channel ID."
+                : ""
+          }
+        />
+        {!active && !loading && (
+          <form className="stack" autoComplete="off" onSubmit={submit}>
+            <fieldset className="stack" disabled={busy || verifying}>
+              {!!channels.length && (
+                <label className="tight">
+                  Internal public channel
+                  <select
+                    aria-label="Internal public channel"
+                    value={choice}
+                    onChange={(e) => select(e.target.value)}
+                  >
+                    <option value="choose" disabled>
+                      Choose a channel…
+                    </option>
+                    {channels.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        #{item.name} · {item.id}
+                      </option>
+                    ))}
+                    <option value="">Enter a channel ID…</option>
+                  </select>
+                </label>
+              )}
+              {manual && (
+                <label className="tight">
+                  Slack channel ID
+                  <input
+                    autoFocus={!!channels.length}
+                    required
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="Slack channel ID"
+                    pattern="C[A-Z0-9]+"
+                    maxLength={64}
+                    title="Use the channel ID from Slack, beginning with C."
+                    value={channelId}
+                    onChange={(e) => change(e.target.value)}
+                  />
+                  <small>In Slack, open the channel details and copy its ID.</small>
+                </label>
+              )}
+            </fieldset>
+            {!verified && (manual || choice !== "choose") && (
+              <button type="submit" className="button" disabled={busy || verifying}>
+                Verify channel
+              </button>
+            )}
+          </form>
+        )}
+        <div className="tight">
+          {verified && !active && (
+            <code>
+              #{verified.name} · {verified.id}
+            </code>
+          )}
+          <strong>
+            Full members in {verified ? "#" + verified.name : "the selected channel"} can ask @Hoot
+          </strong>
+          <p>
+            Answers stay in the shared Slack thread. Everyone who can read the channel history,
+            including future members, can see the same Sentry details.
+          </p>
+        </div>
+        <ConnectionSummary provider="sentry" value={sentry ? sourceName(sentry) : undefined} />
+        <ConnectionSummary provider="openrouter" value={openrouter?.model} />
+        {active ? (
+          <small>Pause Hoot before changing the channel. Pausing also stops queued replies.</small>
+        ) : !ready ? (
+          <small>Connect both apps before activating.</small>
+        ) : null}
+        <Notice
+          error={error}
+          message={
+            activating
+              ? "Checking Slack, OpenRouter and Sentry…"
+              : verifying
+                ? "Verifying channel membership…"
+                : ""
+          }
+        />
+        {!active && verified && (
+          <button
+            type="button"
+            className="button primary"
+            disabled={!ready || busy || activating}
+            onClick={activate}
+          >
+            Activate Hoot →
+          </button>
+        )}
+        {activating && (
+          <button type="button" className="button pause" onClick={pause}>
+            Cancel activation and pause Hoot
+          </button>
+        )}
+      </section>
+      <Preview />
+    </div>
+  );
+}

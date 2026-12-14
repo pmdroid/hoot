@@ -1,0 +1,313 @@
+import { resolve } from "node:path";
+import { expect, test as base, type Page } from "@playwright/test";
+import type { Model, LoginSession, Settings } from "../src/types";
+
+const flash = { id: "google/gemini-2.5-flash", name: "Gemini Flash", chat: true, tools: true };
+const chat = { id: "deepseek/deepseek-r1", name: "DeepSeek R1", chat: true, tools: false };
+const models: Model[] = [
+  flash,
+  chat,
+  { id: "openai/text-embedding-3-small", name: "Text Embedding", chat: false, tools: false },
+  { id: "example/untrusted", name: "<img src=x onerror=alert(1)>", chat: true, tools: false },
+];
+const source = { org: "northstar", project: "checkout-api", environment: "production" };
+const channel = { id: "C123", name: "engineering" };
+const empty: Settings = {
+  revision: 1,
+  active: false,
+  openrouter: null,
+  sentry: null,
+  channel: null,
+};
+const configured: Settings = {
+  ...empty,
+  revision: 3,
+  openrouter: { model: flash.id, tools: true },
+  sentry: source,
+};
+const live = { ...configured, revision: 4, channel: channel.id, active: true };
+
+type Api = {
+  role: LoginSession["role"];
+  settings: Settings;
+  expectPost: (path: string, body: object | null, response: object | null, status?: number) => void;
+};
+
+// Use the production bundle. No page request, including the Slack redirect,
+// reaches the network. Each test declares its expected writes in order.
+const test = base.extend<{ api: Api }>({
+  api: async ({ page, baseURL }, use) => {
+    const origin = new URL(baseURL!).origin;
+    const failures: string[] = [];
+    const writes: { path: string; body: object | null; response: object | null; status: number }[] =
+      [];
+    const api: Api = {
+      role: "owner",
+      settings: empty,
+      expectPost(path, body, response, status = response === null ? 204 : 200) {
+        writes.push({ path: "/api/" + path, body, response, status });
+      },
+    };
+    page.on("pageerror", (error) => failures.push(error.message));
+    await page.route("**/*", async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const path = url.pathname;
+      const reject = () => {
+        failures.push("Unexpected request: " + req.method() + " " + url.origin + path);
+        return route.abort();
+      };
+      if (url.origin !== origin) return reject();
+      if (/^\/docs\/(installation|slack|openrouter|sentry)$/.test(path)) {
+        return route.fulfill({ path: resolve(process.cwd(), "dist", path.slice(6) + ".html") });
+      }
+      if (path === "/" || /^\/assets\/[\w-]+\.(css|png|js)$/.test(path)) {
+        const file =
+          path === "/assets/app.js"
+            ? "dist/app.js"
+            : path === "/"
+              ? "../assets/index.html"
+              : ".." + path;
+        return route.fulfill({ path: resolve(process.cwd(), file) });
+      }
+      if (path === "/auth/slack") {
+        api.role = "claim";
+        return route.fulfill({ status: 303, headers: { location: "/" } });
+      }
+      if (req.method() === "POST") {
+        const next = writes.shift();
+        if (!next || next.path !== path) return reject();
+        expect.soft(req.headers()["x-csrf-token"]).toBe("test-csrf");
+        expect.soft(req.headers().origin).toBe(origin);
+        expect.soft(req.postData() ? req.postDataJSON() : null, path).toEqual(next.body);
+        if (path === "/api/claim" && next.status === 204) api.role = "owner";
+        return next.response === null
+          ? route.fulfill({ status: next.status })
+          : route.fulfill({ status: next.status, json: next.response });
+      }
+      if (path === "/api/session") {
+        const { role } = api;
+        const owner = { actor: "U123", name: "Maya Chen", role: "owner" };
+        const identity = { role, team_id: "T123" };
+        return route.fulfill({
+          json:
+            role === "anonymous"
+              ? identity
+              : {
+                  ...owner,
+                  ...identity,
+                  team: "Northstar",
+                  csrf: "test-csrf",
+                  slack_role: role === "claim" ? "Workspace owner or admin" : "Workspace member",
+                  admins: role === "owner" ? [owner] : [],
+                },
+        });
+      }
+      if (api.role !== "owner" && api.role !== "admin") return reject();
+      if (path === "/api/settings") return route.fulfill({ json: api.settings });
+      if (path === "/api/channels") return route.fulfill({ json: { channels: [channel] } });
+      return reject();
+    });
+    await use(api);
+    expect(failures).toEqual([]);
+    expect(
+      writes.map(({ path }) => path),
+      "Expected requests never sent",
+    ).toEqual([]);
+  },
+});
+
+const button = (page: Page, name: RegExp) => page.getByRole("button", { name });
+
+test("Slack sign-in still requires explicit confirmation to become owner", async ({
+  page,
+  api,
+}) => {
+  api.role = "anonymous";
+  await page.goto("/");
+  await page.getByRole("link", { name: "Sign in with Slack" }).click();
+  await expect(page.getByText("Become Hoot owner")).toBeVisible();
+  await expect(button(page, /^Admins$/)).toHaveCount(0);
+  api.expectPost("claim", null, null);
+  await button(page, /Claim ownership/).click();
+  await expect(page.getByText("Setup checklist")).toBeVisible();
+  await expect(button(page, /^Admins$/)).toBeVisible();
+});
+
+test("a member without dashboard access cannot load workspace settings", async ({ page, api }) => {
+  api.role = "denied";
+  await page.goto("/");
+  await expect(page.getByText("Dashboard access required")).toBeVisible();
+  await expect(page.getByRole("navigation")).toHaveCount(0);
+  await expect(button(page, /Claim ownership/)).toHaveCount(0);
+});
+
+test("catalog retry, model search and single-use credential verification", async ({
+  page,
+  api,
+}) => {
+  const key = "synthetic-openrouter";
+  api.expectPost("models", { key: "expired" }, { error: "OpenRouter could not load models." }, 400);
+  api.expectPost("models", { key }, { models });
+  api.expectPost(
+    "settings/test",
+    { revision: 1, provider: "openrouter", key, model: flash.id },
+    { test_id: "model-proof", expires_in: 300, tools: true },
+  );
+  api.expectPost(
+    "settings/save",
+    { test_id: "model-proof" },
+    { ...empty, revision: 2, openrouter: configured.openrouter },
+  );
+  await page.goto("/");
+  await button(page, /OpenRouter/).click();
+  const secret = page.locator('input[type="password"]');
+  await secret.fill("expired");
+  await button(page, /Load models/).click();
+  await expect(page.getByText(/OpenRouter could not load/)).toBeVisible();
+  await secret.fill(key);
+  await button(page, /Load models|Retry/).click();
+  await expect(button(page, /Text Embedding/)).toBeDisabled();
+  await expect(page.getByText(models[3]!.name, { exact: true })).toBeVisible();
+  const search = page.getByPlaceholder(/Search by provider/);
+  await search.fill("not-in-the-catalog");
+  await expect(page.getByText(/No matches/)).toBeVisible();
+  await search.fill(flash.id);
+  await button(page, /Gemini Flash/).click();
+  await button(page, /Test model/).click();
+  await expect(button(page, /Save model/)).toBeVisible();
+  await expect(secret).toHaveValue("");
+  await button(page, /Save model/).click();
+  await expect(page.getByText(/OpenRouter saved/)).toBeVisible();
+  const storage = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
+  expect(storage).not.toContain(key);
+});
+
+test("saving the Sentry project leaves Hoot paused until a verified channel is activated", async ({
+  page,
+  api,
+}) => {
+  api.settings = { ...empty, revision: 2, openrouter: configured.openrouter };
+  const key = "synthetic-sentry";
+  api.expectPost(
+    "settings/test",
+    { provider: "sentry", revision: 2, key, ...source },
+    { test_id: "source-proof", expires_in: 300 },
+  );
+  api.expectPost("settings/save", { test_id: "source-proof" }, configured);
+  api.expectPost("channel", { channel: channel.id }, channel);
+  api.expectPost("settings/activate", { channel: channel.id, revision: 3 }, live);
+  api.expectPost("settings/pause", {}, { ...live, active: false, revision: 5 });
+  await page.goto("/");
+  await button(page, /Sentry/).click();
+  await page.getByPlaceholder(/Paste a dedicated/).fill(key);
+  await page.getByPlaceholder("Organization slug").fill(source.org);
+  await page.getByPlaceholder("Project slug").fill(source.project);
+  await page.getByPlaceholder("Environment name").fill(source.environment);
+  await button(page, /Test connection/).click();
+  await button(page, /Save connection/).click();
+  await expect(page.getByText(/Sentry saved/)).toBeVisible();
+  await expect(button(page, /Pause Hoot/)).toHaveCount(0);
+  await button(page, /Review activation/).click();
+  await page.getByRole("combobox", { name: "Internal public channel" }).selectOption(channel.id);
+  await expect(page.getByText(/Full members in #engineering/)).toBeVisible();
+  await button(page, /Activate Hoot/).click();
+  await expect(page.getByText("Hoot is live")).toBeVisible();
+  await button(page, /Pause Hoot/).click();
+  await expect(page.getByText(/Hoot is paused/)).toBeVisible();
+});
+
+test("admins can change the model without replacing the saved key or managing owners", async ({
+  page,
+  api,
+}) => {
+  api.role = "admin";
+  api.settings = live;
+  api.expectPost("models", {}, { models });
+  api.expectPost(
+    "settings/test",
+    { revision: 4, provider: "openrouter", model: chat.id },
+    { test_id: "switch-proof", expires_in: 300, tools: false },
+  );
+  api.expectPost(
+    "settings/save",
+    { test_id: "switch-proof" },
+    { ...live, revision: 5, openrouter: { model: chat.id, tools: false } },
+  );
+  await page.goto("/");
+  await expect(page.getByText("Hoot is live")).toBeVisible();
+  await expect(button(page, /^Admins$/)).toHaveCount(0);
+  await button(page, /OpenRouter/).click();
+  await button(page, /Gemini Flash/).click();
+  await button(page, /DeepSeek R1/).click();
+  await button(page, /Test model/).click();
+  await button(page, /Save model/).click();
+  await expect(page.getByText(/OpenRouter saved/)).toBeVisible();
+  await expect(page.getByText(chat.id, { exact: true })).toBeVisible();
+  await expect(button(page, /Pause Hoot/)).toBeVisible();
+});
+
+test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
+  api.role = "anonymous";
+  await page.goto("/");
+  await expect(page.getByRole("link", { name: /Slack setup guide/ })).toHaveAttribute(
+    "href",
+    "/docs/slack",
+  );
+  api.role = "admin";
+  await page.reload();
+  await button(page, /^Apps$/).click();
+  for (const provider of ["Slack", "OpenRouter", "Sentry"]) {
+    const link = page.getByRole("link", { name: new RegExp(provider + " setup guide") });
+    await expect(link).toHaveAttribute("href", "/docs/" + provider.toLowerCase());
+    await expect(link).toHaveAttribute("target", "_blank");
+  }
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto("/docs/installation");
+  for (const name of ["Installation", "Slack", "OpenRouter", "Sentry"]) {
+    await page.getByRole("navigation").getByRole("link", { name }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toContainText(
+      name === "Installation" ? "Install Hoot" : name,
+    );
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+  }
+});
+
+test("failed Slack reauthentication hides a previous owner's dashboard", async ({ page, api }) => {
+  api.role = "owner";
+  await page.goto("/?auth=denied");
+  await expect(page.getByRole("heading", { name: "Slack sign-in failed" })).toBeVisible();
+  await expect(page.getByText(/Previous session/)).toBeVisible();
+  await expect(page.getByRole("navigation")).toHaveCount(0);
+  await expect(page).toHaveURL("/");
+});
+
+test("pause preempts a slow activation", async ({ page, api }) => {
+  api.settings = configured;
+  api.expectPost("channel", { channel: channel.id }, channel);
+  api.expectPost("settings/pause", {}, { ...configured, revision: 4 });
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  await page.route("**/api/settings/activate", async (route) => {
+    await pending;
+    await route.fulfill({ json: live });
+  });
+  await page.goto("/");
+  await button(page, /^Activation$/).click();
+  await page.getByRole("combobox", { name: "Internal public channel" }).selectOption(channel.id);
+  const sent = page.waitForRequest("**/api/settings/activate");
+  await button(page, /Activate Hoot/).click();
+  await sent;
+  try {
+    await button(page, /Cancel activation and pause Hoot/).click();
+    await expect(page.getByText(/Hoot is paused/)).toBeVisible();
+  } finally {
+    finish();
+  }
+  await expect(page.getByText("Setup checklist")).toBeVisible();
+  await expect(page.getByText("Hoot is live")).toHaveCount(0);
+});
