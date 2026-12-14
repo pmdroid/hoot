@@ -904,6 +904,7 @@ async fn watch_suppresses_unchanged_and_stops_on_completion(db: PgPool) -> Resul
     )]));
     let id = p.ask(1, "U1", "Follow ENG-42").await?;
     p.ask(2, "U1", &format!("confirm {id}")).await?;
+    assert_eq!(p.slack.acknowledgements.lock().unwrap().len(), 2);
     for done in [false, true] {
         p.providers.completed.store(done, Ordering::Relaxed);
         sqlx::query("UPDATE queue_runs SET next_poll=now() WHERE watch IS NOT NULL")
@@ -912,6 +913,7 @@ async fn watch_suppresses_unchanged_and_stops_on_completion(db: PgPool) -> Resul
         queue::cleanup(&p.app).await?;
         queue::cleanup(&p.app).await?;
         p.step(Stage::Read).await?;
+        assert_eq!(p.slack.acknowledgements.lock().unwrap().len(), 2);
         if done {
             p.step(Stage::Send).await?
         }
@@ -1121,7 +1123,11 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
     p.providers.slow_chat.store(true, Ordering::Relaxed);
     for n in 2..=3 {
         p.slack.reject_status.store(n == 3, Ordering::Relaxed);
-        p.ask(n, "U2", "Explain further").await?;
+        p.slack.reject_reaction.store(n == 3, Ordering::Relaxed);
+        // No mention on follow-ups from another participant.
+        assert!(queue::admit(&p.app, &question(n, "U2", "Explain further")).await?);
+        p.step(Stage::Read).await?;
+        p.step(Stage::Send).await?;
         assert_eq!(
             std::mem::take(&mut *p.slack.statuses.lock().unwrap()),
             [true, false].map(|busy| ("C1".to_owned(), "100.000001".to_owned(), busy))
@@ -1131,7 +1137,11 @@ async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) ->
     p.app.policy = Arc::new(Deny(Operation::Deliver));
     assert!(queue::admit(&p.app, &question(4, "U2", "Tell me more")).await?);
     p.step(Stage::Read).await?;
-    p.step(Stage::Send).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert_eq!(
+        *p.slack.acknowledgements.lock().unwrap(),
+        [1, 2, 3].map(|n| ("C1".to_owned(), format!("100.{n:06}")))
+    );
     assert!(p.slack.statuses.lock().unwrap().is_empty());
     assert_eq!(p.slack.sent.lock().unwrap().len(), 3);
     Ok(())

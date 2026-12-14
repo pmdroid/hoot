@@ -275,6 +275,21 @@ impl Client {
             .bearer_auth(&self.config.bot_token)
     }
 
+    async fn add_owl(&self, channel: &str, ts: &str) -> Result<()> {
+        let req = self
+            .http
+            .post(format!("{}/reactions.add", self.api()))
+            .bearer_auth(&self.config.bot_token)
+            .json(&json!({"channel":channel,"timestamp":ts,"name":"owl"}));
+        let (status, data) = request(req).await?;
+        // Slack deduplicates a bot's reaction if we recover a read lease.
+        ensure!(
+            status.is_success() && (data["ok"] == true || data["error"] == "already_reacted"),
+            "Slack reaction unavailable"
+        );
+        Ok(())
+    }
+
     async fn pages(
         &self,
         method: &str,
@@ -462,6 +477,16 @@ impl Slack for Client {
         .await?;
         result.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(result)
+    }
+
+    async fn acknowledge(&self, job: &Job) -> Result<()> {
+        ensure!(
+            job.team_id == self.config.team_id
+                && job.generation == self.config.generation
+                && job.watch_parent.is_none(),
+            "invalid reaction target"
+        );
+        self.add_owl(&job.channel, &job.ts).await
     }
 
     async fn working(&self, job: &Job, busy: bool) -> Result<()> {

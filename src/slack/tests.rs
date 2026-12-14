@@ -426,13 +426,33 @@ async fn web_api_verifies_paginated_membership_for_bot_and_actor(db: sqlx::PgPoo
         Json(body)
     }
 
+    async fn reaction(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(headers["authorization"], "Bearer bot-test");
+        assert_eq!(body["name"], "owl");
+        assert_eq!(body["channel"], "C1");
+        Json(match body["timestamp"].as_str() {
+            Some(TS) => json!({"ok":true}),
+            Some(ROOT) => json!({"ok":false,"error":"already_reacted"}),
+            _ => json!({"ok":false,"error":"missing_scope"}),
+        })
+    }
     let app = crate::fixtures::app(db).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut client = new(reqwest::Client::builder().no_proxy().build()?, app.config);
     client.test_api = Some(format!("http://{}", listener.local_addr()?));
-    let server =
-        tokio::spawn(async move { axum::serve(listener, Router::new().fallback(slack)).await });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/reactions.add", axum::routing::post(reaction))
+                .fallback(slack),
+        )
+        .await
+    });
     client.verify().await?;
+    client.add_owl("C1", TS).await?;
+    client.add_owl("C1", ROOT).await?;
+    assert!(client.add_owl("C1", "100.000003").await.is_err());
     let hits = client.recent("C1", "checkout").await?;
     assert_eq!(
         hits,

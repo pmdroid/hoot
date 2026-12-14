@@ -33,6 +33,8 @@ pub async fn app(db: PgPool) -> App {
 
 #[derive(Default)]
 pub struct FakeSlack {
+    pub acknowledgements: Mutex<Vec<(String, String)>>,
+    pub reject_reaction: AtomicBool,
     pub statuses: Mutex<Vec<(String, String, bool)>>,
     pub reject_status: AtomicBool,
     pub uploads: Mutex<Vec<(String, String, Vec<u8>)>>,
@@ -93,6 +95,17 @@ impl Slack for FakeSlack {
     }
     async fn channels(&self) -> Result<Vec<Channel>> {
         Ok(vec![self.channel("C1", None).await?])
+    }
+    async fn acknowledge(&self, j: &Job) -> Result<()> {
+        self.acknowledgements
+            .lock()
+            .unwrap()
+            .push((j.channel.clone(), j.ts.clone()));
+        ensure!(
+            !self.reject_reaction.load(Ordering::Relaxed),
+            "missing scope"
+        );
+        Ok(())
     }
     async fn working(&self, j: &Job, busy: bool) -> Result<()> {
         self.statuses

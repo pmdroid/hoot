@@ -18,7 +18,7 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 1. In [Your Apps](https://api.slack.com/apps), select **Create New App → From scratch**, name it **Hoot** and choose the intended workspace.
 2. Under **OAuth & Permissions → Redirect URLs**, add `https://hoot.example.com/auth/slack/callback` and select **Save URLs**. Hoot requests `openid profile` separately during [Sign in with Slack](https://docs.slack.dev/authentication/sign-in-with-slack/). Leave user token scopes empty.
 3. Enable [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/). Generate an app-level token with only `connections:write` when prompted or under **Basic Information → App-Level Tokens**. Save the token directly in your secret manager.
-4. Under **OAuth & Permissions → Bot Token Scopes**, add the five required scopes below. Include the optional file scope for mockups.
+4. Under **OAuth & Permissions → Bot Token Scopes**, add the six required scopes below. Include the optional file scope for mockups.
 5. Under **Event Subscriptions**, enable events. Under **Subscribe to bot events**, add [`app_mention`](https://docs.slack.dev/reference/events/app_mention/) and [`message.channels`](https://docs.slack.dev/reference/events/message.channels/). Save changes.
 6. Under **OAuth & Permissions**, select **Install to Workspace**, complete any approval step and authorize. Reinstall after changing scopes.
 7. In the chosen Slack channel, run `/invite @Hoot` or use **Channel details → Integrations → Add apps**. Limit the invitation to this channel. Slack can send public-channel message events from every channel the bot joins.
@@ -30,7 +30,10 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 | `channels:read` | List channels and check visibility and membership. |
 | `users:read` | Verify bot identity, active members and workspace roles. |
 | `chat:write` | Show progress and post replies in the original thread. |
+| `reactions:write` | Mark each accepted message with 🦉. |
 | `files:write` | Optional. Upload confirmed HTML or PNG mockups. |
+
+Hoot adds 🦉 to each message it starts reading, including follow-ups in active threads. The owl stays on that message after the reply. Existing installations should add `reactions:write` under **OAuth & Permissions → Bot Token Scopes** and reinstall the app. If Slack denies the reaction, Hoot still answers.
 
 For requests taking longer than half a second, Hoot shows **Hoot is working…** in the original thread using [Slack’s native status indicator](https://docs.slack.dev/reference/methods/assistant.threads.setStatus/). Hoot clears it when the investigation ends. Slack also clears it on reply or after two minutes. If the workspace rejects status updates, replies still work. No extra scopes are needed.
 
