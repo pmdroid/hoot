@@ -111,7 +111,7 @@ export function Apps() {
       page: "linear",
       label: "Linear",
       done: !!settings.linear,
-      detail: settings.linear || "Optional · Look up issues in one project.",
+      detail: settings.linear || "Optional · Discover projects, teams and issues.",
     },
     {
       id: "datadog",

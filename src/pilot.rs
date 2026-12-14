@@ -521,7 +521,7 @@ async fn guides_are_embedded_and_available_before_sign_in(db: PgPool) -> Result<
         ("installation", "MIGRATION_DATABASE_URL"),
         ("slack", "SLACK_INSTALLATION_GENERATION"),
         ("sentry", "event:read"),
-        ("linear", "project UUID"),
+        ("linear", "linear_list_projects"),
         ("datadog", "monitors_read"),
         ("openrouter", "Load models"),
     ] {
@@ -628,7 +628,7 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
     let apps = [
         (
             "linear",
-            "11111111-2222-4333-8444-555555555555",
+            "workspace",
             "Linear status",
             Operation::LinearRead,
         ),
@@ -645,8 +645,10 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
         } else {
             "fixture-secret-api:fixture-secret-app"
         };
-        p.configure(json!({"provider":provider,"target":target,"key":key}))
-            .await?;
+        p.configure(
+            json!({"provider":provider,"target":(provider=="datadog").then_some(target),"key":key}),
+        )
+        .await?;
         assert!(!workspace(&p.app).await?.active);
         assert_eq!(settings::secret(&p.app, provider).await?, key);
         p.activate().await?;
@@ -719,7 +721,7 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
     for (i, (provider, target, ask, command, tool)) in [
         (
             "linear",
-            "11111111-2222-4333-8444-555555555555",
+            "workspace",
             "Linear status",
             "linear eng-42",
             "linear_issue",
@@ -741,7 +743,7 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
             json!({"provider":previous,"revision":workspace(&p.app).await?.revision}),
         )
         .await?;
-        p.configure(json!({"provider":provider,"target":target,"key":"fixture-secret-api:fixture-secret-app"})).await?;
+        p.configure(json!({"provider":provider,"target":(provider=="datadog").then_some(target),"key":"fixture-secret-api:fixture-secret-app"})).await?;
         p.configure(json!({"provider":"openrouter","model":"google/flash"}))
             .await?;
         p.activate().await?;
@@ -799,7 +801,8 @@ fn batch(calls: &[(&str, Value)]) -> Value {
 }
 impl Pilot {
     async fn connected(&self) -> Result<()> {
-        self.configure(json!({"provider":"linear","key":"fixture-secret-linear:writer","target":"11111111-2222-4333-8444-555555555555"})).await?;
+        self.configure(json!({"provider":"linear","key":"fixture-secret-linear:writer"}))
+            .await?;
         self.configure(
             json!({"provider":"datadog","key":"fixture-secret-api:app","target":"datadoghq.eu"}),
         )
@@ -846,7 +849,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
             .count(),
         5
     );
-    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 25);
+    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 27);
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
     let calls = p.providers.calls.lock().unwrap();
     assert_eq!(
@@ -977,11 +980,11 @@ async fn admin_response_mode_and_confirmed_generated_file(db: PgPool) -> Result<
 #[ignore = "requires disposable PostgreSQL"]
 async fn linear_oauth_is_session_bound_and_single_use(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
-    let project = "11111111-2222-4333-8444-555555555555";
+    let project = "workspace";
     let start = p
         .post(
             "/api/linear/authorize",
-            json!({"revision":workspace(&p.app).await?.revision,"project":project,"writes":true}),
+            json!({"revision":workspace(&p.app).await?.revision,"writes":true}),
         )
         .await?;
     let url = url::Url::parse(start["url"].as_str().unwrap())?;
@@ -1022,7 +1025,7 @@ async fn linear_oauth_is_session_bound_and_single_use(db: PgPool) -> Result<()> 
     );
     let w = workspace(&p.app).await?;
     assert!(!w.active && w.linear_oauth && w.linear_writes);
-    assert_eq!(w.linear_project, project);
+    assert_eq!(w.linear_scope, project);
     assert_eq!(settings::secret(&p.app, "linear").await?, "Bearer original");
     p.activate().await?;
     p.ask(1, "U2", "linear ENG-42").await?;
@@ -1030,5 +1033,58 @@ async fn linear_oauth_is_session_bound_and_single_use(db: PgPool) -> Result<()> 
         !serde_json::to_string(&*p.providers.prompts.lock().unwrap())?.contains("Bearer original")
     );
     assert_eq!(*p.providers.grants.lock().unwrap(), ["authorization_code"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.ask(1, "U1", "linear projects").await?;
+    p.ask(2, "U2", "linear teams ENG").await?;
+    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Checkout"));
+    assert!(p.slack.sent.lock().unwrap()[1].3.contains("Engineering"));
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    p.providers.choices.lock().unwrap().push_back(batch(&[
+        ("linear_list_projects", json!({})),
+        ("linear_list_teams", json!({})),
+        (
+            "linear_create_issue",
+            json!({"title":"Fix","description":"Timeout"}),
+        ),
+    ]));
+    let ambiguous = p.ask(3, "U2", "Create a ticket for the timeout").await?;
+    assert!(p.slack.sent.lock().unwrap()[2].3.contains("Which project"));
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT proposal IS NULL FROM queue_runs WHERE id=$1")
+            .bind(ambiguous)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    p.providers.choices.lock().unwrap().push_back(batch(&[
+        ("linear_get_project", json!({"project":"Checkout"})),
+        (
+            "linear_create_issue",
+            json!({"title":"Fix","description":"Timeout","project":"Checkout","team":"ENG"}),
+        ),
+    ]));
+    let id = p.ask(4, "U2", "In Checkout for ENG").await?;
+    assert!(
+        p.slack.sent.lock().unwrap()[3]
+            .3
+            .contains("Checkout (original) for team ENG")
+    );
+    p.providers.completed.store(true, Ordering::Relaxed);
+    p.ask(5, "U2", &format!("confirm {id}")).await?;
+    assert!(p.slack.sent.lock().unwrap()[4].3.contains("Linear changed"));
+    assert!(
+        !p.providers
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, commit)| *commit)
+    );
     Ok(())
 }

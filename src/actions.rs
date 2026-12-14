@@ -48,7 +48,7 @@ pub(crate) async fn local(
                 .map_err(|_| Failure::App("Slack"))?
         }
         Connections(_) => {
-            json!({"model":w.model,"reply_mode":w.reply_mode,"linear":!w.linear_project.is_empty(),"linear_writes":w.linear_writes,"datadog":!w.datadog_site.is_empty(),"sentry":!w.project_id.is_empty()})
+            json!({"model":w.model,"reply_mode":w.reply_mode,"linear":!w.linear_scope.is_empty(),"linear_writes":w.linear_writes,"datadog":!w.datadog_site.is_empty(),"sentry":!w.project_id.is_empty()})
         }
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => json!({}),
         Manage(_) | Behavior(_) => {
@@ -106,6 +106,14 @@ pub(crate) async fn local(
 pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<String> {
     ensure!(a.valid() && a.preview(), "invalid proposal");
     let detail = match &a {
+        Action::Create(c) => format!(
+            "Create a Linear issue in {} ({}) for team {}\n{}\n{}",
+            target["project_name"].as_str().context("project")?,
+            target["project"].as_str().context("project ID")?,
+            target["team"].as_str().context("team")?,
+            c.title,
+            c.description
+        ),
         Action::Upload(f) => format!(
             "Upload mockup.{} from this HTML fragment\n{}",
             f.format,
@@ -151,6 +159,60 @@ async fn mute(app: &App, j: &Job, quiet: bool) -> Result<String> {
     .into())
 }
 
+// Fixed discovery commands also work with text-only models. Return one page
+// verbatim so the model cannot silently skip or invent project names.
+async fn directory(app: &App, j: &Job, field: &str, filter: Option<String>) -> Result<String> {
+    use crate::tools::Directory;
+    if queue::live_workspace(app, j).await?.linear_scope.is_empty() {
+        return Ok("Ask an admin to connect Linear in Apps.".into());
+    }
+    let d = Directory {
+        query: filter,
+        after: None,
+    };
+    let a = if field == "teams" {
+        Action::Teams(d)
+    } else {
+        Action::Projects(d)
+    };
+    if !a.valid() {
+        return Ok("Use a name filter of up to 100 characters.".into());
+    }
+    let data = match worker::query(app, j, &a, None).await {
+        Ok(row) => row.data,
+        Err(Failure::App(_)) => {
+            return Ok(
+                "I couldn’t verify Linear access. Ask an admin to check the connection.".into(),
+            );
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut lines = vec![];
+    for item in data[field].as_array().context("missing directory")? {
+        let name = item["name"].as_str().context("missing name")?;
+        let detail = if field == "teams" {
+            item["key"].as_str().context("key")?
+        } else {
+            item["status"].as_str().context("status")?
+        };
+        lines.push(format!(
+            "• {} · {}",
+            name.chars().take(220).collect::<String>(),
+            detail.chars().take(80).collect::<String>()
+        ));
+    }
+    if lines.is_empty() {
+        return Ok(format!("No matching Linear {field} visible to Hoot."));
+    }
+    let mut reply = format!("Linear {field} visible to Hoot\n{}", lines.join("\n"));
+    if !data["next_cursor"].is_null() {
+        reply.push_str(&format!(
+            "\nShowing the first {} matches. Narrow the list with linear {field} <name>.",
+            lines.len()
+        ));
+    }
+    Ok(reply)
+}
 pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
     if let Some(parent) = j.watch_parent {
         return poll(app, j, parent).await.map(Some);
@@ -165,6 +227,19 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
             .map(Some);
     }
     let words: Vec<_> = text.split_whitespace().collect();
+    if let [cmd, kind, rest @ ..] = words.as_slice()
+        && cmd.eq_ignore_ascii_case("linear")
+        && matches!(kind.to_ascii_lowercase().as_str(), "teams" | "projects")
+    {
+        return directory(
+            app,
+            j,
+            &kind.to_ascii_lowercase(),
+            (!rest.is_empty()).then(|| rest.join(" ")),
+        )
+        .await
+        .map(Some);
+    }
     let [verb, arg] = words.as_slice() else {
         return Ok(None);
     };

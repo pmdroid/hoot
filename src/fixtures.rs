@@ -136,6 +136,29 @@ impl Providers for FakeProviders {
             .lock()
             .unwrap()
             .push((a.provider().into(), commit.is_some()));
+        use crate::tools::Action;
+        let data = match a {
+            Action::Projects(_) => {
+                Some(json!({"projects":[{"name":"Checkout","status":"Active"}],"next_cursor":null}))
+            }
+            Action::Teams(_) => {
+                Some(json!({"teams":[{"name":"Engineering","key":"ENG"}],"next_cursor":null}))
+            }
+            Action::GetProject(_) => Some(json!({"name":"Checkout","teams":["ENG"]})),
+            Action::Create(c) if c.project.is_none() => {
+                Some(json!({"clarification":"Which project, Checkout or Search?"}))
+            }
+            Action::Create(_) if commit.is_none() => Some(
+                json!({"project_name":"Checkout","team":"ENG","project":if self.completed.load(Ordering::Relaxed){"changed"}else{"original"}}),
+            ),
+            _ => None,
+        };
+        if let Some(data) = data {
+            return Ok(crate::providers::apps::Summary {
+                data,
+                link: String::new(),
+            });
+        }
         if matches!(a, crate::tools::Action::Follow(_)) && self.completed.load(Ordering::Relaxed) {
             return Ok(crate::providers::apps::Summary {
                 data: json!({"type":"completed","state":"Done","prs":["https://github.com/team/repo/pull/2"]}),

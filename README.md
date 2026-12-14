@@ -51,7 +51,7 @@ Hoot starts paused. Sign in as an active Slack workspace owner or admin and conf
 
 * **Apps → OpenRouter** — Enter a dedicated workspace API key with a spend limit. Load the account catalog and search by name, provider or exact ID. Pick a text chat model, test the route and save. The synthetic probe checks native tool use when available. A model change using the existing key takes effect on new requests. In-flight requests retain their model. Hoot never picks a replacement model silently.
 * **Apps → Sentry** — Use a Sentry service account scoped to the selected project with project and issue read access (`project:read` and `event:read`). Choose one organization slug, project slug and environment suitable for everyone who can read this channel. Hoot verifies them at `sentry.io` and returns up to five grouped issue summaries with UTC time bounds, safe error categories, counts and canonical links. Tool-capable models can also request sanitized in-app frames, event metadata, project releases and issue details.
-* **Apps → Linear** — Connect a shared Linear OAuth app or service account API keys and enter the project UUID. Enable writes only if every eligible participant can request changes.
+* **Apps → Linear** — Connect a shared Linear OAuth app or service account API keys to discover visible projects and teams. Migration 0010 pauses existing Linear workspaces for access review. Enable writes only if every eligible participant can request changes.
 * **Apps → Datadog** — Choose a site, then supply the organization API key and service account application key.
 * **Activation** — Verify the channel and review the audience before enabling Hoot. Everyone eligible in the selected channel has the same read access. Anyone who can read its history can see shared answers. Private channels, DMs and externally shared channels are excluded. Group syncing, per-user rules and private answers are outside this pilot.
 
@@ -60,6 +60,7 @@ These single-source commands work with any selected chat model.
 | Slack message | Answer |
 | --- | --- |
 | `@Hoot sentry 30m` | Up to five issue groups over the last 30 minutes. Choose 1–60 minutes. |
+| `@Hoot linear projects` or `@Hoot linear teams` | First page of accessible projects or teams. Append a name to filter. |
 | `@Hoot linear ENG-42` | Title, current workflow state and issue link. Substitute your issue key. |
 | `@Hoot datadog` | Up to ten currently alerting monitors and a link to Datadog. |
 
@@ -67,13 +68,13 @@ With a tool-capable model, you can also ask naturally, for example `@Hoot what c
 
 ### Agent loop and sessions
 
-Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, configured projects and Datadog sites also enable `linear_issue` and `datadog_monitors`. A run allows up to six distinct tool calls across providers and seven model requests. Rig can request a batch or use earlier results to plan the next lookup. Calls run serially within the 90-second investigation deadline. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
+Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, connected Linear workspaces and Datadog sites also enable `linear_issue` and `datadog_monitors`. A run allows up to six distinct tool calls across providers and seven model requests. Rig can request a batch or use earlier results to plan the next lookup. Calls run serially within the 90-second investigation deadline. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
 
 Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentry errors with Datadog traces and find related Linear issues.`
 
 | Capability | Rig tools |
 | --- | --- |
-| Linear | `linear_list_projects`, `linear_search_issues`, `linear_issue`, `linear_create_issue`, `linear_comment`, `linear_update_status`, `linear_follow_issue` |
+| Linear | `linear_list_projects`, `linear_list_teams`, `linear_get_project`, `linear_search_issues`, `linear_issue`, `linear_create_issue`, `linear_comment`, `linear_update_status`, `linear_follow_issue` |
 | Datadog | `datadog_monitors`, `datadog_list_monitors`, `datadog_search_logs`, `datadog_query_metrics`, `datadog_traces` |
 | Sentry | `sentry_issues`, `sentry_issue_details`, `sentry_search_events`, `sentry_stack_trace`, `sentry_releases` |
 | Slack | `slack_read_channel`, `slack_search_messages`, `response_behavior` |

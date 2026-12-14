@@ -1,46 +1,68 @@
+mod discovery;
 use super::apps::{Summary, label};
+use crate::tools::Action;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use uuid::Uuid;
-pub(crate) fn valid(id: &str) -> bool {
+
+pub(crate) const WORKSPACE: &str = "workspace";
+fn valid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == id)
+}
+
+async fn graphql(client: &super::Client, key: &str, body: Value) -> Result<Value> {
+    let endpoint = "https://api.linear.app/graphql";
+    #[cfg(test)]
+    let endpoint = client.linear_endpoint.as_deref().unwrap_or(endpoint);
+    let req = client
+        .http
+        .post(endpoint)
+        .header("Authorization", key)
+        .json(&body);
+    let mut res = super::apps::send(req).await?;
+    ensure!(
+        res["errors"].is_null() && res["data"].is_object(),
+        "Linear rejected query"
+    );
+    Ok(res["data"].take())
+}
+fn summary(data: Value) -> Summary {
+    Summary {
+        data,
+        link: String::new(),
+    }
+}
+async fn organization(client: &super::Client, key: &str) -> Result<Uuid> {
+    let data=graphql(client,key,json!({"query":"query HootAccess { organization { id } projects(first:1) { nodes { id } } teams(first:1) { nodes { id } } }"})).await?;
+    ensure!(
+        data["projects"]["nodes"].is_array() && data["teams"]["nodes"].is_array(),
+        "directory unavailable"
+    );
+    let id = Uuid::parse_str(label(&data["organization"]["id"])?)?;
+    ensure!(!id.is_nil(), "unknown workspace");
+    Ok(id)
 }
 pub(super) async fn read(
     client: &super::Client,
     key: &str,
-    project: &str,
+    scope: &str,
     identifier: Option<&str>,
 ) -> Result<Summary> {
-    let (key, writer) = credentials(key)?;
-    if identifier.is_none()
-        && let Some(writer) = writer.filter(|w| *w != key)
-    {
-        linear(
-            &super::apps::send(request(&client.http, writer, project, None)?).await?,
-            project,
-            None,
-        )?;
+    ensure!(scope == WORKSPACE, "unapproved Linear scope");
+    let (reader, writer) = credentials(key)?;
+    if let Some(id) = identifier {
+        issue_key(id)?;
+        let data=graphql(client,reader,json!({"query":"query HootIssue($id:String!){issue(id:$id){id identifier title url state{name} team{key} project{id name}}}","variables":{"id":id}})).await?;
+        return issue_summary(&data["issue"], id);
     }
-    let req = request(&client.http, key, project, identifier)?;
-    linear(&super::apps::send(req).await?, project, identifier)
-}
-fn request(
-    http: &reqwest::Client,
-    key: &str,
-    project: &str,
-    identifier: Option<&str>,
-) -> Result<reqwest::RequestBuilder> {
-    ensure!(valid(project), "invalid project");
-    let body = if let Some(id) = identifier {
-        let (team, number) = issue_key(id)?;
-        json!({"query":"query HootIssue($project: ID!, $team: String!, $number: Float!) { issues(first: 2, filter: {project: {id: {eq: $project}}, team: {key: {eq: $team}}, number: {eq: $number}}) { nodes { id identifier title url state { name } team { key } project { id } } } }","variables":{"project":project,"team":team,"number":number}})
-    } else {
-        json!({"query":"query HootProject($project: String!) { project(id: $project) { id } }","variables":{"project":project}})
-    };
-    Ok(http
-        .post("https://api.linear.app/graphql")
-        .header("Authorization", key)
-        .json(&body))
+    let org = organization(client, reader).await?;
+    if let Some(writer) = writer.filter(|w| *w != reader) {
+        ensure!(
+            organization(client, writer).await? == org,
+            "writer belongs to another workspace"
+        );
+    }
+    Ok(summary(Value::Null))
 }
 pub fn issue_key(id: &str) -> Result<(&str, i32)> {
     let (team, n) = id.split_once('-').context("invalid identifier")?;
@@ -57,26 +79,16 @@ pub fn issue_key(id: &str) -> Result<(&str, i32)> {
     Ok((team, number))
 }
 
-fn linear(data: &Value, project: &str, identifier: Option<&str>) -> Result<Summary> {
-    ensure!(data["errors"].is_null(), "Linear rejected query");
-    let Some(id) = identifier else {
-        ensure!(data["data"]["project"]["id"] == project, "wrong project");
-        return Ok(Summary {
-            data: Value::Null,
-            link: String::new(),
-        });
-    };
-    let nodes = data["data"]["issues"]["nodes"]
-        .as_array()
-        .context("missing issues")?;
-    let [issue] = nodes.as_slice() else {
-        anyhow::bail!("issue unavailable")
-    };
+fn issue_summary(issue: &Value, id: &str) -> Result<Summary> {
+    if !issue["project"].is_null() {
+        ensure!(
+            valid(label(&issue["project"]["id"])?) && label(&issue["project"]["name"]).is_ok(),
+            "invalid project"
+        );
+    }
     ensure!(
-        issue["project"]["id"] == project
-            && issue["identifier"] == id
-            && issue["team"]["key"] == issue_key(id)?.0,
-        "wrong scope"
+        issue["identifier"] == id && issue["team"]["key"] == issue_key(id)?.0,
+        "wrong issue"
     );
     let uuid = Uuid::parse_str(label(&issue["id"])?)?;
     ensure!(!uuid.is_nil(), "missing issue id");
@@ -94,7 +106,7 @@ fn linear(data: &Value, project: &str, identifier: Option<&str>) -> Result<Summa
         "invalid issue link"
     );
     Ok(Summary {
-        data: json!({"source":"linear","identifier":id,"title":label(&issue["title"])?,"state":label(&issue["state"]["name"])?}),
+        data: json!({"source":"linear","project":issue["project"]["name"],"identifier":id,"title":label(&issue["title"])?,"state":label(&issue["state"]["name"])?}),
         link: format!("https://linear.app/{}/issue/{id}", path[1]),
     })
 }
@@ -135,114 +147,135 @@ fn matching_id(nodes: &Value, field: &str, value: &str) -> Result<String> {
     ensure!(valid(id) && matches.next().is_none(), "ambiguous selection");
     Ok(id.into())
 }
-fn mutation(a: &crate::tools::Action, t: &Value, project: &str) -> Result<(&'static str, Value)> {
-    use crate::tools::Action::*;
-    ensure!(t["project"] == project, "wrong project");
+fn mutation(a: &Action, t: &Value) -> Result<(&'static str, Value)> {
+    use Action::*;
     Ok(match a {
-        Create(c) => (
-            "issueCreate",
-            json!({"query":"mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{id identifier url title project{id} team{key} state{name}}}}","variables":{"input":{"teamId":t["team_id"],"projectId":project,"title":c.title,"description":c.description}}}),
-        ),
+        Create(c) => {
+            let project = label(&t["project"])?;
+            let team = label(&t["team_id"])?;
+            ensure!(
+                valid(project)
+                    && valid(team)
+                    && c.team.as_ref().is_none_or(|team| t["team"] == *team),
+                "wrong destination"
+            );
+            (
+                "issueCreate",
+                json!({
+                  "query":"mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{id identifier url title project{id name} team{id key} state{name}}}}",
+                  "variables":{"input":{"teamId":team,"projectId":project,"title":c.title,"description":c.description}}
+                }),
+            )
+        }
         Comment(c) => (
             "commentCreate",
-            json!({"query":"mutation($input:CommentCreateInput!){commentCreate(input:$input){success comment{issue{id identifier url title project{id} team{key} state{name}}}}}","variables":{"input":{"issueId":t["issue_id"],"body":c.body}}}),
+            json!({
+            "query":"mutation($input:CommentCreateInput!){commentCreate(input:$input){success comment{issue{id identifier url title project{id name} team{key} state{name}}}}}",
+            "variables":{"input":{"issueId":t["issue_id"],"body":c.body}}
+            }),
         ),
         Status(_) => (
             "issueUpdate",
-            json!({"query":"mutation($id:String!,$input:IssueUpdateInput!){issueUpdate(id:$id,input:$input){success issue{id identifier url title project{id} team{key} state{name}}}}","variables":{"id":t["issue_id"],"input":{"stateId":t["state_id"]}}}),
+            json!({
+            "query":"mutation($id:String!,$input:IssueUpdateInput!){issueUpdate(id:$id,input:$input){success issue{id identifier url title project{id name} team{key} state{name}}}}",
+            "variables":{"id":t["issue_id"],"input":{"stateId":t["state_id"]}}
+            }),
         ),
         _ => anyhow::bail!("unexpected action"),
     })
 }
-pub(super) async fn query(
+async fn commit_change(
     client: &super::Client,
-    key: &str,
-    project: &str,
-    a: &crate::tools::Action,
-    commit: Option<&Value>,
+    writer: &str,
+    action: &Action,
+    target: &Value,
 ) -> Result<Summary> {
-    use crate::tools::Action::*;
-    ensure!(valid(project) && a.valid(), "invalid scope");
-    let (reader, writer) = credentials(key)?;
-    let send = |key: &str, body: Value| {
-        super::apps::send(
-            client
-                .http
-                .post("https://api.linear.app/graphql")
-                .header("Authorization", key)
-                .json(&body),
-        )
+    let (op, body) = mutation(action, target)?;
+    let data = graphql(client, writer, body).await?;
+    let result = &data[op];
+    ensure!(result["success"] == true, "mutation failed");
+    let issue = if op == "commentCreate" {
+        &result["comment"]["issue"]
+    } else {
+        &result["issue"]
     };
-    let summary = |data| {
-        Ok(Summary {
-            data,
-            link: String::new(),
-        })
-    };
-    if let Some(target) = commit {
-        let (op, body) = mutation(a, target, project)?;
-        let res = send(writer.context("missing writer")?, body).await?;
-        let result = &res["data"][op];
-        ensure!(
-            res["errors"].is_null() && result["success"] == true,
-            "mutation failed"
-        );
-        let issue = if op == "commentCreate" {
-            &result["comment"]["issue"]
-        } else {
-            &result["issue"]
-        };
-        ensure!(
-            if let Create(c) = a {
-                issue["team"]["key"] == c.team
+    ensure!(
+        issue["project"]["id"] == target["project"]
+            && if matches!(action, Action::Create(_)) {
+                issue["team"]["id"] == target["team_id"] && issue["team"]["key"] == target["team"]
             } else {
                 issue["id"] == target["issue_id"]
             },
-            "wrong destination"
-        );
-        return linear(
-            &json!({"data":{"issues":{"nodes":[issue]}}}),
-            project,
-            Some(label(&issue["identifier"])?),
-        );
+        "wrong destination"
+    );
+    issue_summary(issue, label(&issue["identifier"])?)
+}
+async fn resolve(
+    client: &super::Client,
+    reader: &str,
+    project: Option<&str>,
+    create: Option<&crate::tools::Create>,
+) -> Result<Value> {
+    let data = graphql(client, reader, discovery::select(project)).await?;
+    discovery::resolve(&data, project, create)
+}
+pub(super) async fn query(
+    client: &super::Client,
+    key: &str,
+    scope: &str,
+    a: &Action,
+    commit: Option<&Value>,
+) -> Result<Summary> {
+    use Action::*;
+    ensure!(scope == WORKSPACE && a.valid(), "invalid scope");
+    let (reader, writer) = credentials(key)?;
+    if let Some(target) = commit {
+        return commit_change(client, writer.context("missing writer")?, a, target).await;
     }
     match a {
-        Projects(_) | Create(_) => {
-            let res=send(reader,json!({"query":"query($p:String!){project(id:$p){id name teams(first:50){nodes{id key}}}}","variables":{"p":project}})).await?;
-            let p = &res["data"]["project"];
-            ensure!(
-                res["errors"].is_null() && p["id"] == project,
-                "project unavailable"
-            );
-            let teams = &p["teams"]["nodes"];
-            if let Create(c) = a {
-                return summary(
-                    json!({"project":project,"team_id":matching_id(teams,"key",&c.team)?}),
-                );
-            }
-            summary(
-                json!({"name":label(&p["name"])?,"teams":teams.as_array().context("teams")?.iter().map(|t|label(&t["key"])).collect::<Result<Vec<_>>>()?}),
-            )
+        Projects(d) | Teams(d) => {
+            let teams = matches!(a, Teams(_));
+            let data = graphql(client, reader, discovery::directory(d, teams)).await?;
+            Ok(summary(discovery::page(&data, teams)?))
         }
+        GetProject(p) => Ok(summary(
+            resolve(client, reader, Some(&p.project), None).await?,
+        )),
+        Create(c) => Ok(summary(
+            resolve(client, reader, c.project.as_deref(), Some(c)).await?,
+        )),
         Search(q) => {
-            let res=send(reader,json!({"query":"query($p:ID!,$q:String!){issues(first:10,filter:{project:{id:{eq:$p}},title:{containsIgnoreCase:$q}}){nodes{id identifier url title project{id} team{key} state{name}}}}","variables":{"p":project,"q":q.query}})).await?;
-            ensure!(res["errors"].is_null(), "search unavailable");
+            let mut filter = json!({"title":{"containsIgnoreCase":q.query}});
+            let mut selected = None;
+            if let Some(name) = q.project.as_deref() {
+                let project = resolve(client, reader, Some(name), None).await?;
+                if project["clarification"].is_string() {
+                    return Ok(summary(project));
+                }
+                filter["project"] = json!({"id":{"eq":project["id"]}});
+                selected = Some(project["id"].clone());
+            }
+            let data=graphql(client,reader,json!({
+ "query":"query HootSearch($filter:IssueFilter!){issues(first:10,filter:$filter){nodes{id identifier url title project{id name} team{key} state{name}} pageInfo{hasNextPage}}}",
+ "variables":{"filter":filter}
+ })).await?;
             let mut rows = vec![];
-            for i in res["data"]["issues"]["nodes"]
+            for i in data["issues"]["nodes"]
                 .as_array()
                 .context("issues")?
                 .iter()
                 .take(10)
             {
-                let mut row = linear(
-                    &json!({"data":{"issues":{"nodes":[i]}}}),
-                    project,
-                    Some(label(&i["identifier"])?),
-                )?;
-                row.data["url"] = json!(row.link);
+                ensure!(
+                    selected.as_ref().is_none_or(|p| i["project"]["id"] == *p),
+                    "wrong project"
+                );
+                let row = issue_summary(i, label(&i["identifier"])?)?;
                 rows.push(row.data);
             }
-            summary(json!(rows))
+            Ok(summary(
+                json!({"issues":rows,"more":data["issues"]["pageInfo"]["hasNextPage"]}),
+            ))
         }
         Comment(_) | Status(_) | Follow(_) => {
             let id = match a {
@@ -251,11 +284,13 @@ pub(super) async fn query(
                 Follow(f) => &f.identifier,
                 _ => unreachable!(),
             };
-            let res=send(reader,json!({"query":"query($id:String!){issue(id:$id){id identifier title url project{id} team{key states(first:50){nodes{id name}}} state{name type} attachments(first:20){nodes{url}}}}","variables":{"id":id}})).await?;
-            ensure!(res["errors"].is_null(), "issue unavailable");
-            let i = &res["data"]["issue"];
-            let mut row = linear(&json!({"data":{"issues":{"nodes":[i]}}}), project, Some(id))?;
-            row.data = json!({"project":project,"issue_id":i["id"],"identifier":id});
+            let data=graphql(client,reader,json!({
+ "query":"query HootTarget($id:String!){issue(id:$id){id identifier title url project{id name} team{key states(first:50){nodes{id name}}} state{name type} attachments(first:20){nodes{url}}}}",
+ "variables":{"id":id}
+ })).await?;
+            let i = &data["issue"];
+            let mut row = issue_summary(i, id)?;
+            row.data = json!({"project":i["project"]["id"],"issue_id":i["id"],"identifier":id});
             if let Status(s) = a {
                 row.data["state_id"] = json!(matching_id(
                     &i["team"]["states"]["nodes"],
@@ -282,115 +317,6 @@ pub(super) async fn query(
         _ => anyhow::bail!("unsupported action"),
     }
 }
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn linear_checks_project_team_and_key_and_omits_private_fields() {
-        let mut response = json!({"data":{"issues":{"nodes":[{"id":Uuid::new_v4(),"identifier":"ENG-42","title":"Fix timeout","state":{"name":"Done"},"project":{"id":"project"},"team":{"key":"ENG"},"url":"https://linear.app/hoot/issue/ENG-42/title","description":"private"}]}}});
-        let summary = linear(&response, "project", Some("ENG-42")).unwrap();
-        assert_eq!(summary.link, "https://linear.app/hoot/issue/ENG-42");
-        assert!(!summary.data.to_string().contains("private"));
-        assert!(linear(&response, "other", Some("ENG-42")).is_err());
-        assert!(linear(&response, "project", Some("ENG-43")).is_err());
-        response["data"]["issues"]["nodes"][0]["team"]["key"] = json!("QA");
-        assert!(linear(&response, "project", Some("ENG-42")).is_err());
-    }
-
-    #[test]
-    fn sends_only_project_and_identifier_variables_to_graphql() {
-        let client = reqwest::Client::new();
-        let project = "11111111-2222-4333-8444-555555555555";
-        for issue in [None, Some("ENG-42")] {
-            let request = request(&client, "synthetic", project, issue)
-                .unwrap()
-                .build()
-                .unwrap();
-            assert_eq!(request.url().as_str(), "https://api.linear.app/graphql");
-            assert_eq!(request.method(), reqwest::Method::POST);
-            assert_eq!(request.headers()["authorization"], "synthetic");
-            let body: Value =
-                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
-            let expected = if issue.is_some() {
-                json!({"project":project,"number":42,"team":"ENG"})
-            } else {
-                json!({"project":project})
-            };
-            assert_eq!(body["variables"], expected);
-            assert!(body["query"].as_str().unwrap().starts_with("query "));
-            assert!(!body.to_string().contains("synthetic"));
-        }
-        for malformed in [
-            "ENG-1/2",
-            "ENG-0",
-            "ENG--1",
-            "ENG-42 OR true",
-            "ENG-999999999999",
-        ] {
-            assert!(request(&client, "synthetic", project, Some(malformed)).is_err());
-        }
-    }
-    #[test]
-    fn empty_or_partial_response_is_never_a_success() {
-        let project = json!({"data":{"project":{"id":"a"}}});
-        assert!(linear(&project, "a", None).is_ok());
-        assert!(linear(&project, "b", None).is_err());
-        assert!(
-            linear(
-                &json!({"errors":[{"message":"private"}],"data":project["data"]}),
-                "a",
-                None
-            )
-            .is_err()
-        );
-        assert!(linear(&json!({"data":{"issues":{"nodes":[]}}}), "a", Some("ENG-1")).is_err());
-    }
-
-    #[test]
-    fn credentials_and_mutations_stay_separate() {
-        use crate::tools::{Action, Comment, Create, Status};
-        assert_eq!(
-            credentials("reader:writer").unwrap(),
-            ("reader", Some("writer"))
-        );
-        for bad in [":writer", "reader:reader", "reader:", "a:b:c"] {
-            assert!(credentials(bad).is_err())
-        }
-        let target = json!({"project":"p","team_id":"t","issue_id":"i","state_id":"s"});
-        for (action, key, expected) in [
-            (
-                Action::Comment(Comment {
-                    identifier: "ENG-1".into(),
-                    body: "new body".into(),
-                }),
-                "commentCreate",
-                json!({"input":{"issueId":"i","body":"new body"}}),
-            ),
-            (
-                Action::Create(Create {
-                    team: "ENG".into(),
-                    title: "title".into(),
-                    description: "body".into(),
-                }),
-                "issueCreate",
-                json!({"input":{"teamId":"t","projectId":"p","title":"title","description":"body"}}),
-            ),
-            (
-                Action::Status(Status {
-                    identifier: "ENG-1".into(),
-                    status: "Done".into(),
-                }),
-                "issueUpdate",
-                json!({"id":"i","input":{"stateId":"s"}}),
-            ),
-        ] {
-            let (op, req) = mutation(&action, &target, "p").unwrap();
-            assert_eq!(op, key);
-            assert_eq!(req["variables"], expected);
-            assert!(mutation(&action, &target, "other").is_err());
-        }
-        assert!(pull("https://github.com/owner/repo/pull/42"));
-        assert!(!pull("https://github.com/owner/repo/pull/42?private"));
-        assert!(!pull("https://example.org/owner/repo/pull/42"));
-    }
-}
+mod tests;

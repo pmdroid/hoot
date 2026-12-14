@@ -69,7 +69,7 @@ fn response(app: &App, w: &Workspace) -> Json<Value> {
         })),
         "linear_oauth_available":app.config.linear_client.is_some(),"linear_oauth":w.linear_oauth,
         "linear_writes": w.linear_writes, "reply_mode":w.reply_mode,
-        "linear": (!w.linear_project.is_empty()).then_some(&w.linear_project),
+        "linear": (!w.linear_scope.is_empty()).then_some("All accessible projects"),
         "datadog": (!w.datadog_site.is_empty()).then_some(&w.datadog_site),
         "sentry": (!w.project_id.is_empty()).then(|| json!({
             "org": w.org,
@@ -234,7 +234,7 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
     for (provider, configured) in [
         ("openrouter", !w.model.is_empty()),
         ("sentry", !w.project_id.is_empty()),
-        ("linear", !w.linear_project.is_empty()),
+        ("linear", !w.linear_scope.is_empty()),
         ("datadog", !w.datadog_site.is_empty()),
     ] {
         let exists: bool = sqlx::query_scalar(
@@ -323,14 +323,14 @@ impl Selection {
         let matches = match self {
             Self::App(target) => {
                 if !target.valid() {
-                    return Err(ApiError::bad("Check the project UUID or Datadog site."));
+                    return Err(ApiError::bad("Check the connection scope or Datadog site."));
                 }
                 if let Target::Datadog(site) = target {
                     return app.providers.verify_datadog(key, site).await.map_err(|_| {
                         ApiError::bad("Check the Datadog site, API key and application key.")
                     });
                 }
-                app.providers.read_external(key,target,None).await.map_err(|_|ApiError::bad("Could not read the selected resource. Check its ID and service account permissions."))?;
+                app.providers.read_external(key,target,None).await.map_err(|_|ApiError::bad("Check Linear workspace access. Both keys must belong to the same workspace."))?;
                 true
             }
             Self::Model { id, tools } => verify_model(app, key, id).await? == *tools,
@@ -439,11 +439,15 @@ async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest
     let key = key_for(&app, req.provider, req.key).await?;
     let selection = match req.provider {
         Provider::Linear | Provider::Datadog => {
-            let target = field(req.target)?;
             let selection = Selection::App(if req.provider == Provider::Linear {
-                Target::Linear(target)
+                if req.target.is_some() {
+                    return Err(ApiError::bad(
+                        "Refresh Hoot to review workspace access before connecting Linear.",
+                    ));
+                }
+                Target::Linear(crate::providers::linear::WORKSPACE.into())
             } else {
-                Target::Datadog(target)
+                Target::Datadog(field(req.target)?)
             });
             selection.retest(&app, &key).await?;
             selection
@@ -533,7 +537,7 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
             sqlx::query_as::<_,Workspace>("UPDATE workspace SET
             linear_oauth=CASE WHEN $4='linear' THEN $7 ELSE linear_oauth END,
             linear_writes=CASE WHEN $4='linear' THEN $6 ELSE linear_writes END,
-            linear_project=CASE WHEN $4='linear' THEN $5 ELSE linear_project END,
+            linear_scope=CASE WHEN $4='linear' THEN $5 ELSE linear_scope END,
             datadog_site=CASE WHEN $4='datadog' THEN $5 ELSE datadog_site END,
             linear_key_revision=CASE WHEN $4='linear' THEN revision+1 ELSE linear_key_revision END,
             datadog_key_revision=CASE WHEN $4='datadog' THEN revision+1 ELSE datadog_key_revision END,
@@ -647,7 +651,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         return Err(stale());
     }
     if w.model.is_empty()
-        || (w.project_id.is_empty() && w.linear_project.is_empty() && w.datadog_site.is_empty())
+        || (w.project_id.is_empty() && w.linear_scope.is_empty() && w.datadog_site.is_empty())
     {
         return Err(ApiError::bad(
             "Set up OpenRouter and at least one data source first.",
@@ -682,8 +686,8 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
             environment: w.environment,
         }));
     }
-    if !w.linear_project.is_empty() {
-        connections.push(Selection::App(Target::Linear(w.linear_project)));
+    if !w.linear_scope.is_empty() {
+        connections.push(Selection::App(Target::Linear(w.linear_scope)));
     }
     if !w.datadog_site.is_empty() {
         connections.push(Selection::App(Target::Datadog(w.datadog_site)));
@@ -780,7 +784,7 @@ pub(crate) async fn remove_connection(
         sentry_key_revision=CASE WHEN $4='sentry' THEN 0 ELSE sentry_key_revision END,
         linear_oauth=CASE WHEN $4='linear' THEN false ELSE linear_oauth END,
         linear_writes=CASE WHEN $4='linear' THEN false ELSE linear_writes END,
-        linear_project=CASE WHEN $4='linear' THEN '' ELSE linear_project END,
+        linear_scope=CASE WHEN $4='linear' THEN '' ELSE linear_scope END,
         datadog_site=CASE WHEN $4='datadog' THEN '' ELSE datadog_site END,
         linear_key_revision=CASE WHEN $4='linear' THEN 0 ELSE linear_key_revision END,
         datadog_key_revision=CASE WHEN $4='datadog' THEN 0 ELSE datadog_key_revision END,
@@ -820,7 +824,7 @@ pub(crate) async fn test_saved(app: &App, w: &Workspace, provider: &str) -> bool
             project_id: w.project_id.clone(),
             environment: w.environment.clone(),
         }),
-        "linear" => Selection::App(Target::Linear(w.linear_project.clone())),
+        "linear" => Selection::App(Target::Linear(w.linear_scope.clone())),
         "datadog" => Selection::App(Target::Datadog(w.datadog_site.clone())),
         _ => return false,
     };

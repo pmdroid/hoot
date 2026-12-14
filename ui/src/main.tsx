@@ -16,7 +16,7 @@ function App() {
       linear === "connected"
         ? "Linear app connected. Review activation to resume Hoot."
         : linear === "failed"
-          ? "Linear authorization failed. Check project access and try again."
+          ? "Linear authorization failed. Check workspace access and try again."
           : undefined,
     failedLogin: new URLSearchParams(location.search).get("auth") === "denied",
   }));

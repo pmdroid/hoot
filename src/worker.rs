@@ -38,7 +38,7 @@ pub(crate) async fn query(
                 (&w.datadog_site, Operation::DatadogRead)
             } else {
                 (
-                    &w.linear_project,
+                    &w.linear_scope,
                     if action.writes() {
                         Operation::LinearWrite
                     } else {
@@ -249,6 +249,9 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
     match result {
         Ok(answer) => {
             let notes = answer.notes;
+            if let Some(question) = notes.clarification {
+                return Ok(question);
+            }
             if let Some((action, target)) = notes.draft {
                 return crate::actions::stage(app, job, action, target).await;
             }

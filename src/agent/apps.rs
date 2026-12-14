@@ -91,8 +91,8 @@ pub(super) async fn register(
         citation: citation.clone(),
         failure: failure.clone(),
     };
-    if !w.linear_project.is_empty() {
-        builder = builder.tool(Linear(read(Target::Linear(w.linear_project))));
+    if !w.linear_scope.is_empty() {
+        builder = builder.tool(Linear(read(Target::Linear(w.linear_scope))));
     }
     if !w.datadog_site.is_empty() {
         builder = builder.tool(Datadog(read(Target::Datadog(w.datadog_site))));
@@ -115,7 +115,7 @@ pub(super) async fn explicit(
             let w = queue::live_workspace(app, job)
                 .await
                 .map_err(|_| Failure::Revoked)?;
-            (Target::Linear(w.linear_project), Some(key))
+            (Target::Linear(w.linear_scope), Some(key))
         }
         [cmd] if cmd.eq_ignore_ascii_case("datadog") => {
             let w = queue::live_workspace(app, job)
