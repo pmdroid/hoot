@@ -11,6 +11,10 @@ pub enum Operation {
     Discover,
     SentryRead,
     LinearRead,
+    LinearWrite,
+    SlackRead,
+    Upload,
+    Configure,
     DatadogRead,
     ModelInput,
     Deliver,
@@ -63,13 +67,20 @@ impl AccessPolicy for TeamPolicy {
             || r.audience != Audience::SharedChannel
         {
             Some("audience")
-        } else if matches!(r.operation, Operation::LinearRead | Operation::DatadogRead) {
-            let (name, id) = if r.operation == Operation::LinearRead {
+        } else if matches!(
+            r.operation,
+            Operation::LinearRead | Operation::LinearWrite | Operation::DatadogRead
+        ) {
+            let (name, id) = if r.operation != Operation::DatadogRead {
                 ("linear", &w.linear_project)
             } else {
                 ("datadog", &w.datadog_monitor)
             };
-            (r.connection != name || id.is_empty() || r.project_id != id).then_some("target")
+            ((r.operation == Operation::LinearWrite && !w.linear_writes)
+                || r.connection != name
+                || id.is_empty()
+                || r.project_id != id)
+                .then_some("target")
         } else if w.project_id.is_empty() {
             (r.operation == Operation::SentryRead
                 || !r.project_id.is_empty()

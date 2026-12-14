@@ -199,6 +199,10 @@ export function Activation() {
             including future members, can see the same details from all connected apps.
           </p>
         </div>
+        {settings.reply_mode && <small>Channel response mode · {settings.reply_mode}</small>}
+        {settings.linear_writes && (
+          <strong>Any eligible participant can confirm Linear writes in this channel.</strong>
+        )}
         {sentry && <ConnectionSummary provider="sentry" value={sourceName(sentry)} />}
         {!hasSource && (
           <button type="button" className="button" onClick={() => navigate("apps")}>

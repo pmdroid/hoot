@@ -19,7 +19,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
    | Mode | Behavior in Slack |
    | --- | --- |
-   | **Tool calls** | A question like `@Hoot which errors appeared in the last 30 minutes?` can trigger one approved Sentry lookup. Configured [Linear](linear.md) and [Datadog](datadog.md) tools are also available in this mode. Ask one lookup per question. |
+   | **Tool calls** | A question like `@Hoot which errors appeared in the last 30 minutes?` can trigger one approved Sentry lookup. Configured [Linear](linear.md) and [Datadog](datadog.md) tools are also available in this mode. Combine up to six distinct calls per investigation. Try asking Hoot to compare errors, trace metadata and related issues. |
    | **Text only** | Use `@Hoot sentry 30m`, `@Hoot linear ENG-42` or `@Hoot datadog`. Hoot reads the connected source and passes a summary to the model. These commands work in both modes. |
    | **No text chat** | Disabled. Hoot requires text input and output through Chat Completions. |
 
@@ -29,7 +29,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 ## Control costs and change settings
 
-**Tests, saves and activation can all incur charges.** Each model check makes one completion for text only or two for a successful tool exchange. A question can use up to two completions. Each has a 32 KiB request limit, 700 output tokens and a 12-second provider timeout. Hoot limits [provider prices](https://openrouter.ai/docs/guides/routing/provider-selection) to USD 20 per million input tokens and USD 80 per million output tokens, with no fixed request fee. Use the key limit to cap aggregate spend.
+**Tests, saves and activation can all incur charges.** Each model check makes one completion for text only or two for a successful tool exchange. A question can use up to seven completions. Each has a 64 KiB request limit, 1,800 output tokens and a 12-second provider timeout. Hoot limits [provider prices](https://openrouter.ai/docs/guides/routing/provider-selection) to USD 20 per million input tokens and USD 80 per million output tokens, with no fixed request fee. Use the key limit to cap aggregate spend.
 
 - **Change models.** Open **Apps → OpenRouter → Manage**. Keep **Using saved credential**, select a new ID, test and save. An active channel stays active. New questions use the new model and in-flight questions keep their original selection.
 - **Rotate the key.** Create a replacement with the same limits and restrictions. In **Manage**, select **Replace**, paste the new key, load models, select the ID, test and save. Saving a replacement pauses Hoot. Reactivate, verify an answer, then revoke the old key in OpenRouter. No restart is needed. For a suspected leak, pause Hoot and revoke the exposed key immediately.

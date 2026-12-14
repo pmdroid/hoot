@@ -19,7 +19,7 @@ function ConnectionForm({ provider }: Props) {
   const appSecret = useRef<HTMLInputElement>(null);
   const [site, setSite] = useState(settings.datadog?.split("/")[0] || "datadoghq.com");
   const [resource, setResource] = useState(
-    (dd ? settings.datadog?.split("/")[1] : settings.linear) || "",
+    (dd ? settings.datadog?.split("/").slice(1).join("/") : settings.linear) || "",
   );
   const target = (dd ? site + "/" : "") + resource.trim();
   const saved = settings[provider];
@@ -117,9 +117,10 @@ function ConnectionForm({ provider }: Props) {
         provider,
         ...(replace
           ? {
-              key: dd
-                ? secret.current?.value + ":" + appSecret.current?.value
-                : secret.current?.value,
+              key:
+                dd || (provider === "linear" && appSecret.current?.value)
+                  ? secret.current?.value + ":" + appSecret.current?.value
+                  : secret.current?.value,
             }
           : {}),
         ...(ai ? { model: selected?.id } : extra ? { target } : scope),
@@ -263,16 +264,16 @@ function ConnectionForm({ provider }: Props) {
               />
               <small>Encrypted in PostgreSQL. Saved values cannot be viewed.</small>
             </label>
-            {dd && replace && (
+            {extra && replace && (
               <label className="tight">
-                Application key
+                {dd ? "Application key" : "Optional separate Linear write key"}
                 <input
                   type="password"
                   ref={appSecret}
-                  required
+                  required={dd}
                   autoComplete="off"
                   pattern="[A-Za-z0-9_]+"
-                  placeholder="Service account application key"
+                  placeholder={dd ? "Service account application key" : "Leave blank for read only"}
                 />
               </label>
             )}
@@ -304,6 +305,12 @@ function ConnectionForm({ provider }: Props) {
                     value={resource}
                     onChange={(e) => setResource(e.target.value)}
                   />
+                  {dd && (
+                    <small>
+                      For logs, metrics, traces and monitor lists enter ID/service/environment, e.g.
+                      12345678/checkout/prod.
+                    </small>
+                  )}
                 </label>
               </div>
             ) : ai ? (
@@ -375,10 +382,13 @@ function Details({ provider }: Props) {
         <p>
           {linear
             ? "Share issue titles and workflow states from one Linear project."
-            : "Share the name and current state of one Datadog monitor."}
+            : "Share monitor status and optionally service telemetry."}
         </p>
         <p>
-          Use a read-only service account. Everyone who can read the channel can see the answers.
+          {linear
+            ? "Use a read key. A separate writer enables confirmed changes for every participant."
+            : "Use a read-only service account."}{" "}
+          Everyone who can read the channel can see the answers.
         </p>
         <strong>Try in Slack</strong>
         <code>

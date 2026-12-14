@@ -21,7 +21,7 @@ Hoot accepts 1–64 ASCII letters, digits or hyphens per field. Project and envi
 Use a [Sentry service account](https://docs.sentry.io/organization/service-accounts/) to restrict the credential to one project. A Sentry organization **Manager** or **Owner** with access to that project can create it.
 
 1. In Sentry, open **Organization Settings → Service Accounts → New Service Account**. Name it `Hoot`.
-2. Choose **Specific projects** under **Project Access** and select only the intended project. The credential can cover all environments in that project. Hoot applies the environment filter.
+2. Choose **Specific projects** under **Project Access** and select only the intended project. The credential can cover all environments in that project. Hoot filters issues and events by environment. Release metadata covers the project.
 3. Under **Permissions**, set **Project** and **Issue & Event** to **Read**. Set every other resource to **No Access**, including any preselected defaults. Save the account.
 4. Under **Access Tokens**, select **Create Token**, name the token, choose scopes and keep only `project:read` and `event:read`. Set an expiration and schedule rotation. Create the token and copy it while visible. Sentry shows it once.
 
@@ -50,3 +50,9 @@ For planned rotation, create a replacement token. In **Apps → Sentry → Manag
 | Save fails after a successful test | A restart, expired test or concurrent settings change invalidates the test. Reload Apps and test again. The previous saved connection remains intact. |
 | No matching issues | Use the same UTC interval and environment in Sentry. Try `@Hoot sentry 60m`. A timeout or rejected read appears as unavailable, never as a zero count. |
 | An issue link is inaccessible | Confirm the viewer’s own Sentry permissions. Do not broaden the service credential to grant browser access. |
+
+## Investigate with tools
+
+Ask `@Hoot find checkout errors in the last hour and show the in-app stack for the latest event`. Hoot can use event and issue IDs from the search to fetch issue details and verify the event environment. It shares up to 12 in-app frames with file names, functions and line numbers. Local variables, source context and raw exception messages are excluded.
+
+Event searches cover 1–1,440 minutes and return up to ten error events. Project release queries filter the first 25 releases by creation time over up to 30 days and return up to ten. Release versions apply across environments. Verify Discover and release access separately if the token can read issues but those queries fail.

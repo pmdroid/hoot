@@ -6,10 +6,10 @@ use uuid::Uuid;
 
 use crate::{App, Event, Job, Stage, Turn, Workspace, policy};
 
-/// Called before acknowledging an envelope. Only an explicit mention can
+/// Called before acknowledging an envelope. By default only an explicit mention can
 /// create or reopen a thread. Retries must not extend the follow-up window.
 pub async fn admit(app: &App, event: &Event) -> Result<bool> {
-    if event.team_id != app.config.team_id || (!event.mention && event.root == event.ts) {
+    if event.team_id != app.config.team_id {
         return Ok(false);
     }
 
@@ -25,6 +25,11 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
     .await?;
     let Some(ws) = ws else { return Ok(false) };
 
+    if !event.mention
+        && (ws.reply_mode == "mentions" || (event.root == event.ts && ws.reply_mode != "all"))
+    {
+        return Ok(false);
+    }
     let inserted = sqlx::query(
         "INSERT INTO queue_inbox (team_id, generation, event_id, channel, ts)
          VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
@@ -49,7 +54,7 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
 
     // Reserve a position for overlapping turns. Only a verified speaker may
     // extend the session. Pending predecessors are resolved in cutoff order.
-    let allocate = if event.mention {
+    let allocate = if event.mention || ws.reply_mode == "all" {
         "INSERT INTO queue_threads (team_id, generation, channel, root, scope_revision, seq, active_until)
          VALUES ($1,$2,$3,$4,$5,1,'-infinity')
          ON CONFLICT (team_id, generation, channel, root, scope_revision) DO UPDATE
@@ -58,7 +63,7 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
     } else {
         "UPDATE queue_threads SET seq = seq + 1
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
-         AND (active_until > clock_timestamp() OR EXISTS (
+         AND NOT muted AND (active_until > clock_timestamp() OR EXISTS (
              SELECT 1 FROM queue_runs WHERE team_id=$1 AND generation=$2 AND channel=$3
               AND root=$4 AND scope_revision=$5 AND stage='read' AND NOT admitted
               AND received_at > clock_timestamp() - interval '30 minutes'
@@ -160,17 +165,17 @@ async fn admit_speaker(app: &App, job: &Job) -> Result<bool> {
                = (r.team_id,r.generation,r.channel,r.root,r.scope_revision)
              AND w.active AND (w.team_id,w.generation,w.channel,w.scope_revision)
                = (r.team_id,r.generation,r.channel,r.scope_revision)
-             AND (r.admitted OR r.mention OR t.active_until > r.received_at)
+             AND (r.mention OR (NOT t.muted AND (r.watch_parent IS NOT NULL OR w.reply_mode='all' OR (w.reply_mode='threads' AND (r.admitted OR t.active_until > r.received_at)))))
              RETURNING r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.received_at
         )
         UPDATE queue_threads t
-           SET active_until=greatest(t.active_until,a.received_at + interval '30 minutes')
+           SET active_until=CASE WHEN $3 THEN t.active_until ELSE greatest(t.active_until,a.received_at + interval '30 minutes') END
           FROM accepted a
          WHERE (t.team_id,t.generation,t.channel,t.root,t.scope_revision)
              = (a.team_id,a.generation,a.channel,a.root,a.scope_revision)",
     )
     .bind(job.id)
-    .bind(job.token)
+    .bind(job.token).bind(job.watch_parent.is_some())
     .execute(&app.db)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -390,6 +395,15 @@ async fn release(app: &App, job: &Job, next: &str) -> Result<()> {
 
 /// Conversation content has a shorter lifetime than delivery deduplication.
 pub async fn cleanup(app: &App) -> Result<()> {
+    // Enqueue each due watch under a row lock, without holding it while calling Linear.
+    sqlx::query("WITH due AS (
+      UPDATE queue_runs SET next_poll=now()+interval '5 minutes'
+      WHERE id IN (SELECT r.id FROM queue_runs r JOIN workspace w USING(team_id,generation,channel,scope_revision)
+       WHERE w.active AND r.team_id=$1 AND r.generation=$2 AND r.stage='sent' AND r.next_poll<=now() AND r.expires_at>now()
+       ORDER BY next_poll LIMIT 10 FOR UPDATE OF r SKIP LOCKED) RETURNING *)
+      INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,actor,ts,text,cutoff,model_revision,model,tools,org,project,project_id,environment,mention,admitted,watch_parent)
+      SELECT gen_random_uuid(),team_id,generation,channel,root,scope_revision,actor,'watch:'||gen_random_uuid()::text,'Linear follow-up',cutoff,model_revision,model,tools,org,project,project_id,environment,false,true,id FROM due")
+    .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await?;
     for stmt in [
         "DELETE FROM queue_runs WHERE team_id=$1 AND expires_at <= now()",
         "DELETE FROM queue_threads t WHERE team_id=$1 AND active_until < now() - interval '24 hours'

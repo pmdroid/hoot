@@ -1,0 +1,155 @@
+//! Typed extra operations. Only Hoot supplies the credentials and destinations.
+use rig::schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+macro_rules! args {
+    ($name:ident {$($key:ident:$ty:ty),*})=>{
+        #[derive(Debug,Clone,Serialize,Deserialize,JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        #[schemars(crate="rig::schemars")]
+        pub struct $name {$(pub $key:$ty,)*}
+    }
+}
+args!(Empty {});
+args!(Mode { mode: String });
+args!(Manage {
+    provider: String,
+    operation: String
+});
+args!(Html { html: String });
+args!(File { format: String });
+args!(Search { query: String });
+args!(Create {
+    team: String,
+    title: String,
+    description: String
+});
+args!(Comment {
+    identifier: String,
+    body: String
+});
+args!(Status {
+    identifier: String,
+    status: String
+});
+args!(Issue { identifier: String });
+args!(Window {
+    minutes: u32,
+    query: String
+});
+args!(Metric {
+    minutes: u32,
+    metric: String,
+    aggregation: String
+});
+args!(Detail { issue_id: String });
+args!(Stack {
+    issue_id: String,
+    event_id: String
+});
+args!(Period { minutes: u32 });
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Action {
+    SlackSearch(Search),
+    SlackHistory(Empty),
+    Behavior(Mode),
+    Connections(Empty),
+    Manage(Manage),
+    Mockup(Html),
+    Render(Empty),
+    Upload(File),
+    Projects(Empty),
+    Search(Search),
+    Create(Create),
+    Comment(Comment),
+    Status(Status),
+    Follow(Issue),
+    Monitors(Empty),
+    Logs(Window),
+    Metrics(Metric),
+    Traces(Window),
+    Details(Detail),
+    Stack(Stack),
+    Events(Window),
+    Releases(Period),
+}
+impl Action {
+    pub fn provider(&self) -> &'static str {
+        match self {
+            Self::Monitors(_) | Self::Logs(_) | Self::Metrics(_) | Self::Traces(_) => "datadog",
+            Self::Details(_) | Self::Stack(_) | Self::Events(_) | Self::Releases(_) => "sentry",
+            Self::SlackSearch(_)
+            | Self::SlackHistory(_)
+            | Self::Behavior(_)
+            | Self::Connections(_)
+            | Self::Manage(_)
+            | Self::Mockup(_)
+            | Self::Render(_)
+            | Self::Upload(_) => "local",
+            _ => "linear",
+        }
+    }
+    pub fn writes(&self) -> bool {
+        matches!(self, Self::Create(_) | Self::Comment(_) | Self::Status(_))
+    }
+    pub fn preview(&self) -> bool {
+        matches!(self,Self::Manage(m) if m.operation=="disconnect")
+            || self.writes()
+            || matches!(self, Self::Follow(_) | Self::Behavior(_) | Self::Upload(_))
+    }
+    pub fn valid(&self) -> bool {
+        let text = |v: &str, max: usize| {
+            !v.trim().is_empty()
+                && v.len() <= max
+                && !v.chars().any(|c| c.is_control() && c != '\n')
+        };
+        let key = |s: &str| crate::providers::linear::issue_key(s).is_ok();
+        let id = |s: &str| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s);
+        match self {
+            Self::Create(a) => {
+                key(&format!("{}-1", a.team)) && text(&a.title, 180) && text(&a.description, 1500)
+            }
+            Self::Comment(a) => key(&a.identifier) && text(&a.body, 1500),
+            Self::Status(a) => key(&a.identifier) && text(&a.status, 80),
+            Self::Follow(a) => key(&a.identifier),
+            Self::Connections(_) | Self::Render(_) | Self::SlackHistory(_) => true,
+            Self::Upload(f) => matches!(f.format.as_str(), "html" | "png"),
+            Self::Mockup(h) => crate::artifacts::valid(&h.html),
+            Self::Behavior(m) => matches!(
+                m.mode.as_str(),
+                "quiet" | "resume" | "threads" | "mentions" | "all"
+            ),
+            Self::Manage(m) => {
+                matches!(
+                    m.provider.as_str(),
+                    "sentry" | "datadog" | "linear" | "openrouter"
+                ) && (matches!(m.operation.as_str(), "test" | "setup")
+                    || (m.operation == "disconnect" && m.provider != "openrouter"))
+            }
+            Self::SlackSearch(a) | Self::Search(a) => text(&a.query, 100),
+            Self::Logs(a) | Self::Events(a) | Self::Traces(a) => {
+                (1..=1440).contains(&a.minutes)
+                    && a.query.len() <= 100
+                    && a.query
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b" ._-".contains(&c))
+            }
+            Self::Metrics(a) => {
+                (1..=1440).contains(&a.minutes)
+                    && text(&a.metric, 100)
+                    && a.metric
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._".contains(&c))
+                    && matches!(a.aggregation.as_str(), "avg" | "sum" | "max" | "min")
+            }
+            Self::Details(a) => id(&a.issue_id),
+            Self::Stack(a) => {
+                id(&a.issue_id)
+                    && a.event_id.len() == 32
+                    && a.event_id.bytes().all(|c| c.is_ascii_hexdigit())
+            }
+            Self::Releases(a) => (1..=43200).contains(&a.minutes),
+            Self::Projects(_) | Self::Monitors(_) => true,
+        }
+    }
+}

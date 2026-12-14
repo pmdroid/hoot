@@ -11,7 +11,7 @@ pub(super) struct Lookup {
 
 pub(super) struct SentryIssues<F> {
     pub(super) lookup: F,
-    pub(super) evidence: Arc<OnceLock<Evidence>>,
+    pub(super) notes: Shared,
     pub(super) failure: Arc<OnceLock<Failure>>,
 }
 
@@ -21,7 +21,7 @@ where
     T: Future<Output = Result<Evidence, Failure>>,
 {
     pub(super) async fn read(&self, minutes: u32) -> Result<String, Failure> {
-        if !(1..=60).contains(&minutes) || self.evidence.get().is_some() {
+        if !(1..=60).contains(&minutes) {
             return Err(Failure::Model);
         }
         let data = (self.lookup)(minutes).await.inspect_err(|e| {
@@ -37,7 +37,7 @@ where
             "source": SENTRY_TOOL, "minutes": data.minutes,
             "from": data.from, "to": data.to, "issues": issues,
         });
-        self.evidence.set(data).map_err(|_| Failure::Model)?;
+        self.notes.lock().unwrap().evidence.push(data);
         Ok(summary.to_string())
     }
 }

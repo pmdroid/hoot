@@ -12,6 +12,62 @@ use crate::{
     queue, settings,
 };
 
+pub(crate) async fn query(
+    app: &App,
+    job: &Job,
+    action: &crate::tools::Action,
+    commit: Option<&serde_json::Value>,
+) -> Result<crate::providers::apps::Summary, Failure> {
+    let provider = action.provider();
+    if !action.valid() || (commit.is_some() && !action.writes()) {
+        return Err(Failure::Revoked);
+    }
+    let key = settings::run_secret(app, provider, job.scope_revision)
+        .await
+        .map_err(|_| Failure::Revoked)?;
+    policy::verify_audience(app, job)
+        .await
+        .map_err(|_| Failure::Revoked)?;
+    let w = queue::live_workspace(app, job)
+        .await
+        .map_err(|_| Failure::Revoked)?;
+    let request = match provider {
+        "sentry" => policy::Request::job(job, Operation::SentryRead),
+        "datadog" | "linear" => {
+            let (id, op) = if provider == "datadog" {
+                (&w.datadog_monitor, Operation::DatadogRead)
+            } else {
+                (
+                    &w.linear_project,
+                    if action.writes() {
+                        Operation::LinearWrite
+                    } else {
+                        Operation::LinearRead
+                    },
+                )
+            };
+            policy::Request {
+                connection: provider,
+                project_id: id,
+                org: "",
+                project: "",
+                environment: "",
+                ..policy::Request::job(job, op)
+            }
+        }
+        _ => return Err(Failure::Revoked),
+    };
+    if !policy::allow(app, &w, &request, &app.db)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(Failure::Revoked);
+    }
+    app.providers
+        .query(&key, &w, action, commit)
+        .await
+        .map_err(|_| Failure::App(provider))
+}
 fn source(job: &Job) -> Source {
     Source {
         org: job.org.clone(),
@@ -21,7 +77,7 @@ fn source(job: &Job) -> Source {
     }
 }
 
-async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Result<()> {
+pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Result<()> {
     policy::verify_audience(app, job).await?;
     let live = queue::live_workspace(app, job).await?;
     for &op in ops {
@@ -142,6 +198,9 @@ const NO_MODEL: &str =
 
 async fn investigate(app: &App, job: &Job) -> Result<String> {
     authorized(app, job, &[Operation::History, Operation::Discover]).await?;
+    if let Some(reply) = crate::actions::handle(app, job).await? {
+        return Ok(reply);
+    }
     if job.text.len() > 6000 {
         return Ok("Please shorten the question and try again.".into());
     }
@@ -188,9 +247,38 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
     )
     .await;
     match result {
-        Ok(answer) if answer.citation.is_some() => {
-            let text = response(&answer.text, &[], None, &source(job))?;
-            Ok(format!("{text}\n{}", answer.citation.unwrap()))
+        Ok(answer) => {
+            let notes = answer.notes;
+            if let Some((action, target)) = notes.draft {
+                return crate::actions::stage(app, job, action, target).await;
+            }
+            let mut text = response(
+                &answer.text,
+                if notes.links.is_empty() {
+                    &history
+                } else {
+                    &[]
+                },
+                answer.evidence.as_ref(),
+                &source(job),
+            )?;
+            for evidence in notes.evidence.iter().skip(1) {
+                write!(text, "\nSentry · {} – {}", evidence.from, evidence.to)?;
+                for issue in &evidence.issues {
+                    if !text.contains(&issue.url) {
+                        write!(text, "\nSentry #{} · {}", issue.id, issue.url)?;
+                    }
+                }
+            }
+            for link in notes.links {
+                if !link.is_empty() && !text.contains(&link) {
+                    write!(text, "\n{link}")?;
+                }
+            }
+            for provider in notes.unavailable {
+                write!(text, "\n{provider} unavailable.")?;
+            }
+            Ok(text)
         }
         Err(Failure::Missing(provider)) => Ok(format!(
             "The {provider} connection is missing. Ask a Hoot admin to connect it in Apps."
@@ -198,12 +286,6 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
         Err(Failure::App(provider)) => Ok(format!(
             "I couldn't verify the {provider} result in this channel's approved scope."
         )),
-        Ok(answer) => response(
-            &answer.text,
-            &history,
-            answer.evidence.as_ref(),
-            &source(job),
-        ),
         Err(Failure::Model) => Ok(NO_MODEL.into()),
         Err(Failure::Unavailable) => Ok(NO_DATA.into()),
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),

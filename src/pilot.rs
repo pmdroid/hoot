@@ -769,8 +769,13 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
         }
         let prompts = p.providers.prompts.lock().unwrap();
         assert_eq!(prompts.len(), 4);
-        assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(prompts[0]["tools"][0]["function"]["name"], tool);
+        let offered = prompts[0]["tools"].as_array().unwrap();
+        assert!(offered.iter().any(|t| t["function"]["name"] == tool));
+        assert!(
+            !offered
+                .iter()
+                .any(|t| t["function"]["name"] == "sentry_issues")
+        );
         assert!(prompts[2].get("tools").is_none());
         assert!(
             prompts[2]["messages"]
@@ -787,5 +792,182 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
         assert!(posts[i * 4 + 1].3.ends_with(provider));
         assert!(posts[i * 4 + 3].3.contains("connection is missing"));
     }
+    Ok(())
+}
+
+fn batch(calls: &[(&str, Value)]) -> Value {
+    let calls:Vec<_>=calls.iter().map(|(name,args)|json!({"id":format!("id_{name}"),"type":"function","function":{"name":name,"arguments":args.to_string()}})).collect();
+    json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":calls}})
+}
+impl Pilot {
+    async fn connected(&self) -> Result<()> {
+        self.configure(json!({"provider":"linear","key":"fixture-secret-linear:writer","target":"11111111-2222-4333-8444-555555555555"})).await?;
+        self.configure(json!({"provider":"datadog","key":"fixture-secret-api:app","target":"datadoghq.eu/123/checkout/prod"})).await?;
+        self.activate().await
+    }
+    async fn ask(&self, n: u32, actor: &str, text: &str) -> Result<uuid::Uuid> {
+        let mut event = question(n, actor, text);
+        event.mention = true;
+        assert!(queue::admit(&self.app, &event).await?);
+        self.step(Stage::Read).await?;
+        self.step(Stage::Send).await?;
+        Ok(self.slack.sent.lock().unwrap().last().unwrap().0)
+    }
+}
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[
+            ("linear_search_issues", json!({"query":"timeout"})),
+            (
+                "datadog_search_logs",
+                json!({"query":"timeout","minutes":30}),
+            ),
+        ]),
+        batch(&[
+            ("sentry_issue_details", json!({"issue_id":"17"})),
+            ("slack_read_channel", json!({})),
+            ("config_connections", json!({})),
+        ]),
+    ]);
+    p.ask(1, "U1", "Investigate timeouts").await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    assert_eq!(
+        prompts[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .count(),
+        5
+    );
+    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 25);
+    assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
+    let calls = p.providers.calls.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+        ["linear", "datadog", "sentry"]
+    );
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    Ok(())
+}
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn proposal_is_bound_to_actor_thread_and_single_use(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_comment",
+        json!({"identifier":"ENG-42","body":"Please review"}),
+    )]));
+    let id = p.ask(1, "U1", "Comment").await?;
+    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Please review"));
+    let confirm = format!("confirm {id}");
+    p.ask(2, "U2", &confirm).await?;
+    let mut wrong = question(3, "U1", &confirm);
+    wrong.root = wrong.ts.clone();
+    wrong.mention = true;
+    assert!(queue::admit(&p.app, &wrong).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(p.providers.calls.lock().unwrap().len(), 1);
+    p.ask(4, "U1", &confirm).await?;
+    p.ask(5, "U1", &confirm).await?;
+    assert_eq!(
+        p.providers
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|x| x.1)
+            .count(),
+        1
+    );
+    Ok(())
+}
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn watch_suppresses_unchanged_and_stops_on_completion(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_follow_issue",
+        json!({"identifier":"ENG-42"}),
+    )]));
+    let id = p.ask(1, "U1", "Follow ENG-42").await?;
+    p.ask(2, "U1", &format!("confirm {id}")).await?;
+    for done in [false, true] {
+        p.providers.completed.store(done, Ordering::Relaxed);
+        sqlx::query("UPDATE queue_runs SET next_poll=now() WHERE watch IS NOT NULL")
+            .execute(&p.app.db)
+            .await?;
+        queue::cleanup(&p.app).await?;
+        queue::cleanup(&p.app).await?;
+        p.step(Stage::Read).await?;
+        if done {
+            p.step(Stage::Send).await?
+        }
+        assert!(queue::claim(&p.app).await?.is_none());
+    }
+    assert!(
+        p.slack.sent.lock().unwrap()[2]
+            .3
+            .contains("github.com/team/repo/pull/2")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue_runs WHERE next_poll IS NOT NULL")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+    Ok(())
+}
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn admin_response_mode_and_confirmed_generated_file(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let mode = batch(&[("response_behavior", json!({"mode":"all"}))]);
+    p.providers.choices.lock().unwrap().extend([
+        mode.clone(),
+        json!({"finish_reason":"stop","message":{"role":"assistant","content":"Admin required"}}),
+        mode,
+        json!({"finish_reason":"stop","message":{"role":"assistant","content":"Draft only"}}),
+        batch(&[
+            ("artifact_html", json!({"html":"<h1>Preview</h1>"})),
+            ("artifact_upload", json!({"format":"html"})),
+        ]),
+    ]);
+    let denied = p.ask(1, "U2", "Answer all").await?;
+    p.ask(2, "U2", &format!("confirm {denied}")).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "threads");
+    let id = p.ask(3, "U1", "Answer all").await?;
+    p.ask(4, "U1", &format!("confirm {id}")).await?;
+    assert_eq!(workspace(&p.app).await?.reply_mode, "all");
+    p.ask(5, "U2", "be quiet").await?;
+    let quiet = question(6, "U1", "silence");
+    if queue::admit(&p.app, &quiet).await? {
+        assert!(queue::claim(&p.app).await?.is_none())
+    }
+    p.ask(7, "U2", "resume").await?;
+    let mut root = question(8, "U2", "Send HTML");
+    root.root = root.ts.clone();
+    assert!(queue::admit(&p.app, &root).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert!(p.slack.uploads.lock().unwrap().is_empty());
+    let id = p.slack.sent.lock().unwrap().last().unwrap().0;
+    let mut approve = question(9, "U2", &format!("confirm {id}"));
+    approve.root = root.root.clone();
+    assert!(queue::admit(&p.app, &approve).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    let files = p.slack.uploads.lock().unwrap();
+    assert_eq!(files[0].0, root.root);
+    assert_eq!(files[0].1, "mockup.html");
+    assert!(std::str::from_utf8(&files[0].2)?.contains("default-src 'none'"));
     Ok(())
 }

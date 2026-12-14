@@ -4,7 +4,9 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 use sqlx::{PgPool, Postgres, Transaction};
 
+mod actions;
 mod agent;
+mod artifacts;
 pub mod auth;
 pub mod config;
 pub mod policy;
@@ -12,6 +14,7 @@ pub mod providers;
 pub mod queue;
 pub mod settings;
 pub mod slack;
+pub mod tools;
 mod types;
 pub mod web;
 pub mod worker;

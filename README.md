@@ -1,6 +1,6 @@
 # Hoot
 
-Hoot investigates Sentry issues, Linear tickets and Datadog monitor status in shared Slack threads in one approved channel. One Rust executable serves the dashboard, connects to Slack over Socket Mode, and runs four PostgreSQL-backed workers. The React dashboard, setup guides, owl artwork and SQLx migrations are embedded. There is no separate frontend server, Redis, MCP server or personal vendor login.
+Hoot investigates Sentry issues, Linear tickets and Datadog telemetry in shared Slack threads in one approved channel. One Rust executable serves the dashboard, connects to Slack over Socket Mode, and runs four PostgreSQL-backed workers. The React dashboard, setup guides, owl artwork and SQLx migrations are embedded. There is no separate frontend server, Redis, MCP server or personal vendor login.
 
 ## Setup guides
 
@@ -12,8 +12,8 @@ Start with installation, then connect Slack, OpenRouter and at least one of Sent
 | [Slack](docs/slack.md) | App creation, bot scopes, Socket Mode, sign-in, the first owner and channel activation |
 | [OpenRouter](docs/openrouter.md) | Workspace key, cost and privacy limits, model selection, verification and rotation |
 | [Sentry](docs/sentry.md) | Project-scoped service account, read permissions, environment, verification and rotation |
-| [Linear](docs/linear.md) | Optional issue title and status lookup for one approved project |
-| [Datadog](docs/datadog.md) | Optional monitor status for one approved site and monitor ID |
+| [Linear](docs/linear.md) | Project search, confirmed issue changes and follow-ups |
+| [Datadog](docs/datadog.md) | Monitor checks and service-scoped logs, metrics and APM |
 
 ## Build and test
 
@@ -50,12 +50,12 @@ The PostgreSQL suite includes the [end-to-end pilot](src/pilot.rs). It exercises
 Hoot starts paused. Sign in as an active Slack workspace owner or admin and confirm the first claim. The atomic claim stays closed across reinstalls. The Hoot owner can add and remove dashboard admins and transfer ownership to an existing admin after a recent login. These roles control settings only.
 
 * **Apps → OpenRouter** — Enter a dedicated workspace API key with a spend limit. Load the account catalog and search by name, provider or exact ID. Pick a text chat model, test the route and save. The synthetic probe checks native tool use when available. A model change using the existing key takes effect on new requests. In-flight requests retain their model. Hoot never picks a replacement model silently.
-* **Apps → Sentry** — Use a Sentry service account scoped to the selected project with project and issue read access (`project:read` and `event:read`). Choose one organization slug, project slug and environment suitable for everyone who can read this channel. Hoot verifies them at `sentry.io` and returns up to five grouped issue summaries with UTC time bounds, safe error categories, counts and canonical links. Raw events, exception text and stack traces stay in Sentry.
-* **Apps → Linear** — Connect a project UUID and service account API key to read issue titles and workflow states.
+* **Apps → Sentry** — Use a Sentry service account scoped to the selected project with project and issue read access (`project:read` and `event:read`). Choose one organization slug, project slug and environment suitable for everyone who can read this channel. Hoot verifies them at `sentry.io` and returns up to five grouped issue summaries with UTC time bounds, safe error categories, counts and canonical links. Tool-capable models can also request sanitized in-app frames, event metadata, project releases and issue details.
+* **Apps → Linear** — Connect a project UUID and service account API key to search issues and read workflow states. Add a separate writer only if everyone in the channel can request changes.
 * **Apps → Datadog** — Choose a site and monitor ID, then supply the organization API key and service account application key.
 * **Activation** — Verify the channel and review the audience before enabling Hoot. Everyone eligible in the selected channel has the same read access. Anyone who can read its history can see shared answers. Private channels, DMs and externally shared channels are excluded. Group syncing, per-user rules and private answers are outside this pilot.
 
-Use one connected source per question. These commands work with any selected chat model.
+These single-source commands work with any selected chat model.
 
 | Slack message | Answer |
 | --- | --- |
@@ -67,13 +67,26 @@ With a tool-capable model, you can also ask naturally, for example `@Hoot what c
 
 ### Agent loop and sessions
 
-Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, configured projects and monitors also enable `linear_issue` and `datadog_monitors`. Each run allows one provider read and up to two model requests. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
+Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, configured projects and monitors also enable `linear_issue` and `datadog_monitors`. A run allows up to six distinct tool calls across providers and seven model requests. Rig can request a batch or use earlier results to plan the next lookup. Calls run serially within the 90-second investigation deadline. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
+
+Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentry errors with Datadog traces and find related Linear issues.`
+
+| Capability | Rig tools |
+| --- | --- |
+| Linear | `linear_list_projects`, `linear_search_issues`, `linear_issue`, `linear_create_issue`, `linear_comment`, `linear_update_status`, `linear_follow_issue` |
+| Datadog | `datadog_monitors`, `datadog_list_monitors`, `datadog_search_logs`, `datadog_query_metrics`, `datadog_traces` |
+| Sentry | `sentry_issues`, `sentry_issue_details`, `sentry_search_events`, `sentry_stack_trace`, `sentry_releases` |
+| Slack | `slack_read_channel`, `slack_search_messages`, `response_behavior` |
+| Artifacts | `artifact_html`, `artifact_render`, `artifact_upload` |
+| Configuration | `config_connections`, `manage_connection` |
+
+Hoot previews one action per investigation. The requester must mention Hoot with `confirm <id>` or `cancel <id>` in the original thread within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management and file uploads.
 
 Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved project, environment and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
 
 ### Operating limits and recovery
 
-* Hoot sends admitted question text, bounded same-thread history and eligible summaries to the selected OpenRouter route. Avoid sharing secrets in Slack. Use the dedicated key's spend limit for a hard aggregate cap. The adapter requires parameter support, disables fallback and provider data collection, caps provider prices at USD 20 per million input tokens and USD 80 per million output tokens with no fixed request charge, and allows at most two 700-token completions per run. A listed model can fail testing if it has no qualifying route.
+* Hoot sends admitted question text, bounded same-thread history and eligible summaries to the selected OpenRouter route. Avoid sharing secrets in Slack. Use the dedicated key's spend limit for a hard aggregate cap. The adapter requires parameter support, disables fallback and provider data collection, caps provider prices at USD 20 per million input tokens and USD 80 per million output tokens with no fixed request charge, and allows at most seven 1,800-token completions per run. A listed model can fail testing if it has no qualifying route.
 * Use **Pause Hoot** to stop intake and block queued delivery. An existing admin session can pause during a Slack outage. Resuming requires live verification. An HTTP post that already reached Slack cannot be recalled. Changing the channel, source, monitor, project or a provider key requires review and activation again. A normal model-only change keeps the channel active. The shared [access policy](src/policy.rs) checks the trusted caller, channel, source and delivery scope. The same checks apply to fixed lookups and native tool calls.
 * Credentials are sealed using XChaCha20-Poly1305 with fresh nonces and authenticated version metadata. Tests are session-bound and expire after five minutes or a restart. Failed tests keep the working bundle intact. To rotate a service credential, test and save its replacement in Apps, reactivate, verify a lookup, then revoke the old token.
 * For a master-key change, pause and stop Hoot. Keep a protected backup with its corresponding key version. In a DB transaction remove all credential rows for this workspace, clear the corresponding provider settings and key revisions, and increment scope, model and settings revisions. Start with the new external key and ID, re-enter both service credentials and reactivate. There is no automatic re-encryption command.

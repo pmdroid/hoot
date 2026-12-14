@@ -317,49 +317,57 @@ test("pause preempts a slow activation", async ({ page, api }) => {
   await expect(page.getByText("Hoot is live")).toHaveCount(0);
 });
 
-for (const provider of ["linear", "datadog"] as const) {
-  test("configure and disconnect " + provider, async ({ page, api }) => {
-    api.settings = live;
-    const dd = provider === "datadog";
-    const name = dd ? "Datadog" : "Linear";
-    const target = dd ? "datadoghq.eu/1234" : "11111111-2222-4333-8444-555555555555";
-    api.expectPost(
-      "settings/test",
-      { revision: 4, provider, target, key: dd ? "api:app" : "api" },
-      { test_id: "app-proof", expires_in: 300 },
+for (const expanded of [false, true]) {
+  for (const provider of ["linear", "datadog"] as const) {
+    test(
+      (expanded ? "configure expanded tools for " : "configure and disconnect ") + provider,
+      async ({ page, api }) => {
+        api.settings = live;
+        const dd = provider === "datadog";
+        const name = dd ? "Datadog" : "Linear";
+        const monitor = expanded ? "1234/api/prod" : "1234";
+        const target = dd ? "datadoghq.eu/" + monitor : "11111111-2222-4333-8444-555555555555";
+        api.expectPost(
+          "settings/test",
+          { revision: 4, provider, target, key: dd ? "api:app" : expanded ? "api:writer" : "api" },
+          { test_id: "app-proof", expires_in: 300 },
+        );
+        api.expectPost(
+          "settings/save",
+          { test_id: "app-proof" },
+          { ...configured, [provider]: target, revision: 5 },
+        );
+        api.expectPost(
+          "settings/disconnect",
+          { provider, revision: 5 },
+          { ...configured, revision: 6 },
+        );
+        await page.goto("/");
+        await button(page, /^Apps$/).click();
+        const card = page
+          .locator("section.panel")
+          .filter({ has: page.getByRole("heading", { name, exact: true }) });
+        await card.getByRole("button", { name: "Connect" }).click();
+        await page.getByPlaceholder(/Paste a dedicated/).fill("api");
+        if (dd) {
+          await page.getByPlaceholder("Service account application key").fill("app");
+          await page.getByLabel("Datadog site").selectOption("datadoghq.eu");
+          await page.getByPlaceholder("12345678").fill(monitor);
+        } else {
+          await page.getByPlaceholder("Linear project UUID").fill(target);
+          if (expanded) await page.getByLabel("Optional separate Linear write key").fill("writer");
+        }
+        await button(page, /Test connection/).click();
+        await button(page, /Save connection/).click();
+        await expect(card).toContainText(target);
+        await card.getByRole("button", { name: "Manage" }).click();
+        page.once("dialog", (dialog) => dialog.accept());
+        await button(page, /Disconnect/).click();
+        await expect(page.getByText(/disconnected/)).toBeVisible();
+      },
     );
-    api.expectPost(
-      "settings/save",
-      { test_id: "app-proof" },
-      { ...configured, [provider]: target, revision: 5 },
-    );
-    api.expectPost(
-      "settings/disconnect",
-      { provider, revision: 5 },
-      { ...configured, revision: 6 },
-    );
-    await page.goto("/");
-    await button(page, /^Apps$/).click();
-    const card = page
-      .locator("section.panel")
-      .filter({ has: page.getByRole("heading", { name, exact: true }) });
-    await card.getByRole("button", { name: "Connect" }).click();
-    await page.getByPlaceholder(/Paste a dedicated/).fill("api");
-    if (dd) {
-      await page.getByPlaceholder("Service account application key").fill("app");
-      await page.getByLabel("Datadog site").selectOption("datadoghq.eu");
-      await page.getByPlaceholder("12345678").fill("1234");
-    } else await page.getByPlaceholder("Linear project UUID").fill(target);
-    await button(page, /Test connection/).click();
-    await button(page, /Save connection/).click();
-    await expect(card).toContainText(target);
-    await card.getByRole("button", { name: "Manage" }).click();
-    page.once("dialog", (dialog) => dialog.accept());
-    await button(page, /Disconnect/).click();
-    await expect(page.getByText(/disconnected/)).toBeVisible();
-  });
+  }
 }
-
 for (const provider of ["linear", "datadog"] as const) {
   test("activate a text-only model with only " + provider, async ({ page, api }) => {
     const target =

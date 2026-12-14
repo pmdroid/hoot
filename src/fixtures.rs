@@ -32,6 +32,7 @@ pub async fn app(db: PgPool) -> App {
 
 #[derive(Default)]
 pub struct FakeSlack {
+    pub uploads: Mutex<Vec<(String, String, Vec<u8>)>>,
     pub external: AtomicBool,
     pub removed: AtomicBool,
     pub offline: AtomicBool,
@@ -42,6 +43,16 @@ pub struct FakeSlack {
 
 #[async_trait]
 impl Slack for FakeSlack {
+    async fn recent(&self, _: &str, _: &str) -> Result<Value> {
+        Ok(serde_json::json!([]))
+    }
+    async fn upload(&self, j: &Job, name: &str, data: Vec<u8>) -> Result<()> {
+        self.uploads
+            .lock()
+            .unwrap()
+            .push((j.root.clone(), name.into(), data));
+        Ok(())
+    }
     async fn verify(&self) -> Result<()> {
         ensure!(!self.removed.load(Ordering::Relaxed), "bot removed");
         Ok(())
@@ -102,6 +113,9 @@ impl Slack for FakeSlack {
 
 #[derive(Default)]
 pub struct FakeProviders {
+    pub choices: Mutex<std::collections::VecDeque<Value>>,
+    pub calls: Mutex<Vec<(String, bool)>>,
+    pub completed: AtomicBool,
     pub reads: Mutex<Vec<Source>>,
     pub prompts: Mutex<Vec<Value>>,
     pub fail_issues: AtomicBool,
@@ -109,6 +123,28 @@ pub struct FakeProviders {
 }
 #[async_trait]
 impl Providers for FakeProviders {
+    async fn query(
+        &self,
+        _key: &str,
+        _w: &crate::Workspace,
+        a: &crate::tools::Action,
+        commit: Option<&Value>,
+    ) -> Result<crate::providers::apps::Summary> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((a.provider().into(), commit.is_some()));
+        if matches!(a, crate::tools::Action::Follow(_)) && self.completed.load(Ordering::Relaxed) {
+            return Ok(crate::providers::apps::Summary {
+                data: json!({"type":"completed","state":"Done","prs":["https://github.com/team/repo/pull/2"]}),
+                link: String::new(),
+            });
+        }
+        Ok(crate::providers::apps::Summary {
+            data: serde_json::json!({"source":a.provider(),"committed":commit.is_some()}),
+            link: String::new(),
+        })
+    }
     async fn models(&self, key: &str) -> Result<Vec<Model>> {
         ensure!(key != "bad", "invalid key");
         Ok(["google/flash", "other/chat", "bad/model"]
@@ -172,7 +208,9 @@ impl Providers for FakeProviders {
         self.prompts.lock().unwrap().push(request.clone());
         let messages = request["messages"].as_array().unwrap();
         let prior = messages.iter().filter(|m| m["role"] == "user").count() - 1;
-        let choice = if request.get("tools").is_some()
+        let choice = if let Some(choice) = self.choices.lock().unwrap().pop_front() {
+            choice
+        } else if request.get("tools").is_some()
             && messages.last().unwrap()["role"] == "user"
             && prior == 0
         {

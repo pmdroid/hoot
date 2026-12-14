@@ -15,6 +15,8 @@ export type Settings = {
   active: boolean;
   revision: number;
   channel: string | null;
+  linear_writes?: boolean;
+  reply_mode?: "mentions" | "threads" | "all";
   linear?: string | null;
   datadog?: string | null;
   sentry: Source | null;

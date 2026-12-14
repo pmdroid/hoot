@@ -21,7 +21,7 @@ pub(super) fn valid(name: &str, raw: &str) -> bool {
 pub(super) struct Read {
     scope: Arc<(App, Job)>,
     target: Target,
-    citation: Arc<OnceLock<String>>,
+    citation: Shared,
     failure: Arc<OnceLock<Failure>>,
 }
 impl Read {
@@ -63,9 +63,7 @@ impl Read {
             .read_external(&key, &self.target, id)
             .await
             .map_err(|_| Failure::App(self.target.provider()))?;
-        self.citation
-            .set(summary.link)
-            .map_err(|_| Failure::Model)?;
+        self.citation.lock().unwrap().links.push(summary.link);
         Ok(summary.data.to_string())
     }
 }
@@ -73,13 +71,20 @@ impl Read {
 pub(super) async fn register(
     mut builder: rig::AgentBuilder,
     scope: Arc<(App, Job)>,
-    citation: Arc<OnceLock<String>>,
+    citation: Shared,
     failure: Arc<OnceLock<Failure>>,
 ) -> Result<rig::AgentBuilder, Failure> {
     let (app, job) = &*scope;
     let w = queue::live_workspace(app, job)
         .await
         .map_err(|_| Failure::Revoked)?;
+    builder = super::extra::register(
+        builder,
+        &w,
+        scope.clone(),
+        citation.clone(),
+        failure.clone(),
+    );
     let read = |target| Read {
         scope: scope.clone(),
         target,
@@ -98,7 +103,7 @@ pub(super) async fn register(
 /// Only the current human message can select a fixed lookup.
 pub(super) async fn explicit(
     scope: Arc<(App, Job)>,
-    citation: Arc<OnceLock<String>>,
+    citation: Shared,
     failure: Arc<OnceLock<Failure>>,
 ) -> Result<Option<String>, Failure> {
     let (app, job) = &*scope;
