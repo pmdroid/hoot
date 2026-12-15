@@ -137,7 +137,7 @@ fn clean(text: &str) -> &str {
     if safe(text) { text } else { "[redacted]" }
 }
 
-fn valid_summary(text: &str) -> bool {
+pub(crate) fn valid_summary(text: &str) -> bool {
     !text.trim().is_empty()
         && text.len() <= 8192
         && safe(text)
@@ -147,6 +147,11 @@ fn valid_summary(text: &str) -> bool {
 }
 
 impl Prefix<'_> {
+    pub fn needs_summary(&self, count: usize, tokens: usize) -> Result<bool, Error> {
+        let (history, boundaries) = self.conversation()?;
+        Ok(recent_start(history.messages(), &boundaries, count, tokens) > 0)
+    }
+
     fn conversation(&self) -> Result<(Conversation, Vec<usize>), Error> {
         let mut history = Conversation::new();
         if self.revision.is_empty()
@@ -223,6 +228,19 @@ impl Budget {
     }
 }
 
+pub(crate) fn recent_start(
+    messages: &[Arc<Message>],
+    boundaries: &[usize],
+    turns: usize,
+    tokens: usize,
+) -> usize {
+    let n = boundaries.len() - 1;
+    let count = messages.len() - boundaries[n.saturating_sub(turns)];
+    let counted = view(messages, &LastMessages(count));
+    let kept = view(counted, &TokenBudget::new(tokens));
+    boundaries.partition_point(|&b| b < messages.len() - kept.len())
+}
+
 struct Selection {
     first: usize,
     request: CompletionRequest,
@@ -251,12 +269,12 @@ impl<F: Fn(&CompletionRequest) -> usize> Prompt<F> {
         request.chat_history.push(current.clone());
         let fixed = (self.measure)(&request);
         let room = self.cap.checked_sub(fixed)?;
-        let n = boundaries.len() - 1;
-        let count = messages.len() - boundaries[n.saturating_sub(self.recent_turns)];
-        let counted = view(messages, &LastMessages(count));
-        let kept = view(counted, &TokenBudget::new(room.min(self.recent_tokens)));
-        let start = messages.len() - kept.len();
-        let first = boundaries.partition_point(|&b| b < start);
+        let first = recent_start(
+            messages,
+            boundaries,
+            self.recent_turns,
+            self.recent_tokens.min(room),
+        );
         let insert = request.chat_history.len() - 1;
         for (index, &at) in boundaries.iter().enumerate().skip(first) {
             request.chat_history.truncate(insert);

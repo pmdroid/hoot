@@ -72,13 +72,12 @@ use std::sync::{Arc, OnceLock};
 use rig::{
     agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent},
     completion::ToolAnnotations,
-    message::Message,
     tool::{Tool, ToolContext, ToolOutput},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Evidence, Turn, providers::openrouter};
+use crate::{Evidence, providers::openrouter};
 
 pub(crate) struct Input<'a> {
     pub limits: crate::limits::Limits,
@@ -86,7 +85,7 @@ pub(crate) struct Input<'a> {
     pub model: &'a str,
     pub tools: bool,
     pub question: &'a str,
-    pub history: &'a [Turn],
+    pub history: Option<&'a Arc<crate::worker::Initial>>,
     /// An explicit command from the human, also available on text-only routes.
     pub explicit: Option<u32>,
 }
@@ -357,6 +356,7 @@ where
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
     budget.recall = recall_scope;
+    budget.history = input.history.cloned();
     let budget = Arc::new(budget);
     let complete = Arc::new(complete);
     let send = complete.clone();
@@ -383,16 +383,9 @@ where
             builder = offer.register(builder, plugin::Dispatch::Probe(probe));
         }
     }
-    let history = input.history.iter().flat_map(|turn| {
-        [
-            Message::user(format!("{}: {}", turn.actor, turn.question)),
-            Message::assistant(&turn.answer),
-        ]
-    });
     let agent = builder.build();
     let prompt = agent
         .prompt(question.clone())
-        .history(history)
         .add_hook(trace::Trace {
             stats: stats.clone(),
             failure: failure.clone(),

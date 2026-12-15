@@ -82,7 +82,9 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
          JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
          WHERE r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.stage='sent'
            AND r.cutoff>t.forgotten_through AND r.admitted AND r.watch_parent IS NULL
-           AND (r.handoff_evidence OR r.legacy_history_until IS NOT NULL) AND r.proposal IS NULL AND r.edit_of IS NULL AND r.recalled='[]'
+           AND (r.handoff_evidence OR r.legacy_history_until IS NOT NULL
+                OR EXISTS (SELECT FROM visual_artifacts v WHERE v.run_id=r.id AND v.file_id IS NOT NULL))
+           AND r.proposal IS NULL AND r.edit_of IS NULL AND r.recalled='[]'
            AND r.ts NOT LIKE 'button:%' AND coalesce(r.legacy_history_until,r.expires_at)>clock_timestamp()
          FOR UPDATE OF t"))
         .bind(id)
@@ -117,7 +119,12 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
     .await?;
     sqlx::query(
         "UPDATE queue_threads t SET summary_run=$1 FROM queue_runs r
-        WHERE r.id=$1 AND r.legacy_history_until IS NULL AND r.handoff_evidence
+        WHERE r.id=$1 AND r.legacy_history_until IS NULL
+          AND EXISTS (SELECT FROM thread_turns h WHERE h.run_id=r.id)
+          AND EXISTS (SELECT FROM thread_turns h WHERE
+            (h.team_id,h.generation,h.channel,h.root,h.scope_revision)=
+            (r.team_id,r.generation,r.channel,r.root,r.scope_revision)
+            AND h.seq<r.reply_seq AND h.seq>coalesce(t.checkpoint_seq,0))
           AND NOT t.muted AND (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=
           (r.team_id,r.generation,r.channel,r.root,r.scope_revision)",
     )
@@ -197,8 +204,8 @@ async fn live(app: &App, job: &Job, db: &mut PgConnection) -> Result<Live> {
           AND r.root=$6 AND r.scope_revision=$7 AND r.grants=$8 AND r.actor=$9 AND r.ts=$10
           AND r.admitted AND ((r.stage='read' AND (r.mention OR NOT t.muted))
               OR (r.stage='sent' AND t.summary_token=$2 AND NOT t.muted
-                 AND t.summary_until>clock_timestamp() AND r.handoff_evidence
-                 AND EXISTS(SELECT FROM thread_turns WHERE run_id=r.id))) AND r.stage=$11
+                 AND t.summary_until>clock_timestamp()
+                 AND EXISTS(SELECT FROM thread_turns WHERE run_id=r.id AND (expires_at IS NULL OR expires_at>clock_timestamp())))) AND r.stage=$11
           AND r.cutoff>t.forgotten_through AND r.expires_at>clock_timestamp() AND r.lease_until>clock_timestamp()
         FOR UPDATE OF t");
     Ok(sqlx::query_as(query)
@@ -237,6 +244,8 @@ pub struct Page {
     version: Uuid,
     cutoff: i64,
     boundary: Option<DateTime<Utc>>,
+    pub root: Option<Turn>,
+    pub gap: bool,
     pub turns: Vec<(i64, Turn)>,
     pub checkpoint: Option<Checkpoint>,
 }
@@ -272,13 +281,16 @@ pub async fn read(
     let end = before.unwrap_or(state.cutoff).min(state.cutoff);
     let boundary: Option<DateTime<Utc>> = sqlx::query_scalar(
         "SELECT min(expires_at) FROM thread_turns
-         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5",
+         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
+         AND seq<$6 AND access_scope=$7 AND expires_at>clock_timestamp()",
     )
     .bind(&s.team_id)
     .bind(s.generation)
     .bind(&s.channel)
     .bind(&s.root)
     .bind(s.scope_revision)
+    .bind(end)
+    .bind(&s.access_scope)
     .fetch_one(&mut *tx)
     .await?;
     let background = job.stage == crate::Stage::Sent;
@@ -290,7 +302,8 @@ pub async fn read(
     } else {
         0
     };
-    let rows = sqlx::query_as::<_, Stored>(
+    let prompt = !background && format.is_some();
+    let mut rows = sqlx::query_as::<_, Stored>(
         "SELECT seq,run_id,ts,sealed FROM thread_turns
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
            AND access_scope=$6 AND seq<$7 AND (expires_at IS NULL OR expires_at>clock_timestamp())
@@ -303,11 +316,25 @@ pub async fn read(
     .bind(s.scope_revision)
     .bind(&s.access_scope)
     .bind(end)
-    .bind(if background { 64 } else { limit })
+    .bind(if background {
+        64
+    } else {
+        limit + i64::from(prompt)
+    })
     .bind(after)
     .bind(background)
     .fetch_all(&mut *tx)
     .await?;
+    let root = if prompt && !rows.iter().any(|r| r.ts == s.root) {
+        sqlx::query_as::<_,Stored>("SELECT seq,run_id,ts,sealed FROM thread_turns
+            WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
+            AND ts=root AND access_scope=$6 AND seq<$7 AND (expires_at IS NULL OR expires_at>clock_timestamp())")
+            .bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(&s.root).bind(s.scope_revision)
+            .bind(&s.access_scope).bind(end).fetch_optional(&mut *tx).await?
+    } else {
+        None
+    };
+    let mut invalid = state.checkpoint_seq.is_some() && state.checkpoint_format != format;
     let checkpoint = if let (Some(v), Some(through), Some(bytes)) =
         (format, state.checkpoint_seq, state.checkpoint)
         && state.checkpoint_format == Some(v)
@@ -328,14 +355,26 @@ pub async fn read(
                 state.checkpoint_until,
             ),
         )?;
-        Some(Checkpoint {
-            through,
-            bytes: open(app, &aad, &bytes)?.to_vec(),
-        })
+        match open(app, &aad, &bytes) {
+            Ok(raw) => Some(Checkpoint {
+                through,
+                bytes: raw.to_vec(),
+            }),
+            Err(_) if prompt => {
+                invalid = true;
+                None
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
-    if !background && format.is_some() && (!rows.is_empty() || checkpoint.is_some()) {
+    let gap = prompt
+        && rows.len() > limit as usize
+        && rows
+            .pop()
+            .is_some_and(|r| checkpoint.as_ref().is_none_or(|c| c.through < r.seq));
+    if prompt && (!rows.is_empty() || checkpoint.is_some() || root.is_some()) {
         sqlx::query(
             "UPDATE queue_runs r SET evidence_epoch=t.evidence_epoch,evidence_until=$3
             FROM queue_threads t WHERE t.history_version=$1 AND r.id=$2",
@@ -347,21 +386,25 @@ pub async fn read(
         .await?;
     }
     tx.commit().await?;
-    let mut turns = Vec::new();
-    for row in rows.into_iter().rev() {
+    let decode = |row: Stored| -> Result<Turn> {
         let aad = s.aad(app, ("turn", row.run_id, row.seq, row.ts))?;
-        let turn = serde_json::from_slice(&open(app, &aad, &row.sealed)?)
-            .map_err(|_| anyhow!("invalid turn"))?;
-        turns.push((row.seq, turn));
+        serde_json::from_slice(&open(app, &aad, &row.sealed)?).map_err(|_| anyhow!("invalid turn"))
+    };
+    let root = root.map(decode).transpose()?;
+    if !background {
+        rows.reverse();
     }
-    if background {
-        turns.reverse();
-    }
+    let turns = rows
+        .into_iter()
+        .map(|r| Ok((r.seq, decode(r)?)))
+        .collect::<Result<_>>()?;
     Ok(Page {
         scope: state.scope,
         version: state.history_version,
         cutoff: state.cutoff,
         boundary,
+        gap: gap || invalid,
+        root,
         turns,
         checkpoint,
     })
@@ -453,7 +496,8 @@ pub async fn forget(app: &App, job: &Job) -> Result<()> {
 pub(crate) async fn claim(app: &App) -> Result<Option<Job>> {
     let token = Uuid::new_v4();
     let mut tx = app.db.begin().await?;
-    let job=sqlx::query_as::<_,Job>("WITH candidate AS (
+    let job = sqlx::query_as::<_, Job>(
+        "WITH candidate AS (
         SELECT r.id FROM queue_threads t JOIN queue_runs r ON r.id=t.summary_run
         WHERE t.team_id=$1 AND t.generation=$2 AND NOT t.muted
           AND r.stage='sent' AND r.expires_at>clock_timestamp()
@@ -461,8 +505,13 @@ pub(crate) async fn claim(app: &App) -> Result<Option<Job>> {
           AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
         ORDER BY r.received_at LIMIT 1 FOR UPDATE OF t,r SKIP LOCKED)
         UPDATE queue_runs r SET token=$3,lease_until=least(expires_at,clock_timestamp()+interval '30 seconds')
-        FROM candidate c WHERE r.id=c.id RETURNING r.*,r.expires_at AS deadline")
-        .bind(&app.config.team_id).bind(app.config.generation).bind(token).fetch_optional(&mut *tx).await?;
+        FROM candidate c WHERE r.id=c.id RETURNING r.*,r.expires_at AS deadline",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(token)
+    .fetch_optional(&mut *tx)
+    .await?;
     if let Some(j) = &job {
         sqlx::query("UPDATE queue_threads SET summary_token=$2,summary_until=clock_timestamp()+interval '30 seconds' WHERE summary_run=$1")
         .bind(j.id).bind(token).execute(&mut *tx).await?;

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 #[derive(Clone, Copy)]
 pub struct Policy {
+    pub(crate) message_bytes: usize,
     calls: usize,
     reads: usize,
     local: usize,
@@ -37,6 +38,10 @@ impl Default for Policy {
 }
 
 impl Policy {
+    pub(crate) fn accepts(self, text: &str) -> bool {
+        text.len() <= self.message_bytes
+    }
+
     pub fn from_env() -> Result<Self> {
         Self::load(|name| std::env::var_os(name).map(|s| s.to_string_lossy().into_owned()))
     }
@@ -54,6 +59,7 @@ impl Policy {
         };
         let calls = setting("HOOT_MAX_TOOL_CALLS", 50, 1, 50)?;
         let policy = Self {
+            message_bytes: setting("HOOT_SLACK_MESSAGE_BYTES", 6000, 1, 40000)?,
             calls,
             reads: setting("HOOT_MAX_PROVIDER_READS", calls, 1, calls)?,
             local: setting("HOOT_MAX_LOCAL_CALLS", calls.min(8), 1, calls)?,
@@ -126,6 +132,19 @@ impl Policy {
 mod tests {
     use super::*;
     #[test]
+    fn slack_limit_counts_utf8_without_raising_spend() {
+        let policy =
+            Policy::load(|k| (k == "HOOT_SLACK_MESSAGE_BYTES").then(|| "40000".into())).unwrap();
+        let text = "🦉".repeat(10_000);
+        assert!(policy.accepts(&text));
+        assert!(!policy.accepts(&(text.clone() + "!")));
+        assert!(!Policy::default().accepts(&text));
+        assert_eq!(
+            policy.resolve(&text).micros,
+            Policy::default().resolve(&text).micros
+        );
+    }
+    #[test]
     fn intent_and_startup_validation() {
         for (text, calls, seconds) in [
             ("hello", 10, 60),
@@ -140,6 +159,7 @@ mod tests {
         }
         for (key, value) in [
             ("HOOT_MAX_TOOL_CALLS", "51"),
+            ("HOOT_SLACK_MESSAGE_BYTES", "40001"),
             ("HOOT_RUN_DEADLINE_SECS", "0"),
             ("HOOT_RUN_TOKENS", "8192"),
             ("HOOT_MAX_REQUEST_BYTES", "bad"),

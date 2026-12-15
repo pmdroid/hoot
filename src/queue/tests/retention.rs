@@ -4,8 +4,14 @@ use super::{
 };
 use std::sync::Arc;
 
-const DOWN: &str = include_str!("../../../migrations/rollback/0034_thread_history.sql");
-const UP: &str = include_str!("../../../migrations/0034_thread_history.sql");
+const DOWN: &str = concat!(
+    include_str!("../../../migrations/rollback/0035_thread_compaction.sql"),
+    include_str!("../../../migrations/rollback/0034_thread_history.sql")
+);
+const UP: &str = concat!(
+    include_str!("../../../migrations/0034_thread_history.sql"),
+    include_str!("../../../migrations/0035_thread_compaction.sql")
+);
 
 async fn count(app: &App) -> Result<i64> {
     Ok(sqlx::query_scalar("SELECT count(*) FROM thread_turns")

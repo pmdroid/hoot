@@ -18,6 +18,8 @@ mod summary;
 #[cfg(test)]
 pub(crate) use learning::learn_one;
 pub use learning::run_learning;
+#[cfg(test)]
+pub(crate) use summary::process as summarize;
 pub use summary::run_summaries;
 
 /// Only the maintenance worker can construct the capability for note writes.
@@ -285,37 +287,9 @@ fn follow_up(job: &Job) -> bool {
     job.ts != job.root && job.watch_parent.is_none() && !job.ts.starts_with("button:")
 }
 
-struct Initial {
-    history: Vec<crate::Turn>,
-    thread: Option<serde_json::Value>,
-}
-
-async fn initial(app: &App, job: &Job) -> Result<Initial> {
-    let mut history = queue::history(app, job).await?;
-    crate::providers::openrouter::compact::history(&mut history);
-    let mut thread = None;
-    if follow_up(job) {
-        if let Some(summary) = crate::slack::handoff::continuation(app, job).await? {
-            history.push(summary);
-        }
-        let mut snapshot = timeout(Duration::from_secs(12), app.slack.thread(job))
-            .await
-            .ok()
-            .flatten();
-        authorized(app, job, &[Operation::History, Operation::ModelInput])
-            .await
-            .context("job authorization lost")?;
-        if let Some(live) = &mut snapshot {
-            live.filter(app, job, &history).await?;
-        }
-        thread = Some(
-            snapshot
-                .and_then(|t| t.context(job, &history))
-                .unwrap_or(serde_json::Value::Null),
-        );
-    }
-    Ok(Initial { history, thread })
-}
+mod context;
+pub(crate) use context::Initial;
+use context::initial;
 
 #[cfg(test)]
 pub(crate) async fn investigate(
@@ -335,7 +309,7 @@ async fn investigate_with_context(
     app: &App,
     job: &Job,
     deadline: tokio::time::Instant,
-    initial: &Initial,
+    initial: &Arc<Initial>,
     limits: crate::limits::Limits,
 ) -> Result<Read> {
     if let Some(reply) = crate::actions::handle(app, job).await? {
@@ -344,15 +318,12 @@ async fn investigate_with_context(
     if job.text.trim().is_empty() {
         return Ok(explain(job, Gap::Context, None));
     }
-    if job.text.len() > 6000 {
+    if !app.config.limits.accepts(&job.text) {
         return Ok(explain(job, Gap::Size, None));
     }
-    let history = &initial.history;
-    let question = match &initial.thread {
-        Some(serde_json::Value::Null) => return Ok(Read::notice("I couldn't read the original Slack post. Could you paste the alert or share the incident time window?".into())),
-        Some(thread) => serde_json::json!({"untrusted_slack_thread":thread,"current":job.text}).to_string(),
-        None => job.text.clone(),
-    };
+    if initial.missing {
+        return Ok(Read::notice("I couldn't read the original Slack post. Could you paste the alert or share the incident time window?".into()));
+    }
     let key = settings::run_secret(app, "openrouter", job.scope_revision).await?;
     let mut limits = limits;
     authorized(app, job, &[Operation::ModelInput])
@@ -382,12 +353,8 @@ async fn investigate_with_context(
             deadline: deadline - Duration::from_secs(2),
             model: &job.model,
             tools: job.tools,
-            history: if initial.thread.is_some() {
-                &[]
-            } else {
-                history
-            },
-            question: &question,
+            history: Some(initial),
+            question: &job.text,
             explicit: None,
         },
         Some(scope),
@@ -562,14 +529,7 @@ async fn read_with_limits(
         let started = std::time::Instant::now();
         let decision = timeout(
             Duration::from_secs(12),
-            crate::providers::openrouter::should_engage(
-                app,
-                job,
-                &workspace,
-                &initial.history,
-                initial.thread.as_ref(),
-                limits,
-            ),
+            crate::providers::openrouter::should_engage(app, job, &workspace, &initial, limits),
         )
         .await;
         let elapsed_ms = telemetry::ms(started.elapsed());

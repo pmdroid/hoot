@@ -271,7 +271,7 @@ async fn revoked_before_dispatch(db: PgPool) -> Result<()> {
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
         model: &job.model,
         tools: true,
-        history: &[],
+        history: None,
         question: &event.text,
         explicit: None,
     };

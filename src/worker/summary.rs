@@ -11,13 +11,55 @@ use rig::{
 };
 
 pub(super) const FORMAT: i32 = 1;
+
+// A model never sees or authors an action handle. Keep the opaque binding
+// beside its source timestamp inside the same authenticated checkpoint.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Snapshot {
+    pub summary: String,
+    artifacts: Vec<(String, String)>,
+}
+
+impl Snapshot {
+    async fn references(app: &App, job: &Job, through: i64) -> Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as("SELECT h.ts,v.handle FROM visual_artifacts v JOIN thread_turns h
+            USING(run_id,team_id,generation,channel,root,scope_revision)
+            WHERE v.team_id=$1 AND v.generation=$2 AND v.channel=$3 AND v.root=$4
+              AND v.scope_revision=$5 AND h.seq<=$6 AND v.file_id IS NOT NULL
+              AND v.expires_at>clock_timestamp() AND (h.expires_at IS NULL OR h.expires_at>clock_timestamp())
+            ORDER BY h.seq DESC LIMIT 12")
+            .bind(&job.team_id).bind(job.generation).bind(&job.channel).bind(&job.root)
+            .bind(job.scope_revision).bind(through).fetch_all(&app.db).await?)
+    }
+
+    pub(super) async fn recall(app: &App, job: &Job, c: &history::Checkpoint) -> Result<String> {
+        let mut snapshot: Self = serde_json::from_slice(&c.bytes)?;
+        ensure!(
+            rig_history::valid_summary(&snapshot.summary),
+            "invalid checkpoint"
+        );
+        if !snapshot.artifacts.is_empty() {
+            let live = Self::references(app, job, c.through).await?;
+            for binding in snapshot.artifacts {
+                if live.contains(&binding) && crate::slack::timestamp(&binding.0) {
+                    snapshot.summary.push_str(&format!(
+                        "\nVisual requested at {}. Use original Slack controls.",
+                        binding.0
+                    ));
+                }
+            }
+        }
+        Ok(snapshot.summary)
+    }
+}
+
 pub(super) const RECENT: usize = 4096;
 
 async fn access(app: &App, job: &Job) -> Result<()> {
     authorized(app, job, &[Operation::History, Operation::ModelInput]).await
 }
 
-async fn process(app: &App, job: &Job) -> Result<bool> {
+pub(crate) async fn process(app: &App, job: &Job) -> Result<bool> {
     let page = history::read(app, job, None, 50, Some(FORMAT)).await?;
     let count = app.config.threads.turns as usize;
     if page.turns.len() < 2 {
@@ -27,7 +69,7 @@ async fn process(app: &App, job: &Job) -> Result<bool> {
     let prior = page
         .checkpoint
         .as_ref()
-        .map(|c| String::from_utf8(c.bytes.clone()))
+        .map(|c| serde_json::from_slice::<Snapshot>(&c.bytes).map(|s| s.summary))
         .transpose()?;
     // Queue sequence numbers include admissions and excluded replies. Rig
     // uses dense ordinals. Translate back only through this authenticated page.
@@ -55,6 +97,12 @@ async fn process(app: &App, job: &Job) -> Result<bool> {
             summary,
         }),
     };
+    if !prefix
+        .needs_summary(count, RECENT)
+        .map_err(|_| anyhow::anyhow!("invalid prefix"))?
+    {
+        return Ok(false);
+    }
     ensure!(openrouter::valid_model(&job.model), "invalid model");
     access(app, job).await?;
     let key = settings::run_secret(app, "openrouter", job.scope_revision).await?;
@@ -62,7 +110,10 @@ async fn process(app: &App, job: &Job) -> Result<bool> {
     let limits = app.config.limits.resolve("");
     let output = output.unwrap_or(1024).min(1024);
     let budget = rig_history::Budget {
-        model: ModelSpec::new(ProviderId::catalog("openrouter").expect("static provider"), job.model.clone()),
+        model: ModelSpec::new(
+            ProviderId::catalog("openrouter").expect("static provider"),
+            job.model.clone(),
+        ),
         context: limits.context.min(context.unwrap_or(usize::MAX)),
         bytes: limits.bytes,
         tokens: limits.tokens,
@@ -99,6 +150,13 @@ async fn process(app: &App, job: &Job) -> Result<bool> {
     )
     .await
     .map_err(|_| anyhow::anyhow!("summary unavailable"))?;
+    tracing::debug!(
+        event = "thread.window",
+        bytes = window.bytes,
+        messages = window.request.chat_history.len(),
+        recent = window.recent.len(),
+        metered = window.usage.is_some()
+    );
     if !window.attempted {
         return Ok(false);
     }
@@ -106,9 +164,14 @@ async fn process(app: &App, job: &Job) -> Result<bool> {
         anyhow::bail!("summary failed")
     };
     let through = page.turns[(next.through - after - 1) as usize].0;
+    let snapshot = Snapshot {
+        summary: next.summary,
+        artifacts: Snapshot::references(app, job, through).await?,
+    };
+    let bytes = serde_json::to_vec(&snapshot)?;
     access(app, job).await?;
     ensure!(
-        history::publish(app, job, &page, through, FORMAT, next.summary.as_bytes()).await?,
+        history::publish(app, job, &page, through, FORMAT, &bytes).await?,
         "stale summary"
     );
     Ok(window.gap.is_some() || page.turns.len() == 64)

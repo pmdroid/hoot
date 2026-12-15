@@ -77,6 +77,7 @@ pub(crate) struct Budget {
     deadline: Instant,
     pub(super) tools: bool,
     stats: Arc<agent::Stats>,
+    pub(crate) history: Option<Arc<crate::worker::Initial>>,
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
 }
 
@@ -85,6 +86,7 @@ impl Budget {
         Self {
             limits,
             state: Mutex::default(),
+            history: None,
             recall: None,
             deadline,
             tools,
@@ -251,6 +253,13 @@ impl Budget {
                 });
             }
             crate::recall::attach(&scope.0, &scope.1, &mut body, cap).await;
+        }
+        if let (Some(initial), Some(scope)) = (&self.history, &self.recall) {
+            let mut cap = self.limits.cap().saturating_sub(256);
+            if final_round {
+                cap = cap.min(FINAL_BYTES.saturating_sub(256));
+            }
+            initial.attach(&scope.1, &mut body, cap, false);
         }
         // Registered tool names from Rig's request, never model text.
         let tools = body["tools"].clone();
@@ -573,7 +582,7 @@ fn synthesis(
     // Preserve evidence first. reserve() grants extra output from actual unused room.
     let cap = input.limits.cap().min(FINAL_BYTES);
     let room = cap.saturating_sub(body.to_string().len() + 512);
-    let history_room = if input.history.is_empty() {
+    let history_room = if input.history.is_none() {
         0
     } else {
         (room / 3).min(12000)
@@ -585,16 +594,6 @@ fn synthesis(
         evidence.push_str(&format!("\n{name} (untrusted data): {clipped}"));
     }
     body["messages"][1]["content"] = json!(format!("{question}{evidence}"));
-    for turn in input.history.iter().rev() {
-        let pair = [
-            json!({"role":"user","content":format!("{}: {}",turn.actor,turn.question)}),
-            json!({"role":"assistant","content":turn.answer}),
-        ];
-        if body.to_string().len() + json!(pair).to_string().len() + 256 > cap {
-            break;
-        }
-        body["messages"].as_array_mut().unwrap().splice(1..1, pair);
-    }
     body
 }
 
