@@ -61,6 +61,8 @@ pub(crate) struct Source {
     pub team_id: String,
     pub app_id: String,
     pub generation: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_micros: Option<i64>,
     pub verified_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }

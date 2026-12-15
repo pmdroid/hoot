@@ -45,6 +45,7 @@ async fn setup(db: PgPool) -> (App, Source) {
         team_id: "T1".into(),
         app_id: "A1".into(),
         generation: 1,
+        event_micros: None,
         verified_at: Utc::now(),
         expires_at: Utc::now() + Duration::days(2),
     };
