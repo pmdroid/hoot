@@ -120,14 +120,23 @@ pub(super) fn sections(body: &str, links: Option<(&crate::Source, &str)>) -> Vec
                 .or_else(|| head.rfind(char::is_whitespace))
                 .filter(|i| *i > index / 2)
                 .unwrap_or(index);
+            // Raw angle brackets only survive rendering for approved links.
+            if let Some(i) = rest[..cut].rfind('<')
+                && i > 0
+                && !rest[i..cut].contains('>')
+            {
+                cut = i;
+            }
             if let Some(i) = rest[..cut].rfind('&')
+                && i > 0
                 && cut - i < 5
                 && !rest[i..cut].contains(';')
             {
                 cut = i
             }
-            if rest[cut..].starts_with('`') {
-                cut = rest[..cut].trim_end_matches('`').len().max(1)
+            if cut > 0 && rest[cut..].starts_with('`') {
+                let ticks = cut - rest[..cut].trim_end_matches('`').len();
+                cut -= ticks % 3;
             }
             cut
         } else {
@@ -157,6 +166,14 @@ pub(super) fn citation(line: &str) -> Option<String> {
     let path = line.strip_prefix("https://")?;
     let parts: Vec<_> = path.split('/').collect();
     let label = match parts.as_slice() {
+        ["slack.com", "archives", channel, post]
+            if super::valid_id(channel, "C")
+                && post.strip_prefix('p').is_some_and(|ts| {
+                    (7..=18).contains(&ts.len()) && ts.bytes().all(|b| b.is_ascii_digit())
+                }) =>
+        {
+            "Slack message".into()
+        }
         ["github.com", org, name] if owner(org) && repo(name) => format!("{org}/{name}"),
         ["github.com", org, name, kind @ ("pull" | "issues"), id]
             if owner(org)
@@ -166,9 +183,7 @@ pub(super) fn citation(line: &str) -> Option<String> {
             let kind = if *kind == "pull" { "PR" } else { "Issue" };
             format!("{org}/{name} {kind} #{id}")
         }
-        ["linear.app", team, "issue", id]
-            if owner(team) && crate::providers::linear::issue_key(id).is_ok() =>
-        {
+        ["linear.app", team, "issue", id] if owner(team) && crate::tools::issue_key(id).is_ok() => {
             format!("Linear {id}")
         }
         [host, ..]

@@ -86,6 +86,9 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
 }
 
 async fn admission(app: &App, event: &Event) -> Result<Admission> {
+    if !crate::slack::valid_id(&event.channel, "C") {
+        return Admission::ignored("invalid_channel", None);
+    }
     if event.team_id != app.config.team_id {
         return Admission::ignored("other_workspace", None);
     }
@@ -355,6 +358,10 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
 /// A late answer to an earlier question is still invisible at an earlier
 /// cutoff. Pending questions, unconfirmed posts and expired turns are omitted.
 pub async fn history(app: &App, job: &Job) -> Result<Vec<Turn>> {
+    retained(app, job, 12).await
+}
+
+pub(crate) async fn retained(app: &App, job: &Job, limit: i64) -> Result<Vec<Turn>> {
     let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT prior.actor, prior.text, prior.answer, prior.ts, prior.reply_ts
          FROM queue_runs current_run
@@ -363,12 +370,15 @@ pub async fn history(app: &App, job: &Job) -> Result<Vec<Turn>> {
          WHERE w.active AND current_run.id=$1 AND current_run.token=$2
             AND current_run.lease_until > now() AND current_run.expires_at > now()
             AND prior.stage='sent' AND prior.reply_seq < current_run.cutoff
-            AND prior.recalled='[]'
+            AND prior.admitted AND prior.watch_parent IS NULL AND prior.proposal IS NULL
+            AND prior.grants=current_run.grants AND prior.recalled='[]'
+            AND prior.ts NOT LIKE 'button:%'
             AND prior.expires_at > now()
-         ORDER BY prior.reply_seq DESC LIMIT 12",
+         ORDER BY prior.reply_seq DESC LIMIT $3",
     )
     .bind(job.id)
     .bind(job.token)
+    .bind(limit)
     .fetch_all(&app.db)
     .await?;
     Ok(rows
@@ -434,12 +444,17 @@ pub(crate) async fn complete_turn(
     answer: &str,
     eligible: bool,
 ) -> Result<()> {
+    ensure!(
+        answer.len() <= crate::limits::ANSWER_BYTES,
+        "answer too large"
+    );
+    let parts = crate::slack::multipart(job, answer, &app.config.public_url).map(sqlx::types::Json);
     let recalled = job.recalled.lock().unwrap().clone();
     let updated = sqlx::query(
         "WITH owned AS MATERIALIZED (
             SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
          )
-         UPDATE queue_runs r SET stage='send', answer=$3, learn_pending=$4, recalled=$5, token=NULL, lease_until=NULL,
+         UPDATE queue_runs r SET stage='send', slack_parts=CASE WHEN r.proposal IS NULL THEN $6::jsonb END, answer=$3, learn_pending=$4, handoff_evidence=$4, recalled=$5, token=NULL, lease_until=NULL,
             attempts=0, ready_at=now()
          FROM owned, channel_workspace w WHERE r.id=owned.id AND r.token=$2 AND r.stage='read'
             AND owned.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
@@ -451,6 +466,7 @@ pub(crate) async fn complete_turn(
     .bind(answer)
     .bind(eligible)
     .bind(sqlx::types::Json(recalled))
+    .bind(parts)
     .execute(&app.db)
     .await?;
     ensure!(updated.rows_affected() == 1, "read lease or scope lost");
@@ -496,13 +512,13 @@ pub(crate) async fn dispatch(
 pub async fn confirm(app: &App, job: &Job, reply_ts: &str) -> Result<()> {
     let changed = record_receipt(
         &app.db,
-        job.id,
+        job.part_id.unwrap_or(job.id),
         reply_ts,
         Some(job.token),
         (&job.team_id, job.generation, &job.channel, &job.root),
     )
     .await?;
-    if changed {
+    if changed.is_some() {
         tracing::info!(
             event = "slack.receipt",
             outcome = "confirmed",
@@ -514,8 +530,10 @@ pub async fn confirm(app: &App, job: &Job, reply_ts: &str) -> Result<()> {
         // The echo and HTTP response describe a single Slack post. Whichever
         // arrives second is a no-op only when both receipts match exactly.
         let confirmed: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM queue_runs WHERE id=$1 AND stage='sent'
-                AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5 AND reply_ts=$6)",
+            "SELECT EXISTS (SELECT 1 FROM queue_runs WHERE id=$1
+                AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5
+                AND ((stage='sent' AND reply_ts=$6 AND coalesce(part_id,id)=$7)
+                    OR part_receipts->>($7::uuid)::text=$6))",
         )
         .bind(job.id)
         .bind(&job.team_id)
@@ -523,6 +541,7 @@ pub async fn confirm(app: &App, job: &Job, reply_ts: &str) -> Result<()> {
         .bind(&job.channel)
         .bind(&job.root)
         .bind(reply_ts)
+        .bind(job.part_id.unwrap_or(job.id))
         .fetch_one(&app.db)
         .await?;
         ensure!(confirmed, "delivery lease lost or receipt mismatch");
@@ -542,8 +561,13 @@ pub async fn confirm_echo(
     ts: &str,
 ) -> Result<bool> {
     let changed = record_receipt(db, id, ts, None, (team, generation, channel, root)).await?;
+    if changed.is_none()
+        && crate::slack::handoff::echo(db, team, generation, channel, root, id, ts).await?
+    {
+        return Ok(true);
+    }
     // Echoes of replies already confirmed by the HTTP response are routine.
-    if changed {
+    if changed.is_some() {
         tracing::info!(
             event = "slack.receipt",
             outcome = "confirmed",
@@ -553,11 +577,18 @@ pub async fn confirm_echo(
             ts,
             "reply confirmed by the Socket Mode echo"
         );
-        tracing::info!(event = "run.finish", outcome = "sent", run_id = %id, "run finished");
+        if let Some(Receipt::Complete(run)) = changed {
+            tracing::info!(event = "run.finish", outcome = "sent", run_id = %run, "run finished");
+        }
     } else {
         tracing::debug!(event = "slack.receipt", outcome = "ignored", run_id = %id, "echo for a settled run");
     }
-    Ok(changed)
+    Ok(changed.is_some())
+}
+
+enum Receipt {
+    Advanced,
+    Complete(Uuid),
 }
 
 async fn record_receipt(
@@ -566,12 +597,13 @@ async fn record_receipt(
     ts: &str,
     token: Option<Uuid>,
     (team, generation, channel, root): (&str, i64, &str, &str),
-) -> Result<bool> {
+) -> Result<Option<Receipt>> {
     let mut tx = db.begin().await?;
-    let scope: Option<i64> = sqlx::query_scalar(
-        "SELECT scope_revision FROM queue_runs
-         WHERE id=$1 AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5
-            AND stage='reconcile' AND expires_at > now() FOR UPDATE",
+    let current: Option<(Uuid, i64, bool)> = sqlx::query_as(
+        "SELECT id,scope_revision,coalesce(jsonb_array_length(slack_parts)>1,false) FROM queue_runs
+         WHERE ((part_id IS NULL AND id=$1) OR part_id=$1)
+           AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5
+           AND stage='reconcile' AND expires_at > now() FOR UPDATE",
     )
     .bind(id)
     .bind(team)
@@ -580,7 +612,23 @@ async fn record_receipt(
     .bind(root)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(scope) = scope else { return Ok(false) };
+    let Some((id, scope, more)) = current else {
+        return Ok(None);
+    };
+    if more {
+        let changed = sqlx::query(
+            "UPDATE queue_runs SET stage='send', attempts=0, token=NULL, lease_until=NULL,
+                ready_at=clock_timestamp()+interval '1 second', slack_parts=slack_parts - 0,
+                part_receipts=part_receipts || jsonb_build_object(coalesce(part_id,id)::text,$2::text),
+                part_id=$3
+             WHERE id=$1 AND ($4::uuid IS NULL OR (token=$4 AND lease_until>clock_timestamp()))"
+        ).bind(id).bind(ts).bind(Uuid::new_v4()).bind(token).execute(&mut *tx).await?;
+        if changed.rows_affected() == 0 {
+            return Ok(None);
+        }
+        tx.commit().await?;
+        return Ok(Some(Receipt::Advanced));
+    }
 
     let seq: i64 = sqlx::query_scalar(
         "UPDATE queue_threads SET seq=seq+1
@@ -595,7 +643,7 @@ async fn record_receipt(
     .fetch_one(&mut *tx)
     .await?;
     let result = sqlx::query(
-        "UPDATE queue_runs SET stage='sent', reply_seq=$2, reply_ts=$3, token=NULL, lease_until=NULL,
+        "UPDATE queue_runs SET stage='sent', slack_parts=NULL, reply_seq=$2, reply_ts=$3, token=NULL, lease_until=NULL,
             learn_pending=(learn_pending AND admitted AND channel LIKE 'C%' AND watch_parent IS NULL
              AND proposal IS NULL AND ts NOT LIKE 'button:%' AND grants IS NOT NULL
              AND btrim(answer)<>'' AND btrim($3)<>'' AND octet_length(text) BETWEEN 1 AND 384)
@@ -608,10 +656,10 @@ async fn record_receipt(
     .execute(&mut *tx)
     .await?;
     if result.rows_affected() == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(Receipt::Complete(id)))
 }
 
 /// Only for retryable reads and *definitive* Slack rejections (e.g. 429).
@@ -632,6 +680,7 @@ async fn release(app: &App, job: &Job, next: &str) -> Result<()> {
         "UPDATE queue_runs SET stage=$3, token=NULL, lease_until=NULL,
             ready_at=clock_timestamp() + (interval '1 second' * (1 << attempts)),
             text=CASE WHEN $3='cancelled' THEN '' ELSE text END,
+            slack_parts=CASE WHEN $3='cancelled' THEN NULL ELSE slack_parts END,
             answer=CASE WHEN $3='cancelled' THEN NULL ELSE answer END
          WHERE id=$1 AND token=$2 AND lease_until > clock_timestamp()
             AND expires_at > clock_timestamp()",
@@ -701,6 +750,21 @@ pub async fn cleanup(app: &App) -> Result<()> {
     crate::notes::cleanup(&app.db)
         .await
         .map_err(|_| anyhow::anyhow!("note cleanup failed"))
+}
+
+// A queued question must enter through retained(), even when Slack still
+// serves it. Retry identifiers outlive the content after queue cleanup.
+pub(crate) async fn queued(app: &App, job: &Job, times: &[String]) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT ts FROM queue_runs WHERE team_id=$1 AND channel=$2 AND ts=ANY($3)
+        UNION SELECT ts FROM queue_inbox WHERE team_id=$1 AND channel=$2 AND ts=ANY($3)
+        AND received_at <= now()-interval '24 hours'",
+    )
+    .bind(&job.team_id)
+    .bind(&job.channel)
+    .bind(times)
+    .fetch_all(&app.db)
+    .await?)
 }
 
 pub(crate) async fn check_thread(app: &App, job: &Job) -> Result<()> {

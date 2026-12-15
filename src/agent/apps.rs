@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
     App, Job, policy,
-    providers::{apps::Target, linear::issue_key},
+    providers::{apps::Target, connection},
     queue, settings,
+    tools::issue_key,
 };
 
 use super::extra::Context;
@@ -12,7 +13,7 @@ pub(super) const STANDALONE: [(&str, &str); 1] = [(super::sentry::SENTRY_TOOL, "
 /// tools bound to `datadog/alerts` run here too.
 pub(super) fn lookup(ctx: &Context, provider: &str, w: &crate::Workspace) -> Option<Read> {
     let target = match provider {
-        "linear" => Target::Linear(w.linear_scope.clone()),
+        p if p == connection::id() => Target::Shared(w.linear_scope.clone()),
         "datadog" => Target::Datadog(w.datadog_site.clone()),
         _ => return None,
     };
@@ -81,7 +82,7 @@ pub(super) async fn explicit(
             let w = queue::live_workspace(app, job)
                 .await
                 .map_err(|_| Failure::Revoked)?;
-            (Target::Linear(w.linear_scope), Some(key))
+            (Target::Shared(w.linear_scope), Some(key))
         }
         [cmd] if cmd.eq_ignore_ascii_case("datadog") => {
             let w = queue::live_workspace(app, job)

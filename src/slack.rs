@@ -51,6 +51,13 @@ pub(crate) fn valid_id(id: &str, prefixes: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
+fn private_message(m: &Value) -> bool {
+    m["is_ephemeral"] == true
+        || m["is_private"] == true
+        || m["response_type"] == "ephemeral"
+        || m.get("channel_type").is_some_and(|s| s != "channel")
+}
+
 pub(crate) fn timestamp(ts: &str) -> bool {
     ts.split_once('.').is_some_and(|(seconds, micros)| {
         (1..=12).contains(&seconds.len())
@@ -203,6 +210,47 @@ fn unpostable(actor: &str, channel: &str, root: &str, text: &str) -> Option<&'st
     } else {
         None
     }
+}
+
+pub(crate) fn multipart(job: &Job, text: &str, dashboard: &str) -> Option<Vec<Vec<String>>> {
+    if text.starts_with("Proposed action\n") {
+        return None;
+    }
+    let source = Source {
+        org: job.org.clone(),
+        project: job.project.clone(),
+        project_id: job.project_id.clone(),
+        environment: job.environment.clone(),
+    };
+    let sections = markdown::sections(text, Some((&source, dashboard)));
+    // Four sections leave room for the mention and cap each post at 12k rendered characters.
+    (sections.len() > 4 || text.chars().count() > 12_000)
+        .then(|| sections.chunks(4).map(|s| s.to_vec()).collect())
+}
+
+fn part_message(job: &Job, sections: &[String]) -> Option<Value> {
+    let label = if job.part_id.is_none() {
+        format!("<@{}>", job.actor)
+    } else {
+        "_Continued_".into()
+    };
+    if sections.is_empty()
+        || sections.len() > 4
+        || unpostable(&job.actor, &job.channel, &job.root, &label).is_some()
+    {
+        return None;
+    }
+    let mut blocks = vec![
+        json!({"type":"section","block_id":format!("hoot:{}",job.part_id.unwrap_or(job.id)),
+        "text":{"type":"mrkdwn","verbatim":true,"text":label}}),
+    ];
+    for part in sections {
+        blocks.push(json!({"type":"section","expand":true,"text":{"type":"mrkdwn","verbatim":true,"text":part}}));
+    }
+    Some(
+        json!({"channel":job.channel,"thread_ts":job.root,"blocks":blocks,
+        "unfurl_links":false,"unfurl_media":false,"reply_broadcast":false}),
+    )
 }
 
 fn reply(
@@ -490,7 +538,10 @@ impl Client {
 #[async_trait::async_trait]
 impl Slack for Client {
     async fn thread(&self, job: &Job) -> Option<Thread> {
-        self.read_thread(job).await
+        self.read_thread(job, false).await
+    }
+    async fn expanded_thread(&self, job: &Job) -> Option<Thread> {
+        self.read_thread(job, true).await
     }
     async fn invite(&self, channel: &str, url: &str) -> Result<()> {
         let body = json!({"channel":channel,"text":format!("Thanks for inviting Hoot! A Hoot admin can <{url}|set up this channel>. I’ll wait for approval before answering questions."),"unfurl_links":false,"unfurl_media":false});
@@ -525,7 +576,8 @@ impl Slack for Client {
             else {
                 continue;
             };
-            if m["type"] == "message"
+            if !private_message(m)
+                && m["type"] == "message"
                 && m["subtype"].is_null()
                 && m["bot_id"].is_null()
                 && m["edited"].is_null()
@@ -702,7 +754,7 @@ impl Slack for Client {
         self.add_owl(&job.channel, &job.ts).await
     }
 
-    async fn working(&self, job: &Job, busy: bool) -> Result<()> {
+    async fn working(&self, job: &Job, status: &str) -> Result<()> {
         ensure!(
             job.team_id == self.config.team_id && job.generation == self.config.generation,
             "stale Slack installation"
@@ -714,7 +766,7 @@ impl Slack for Client {
             .json(&json!({
                 "channel_id":job.channel,
                 "thread_ts":job.root,
-                "status":if busy {"is working…"} else {""}
+                "status":status
             }));
         read(req).await?;
         Ok(())
@@ -738,15 +790,20 @@ impl Slack for Client {
             project_id: job.project_id.clone(),
             environment: job.environment.clone(),
         };
-        let Some(mut body) = reply(
-            job.id,
-            &job.actor,
-            &job.channel,
-            &job.root,
-            text,
-            &source,
-            &self.config.public_url,
-        ) else {
+        let message = if let Some(parts) = &job.slack_parts {
+            parts.first().and_then(|part| part_message(job, part))
+        } else {
+            reply(
+                job.id,
+                &job.actor,
+                &job.channel,
+                &job.root,
+                text,
+                &source,
+                &self.config.public_url,
+            )
+        };
+        let Some(mut body) = message else {
             let reason = unpostable(&job.actor, &job.channel, &job.root, text);
             tracing::warn!(
                 event = "slack.reply",

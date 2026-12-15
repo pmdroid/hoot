@@ -94,11 +94,12 @@ impl Workspace {
         if !read(&self, "github") {
             self.github_owner.clear();
         }
-        if !read(&self, "linear") {
+        let paired = crate::providers::connection::id();
+        if !read(&self, paired) {
             self.linear_scope.clear();
             self.linear_oauth = false;
         }
-        if self.grant("linear", Access::Write).is_none() {
+        if self.grant(paired, Access::Write).is_none() {
             self.linear_writes = false;
         }
         if !read(&self, "datadog") {
@@ -196,6 +197,8 @@ impl Stage {
 }
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
+    pub part_id: Option<uuid::Uuid>,
+    pub slack_parts: Option<sqlx::types::Json<Vec<Vec<String>>>>,
     #[sqlx(json)]
     pub recalled: std::sync::Arc<std::sync::Mutex<Vec<(uuid::Uuid, i64)>>>,
     pub deadline: chrono::DateTime<chrono::Utc>,
@@ -239,6 +242,8 @@ pub struct Turn {
 pub struct Model {
     #[serde(default, skip_serializing)]
     pub context_length: Option<usize>,
+    #[serde(default, skip_serializing)]
+    pub max_completion: Option<u64>,
     pub id: String,
     pub name: String,
     pub tools: bool,
@@ -281,6 +286,9 @@ pub struct Evidence {
 #[async_trait::async_trait]
 pub trait Slack: Send + Sync {
     async fn thread(&self, job: &Job) -> Option<crate::slack::Thread>;
+    async fn expanded_thread(&self, job: &Job) -> Option<crate::slack::Thread> {
+        self.thread(job).await
+    }
     async fn invite(&self, channel: &str, url: &str) -> anyhow::Result<()>;
     async fn recent(&self, channel: &str, query: &str) -> anyhow::Result<serde_json::Value>;
     /// Upload without sharing. The file only appears through a later post.
@@ -306,7 +314,7 @@ pub trait Slack: Send + Sync {
     async fn channel(&self, id: &str, actor: Option<&str>) -> anyhow::Result<Channel>; // verify actor channel membership too if Some
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
     async fn acknowledge(&self, job: &Job) -> anyhow::Result<()>;
-    async fn working(&self, job: &Job, busy: bool) -> anyhow::Result<()>;
+    async fn working(&self, job: &Job, status: &str) -> anyhow::Result<()>;
     async fn post(&self, job: &Job, text: &str) -> Delivery;
     async fn reconcile(&self, job: &Job) -> anyhow::Result<Option<String>>; // Some(reply_ts) or leave uncertain
 }
@@ -320,8 +328,12 @@ pub trait Providers: Send + Sync {
         action: &crate::tools::Action,
         commit: Option<&serde_json::Value>,
     ) -> anyhow::Result<crate::providers::apps::Summary>;
-    async fn context_length(&self, _key: &str, _model: &str) -> anyhow::Result<Option<usize>> {
-        Ok(None)
+    async fn model_limits(
+        &self,
+        _key: &str,
+        _model: &str,
+    ) -> anyhow::Result<(Option<usize>, Option<u64>)> {
+        Ok((None, None))
     }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
     async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
@@ -334,8 +346,11 @@ pub trait Providers: Send + Sync {
     async fn verify_sentry(&self, key: &str, source: &Source) -> anyhow::Result<String>; // return verified project_id
     async fn issues(&self, key: &str, source: &Source, minutes: u32) -> anyhow::Result<Evidence>;
     async fn github_installation(&self, jwt: &str, login: &str) -> anyhow::Result<u64>;
-    async fn github_token(&self, form: &[(&str, &str)]) -> anyhow::Result<serde_json::Value>;
-    async fn linear_token(&self, form: &[(&str, &str)]) -> anyhow::Result<serde_json::Value>;
+    async fn oauth_token(
+        &self,
+        provider: &'static str,
+        form: &[(&str, &str)],
+    ) -> anyhow::Result<serde_json::Value>;
     async fn verify_datadog(&self, key: &str, site: &str) -> anyhow::Result<()>;
     async fn read_external(
         &self,

@@ -244,14 +244,17 @@ impl AccessPolicy for Deny {
 
 // Revoke access only once the provider has returned its native tool request.
 // Discovery and the first prompt must succeed for these tests to be meaningful.
-struct RevokeAfterFirstPrompt {
+struct RevokeAfterSelection {
+    after: usize,
     providers: Arc<FakeProviders>,
     operation: Operation,
 }
 
-impl AccessPolicy for RevokeAfterFirstPrompt {
+impl AccessPolicy for RevokeAfterSelection {
     fn decide(&self, w: &Workspace, req: &AccessRequest<'_>) -> Decision {
-        if req.operation == self.operation && self.providers.prompts.lock().unwrap().len() == 1 {
+        if req.operation == self.operation
+            && self.providers.prompts.lock().unwrap().len() == self.after
+        {
             return Deny(self.operation).decide(w, req);
         }
         TeamPolicy.decide(w, req)
@@ -260,7 +263,8 @@ impl AccessPolicy for RevokeAfterFirstPrompt {
 
 async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize) -> Result<()> {
     let mut p = Pilot::new(db).await?;
-    p.app.policy = Arc::new(RevokeAfterFirstPrompt {
+    p.app.policy = Arc::new(RevokeAfterSelection {
+        after: 2,
         providers: p.providers.clone(),
         operation,
     });
@@ -268,7 +272,7 @@ async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize)
     let run = p.take(Stage::Read).await?;
     worker::process(&p.app, &run).await?;
 
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     assert_eq!(p.providers.reads.lock().unwrap().len(), reads);
     let denied: String = sqlx::query_scalar(
         "SELECT operation FROM audit_log WHERE run_id=$1 AND action='access.deny'",
@@ -297,7 +301,7 @@ async fn native_tool_request_rechecks_access_before_sentry_fetch(db: PgPool) -> 
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn native_result_rechecks_access_before_second_prompt(db: PgPool) -> Result<()> {
+async fn native_result_rechecks_access_before_result_prompt(db: PgPool) -> Result<()> {
     check_native_revocation(db, Operation::ModelInput, 1).await
 }
 
@@ -309,7 +313,7 @@ async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) 
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
 
     p.configure(json!({"provider":"openrouter","model":"other/chat"}))
@@ -319,7 +323,7 @@ async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) 
     p.step(Stage::Send).await?;
     assert!(queue::claim(&p.app).await?.is_none());
     assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 4);
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 2);
     assert_eq!((posts[0].1.as_str(), posts[1].1.as_str()), ("U2", "U1"));
@@ -366,7 +370,7 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     run_pair(&p, &native, &explicit).await?;
     {
         let calls = p.providers.prompts.lock().unwrap();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         let content = |c: &Value| c["messages"][1]["content"].as_str().unwrap().to_owned();
         let mut native_calls = calls.iter().filter(|c| content(c) == native.text);
         assert_eq!(
@@ -401,7 +405,7 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
     assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
     let calls = p.providers.prompts.lock().unwrap();
-    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.len(), 6);
     for (followup, original) in [(&left, &native), (&right, &explicit)] {
         let input = calls
             .iter()
@@ -420,14 +424,14 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn failed_native_read_never_reaches_a_second_model_request(db: PgPool) -> Result<()> {
+async fn failed_native_read_never_reaches_a_result_prompt(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.providers.fail_issues.store(true, Ordering::Relaxed);
     assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     assert!(posts[0].3.contains("couldn't verify the Sentry results"));
@@ -718,7 +722,11 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             q.mention = true;
             q.root = q.ts.clone();
             p.app.policy = if denied {
-                Arc::new(Deny(op))
+                Arc::new(RevokeAfterSelection {
+                    after: p.providers.prompts.lock().unwrap().len() + 2,
+                    providers: p.providers.clone(),
+                    operation: op,
+                })
             } else {
                 Arc::new(TeamPolicy)
             };
@@ -738,7 +746,7 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
     assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     let prompts = p.providers.prompts.lock().unwrap();
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
-    assert_eq!(prompts.len(), 6);
+    assert_eq!(prompts.len(), 10);
     Ok(())
 }
 
@@ -821,21 +829,21 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
             p.step(Stage::Send).await?;
         }
         let prompts = p.providers.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 4);
-        let offered = prompts[0]["tools"].as_array().unwrap();
+        assert_eq!(prompts.len(), 5);
+        let offered = prompts[1]["tools"].as_array().unwrap();
         assert!(offered.iter().any(|t| t["function"]["name"] == tool));
         assert!(
             !offered
                 .iter()
                 .any(|t| t["function"]["name"] == "sentry_list_issues")
         );
-        assert!(prompts[2].get("tools").is_none());
+        assert!(prompts[3].get("tools").is_none());
         assert!(
-            prompts[2]["messages"]
+            prompts[3]["messages"]
                 .to_string()
                 .contains("Approved evidence")
         );
-        assert!(prompts[3]["messages"].to_string().contains(command));
+        assert!(prompts[4]["messages"].to_string().contains(command));
         assert_eq!(
             p.providers.external.lock().unwrap().as_slice(),
             [target, target]
@@ -921,17 +929,17 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
     ]);
     p.ask(1, "U1", "Investigate timeouts").await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3);
+    assert_eq!(prompts.len(), 5);
     assert_eq!(
-        prompts[2]["messages"]
+        prompts[4]["messages"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|m| m["role"] == "tool")
             .count(),
-        5
+        8
     );
-    for prompt in &prompts[1..] {
+    for prompt in &prompts[2..] {
         let messages = prompt["messages"].as_array().unwrap();
         let injected: Vec<_> = messages
             .iter()
@@ -941,7 +949,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
         assert_eq!(injected[0]["role"], "tool");
     }
     let tools = prompts[0]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 32);
+    assert_eq!(tools.len(), 12);
     assert_eq!(
         tools
             .iter()
@@ -989,8 +997,8 @@ async fn a_failed_logs_read_preserves_the_monitor_finding_and_relevant_gap(
     .await?;
     assert_eq!(p.providers.calls.lock().unwrap().len(), 2);
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3);
-    let final_input = prompts[2]["messages"].to_string();
+    assert_eq!(prompts.len(), 5);
+    let final_input = prompts[4]["messages"].to_string();
     assert!(final_input.contains("Checkout") && final_input.contains("provider_failed"));
     assert!(!final_input.contains("synthetic read failure"));
     Ok(())
@@ -1273,6 +1281,7 @@ async fn linear_team_issue_listing_and_draft_without_a_project(db: PgPool) -> Re
     let p = Pilot::new(db).await?;
     p.connected().await?;
     p.providers.choices.lock().unwrap().extend([
+        batch(&[("load_skill",json!({"id":"linear/linear"}))]),
         batch(&[("linear_list_teams",json!({}))]),
         batch(&[("linear_list_open_issues",json!({"team":"ENG"}))]),
         json!({"finish_reason":"stop","message":{"role":"assistant","content":"Engineering (ENG) has ENG-42 open."}}),
@@ -1280,9 +1289,9 @@ async fn linear_team_issue_listing_and_draft_without_a_project(db: PgPool) -> Re
     p.ask(1, "U2", "What’s still open for Engineering?").await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 3);
-        assert!(prompts[1]["messages"].to_string().contains("Engineering"));
-        assert!(prompts[2]["messages"].to_string().contains("ENG-42"));
+        assert_eq!(prompts.len(), 4);
+        assert!(prompts[2]["messages"].to_string().contains("Engineering"));
+        assert!(prompts[3]["messages"].to_string().contains("ENG-42"));
     }
     p.providers.choices.lock().unwrap().push_back(batch(&[(
         "linear_create_issue",
@@ -1292,7 +1301,7 @@ async fn linear_team_issue_listing_and_draft_without_a_project(db: PgPool) -> Re
         .ask(2, "U2", "Can you create a test issue for that team?")
         .await?;
     assert!(
-        p.providers.prompts.lock().unwrap()[3]["messages"]
+        p.providers.prompts.lock().unwrap()[4]["messages"]
             .to_string()
             .contains("Engineering (ENG)")
     );
@@ -1508,7 +1517,11 @@ async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPo
             .any(|(name, commit)| name == "github" && !commit)
     );
     let data = serde_json::to_string(&*p.providers.prompts.lock().unwrap())?;
-    assert!(data.contains("github_read_file") && !data.contains("Bearer original"));
+    assert!(
+        data.contains("github_list_repositories")
+            && !data.contains("github_read_file")
+            && !data.contains("Bearer original")
+    );
     assert!(!p.slack.sent.lock().unwrap()[1].3.contains("github.com"));
     let url = "https://github.com/acme/hoot/pull/42";
     p.providers.choices.lock().unwrap().extend([
@@ -1784,6 +1797,7 @@ async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
     assert!(!workspace(&p.app).await?.active);
     p.activate().await?;
     p.providers.choices.lock().unwrap().extend([
+        batch(&[("load_skill", json!({"id":"sentry/by_project"}))]),
         batch(&[("sentry_list_projects", json!({}))]),
         batch(&[(
             "sentry_list_environments",
@@ -1802,15 +1816,15 @@ async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
     )
     .await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 4);
-    let results = prompts[2]["messages"].to_string();
+    assert_eq!(prompts.len(), 5);
+    let results = prompts[3]["messages"].to_string();
     assert!(
         results.contains("northstar/billing")
             && results.contains("northstar/checkout")
             && results.contains("production")
     );
     assert!(
-        !prompts[0]["tools"]
+        !prompts[1]["tools"]
             .to_string()
             .contains("\"sentry_list_issues\"")
     );
@@ -2209,4 +2223,277 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
     assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn thread_reader_isolates_shared_issue_and_rechecks_access(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let mut first = question(2, "U1", "PAS-1 public update");
+    first.mention = true;
+    let mut other = question(3, "U1", "PAS-1 other thread");
+    other.root = other.ts.clone();
+    other.mention = true;
+    for event in [&first, &other] {
+        assert!(queue::admit(&p.app, event).await?);
+        let j = p.take(Stage::Read).await?;
+        queue::complete(&p.app, &j, &format!("answer to {}", event.text)).await?;
+        p.step(Stage::Send).await?;
+    }
+    let mut current = question(4, "U2", "PAS-1 recap");
+    current.ts = "301.000004".into();
+    assert!(queue::admit(&p.app, &current).await?);
+    let job = p.take(Stage::Read).await?;
+    *p.slack.thread_page.lock().unwrap() = Some(json!({"messages":[
+        {"ts":job.root,"bot_id":"B1","text":"old alert"},
+        {"ts":first.ts,"thread_ts":job.root,"user":"U1","text":"live duplicate"},
+        {"ts":other.ts,"thread_ts":other.root,"user":"U1","text":other.text},
+        {"ts":"100.000005","thread_ts":job.root,"user":"U2","text":"discussed"},
+        {"ts":"302.000001","thread_ts":job.root,"user":"U2","text":"future"}
+    ]}));
+    let notes = std::sync::Mutex::new(agent::Notes::default());
+    let action = tools::Action::SlackThread(tools::Empty {});
+    let read = || actions::local(&p.app, &job, &action, &notes);
+    let data = read().await.unwrap().data;
+    let rows = data["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["text"], "old alert");
+    assert_eq!(rows[1]["text"], first.text);
+    assert_eq!(rows[2]["text"], "discussed");
+    assert_eq!(rows[3]["author"], "Hoot");
+    assert_eq!(rows[3]["text"], "answer to PAS-1 public update");
+    for row in rows {
+        let links = &notes.lock().unwrap().links;
+        let url = &links[row["evidence_id"].as_str().unwrap()];
+        assert!(
+            slack::citation(
+                url,
+                &Source {
+                    org: job.org.clone(),
+                    project: job.project.clone(),
+                    project_id: job.project_id.clone(),
+                    environment: job.environment.clone()
+                }
+            )
+            .is_some()
+        );
+    }
+    sqlx::query("UPDATE queue_runs SET expires_at=now() WHERE ts=$1")
+        .bind(&first.ts)
+        .execute(&p.app.db)
+        .await?;
+    let expired = read().await.unwrap().data.to_string();
+    assert!(!expired.contains("public update") && !expired.contains("live duplicate"));
+    p.slack.removed.store(true, Ordering::Relaxed);
+    assert!(read().await.is_err());
+    p.slack.removed.store(false, Ordering::Relaxed);
+    sqlx::query("UPDATE queue_threads SET muted=true")
+        .execute(&p.app.db)
+        .await?;
+    assert!(read().await.is_err());
+    sqlx::query("UPDATE queue_threads SET muted=false")
+        .execute(&p.app.db)
+        .await?;
+    sqlx::query("UPDATE channel_grants SET approved=false WHERE channel='C1'")
+        .execute(&p.app.db)
+        .await?;
+    assert!(read().await.is_err());
+    assert_eq!(p.slack.thread_reads.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn second_speaker_cannot_recover_restricted_turns(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let id = p.ask(1, "U1", "restricted request").await?;
+    sqlx::query("UPDATE queue_runs SET answer='restricted answer',recalled=$2 WHERE id=$1")
+        .bind(id)
+        .bind(json!([[uuid::Uuid::new_v4(), 1]]))
+        .execute(&p.app.db)
+        .await?;
+    *p.slack.thread_page.lock().unwrap() = Some(json!({"messages":[
+        {"ts":"100.000001","user":"U1","text":"restricted request"},
+        {"ts":"101.000001","thread_ts":"100.000001","user":"UHOOT","text":"restricted answer"},
+        {"ts":"102.000001","thread_ts":"100.000001","user":"U1","is_private":true,"text":"restricted derivative"},
+        {"ts":"103.000001","thread_ts":"100.000001","user":"U1","text":"shared discussion"}
+    ]}));
+    for (n, request) in ["recap", "decision brief", "Linear draft"]
+        .into_iter()
+        .enumerate()
+    {
+        p.providers.prompts.lock().unwrap().clear();
+        p.providers.choices.lock().unwrap().extend([
+            batch(&[("slack_read_thread", json!({}))]),
+            smart_reply("Only public evidence."),
+        ]);
+        p.ask(n as u32 + 2, "U2", request).await?;
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        let wire = serde_json::to_string(&*prompts)?;
+        assert!(
+            !wire.contains("restricted request")
+                && !wire.contains("restricted answer")
+                && !wire.contains("restricted derivative")
+        );
+        let tool = prompts[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap()
+            .to_string();
+        assert!(
+            tool.contains("shared discussion")
+                && tool.contains("coverage")
+                && tool.contains("evidence_id")
+        );
+    }
+    Ok(())
+}
 mod registry;
+
+pub(crate) async fn handoff_app(pool: PgPool) -> Result<(App, Arc<FakeSlack>, Arc<FakeProviders>)> {
+    let p = Pilot::new(pool).await?;
+    p.post(
+        "/api/settings/activate",
+        json!({"channel":"C3","revision":workspace(&p.app).await?.revision}),
+    )
+    .await?;
+    Ok((p.app, p.slack, p.providers))
+}
+
+async fn ready_part(p: &Pilot, id: uuid::Uuid) -> Result<()> {
+    sqlx::query("UPDATE queue_runs SET ready_at=now() WHERE id=$1")
+        .bind(id)
+        .execute(&p.app.db)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn multipart_followup_retries_only_the_unconfirmed_part(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.ask(1, "U1", "Initial").await?;
+    let answer = format!(
+        "Start\n\n```\n{}\n```\n\nEnd",
+        "🦉 abcdefghij\n".repeat(2000)
+    );
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply(&answer));
+    let mut follow = question(2, "U2", "Deep dive");
+    follow.ts = "300.000002".into();
+    assert!(queue::admit(&p.app, &follow).await?);
+    p.step(Stage::Read).await?;
+    let first = p.take(Stage::Send).await?;
+    assert_eq!(first.slack_parts.as_ref().unwrap().len(), 3);
+    worker::process(&p.app, &first).await?;
+    let id = first.id;
+    ready_part(&p, id).await?;
+    p.slack.rate_limit.store(true, Ordering::Relaxed);
+    let second = p.take(Stage::Send).await?;
+    worker::process(&p.app, &second).await?;
+    ready_part(&p, id).await?;
+    let retry = p.take(Stage::Send).await?;
+    assert_eq!(retry.part_id, second.part_id);
+    p.slack.lost.store(true, Ordering::Relaxed);
+    worker::process(&p.app, &retry).await?;
+    assert!(!queue::confirm_echo(&p.app.db, "T1", 1, "C1", &first.root, id, "200.000002").await?);
+    assert!(
+        queue::confirm_echo(
+            &p.app.db,
+            "T1",
+            1,
+            "C1",
+            &first.root,
+            retry.part_id.unwrap(),
+            "200.000003"
+        )
+        .await?
+    );
+    queue::confirm(&p.app, &retry, "200.000003").await?;
+    ready_part(&p, id).await?;
+    p.step(Stage::Send).await?;
+    {
+        let sent = p.slack.sent.lock().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert!(sent[1].3.starts_with("Start") && sent[3].3.ends_with("End"));
+        assert!(sent.iter().all(|s| s.2 == first.root));
+        assert_eq!(
+            sent.iter()
+                .map(|s| s.3.matches('🦉').count())
+                .sum::<usize>(),
+            2000
+        );
+    }
+    follow.event_id = "Ev3".into();
+    follow.ts = "300.000003".into();
+    assert!(queue::admit(&p.app, &follow).await?);
+    let history = queue::history(&p.app, &p.take(Stage::Read).await?).await?;
+    assert_eq!(history.len(), 2);
+    assert!(history[1].answer == answer);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn multipart_revocation_stops_before_next_post(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    assert!(queue::admit(&p.app, &question(1, "U2", "Initial")).await?);
+    let job = p.take(Stage::Read).await?;
+    queue::complete(&p.app, &job, &"🦉".repeat(14000)).await?;
+    p.step(Stage::Send).await?;
+    ready_part(&p, job.id).await?;
+    p.app.policy = Arc::new(Deny(Operation::Deliver));
+    p.step(Stage::Send).await?;
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    assert!(p.slack.files.lock().unwrap().is_empty());
+    assert!(sqlx::query_scalar::<_,bool>("SELECT stage='cancelled' AND answer IS NULL AND slack_parts IS NULL FROM queue_runs WHERE id=$1").bind(job.id).fetch_one(&p.app.db).await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn progress_tracks_real_work_and_clears_after_access_loss(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *p.providers.chat_gate.lock().unwrap() = Some(gate.clone());
+    assert!(queue::admit(&p.app, &question(1, "U2", "Initial")).await?);
+    let revoke = async {
+        for _ in 0..2 {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                p.slack.label_changed.notified(),
+            )
+            .await
+            .unwrap();
+        }
+        p.slack.removed.store(true, Ordering::Relaxed);
+        gate.notify_one();
+    };
+    let (result, ()) = tokio::join!(p.step(Stage::Read), revoke);
+    result?;
+    assert_eq!(
+        *p.slack.labels.lock().unwrap(),
+        ["is working…", "is reviewing the question and evidence…", ""]
+    );
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn progress_clears_when_synthesis_times_out(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    *p.providers.chat_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+    assert!(queue::admit(&p.app, &question(1, "U2", "Initial")).await?);
+    let mut job = p.take(Stage::Read).await?;
+    job.deadline = chrono::Utc::now() + chrono::Duration::seconds(6);
+    worker::process(&p.app, &job).await?;
+    assert_eq!(*p.slack.labels.lock().unwrap(), ["is working…", ""]);
+    assert_eq!(p.slack.acknowledgements.lock().unwrap().len(), 1);
+    Ok(())
+}

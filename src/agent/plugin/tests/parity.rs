@@ -48,6 +48,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
         }
         let offer = catalog.offer(&w);
         let (requests, result) = exchange_in(
+            &[],
             w.clone(),
             "Investigate",
             catalog.clone(),
@@ -151,16 +152,16 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
                         );
                     }
                 }
-                assert!(expected.insert(name.to_owned()), "{name}");
-                let def = request["tools"]
-                    .as_array()
-                    .unwrap()
+                assert!(!actual.iter().any(|n| n == name));
+                expected.insert(DISCOVER.to_owned());
+                seen.insert(name.to_owned());
+                let def = dynamic
                     .iter()
-                    .find(|f| f["function"]["name"] == name)
-                    .unwrap_or_else(|| panic!("missing {name}"));
-                for key in ["description", "parameters"] {
-                    assert_eq!(def["function"][key], t[key], "{name} {key}");
-                }
+                    .find(|f| f.name().as_str() == name)
+                    .unwrap()
+                    .definition();
+                assert_eq!(def.description, t["description"]);
+                assert_eq!(def.parameters, t["parameters"]);
                 for field in t["parameters"]["properties"].as_object().unwrap().values() {
                     assert!(
                         field["description"]
@@ -178,7 +179,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
                     let name = name.as_str().unwrap();
                     assert_eq!(
                         tools && offer.valid(name, &t["example"].to_string()),
-                        actual.iter().any(|n| n == name),
+                        tools && dynamic.iter().any(|d| d.name().as_str() == name),
                         "{}: {name}",
                         skill["name"]
                     );

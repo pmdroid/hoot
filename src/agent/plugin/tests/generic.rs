@@ -416,7 +416,16 @@ fn generic_declarations_fail_closed() {
 
 #[tokio::test]
 async fn the_model_receives_the_fixture_tools_through_rig() {
-    let ask = |replies| exchange_in(live(), "Count words", catalog(&memo()), true, replies);
+    let ask = |replies| {
+        exchange_in(
+            &["memo_fixture_count_words", "memo_fixture_save"],
+            live(),
+            "Count words",
+            catalog(&memo()),
+            true,
+            replies,
+        )
+    };
     let (requests, result) = ask(vec![text()]).await;
     assert_eq!(result.unwrap().text, "Done.");
     let names = offered(&requests[0]);

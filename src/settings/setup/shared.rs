@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     Source,
+    providers::connection as paired,
     settings::{self, Selection, Target, credentials, oauth},
     workspace,
 };
@@ -18,10 +19,7 @@ use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub(super) fn bundled(entry: &Entry) -> bool {
-    matches!(
-        entry.id.as_str(),
-        "linear" | "github" | "datadog" | "sentry"
-    )
+    entry.id == paired::id() || matches!(entry.id.as_str(), "github" | "datadog" | "sentry")
 }
 
 pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<Saved> {
@@ -38,12 +36,12 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
     saved.details.insert("forms".into(), json!(forms));
     let account = match plugin {
         "github" => w.github_owner.clone(),
-        "linear" if !w.linear_scope.is_empty() => if w.linear_oauth {
-            "Linear workspace · OAuth"
-        } else {
-            "Linear workspace · API key"
-        }
-        .into(),
+        p if p == paired::id() && !w.linear_scope.is_empty() => format!(
+            "{} {} · {}",
+            entry.raw["display_name"].as_str().unwrap_or(p),
+            w.linear_scope,
+            if w.linear_oauth { "OAuth" } else { "API key" }
+        ),
         "datadog" => w.datadog_site.clone(),
         "sentry" if w.project_id == Source::ALL => "All accessible projects".into(),
         "sentry" if !w.project_id.is_empty() => {
@@ -83,18 +81,21 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
             saved.values.insert("owner".into(), json!(w.github_owner));
             "github_oauth"
         }
-        "linear" if w.linear_oauth => {
+        p if p == paired::id() && w.linear_oauth => {
             saved.values.insert("writes".into(), json!(w.linear_writes));
-            "linear"
+            plugin
         }
-        "linear" | "datadog" => {
-            let (key, extra) = raw
-                .split_once(':')
-                .map_or((raw.as_str(), None), |(k, x)| (k, Some(x)));
+        p if p == paired::id() || p == "datadog" => {
+            let (key, extra) = if plugin == paired::id() {
+                paired::credentials(&raw)?
+            } else {
+                raw.split_once(':')
+                    .map_or((raw.as_str(), None), |(k, x)| (k, Some(x)))
+            };
             fields.insert("api_key".into(), bytes(key));
             if let Some(extra) = extra {
                 saved.private.insert(
-                    if plugin == "linear" {
+                    if plugin == paired::id() {
                         "writeKey"
                     } else {
                         "applicationKey"
@@ -103,8 +104,14 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
                     bytes(extra),
                 );
             }
-            if plugin == "linear" {
-                "linear_api_key"
+            if plugin == paired::id() {
+                entry
+                    .auth
+                    .iter()
+                    .find(|c| c.kind == manifest::AuthKind::ApiKey)
+                    .ok_or_else(|| anyhow::anyhow!("missing API key form"))?
+                    .id
+                    .as_str()
             } else {
                 saved.values.insert("site".into(), json!(w.datadog_site));
                 "datadog_api_key"
@@ -204,11 +211,11 @@ pub(super) async fn commit(
             .ok_or(Refused::Invalid)
     };
     let selection = match plugin {
-        "linear" | "datadog" => {
-            if plugin == "linear" && key.as_str() == "oauth" {
+        p if p == paired::id() || p == "datadog" => {
+            if plugin == paired::id() && key.as_str() == "oauth" {
                 return Err(Refused::Invalid);
             }
-            let extra = if plugin == "linear" {
+            let extra = if plugin == paired::id() {
                 "writeKey"
             } else {
                 "applicationKey"
@@ -217,8 +224,8 @@ pub(super) async fn commit(
                 key.push(':');
                 key.push_str(field(&private, extra).map_err(|_| Refused::Invalid)?);
             }
-            Selection::App(if plugin == "linear" {
-                Target::Linear(crate::providers::linear::WORKSPACE.into())
+            Selection::App(if plugin == paired::id() {
+                Target::Shared(paired::scope()?)
             } else {
                 Target::Datadog(value("site")?)
             })
@@ -314,7 +321,7 @@ pub(super) async fn connect(
         revision += 1;
     }
     let Json(result) = match choice.id.as_str() {
-        "linear" => {
+        id if plugin == paired::id() && id == plugin => {
             oauth::start(
                 State(app.clone()),
                 headers,
@@ -361,11 +368,15 @@ pub(super) async fn start(
     headers: HeaderMap,
 ) -> Result<axum::response::Redirect, ApiError> {
     let session = auth::require(&app, &headers, false).await?;
+    app.setup
+        .registry
+        .entry(&plugin)
+        .ok_or_else(settings::stale)?;
     let url:Option<String>=sqlx::query_scalar("SELECT p->>'url' FROM (
-        SELECT CASE $1::text WHEN 'linear' THEN linear_authorization WHEN 'github' THEN github_authorization END p,w.revision
+        SELECT CASE $1::text WHEN $4 THEN linear_authorization WHEN 'github' THEN github_authorization END p,w.revision
         FROM dashboard_session s JOIN workspace w USING(team_id,generation) WHERE s.id=$2) d
         WHERE p->>'state'=$3 AND (p->>'expires')::bigint>extract(epoch from now()) AND (p->>'revision')::bigint=revision")
-        .bind(plugin).bind(session.id).bind(state).fetch_optional(&app.db).await?;
+        .bind(plugin).bind(session.id).bind(state).bind(paired::id()).fetch_optional(&app.db).await?;
     Ok(axum::response::Redirect::to(
         &url.ok_or_else(settings::stale)?,
     ))

@@ -43,24 +43,21 @@ async fn sdk_tools_keep_host_policy_confirmation_and_revocation_across_instances
     p.ask(1, "U1", "Investigate timeouts").await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();
-        let names = offered(&prompts[0]);
-        for name in [
-            "datadog_recent_errors",
-            "linear_find_issues",
-            "linear_draft_comment",
-        ] {
+        assert!(offered(&prompts[0]).contains(&"discover_tools".to_owned()));
+        let names = offered(&prompts[1]);
+        for name in ["datadog_recent_errors", "linear_find_issues"] {
             assert!(names.iter().any(|n| n == name), "{name}");
         }
         for legacy in ["linear_search_issue_titles", "linear_get_issue"] {
             assert!(!names.iter().any(|n| n == legacy), "{legacy}");
         }
-        // The alert summary is an SDK tool now, offered once.
+        assert!(!names.iter().any(|n| n == "linear_draft_comment"));
         assert_eq!(
             names
                 .iter()
                 .filter(|n| *n == "datadog_list_alerting_monitors")
                 .count(),
-            1
+            0
         );
         let system = prompts[0]["messages"][0].to_string();
         assert_eq!(system.matches("- Linear: ").count(), 1);
@@ -181,7 +178,7 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
     assert_eq!(instructions(0), instructions(1));
     assert!(instructions(1).contains("- linear/linear: "));
     assert!(
-        offered(&prompts[1])
+        !offered(&prompts[1])
             .iter()
             .any(|n| n == "linear_add_comment")
     );
@@ -229,7 +226,7 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
     p.ask(1, "U1", "Check and comment").await?;
     assert!(p.providers.reads.lock().unwrap().is_empty());
     let prompts = p.providers.prompts.lock().unwrap();
-    let replay = prompts[1]["messages"].to_string();
+    let replay = prompts[2]["messages"].to_string();
     assert!(replay.contains("batch_skipped"));
     assert!(!replay.contains("Please review"));
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
@@ -243,11 +240,13 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn fifty_reads_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool) -> Result<()> {
+async fn discovery_and_forty_nine_reads_and_a_refused_extra_call_produce_one_slack_answer(
+    db: PgPool,
+) -> Result<()> {
     let p = Pilot::new(db).await?;
     {
         let mut choices = p.providers.choices.lock().unwrap();
-        for n in 1..=50 {
+        for n in 1..=49 {
             let mut read = batch(&[("sentry_list_issues", json!({"minutes":n}))]);
             read["message"]["tool_calls"][0]["id"] = json!(format!("lookup-{n}"));
             choices.push_back(read);
@@ -255,7 +254,7 @@ async fn fifty_reads_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
         choices.push_back(batch(&[("hoot_list_connections", json!({}))]));
     }
     p.ask(1, "U1", "Deep dive into timeouts").await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 50);
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 49);
     assert!(p.providers.calls.lock().unwrap().is_empty());
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 51);
@@ -295,8 +294,8 @@ async fn repeated_draft_is_previewed_once_and_never_committed(db: PgPool) -> Res
     assert_eq!(posts.len(), 1);
     assert!(posts[0].3.contains("Please review"));
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3);
-    assert!(offered(&prompts[2]).is_empty());
-    assert!(!prompts[2].to_string().contains("Please review"));
+    assert_eq!(prompts.len(), 4);
+    assert!(offered(&prompts[3]).is_empty());
+    assert!(!prompts[3].to_string().contains("Please review"));
     Ok(())
 }

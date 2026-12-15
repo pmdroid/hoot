@@ -75,9 +75,9 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
         || !valid_id(channel, "C")
         || !timestamp(ts)
         || !timestamp(root)
+        || super::private_message(event)
         || event["hidden"] == true
         || !event["edited"].is_null()
-        || event.get("channel_type").is_some_and(|s| s != "channel")
         || ["team", "source_team", "user_team"]
             .iter()
             .any(|key| event.get(*key).is_some_and(|t| t != team))
@@ -147,6 +147,7 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
 // Only the socket authenticated for this app supplies the clicker's identity.
 // Recover the thread and destination from our sent receipt, never button text.
 async fn button(app: &App, p: &Value) -> Result<()> {
+    super::handoff::click(app, p).await?;
     super::handoff::selection(app, p).await?;
     let cfg = &app.config;
     if let Some(click) = crate::visuals::click(p, &cfg.team_id, &cfg.app_id) {

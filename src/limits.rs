@@ -1,3 +1,5 @@
+pub(crate) const ANSWER_BYTES: usize = 64 * 1024;
+
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 
@@ -24,6 +26,8 @@ pub(crate) struct Limits {
     pub tokens: usize,
     pub micros: u64,
     pub attempts: usize,
+    pub final_tokens: u64,
+    pub model_output: u64,
 }
 
 impl Default for Policy {
@@ -73,7 +77,7 @@ impl Policy {
             .iter()
             .filter(|s| lower.contains(**s))
             .count();
-        let (calls, seconds, bytes) = if has(&[
+        let (calls, seconds, bytes, final_tokens) = if has(&[
             "deep dive",
             "deep-dive",
             "deeply investigate",
@@ -81,7 +85,7 @@ impl Policy {
             "exhaustive",
         ]) || sources >= 3
         {
-            (50, 480, 512 * 1024)
+            (50, 480, 512 * 1024, 5000)
         } else if sources >= 2
             || has(&[
                 "investigat",
@@ -97,9 +101,9 @@ impl Policy {
                 "trace the",
             ])
         {
-            (25, 180, 256 * 1024)
+            (25, 180, 256 * 1024, 1800)
         } else {
-            (10, 60, 64 * 1024)
+            (10, 60, 64 * 1024, 1800)
         };
         let calls = self.calls.min(calls);
         Limits {
@@ -112,6 +116,8 @@ impl Policy {
             tokens: self.tokens,
             micros: self.micros as u64,
             attempts: calls + 1,
+            final_tokens,
+            model_output: u64::MAX,
         }
     }
 }

@@ -122,6 +122,12 @@ fn main() {
     // bundled as `<dir>_fixture` and registered only in test builds.
     let mut registry = String::from("pub(crate) const BUNDLES: &[(&str, &str)] = &[\n");
     let plugins = discover("plugins");
+    let guides: String = plugins
+        .iter()
+        .filter(|id| Path::new("docs").join(format!("{id}.md")).is_file())
+        .map(|id| format!("({id:?}, include_str!(concat!(env!(\"OUT_DIR\"), \"/{id}.html\"))),\n"))
+        .collect();
+    fs::write(output.join("guides.rs"), format!("&[{guides}]")).unwrap();
     for id in &plugins {
         bundle(id, None, &output);
         writeln!(

@@ -58,8 +58,9 @@ pub(crate) async fn query(
         .approved()
         .find(|g| g.plugin == provider)
         .ok_or(Failure::Revoked)?;
-    let key = settings::run_secret(app, provider, job.scope_revision)
+    let key = settings::load_secret(app, provider, Some(job.scope_revision), action.writes())
         .await
+        .map(zeroize::Zeroizing::new)
         .map_err(|_| {
             denied(
                 "credential",
@@ -286,7 +287,7 @@ fn response(
     answer.push_str(rest);
     let answer = answer.trim().to_owned();
     ensure!(
-        !answer.is_empty() && answer.len() <= 8192 && !answer.contains('\0'),
+        !answer.is_empty() && answer.len() <= crate::limits::ANSWER_BYTES && !answer.contains('\0'),
         "invalid response"
     );
     Ok(answer)
@@ -387,13 +388,19 @@ async fn initial(app: &App, job: &Job) -> Result<Initial> {
     crate::providers::openrouter::compact::history(&mut history);
     let mut thread = None;
     if follow_up(job) {
-        let snapshot = timeout(Duration::from_secs(12), app.slack.thread(job))
+        if let Some(summary) = crate::slack::handoff::continuation(app, job).await? {
+            history.push(summary);
+        }
+        let mut snapshot = timeout(Duration::from_secs(12), app.slack.thread(job))
             .await
             .ok()
             .flatten();
         authorized(app, job, &[Operation::History, Operation::ModelInput])
             .await
             .context("job authorization lost")?;
+        if let Some(live) = &mut snapshot {
+            live.filter(app, job, &history).await?;
+        }
         thread = Some(
             snapshot
                 .and_then(|t| t.context(job, &history))
@@ -441,9 +448,11 @@ async fn investigate_with_context(
     authorized(app, job, &[Operation::ModelInput])
         .await
         .map_err(|_| anyhow::anyhow!("job authorization lost"))?;
-    match app.providers.context_length(&key, &job.model).await {
-        Ok(Some(window)) => limits.context = limits.context.min(window),
-        Ok(None) => (),
+    match app.providers.model_limits(&key, &job.model).await {
+        Ok((window, output)) => {
+            limits.context = limits.context.min(window.unwrap_or(usize::MAX));
+            limits.model_output = output.unwrap_or(u64::MAX);
+        }
         Err(_) => {
             return Ok(Read::notice(failure_reply(
                 job,
@@ -728,27 +737,35 @@ async fn read_with_limits(
             );
         }
     };
+    if job.watch_parent.is_none() {
+        progress("is working…");
+    }
     let (_, answer) = tokio::join!(
         acknowledge,
-        investigate_with_status(app, job, deadline, &initial, *limits)
+        investigate_with_context(app, job, deadline, &initial, *limits)
     );
     answer
 }
 
-async fn investigate_with_status(
-    app: &App,
-    job: &Job,
-    deadline: tokio::time::Instant,
-    initial: &Initial,
-    limits: crate::limits::Limits,
-) -> Result<Read> {
-    let work = tokio::time::timeout_at(
-        deadline,
-        investigate_with_context(app, job, deadline, initial, limits),
-    );
+tokio::task_local! {
+    static PROGRESS: tokio::sync::watch::Sender<&'static str>;
+}
+
+pub(crate) fn progress(label: &'static str) {
+    let _ = PROGRESS.try_with(|tx| tx.send_replace(label));
+}
+
+async fn guarded_read(app: &App, job: &Job) -> Result<Result<Read>> {
+    let (tx, mut rx) = tokio::sync::watch::channel("");
+    let work = PROGRESS.scope(tx, queue::guard(app, job, Box::pin(read_turn(app, job))));
     tokio::pin!(work);
     if job.watch_parent.is_some() {
-        return work.await?;
+        return work.await;
+    }
+    tokio::select! {
+        biased;
+        answer = &mut work => return answer,
+        _ = rx.changed() => ()
     }
     let ready = async {
         sleep(Duration::from_millis(500)).await;
@@ -756,13 +773,47 @@ async fn investigate_with_status(
     };
     tokio::select! {
         biased;
-        answer = &mut work => return answer?,
-        access = ready => if access.is_err() { return work.await?; }
+        answer = &mut work => return answer,
+        access = ready => if access.is_err() { return work.await; }
     }
     // Cosmetic calls have a short independent deadline. Even on a network
     // timeout the first request may have reached Slack, so always clear it.
-    let status = |busy| timeout(Duration::from_secs(1), app.slack.working(job, busy));
-    let (shown, answer) = tokio::join!(status(true), work);
+    let status = |label| timeout(Duration::from_secs(1), app.slack.working(job, label));
+    let (done, mut stop) = tokio::sync::oneshot::channel();
+    let run = async {
+        let answer = work.await;
+        let _ = done.send(());
+        answer
+    };
+    let updates = async {
+        let mut last = "is working…";
+        let shown = status(last).await;
+        if !matches!(shown, Ok(Ok(()))) {
+            return shown;
+        }
+        loop {
+            tokio::select! {
+                _ = &mut stop => return shown,
+                _ = sleep(Duration::from_secs(5)) => ()
+            }
+            let label = *rx.borrow();
+            if label != last {
+                let access = tokio::select! {
+                    _ = &mut stop => return shown,
+                    access = authorized(app, job, &[Operation::Deliver]) => access
+                };
+                if access.is_err() {
+                    return shown;
+                }
+                last = *rx.borrow();
+                let result = status(last).await;
+                if !matches!(result, Ok(Ok(()))) {
+                    return result;
+                }
+            }
+        }
+    };
+    let (shown, answer) = tokio::join!(updates, run);
     if !matches!(shown, Ok(Ok(()))) {
         tracing::debug!(
             event = "slack.status",
@@ -770,8 +821,8 @@ async fn investigate_with_status(
             "thread status unavailable"
         );
     }
-    let _ = status(false).await;
-    answer?
+    let _ = status("").await;
+    answer
 }
 
 fn finish(outcome: &'static str, reason: &'static str, started: std::time::Instant) {
@@ -828,7 +879,11 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
     let started = std::time::Instant::now();
     match job.stage {
         Stage::Read => {
-            let Ok(read) = queue::guard(app, job, read_turn(app, job)).await else {
+            if crate::slack::handoff::requested(job) {
+                return queue::guard(app, job, Box::pin(crate::slack::handoff::handle(app, job)))
+                    .await?;
+            }
+            let Ok(read) = guarded_read(app, job).await else {
                 // A failed heartbeat already logged the reason. Leave the row
                 // for its current owner or for recovery after expiry.
                 return Ok(());
@@ -838,6 +893,16 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                     text: answer,
                     eligible,
                 }) => {
+                    // Host setup links and partial-answer references are appended
+                    // after model validation. Keep them inside the persisted envelope.
+                    let (answer, eligible) = if answer.len() > crate::limits::ANSWER_BYTES {
+                        (
+                            failure_reply(job, "context_limit", Gap::Size.description().1.into()),
+                            false,
+                        )
+                    } else {
+                        (answer, eligible)
+                    };
                     queue::complete_turn(app, job, &answer, eligible).await?;
                     tracing::info!(
                         event = "run.read",
@@ -905,7 +970,9 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
             // receipt also closes the run, even if the worker has restarted.
             if let Ok(Some(ts)) = queue::guard(app, job, app.slack.reconcile(job)).await? {
                 queue::confirm(app, job, &ts).await?;
-                finish("sent", "reconciled", started);
+                if !more_parts(job) {
+                    finish("sent", "reconciled", started);
+                }
             } else {
                 queue::uncertain(app, job).await?;
                 if job.attempts >= queue::MAX_ATTEMPTS {
@@ -924,6 +991,12 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
     }
 }
 
+fn more_parts(job: &Job) -> bool {
+    job.slack_parts
+        .as_ref()
+        .is_some_and(|parts| parts.len() > 1)
+}
+
 /// Record the outcome of one marked Slack post.
 pub(crate) async fn settle(
     app: &App,
@@ -934,7 +1007,9 @@ pub(crate) async fn settle(
     match delivery {
         Delivery::Sent(ts) => {
             queue::confirm(app, job, &ts).await?;
-            finish("sent", "delivered", started);
+            if !more_parts(job) {
+                finish("sent", "delivered", started);
+            }
         }
         Delivery::Rejected => {
             queue::cancel(app, job).await?;

@@ -1,6 +1,22 @@
 //! Typed extra operations. Only Hoot supplies the credentials and destinations.
 use rig::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+pub(crate) fn issue_key(id: &str) -> anyhow::Result<(&str, i32)> {
+    use anyhow::{Context, ensure};
+    let (team, n) = id.split_once('-').context("invalid identifier")?;
+    let number = n.parse::<i32>()?;
+    ensure!(
+        (1..=32).contains(&team.len())
+            && team
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && number > 0
+            && number.to_string() == n,
+        "invalid identifier"
+    );
+    Ok((team, number))
+}
+
 macro_rules! args {
     ($name:ident {$($(#[$attr:meta])* $key:ident:$ty:ty),*})=>{
         #[derive(Debug,Clone,Serialize,Deserialize,JsonSchema)]
@@ -167,6 +183,7 @@ pub enum Action {
     GhIssue(GhNumber),
     SlackSearch(Search),
     SlackHistory(Empty),
+    SlackThread(Empty),
     Behavior(Mode),
     Connections(Empty),
     Manage(Manage),
@@ -228,6 +245,7 @@ impl Action {
             | Self::Events(_)
             | Self::Releases(_) => "sentry",
             Self::SlackSearch(_)
+            | Self::SlackThread(_)
             | Self::SlackHistory(_)
             | Self::Behavior(_)
             | Self::Connections(_)
@@ -253,7 +271,7 @@ impl Action {
                 && v.len() <= max
                 && !v.chars().any(|c| c.is_control() && c != '\n')
         };
-        let key = |s: &str| crate::providers::linear::issue_key(s).is_ok();
+        let key = |s: &str| crate::tools::issue_key(s).is_ok();
         let id = |s: &str| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s);
         match self {
             Self::Repos(a) => (1..=10).contains(&a.page.unwrap_or(1)),
@@ -290,7 +308,10 @@ impl Action {
             Self::Comment(a) => key(&a.identifier) && text(&a.body, 1500),
             Self::Status(a) => key(&a.identifier) && text(&a.status, 80),
             Self::Follow(a) => key(&a.identifier),
-            Self::Connections(_) | Self::Render(_) | Self::SlackHistory(_) => true,
+            Self::Connections(_)
+            | Self::Render(_)
+            | Self::SlackThread(_)
+            | Self::SlackHistory(_) => true,
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
             Self::Behavior(m) => MODES.contains(&m.mode.as_str()),
             Self::Manage(m) => {

@@ -1,6 +1,7 @@
 {
   "host": [
     "slack_read_channel",
+    "slack_read_thread",
     "slack_search_messages",
     "slack_set_response_mode",
     "hoot_list_connections",

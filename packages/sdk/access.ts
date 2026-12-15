@@ -232,7 +232,8 @@ const SCOPE = /^[\x21-\x7e]+$/;
 /** Credential kinds the host knows how to broker. */
 export const credential = {
   /** Existing connection loader supplies the complete Authorization header. */
-  hostAuthorization: (resource: Record<string, string>) => ({
+  hostAuthorization: (resource: Record<string, string>, pairIdentity?: string) => ({
+    pair_identity: pairIdentity,
     kind: "host_authorization" as const,
     fields: [],
     resource,
