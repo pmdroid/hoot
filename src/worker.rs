@@ -15,7 +15,7 @@ use crate::{
 };
 
 mod learning;
-pub(crate) use learning::{proposed_note, requested_note, save_requested_note};
+pub(crate) use learning::{requested_note, save_requested_note};
 mod summary;
 #[cfg(test)]
 pub(crate) use learning::learn_one;
@@ -429,15 +429,22 @@ async fn investigate_with_context(
             ) else {
                 return Ok(explain(job, Gap::Incomplete, None));
             };
-            if job.watch_parent.is_none() && requested_note(&job.text).is_some() {
-                return crate::actions::stage(
-                    app,
-                    job,
-                    crate::tools::Action::SaveNote(crate::tools::Empty {}),
-                    serde_json::json!({}),
-                )
-                .await
-                .map(Read::notice);
+            let saved = match notes.note_saved {
+                None if job.watch_parent.is_none() && requested_note(&job.text).is_some() => {
+                    Some(save_requested_note(app, job).await.is_ok())
+                }
+                saved => saved,
+            };
+            if let Some(ok) = saved {
+                let receipt = if ok {
+                    "Note saved for your requests in this channel for 30 days."
+                } else {
+                    "I couldn’t save that note."
+                };
+                if requested_note(&job.text).is_some() || learning::promise(&text) {
+                    return Ok(Read::notice(receipt.into()));
+                }
+                return Ok(Read::notice(format!("{text}\n\n{receipt}")));
             }
             if learning::promise(&text) {
                 text = "I didn’t save anything. This applies only to this thread.".into();

@@ -204,7 +204,7 @@ impl Action {
         matches!(self, Self::Plugin(i) if i.writes)
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
-            || matches!(self, Self::Behavior(_) | Self::SaveNote(_))
+            || matches!(self, Self::Behavior(_))
     }
     pub fn valid(&self) -> bool {
         let text = |v: &str, max: usize| {

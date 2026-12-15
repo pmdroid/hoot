@@ -104,7 +104,7 @@ Requested mockups and diagrams are posted as images in the thread without a prev
 
 Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved project, environment and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
 
-Ask Hoot to [remember a note](docs/slack.md#saving-a-note) and confirm the private preview. Saved notes appear in **Memory** alongside the engineering notes Hoot learns in the background.
+Ask Hoot to [remember a note](docs/slack.md#saving-a-note) and Hoot saves it immediately when eligible. Saved notes appear in **Memory** alongside the engineering notes Hoot learns in the background.
 
 ### Operating limits and recovery
 

@@ -421,21 +421,17 @@ async fn rig_saves_real_notes_only_for_the_requester(db: PgPool) -> Result<()> {
         .choices
         .lock()
         .unwrap()
-        .extend([batch(&[("memory_save", json!({}))]), smart_reply("Draft")]);
-    let id = p
-        .ask(
-            1,
-            "U2",
-            "When I want to list email this should always be Gmail",
-        )
-        .await?;
+        .extend([batch(&[("memory_save", json!({}))]), smart_reply("Done.")]);
+    let id = p.ask(1, "U2", "I use Gmail for email").await?;
     let count =
         || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files").fetch_one(&p.app.db);
-    assert_eq!(count().await?, 0);
-    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Save this note"));
-    p.ask(2, "U1", &format!("confirm {id}")).await?;
-    assert_eq!(count().await?, 0);
-    p.ask(3, "U2", &format!("confirm {id}")).await?;
+    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Note saved"));
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT proposal IS NULL FROM queue_runs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&p.app.db)
+            .await?
+    );
     assert_eq!(count().await?, 1);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_operations WHERE consumed")
@@ -459,5 +455,27 @@ async fn rig_saves_real_notes_only_for_the_requester(db: PgPool) -> Result<()> {
         let messages = prompts.last().unwrap()["messages"].to_string();
         assert_eq!(messages.contains("Gmail"), actor == "U2");
     }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn direct_note_fallback_and_privacy_rejection(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.providers.choices.lock().unwrap().extend([
+        smart_reply("I'll always remember that."),
+        batch(&[("memory_save", json!({}))]),
+        smart_reply("I've saved that."),
+    ]);
+    p.ask(1, "U2", "Remember that I use Gmail for email")
+        .await?;
+    p.ask(2, "U2", "Do not save this note").await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM note_files")
+        .fetch_one(&p.app.db)
+        .await?;
+    assert_eq!(count, 1);
+    let posts = p.slack.sent.lock().unwrap();
+    assert!(posts[0].3.contains("Note saved"));
+    assert!(posts[1].3.contains("couldn’t save"));
     Ok(())
 }

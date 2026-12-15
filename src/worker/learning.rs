@@ -4,7 +4,7 @@ mod extract;
 mod facts;
 mod privacy;
 mod requested;
-pub(crate) use requested::{promise, proposed_note, requested_note, save_requested_note};
+pub(crate) use requested::{promise, requested_note, save_requested_note};
 mod thread;
 use super::NoteMaintenance;
 use crate::{
