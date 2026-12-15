@@ -2048,6 +2048,7 @@ mod credentials;
 
 mod failures;
 mod http;
+mod incident;
 mod plugin_tools;
 
 // An operator can follow each request from admission to its terminal state
