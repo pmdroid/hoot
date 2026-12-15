@@ -183,10 +183,14 @@ export interface Call {
   body: Record<string, unknown> | null;
 }
 
-/** One declared HTTP operation: plan a single call, then project its response. */
+/** One declared HTTP operation. Only reads may request additional pages. */
 export interface HttpHandler {
   plan?: (args: Invocation["args"]) => Partial<Omit<Call, "operation">>;
-  project: (data: any, args: Invocation["args"]) => Record<string, unknown>;
+  next?: (
+    pages: readonly any[],
+    args: Invocation["args"],
+  ) => Partial<Omit<Call, "operation">> | null;
+  project: (data: any, args: Invocation["args"], pages: readonly any[]) => Record<string, unknown>;
 }
 
 function call(operation: string, value: unknown): Call {
@@ -209,7 +213,7 @@ function call(operation: string, value: unknown): Call {
 }
 
 /**
- * A plugin whose operations are each one declared HTTP call followed by a
+ * A plugin whose operations use declared HTTP calls followed by a
  * summary. Writes are confirmed and receipted by the host before they run.
  * Handler names must match the operations in the plugin's access declaration.
  */
@@ -223,6 +227,7 @@ export function defineHttpPlugin<Handlers extends Record<string, HttpHandler>>(
       !OPERATION.test(operation) ||
       !plain(handler) ||
       typeof handler.project !== "function" ||
+      (handler.next !== undefined && typeof handler.next !== "function") ||
       (handler.plan !== undefined && typeof handler.plan !== "function")
     )
       throw new Error("Invalid plugin registration");
@@ -233,11 +238,15 @@ export function defineHttpPlugin<Handlers extends Record<string, HttpHandler>>(
     run({ operation, args, results }) {
       if (typeof operation !== "string" || !has(handlers, operation))
         throw new Error("Unknown HTTP operation");
-      if (!plain(args) || !Array.isArray(results) || results.length > 1)
+      if (!plain(args) || !Array.isArray(results) || results.length > 5)
         throw new Error("Invalid HTTP step");
       const handler = handlers[operation];
       if (!results.length) return { call: call(operation, handler.plan ? handler.plan(args) : {}) };
-      const data = handler.project(results[0], args);
+      if (handler.next) {
+        const page = handler.next(results, args);
+        if (page !== null) return { call: call(operation, page) };
+      } else if (results.length !== 1) throw new Error("Unexpected HTTP page");
+      const data = handler.project(results[0], args, results);
       if (!plain(data)) throw new Error("Invalid HTTP result");
       return { done: { data, link: "" } };
     },

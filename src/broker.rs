@@ -112,6 +112,41 @@ impl Registry {
             .context("plugin has no approved access")
     }
 
+    pub fn citation(&self, url: &str) -> Option<String> {
+        let parsed = Url::parse(url).ok()?;
+        if parsed.as_str() != url
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || url.contains(['|', '<', '>', '&'])
+        {
+            return None;
+        }
+        let origin = parsed.origin().ascii_serialization();
+        for declaration in self.declarations.values() {
+            for op in declaration.operations.values() {
+                if op.origin != origin || op.method != "GET" || op.access != Access::Read {
+                    continue;
+                }
+                let mut path = parsed.path().split('/');
+                if op.route.split('/').all(|segment| {
+                    path.next().is_some_and(|actual| {
+                        if segment.starts_with('{') {
+                            !actual.is_empty()
+                        } else {
+                            actual == segment
+                        }
+                    })
+                }) && path.next().is_none()
+                {
+                    return Some(format!("<{url}|{}>", declaration.plugin));
+                }
+            }
+        }
+        None
+    }
+
     pub fn rejected(&self) -> &[(String, String)] {
         &self.rejected
     }
@@ -145,11 +180,43 @@ pub(crate) struct Planned {
     max_bytes: usize,
     timeout: Duration,
     digest: String,
+    params: Value,
     input: Value,
     source: crate::plugins::Bundle,
 }
 
+impl Operation {
+    pub fn supports(&self, resource: &Value) -> bool {
+        let Some(params) = resource.as_object() else {
+            return false;
+        };
+        manifest::placeholders(&self.route).is_ok_and(|names| {
+            names.len() == params.len()
+                && names.iter().all(|name| {
+                    params.get(*name).and_then(scalar).is_some_and(|value| {
+                        value != "." && value != ".." && !value.contains(['/', '\\', '%'])
+                    })
+                })
+        })
+    }
+}
+
 impl Planned {
+    /// Only exact route scopes are supported. A plugin cannot substitute a
+    /// different path segment or silently omit a restricted dimension.
+    pub fn covers(&self, resource: &Value) -> bool {
+        &self.params == resource
+    }
+
+    pub fn source_link(&self) -> String {
+        if self.method != Method::GET {
+            return String::new();
+        }
+        let mut url = self.url.clone();
+        url.set_query(None);
+        url.into()
+    }
+
     pub fn access(&self) -> Access {
         self.access
     }
@@ -175,7 +242,13 @@ impl std::fmt::Display for Uncertain {
 }
 impl std::error::Error for Uncertain {}
 
+#[async_trait::async_trait]
+pub(crate) trait Guard: Send + Sync {
+    async fn check(&self) -> Result<()>;
+}
+
 pub(crate) struct Broker {
+    guard: Option<Box<dyn Guard>>,
     registry: Arc<Registry>,
     store: Arc<dyn Store>,
     http: reqwest::Client,
@@ -185,7 +258,7 @@ pub(crate) struct Broker {
     rewrite: Option<Url>,
 }
 
-fn bundled_source(plugin: &str) -> Option<crate::plugins::Bundle> {
+pub(crate) fn bundled_source(plugin: &str) -> Option<crate::plugins::Bundle> {
     let find = |list: &'static [(&'static str, &'static str)]| {
         list.iter()
             .find(|(id, _)| *id == plugin)
@@ -214,6 +287,7 @@ impl Broker {
 
     pub fn new(registry: Arc<Registry>, store: Arc<dyn Store>, http: reqwest::Client) -> Self {
         Self {
+            guard: None,
             registry,
             store,
             http,
@@ -221,6 +295,18 @@ impl Broker {
             #[cfg(test)]
             rewrite: None,
         }
+    }
+
+    pub fn guarded(mut self, guard: impl Guard + 'static) -> Self {
+        self.guard = Some(Box::new(guard));
+        self
+    }
+
+    async fn check(&self) -> Result<()> {
+        if let Some(guard) = &self.guard {
+            guard.check().await?;
+        }
+        Ok(())
     }
 
     /// Run the plugin's planner and validate the single call it asks for.
@@ -304,6 +390,7 @@ impl Broker {
             max_bytes: op.max_bytes,
             timeout: Duration::from_millis(op.timeout_ms),
             digest,
+            params: Value::Object(params),
             input,
             source,
         })
@@ -314,7 +401,7 @@ impl Broker {
     /// from the verified channel, so a plan can never pick another one.
     pub async fn execute(
         &self,
-        planned: Planned,
+        mut planned: Planned,
         principal: &Principal,
         confirmation: Option<&Confirmation>,
     ) -> Result<Value> {
@@ -332,18 +419,45 @@ impl Broker {
                 "confirmation does not match this write"
             );
         }
-        let headers = credential::headers(self, declaration, connection, planned.access).await?;
-        let response = match planned.access {
-            Access::Read => self.read(&planned, &headers).await?,
-            Access::Write => {
-                let receipt = &confirmation.expect("checked above").receipt;
-                self.write(&planned, connection, receipt, &headers).await?
+        let op = declaration
+            .operations
+            .get(&planned.operation)
+            .context("undeclared operation")?;
+        loop {
+            self.check().await?;
+            let headers =
+                credential::headers(self, declaration, connection, planned.access).await?;
+            let response = match planned.access {
+                Access::Read => self.read(&planned, &headers).await?,
+                Access::Write => {
+                    let receipt = &confirmation.expect("checked above").receipt;
+                    self.write(&planned, connection, receipt, &headers).await?
+                }
+            };
+            self.check().await?;
+            let mut input = planned.input;
+            let pages = input["results"].as_array_mut().context("missing results")?;
+            pages.push(response);
+            let count = pages.len();
+            let step = crate::plugins::run(&planned.source, input.clone()).await?;
+            if step.get("call").is_none() {
+                return finished(step);
             }
-        };
-        let mut input = planned.input;
-        input["results"] = json!([response]);
-        let step = crate::plugins::run(&planned.source, input).await?;
-        finished(step)
+            ensure!(
+                planned.access == Access::Read && count < 5,
+                "unexpected continuation"
+            );
+            let next = self.validate(
+                declaration,
+                &planned.operation,
+                op,
+                step,
+                input,
+                planned.source,
+            )?;
+            ensure!(planned.params == next.params, "page changed resource");
+            planned = next;
+        }
     }
 
     /// Convenience for reads: plan and execute.
@@ -368,6 +482,7 @@ impl Broker {
     ) -> Result<Value> {
         let mut attempt = 1;
         loop {
+            self.check().await?;
             match self.send(planned, headers).await {
                 Ok(value) => return Ok(value),
                 Err(Failure::Temporary(t))
@@ -402,6 +517,7 @@ impl Broker {
                 digest: &planned.digest,
             })
             .await?;
+        self.check().await?;
         let result = self.send(planned, headers).await;
         let outcome = match &result {
             Ok(_) => Outcome::Succeeded,
@@ -641,4 +757,4 @@ pub(crate) fn state_digest(state: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

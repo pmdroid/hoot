@@ -176,7 +176,9 @@ fn parse_channel(channel: &Value, team: &str) -> Option<Channel> {
 }
 
 pub(crate) fn citation(url: &str, source: &Source) -> Option<String> {
-    if let Some(link) = markdown::citation(url) {
+    if let Some(link) =
+        markdown::citation(url).or_else(|| crate::broker::Registry::bundled().citation(url))
+    {
         return Some(link);
     }
     let label = crate::providers::sentry::citation_label(url, source)?;

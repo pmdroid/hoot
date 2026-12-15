@@ -164,7 +164,9 @@ The host dispatches these tools through one path:
 
 Output schemas use strict objects, arrays with `maxItems`, strings, integers, numbers, booleans and nullable values. Legacy names keep working for stored proposals. A proposal made under another manifest revision is refused.
 
-Generic tools cannot reach the network yet: `read` and `request` steps fail closed and links are empty. This transport boundary is deliberate: plugin HTTP, credentials and verified links come from the [PAS-3896](https://linear.app/kyku/issue/PAS-3896) broker, and [PAS-3956](https://linear.app/kyku/issue/PAS-3956) connects this dispatcher to it end to end. The [memo fixture](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/memo/tools.ts) is the reference.
+Use [local handlers](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/memo/tools.ts) for computation or [HTTP handlers](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/http/tools.ts) for brokered calls. An HTTP tool must match its approved operation and access class. The channel grant must supply every required capability and its resource object must equal the planned route parameters exactly. Use an empty object only for routes with no placeholders. Other scope formats and ambiguous connections are unsupported.
+
+For paginated reads, an optional `next(pages, args)` returns another plan for the same operation and route parameters, or `null` to finish. The host accepts up to five pages within the QuickJS input limit. The third argument to `project` contains all pages. Each page and retry requires live access. Successful GET tools can cite the approved URL without query parameters. For writes the host displays the method, URL and body and binds the request digest and grant to the requester’s proposal.
 
 ## Declaring app authentication
 

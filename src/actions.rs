@@ -116,7 +116,7 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
             _ => false,
         };
         if direct {
-            return apply(app, j, &a, &target).await;
+            return apply(app, j, &a, &target, None).await;
         }
     }
     let detail = match &a {
@@ -319,7 +319,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
             mode: "mentions".into(),
         });
         let w = queue::live_workspace(app, j).await?;
-        return apply(app, j, &action, &json!({"revision":w.revision}))
+        return apply(app, j, &action, &json!({"revision":w.revision}), None)
             .await
             .map(Some);
     }
@@ -378,7 +378,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
     tracing::info!(event = "run.confirm", outcome = "confirmed", run_id = %id, "proposal confirmed, applying");
     let a: Action = serde_json::from_value(p["action"].clone())?;
     ensure!(a.preview() && a.valid(), "invalid proposal");
-    apply(app, j, &a, &p["target"]).await.map(Some)
+    apply(app, j, &a, &p["target"], Some(id)).await.map(Some)
 }
 fn action_link(url: &str) -> String {
     if url.is_empty() {
@@ -388,7 +388,13 @@ fn action_link(url: &str) -> String {
     }
 }
 
-async fn apply(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String> {
+async fn apply(
+    app: &App,
+    j: &Job,
+    a: &Action,
+    target: &Value,
+    receipt: Option<Uuid>,
+) -> Result<String> {
     use Action::*;
     match a {
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => {
@@ -441,7 +447,7 @@ async fn apply(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String>
         }
         // A generic plugin write: repeat the preview under the current
         // manifest and scope, refuse if anything changed, then commit once.
-        Plugin(_) => {
+        Plugin(call) => {
             let Ok(fresh) = worker::query(app, j, a, None).await else {
                 return Ok(
                     "Could not verify this proposal under the current access. No change made."
@@ -451,10 +457,19 @@ async fn apply(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String>
             if fresh.data != *target {
                 return Ok("The proposal changed. Request a fresh proposal.".into());
             }
-            Ok(match worker::query(app, j, a, Some(target)).await {
-                Ok(_) => "Change confirmed.".into(),
-                Err(_) => "Could not confirm the outcome. I won’t retry this change.".into(),
-            })
+            Ok(
+                match worker::plugin(
+                    app,
+                    j,
+                    call,
+                    Some((target, receipt.context("missing proposal")?)),
+                )
+                .await
+                {
+                    Ok(_) => "Change confirmed.".into(),
+                    Err(_) => "Could not confirm the outcome. I won’t retry this change.".into(),
+                },
+            )
         }
         _ => {
             let Ok(fresh) = worker::query(app, j, a, None).await else {
