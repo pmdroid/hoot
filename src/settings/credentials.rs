@@ -116,6 +116,18 @@ fn app_config(fields: &Fields) -> anyhow::Result<GithubApp> {
     })
 }
 
+pub(super) async fn github_app(app: &App) -> anyhow::Result<Option<GithubApp>> {
+    if let Some(record) = vault::load(app, "github_app", SHARED).await? {
+        return Ok(Some(app_config(&record.fields)?));
+    }
+    Ok(app.config.github_app.as_ref().map(|cfg| GithubApp {
+        id: cfg.id.clone(),
+        slug: cfg.slug.clone(),
+        owner: cfg.owner.clone(),
+        pem: cfg.pem.clone(),
+    }))
+}
+
 pub(super) async fn forms(app: &App) -> anyhow::Result<Vec<Value>> {
     let stored: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT plugin_id FROM plugin_credentials WHERE team_id=$1 AND connection_id=$2",
@@ -233,6 +245,42 @@ fn preserves_grant(
     existing.is_some_and(|id| field(fields, "client_id").ok() == Some(id))
 }
 
+// For an already bound installation verify that the replacement key can
+// actually see it. Never contact GitHub while holding a database lock.
+async fn verify_rotation(app: &App, revision: i64, fields: &Fields) -> Result<(), ApiError> {
+    let w = workspace(app).await?;
+    if w.revision != revision {
+        return Err(stale());
+    }
+    if w.github_owner.is_empty() {
+        return Ok(());
+    }
+    let grant = stored_bundle(app, "github", None).await?;
+    let binding = Zeroizing::new(grant.open(&app.config, "github", "active")?);
+    if !binding.starts_with("server:") {
+        return Ok(());
+    }
+    let cfg = app_config(fields)?;
+    let prefix = format!("server:{}:{}:", cfg.id, cfg.owner);
+    let installation = binding.strip_prefix(&prefix).ok_or_else(|| {
+        ApiError::bad("Disconnect GitHub before changing the app or installation owner.")
+    })?;
+    let prepared = crate::providers::github::installation::prepare(
+        &*app.providers,
+        &cfg.owner,
+        &cfg.id,
+        &cfg.pem,
+    )
+    .await
+    .map_err(|_| ApiError::bad("The new key could not verify the connected installation."))?;
+    if !prepared.starts_with(&format!("app:{}:{installation}:", cfg.id)) {
+        return Err(ApiError::bad(
+            "The new key belongs to another installation.",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn save(
     State(app): State<App>,
     headers: HeaderMap,
@@ -247,6 +295,9 @@ pub(super) async fn save(
     let fields = validate(form, req.fields).map_err(|_| {
         ApiError::bad("Check all credential fields and the private key format and size.")
     })?;
+    if form.auth.kind == "githubApp" && !fields.is_empty() {
+        verify_rotation(&app, req.revision, &fields).await?;
+    }
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &session).await?;
     let old = vault::load_in(&app, &mut tx, &form.id, SHARED).await?;
