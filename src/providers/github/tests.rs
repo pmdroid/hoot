@@ -39,7 +39,7 @@ async fn fake(method: Method, uri: Uri, headers: HeaderMap) -> Json<Value> {
             json!([{"filename":"src/lib.rs","status":"modified","changes":5,"patch":"omit","raw_url":"omit"}])
         }
         "/repos/acme/hoot/commits/abcdef/check-runs" => {
-            json!({"total_count":1,"check_runs":[{"name":"test","status":"completed","conclusion":"success","output":{"text":"omit"}}]})
+            json!({"total_count":1,"check_runs":[{"id":1,"head_sha":"abcdef0123456789abcdef0123456789abcdef01","name":"test","status":"completed","conclusion":"success","output":{"text":"omit"}}]})
         }
         _ => panic!("unexpected path"),
     })

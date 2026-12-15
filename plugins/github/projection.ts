@@ -1,4 +1,5 @@
 import { defineRestPlugin } from "../../packages/sdk";
+import { coverage, type CoverageReason } from "./coverage";
 
 const REPOSITORIES = 30;
 const SEARCH = 10;
@@ -6,9 +7,24 @@ const LIST = 20;
 const SHOWN = 10;
 const FILES = 20;
 const CHECKS = 20;
+const CHECKS_PAGE = 50;
 const EXCERPT_LINES = 120;
 const EXCERPT_BYTES = 5000;
 const LINE = 500;
+
+export const fullSha = (value: unknown): value is string =>
+  typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+
+export function decimalId(value: unknown): string {
+  if (
+    (Number.isSafeInteger(value) || typeof value === "string") &&
+    /^[1-9]\d{0,19}$/.test(String(value)) &&
+    BigInt(value as number | string) <= 18446744073709551615n
+  ) {
+    return String(value);
+  }
+  throw new Error("Invalid identifier");
+}
 
 /** The first `max` code points of a string, or "" for anything else. */
 function clip(value: unknown, max: number) {
@@ -212,19 +228,120 @@ export const projections = defineRestPlugin("github", {
     }),
   },
   checks: {
-    plan: () => ({ limit: CHECKS }),
-    project: (data) => ({
-      total: int(data?.total_count),
-      checks: rows(data?.check_runs, "checks")
-        .slice(0, CHECKS)
-        .map((row) => ({
+    plan: (args) => ({
+      limit: CHECKS_PAGE,
+      ...(args.page !== undefined ? { page: args.page } : {}),
+      ...(args.filter !== undefined ? { filter: args.filter } : {}),
+    }),
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      const filter = args.filter ?? "latest";
+      if (!Number.isInteger(page) || page < 1 || page > 10) throw new Error("Invalid page");
+      if (filter !== "latest" && filter !== "all") throw new Error("Invalid filter");
+      if (page > 1 && !fullSha(args.git_ref))
+        throw new Error("Page above 1 requires a 40-character SHA");
+      const all = rows(data?.check_runs, "checks");
+      let sha: string | null = fullSha(args.git_ref) ? args.git_ref : null;
+      for (const row of all) {
+        if (!fullSha(row?.head_sha)) throw new Error("Missing check run SHA");
+        if (sha === null) sha = row.head_sha;
+        else if (sha !== row.head_sha) throw new Error("Check run SHA mismatch");
+      }
+      const counts = {
+        success: 0,
+        failure: 0,
+        timed_out: 0,
+        cancelled: 0,
+        skipped: 0,
+        neutral: 0,
+        action_required: 0,
+        stale: 0,
+        pending: 0,
+        other: 0,
+      } as Record<string, number>;
+      const mapped = all.map((row) => {
+        const entry = {
+          id: decimalId(row?.id),
           name: text(row?.name),
+          app: text(row?.app?.slug),
           status: text(row?.status),
           conclusion: text(row?.conclusion),
-        })),
-    }),
+          started: text(row?.started_at),
+          completed: text(row?.completed_at),
+        };
+        const key =
+          entry.status !== "completed"
+            ? "pending"
+            : entry.conclusion && CHECK_CONCLUSIONS.has(entry.conclusion)
+              ? entry.conclusion
+              : "other";
+        counts[key]++;
+        return entry;
+      });
+      const checks = mapped.sort(compareChecks).slice(0, CHECKS);
+      const rawTotal = int(data?.total_count);
+      const total = rawTotal !== null && rawTotal >= 0 ? rawTotal : null;
+      const seen = all.length;
+      const offset = (page - 1) * CHECKS_PAGE;
+      const reason: CoverageReason | null =
+        total === null
+          ? "unknown_total"
+          : offset + seen < total
+            ? "more_pages"
+            : seen - counts.success > CHECKS
+              ? "row_cap"
+              : null;
+      const target = sha ? sha.slice(0, 7) : clip(args.git_ref, 200) || "unknown ref";
+      const scope = `check runs at ${target}, ${filter === "all" ? "all runs" : "latest only"}${page > 1 ? `, page ${page}` : ""}`;
+      return {
+        sha,
+        page,
+        filter,
+        ...coverage({ scope, pages: 1, seen, total, reason }),
+        counts,
+        checks,
+      };
+    },
   },
 });
+
+const CHECK_CONCLUSIONS = new Set([
+  "success",
+  "failure",
+  "timed_out",
+  "cancelled",
+  "skipped",
+  "neutral",
+  "action_required",
+  "stale",
+]);
+type CheckKey = {
+  id: string;
+  status: string | null;
+  conclusion: string | null;
+  started: string | null;
+  completed: string | null;
+};
+const instant = (value: string | null) => {
+  const ms = value ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? ms : -Infinity;
+};
+const rankTime = (a: number, b: number) => (a === b ? 0 : b > a ? 1 : -1);
+const checkTime = (row: CheckKey) => {
+  const done = instant(row.completed);
+  return done !== -Infinity ? done : instant(row.started);
+};
+function compareChecks(a: CheckKey, b: CheckKey) {
+  const aSuccess = a.status === "completed" && a.conclusion === "success" ? 1 : 0;
+  const bSuccess = b.status === "completed" && b.conclusion === "success" ? 1 : 0;
+  if (aSuccess !== bSuccess) return aSuccess - bSuccess;
+  const primary = rankTime(checkTime(a), checkTime(b));
+  if (primary !== 0) return primary;
+  const secondary = rankTime(instant(a.started), instant(b.started));
+  if (secondary !== 0) return secondary;
+  const [aId, bId] = [BigInt(a.id), BigInt(b.id)];
+  return bId > aId ? 1 : bId < aId ? -1 : 0;
+}
 
 export const operations = projections.operations!;
 export function project(operation: string, data: unknown, args: Record<string, any>) {

@@ -31,7 +31,7 @@ test("each operation plans one read with a bounded page size", () => {
     pull: {},
     issue: {},
     files: { limit: 20 },
-    checks: { limit: 20 },
+    checks: { limit: 50 },
   };
   for (const [operation, options] of Object.entries(plans))
     expect(run(operation)).toEqual({ read: { operation, options } });
@@ -103,14 +103,40 @@ test("changed files and checks never include patches or output", () => {
   expect(data.files).toHaveLength(20);
   expect(data.files[1]).toEqual({ path: "src/1.rs", status: "modified", changes: 1 });
   expect(JSON.stringify(data)).not.toContain("omit");
-  const checks = done("checks", {
-    total_count: 1,
-    check_runs: [{ name: "test", status: "completed", conclusion: null, output: { text: "omit" } }],
-  }).data;
-  expect(checks).toEqual({
+  const sha = "2a7ab781b9522664a6bb128f790195b14409b44b";
+  const row = {
+    id: 152773871865,
+    head_sha: sha,
+    name: "test",
+    app: { slug: "github-actions" },
+    status: "completed",
+    conclusion: null,
+    started_at: "2026-12-15T17:59:39Z",
+    completed_at: "2026-12-15T17:59:47Z",
+    output: { text: "omit" },
+  };
+  const checks = done("checks", { total_count: 1, check_runs: [row] }, { git_ref: "main" }).data;
+  expect(checks).toMatchObject({ sha, page: 1, filter: "latest", partial: false });
+  expect(checks.coverage).toEqual({
+    scope: "check runs at 2a7ab78, latest only",
+    pages: 1,
+    seen: 1,
     total: 1,
-    checks: [{ name: "test", status: "completed", conclusion: null }],
+    reason: null,
   });
+  expect(checks.counts).toMatchObject({ success: 0, pending: 0, other: 1 });
+  expect(checks.checks).toEqual([
+    {
+      id: "152773871865",
+      name: "test",
+      app: "github-actions",
+      status: "completed",
+      conclusion: null,
+      started: "2026-12-15T17:59:39Z",
+      completed: "2026-12-15T17:59:47Z",
+    },
+  ]);
+  expect(JSON.stringify(checks)).not.toContain("omit");
   expect(() => done("checks", { check_runs: "omit" })).toThrow();
 });
 

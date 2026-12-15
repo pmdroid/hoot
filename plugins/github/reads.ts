@@ -1,5 +1,5 @@
 import type { Call, Invocation, Step } from "../../packages/sdk";
-import { project } from "./projection";
+import { decimalId, fullSha, project } from "./projection";
 
 const segment = (s: unknown): s is string =>
   typeof s === "string" && /^[a-zA-Z0-9._-]{1,100}$/.test(s) && s !== "." && s !== "..";
@@ -32,12 +32,7 @@ const same = (a: unknown, b: string) =>
 function installation(rows: any, owner: string) {
   requireValue(Array.isArray(rows));
   const id = rows.find((row) => same(row?.account?.login, owner) && row.suspended_at == null)?.id;
-  requireValue(
-    (Number.isSafeInteger(id) || typeof id === "string") &&
-      /^[1-9]\d{0,19}$/.test(String(id)) &&
-      BigInt(id) <= 18446744073709551615n,
-  );
-  return String(id);
+  return decimalId(id);
 }
 
 function excerpt(data: any, args: Invocation["args"]) {
@@ -119,6 +114,13 @@ export function read({ operation: op, args, results, connection }: Invocation): 
   if (op === "contents") requireValue(path(args.path));
   if (ref !== undefined || op === "checks")
     requireValue(typeof ref === "string" && ref.length <= 200 && ref.split("/").every(segment));
+  const checksPage = args.page === undefined ? 1 : args.page;
+  const checksFilter = args.filter === undefined ? "latest" : args.filter;
+  if (op === "checks") {
+    requireValue(Number.isInteger(checksPage) && checksPage >= 1 && checksPage <= 10);
+    requireValue(checksFilter === "latest" || checksFilter === "all");
+    if (checksPage > 1) requireValue(fullSha(ref));
+  }
   if (op === "search")
     requireValue(
       typeof args.query === "string" &&
@@ -170,7 +172,11 @@ export function read({ operation: op, args, results, connection }: Invocation): 
         case "contents":
           return call(op, { ...base, path: args.path }, ref ? { ref } : {});
         case "checks":
-          return call(op, { ...base, ref }, { per_page: 20 });
+          return call(
+            op,
+            { ...base, ref },
+            { per_page: 50, page: checksPage, filter: checksFilter },
+          );
         case "pulls":
         case "issues":
           return call(op, base, { state: args.state ?? "open", sort: "updated", per_page: 20 });

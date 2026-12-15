@@ -38,7 +38,7 @@ items:
   - id: plugin-tests
     kind: command
     gate: beforePR
-    exec: ["bun", "test", "packages/sdk", "plugins/linear", "plugins/host-boundary.test.ts"]
+    exec: ["bun", "test", "packages/sdk", "plugins/github", "plugins/linear", "plugins/host-boundary.test.ts"]
     timeoutSeconds: 120
   - id: test
     kind: command
