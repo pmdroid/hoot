@@ -486,7 +486,8 @@ fn offered(request: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Datadog has migrated metadata. Linear, GitHub and Sentry stay legacy.
+/// Datadog has migrated metadata. GitHub and Sentry stay legacy. Linear has
+/// no legacy Rig definitions, so a manifest without it offers no Linear tools.
 fn mixed() -> Arc<Catalog> {
     let mut m = manifest();
     m["providers"]
@@ -507,9 +508,6 @@ async fn mixed_legacy_and_sdk_runs_offer_each_name_once() {
         "datadog_recent_errors",
         "datadog_monitors",
         "datadog_list_monitors",
-        "linear_search_issues",
-        "linear_comment",
-        "linear_issue",
         "slack_read_channel",
         "artifact_html",
         "config_connections",
@@ -530,9 +528,9 @@ async fn mixed_legacy_and_sdk_runs_offer_each_name_once() {
             .contains("datadog_list_monitors")
     );
     assert!(
-        !unique
-            .iter()
-            .any(|n| n.starts_with("github_") || n.starts_with("sentry_"))
+        !unique.iter().any(|n| n.starts_with("github_")
+            || n.starts_with("sentry_")
+            || n.starts_with("linear_"))
     );
     // Guidance follows the core instructions in the system message, once.
     let system = &requests[0]["messages"][0];
@@ -834,3 +832,5 @@ async fn natural_language_datadog_requests_reach_the_bound_tools() {
         assert_eq!(result.err(), Some(Failure::Revoked));
     }
 }
+
+mod linear;

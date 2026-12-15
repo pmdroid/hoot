@@ -27,7 +27,7 @@ export const LIMITS = Object.freeze({
   tools: 64,
 });
 
-/** Provider ids owned by the host, and host tools whose names a plugin may not take. */
+/** Provider ids owned by the host. */
 export const RESERVED_PROVIDERS: readonly string[] = Object.freeze([
   "artifact",
   "config",
@@ -37,7 +37,15 @@ export const RESERVED_PROVIDERS: readonly string[] = Object.freeze([
   "response",
   "slack",
 ]);
-export const RESERVED_TOOLS: readonly string[] = Object.freeze(["linear_issue", "sentry_issues"]);
+/** Host tools whose names a plugin may not take, and legacy names never reused. */
+export const RESERVED_TOOLS: readonly string[] = Object.freeze(["sentry_issues"]);
+/**
+ * Standalone lookups a provider may declare under their original name, but
+ * only bound to the same planner operation, so the name keeps its meaning.
+ */
+export const STANDALONE_TOOLS: Readonly<Record<string, string>> = Object.freeze({
+  linear_issue: "linear/issue",
+});
 
 /** A host-approved planner. REST plugins list operations automatically. */
 export interface Planner<Operation extends string = string> {
@@ -191,6 +199,11 @@ export function defineTools<const Operation extends string>(
     const advertised = `${id}_${t.name}`;
     if (!ADVERTISED.test(advertised)) fail(`name ${advertised} is too long`);
     if (RESERVED_TOOLS.includes(advertised)) fail(`name ${advertised} is reserved`);
+    const standalone = Object.hasOwn(STANDALONE_TOOLS, advertised)
+      ? STANDALONE_TOOLS[advertised]
+      : undefined;
+    if (standalone !== undefined && standalone !== `${id}/${t.operation}`)
+      fail(`name ${advertised} is reserved for ${standalone}`);
     if (names.has(t.name)) fail(`duplicate tool ${advertised}`);
     names.add(t.name);
     if (!operations.has(t.operation)) fail(`${advertised} binds unknown operation ${t.operation}`);
@@ -198,7 +211,12 @@ export function defineTools<const Operation extends string>(
   if (!plain(legacy)) fail("legacy names");
   const advertisedNames = new Set([...names].map((n) => `${id}_${n}`));
   for (const [old, current] of Object.entries(legacy)) {
-    if (!ADVERTISED.test(old) || RESERVED_TOOLS.includes(old)) fail(`legacy name ${old}`);
+    if (
+      !ADVERTISED.test(old) ||
+      RESERVED_TOOLS.includes(old) ||
+      Object.hasOwn(STANDALONE_TOOLS, old)
+    )
+      fail(`legacy name ${old}`);
     if (advertisedNames.has(old)) fail(`legacy name ${old} is still advertised`);
     if (typeof current !== "string" || !names.has(current))
       fail(`legacy name ${old} maps to unknown tool`);
