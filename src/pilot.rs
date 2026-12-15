@@ -1448,7 +1448,7 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
             json!({
                "type":"interactive","envelope_id":"env","payload":{
                "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":user},
-               "container":{"type":"message","channel_id":"C1","message_ts":message},
+               "container":{"type":"message","channel_id":"C1","is_ephemeral":true,"message_ts":message},
                "actions":[{"type":"button","action_id":format!("hoot_{verb}"),"block_id":format!("proposal:{id}"),"value":id}]
             }})
         };
@@ -1466,6 +1466,7 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
         let mut forged = click("U2", &ts, "confirm");
         forged["payload"]["message"] = json!({"thread_ts":"999.000001"});
         slack::commit(&p.app, &forged).await?;
+        forged["payload"]["container"]["is_ephemeral"] = json!(false);
         forged["payload"]["message"] = json!({"is_ephemeral":true});
         slack::commit(&p.app, &forged).await?;
         slack::commit(&p.app, &click("U1", &ts, "confirm")).await?;
@@ -1498,6 +1499,7 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
         assert_eq!(result["ts"], ts);
         assert_eq!(result["channel"], "C1");
         for edit in updates.iter() {
+            assert_eq!(edit["user"], "U2");
             assert!(
                 edit["blocks"]
                     .as_array()
