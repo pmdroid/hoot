@@ -9,6 +9,7 @@ mod agent;
 mod artifacts;
 pub mod auth;
 pub mod config;
+mod plugins;
 pub mod policy;
 pub mod providers;
 pub mod queue;
