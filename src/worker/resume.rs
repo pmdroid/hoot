@@ -241,13 +241,40 @@ pub(crate) async fn click(app: &App, p: &Value) -> Result<bool> {
     {
         return Ok(true);
     }
-    sqlx::query("UPDATE queue_runs r SET mcp_choice=$1,ready_at=now() FROM channel_workspace w
+    let expired = sqlx::query_scalar::<_,bool>("UPDATE queue_runs r SET
+        mcp_choice=CASE WHEN r.mcp_until>now() THEN $1 ELSE 'cancel' END,ready_at=now() FROM channel_workspace w
         WHERE r.mcp_ticket=$2 AND r.team_id=$3 AND r.generation=$4 AND r.actor=$5 AND r.channel=$6
-        AND r.stage='read' AND r.mcp_choice IS NULL AND r.mcp_until>now() AND ($7::text IS NULL OR r.root=$7)
-        AND w.active AND (w.team_id,w.generation,w.channel,w.scope_revision)=(r.team_id,r.generation,r.channel,r.scope_revision)")
+        AND r.stage='read' AND r.mcp_choice IS NULL AND ($7::text IS NULL OR r.root=$7)
+        AND w.active AND (w.team_id,w.generation,w.channel,w.scope_revision)=(r.team_id,r.generation,r.channel,r.scope_revision) RETURNING r.mcp_until<=now()")
         .bind(choice).bind(ticket).bind(&app.config.team_id).bind(app.config.generation)
         .bind(p["user"]["id"].as_str()).bind(p["container"]["channel_id"].as_str()).bind(p["container"]["thread_ts"].as_str())
-        .execute(&app.db).await?;
+        .fetch_optional(&app.db).await?;
+    if let Some(expired) = expired
+        && let Some(url) = p["response_url"]
+            .as_str()
+            .filter(|s| crate::slack::response_hook(s))
+    {
+        let status = if expired {
+            "Expired"
+        } else if choice == "cancel" {
+            "Cancelled"
+        } else {
+            "Signed in, continuing…"
+        };
+        // Socket Mode must acknowledge within three seconds. The queue has
+        // already accepted the decision. Never store or log the response URL.
+        let slack = app.slack.clone();
+        let hook = Zeroizing::new(url.to_owned());
+        tokio::spawn(async move {
+            if !slack.replace_login(&hook, status).await {
+                tracing::warn!(
+                    event = "plugin.mcp",
+                    reason = "login_update_failed",
+                    "Could not replace private sign-in prompt"
+                );
+            }
+        });
+    }
     Ok(true)
 }
 
@@ -269,6 +296,14 @@ pub(super) async fn continue_run(
         "SELECT mcp_sealed,mcp_choice,mcp_until<=now() FROM queue_runs WHERE id=$1 AND token=$2 AND mcp_ticket=$3")
         .bind(job.id).bind(job.token).bind(ticket).fetch_one(&app.db).await?;
     if expired || sealed.is_none() {
+        // Slack provides no response URL for an untouched ephemeral card.
+        if choice.is_none()
+            && super::authorized(app, job, &[Operation::Deliver])
+                .await
+                .is_ok()
+        {
+            let _ = app.slack.ephemeral(&job.channel,&job.actor,Some(&job.root),"Sign-in request expired. The previous buttons are inactive. Ask again to continue.").await;
+        }
         return Ok(stop(Outcome::Expired));
     }
     if choice.as_deref() == Some("cancel") {
@@ -330,6 +365,7 @@ pub(super) async fn continue_run(
     if winner.rows_affected() != 1 {
         return Ok(stop(Outcome::Cancelled));
     }
+    super::discovery::signed_in(app, job, &call.plugin).await?;
     tracing::info!(event="plugin.mcp",reason="resumed",automatic=choice.is_none(),run_id=%job.id,"MCP authorization resumed");
     if let Some(parent) = job.edit_of {
         let proposal: Option<Value> = sqlx::query_scalar(
@@ -354,7 +390,7 @@ pub(super) async fn continue_run(
         let outcome = RETRY
             .scope(
                 pending,
-                Box::pin(crate::actions::apply(app, job, ticket, &p)),
+                Box::pin(crate::actions::apply(app, job, ticket, &p, deadline)),
             )
             .await
             .unwrap_or(Outcome::Failed);
@@ -368,6 +404,10 @@ pub(super) async fn continue_run(
             "I couldn’t finish the authorized request. Please check the connection.".into(),
         ));
     };
+    // Only the retried HTTP request carries the login ticket.
+    let mut resumed = job.clone();
+    resumed.mcp_ticket = None;
+    let job = &resumed;
     let context = initial(app, job).await?;
     EVIDENCE
         .scope(

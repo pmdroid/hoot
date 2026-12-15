@@ -222,3 +222,9 @@ HOOT_MCP_READS='{"sample":{"endpoint":"https://api.example.com/mcp/sample","sele
 Hoot checks the exact plugin, endpoint and connection against the broker’s own observation of `tools/list`. Use the remote name in `args.name`. Hoot checks the outgoing request again. Text in a prompt or tool description cannot authorize a read.
 
 For a pinned gateway, the `selectors` map replaces automatic pairing and binds a nested dispatcher to its read-only recommendation tool. The latter must return `result.structuredContent` with a string `query_id` and a `tools` array. An item needs `name` or `tool_name` and explicit `read_only: true` or `annotations.readOnlyHint: true`. The call must match both the inner tool and query ID in `arguments`. Without this evidence normal approval rules apply, even to a name like `Gmail.ListEmails`.
+
+### Result length and discovery
+
+When a variable-length output string reaches its declared `maxLength`, Hoot conservatively flags the validated result with `truncated: true`. A string exactly at its limit can be complete. The warning `plugin.output` includes the tool and limit, never its output. If this happens frequently, paginate or project smaller, complete objects. Explicitly report clipping before serializing results. A plugin that clips below the declared limit without a flag cannot be detected reliably.
+
+Hoot caches a bounded summary of MCP listings and recognized structured recommendations for 45 minutes. Put descriptions and parameter names in the standard metadata fields. Never put user data into a schema or description. The cache conveys no authorization.

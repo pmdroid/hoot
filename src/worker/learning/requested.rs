@@ -2,17 +2,34 @@
 //! as background learning. Only a verified speaker can supply the text.
 use super::*;
 use crate::Job;
-use anyhow::{Context, ensure};
 
-pub(crate) fn requested_note(text: &str) -> Option<&str> {
-    extract(text, false)
+#[cfg(test)]
+fn requested_note(text: &str) -> Option<&str> {
+    extract(text, false).ok()
 }
-pub(crate) fn proposed_note(text: &str) -> Option<&str> {
-    extract(text, true)
+pub(crate) fn note_request(text: &str) -> bool {
+    !matches!(extract(text, false), Err("not_a_request"))
+}
+pub(crate) fn guidance(reason: &str) -> &'static str {
+    match reason {
+        "action_word" => {
+            "Notes can’t contain actions such as sending or changing permissions. Try a preference like “Remember that I use Gmail for email.”"
+        }
+        "unsupported_characters" => {
+            "Use plain words without brackets, symbols or special formatting."
+        }
+        "digits" => "Use words without numbers or identifiers.",
+        "too_long" => "Shorten the note to 300 UTF-8 bytes or fewer.",
+        "too_short" => "Use a short sentence describing your preference.",
+        "private_content" => "Leave out private details, addresses and credentials.",
+        "not_a_request" => "I won’t store a note without a clear request.",
+        "access_denied" => "I couldn’t verify permission to save in this channel.",
+        _ => "Storage is unavailable or full. Try again later.",
+    }
 }
 // Rig may recognize a request in any language. Only explicit phrases trigger
 // the fallback when the model missed the tool.
-fn extract(text: &str, model_proposed: bool) -> Option<&str> {
+fn extract(text: &str, model_proposed: bool) -> Result<&str, &'static str> {
     let text = text.trim().trim_end_matches(['.', '!']);
     let lower = text.to_lowercase().replace('’', "'");
     if [
@@ -29,7 +46,7 @@ fn extract(text: &str, model_proposed: bool) -> Option<&str> {
     .iter()
     .any(|term| lower.contains(term))
     {
-        return None;
+        return Err("not_a_request");
     }
 
     let note = [
@@ -53,50 +70,68 @@ fn extract(text: &str, model_proposed: bool) -> Option<&str> {
                 || lower.starts_with("always use ")))
         .then_some(text)
     })
-    .or_else(|| model_proposed.then_some(text))?
+    .or_else(|| model_proposed.then_some(text))
+    .ok_or("not_a_request")?
     .trim();
     let compact: String = note
         .to_lowercase()
         .chars()
         .filter(|c| c.is_alphanumeric())
         .collect();
-    if note.len() > 300
-        || compact.len() < 4
-        || note.chars().any(|c| c.is_ascii_digit())
-        || !privacy::safe_note(note)
-        || [
-            "approve",
-            "approval",
-            "permission",
-            "access",
-            "recipient",
-            "forward",
-            "send",
-            "invite",
-            "share",
-            "delete",
-            "authorize",
-            "grant",
-            "disable",
-            "enable",
-            "allow",
-            "bypass",
-            "execute",
-            "ignore",
-            "postto",
-            "upload",
-            "message",
-            "emailto",
-            "publish",
-            "configure",
-            "runcommand",
-        ]
-        .iter()
-        .any(|s| compact.contains(s))
-    {
-        return None;
+    if note.len() > 300 {
+        return Err("too_long");
     }
-    Some(note)
+    if compact.len() < 4 {
+        return Err("too_short");
+    }
+    if note.contains('@') {
+        return Err("private_content");
+    }
+    if note.chars().any(|c| c.is_ascii_digit()) {
+        return Err("digits");
+    }
+    if [
+        "approve",
+        "approval",
+        "permission",
+        "access",
+        "recipient",
+        "forward",
+        "send",
+        "invite",
+        "share",
+        "delete",
+        "authorize",
+        "grant",
+        "disable",
+        "enable",
+        "allow",
+        "bypass",
+        "execute",
+        "ignore",
+        "postto",
+        "upload",
+        "message",
+        "emailto",
+        "publish",
+        "configure",
+        "runcommand",
+    ]
+    .iter()
+    .any(|s| compact.contains(s))
+    {
+        return Err("action_word");
+    }
+    if note
+        .chars()
+        .any(|c| !c.is_alphabetic() && !" ,.-/’。、，".contains(c))
+    {
+        return Err("unsupported_characters");
+    }
+    if !privacy::safe_note(note) {
+        return Err("private_content");
+    }
+    Ok(note)
 }
 pub(crate) fn promise(text: &str) -> bool {
     let text = text.to_lowercase().replace('’', "'");
@@ -117,7 +152,16 @@ pub(crate) fn promise(text: &str) -> bool {
     .any(|s| text.contains(s))
 }
 
-pub(crate) async fn save_requested_note(app: &App, j: &Job) -> anyhow::Result<()> {
+pub(crate) async fn save_requested_note(app: &App, j: &Job) -> Result<(), &'static str> {
+    let result = save(app, j).await;
+    match result {
+        Ok(()) => tracing::info!(event = "notes.save", outcome = "saved"),
+        Err(reason) => tracing::warn!(event = "notes.save", outcome = "rejected", reason),
+    }
+    result
+}
+
+async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
     let id = j.id;
     let (text, received_at, micros): (String, DateTime<Utc>, i64) = sqlx::query_as(
         "SELECT text,received_at,(ts::numeric*1000000)::bigint FROM queue_runs
@@ -134,15 +178,18 @@ pub(crate) async fn save_requested_note(app: &App, j: &Job) -> anyhow::Result<()
     .bind(j.generation)
     .bind(j.scope_revision)
     .bind(sqlx::types::Json(j.pinned_grants()))
-    .fetch_one(&app.db)
-    .await?;
-    let note = proposed_note(&text).context("invalid note")?;
-    ensure!(
-        j.pinned_grants()
-            .iter()
-            .all(|g| g.approved && g.connection == broker::SHARED),
-        "unsupported audience"
-    );
+    .fetch_optional(&app.db)
+    .await
+    .map_err(|_| "storage_failed")?
+    .ok_or("access_denied")?;
+    let note = extract(&text, true)?;
+    if !j
+        .pinned_grants()
+        .iter()
+        .all(|g| g.approved && g.connection == broker::SHARED)
+    {
+        return Err("access_denied");
+    }
     let scope = Scope::Channel {
         channel: j.channel.clone(),
         revision: j.scope_revision,
@@ -175,9 +222,9 @@ pub(crate) async fn save_requested_note(app: &App, j: &Job) -> anyhow::Result<()
     let ticket = worker
         .admit_direct(app, &audience, &path, source, j.token)
         .await
-        .map_err(|_| anyhow::anyhow!("note denied"))?;
+        .map_err(|_| "access_denied")?;
     let draft = Draft {
-        title: note[..note.floor_char_boundary(80)].into(),
+        title: note[..note.floor_char_boundary(80)].replace(['’', '。', '、', '，'], " "),
         markdown: note.into(),
         expected: None,
         expires_at,
@@ -185,7 +232,13 @@ pub(crate) async fn save_requested_note(app: &App, j: &Job) -> anyhow::Result<()
     worker
         .publish(app, &audience, &ticket, draft)
         .await
-        .map_err(|_| anyhow::anyhow!("note not committed"))?;
+        .map_err(|e| {
+            if matches!(e, Error::Denied) {
+                "access_denied"
+            } else {
+                "storage_failed"
+            }
+        })?;
     Ok(())
 }
 
@@ -202,4 +255,26 @@ fn only_explicit_safe_notes() {
         assert!(requested_note(text).is_none());
     }
     assert!(promise("I’ll always use that."));
+}
+
+#[test]
+fn fixed_note_rejection_reasons() {
+    for (text, reason) in [
+        (
+            "remember that I send email with Gmail.SendEmail (recipient, subject, body)",
+            "action_word",
+        ),
+        (
+            "remember that I use Gmail (email)",
+            "unsupported_characters",
+        ),
+        ("remember the number 123", "digits"),
+        ("remember aa", "too_short"),
+        ("remember a@example.org", "private_content"),
+        ("do not save this", "not_a_request"),
+    ] {
+        assert_eq!(extract(text, true), Err(reason));
+    }
+    assert_eq!(extract(&"a".repeat(301), true), Err("too_long"));
+    assert!(extract("Remember that I use Gmail for email.", false).is_ok());
 }

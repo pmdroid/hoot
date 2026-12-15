@@ -341,6 +341,7 @@ pub trait Slack: Send + Sync {
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
     async fn acknowledge(&self, job: &Job) -> anyhow::Result<()>;
     async fn working(&self, job: &Job, status: &str) -> anyhow::Result<()>;
+    async fn replace_login(&self, hook: &str, status: &str) -> bool;
     async fn update_private(
         &self,
         body: &serde_json::Value,

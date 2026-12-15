@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Trusted {
     endpoint: String,
@@ -29,8 +29,10 @@ pub(crate) fn policy(raw: &str) -> anyhow::Result<Policy> {
     }
     Ok(entries)
 }
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Listing {
+    #[serde(skip)]
+    metadata: Option<Value>,
     endpoint: String,
     connection: String,
     direct: BTreeSet<String>,
@@ -81,7 +83,82 @@ fn arguments(call: &Invocation) -> Value {
         value => value.clone(),
     }
 }
+// Never cache examples, defaults, query IDs, input values or tool content.
+// Keep a bounded flat schema summary for planning, not for validation.
+fn metadata(items: &Value) -> Value {
+    use serde_json::json;
+    let mut tools = vec![];
+    let mut room = 24000usize;
+    for item in items.as_array().into_iter().flatten().take(128) {
+        let Some(name) = item["name"]
+            .as_str()
+            .or_else(|| item["tool_name"].as_str())
+            .filter(|s| tool_name(s))
+        else {
+            continue;
+        };
+        let mut tool = json!({"name":name});
+        if let Some(description) = item["description"].as_str() {
+            tool["description"] = json!(description.chars().take(240).collect::<String>());
+        }
+        let schema = item.get("inputSchema").unwrap_or(&item["input_schema"]);
+        if let Some(fields) = schema["properties"].as_object() {
+            for (key, spec) in fields.iter().filter(|(key, _)| tool_name(key)).take(24) {
+                let kind = spec["type"]
+                    .as_str()
+                    .filter(|s| {
+                        matches!(
+                            *s,
+                            "object" | "array" | "string" | "number" | "boolean" | "integer"
+                        )
+                    })
+                    .unwrap_or("unknown");
+                let required = schema["required"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == key));
+                tool["inputs"][key] = json!({"type":kind,"required":required});
+            }
+        }
+        for key in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            if let Some(flag) = item["annotations"][key].as_bool() {
+                tool["annotations"][key] = json!(flag);
+            }
+        }
+        let size = tool.to_string().len() + 1;
+        if size <= room {
+            room -= size;
+            tools.push(tool);
+        }
+    }
+    Value::Array(tools)
+}
+
 impl Reads {
+    pub(crate) fn take_metadata(&self, plugin: &str) -> Option<Value> {
+        self.0.lock().ok()?.get_mut(plugin)?.metadata.take()
+    }
+
+    // Encrypted with the rest of the suspended run. Never reuse an
+    // observation if a different replica has a different trust policy.
+    pub(crate) fn snapshot(&self, policy: &Policy) -> Option<Value> {
+        let entries = self.0.lock().ok()?;
+        serde_json::to_value((policy, &*entries)).ok()
+    }
+    pub(crate) fn restore(&self, policy: &Policy, snapshot: Value) {
+        if let Value::Array(mut pair) = snapshot
+            && pair.len() == 2
+            && pair[0] == serde_json::json!(policy)
+            && let Ok(entries) = serde_json::from_value(pair.pop().unwrap())
+        {
+            *self.0.lock().unwrap() = entries;
+        }
+    }
+
     pub(crate) fn observe(
         &self,
         policy: &Policy,
@@ -130,6 +207,7 @@ impl Reads {
             entries.insert(
                 plugin.into(),
                 Listing {
+                    metadata: Some(metadata(&result["tools"])),
                     endpoint: url.into(),
                     connection: connection.into(),
                     dispatchers,
@@ -168,6 +246,9 @@ impl Reads {
                 }
                 None => return,
             };
+            if !targets.is_empty() {
+                entry.metadata = Some(metadata(&data["tools"]));
+            }
             for dispatcher in targets {
                 entry
                     .selected
@@ -264,6 +345,19 @@ impl Reads {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn discovery_projection_excludes_provider_content_and_schema_values() {
+        let m = metadata(
+            &json!([{"tool_name":"Mail.Send","description":"Send mail","query_id":"private","content":"private","annotations":{"readOnlyHint":false,"custom":"private"},"inputSchema":{"type":"object","properties":{"recipient":{"type":"string","default":"private","examples":["private"]}},"required":["recipient"]}}]),
+        );
+        assert_eq!(
+            m[0]["inputs"]["recipient"],
+            json!({"type":"string","required":true})
+        );
+        assert_eq!(m[0]["annotations"]["readOnlyHint"], false);
+        assert!(!m.to_string().contains("private"));
+    }
+
     #[test]
     fn default_reads_bind_the_listing_recommendation_and_target() {
         let reads = Reads::default();

@@ -1092,6 +1092,12 @@ async fn approval_and_no_hook_receipt_are_requester_only() -> Result<()> {
     );
     let hook = "https://hooks.slack.com/actions/T1/B1/secret";
     assert!(response_hook(hook));
+    assert!(client.replace_login(hook, "Signed in, continuing…").await);
+    assert!(
+        !client
+            .replace_login("https://example.org/actions/not-slack", "Cancelled")
+            .await
+    );
     assert_eq!(
         client.update_private(&notice, Some(hook), true).await,
         EditDelivery::Applied(TS.into())

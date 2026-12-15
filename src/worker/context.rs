@@ -9,6 +9,7 @@ pub(crate) struct Initial {
     thread: Option<Thread>,
     checkpoint: Option<String>,
     project: Option<Value>,
+    discovery: Option<Value>,
     gap: bool,
     pub(super) missing: bool,
     count: usize,
@@ -24,6 +25,13 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
     }
     let page = queue::history::read(app, job, None, 50, Some(summary::FORMAT)).await?;
     context.project = page.project;
+    context.discovery = match discovery::context(app, job).await {
+        Ok(data) => data,
+        Err(_) => {
+            tracing::warn!(event = "plugin.discovery", reason = "cache_unavailable");
+            None
+        }
+    };
     let mut root = page.root;
     let mut through = 0;
     context.gap = page.gap;
@@ -91,7 +99,8 @@ impl Initial {
     // Attach only after tool schemas and independently scoped Notes are on
     // the wire. The original user message may include explicit lookup data.
     pub(crate) fn attach(&self, job: &Job, body: &mut Value, cap: usize, smart: bool) {
-        if self.project.is_none()
+        if (smart || self.discovery.is_none())
+            && self.project.is_none()
             && self.thread.is_none()
             && self.history.is_empty()
             && self.checkpoint.is_none()
@@ -131,6 +140,14 @@ impl Initial {
             }
             if self.gap || first > 0 || (checkpoint.is_none() && self.checkpoint.is_some()) {
                 input["missing_history"] = json!(true);
+            }
+            if !smart && let Some(discovery) = &self.discovery {
+                input["untrusted_discovery"] = discovery.clone();
+                let enriched = json!(input.to_string());
+                if enriched.to_string().len() <= room {
+                    return enriched;
+                }
+                input.as_object_mut().unwrap().remove("untrusted_discovery");
             }
             json!(input.to_string())
         };

@@ -96,6 +96,30 @@ async fn check_installations(
     Ok(())
 }
 
+async fn reserve(
+    db: &mut PgConnection,
+    app: &App,
+    key: &[u8],
+    operation: &[u8],
+    source: &Source,
+) -> Result<()> {
+    let deadline = source
+        .expires_at
+        .min(source.verified_at + Duration::hours(24));
+    let restrictions = crypto::tag(&app.config, ("restrictions", source))?;
+    let inserted = sqlx::query(
+            "INSERT INTO note_operations(scope,operation,expires_at,restrictions)
+            SELECT scope,$2,$3,$5 FROM note_scopes WHERE scope=$1 AND purged_at<$4 AND $3>clock_timestamp()
+            ON CONFLICT(scope,operation) DO UPDATE SET consumed=false
+            WHERE NOT note_operations.consumed AND note_operations.restrictions=excluded.restrictions",
+        )
+            .bind(key).bind(operation).bind(deadline).bind(source.verified_at).bind(restrictions).execute(db).await?;
+    if inserted.rows_affected() != 1 {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 impl NoteMaintenance {
     pub(crate) async fn admit(
         &self,
@@ -117,20 +141,7 @@ impl NoteMaintenance {
         if !audience.permits(app, &w, std::slice::from_ref(&source), now) {
             return Err(Error::Denied);
         }
-        let deadline = source
-            .expires_at
-            .min(source.verified_at + Duration::hours(24));
-        let restrictions = crypto::tag(&app.config, ("restrictions", &source))?;
-        let inserted = sqlx::query(
-            "INSERT INTO note_operations(scope,operation,expires_at,restrictions)
-            SELECT scope,$2,$3,$5 FROM note_scopes WHERE scope=$1 AND purged_at<$4 AND $3>clock_timestamp()
-            ON CONFLICT(scope,operation) DO UPDATE SET consumed=false
-            WHERE NOT note_operations.consumed AND note_operations.restrictions=excluded.restrictions",
-        )
-            .bind(&key).bind(&operation).bind(deadline).bind(source.verified_at).bind(restrictions).execute(&mut *tx).await?;
-        if inserted.rows_affected() != 1 {
-            return Err(Error::Conflict);
-        }
+        reserve(&mut tx, app, &key, &operation, &source).await?;
         tx.commit().await?;
         Ok(Ticket {
             key,
@@ -219,9 +230,18 @@ impl NoteMaintenance {
         source: Source,
         token: Uuid,
     ) -> Result<Ticket> {
-        let mut ticket = self.admit(app, audience, path, source).await?;
-        ticket.direct = Some(token);
-        Ok(ticket)
+        // Direct saves reserve and consume in the publication transaction.
+        // Validation failure or a lost lease rolls the reservation back too.
+        let key = audience.scope.key(&app.config)?;
+        let operation = crypto::tag(&app.config, ("operation", &key, source.run, path))?;
+        Ok(Ticket {
+            key,
+            operation,
+            path: path.into(),
+            source,
+            lease: None,
+            direct: Some(token),
+        })
     }
 
     pub(crate) async fn admit_claim(
@@ -278,6 +298,9 @@ impl NoteMaintenance {
                     )?
             {
                 return Err(Error::Denied);
+            }
+            if item.direct.is_some() {
+                reserve(&mut tx, app, &key, &item.operation, &item.source).await?;
             }
             result = Some(write(app, audience, &mut tx, &w, item, draft).await?);
         }

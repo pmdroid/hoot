@@ -527,6 +527,25 @@ impl Client {
         API
     }
 
+    async fn replace_ephemeral(
+        &self,
+        url: &str,
+        body: &Value,
+    ) -> reqwest::Result<reqwest::Response> {
+        #[cfg(test)]
+        let url = self
+            .test_api
+            .as_ref()
+            .map_or_else(|| url.to_owned(), |api| format!("{api}/actions/replace"));
+        let replacement = json!({"replace_original":true,"response_type":"ephemeral","text":body["text"],"blocks":body["blocks"],"unfurl_links":false,"unfurl_media":false});
+        self.http
+            .post(url)
+            .json(&replacement)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+    }
+
     fn api_post(&self, method: &str) -> RequestBuilder {
         self.http
             .post(format!("{}/{method}", self.api()))
@@ -898,6 +917,10 @@ impl Slack for Client {
         Ok(())
     }
 
+    async fn replace_login(&self, hook: &str, status: &str) -> bool {
+        response_hook(hook) && self.replace_ephemeral(hook, &json!({"text":status,"blocks":[{"type":"section","text":{"type":"plain_text","text":status}}]})).await.is_ok_and(|r|r.status().is_success())
+    }
+
     async fn update_private(
         &self,
         body: &Value,
@@ -912,19 +935,7 @@ impl Slack for Client {
         // URL is a short-lived credential, so send only the replacement and
         // never attach our bot token.
         if let Some(url) = hook.filter(|s| response_hook(s)) {
-            #[cfg(test)]
-            let url = self
-                .test_api
-                .as_ref()
-                .map_or_else(|| url.to_owned(), |api| format!("{api}/actions/replace"));
-            let replacement = json!({"replace_original":true,"response_type":"ephemeral","text":body["text"],"blocks":body["blocks"],"unfurl_links":false,"unfurl_media":false});
-            let result = self
-                .http
-                .post(url)
-                .json(&replacement)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await;
+            let result = self.replace_ephemeral(url, body).await;
             match result {
                 Ok(r) if r.status().is_success() => return Applied(ts.into()),
                 Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => return RetryAfter(5),

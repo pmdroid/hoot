@@ -59,10 +59,15 @@ pub(crate) async fn local(
             let prior = notes.lock().unwrap().note_saved;
             let saved = match prior {
                 Some(ok) => ok,
-                None => worker::save_requested_note(app, j).await.is_ok(),
+                None => worker::save_requested_note(app, j).await,
             };
             notes.lock().unwrap().note_saved = Some(saved);
-            json!({"saved":saved,"scope":"requester in this channel","days":30})
+            match saved {
+                Ok(()) => json!({"saved":true,"scope":"requester in this channel","days":30}),
+                Err(reason) => {
+                    json!({"saved":false,"reason":reason,"guidance":worker::note_guidance(reason)})
+                }
+            }
         }
         Project(p) => queue::history::project::inspect(app, j, p)
             .await
@@ -478,15 +483,14 @@ pub(crate) async fn decide(
     }))
 }
 
-pub(crate) async fn apply(app: &App, j: &Job, id: Uuid, p: &Value) -> Result<Outcome> {
-    apply_inner(
-        app,
-        j,
-        id,
-        p,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-    )
-    .await
+pub(crate) async fn apply(
+    app: &App,
+    j: &Job,
+    ticket: Uuid,
+    p: &Value,
+    deadline: tokio::time::Instant,
+) -> Result<Outcome> {
+    apply_inner(app, j, ticket, p, deadline).await
 }
 
 async fn continue_after(
@@ -497,20 +501,49 @@ async fn continue_after(
     data: Option<Value>,
     deadline: tokio::time::Instant,
 ) {
-    if p["rig_run"].is_string() {
-        let outcome = tokio::time::timeout_at(
-            deadline - std::time::Duration::from_secs(3),
-            Box::pin(crate::agent::pause::resume(app, j, id, p, data)),
-        )
-        .await;
-        tracing::info!(
-            event = "agent.resume",
-            outcome = if matches!(outcome, Ok(Ok(()))) {
-                "resumed"
-            } else {
-                "unavailable"
-            }
+    if !p["action"]["Plugin"].is_object() || p["ephemeral"] != true {
+        return;
+    }
+    let mut original = String::new();
+    let approved = data.is_some();
+    let cutoff = deadline - std::time::Duration::from_secs(3);
+    let outcome = tokio::time::timeout_at(
+        cutoff,
+        Box::pin(crate::agent::pause::resume(
+            app,
+            j,
+            id,
+            p,
+            data,
+            &mut original,
+            cutoff,
+        )),
+    )
+    .await;
+    let reason = match outcome {
+        Ok(Ok(())) => {
+            tracing::info!(event = "agent.resume", outcome = "resumed");
+            return;
+        }
+        Err(_) => "timeout",
+        Ok(Err(_)) => "continuation_failed",
+    };
+    tracing::warn!(event = "agent.resume", outcome = "unavailable", reason);
+    if approved {
+        let mut notice = String::from(
+            "I couldn’t continue after your approval. Check what already ran before asking again to finish.",
         );
+        if !original.trim().is_empty() {
+            notice.push_str("\nOriginal request\n");
+            notice.extend(original.chars().take(500));
+        }
+        // Reuse the encrypted private receipt and its delivery-time checks.
+        if crate::agent::pause::store_reply(app, j, &notice)
+            .await
+            .is_err()
+        {
+            tracing::warn!(event = "agent.resume", outcome = "notice_failed");
+        }
     }
 }
 
@@ -569,7 +602,17 @@ async fn apply_inner(
             Outcome::Unknown
         });
     };
-    continue_after(app, j, id, p, Some(row.data.clone()), deadline).await;
+    // The login ticket identifies only the write receipt. The original
+    // proposal ID authenticates the encrypted Rig checkpoint.
+    continue_after(
+        app,
+        j,
+        j.edit_of.unwrap_or(id),
+        p,
+        Some(row.data.clone()),
+        deadline,
+    )
+    .await;
     let label = if app.tools.workflow(call).is_some() {
         presentation(call, target, None)
             .await

@@ -232,6 +232,14 @@ impl Slack for FakeSlack {
         ensure!(!self.reject_status.load(Ordering::Relaxed), "unsupported");
         Ok(())
     }
+    async fn replace_login(&self, hook: &str, status: &str) -> bool {
+        assert!(crate::slack::response_hook(hook));
+        self.updates
+            .lock()
+            .unwrap()
+            .push(json!({"text":status,"blocks":[]}));
+        true
+    }
     async fn update_private(
         &self,
         body: &Value,

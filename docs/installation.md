@@ -40,7 +40,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     queue_threads, queue_inbox, queue_runs, thread_turns, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, plugin_oauth_state, plugin_oauth_clients, plugin_grants, plugin_write_receipts,
-    note_scopes, note_files, note_operations, channel_action_policy, channel_action_runs TO hoot_app;
+    note_scopes, note_files, note_operations, channel_action_policy, channel_action_runs, mcp_context TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT SELECT,INSERT,UPDATE,DELETE ON plugin_workers TO hoot_app;
 GRANT SELECT,INSERT ON plugin_provenance,plugin_notices TO hoot_app;
@@ -644,3 +644,19 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON channel_action_policy, channel_action_ru
 ```
 
 Explicitly saved notes use the existing encrypted Notes tables and grants. They follow the 30-day Notes lifetime. Drain pending actions before rolling back migration 0039.
+
+### MCP discovery and thread routes (0040)
+
+Apply migration 0040 before starting the updated workers. Grant the runtime role access to the new table as the migration owner.
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON mcp_context TO hoot_app;
+```
+
+Hoot keeps encrypted discovery metadata for up to 45 minutes. The cache is shared by workers for the same workspace, channel, grants, connection and installed revision. A gateway sign-in invalidates older discovery for that plugin. The host stores only tool names, short descriptions, input field names, types, required flags and standard boolean annotations. It excludes result content, input values, examples, defaults and selection IDs.
+
+The separate encrypted route for a completed call contains only the dispatcher and remote tool names. Hoot loads up to six recent routes from that thread. Private receipts stay scoped to the requester. Expired or forgotten runs cannot supply context. Cached data helps the model select a route. A new run still needs fresh evidence for read-only passthrough and may need a new selection ID.
+
+Drain updated workers before applying `migrations/rollback/0040_mcp_discovery.sql`. Rolling back removes cached metadata and route history.
+
+For diagnostics, `plugin.discovery` reports failures to read or save metadata. `plugin.output` with `reason="max_length_reached"` indicates a possible clipped projection. `notes.save` reports a saved note or a fixed rejection reason without note content.

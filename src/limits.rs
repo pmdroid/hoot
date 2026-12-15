@@ -41,6 +41,19 @@ impl Default for Policy {
 }
 
 impl Policy {
+    // Expand only the effort profile. The original ledger and global
+    // call, time, token and spend ceilings still apply across every pause.
+    pub(crate) fn resume(self, limits: &mut Limits, spare: &mut Duration) {
+        let extra = (*spare).min(Duration::from_secs(30));
+        *spare -= extra;
+        limits.duration = (limits.duration + extra).min(self.longest());
+        let add = self.calls.saturating_sub(limits.calls).min(3);
+        limits.calls += add;
+        limits.attempts += add;
+        limits.local += self.local.saturating_sub(limits.local).min(add);
+        limits.reads += self.reads.saturating_sub(limits.reads).min(add);
+    }
+
     pub(crate) fn longest(&self) -> Duration {
         Duration::from_secs(self.seconds as u64)
     }
@@ -90,7 +103,7 @@ impl Policy {
             message_bytes: setting("HOOT_SLACK_MESSAGE_BYTES", 6000, 1, 40000)?,
             calls,
             reads: setting("HOOT_MAX_PROVIDER_READS", calls, 1, calls)?,
-            local: setting("HOOT_MAX_LOCAL_CALLS", calls.min(8), 1, calls)?,
+            local: setting("HOOT_MAX_LOCAL_CALLS", calls.min(20), 1, calls)?,
             seconds: setting("HOOT_RUN_DEADLINE_SECS", 480, 20, 480)?,
             bytes: setting("HOOT_MAX_REQUEST_BYTES", 524288, 8192, 524288)?,
             context: setting("HOOT_CONTEXT_TOKENS", 1048576, 4096, 1048576)?,
@@ -148,6 +161,23 @@ mod tests {
             Policy::default().resolve(&text).micros
         );
     }
+    #[test]
+    fn resumes_can_spend_only_the_unused_profile_headroom() {
+        let policy = Policy::default();
+        let mut l = policy.resolve("quick");
+        let mut spare = policy.longest() - l.duration;
+        let mut total = l.duration;
+        let original = l;
+        for _ in 0..30 {
+            l.duration = Duration::ZERO;
+            policy.resume(&mut l, &mut spare);
+            total += l.duration;
+        }
+        assert_eq!(total, policy.longest());
+        assert_eq!((l.calls, l.local, l.attempts), (50, 20, 51));
+        assert_eq!((l.tokens, l.micros), (original.tokens, original.micros));
+    }
+
     #[test]
     fn intent_and_startup_validation() {
         let raised = Policy::load(|k| match k {

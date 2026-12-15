@@ -21,8 +21,12 @@ pub(crate) struct Saved {
     completed: Vec<crate::tools::Invocation>,
     pub(super) declined: bool,
     budget: Value,
+    #[serde(default)]
+    reads: Value,
     discovery: Value,
     limits: Limits,
+    #[serde(default)]
+    spare_time: std::time::Duration,
     question: String,
     model: String,
     links: std::collections::BTreeMap<String, String>,
@@ -44,10 +48,13 @@ impl Saved {
         budget: &mut openrouter::Budget,
         notes: &Shared,
         offer: &Offer,
+        policy: &crate::broker::mcp::reads::Policy,
     ) -> Option<AgentRun> {
         budget.restore(self.budget)?;
         offer.restore_discovery(self.discovery)?;
         let mut notes = notes.lock().ok()?;
+        notes.reads.restore(policy, self.reads);
+        notes.spare_time = Some(self.spare_time);
         notes.links = self.links;
         notes.completed = self.completed;
         Some(self.run)
@@ -159,8 +166,15 @@ pub(super) fn seal(
         completed: notes.completed.clone(),
         declined: false,
         budget: budget.snapshot()?,
+        reads: notes.reads.snapshot(&app.config.mcp_reads)?,
         discovery: offer.discovery_state()?,
         limits,
+        spare_time: notes.spare_time.unwrap_or_else(|| {
+            app.config
+                .limits
+                .longest()
+                .saturating_sub(input.limits.duration)
+        }),
         model: j.model.clone(),
         question: input.question.into(),
         links: notes.links.clone(),
@@ -179,11 +193,11 @@ pub(crate) async fn resume(
     id: uuid::Uuid,
     p: &Value,
     data: Option<Value>,
+    original: &mut String,
+    outer: Instant,
 ) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
-    let Some(encoded) = p["rig_run"].as_str() else {
-        return Ok(());
-    };
+    let encoded = p["rig_run"].as_str().context("missing checkpoint")?;
     ensure!(p["ephemeral"] == true, "private receipt required");
     let bytes = zeroize::Zeroizing::new(crate::visuals::open(
         &app.config,
@@ -193,17 +207,19 @@ pub(crate) async fn resume(
         &STANDARD.decode(encoded)?,
     )?);
     let mut saved: Saved = serde_json::from_slice(&bytes)?;
+    original.clone_from(&saved.question);
     ensure!(
         saved.model == j.model && p["action"]["Plugin"]["tool"].is_string(),
         "model or proposal changed"
     );
+
     let name = p["action"]["Plugin"]["tool"].as_str().unwrap();
     saved.declined = data.is_none();
     saved
         .completed
         .push(serde_json::from_value(p["action"]["Plugin"].clone())?);
     let result = match data {
-        Some(value) => json!({"status":"executed","result":value,"note":"Executed after approval. Use this data. Do not repeat this action."}),
+        Some(value) => json!({"status":"executed","truncated":value["truncated"]==true,"result":value,"note":"Executed after approval. Use this data. Do not repeat this action."}),
         None => json!({"status":"declined","note":"Declined by requester. Do not retry or propose this change again."}),
     }.to_string();
     answer(&mut saved.run, name, result.clone()).context("tool mismatch")?;
@@ -229,9 +245,13 @@ pub(crate) async fn resume(
     let mut job = j.clone();
     job.text = question.clone();
     job.edit_of = Some(id);
+    job.mcp_ticket = None;
     *job.recalled.lock().unwrap() = saved.pins.clone();
+    app.config
+        .limits
+        .resume(&mut saved.limits, &mut saved.spare_time);
     let limits = saved.limits;
-    let deadline = Instant::now() + limits.duration;
+    let deadline = (Instant::now() + limits.duration).min(outer);
     let key = Arc::new(crate::settings::run_secret(app, "openrouter", j.scope_revision).await?);
     let scope = Arc::new((app.clone(), job.clone()));
     let send = scope.clone();
@@ -282,9 +302,15 @@ pub(crate) async fn resume(
             j.pinned_grants(),
         )?
     };
+    ensure!(!text.trim().is_empty(), "empty continuation");
+    store_reply(app, j, &text).await
+}
+
+pub(crate) async fn store_reply(app: &App, j: &Job, text: &str) -> anyhow::Result<()> {
     let sealed = crate::visuals::seal(&app.config, j.id, "approved_reply", text.as_bytes())?;
-    let pins = job.recalled.lock().unwrap().clone();
-    sqlx::query("UPDATE queue_runs SET continuation_reply=$3,recalled=$4 WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
+    let pins = j.recalled.lock().unwrap().clone();
+    let result = sqlx::query("UPDATE queue_runs SET continuation_reply=$3,recalled=$4 WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
       .bind(j.id).bind(j.token).bind(sealed).bind(sqlx::types::Json(pins)).execute(&app.db).await?;
+    anyhow::ensure!(result.rows_affected() == 1, "continuation lease lost");
     Ok(())
 }

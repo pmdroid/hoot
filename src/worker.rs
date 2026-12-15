@@ -1,5 +1,6 @@
 //! A claimed job is a snapshot, never an authorization grant. Recheck the live
 //! audience and scope at provider and delivery boundaries without holding locks.
+mod discovery;
 mod http;
 pub(crate) mod resume;
 use anyhow::{Context as _, Result, ensure};
@@ -15,7 +16,7 @@ use crate::{
 };
 
 mod learning;
-pub(crate) use learning::{requested_note, save_requested_note};
+pub(crate) use learning::{guidance as note_guidance, save_requested_note};
 mod summary;
 #[cfg(test)]
 pub(crate) use learning::learn_one;
@@ -123,9 +124,14 @@ pub(crate) async fn observed_plugin(
     if app.tools.registry.get(&call.plugin).is_ok() {
         Box::pin(http::run(app, job, &live, call, commit, reads)).await
     } else {
-        app.tools
+        let mut result = app
+            .tools
             .execute(call, &live, commit.map(|(target, _)| target))
-            .await
+            .await?;
+        if !call.writes || commit.is_some() {
+            app.tools.flag_output_limit(call, &live, &mut result.data);
+        }
+        Ok(result)
     }
 }
 
@@ -430,18 +436,25 @@ async fn investigate_with_context(
                 return Ok(explain(job, Gap::Incomplete, None));
             };
             let saved = match notes.note_saved {
-                None if job.watch_parent.is_none() && requested_note(&job.text).is_some() => {
-                    Some(save_requested_note(app, job).await.is_ok())
+                None if job.watch_parent.is_none() && learning::note_request(&job.text) => {
+                    Some(save_requested_note(app, job).await)
                 }
                 saved => saved,
             };
-            if let Some(ok) = saved {
-                let receipt = if ok {
-                    "Note saved for your requests in this channel for 30 days."
-                } else {
-                    "I couldn’t save that note."
-                };
-                if requested_note(&job.text).is_some() || learning::promise(&text) {
+            if let Some(result) = saved {
+                if let Err(reason) = result {
+                    let advice = learning::guidance(reason);
+                    if notes.note_saved.is_some()
+                        && !learning::promise(&text)
+                        && text.to_lowercase().contains("try")
+                        && text.to_lowercase().contains("save")
+                    {
+                        return Ok(Read::notice(text));
+                    }
+                    return Ok(Read::notice(format!("I couldn’t save that note. {advice}")));
+                }
+                let receipt = "Note saved for your requests in this channel for 30 days.";
+                if learning::note_request(&job.text) || learning::promise(&text) {
                     return Ok(Read::notice(receipt.into()));
                 }
                 return Ok(Read::notice(format!("{text}\n\n{receipt}")));
@@ -630,7 +643,7 @@ async fn read_with_limits(
         && !crate::actions::stop_reading(&job.text)
         && let Some(workspace) =
             Some(queue::live_workspace(app, job).await?).filter(|w| w.reply_mode == "smart")
-        && !(follow_up(job) && initial.active() && requested_note(&job.text).is_some())
+        && !(follow_up(job) && initial.active() && learning::note_request(&job.text))
         && !addressed(app, job, &initial).await?
     {
         let started = std::time::Instant::now();

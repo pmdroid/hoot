@@ -183,7 +183,11 @@ In an active channel's settings, open **Review write approvals**. Select individ
 
 Exceptions apply only to existing plugin write grants. Channel access changes and installed plugin revision changes require a fresh review. Hoot still checks authorization, ownership of each private approval and the action target. Watches and Hoot's own administrative controls retain their separate checks.
 
-Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The follow-up stays private. If the checkpoint exceeds 2 MiB, the model changes, or the remaining budget runs out, the action receipt can still appear without a model follow-up.
+Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The follow-up stays private. If the model cannot continue after approval, Hoot adds a private notice to the receipt. Check which steps completed before repeating the request.
+
+For a gateway login, **I’ve signed in** and **Cancel** replace the private prompt with a short status when Slack supplies a response URL. Untouched ephemeral messages have no edit URL. Hoot deactivates expired controls and sends a private expiry notice.
+
+If a note is rejected, Hoot explains the restriction. Describe your preference in plain words. For example, “Remember that I use Gmail for email” can be saved. Instructions to send messages or change permissions cannot be saved.
 
 ## Saving a note
 

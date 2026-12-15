@@ -485,6 +485,30 @@ async fn direct_note_fallback_and_privacy_rejection(db: PgPool) -> Result<()> {
     p.ask(1, "U2", "Remember that I use Gmail for email")
         .await?;
     p.ask(2, "U2", "Do not save this note").await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("memory_save", json!({}))]),
+        smart_reply("I couldn’t save that note."),
+    ]);
+    p.ask(
+        3,
+        "U2",
+        "remember that I send email with Gmail.SendEmail (recipient, subject, body)",
+    )
+    .await?;
+    let prompt = p.providers.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        prompt["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m.to_string().contains("action_word"))
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_operations WHERE NOT consumed")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM note_files")
         .fetch_one(&p.app.db)
         .await?;
@@ -492,5 +516,29 @@ async fn direct_note_fallback_and_privacy_rejection(db: PgPool) -> Result<()> {
     let posts = p.slack.sent.lock().unwrap();
     assert!(posts[0].3.contains("Note saved"));
     assert!(posts[1].3.contains("couldn’t save"));
+    assert!(posts[2].3.contains("I use Gmail for email"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn broken_checkpoint_reports_the_gap_privately(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let id = proposal(&p, 1).await?;
+    sqlx::query("UPDATE queue_runs SET proposal=jsonb_set(proposal,'{rig_run}',to_jsonb('invalid'::text)) WHERE id=$1").bind(id).execute(&p.app.db).await?;
+    let j = approve(&p, 2, id).await?;
+    worker::process(&p.app, &j).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(writes(&p), 1);
+    let edits = p.slack.updates.lock().unwrap();
+    let last = edits.last().unwrap();
+    assert_eq!(last["user"], "U2");
+    assert!(
+        last["blocks"]
+            .to_string()
+            .contains("continue after your approval")
+    );
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     Ok(())
 }
