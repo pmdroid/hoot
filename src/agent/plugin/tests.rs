@@ -479,19 +479,36 @@ async fn exchange(
     model_tools: bool,
     replies: Vec<Value>,
 ) -> (Vec<Value>, Result<Answer, Failure>) {
+    exchange_in(
+        workspace(),
+        "Investigate timeouts",
+        tools,
+        model_tools,
+        replies,
+    )
+    .await
+}
+
+async fn exchange_in(
+    live: Workspace,
+    question: &str,
+    tools: Arc<Catalog>,
+    model_tools: bool,
+    replies: Vec<Value>,
+) -> (Vec<Value>, Result<Answer, Failure>) {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     let input = Input {
         model: "google/flash",
         tools: model_tools,
-        question: "Investigate timeouts",
+        question,
         history: &[],
         explicit: None,
     };
     let result = crate::agent::execute(
         input,
         Some(scope(tools)),
-        Some(workspace()),
+        Some(live),
         move |request| {
             let mut seen = seen.lock().unwrap();
             let data = replies[seen.len()].clone();
@@ -516,8 +533,9 @@ fn offered(request: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Datadog has migrated metadata. GitHub and Sentry stay legacy. Linear has
-/// no legacy Rig definitions, so a manifest without it offers no Linear tools.
+/// Datadog has migrated metadata. Sentry stays legacy. GitHub is not
+/// connected. Linear has no legacy Rig definitions, so a manifest without it
+/// offers no Linear tools.
 fn mixed() -> Arc<Catalog> {
     let mut m = manifest();
     m["providers"]
@@ -864,3 +882,5 @@ async fn natural_language_datadog_requests_reach_the_bound_tools() {
 }
 
 mod linear;
+
+mod github;

@@ -400,8 +400,8 @@ fn shrink_drops_hypermedia_and_patches() {
 
 #[test]
 fn github_handler_ids_stay_stable() {
-    // PAS-3893 binds the public tool names to these IDs. Renaming one breaks
-    // that mapping, so change it only together with the tool definitions.
+    // plugins/github/tools.ts binds the public tool names to these IDs.
+    // Renaming one breaks that mapping, so change both together.
     let ids: Vec<_> = SPECS.iter().map(|s| s.operation).collect();
     assert_eq!(
         ids,
@@ -417,4 +417,87 @@ fn github_handler_ids_stay_stable() {
             "checks"
         ]
     );
+}
+
+/// Every call rechecks installation membership with fresh credentials. Neither
+/// an earlier call nor another replica's result authorizes the next one, so a
+/// job resumed on a second server sees access revoked in between.
+#[tokio::test]
+async fn access_revoked_between_calls_is_rechecked_in_both_modes() -> Result<()> {
+    use rsa::{
+        RsaPrivateKey,
+        pkcs1::{EncodeRsaPrivateKey, LineEnding},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let _guard = crate::providers::apps::LOG_TEST.lock().await;
+    let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?.to_pkcs1_pem(LineEnding::LF)?;
+    let revoked = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (state, count) = (revoked.clone(), reads.clone());
+    let handler = move |method: Method, uri: Uri| {
+        let (revoked, reads) = (state.load(Ordering::SeqCst), count.clone());
+        async move {
+            let repos = if revoked {
+                json!({"repositories":[{"name":"other","owner":{"login":"acme"}}]})
+            } else {
+                json!({"repositories":[{"name":"hoot","owner":{"login":"acme"}}]})
+            };
+            Json(match (method, uri.path()) {
+                (Method::GET, "/user/installations") => {
+                    json!({"installations":[{"id":7,"account":{"login":"acme"}}]})
+                }
+                (Method::GET, "/app/installations") => json!([{"id":7,"account":{"login":"acme"}}]),
+                (Method::POST, "/app/installations/7/access_tokens") => {
+                    json!({"token":"installation-test"})
+                }
+                (
+                    Method::GET,
+                    "/user/installations/7/repositories" | "/installation/repositories",
+                ) => repos,
+                (Method::GET, "/repos/acme/hoot/issues/7") => {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    json!({"number":7,"title":"Bug","body":"Steps"})
+                }
+                _ => panic!("unexpected GitHub request"),
+            })
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
+    client.github_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(handler))
+            .await
+            .unwrap()
+    });
+    let issue = Action::GhIssue(GhNumber {
+        repo: "hoot".into(),
+        number: 7,
+    });
+    let app = installation::prepare(&client, "acme", "123", &pem).await?;
+    for key in ["Bearer github-test", app.as_str()] {
+        revoked.store(false, Ordering::SeqCst);
+        let before = reads.load(Ordering::SeqCst);
+        assert_eq!(
+            query(&client, key, "acme", &issue).await?.data["body"],
+            "Steps"
+        );
+        // The repository leaves the installation before the next call.
+        revoked.store(true, Ordering::SeqCst);
+        assert!(query(&client, key, "acme", &issue).await.is_err());
+        assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+        // A restricted path is refused before any request.
+        let secret = Action::ReadFile(GhFile {
+            repo: "hoot".into(),
+            path: "config/.env".into(),
+            start_line: None,
+            git_ref: None,
+        });
+        assert!(query(&client, key, "acme", &secret).await.is_err());
+    }
+    server.abort();
+    Ok(())
 }
