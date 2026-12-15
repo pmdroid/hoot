@@ -11,7 +11,10 @@
   "files": [
     "dist",
     "templates",
-    "fixtures/skills/manifest.json"
+    "fixtures/skills/manifest.json",
+    "cli",
+    "entry.ts",
+    "bundle.mjs"
   ],
   "types": "./dist/index.d.ts",
   "exports": {
@@ -60,5 +63,8 @@
   },
   "dependencies": {
     "zod": "4.6.7"
+  },
+  "bin": {
+    "hoot": "cli/hoot.mjs"
   }
 }
