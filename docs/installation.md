@@ -57,6 +57,10 @@ Migration 0016 adds the channel_grants table. Each row grants one channel read o
 
 Reapply the database grants above, which now include channel_grants, before serving traffic. The service role runs the triggers, so it needs write access to the table. To roll back, stop every replica of the newer build. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0016_connection_grants.sql) with `psql -1` as the migration role before you start the older binary. Settings stayed in the existing columns, so no access is lost.
 
+### Upgrading to the Sentry fixed-channel capability
+
+Migration 0019 adds the `sentry_fixed` capability to the Sentry grant of every channel fixed to one project and environment. All-project grants keep `sentry_all`. The two capabilities choose between the fixed-channel and the explicit-project issue lookup, and no channel gains access. Queued runs get the same capability, so they continue after the upgrade. To roll back, stop every replica of the newer build and roll back 0020 first if it is installed. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0019_sentry_fixed_capability.sql) with `psql -1` as the migration role, before the 0016 script if you roll back that far.
+
 ### Upgrading to inline visuals
 
 Migration 0020 adds the visual_artifacts table. Each row is one version of a requested mockup or diagram, with the request, HTML and PNG encrypted under the installation key. Rows expire with their queue run after 24 hours. Earlier versions stay until then. The migration changes no existing table, and queued runs are unaffected.

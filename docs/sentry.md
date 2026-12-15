@@ -10,7 +10,20 @@ Sentry discovery and investigation reads run in a bundled TypeScript plugin buil
 
 Hoot itself verifies the project, environment, issue and event IDs, validates discovery cursors, sets every Sentry URL and time window and builds the issue links. The plugin sees only the response for one approved read and returns the fields that may be shared. Hoot passes IDs and counts to it as decimal strings, so values above 2^53 stay exact. It then checks that each ID, count, event and discovery entry matches what it verified. Release creation times are reported in UTC. Issue level, status and timestamps that are not plain words or ISO 8601 times appear as empty.
 
-The plugin handles only how reads run. Hoot still defines the public Sentry tool names, descriptions, input schemas, access scopes and agent instructions, so tool calls and channel grants are unchanged.
+The model-facing tools are declared in `plugins/sentry/tools.ts` with the SDK: names, descriptions, examples, input schemas, capabilities and the Sentry agent instructions. The build writes them into the bundled tool manifest. Hoot offers each tool only when the channel's live grant allows it and checks every call against both the declared schema and its own argument rules. The public tool names and channel grants are unchanged.
+
+| Tool | Offered when | Reads |
+| --- | --- | --- |
+| `sentry_list_projects` | Any Sentry grant | Visible projects as `org/project`, 25 per page. Pass `next_cursor` as `after` to continue. |
+| `sentry_list_environments` | Any Sentry grant | Exact environment names for one discovered project. |
+| `sentry_issues` | One project and environment | Up to five issues over 1–60 minutes. Takes `minutes` only. |
+| `sentry_project_issues` | All accessible projects | Up to five issues for an explicit `project` and `environment` over 1–60 minutes. |
+| `sentry_issue_details` | Any Sentry grant | Status, level, first and last seen times and occurrences for a numeric issue ID. |
+| `sentry_search_events` | Any Sentry grant | Up to ten error events with paired issue and event IDs over 1–1,440 minutes. |
+| `sentry_stack_trace` | Any Sentry grant | Up to 12 sanitized in-app frames for an issue ID and 32-hex event ID from the same event row. |
+| `sentry_releases` | Any Sentry grant | Project releases created over 1–43,200 minutes. Releases are project-wide. |
+
+Both issue lookups run the same plugin handler. The host keeps a separate gate for each, so a channel never sees both. In an all-project channel, the other reads also need `project` and, where they filter by environment, `environment`. If a channel's grant changes or is revoked after the tools were offered, the next call stops the run before anything is read, on whichever server runs it. Discovery cursors hold only page positions, so another server can continue them against the current grant.
 
 ## Add to a live channel
 

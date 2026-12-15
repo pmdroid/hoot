@@ -27,7 +27,7 @@ pub const MAX_CALLS: usize = 6;
 mod datadog;
 mod linear;
 mod sentry;
-use sentry::{Lookup, SENTRY_TOOL, SentryIssues};
+use sentry::Recent;
 use std::sync::{Arc, OnceLock};
 
 use rig::{
@@ -86,12 +86,8 @@ impl std::error::Error for Failure {}
 // fields or coerce floats. Rig still owns the typed dispatch to Tool::call.
 pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
     // Serde also accepts positional arrays for structs, but tools require objects.
-    raw.trim_start().starts_with('{')
-        && if name == SENTRY_TOOL {
-            serde_json::from_str::<Lookup>(raw).is_ok()
-        } else {
-            apps::valid(name, raw) || extra::valid(name, raw)
-        }
+    // Migrated providers such as Sentry are checked by their declarations.
+    raw.trim_start().starts_with('{') && (apps::valid(name, raw) || extra::valid(name, raw))
 }
 
 // Rig normally lets the model recover from tool errors. A failed or denied
@@ -134,11 +130,7 @@ where
 {
     let failure = Arc::new(OnceLock::new());
     let notes = Shared::default();
-    let sentry = SentryIssues {
-        lookup,
-        notes: notes.clone(),
-        failure: failure.clone(),
-    };
+    let sentry = Arc::new(Recent::new(lookup, notes.clone(), failure.clone()));
     let mut question = input.question.to_owned();
 
     let has_sentry = scope
@@ -170,8 +162,11 @@ where
         ),
         (None, _) => None,
     };
+    // Without a scope this is the OpenRouter model check. It offers only the
+    // fixed-channel Sentry lookup, answered with synthetic evidence.
     let offer = Arc::new(match (&scope, &live) {
         (Some(scope), Some(w)) => scope.0.tools.offer(w),
+        (None, _) if tools => Catalog::shared().map(|c| c.probe()).unwrap_or_default(),
         _ => plugin::Offer::default(),
     });
     let check = {
@@ -188,17 +183,17 @@ where
     )?;
 
     if tools {
-        if has_sentry {
-            builder = builder.tool(sentry);
-        }
         if let (Some(scope), Some(w)) = (scope, live) {
             let ctx = extra::Context {
                 scope,
                 notes: notes.clone(),
                 failure: failure.clone(),
+                recent: sentry,
             };
             builder = apps::register(builder, &w, &ctx, &|p| offer.migrated(p));
             builder = offer.register(builder, plugin::Dispatch::Host(ctx));
+        } else {
+            builder = offer.register(builder, plugin::Dispatch::Probe(sentry));
         }
     }
     let history = input.history.iter().flat_map(|turn| {
@@ -232,7 +227,7 @@ where
 
 #[cfg(test)]
 mod tool_manifest {
-    use super::{plugin::host_accepts, valid_arguments};
+    use super::{plugin::host_accepts_as, valid_arguments};
     use serde_json::Value;
 
     const FIXTURES: &str = include_str!(concat!(env!("OUT_DIR"), "/tool-fixtures.json"));
@@ -251,11 +246,12 @@ mod tool_manifest {
         }
     }
 
-    fn accepts(host: &str, name: &str, raw: &str) -> bool {
+    /// `capabilities` picks between host bindings that share an operation.
+    fn accepts(host: &str, name: &str, capabilities: &[&str], raw: &str) -> bool {
         if host == "manifest" {
             super::plugin::tests::generic::accepts(name, raw)
         } else if host.contains('/') {
-            host_accepts(host, raw)
+            host_accepts_as(host, capabilities, raw)
         } else {
             valid_arguments(host, raw)
         }
@@ -283,20 +279,29 @@ mod tool_manifest {
     #[test]
     fn every_example_passes_host_validation() {
         let mut checked = 0;
-        for (text, expected) in [(FIXTURES, 10), (MANIFEST, 24)] {
+        for (text, expected) in [(FIXTURES, 10), (MANIFEST, 32)] {
             let tools = tools(text);
             for tool in &tools {
                 let name = tool["name"].as_str().unwrap();
                 let host = host(name, tool["operation"].as_str().unwrap());
                 let example = tool["example"].to_string();
-                assert!(accepts(&host, name, &example), "{name} {example}");
+                let capabilities: Vec<&str> = tool["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.as_str().unwrap())
+                    .collect();
+                assert!(
+                    accepts(&host, name, &capabilities, &example),
+                    "{name} {example}"
+                );
                 let description = tool["description"].as_str().unwrap();
                 assert!(description.ends_with(&format!(" Example arguments: {example}")));
             }
             assert_eq!(tools.len(), expected);
             checked += tools.len();
         }
-        assert_eq!(checked, 34);
+        assert_eq!(checked, 42);
     }
 
     #[test]
@@ -309,7 +314,7 @@ mod tool_manifest {
             let host = host(name, tool["operation"].as_str().unwrap());
             assert_eq!(case["host"].as_str().unwrap(), host);
             assert_eq!(
-                accepts(&host, name, &args),
+                accepts(&host, name, &[], &args),
                 case["valid"].as_bool().unwrap(),
                 "{name} {args}"
             );

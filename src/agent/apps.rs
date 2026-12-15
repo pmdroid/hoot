@@ -29,8 +29,12 @@ pub(super) fn binding(key: &str) -> Option<Binding> {
 /// The advertised name of the standalone lookup and the only binding a
 /// manifest tool with that name may use, so the name never changes meaning.
 /// Datadog's alert summary is declared in `plugins/datadog/tools.ts` and bound
-/// in `datadog.rs`, and Linear's lookup in `plugins/linear/tools.ts`.
-pub(super) const STANDALONE: [(&str, &str); 1] = [(linear::NAME, "linear/issue")];
+/// in `datadog.rs`, Linear's lookup in `plugins/linear/tools.ts` and the
+/// fixed-channel Sentry lookup in `plugins/sentry/tools.ts` and `sentry.rs`.
+pub(super) const STANDALONE: [(&str, &str); 2] = [
+    (linear::NAME, "linear/issue"),
+    (super::sentry::SENTRY_TOOL, "sentry/issues"),
+];
 
 /// A standalone lookup against the live connection of `provider`. Plugin
 /// tools bound to `datadog/alerts` run here too.

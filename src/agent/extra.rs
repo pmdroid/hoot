@@ -8,6 +8,8 @@ pub(super) struct Context {
     pub(super) scope: Arc<(App, Job)>,
     pub(super) notes: Shared,
     pub(super) failure: Arc<OnceLock<Failure>>,
+    /// The fixed-channel Sentry lookup for this run.
+    pub(super) recent: Arc<super::sentry::Recent>,
 }
 
 impl Context {
@@ -153,11 +155,15 @@ tools! {
     "linear_comment",Comment,Comment,writer,"linear/Comment";
     "linear_update_status",Status,Status,writer,"linear/Status";
     "linear_follow_issue",Follow,Issue,linear,"linear/Follow";
-    "sentry_list_projects",SentryProjects,SentryProjects,sentry,"sentry/projects","List visible Sentry projects as org/project. Optional query filters by name. Continue using next_cursor as after. Report partial results.";
-    "sentry_list_environments",SentryEnvironments,SentryEnvironments,sentry,"sentry/environments","List available Sentry environments for one discovered org/project.";
-    "sentry_project_issues",ProjectIssues,ProjectIssues,sentry_all,"sentry/issues","Read up to five issue summaries from a discovered Sentry org/project and exact environment, over 1 to 60 minutes.";
-    "sentry_issue_details",Details,Detail,sentry,"sentry/details","Read status, severity and occurrence metadata for a numeric Sentry issue ID.";
-    "sentry_stack_trace",Stack,Stack,sentry,"sentry/stack","Read sanitized stack frames for a numeric issue ID and a 32-hex event ID from sentry_search_events.";
-    "sentry_search_events",Events,Window,sentry,"sentry/events","Search error events by simple words or empty string for all, 1 to 1440 minutes. Returns event and issue IDs.";
-    "sentry_releases",Releases,Period,sentry,"sentry/releases","List recent project releases created within 1 to 43200 minutes.";
+    // Sentry names, descriptions, schemas and guidance live in
+    // plugins/sentry/tools.ts. These rows keep only the existing host
+    // bindings until PAS-3922 moves them. The fixed-channel `sentry_issues`
+    // lookup binds the same `sentry/issues` operation in sentry.rs.
+    "sentry_list_projects",SentryProjects,SentryProjects,sentry,"sentry/projects";
+    "sentry_list_environments",SentryEnvironments,SentryEnvironments,sentry,"sentry/environments";
+    "sentry_project_issues",ProjectIssues,ProjectIssues,sentry_all,"sentry/issues";
+    "sentry_issue_details",Details,Detail,sentry,"sentry/details";
+    "sentry_stack_trace",Stack,Stack,sentry,"sentry/stack";
+    "sentry_search_events",Events,Window,sentry,"sentry/events";
+    "sentry_releases",Releases,Period,sentry,"sentry/releases";
 }
