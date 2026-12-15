@@ -786,8 +786,13 @@ async fn job_catalog(app: &App, job: &Job) -> Result<Arc<agent::Catalog>> {
 
 pub async fn process(app: &App, job: &Job) -> Result<()> {
     let mut scoped = app.clone();
-    scoped.tools = job_catalog(app, job).await?;
+    if job.edit_of.is_none() || job.grants.is_some() {
+        scoped.tools = job_catalog(app, job).await?;
+    }
     let app = &scoped;
+    if job.stage == Stage::Send && job.edit_of.is_some() {
+        return queue::edits::deliver(app, job).await;
+    }
     let started = std::time::Instant::now();
     match job.stage {
         Stage::Read => {
@@ -872,20 +877,6 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 finish("cancelled", "delivery_denied", started);
                 return Ok(());
             }
-            if job.edit_of.is_some() {
-                let delivery = queue::guard(app, job, queue::edits::update(app, job)).await??;
-                // Replacing the same blocks is idempotent even after a lost response.
-                return settle(
-                    app,
-                    job,
-                    match delivery {
-                        Delivery::Uncertain => Delivery::Retry,
-                        other => other,
-                    },
-                    started,
-                )
-                .await;
-            }
             if let Some(visual) = crate::visuals::stored(app, job).await? {
                 return crate::visuals::deliver(app, job, visual, started).await;
             }
@@ -959,7 +950,10 @@ pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
         let claim = tokio::select! {
             biased;
             _ = drain.changed() => return,
-            result = queue::claim(&app) => result,
+            result = async {
+                queue::edits::sweep(&app).await?;
+                queue::claim(&app).await
+            } => result,
         };
         match claim {
             Ok(Some(job)) => {

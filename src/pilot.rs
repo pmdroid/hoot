@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use tower::ServiceExt;
 
+mod approvals;
 mod signals;
 struct Pilot {
     app: App,

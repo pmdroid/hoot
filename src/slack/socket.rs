@@ -198,7 +198,7 @@ async fn button(app: &App, p: &Value) -> Result<()> {
         "SELECT r.root FROM queue_runs r JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
          WHERE w.active AND r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.channel=$4
          AND r.reply_ts=$5 AND r.reply_ts<>r.root AND r.actor=$6 AND r.stage='sent' AND r.proposal IS NOT NULL
-         AND r.consumed_at IS NULL AND r.proposal_until>now()")
+         AND r.consumed_at IS NULL AND r.proposal_until>clock_timestamp() AND r.expires_at>clock_timestamp()")
         .bind(id).bind(&cfg.team_id).bind(cfg.generation).bind(channel).bind(message).bind(actor)
         .fetch_optional(&app.db).await?;
     if root.is_none() {

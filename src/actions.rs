@@ -375,6 +375,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Outcome {
+    Expired,
     Cancelled,
     Changed,
     Failed,
@@ -429,11 +430,7 @@ pub(crate) async fn decide(
         return Ok(Read::Edit(Outcome::Changed));
     }
     // Await before applying. A delayed progress task must never follow the result.
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        queue::edits::update(app, j),
-    )
-    .await;
+    let _ = queue::edits::update(app, j).await;
     let result = tokio::time::timeout_at(
         deadline - std::time::Duration::from_secs(1),
         apply(app, j, id, &p),

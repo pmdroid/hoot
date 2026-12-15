@@ -207,7 +207,10 @@ async fn reclaim_cannot_consume_a_confirmation_twice(pool: PgPool) -> Result<()>
     assert!(consume_proposal(&app, &owner, proposal.id).await?.is_some());
     // Simulate a crash after a provider may have accepted the write.
     advance(&app, 30).await?;
-    let replacement = next(&app, Stage::Read).await?;
+    assert!(claim(&app).await?.is_none());
+    edits::sweep(&app).await?;
+    let replacement = next(&app, Stage::Send).await?;
+    assert_eq!(replacement.edit_of, Some(proposal.id));
     assert!(
         consume_proposal(&app, &replacement, proposal.id)
             .await?
@@ -292,5 +295,26 @@ async fn deep_dive_finishes_under_the_original_renewed_lease(pool: PgPool) -> Re
     assert_eq!(requests.load(Ordering::Relaxed), 51);
     assert_eq!(answer.notes.evidence.len(), 50);
     complete(&app, &job, &answer.text).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn decision_just_before_deadline_survives_the_expiry_tick(pool: PgPool) -> Result<()> {
+    let app = controlled(pool).await?;
+    let proposal = next(&app, Stage::Read).await?;
+    sqlx::query("UPDATE queue_runs SET proposal='{}',proposal_until=clock_timestamp()+interval '10 minutes'")
+        .execute(&app.db).await?;
+    answer(&app, &proposal, "preview", "1.000001").await?;
+    advance(&app, 599).await?;
+    edits::sweep(&app).await?;
+    assert!(admit(&app, &event("U1", "2.0", "1.0")).await?);
+    let owner = next(&app, Stage::Read).await?;
+    assert!(consume_proposal(&app, &owner, proposal.id).await?.is_some());
+    advance(&app, 1).await?;
+    edits::sweep(&app).await?;
+    assert!(claim(&app).await?.is_none());
+    edits::finish(&app, &owner, crate::actions::Outcome::Configured).await?;
+    assert_eq!(next(&app, Stage::Send).await?.id, owner.id);
     Ok(())
 }
