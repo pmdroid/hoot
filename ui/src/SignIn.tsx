@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Memory, description } from "./Memory";
 import { Brand, Guide, Heading, Mark, Notice, Person } from "./shared";
 import type { Request, LoginSession } from "./types";
 
@@ -40,6 +41,31 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
     </button>
   );
   const info = signed && <Person user={signed} caption={signed.team + " · " + signed.slack_role} />;
+  if (signed && !failedLogin && new URLSearchParams(location.search).has("memory")) {
+    return (
+      <>
+        <header className="member-memory">
+          <Brand />
+          <a href="/">Workspace</a>
+          <div className="row account">
+            {info}
+            {logout}
+          </div>
+        </header>
+        <main>
+          <div className="banner">
+            <Heading>Memory</Heading>
+            <p>{description}</p>
+          </div>
+          <div className="content stack">
+            {notice}
+            <Memory request={request} />
+          </div>
+        </main>
+      </>
+    );
+  }
+  const memory = <a href="/?memory">Memory</a>;
   function content() {
     if (!current)
       return (
@@ -87,6 +113,7 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
           <button className="button primary" disabled={!!pending} onClick={() => change("claim")}>
             Claim ownership →
           </button>
+          {memory}
           {logout}
         </>
       );
@@ -102,6 +129,7 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
           <p>You can still ask @Hoot in the active channel.</p>
           {notice}
           {login("Use another Slack account")}
+          {memory}
           {logout}
         </>
       );

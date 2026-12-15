@@ -85,6 +85,10 @@ To roll back, stop every newer replica and run [the rollback script](https://git
 
 After migration 0023, any signed-in workspace member can browse notes for active shared channels where Slack verifies both the member and Hoot. Each request checks live grants and all inherited restrictions. Owners and admins have the same limits. DMs are excluded. If results disappear, check Slack membership, channel activation, grant revisions and expiry. A failed membership check hides that channel. No dashboard action can change retention or restore a revision.
 
+Open **Memory** in the dashboard or follow the Memory link after signing in without a dashboard role. Hoot updates notes in the background. Search by title, path or text, then narrow the results by Slack channel ID and topic. The summary counts all matches. Each page groups up to ten files by topic. Clear filters to see all available choices again.
+
+Open a file to see its channel, dates and retained Slack messages. Choose a date under **Revision history** to read an earlier version, then **Current version** to return. A shared `/?memory=<id>` address (optionally with `&revision=<id>`) still requires access. The reader clears content when the tab is hidden and checks access again on focus and every minute while open. If a link becomes unavailable, return to **All notes** to refresh the list.
+
 Keep access logs, analytics and proxy traces free of query strings, cookies and response bodies for `/api/memory` and its subpaths. Preserve `Cache-Control: no-store`. Hoot searches decrypted, authorized files in memory and keeps no search index on disk.
 
 - `GET /api/memory` accepts a literal case-insensitive `q` of up to 256 bytes, exact `channel` (Slack ID) and `topic` (directory name), zero-based `offset` and `limit` from 1 to 100 (default 25). Counts and last update cover all matches before pagination. Newest updates come first, with file ID breaking ties.

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Memory, description } from "./Memory";
 import { GitHub } from "./GitHub";
 import { Activation } from "./Activation";
 import { Admins } from "./Admins";
@@ -11,8 +12,9 @@ import type { AppPage, Dashboard as Actions, Page, Provider, Session, Settings }
 
 const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefined);
 
-// Generated app screens keep a shareable address. Other pages use the root.
+// Generated app screens keep a shareable address. Memory maintains its own address.
 function address(page: Page) {
+  if (page === "memory") return;
   const id = appId(page);
   const next = id ? "/?app=" + encodeURIComponent(id) : "/";
   if (location.pathname + location.search !== next) history.replaceState(null, "", next);
@@ -75,12 +77,14 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     ["home", active ? "Overview" : "Setup"],
     ["apps", "Apps"],
     ["activation", "Activation"],
+    ["memory", "Memory"],
   ];
   if (session.role === "owner") pages.push(["admins", "Admins"]);
   const headings: Record<Exclude<Page, AppPage>, [string, string]> = {
     home: active
       ? ["Hoot is live", "Your team can ask @Hoot in Slack."]
       : ["Welcome, " + session.name.split(" ")[0], "Set up Hoot for " + session.team + "."],
+    memory: ["Memory", description],
     apps: ["Apps", session.team + " · Shared workspace connections"],
     activation: [active ? "Team replies" : "Activate Hoot", session.team + " · Slack channels"],
     admins: ["Hoot admins", session.team + " · Dashboard roles"],
@@ -99,6 +103,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
   // preempt any write, including an activation waiting on provider checks.
   const navigate: Actions["navigate"] = (next, notice, updated = settings) => {
     if (signal.aborted || writing.current) return;
+    if (next === "memory") history.replaceState(null, "", "/?memory");
     controller.abort();
     setError(undefined);
     setView({ page: next, settings: updated, message: notice, key: view.key + 1 });
@@ -180,7 +185,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
             <Heading>{heading}</Heading>
           </div>
           <p>{subtitle}</p>
-          {active && (
+          {active && page !== "memory" && (
             <button className="button pause" onClick={pause}>
               Pause Hoot
             </button>
@@ -188,7 +193,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
         </div>
         <div className="content stack">
           <Notice message={message} error={error} good />
-          {content(page)}
+          {page === "memory" ? <Memory request={request} /> : content(page)}
         </div>
       </main>
     </DashboardContext.Provider>
