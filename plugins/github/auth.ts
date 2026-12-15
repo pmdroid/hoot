@@ -16,3 +16,6 @@ export const user = auth.oauth2({
   scopes: [],
   pkce: true,
 });
+
+// Discovered by packages/sdk/auth-build.ts. Order is the dashboard order.
+export default [user, installation];

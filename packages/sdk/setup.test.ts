@@ -12,6 +12,7 @@ import {
   SETUP_MANIFEST_VERSION,
 } from "./setup";
 import { parseOperationKey, operationKey } from "./identity";
+import { authForms, formsOf } from "./auth-discovery";
 import sample, { key } from "./fixtures/setup/setup";
 import github from "./fixtures/setup/github";
 import plugin from "./fixtures/setup/index";
@@ -462,4 +463,32 @@ test("option sources and tests reference planner operations like tool calls do",
     });
   }
   expect(operationRefs(entry("github"))).toEqual([]);
+});
+
+test("credential forms are discovered from reviewed plugins/<id>/auth.ts files", async () => {
+  const forms = await authForms();
+  expect(forms.map((f) => f.id)).toEqual(["github_oauth", "github_app", "linear"]);
+  expect(forms).toContain(linear);
+  expect(forms).toContain(user);
+  expect(forms).toContain(installation);
+  // The build script writes exactly what discovery finds.
+  const out = `${Bun.env.TMPDIR ?? "/tmp"}/hoot-auth-${process.pid}.json`;
+  const run = Bun.spawnSync(["bun", "packages/sdk/auth-build.ts", out], { cwd: root });
+  expect(run.exitCode).toBe(0);
+  expect(await Bun.file(out).text()).toBe(authManifest(forms));
+});
+
+test("auth discovery rejects missing, foreign and unlisted forms", () => {
+  const sampleKey = auth.apiKey({ id: "s_key", provider: "s", label: "S key" });
+  const other = auth.apiKey({ id: "o_key", provider: "s", label: "O key" });
+  expect(formsOf("p", "s", { default: sampleKey })).toEqual([sampleKey]);
+  expect(formsOf("p", "s", { default: [other, sampleKey], other, sampleKey })).toEqual([
+    other,
+    sampleKey,
+  ]);
+  expect(() => formsOf("p", "s", {})).toThrow(/default-export/);
+  expect(() => formsOf("p", "s", { default: [] })).toThrow(/default-export/);
+  expect(() => formsOf("p", "s", { default: { id: "x" } })).toThrow(/default-export/);
+  expect(() => formsOf("p", "t", { default: sampleKey })).toThrow(/expected t/);
+  expect(() => formsOf("p", "s", { default: sampleKey, other })).toThrow(/does not list it/);
 });

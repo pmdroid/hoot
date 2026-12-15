@@ -12,6 +12,10 @@ Draft release notes. Not yet published. Follow [RELEASING.md](RELEASING.md) to c
 - `@pmdroid/hoot/identity`: the plugin id and operation rules shared by planners, `tools.json` and the setup manifest, the `OperationRef` shape `{ plugin, revision, operation }` and `operationKey()` / `parseOperationKey()` for the host's `<plugin>/<operation>` keys. Each setup entry carries a deterministic SHA-256 `revision`, and `operationRefs()` lists the planner operations its dropdowns and connection test use.
 - Fixtures: a sample agent plugin with an API key, an organization → repository dropdown, an `autoCreatePR` toggle and a channel picker, plus example option-source exchanges.
 
+### Changed
+
+- `auth-build.ts` discovers every reviewed `plugins/<id>/auth.ts` instead of importing a fixed list. A module default-exports one form or an ordered array. `auth.json` lists forms in plugin directory order.
+
 ### Unchanged
 
 - `auth.oauth2`, `auth.githubApp`, `authManifest`, the tools API and the planner contracts work as before. Existing declarations need no changes.

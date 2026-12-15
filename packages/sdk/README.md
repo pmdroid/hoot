@@ -101,7 +101,7 @@ The bundled [Datadog](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/
 
 ## Declaring app authentication
 
-Place authentication declarations in a separate `plugins/<provider>/auth.ts` module. The Bun build imports reviewed modules from [auth-build.ts](https://github.com/pmdroid/hoot/blob/main/packages/sdk/auth-build.ts) and emits JSON for the Rust host. Keep declarations separate from the QuickJS planner so the planner never handles authentication material.
+Place authentication declarations in a separate `plugins/<provider>/auth.ts` module that default-exports one form, or an array of forms in display order. [auth-build.ts](https://github.com/pmdroid/hoot/blob/main/packages/sdk/auth-build.ts) discovers every reviewed `plugins/<id>/auth.ts` in the repository and emits JSON for the Rust host, so adding a plugin needs no registration edit. Discovery refuses a form for another provider and a named form export that the default export leaves out. Keep declarations separate from the QuickJS planner so the planner never handles authentication material.
 
 ```ts
 import { auth } from "@pmdroid/hoot/auth";
@@ -121,7 +121,7 @@ Each form ID must be unique and stable across upgrades. A provider can offer mul
 
 New OAuth registrations default to PKCE and space-separated scopes. The host adds `writeScopes` to the base scopes only when writes are enabled. [Linear](https://github.com/pmdroid/hoot/blob/main/plugins/linear/auth.ts) retains its existing app actor and comma-separated scopes. Leave client values, callback URLs, state and PKCE challenges to the host.
 
-Register the declaration in `packages/sdk/auth-build.ts` and review the provider endpoints and permissions in the Rust host before enabling a service. A declaration alone cannot authorize network requests. Inspect the resulting public metadata with `bun packages/sdk/auth-build.ts /tmp/hoot-auth.json`.
+Review the provider endpoints and permissions in the Rust host before enabling a service. A declaration alone cannot authorize network requests. Inspect the resulting public metadata with `bun packages/sdk/auth-build.ts /tmp/hoot-auth.json`.
 
 ## Declaring Apps setup
 
