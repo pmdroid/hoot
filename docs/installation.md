@@ -81,6 +81,18 @@ Migration 0023 adds encrypted Markdown files, privacy purge markers and work rec
 
 To roll back, stop every newer replica and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0023_notes.sql) with `psql -1` as the migration role. This deletes all notes, revisions and work receipts.
 
+### Read-only dashboard memory
+
+After migration 0023, any signed-in workspace member can browse notes for active shared channels where Slack verifies both the member and Hoot. Each request checks live grants and all inherited restrictions. Owners and admins have the same limits. DMs are excluded. If results disappear, check Slack membership, channel activation, grant revisions and expiry. A failed membership check hides that channel. No dashboard action can change retention or restore a revision.
+
+Keep access logs, analytics and proxy traces free of query strings, cookies and response bodies for `/api/memory` and its subpaths. Preserve `Cache-Control: no-store`. Hoot searches decrypted, authorized files in memory and keeps no search index on disk.
+
+- `GET /api/memory` accepts a literal case-insensitive `q` of up to 256 bytes, exact `channel` (Slack ID) and `topic` (directory name), zero-based `offset` and `limit` from 1 to 100 (default 25). Counts and last update cover all matches before pagination. Newest updates come first, with file ID breaking ties.
+- `GET /api/memory/{id}` returns the current file, its channel scope and permitted revision IDs. Use `GET /api/memory/{id}/revisions/{revision}` for a previous version. Use returned IDs verbatim. Missing and inaccessible records both return 404.
+- Pair each `source_message_ts` value with the returned channel ID. References disappear when the corresponding admitted run expires. Unverified Markdown links and labels are withheld. Render Markdown with HTML and automatic linking disabled.
+
+See the [synthetic Memory responses](https://github.com/pmdroid/hoot/blob/main/tests/fixtures/memory.json) for page, file, revision, empty and missing results.
+
 ### Upgrading app credentials
 
 1. Back up PostgreSQL and separately secure the original HOOT_ENCRYPTION_KEY and HOOT_ENCRYPTION_KEY_ID. Retain the existing environment and key mounts. Keep request bodies out of proxy logs.

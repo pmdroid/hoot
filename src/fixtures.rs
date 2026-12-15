@@ -45,6 +45,7 @@ pub async fn activate_channel(app: &App) {
 }
 #[derive(Default)]
 pub struct FakeSlack {
+    pub channel_members: Mutex<Option<Vec<(String, String)>>>,
     pub invitations: Mutex<Vec<(String, String)>>,
     pub acknowledgements: Mutex<Vec<(String, String)>>,
     pub reject_reaction: AtomicBool,
@@ -163,6 +164,9 @@ impl Slack for FakeSlack {
         );
         if let Some(actor) = actor {
             ensure!(self.member(actor).await?.eligible, "ineligible");
+            if let Some(members) = self.channel_members.lock().unwrap().as_ref() {
+                ensure!(members.contains(&(id.into(), actor.into())), "not a member");
+            }
         }
         Ok(Channel {
             id: id.into(),

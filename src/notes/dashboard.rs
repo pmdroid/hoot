@@ -118,15 +118,15 @@ fn display(markdown: &str) -> String {
     safe.push_str(&markdown[end..]);
     safe.split('\n')
         .map(|line| {
+            let lower = line.to_ascii_lowercase();
             if line.contains(['<', '>', '@'])
                 || line.contains("://")
                 || line.contains("]:")
-                || line.to_ascii_lowercase().contains("www.")
-                || line.to_ascii_lowercase().contains(".md")
-                || line.split_whitespace().any(|w| {
-                    w.trim_start_matches('#').contains('#')
-                        || (w.starts_with('#') && !w.trim_matches('#').is_empty())
-                })
+                || lower.contains("www.")
+                || lower.contains(".md")
+                || line
+                    .split_whitespace()
+                    .any(|w| w.contains('#') && !w.trim_matches('#').is_empty())
             {
                 "[redacted]"
             } else {
@@ -140,7 +140,17 @@ fn display(markdown: &str) -> String {
 fn snippet(value: &str, query: &str) -> Option<String> {
     let lower = value.to_lowercase();
     let pos = lower.find(query)?;
-    let before = lower[..pos].chars().count();
+    let mut remaining = pos;
+    let before = value
+        .chars()
+        .take_while(|ch| {
+            if remaining == 0 {
+                return false;
+            }
+            remaining = remaining.saturating_sub(ch.to_lowercase().map(char::len_utf8).sum());
+            true
+        })
+        .count();
     let start = before.saturating_sub(48);
     Some(
         value
@@ -313,4 +323,26 @@ async fn messages(
     .await?;
     timestamps.retain(|ts| slack::timestamp(ts));
     Ok(timestamps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_only_sees_redacted_text() {
+        for markdown in [
+            "![hidden](https://hidden.example)",
+            "[hidden\nlabel][x]\n\n[x]: /hidden",
+            "<#C3|hidden>",
+            "See (#hidden)",
+            "https://hidden.example",
+            "<a href='hidden'>hidden</a>",
+            "[hidden](private/hidden.md)",
+        ] {
+            assert!(snippet(&display(markdown), "hidden").is_none());
+        }
+        let text = format!("{}matching text", "İ".repeat(200));
+        assert!(snippet(&text, "matching").unwrap().contains("matching"));
+    }
 }

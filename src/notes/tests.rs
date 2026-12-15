@@ -1,3 +1,4 @@
+mod dashboard;
 use super::maintenance::{Draft, purge};
 use super::*;
 use crate::{fixtures, worker::TEST_MAINTENANCE as WORKER};
