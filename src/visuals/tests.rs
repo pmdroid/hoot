@@ -304,17 +304,17 @@ fn decisions_bind_buttons_to_requester_thread_grants_and_version() {
     let download = at(DOWNLOAD, "U1", "200.000001");
     let regenerate = at(REGENERATE, "U1", "200.000001");
     let t = target();
-    let Decision::Admit { key, root } = decide(&download, Some(&t), 7) else {
+    let Decision::Admit { key, root } = decide(&download, Some(&t)) else {
         panic!()
     };
     assert_eq!(root, "100.000001");
-    // Repeated callbacks for one version share a key within the minute.
-    assert_eq!(key, format!("button:download:{}:7", Uuid::nil()));
+    // Slack redeliveries of one click share a key.
     assert_eq!(
-        decide(&download, Some(&t), 7),
-        decide(&download, Some(&t), 7)
+        key,
+        format!("button:download:{}:1337.4242.abcdef", Uuid::nil())
     );
-    let Decision::Admit { key, .. } = decide(&regenerate, Some(&t), 7) else {
+    assert_eq!(decide(&download, Some(&t)), decide(&download, Some(&t)));
+    let Decision::Admit { key, .. } = decide(&regenerate, Some(&t)) else {
         panic!()
     };
     assert_eq!(
@@ -324,38 +324,38 @@ fn decisions_bind_buttons_to_requester_thread_grants_and_version() {
     // The key is opaque to Slack: neither the handle nor the run appears.
     assert!(!key.contains(&h));
 
-    assert_eq!(decide(&download, None, 7), Decision::Deny(STALE));
+    assert_eq!(decide(&download, None), Decision::Deny(STALE));
     let revoked = Target {
         live: false,
         ..target()
     };
-    assert_eq!(decide(&download, Some(&revoked), 7), Decision::Deny(STALE));
+    assert_eq!(decide(&download, Some(&revoked)), Decision::Deny(STALE));
     // A replay from another message, channel or thread.
     assert_eq!(
-        decide(&at(DOWNLOAD, "U1", "200.000009"), Some(&t), 7),
+        decide(&at(DOWNLOAD, "U1", "200.000009"), Some(&t)),
         Decision::Deny(THREAD)
     );
     let mut elsewhere = download_in_thread(&h, "300.000001");
-    assert_eq!(decide(&elsewhere, Some(&t), 7), Decision::Deny(THREAD));
+    assert_eq!(decide(&elsewhere, Some(&t)), Decision::Deny(THREAD));
     elsewhere.thread = None;
     assert!(matches!(
-        decide(&elsewhere, Some(&t), 7),
+        decide(&elsewhere, Some(&t)),
         Decision::Admit { .. }
     ));
     let foreign = Target {
         channel: "C3".into(),
         ..target()
     };
-    assert_eq!(decide(&download, Some(&foreign), 7), Decision::Deny(THREAD));
+    assert_eq!(decide(&download, Some(&foreign)), Decision::Deny(THREAD));
     let unsent = Target {
         reply_ts: None,
         ..target()
     };
-    assert_eq!(decide(&download, Some(&unsent), 7), Decision::Deny(THREAD));
+    assert_eq!(decide(&download, Some(&unsent)), Decision::Deny(THREAD));
     // Only the requester can download or regenerate.
     for kind in [DOWNLOAD, REGENERATE] {
         assert_eq!(
-            decide(&at(kind, "U2", "200.000001"), Some(&t), 7),
+            decide(&at(kind, "U2", "200.000001"), Some(&t)),
             Decision::Deny(REQUESTER)
         );
     }
@@ -364,19 +364,19 @@ fn decisions_bind_buttons_to_requester_thread_grants_and_version() {
         ..target()
     };
     assert_eq!(
-        decide(&regenerate, Some(&newer), 7),
+        decide(&regenerate, Some(&newer)),
         Decision::Deny(SUPERSEDED)
     );
     // Earlier versions stay downloadable.
     assert!(matches!(
-        decide(&download, Some(&newer), 7),
+        decide(&download, Some(&newer)),
         Decision::Admit { .. }
     ));
     let last = Target {
         version: MAX_VERSIONS,
         ..target()
     };
-    assert_eq!(decide(&regenerate, Some(&last), 7), Decision::Deny(LIMIT));
+    assert_eq!(decide(&regenerate, Some(&last)), Decision::Deny(LIMIT));
     for text in [STALE, THREAD, REQUESTER, SUPERSEDED, LIMIT] {
         assert!(!text.contains(['<', '>']) && text.len() < 120);
     }

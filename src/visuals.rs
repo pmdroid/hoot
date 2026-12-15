@@ -376,13 +376,20 @@ pub(crate) async fn deliver(app: &App, job: &Job, v: Stored) -> Result<()> {
             } else {
                 UPLOAD_FAILED
             };
-            // Keep the shared history truthful about what the thread shows.
+            // Keep the shared history truthful about what the thread shows,
+            // and never post this version later. Regenerate stays available.
+            let mut tx = app.db.begin().await?;
             sqlx::query("UPDATE queue_runs SET answer=$3 WHERE id=$1 AND token=$2")
                 .bind(job.id)
                 .bind(job.token)
                 .bind(text)
-                .execute(&app.db)
+                .execute(&mut *tx)
                 .await?;
+            sqlx::query("DELETE FROM visual_artifacts WHERE id=$1")
+                .bind(v.id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
             if !queue::mark_sending(app, job).await? {
                 return Ok(());
             }
@@ -500,7 +507,7 @@ pub(crate) enum Decision {
 
 /// Stale before cross-thread before requester, so a replay elsewhere never
 /// learns more than that the button no longer applies.
-pub(crate) fn decide(click: &Click, target: Option<&Target>, minute: i64) -> Decision {
+pub(crate) fn decide(click: &Click, target: Option<&Target>) -> Decision {
     let Some(t) = target.filter(|t| t.live) else {
         return Decision::Deny(STALE);
     };
@@ -517,9 +524,9 @@ pub(crate) fn decide(click: &Click, target: Option<&Target>, minute: i64) -> Dec
         return Decision::Deny(REQUESTER);
     }
     match click.kind {
-        // One private download per version per minute absorbs double clicks.
+        // Slack redeliveries of one click share its trigger ID.
         Kind::Download => Decision::Admit {
-            key: format!("button:download:{}:{minute}", t.id),
+            key: format!("button:download:{}:{}", t.id, click.trigger),
             root: t.root.clone(),
         },
         Kind::Regenerate if t.superseded => Decision::Deny(SUPERSEDED),
@@ -535,13 +542,13 @@ pub(crate) fn decide(click: &Click, target: Option<&Target>, minute: i64) -> Dec
 /// entry. Slack redeliveries and double clicks share the inbox key.
 pub(crate) async fn admit(app: &App, click: Click) -> Result<()> {
     let cfg = &app.config;
-    let (target, minute): (Option<Target>, i64) = {
-        let target = sqlx::query_as::<_, Target>(
+    let target = sqlx::query_as::<_, Target>(
             "SELECT v.id,v.channel,v.root,v.actor,v.version,r.reply_ts,
                COALESCE(w.active AND w.scope_revision=v.scope_revision,false) AS live,
                (v.regen_run IS NOT NULL AND EXISTS(SELECT FROM queue_runs q WHERE q.id=v.regen_run
                   AND q.stage IN ('read','send','reconcile')))
-                 OR EXISTS(SELECT FROM visual_artifacts c WHERE c.parent=v.id) AS superseded
+                 OR EXISTS(SELECT FROM visual_artifacts c JOIN queue_runs q ON q.id=c.run_id
+                  WHERE c.parent=v.id AND q.stage IN ('send','reconcile','sent')) AS superseded
              FROM visual_artifacts v JOIN queue_runs r ON r.id=v.run_id
              LEFT JOIN channel_workspace w ON (w.team_id,w.generation,w.channel)=(v.team_id,v.generation,v.channel)
              WHERE v.handle=$1 AND v.team_id=$2 AND v.generation=$3 AND v.expires_at > now()",
@@ -551,12 +558,7 @@ pub(crate) async fn admit(app: &App, click: Click) -> Result<()> {
         .bind(cfg.generation)
         .fetch_optional(&app.db)
         .await?;
-        let minute: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM now())/60)::bigint")
-            .fetch_one(&app.db)
-            .await?;
-        (target, minute)
-    };
-    match decide(&click, target.as_ref(), minute) {
+    match decide(&click, target.as_ref()) {
         Decision::Admit { key, root } => {
             let verb = match click.kind {
                 Kind::Download => "download",
@@ -680,7 +682,8 @@ pub(crate) async fn prepare(app: &App, job: &Job) -> Result<Option<Prepared>> {
             // version exists. A failed attempt frees the version again.
             let claimed = sqlx::query(
                 "UPDATE visual_artifacts v SET regen_run=$2 WHERE v.id=$1
-                 AND NOT EXISTS(SELECT FROM visual_artifacts c WHERE c.parent=v.id)
+                 AND NOT EXISTS(SELECT FROM visual_artifacts c JOIN queue_runs q ON q.id=c.run_id
+                   WHERE c.parent=v.id AND c.run_id<>$2 AND q.stage IN ('read','send','reconcile','sent'))
                  AND (v.regen_run IS NULL OR v.regen_run=$2 OR NOT EXISTS(
                    SELECT FROM queue_runs q WHERE q.id=v.regen_run AND q.stage IN ('read','send','reconcile')))",
             )

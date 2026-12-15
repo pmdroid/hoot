@@ -167,17 +167,6 @@ async fn requested_diagram_posts_one_threaded_png_with_working_buttons(db: PgPoo
         ),
     )
     .await?;
-    slack::commit(
-        &p.app,
-        &click(
-            crate::visuals::DOWNLOAD,
-            &first_handle,
-            "U1",
-            message,
-            "1.1.b",
-        ),
-    )
-    .await?;
     p.step(Stage::Read).await?;
     p.idle().await?;
     {
