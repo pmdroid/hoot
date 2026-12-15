@@ -5,7 +5,7 @@ import sentry from "./tools";
 const byName = Object.fromEntries(sentry.tools.map((t) => [`sentry_${t.name}`, t]));
 const manifest = JSON.parse(toolManifest([sentry])).providers[0];
 
-test("declares the eight public Sentry tools on the existing handlers", () => {
+test("declares the public Sentry tools on the existing handlers", () => {
   expect(Object.keys(byName).sort()).toEqual([
     "sentry_get_issue",
     "sentry_get_stack_trace",
@@ -14,7 +14,9 @@ test("declares the eight public Sentry tools on the existing handlers", () => {
     "sentry_list_project_issues",
     "sentry_list_projects",
     "sentry_list_releases",
+    "sentry_list_releases_range",
     "sentry_search_events",
+    "sentry_search_events_range",
   ]);
   for (const t of sentry.tools) {
     expect(sentry.operations).toContain(t.operation);

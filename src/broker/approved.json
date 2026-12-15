@@ -133,6 +133,7 @@
       "operations": {
         "alerts": "read",
         "monitors": "read",
+        "history": "read",
         "metrics": "read",
         "logs": "read",
         "traces": "read",
@@ -146,7 +147,7 @@
         ]
       },
       "embedded_upgrades": {
-        "3f93f699a515eb3165469ce7c422415e1d7702ba69b89735bb9425362f80d2fe": "ce0652e18fbd21ecdb2a1ffc8dec944ddd67ca0f93768a5f99ec1ee759bb6cdb"
+        "3f93f699a515eb3165469ce7c422415e1d7702ba69b89735bb9425362f80d2fe": "933d17b98afd7570a8fa6472ab1c96e8be9aaf2f81fc0855a342746eedd560bd"
       },
       "legacy_fields": [
         "api_key",
@@ -156,6 +157,7 @@
         "setup_validate": "GET /api/v2/validate_keys",
         "alerts": "GET /api/v1/monitor/search",
         "monitors": "GET /api/v1/monitor/search",
+        "history": "POST /api/v2/events/search",
         "metrics": "GET /api/v1/query",
         "logs": "POST /api/v2/logs/events/search",
         "traces": "POST /api/v2/spans/events/search"

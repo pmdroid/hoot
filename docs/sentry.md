@@ -80,10 +80,16 @@ For planned rotation, create a replacement token. In **Apps → Sentry → Manag
 
 Ask `@Hoot find checkout errors in the last hour and show the in-app stack for the latest event`. Hoot can use event and issue IDs from the search to fetch issue details and verify the event environment. It shares up to 12 in-app frames with file names, functions and line numbers. Local variables, source context and raw exception messages are excluded.
 
-Event searches cover 1–1,440 minutes and return up to ten error events. Project release queries filter the first 25 releases by creation time over up to 30 days and return up to ten. Release versions apply across environments. Verify Discover and release access separately if the token can read issues but those queries fail.
+Live event searches cover 1–1,440 minutes and return up to ten error events. Live project release queries filter the first 25 releases by creation time over up to 30 days and return up to ten. Release versions apply across environments. Verify Discover and release access separately if the token can read issues but those queries fail.
 
 ## Generated Apps screen
 
 The Sentry card and setup screen are declared in [plugins/sentry/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/sentry/setup.ts) and drawn by the shared Apps renderer. The screen asks for a token and **All accessible projects** by default. For one project and environment, Hoot lists organizations, projects and environments from the token, so no ID is typed. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
 
 Until this Hoot build can run the plugin's setup reads, the generated entry is listed as unavailable and Apps keeps the screen described above. The [parity matrix](https://github.com/pmdroid/hoot/blob/main/packages/sdk/SETUP_PARITY.md) lists what remains before the built-in screen is removed.
+
+## Investigating an earlier alert
+
+Use the original incident time and UTC offset. Slack delivery can lag the event. For example, an event at 15:30 with offset +05:30 occurred at 10:00 UTC. Request `sentry_search_events_range` with a query and `start` of `2026-03-10T10:00:00Z` and `end` of `2026-03-10T10:15:00Z`. The start is included and the end excluded. Use whole seconds, with Z or a numeric offset. Omit `minutes`. Future bounds and intervals exceeding 24 hours are rejected. Live lookbacks still use minutes.
+
+Match returned event and issue IDs, event timestamps and releases to the affected deployment. For `sentry_list_releases_range`, use an interval of up to 30 days. Hoot checks up to four pages of 25 releases for historical queries and reports up to ten matches by creation time. Release creation applies project-wide and does not prove deployment. The coverage fields distinguish requested bounds from observed times. A partial page scan or expired data can hide a match. If access or retention prevents investigation, report the gap and request dated evidence.

@@ -1,3 +1,5 @@
+import { resolveWindow, iso } from "../window";
+import { boundedTelemetry, eventSearch, historicalEvents } from "./history";
 import { defineHttpPlugin } from "../../packages/sdk";
 
 type Args = Record<string, any>;
@@ -43,13 +45,30 @@ function list(data: any, key: string): any[] {
   return data[key];
 }
 
-function summary(args: Args, type: string, rows: unknown[]) {
+function interval(args: Args) {
+  return resolveWindow(args, args.now * 1000);
+}
+function telemetry(data: any, args: Args, type: string) {
+  const rows = scoped(data, args, type);
+  if (args.start === undefined && args.end === undefined)
+    return { rows, context: { minutes: args.minutes } };
+  const bounded = boundedTelemetry(type, interval(args), data);
+  return {
+    rows: type === "metrics" ? bounded.data.series : bounded.data.data,
+    context: {
+      coverage: bounded.coverage,
+      ...(type === "metrics" ? { metric: args.metric, aggregation: args.aggregation } : {}),
+    },
+  };
+}
+
+function summary(args: Args, type: string, context: object, rows: unknown[]) {
   return {
     source: "datadog",
     type,
     service: args.service ?? null,
     environment: args.environment ?? null,
-    minutes: args.minutes,
+    ...context,
     as_of_unix: args.now,
     rows,
   };
@@ -106,6 +125,7 @@ function scoped(data: any, args: Args, type: string) {
 function events(type: "logs" | "traces") {
   return {
     plan(args: Args) {
+      const window = interval(args);
       const query = typeof args.query === "string" ? args.query : "";
       let term = "";
       if (query)
@@ -115,38 +135,39 @@ function events(type: "logs" | "traces") {
         body: {
           filter: {
             query: [...tags(args), term].filter(Boolean).join(" ") || "*",
-            from: `now-${args.minutes}m`,
-            to: "now",
+            from: window.mode === "relative" ? `now-${args.minutes}m` : iso(window.start),
+            to: window.mode === "relative" ? "now" : iso(window.end - 1),
           },
           sort: "-timestamp",
           page: { limit: ROWS },
         },
       };
     },
-    project: (data: any, args: Args) =>
-      summary(
+    project: (data: any, args: Args) => {
+      const { context, rows } = telemetry(data, args, type);
+      return summary(
         args,
         type,
-        scoped(data, args, type)
-          .slice(0, ROWS)
-          .map((item: any) => {
-            const a = item?.attributes ?? {};
-            const custom = a.attributes ?? {};
-            return {
-              id: short(item?.id),
-              time: short(a.timestamp) ?? short(a.start_timestamp),
-              end: short(a.end_timestamp),
-              status: short(a.status),
-              service: short(a.service),
-              span_id: short(a.span_id),
-              parent_id: short(a.parent_id),
-              type: short(a.type),
-              trace_id: short(a.trace_id) ?? short(custom.trace_id),
-              http_status: count(custom.http?.status_code),
-              error_kind: short(custom.error?.kind),
-            };
-          }),
-      ),
+        context,
+        rows.slice(0, ROWS).map((item: any) => {
+          const a = item?.attributes ?? {};
+          const custom = a.attributes ?? {};
+          return {
+            id: short(item?.id),
+            time: short(a.timestamp) ?? short(a.start_timestamp),
+            end: short(a.end_timestamp),
+            status: short(a.status),
+            service: short(a.service),
+            span_id: short(a.span_id),
+            parent_id: short(a.parent_id),
+            type: short(a.type),
+            trace_id: short(a.trace_id) ?? short(custom.trace_id),
+            http_status: count(custom.http?.status_code),
+            error_kind: short(custom.error?.kind),
+          };
+        }),
+      );
+    },
   };
 }
 
@@ -161,7 +182,7 @@ function series(s: any) {
   for (const p of s.pointlist) {
     if (!Array.isArray(p) || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
     samples++;
-    latest = [p[0], p[1]];
+    if (!latest || p[0] > latest[0]) latest = [p[0], p[1]];
     min = min === null ? p[1] : Math.min(min, p[1]);
     max = max === null ? p[1] : Math.max(max, p[1]);
   }
@@ -180,16 +201,25 @@ export default defineHttpPlugin("datadog", {
   // The default connection summary: monitors that are currently alerting.
   alerts: monitors(() => "status:alert"),
   monitors: monitors((args) => (typeof args.query === "string" ? args.query : "")),
+  history: {
+    plan: (args) => ({ body: eventSearch(args, interval(args)) }),
+    project: (data, args) => historicalEvents(args, interval(args), data),
+  },
   metrics: {
-    plan: (args) => ({
-      query: {
-        from: args.now - args.minutes * 60,
-        to: args.now,
-        query: `${args.aggregation}:${args.metric}{${tags(args).join(",") || "*"}}`,
-      },
-    }),
-    project: (data, args) =>
-      summary(args, "metrics", scoped(data, args, "metrics").slice(0, SERIES).map(series)),
+    plan: (args) => {
+      const window = interval(args);
+      return {
+        query: {
+          from: window.start / 1000,
+          to: window.end / 1000,
+          query: `${args.aggregation}:${args.metric}{${tags(args).join(",") || "*"}}`,
+        },
+      };
+    },
+    project: (data, args) => {
+      const { context, rows } = telemetry(data, args, "metrics");
+      return summary(args, "metrics", context, rows.slice(0, SERIES).map(series));
+    },
   },
   logs: events("logs"),
   traces: events("traces"),

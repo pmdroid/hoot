@@ -2,7 +2,7 @@
 
 For “Which checkout monitors exist?” use `datadog_list_monitors` with plain name words such as `checkout`. It returns up to ten matches in any state. For “What's firing?” use `datadog_list_alerting_monitors` without arguments. Neither result reconstructs past transitions.
 
-Anchor the investigation to the reported time and timezone. Choose the shortest look-back covering onset plus a quiet lead-in. Windows end now and accept 1–1440 whole minutes. For an event 20 minutes ago, try 30 minutes and compare timestamps before and after onset. If it falls outside coverage, ask for a dated snapshot. Never substitute today's traffic.
+Resolve the original event time, offset, service and environment. Slack posting time can lag. Ask if unclear. For historical alerts use `datadog_search_events` with the original monitor_id when known. Carry the same start and end into `datadog_query_metrics_range`, `datadog_search_logs_range` and `datadog_search_traces_range`. Compare equal intervals before, during and after onset. Use whole seconds with Z or an offset, up to 24 hours apart. Omit minutes. For current incidents use 1–1440 minutes ending now. If history is unavailable, state the access or retention gap. Never substitute today’s traffic.
 
 1. Carry the same service and environment values in separate fields across reads, for example checkout and prod. Keep filters out of the plain query. If a tag is uncertain, ask which deployment was affected.
 2. Use `datadog_query_metrics` with a known metric name and avg, sum, min or max. Aggregation combines matching series. Compare like units, traffic and scope against a known healthy interval. A longer look-back overlaps the incident. Label it as context if no independent baseline exists.

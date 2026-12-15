@@ -48,6 +48,13 @@ async fn handle(
             }
             include_str!("../../plugins/datadog/fixtures/monitors.json")
         }
+        (Method::POST, "/api/v2/events/search") => {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert!(request["filter"]["from"] == "1765360800000");
+            assert!(request["filter"]["to"] == "1765361699999");
+            assert!(request["filter"]["query"] == "@monitor.id:81 service:checkout env:prod");
+            r#"{"data":[{"id":"historical-event","attributes":{"timestamp":"2025-12-10T10:02:00Z","status":"error","service":"checkout","tags":["env:prod"],"attributes":{"monitor_id":81},"message":"omit-body"}},{"id":"unrelated-alert","attributes":{"timestamp":"2025-12-15T10:02:00Z","service":"checkout","tags":["env:prod"],"attributes":{"monitor_id":81}}}]}"#
+        }
         (Method::GET, "/api/v1/query") => {
             include_str!("../../plugins/datadog/fixtures/metrics.json")
         }
@@ -153,5 +160,29 @@ async fn reviewed_embedded_upgrade_preserves_installation_state(db: PgPool) -> R
             .get("datadog")
             .is_ok()
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn historical_monitor_read_keeps_only_the_requested_incident(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(
+            "datadog_search_events",
+            json!({
+              "start":"2025-12-10T05:00:00-05:00","end":"2025-12-10T10:15:00Z",
+              "monitor_id":"81","service":"checkout","environment":"prod"
+            }),
+        )]),
+        smart_reply("Found a monitor event."),
+    ]);
+    p.ask(1, "U1", "Investigate the earlier checkout alert")
+        .await?;
+    let messages = p.providers.prompts.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(messages.contains("historical-event") && messages.contains("partial"));
+    assert!(!messages.contains("unrelated-alert") && !messages.contains("omit-body"));
+    assert_eq!(p.providers.calls.lock().unwrap().len(), 1);
     Ok(())
 }

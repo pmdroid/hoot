@@ -935,6 +935,19 @@ async fn regional_reads_are_bound_to_one_exact_granted_site() -> Result<()> {
             assert!(plan.covers(&resource));
             assert!(registry.citation(&plan.source_link()).is_some());
         }
+        let history=b.plan("datadog","history",json!({
+           "start":"2025-12-10T05:00:00-05:00","end":"2025-12-10T10:15:00Z","monitor_id":"81","service":"checkout","environment":"prod"
+        })).await?;
+        assert_eq!(
+            history.url.as_str(),
+            format!("https://api.{site}/api/v2/events/search")
+        );
+        assert_eq!(history.access, Access::Read);
+        assert!(history.covers(&resource));
+        assert!(registry.citation(&history.source_link()).is_some());
+        let filter = &history.body.as_ref().unwrap()["filter"];
+        assert_eq!(filter["from"], "1765360800000");
+        assert_eq!(filter["to"], "1765361699999");
         let plan = b
             .plan(
                 "datadog",

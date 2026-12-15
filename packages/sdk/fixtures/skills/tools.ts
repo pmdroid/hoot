@@ -15,6 +15,10 @@ export default definePlugin({
         "datadog_search_logs",
         "datadog_query_metrics",
         "datadog_search_traces",
+        "datadog_search_events",
+        "datadog_search_logs_range",
+        "datadog_search_traces_range",
+        "datadog_query_metrics_range",
       ],
     }),
     defineSkill({

@@ -37,6 +37,6 @@ export default defineAccess({
     details: get(org + "/issues/{issue}/", ["environment"]),
     events: get(org + "/events/", [...window, "dataset", "field", "per_page"]),
     stack: get(project + "/events/{event}/", ["environment"]),
-    releases: get(project + "/releases/", ["per_page"]),
+    releases: get(project + "/releases/", ["per_page", "cursor"]),
   },
 });

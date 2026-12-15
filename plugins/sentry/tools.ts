@@ -1,3 +1,4 @@
+import { coverageSchema, historicalTool } from "../window-schema";
 import { decimalPattern, defineTools, tool, utf8, z } from "../../packages/sdk/tools";
 import { definePlugin, defineSkill } from "../../packages/sdk/index";
 import plugin from "./index";
@@ -75,6 +76,10 @@ const outputs = {
       .max(12),
   }),
   search_events: z.strictObject({
+    coverage: coverageSchema,
+    project: short,
+    source: short,
+    environment: short,
     events: z
       .array(
         z.strictObject({
@@ -88,11 +93,65 @@ const outputs = {
       .max(10),
   }),
   list_releases: z.strictObject({
+    coverage: coverageSchema,
+    project: short,
+    source: short,
     project_releases: z
       .array(z.strictObject({ version: z.string().max(400).nullable(), created: short }))
       .max(10),
   }),
 };
+const [events, releases] = [
+  tool({
+    name: "search_events",
+    output: outputs.search_events,
+    operation: "events",
+    access: "read",
+    capabilities: read,
+    description:
+      "Find up to ten error events with paired issue and event IDs, error types and releases over 1 to 1440 minutes. Use an empty query for all events. For releases use sentry_list_releases.",
+    input: z.strictObject({
+      query: z
+        .string()
+        .max(100)
+        .regex(/^[A-Za-z0-9 ._-]*$/)
+        .describe(
+          "Plain search words, or an empty string for all events. ASCII letters, digits, spaces, dots, underscores and hyphens, up to 100 characters. No search syntax.",
+        ),
+      minutes: z
+        .number()
+        .int()
+        .min(1)
+        .max(1440)
+        .describe("Look-back ending now in minutes, 1 to 1440."),
+      ...scoped,
+    }),
+    example: { query: "timeout", minutes: 30 },
+  }),
+  tool({
+    name: "list_releases",
+    output: outputs.list_releases,
+    operation: "releases",
+    access: "read",
+    capabilities: read,
+    description:
+      "List up to ten project releases created within the last 1 to 43200 minutes. Releases are project-wide and take no environment.",
+    input: z.strictObject({
+      minutes: z
+        .number()
+        .int()
+        .min(1)
+        .max(43200)
+        .describe("Look-back ending now in minutes, 1 to 43200."),
+      project: project
+        .optional()
+        .describe(
+          "Exact org/project from sentry_list_projects. Required in an all-project channel. Omit it in a channel fixed to one project.",
+        ),
+    }),
+    example: { minutes: 1440 },
+  }),
+] as const;
 const tools = defineTools({
   plugin,
   legacy: {
@@ -106,7 +165,7 @@ const tools = defineTools({
   description:
     "Sentry projects, environments, issue summaries, error events, sanitized in-app stack frames and project releases visible to the channel's approved Sentry connection.",
   instructions:
-    "For all-project reads resolve org/project via sentry_list_projects and environment via sentry_list_environments. Omit both in fixed scope. Issue lists cover 1 to 60 minutes. Event IDs are 32 hex characters paired with numeric issue IDs. Releases apply to the whole project.",
+    "For all-project reads resolve org/project via sentry_list_projects and environment via sentry_list_environments. Omit both in fixed scope. Issue lists cover 1 to 60 minutes. Event IDs are 32 hex characters paired with numeric issue IDs. Releases apply to the whole project. For past alerts use sentry_search_events_range and sentry_list_releases_range with start and end in the original event offset. Never substitute recent issues.",
   tools: [
     tool({
       name: "list_projects",
@@ -207,7 +266,7 @@ const tools = defineTools({
       access: "read",
       capabilities: read,
       description:
-        "Read up to 12 sanitized in-app frames (file, line, function) for one event. Use the issue_id and event_id pair from the same sentry_search_events row, never a short issue key. Variables and source context are never returned.",
+        "Read up to 12 sanitized in-app frames (file, line, function) for one event. Use the issue_id and event_id pair from the same sentry_search_events row or sentry_search_events_range row, never a short issue key. Variables and source context are never returned.",
       input: z.strictObject({
         issue_id: issueId,
         event_id: z
@@ -218,55 +277,18 @@ const tools = defineTools({
       }),
       example: { issue_id: "4512345678", event_id: "0123456789abcdef0123456789abcdef" },
     }),
-    tool({
-      name: "search_events",
-      output: outputs.search_events,
-      operation: "events",
-      access: "read",
-      capabilities: read,
-      description:
-        "Find up to ten recent error events with paired issue and event IDs, error types and releases over 1 to 1440 minutes. Use an empty query for all events. For releases use sentry_list_releases.",
-      input: z.strictObject({
-        query: z
-          .string()
-          .max(100)
-          .regex(/^[A-Za-z0-9 ._-]*$/)
-          .describe(
-            "Plain search words, or an empty string for all events. ASCII letters, digits, spaces, dots, underscores and hyphens, up to 100 characters. No search syntax.",
-          ),
-        minutes: z
-          .number()
-          .int()
-          .min(1)
-          .max(1440)
-          .describe("Look-back ending now in minutes, 1 to 1440."),
-        ...scoped,
-      }),
-      example: { query: "timeout", minutes: 30 },
-    }),
-    tool({
-      name: "list_releases",
-      output: outputs.list_releases,
-      operation: "releases",
-      access: "read",
-      capabilities: read,
-      description:
-        "List up to ten project releases created in the last 1 to 43200 minutes (30 days), newest first. Releases are project-wide and take no environment.",
-      input: z.strictObject({
-        minutes: z
-          .number()
-          .int()
-          .min(1)
-          .max(43200)
-          .describe("Look-back ending now in minutes, 1 to 43200."),
-        project: project
-          .optional()
-          .describe(
-            "Exact org/project from sentry_list_projects. Required in an all-project channel. Omit it in a channel fixed to one project.",
-          ),
-      }),
-      example: { minutes: 1440 },
-    }),
+    events,
+    releases,
+    historicalTool(
+      events,
+      "Find up to ten historical errors for the original deployment over at most 24 hours. Return event and issue IDs, event times, releases and coverage. Use an empty query for all errors.",
+    ),
+    historicalTool(
+      releases,
+      "Find project releases by creation time over at most 30 days. Checks up to 100 records and returns up to ten. Omit environment. Creation does not establish deployment.",
+      releases.output,
+      43200,
+    ),
   ],
 });
 
@@ -287,20 +309,28 @@ export default definePlugin({
         "sentry_search_events",
         "sentry_get_stack_trace",
         "sentry_list_releases",
+        "sentry_list_releases_range",
+        "sentry_search_events_range",
       ],
     }),
     defineSkill({
       name: "fixed",
-      description: "List recent issues in the channel’s fixed project and environment.",
+      description: "Check recent issues or historical events and releases in the fixed project.",
       instructions: "./skills/fixed.md",
-      tools: ["sentry_list_issues"],
+      tools: ["sentry_list_issues", "sentry_list_releases_range", "sentry_search_events_range"],
     }),
     defineSkill({
       name: "by_project",
       description:
-        "Discover a project and environment and list their recent issues in an all-project channel.",
+        "Discover a project and environment and check recent issues or historical events and releases in an all-project channel.",
       instructions: "./skills/by-project.md",
-      tools: ["sentry_list_projects", "sentry_list_environments", "sentry_list_project_issues"],
+      tools: [
+        "sentry_list_projects",
+        "sentry_list_environments",
+        "sentry_list_project_issues",
+        "sentry_list_releases_range",
+        "sentry_search_events_range",
+      ],
     }),
   ],
 });

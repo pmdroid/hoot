@@ -25,9 +25,9 @@ A tool-capable model gets these read-only tools while Datadog is shared with the
 | `datadog_search_traces` | Indexed APM spans matching a phrase, or one trace by its hexadecimal trace ID. |
 | `datadog_query_metrics` | A summary of one metric, combined across matching series with `avg`, `sum`, `min` or `max`. |
 
-Log, trace and metric tools take a window in minutes ending now, from 1 to 1,440. Service and environment are optional exact tag values and never part of the search text. Search text allows letters, digits, spaces, dots, underscores and hyphens, without Datadog query syntax.
+Live log, trace and metric tools take a window in minutes ending now, from 1 to 1,440. Service and environment are optional exact tag values and never part of the search text. Search text allows letters, digits, spaces, dots, underscores and hyphens, without Datadog query syntax.
 
-Log and trace searches return metadata for up to ten matches: IDs, timestamps, status, service, span and trace IDs, HTTP status and error kind. A trace search for 16 or more hexadecimal characters looks up that trace ID. Other text is a quoted phrase. Monitor queries, messages, notification lists, tags, raw log bodies and custom attributes stay in Datadog. Metrics return sample counts, latest values and ranges for up to five series. Time windows cover 1–1,440 minutes. Missing results may reflect sampling or tag coverage.
+Log and trace searches return metadata for up to ten matches: IDs, timestamps, status, service, span and trace IDs, HTTP status and error kind. A trace search for 16 or more hexadecimal characters looks up that trace ID. Other text is a quoted phrase. Monitor queries, messages, notification lists, tags, raw log bodies and custom attributes stay in Datadog. Metrics return sample counts, latest values and ranges for up to five series. Live windows cover 1–1,440 minutes. Missing results may reflect sampling or tag coverage.
 
 The [Datadog plugin](https://github.com/pmdroid/hoot/tree/main/plugins/datadog) declares regional routes in `access.ts`, tool schemas and skills in `tools.ts`, and request plans and summaries in `index.ts`. It applies the requested tags and time window and rejects events or series outside the requested service or environment before limiting the results.
 
@@ -44,3 +44,13 @@ To rotate either key, select **Manage → Rotate credentials**, enter both curre
 The Datadog card and setup screen are declared in [plugins/datadog/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/setup.ts) and drawn by the shared Apps renderer. The screen asks for the Datadog site, the API key and the application key. No monitor ID is asked for. **Test connection** validates the key pair. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
 
 Until this Hoot build can run the plugin's setup reads, the generated entry is listed as unavailable and Apps keeps the screen described above. The [parity matrix](https://github.com/pmdroid/hoot/blob/main/packages/sdk/SETUP_PARITY.md) lists what remains before the built-in screen is removed.
+
+## Historical investigations
+
+Use the original alert's event time and timezone. Slack delivery and the current clock can be much later. For events, metrics, logs and spans, send `start` and `end` with whole seconds and a UTC designator or explicit numeric offset. Omit `minutes`. Each interval must end by now and cover at most 24 hours. The start is included and the end excluded.
+
+For a checkout alert at 15:30 with offset +05:30, use 10:00 UTC on the incident date. Use `datadog_search_events` with the monitor ID if available. The [event search endpoint](https://docs.datadoghq.com/api/latest/events/search-events/) requires `events_read`. A monitor's current state cannot establish a past transition.
+
+Use `datadog_search_logs_range` and `datadog_search_traces_range` with the same bounds and tags. Compare `datadog_query_metrics_range` for three intervals, for example 09:45–10:00, 10:00–10:15 and 10:15–10:30 UTC. Enter full timestamps such as `2026-03-10T10:00:00Z`. Keep service, environment, metric and aggregation fixed. Check traffic, units and sample counts before comparing. If the recovery interval is still in the future, leave it open in the report.
+
+Coverage separates the requested interval from the first and last observations. These observations do not imply continuous coverage. A successful empty result means no matches in the searchable data. Retention and indexing depend on the account. A warning, a page limit or missing points can leave partial results. Indexed traces may be sampled. Report permission failures separately and never replace historical evidence with current traffic.

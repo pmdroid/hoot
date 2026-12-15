@@ -1,7 +1,7 @@
 {
   "version": 1,
   "plugin": "datadog",
-  "tool_revision": "c573f76608a9fd16e5b1b8a84ce39eacbe6961e271654324f6368c0e3d3936ab",
+  "tool_revision": "b94cf3442d4d33334f40921b0d4b7add5275ffdf4070fcae8dc97d2d5f328af8",
   "skills": [
     {
       "id": "datadog/analyze_latency",
@@ -38,11 +38,27 @@
           "access": "read"
         },
         {
+          "name": "datadog_query_metrics_range",
+          "access": "read"
+        },
+        {
+          "name": "datadog_search_events",
+          "access": "read"
+        },
+        {
           "name": "datadog_search_logs",
           "access": "read"
         },
         {
+          "name": "datadog_search_logs_range",
+          "access": "read"
+        },
+        {
           "name": "datadog_search_traces",
+          "access": "read"
+        },
+        {
+          "name": "datadog_search_traces_range",
           "access": "read"
         }
       ],
@@ -69,7 +85,7 @@
       "sha256": "639f9f1aa00c1d75638a056ca0065bcdb5dbd12cb140f9e83a7030633a97aa21"
     }
   ],
-  "revision": "15c321351605f3a1f14d40cb3490050318e1eb24d8a932a85cb415210d239405",
+  "revision": "42ab249029ac7a9382db12c501fd2606f4bc59f6a0ed2b2ca0396172c60e6182",
   "bodies": {
     "datadog/analyze_latency": "Compare the latency spike with slow spans in the same window.\n",
     "datadog/datadog": "Identify the affected service and time window before choosing a signal.\n",
