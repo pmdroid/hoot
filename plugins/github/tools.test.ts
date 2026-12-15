@@ -76,7 +76,8 @@ test("descriptions point between related tools", () => {
 test("checks description and SKILL.md state the one-commit rule", () => {
   const description = byName().get("github_list_checks").description;
   const skill = readFileSync(join(import.meta.dir, "SKILL.md"), "utf8");
-  for (const text of [description, skill]) {
+  const guide = readFileSync(join(import.meta.dir, "skills/investigate-ci.md"), "utf8");
+  for (const text of [description, skill, guide]) {
     for (const phrase of ["at read time", "never a time interval", "yesterday", "last 24 hours"])
       expect(text).toContain(phrase);
   }
@@ -86,6 +87,60 @@ test("checks description and SKILL.md state the one-commit rule", () => {
   expect(skill).toContain("one commit at read time");
   expect(skill).toContain("a latest success does not rule out a failed earlier attempt");
   expect(skill).toContain("recovered on retry");
+});
+
+test("the CI specialist lists only its CI tools and keeps the history method", () => {
+  const skills = github.skills;
+  const root = skills.find((s) => s.name === "github")!;
+  const ci = skills.find((s) => s.name === "investigate_ci")!;
+  expect(ci).toMatchObject({ instructions: "./skills/investigate-ci.md" });
+  for (const name of [
+    "github_list_repositories",
+    "github_list_checks",
+    "github_list_workflows",
+    "github_list_workflow_runs",
+    "github_get_workflow_run",
+    "github_get_workflow_run_attempt",
+    "github_list_workflow_jobs",
+    "github_get_workflow_job",
+  ]) {
+    expect(ci.tools).toContain(name);
+    expect(byName().has(name), name).toBe(true);
+  }
+  expect(ci.tools).toHaveLength(8);
+  for (const name of [
+    "github_list_workflows",
+    "github_list_workflow_runs",
+    "github_get_workflow_run",
+    "github_get_workflow_run_attempt",
+    "github_list_workflow_jobs",
+    "github_get_workflow_job",
+  ]) {
+    expect(root.tools).not.toContain(name);
+  }
+  const guide = readFileSync(join(import.meta.dir, "skills/investigate-ci.md"), "utf8");
+  const steps = [
+    "Take the repository, branch and interval",
+    "call `github_list_workflow_runs`",
+    "read each earlier attempt with `github_get_workflow_run_attempt`",
+    "call `github_list_workflow_jobs` to list its jobs and name the failed job and its first failed step",
+    "Lead with the verified answer",
+  ];
+  let last = -1;
+  for (const step of steps) {
+    const at = guide.indexOf(step);
+    expect(at, step).toBeGreaterThan(last);
+    last = at;
+  }
+  for (const claim of [
+    "never “no failures”",
+    "Zero runs is different from a completed clean search",
+    "One retry does not make a test flaky",
+    "timing alone does not show a cause",
+    "Count failed runs, failed attempts and recovered retries separately",
+    "A failed tool means “not checked”, never “none found”",
+  ])
+    expect(guide).toContain(claim);
 });
 
 test("provider instructions cover discovery, refs, paging, excerpts and PRs versus issues and checks", () => {

@@ -2104,6 +2104,7 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     Ok(())
 }
 
+mod ci_history;
 mod credentials;
 
 mod failures;

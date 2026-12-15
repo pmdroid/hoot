@@ -360,7 +360,7 @@ const tools = defineTools({
       access: "read",
       capabilities: read,
       description:
-        "List CI check runs for one commit, branch or tag at read time, never a time interval. Returns counts over one page of 50 runs, up to 20 rows (non-success first), sha and coverage. For a pull request pass its head_sha from github_get_pull_request, never the PR number. For yesterday or last 24 hours, use workflow history tools when they are registered; otherwise say which SHA was checked and that the interval was not. Page 2+ requires the 40-character sha.",
+        "List CI check runs for one commit, branch or tag at read time, never a time interval. Returns counts over one page of 50 runs, up to 20 rows (non-success first), sha and coverage. For a pull request pass its head_sha from github_get_pull_request, never the PR number. For yesterday or last 24 hours, use the investigate_ci skill's workflow history tools when they are registered; otherwise say which SHA was checked and that the interval was not. Page 2+ requires the 40-character sha.",
       input: z.strictObject({
         repo,
         git_ref: gitRef.describe(
@@ -550,14 +550,24 @@ export default definePlugin({
         "github_get_pull_request",
         "github_list_pull_request_files",
         "github_list_checks",
+        "github_list_issues",
+        "github_get_issue",
+      ],
+    }),
+    defineSkill({
+      name: "investigate_ci",
+      description:
+        "Investigate CI history over a time window: workflow runs, earlier attempts, failed jobs and steps, and what was not checked.",
+      instructions: "./skills/investigate-ci.md",
+      tools: [
+        "github_list_repositories",
+        "github_list_checks",
         "github_list_workflows",
         "github_list_workflow_runs",
         "github_get_workflow_run",
         "github_get_workflow_run_attempt",
         "github_list_workflow_jobs",
         "github_get_workflow_job",
-        "github_list_issues",
-        "github_get_issue",
       ],
     }),
   ],
