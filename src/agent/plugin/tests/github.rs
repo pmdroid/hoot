@@ -259,8 +259,16 @@ async fn the_model_receives_manifest_tools_and_github_notes_once() {
     let names = offered(&requests[0]);
     let unique: BTreeSet<_> = names.iter().map(String::as_str).collect();
     assert_eq!(unique.len(), names.len(), "duplicate tool names");
+    let history = [
+        "github_get_workflow_job",
+        "github_get_workflow_run",
+        "github_get_workflow_run_attempt",
+        "github_list_workflow_jobs",
+        "github_list_workflow_runs",
+        "github_list_workflows",
+    ];
     for name in NAMES {
-        assert!(unique.contains(name), "{name}");
+        assert_eq!(unique.contains(name), !history.contains(&name), "{name}");
     }
     let manifest: Value = serde_json::from_str(BUNDLED).unwrap();
     let declared: Vec<_> = manifest["providers"]
@@ -285,6 +293,7 @@ async fn the_model_receives_manifest_tools_and_github_notes_once() {
     let core = system.find("Only call tools in this request").unwrap();
     assert!(system.find("- github/github: ").unwrap() > core);
     assert_eq!(system.matches("- github/github: ").count(), 1);
+    assert_eq!(system.matches("- github/investigate_ci: ").count(), 1);
     // The removed core-prompt duplicate stays out.
     assert!(!system.contains("Check the PR head SHA before attributing"));
     assert!(!system.contains("acme"));

@@ -62,6 +62,26 @@ Tool names, descriptions, input schemas, examples and the GitHub agent instructi
 | `github_list_workflow_jobs` | `jobs` |
 | `github_get_workflow_job` | `job` |
 
+## CI history questions
+
+For “Did CI fail in a repository on main in the last 24 hours?”, use the GitHub plugin's `investigate_ci` skill (guide at [`plugins/github/skills/investigate-ci.md`](https://github.com/pmdroid/hoot/blob/main/plugins/github/skills/investigate-ci.md)). It keeps the default `github` skill for frame-to-change tracing and lists the CI workflow tools separately.
+
+What the plugin and host enforce:
+
+* **Pinned commits:** check pages above page 1 require a 40-character commit SHA as `git_ref`, and workflow, attempt, job and check responses echo the resolved `sha`; commit IDs and job IDs are decimal strings, never URLs.
+* **Coverage:** every time-window or history result carries one bounded row array, `partial`, and `coverage` (`scope`, `pages`, `seen`, `total`, `reason`). `partial` is true only when `reason` explains why the read is incomplete, and the host records partial results as such.
+* **Fail-closed reads:** a failed request fails that tool call and does not turn into rows. Reads requiring missing GitHub App permissions fail closed while existing tools keep working, and the host stops the investigation rather than letting a failure look like an all-clear.
+* **Time windows:** `github_list_workflow_runs` validates absolute UTC `start` and `end` and echoes `start`, `end` and `time_field: "created"`; its upstream query filters on `created`. Runs created before the window and re-run inside it are excluded.
+* **Bounded evidence:** rows and steps are capped and ranked with failures first; no patches, raw logs or credentials enter tool output.
+
+What depends on the model following the guide:
+
+* Choosing `github_list_workflow_runs` for time questions instead of `github_list_checks`, and computing absolute timestamps from the current clock.
+* Reading earlier attempts when `attempt > 1` even if the run is green, and listing jobs and the first failed step for a failed attempt.
+* Wording the answer: leading with the verified result, naming the branch and interval and gaps, distinguishing zero runs from a completed clean search, counting failed runs, attempts and recovered retries separately, and never calling a partial or failed read “clean”.
+
+The host does not rewrite model prose. If a model ignores a partial result and calls the day clean, Hoot still records the result as partial and the remaining wording is only model guidance.
+
 ## Generated Apps screen
 
 The GitHub card and setup screen are declared in [plugins/github/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/github/setup.ts) and drawn by the shared Apps renderer. The screen asks for the GitHub App with its App ID, slug, owner and PEM file, or the App's user OAuth with an owner login. **Install on GitHub** starts the installation and **List repositories** tests it. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
