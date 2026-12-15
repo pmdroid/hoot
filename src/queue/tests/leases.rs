@@ -215,3 +215,82 @@ async fn reclaim_cannot_consume_a_confirmation_twice(pool: PgPool) -> Result<()>
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn deep_dive_finishes_under_the_original_renewed_lease(pool: PgPool) -> Result<()> {
+    use crate::{Evidence, agent};
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::Notify;
+
+    let app = controlled(pool).await?;
+    let job = next(&app, Stage::Read).await?;
+    let limits = app.config.limits.resolve("deep dive");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let tick = Arc::new(Notify::new());
+    let resumed = Arc::new(Notify::new());
+    let work = agent::run(
+        agent::Input {
+            model: &job.model,
+            question: "deep dive",
+            tools: true,
+            history: &[],
+            explicit: None,
+            limits,
+            deadline: tokio::time::Instant::now() + limits.duration,
+        },
+        None,
+        {
+            let count = requests.clone();
+            let tick = tick.clone();
+            let resumed = resumed.clone();
+            move |request| {
+                let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                let tick = tick.clone();
+                let resumed = resumed.clone();
+                async move {
+                    assert!(request.to_string().len() <= limits.bytes);
+                    if n.is_multiple_of(2) {
+                        tick.notify_one();
+                        resumed.notified().await;
+                    }
+                    let choice = if n <= 50 {
+                        json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
+                            "type":"function","id":format!("r{n}"),"function":{"name":"sentry_list_issues","arguments":json!({"minutes":n}).to_string()}
+                        }]}})
+                    } else {
+                        assert_eq!(n, 51);
+                        assert!(request.get("tools").is_none());
+                        json!({"finish_reason":"stop","message":{"role":"assistant","content":"complete"}})
+                    };
+                    Ok(
+                        json!({"model":"google/flash","id":"fixture","choices":[choice],"usage":{"prompt_tokens":100,"completion_tokens":10,"cost":0.001}}),
+                    )
+                }
+            }
+        },
+        |minutes| async move {
+            Ok(Evidence {
+                minutes,
+                from: "start".into(),
+                to: "end".into(),
+                issues: vec![],
+            })
+        },
+    );
+    let answer = lease::run(&app, &job, work, |_| async {
+        tick.notified().await;
+        advance(&app, 10).await.unwrap();
+        assert!(claim(&app).await.unwrap().is_none());
+        resumed.notify_one();
+    })
+    .await??;
+    assert_eq!(requests.load(Ordering::Relaxed), 51);
+    assert_eq!(answer.notes.evidence.len(), 50);
+    complete(&app, &job, &answer.text).await?;
+    Ok(())
+}

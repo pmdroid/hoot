@@ -50,6 +50,7 @@ impl GithubApp {
 }
 
 pub struct Config {
+    pub limits: crate::limits::Policy,
     pub team_id: String,
     pub app_id: String,
     pub bot_user_id: String,
@@ -105,6 +106,7 @@ impl Config {
             .and_then(|b| b.try_into().ok())
             .ok_or_else(|| anyhow!("HOOT_ENCRYPTION_KEY must be 32 bytes in standard Base64"))?;
         Ok(Self {
+            limits: crate::limits::Policy::from_env()?,
             database_url,
             generation,
             key,

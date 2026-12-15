@@ -1,7 +1,7 @@
 //! Fixed-host provider adapters. Callers authorize every investigation read.
 //! The shared HTTP client disables redirects. Credentials are per request.
 //!
-//! Up to eight simultaneous requests, 12 seconds per call. Chat has a 64 KiB
+//! Up to eight simultaneous requests, 12 seconds per call. Chat has a configurable
 //! request ceiling and 1,800 generated tokens per round. OpenRouter routes must
 //! respect the account's guardrails, deny data collection and cost at most
 //! $20/M input and $80/M output tokens with no fixed request charge. Set
@@ -30,6 +30,8 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Client {
+    pub(crate) limits: crate::limits::Policy,
+    context: std::sync::Arc<std::sync::Mutex<Option<openrouter::Window>>>,
     #[cfg(test)]
     linear_endpoint: Option<String>,
     #[cfg(test)]
@@ -44,6 +46,8 @@ pub struct Client {
 
 pub fn new(http: reqwest::Client) -> Client {
     Client {
+        limits: Default::default(),
+        context: Default::default(),
         #[cfg(test)]
         linear_endpoint: None,
         #[cfg(test)]
@@ -74,6 +78,9 @@ impl Providers for Client {
             "datadog" => datadog::query(self, key, &w.datadog_site, action).await,
             _ => sentry::query(self, key, w, action).await,
         }
+    }
+    async fn context_length(&self, key: &str, model: &str) -> Result<Option<usize>> {
+        self.window(key, model).await
     }
     async fn models(&self, key: &str) -> Result<Vec<Model>> {
         self.catalog(key).await

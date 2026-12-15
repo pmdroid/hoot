@@ -243,24 +243,24 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn six_reads_and_a_refused_seventh_produce_one_slack_answer(db: PgPool) -> Result<()> {
+async fn fifty_reads_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     {
         let mut choices = p.providers.choices.lock().unwrap();
-        for n in 1..=6 {
+        for n in 1..=50 {
             let mut read = batch(&[("sentry_list_issues", json!({"minutes":n}))]);
             read["message"]["tool_calls"][0]["id"] = json!(format!("lookup-{n}"));
             choices.push_back(read);
         }
         choices.push_back(batch(&[("hoot_list_connections", json!({}))]));
     }
-    p.ask(1, "U1", "Investigate timeouts").await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 6);
+    p.ask(1, "U1", "Deep dive into timeouts").await?;
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 50);
     assert!(p.providers.calls.lock().unwrap().is_empty());
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 7);
-    assert!(offered(&prompts[6]).is_empty());
-    assert!(prompts[6].to_string().contains("Payment timeout"));
+    assert_eq!(prompts.len(), 51);
+    assert!(offered(&prompts[50]).is_empty());
+    assert!(prompts[50].to_string().contains("Payment timeout"));
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     let answer = &posts[0].3;
