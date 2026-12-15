@@ -3,79 +3,18 @@ use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{os::unix::fs::DirBuilderExt, process::Stdio, time::Duration};
 
+mod fragment;
+pub(crate) use fragment::{hint, normalize};
+
+pub fn problem(html: &str) -> Option<&'static str> {
+    fragment::parse(html).err()
+}
+
 pub fn valid(html: &str) -> bool {
     problem(html).is_none()
 }
-
-/// Why a fragment is refused, as a fixed label for logs and corrections.
-/// `oversize` is only about length; a tag outside the list is
-/// `unsupported_tag`, never folded into another class.
-pub fn problem(html: &str) -> Option<&'static str> {
-    if html.trim().is_empty() {
-        return Some("empty");
-    }
-    if html.len() > 2400 {
-        return Some("oversize");
-    }
-    if html.contains('\0') {
-        return Some("control_character");
-    }
-    let mut stack = Vec::new();
-    for part in html.split('<').skip(1) {
-        let Some((tag, _)) = part.split_once('>') else {
-            return Some("unclosed_tag");
-        };
-        if let Some(end) = tag.strip_prefix('/') {
-            if stack.pop() != Some(end) {
-                return Some("unbalanced");
-            }
-            continue;
-        }
-        let (name, style) = tag.split_once(' ').unwrap_or((tag, ""));
-        if !matches!(
-            name,
-            "div"
-                | "span"
-                | "p"
-                | "section"
-                | "main"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "button"
-                | "strong"
-                | "ul"
-                | "li"
-        ) {
-            return Some("unsupported_tag");
-        }
-        if stack.len() >= 20 {
-            return Some("too_deep");
-        }
-        if !style.is_empty() {
-            let Some(css) = style
-                .strip_prefix("style=\"")
-                .and_then(|s| s.strip_suffix('"'))
-            else {
-                return Some("unsupported_attribute");
-            };
-            if !css
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b" .-:#%,;()".contains(&c))
-                || css.to_ascii_lowercase().contains("url")
-            {
-                return Some("unsafe_style");
-            }
-        }
-        stack.push(name)
-    }
-    if !stack.is_empty() {
-        return Some("unbalanced");
-    }
-    (!html.contains('<')).then_some("no_markup")
-}
 pub fn document(html: &str) -> Result<String> {
-    ensure!(valid(html), "invalid fragment");
+    let html = normalize(html).map_err(anyhow::Error::msg)?;
     Ok(format!(
         r#"<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>body{{margin:0;font:16px system-ui;color:#211938}}*{{box-sizing:border-box}}</style>{html}"#
     ))
@@ -151,6 +90,7 @@ pub fn png(bytes: &[u8]) -> bool {
 pub struct Outline {
     pub title: String,
     pub alt: String,
+    pub flow: String,
 }
 
 fn clean(text: &str, max: usize) -> String {
@@ -188,10 +128,12 @@ pub fn outline(html: &str) -> Outline {
                 }
             } else {
                 let name = tag.split(' ').next().unwrap_or_default();
-                if matches!(name, "h1" | "h2" | "h3") {
+                if matches!(name, "h1" | "h2" | "h3" | "h4") {
                     headings.push((name.to_owned(), String::new()));
                 }
-                open.push(name);
+                if name != "br" {
+                    open.push(name);
+                }
             }
             rest
         };
@@ -199,7 +141,7 @@ pub fn outline(html: &str) -> Outline {
         if text.is_empty() {
             continue;
         }
-        let target = if open.iter().any(|t| matches!(*t, "h1" | "h2" | "h3")) {
+        let target = if open.iter().any(|t| matches!(*t, "h1" | "h2" | "h3" | "h4")) {
             headings.last_mut().map(|(_, t)| t)
         } else {
             None
@@ -236,7 +178,39 @@ pub fn outline(html: &str) -> Outline {
             sections.join(", ")
         )
     };
+    let mut labels = if sections.len() >= 2 {
+        sections
+    } else {
+        headings
+            .iter()
+            .filter(|(name, _)| name != "h1")
+            .map(|(_, t)| t.as_str())
+            .chain(body.iter().map(String::as_str))
+            .collect()
+    };
+    if labels.is_empty() {
+        labels.push(&title);
+    }
+    let flow = labels
+        .into_iter()
+        .flat_map(|label| label.split(['→', '↓']))
+        .map(str::trim)
+        .filter(|label| !label.is_empty() && !matches!(*label, "-" | "--"))
+        .take(12)
+        .map(|label| {
+            format!(
+                "[{}]",
+                label
+                    .chars()
+                    .filter(|c| *c != '`')
+                    .take(64)
+                    .collect::<String>()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n  ↓\n");
     Outline {
+        flow,
         alt: clean(&alt, 1000),
         title,
     }
@@ -245,10 +219,10 @@ pub fn outline(html: &str) -> Outline {
 /// True when text contains an HTML element tag. Used to keep generated markup
 /// out of Slack text, fallback text and stored history.
 pub fn has_markup(text: &str) -> bool {
-    const TAGS: [&str; 30] = [
-        "div", "span", "p", "section", "main", "h1", "h2", "h3", "h4", "button", "strong", "ul",
-        "ol", "li", "html", "body", "head", "style", "script", "svg", "img", "a", "table", "tr",
-        "td", "br", "header", "footer", "nav", "iframe",
+    const TAGS: [&str; 33] = [
+        "pre", "code", "em", "div", "span", "p", "section", "main", "h1", "h2", "h3", "h4",
+        "button", "strong", "ul", "ol", "li", "html", "body", "head", "style", "script", "svg",
+        "img", "a", "table", "tr", "td", "br", "header", "footer", "nav", "iframe",
     ];
     let lower = text.to_ascii_lowercase();
     lower.split('<').skip(1).any(|part| {
@@ -258,7 +232,8 @@ pub fn has_markup(text: &str) -> bool {
             .take_while(|c| c.is_ascii_alphanumeric())
             .collect();
         let after = part[name.len()..].chars().next();
-        TAGS.contains(&name.as_str()) && matches!(after, None | Some(' ' | '>' | '/' | '\n' | '\t'))
+        TAGS.contains(&name.as_str())
+            && matches!(after, None | Some(' ' | '>' | '/' | '\n' | '\t' | '\r'))
     })
 }
 

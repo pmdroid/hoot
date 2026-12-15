@@ -120,6 +120,27 @@ fn only_an_explicit_request_addressed_to_hoot_can_render() {
 }
 
 #[tokio::test]
+async fn correction_stages_only_normalized_html() {
+    let renderer = FakeRenderer::default();
+    let notes = Mutex::new(Notes::default());
+    let bad = stage_html(&notes, "<svg>private</svg>");
+    assert_eq!(bad["generated"], false);
+    assert!(!bad["hint"].as_str().unwrap().contains("private"));
+    assert!(notes.lock().unwrap().html.is_none());
+    let good = stage_html(&notes, "<div class='box'>Input → Check<br/>Done</div>");
+    assert_eq!(good["generated"], true);
+    render_once(&renderer, &notes, true).await.unwrap();
+    assert_eq!(renderer.calls.load(Ordering::Relaxed), 1);
+    let n = notes.lock().unwrap();
+    let html = &n.visual.as_ref().unwrap().html;
+    assert_eq!(html, "<div>Input → Check<br>Done</div>");
+    assert!(
+        fallback(html, "Input is checked.", RENDER_FAILED)
+            .contains("[Input]\n  ↓\n[Check]\n  ↓\n[Done]")
+    );
+}
+
+#[tokio::test]
 async fn renders_once_and_keeps_the_validated_png() {
     let renderer = FakeRenderer::default();
     let notes = Mutex::new(Notes::default());
@@ -150,8 +171,23 @@ async fn renderer_failure_and_pending_proposals_stop_safely() {
     renderer.fail.store(true, Ordering::Relaxed);
     let notes = Mutex::new(Notes::default());
     stage_html(&notes, RULECHECK);
-    let error = render_once(&renderer, &notes, true).await.unwrap_err();
-    assert_eq!(error, Failure::App("visual renderer"));
+    for _ in 0..2 {
+        let result = render_once(&renderer, &notes, true).await.unwrap();
+        assert_eq!(result["reason"], RENDER_FAILED);
+    }
+    assert_eq!(renderer.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(stage_html(&notes, "<p>Replacement</p>")["generated"], false);
+    let text = fallback(RULECHECK, RULECHECK, RENDER_FAILED);
+    assert!(!artifacts::has_markup(&text));
+    assert!(text.contains("[Load rules]"));
+    let mixed = fallback(
+        RULECHECK,
+        "Run `rulecheck` in CI.\n```html\n<main>private</main>\n```",
+        RENDER_FAILED,
+    );
+    assert!(mixed.starts_with("Run `rulecheck` in CI."));
+    assert!(!mixed.contains("private"));
+    assert_eq!(mixed.matches("```").count(), 2);
     assert!(notes.lock().unwrap().render_failed);
     assert!(notes.lock().unwrap().visual.is_none());
     assert!(!RENDER_FAILED.contains('<'));

@@ -29,7 +29,7 @@ pub const DOWNLOAD: &str = "hoot_visual_download";
 pub const REGENERATE: &str = "hoot_visual_regenerate";
 pub const BLOCK: &str = "hoot_visual";
 
-pub const RENDER_FAILED: &str = "I couldn’t render the visual this time. Try again in a moment.";
+pub const RENDER_FAILED: &str = "I couldn’t render the image.";
 pub const NO_MARKUP: &str = "I prepared a visual but can’t show its markup here. Ask me to draw it again and I’ll post it as an image.";
 const UPLOAD_SCOPE: &str = "I rendered the visual but couldn’t upload it to Slack. Ask a Slack admin to add the files:write scope to Hoot, then ask again.";
 const UPLOAD_FAILED: &str =
@@ -94,10 +94,17 @@ pub(crate) fn directed(job: &Job, reply_mode: &str) -> bool {
 /// Record the model's fragment. One visual per message.
 pub(crate) fn stage_html(notes: &Mutex<Notes>, html: &str) -> Value {
     let mut n = notes.lock().unwrap();
+    if n.render_failed {
+        return json!({"generated":false,"reason":RENDER_FAILED});
+    }
     if n.visual.is_some() {
         return json!({"generated":false,"reason":"This message already has a rendered visual. Hoot posts one visual per request."});
     }
-    n.html = Some(html.to_owned());
+    let html = match artifacts::normalize(html) {
+        Ok(html) => html,
+        Err(hint) => return json!({"generated":false,"hint":hint}),
+    };
+    n.html = Some(html);
     json!({"generated":true,"next":"Call artifact_render_png once."})
 }
 
@@ -115,6 +122,9 @@ pub(crate) async fn render_once(
     }
     let html = {
         let n = notes.lock().unwrap();
+        if n.render_failed {
+            return Ok(render_failure());
+        }
         if n.visual.is_some() {
             return Ok(
                 json!({"rendered":true,"note":"Already rendered. Hoot posts it once. Reply with one short caption."}),
@@ -136,9 +146,31 @@ pub(crate) async fn render_once(
         }
         _ => {
             notes.lock().unwrap().render_failed = true;
-            Err(Failure::App("visual renderer"))
+            Ok(render_failure())
         }
     }
+}
+
+fn render_failure() -> Value {
+    json!({"rendered":false,"reason":RENDER_FAILED,"next":"Keep the explanation in plain text. Hoot will append a text diagram. Do not retry or repeat HTML."})
+}
+
+pub(crate) fn fallback(html: &str, explanation: &str, reason: &str) -> String {
+    let Ok(html) = artifacts::normalize(html) else {
+        return reason.into();
+    };
+    let outline = artifacts::outline(&html);
+    let text = explanation.split("```").next().unwrap_or_default().trim();
+    let safe = if text.is_empty()
+        || text.contains(['<', '>', '\0'])
+        || text.contains("://")
+        || text.contains("www.")
+    {
+        &outline.alt
+    } else {
+        text
+    };
+    format!("{safe}\n\n```\n{}\n```\n{reason}", outline.flow)
 }
 
 /// The first short line of the model's reply, or the fragment's title.
@@ -311,6 +343,7 @@ pub(crate) struct Stored {
     version: i32,
     key_id: String,
     png: Vec<u8>,
+    source: Vec<u8>,
     title: String,
     caption: String,
     alt_text: String,
@@ -320,7 +353,7 @@ pub(crate) struct Stored {
 /// The visual this send-stage run delivers, if any.
 pub(crate) async fn stored(app: &App, job: &Job) -> Result<Option<Stored>> {
     Ok(sqlx::query_as(
-        "SELECT id,handle,version,key_id,png,title,caption,alt_text,file_id FROM visual_artifacts
+        "SELECT id,handle,version,key_id,png,source,title,caption,alt_text,file_id FROM visual_artifacts
          WHERE run_id=$1 AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5
            AND actor=$6 AND scope_revision=$7 AND expires_at > now()",
     )
@@ -381,6 +414,9 @@ pub(crate) async fn deliver(
             } else {
                 UPLOAD_FAILED
             };
+            let source: Source =
+                serde_json::from_slice(&open(&app.config, &v.key_id, v.id, "source", &v.source)?)?;
+            let text = fallback(&source.html, &v.caption, text);
             // Keep the shared history truthful about what the thread shows,
             // and never post this version later. Regenerate stays available.
             let mut tx = app.db.begin().await?;
@@ -388,7 +424,7 @@ pub(crate) async fn deliver(
                 AND stage='send' AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()")
                 .bind(job.id)
                 .bind(job.token)
-                .bind(text)
+                .bind(&text)
                 .execute(&mut *tx)
                 .await?;
             ensure!(updated.rows_affected() == 1, "job lease lost");
@@ -397,7 +433,7 @@ pub(crate) async fn deliver(
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
-            let delivery = queue::dispatch(app, job, app.slack.post(job, text)).await?;
+            let delivery = queue::dispatch(app, job, app.slack.post(job, &text)).await?;
             return worker::settle(app, job, delivery, started).await;
         }
     };
