@@ -1,7 +1,7 @@
 //! Shared connection metadata and bounded JSON transport.
 use super::{datadog, linear};
 use crate::Operation;
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use serde_json::Value;
 #[derive(Clone, Debug)]
 pub enum Target {
@@ -109,15 +109,6 @@ pub(super) async fn logged(
     );
     result
 }
-pub(super) fn label(v: &Value) -> Result<&str> {
-    let s = v.as_str().context("missing label")?;
-    ensure!(
-        !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control),
-        "invalid label"
-    );
-    Ok(s)
-}
-
 // The tracing subscriber in the log redaction test is thread-local. Avoid
 // concurrent first registration of its callsite from another test runtime.
 #[cfg(test)]
