@@ -5,15 +5,15 @@ import linear from "./tools";
 import cases from "./tool-cases.json";
 
 const BINDINGS = {
-  linear_comment: ["Comment", "write"],
+  linear_add_comment: ["Comment", "write"],
   linear_create_issue: ["Create", "write"],
   linear_follow_issue: ["Follow", "write"],
   linear_get_project: ["GetProject", "read"],
-  linear_issue: ["issue", "read"],
+  linear_get_issue: ["issue", "read"],
   linear_list_open_issues: ["OpenIssues", "read"],
   linear_list_projects: ["Projects", "read"],
   linear_list_teams: ["Teams", "read"],
-  linear_search_issues: ["Search", "read"],
+  linear_search_issue_titles: ["Search", "read"],
   linear_update_status: ["Status", "write"],
 };
 
@@ -32,7 +32,7 @@ test("declares the ten public tools on the planner's operations and keeps access
   // is a confirmed proposal for any connected channel.
   for (const t of p.tools)
     expect(t.capabilities.includes("writer")).toBe(
-      ["linear_create_issue", "linear_comment", "linear_update_status"].includes(t.name),
+      ["linear_create_issue", "linear_add_comment", "linear_update_status"].includes(t.name),
     );
 });
 
@@ -44,11 +44,13 @@ test("descriptions end with a valid example and route between lookup, search and
   }
   const description = (name: string) =>
     provider().tools.find((t: any) => t.name === name).description;
-  expect(description("linear_issue")).toContain("linear_search_issues");
-  expect(description("linear_search_issues")).toContain("linear_list_open_issues");
+  expect(description("linear_get_issue")).toContain("linear_search_issue_titles");
+  expect(description("linear_search_issue_titles")).toContain("linear_list_open_issues");
   expect(description("linear_list_open_issues")).toContain("without a project");
   expect(description("linear_create_issue")).toContain("a team key alone is enough");
-  expect(description("linear_comment")).toContain("Nothing is posted until the requester confirms");
+  expect(description("linear_add_comment")).toContain(
+    "Nothing is posted until the requester confirms",
+  );
 });
 
 test("instructions explain teams, projects, keys, paging, ambiguity and confirmation", () => {
@@ -56,7 +58,7 @@ test("instructions explain teams, projects, keys, paging, ambiguity and confirma
   for (const phrase of [
     "Teams own issues",
     "an issue can have no project",
-    "read it with linear_issue and never search for it",
+    "read it with linear_get_issue and never search for it",
     "call linear_list_open_issues directly",
     "an empty project or project list does not mean a team has no open work",
     "pass next_cursor as after",
@@ -80,7 +82,7 @@ test("shared cases match the Zod inputs", () => {
   }
 });
 
-test("linear_issue keeps its meaning: only the standalone lookup may use the name", () => {
+test("linear_get_issue keeps its meaning: only the standalone lookup may use the name", () => {
   const decl = (operation: string) =>
     defineTools({
       plugin,
@@ -88,7 +90,7 @@ test("linear_issue keeps its meaning: only the standalone lookup may use the nam
       description: "Linear issues.",
       tools: [
         tool({
-          name: "issue",
+          name: "get_issue",
           operation: operation as any,
           access: "read",
           capabilities: ["linear"],
@@ -99,7 +101,7 @@ test("linear_issue keeps its meaning: only the standalone lookup may use the nam
       ],
     });
   expect(() => decl("issue")).not.toThrow();
-  expect(() => decl("Search")).toThrow("linear_issue is reserved for linear/issue");
+  expect(() => decl("Search")).toThrow("linear_get_issue is reserved for linear/issue");
 });
 
 test("the manifest is deterministic", () => {

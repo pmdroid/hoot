@@ -2,16 +2,17 @@
   "host": [
     "slack_read_channel",
     "slack_search_messages",
-    "response_behavior",
-    "config_connections",
-    "manage_connection",
-    "artifact_html",
-    "artifact_render"
+    "slack_set_response_mode",
+    "hoot_list_connections",
+    "hoot_manage_connection",
+    "artifact_create_html",
+    "artifact_render_png"
   ],
   "removed": [
-    "artifact_upload"
+    "artifact_upload",
+    "artifact_upload_file"
   ],
-  "proposed17": {
+  "renamed": {
     "linear_issue": "linear_get_issue",
     "linear_search_issues": "linear_search_issue_titles",
     "linear_comment": "linear_add_comment",
@@ -28,49 +29,48 @@
     "config_connections": "hoot_list_connections",
     "manage_connection": "hoot_manage_connection",
     "artifact_html": "artifact_create_html",
-    "artifact_render": "artifact_render_png",
-    "artifact_upload": "artifact_upload_file"
+    "artifact_render": "artifact_render_png"
   },
   "providers": {
     "datadog": {
       "datadog_list_monitors": "monitors",
-      "datadog_monitors": "alerts",
+      "datadog_list_alerting_monitors": "alerts",
       "datadog_query_metrics": "metrics",
       "datadog_search_logs": "logs",
-      "datadog_traces": "traces"
+      "datadog_search_traces": "traces"
     },
     "github": {
-      "github_checks": "checks",
+      "github_list_checks": "checks",
       "github_get_issue": "issue",
       "github_get_pull_request": "pull",
       "github_list_issues": "issues",
       "github_list_pull_requests": "pulls",
       "github_list_repositories": "repositories",
-      "github_pull_request_files": "files",
+      "github_list_pull_request_files": "files",
       "github_read_file": "contents",
       "github_search_code": "search"
     },
     "linear": {
-      "linear_comment": "Comment",
+      "linear_add_comment": "Comment",
       "linear_create_issue": "Create",
       "linear_follow_issue": "Follow",
       "linear_get_project": "GetProject",
-      "linear_issue": "issue",
+      "linear_get_issue": "issue",
       "linear_list_open_issues": "OpenIssues",
       "linear_list_projects": "Projects",
       "linear_list_teams": "Teams",
-      "linear_search_issues": "Search",
+      "linear_search_issue_titles": "Search",
       "linear_update_status": "Status"
     },
     "sentry": {
-      "sentry_issue_details": "details",
-      "sentry_issues": "issues",
+      "sentry_get_issue": "details",
+      "sentry_list_issues": "issues",
       "sentry_list_environments": "environments",
       "sentry_list_projects": "projects",
-      "sentry_project_issues": "issues",
-      "sentry_releases": "releases",
+      "sentry_list_project_issues": "issues",
+      "sentry_list_releases": "releases",
       "sentry_search_events": "events",
-      "sentry_stack_trace": "stack"
+      "sentry_get_stack_trace": "stack"
     }
   }
 }

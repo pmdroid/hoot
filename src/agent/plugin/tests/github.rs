@@ -4,13 +4,13 @@ use super::*;
 
 const CASES: &str = include_str!("../../../../plugins/github/tool-cases.json");
 const NAMES: [&str; 9] = [
-    "github_checks",
+    "github_list_checks",
     "github_get_issue",
     "github_get_pull_request",
     "github_list_issues",
     "github_list_pull_requests",
     "github_list_repositories",
-    "github_pull_request_files",
+    "github_list_pull_request_files",
     "github_read_file",
     "github_search_code",
 ];
@@ -71,8 +71,8 @@ fn the_manifest_replaces_the_built_in_github_definitions() {
             .definition()
             .description
     };
-    assert!(description("github_checks").contains("never the PR number"));
-    assert!(description("github_pull_request_files").contains("No patches or contents"));
+    assert!(description("github_list_checks").contains("never the PR number"));
+    assert!(description("github_list_pull_request_files").contains("No patches or contents"));
 
     let guidance = offer.guidance();
     assert_eq!(guidance.matches("- GitHub: ").count(), 1);
@@ -81,7 +81,7 @@ fn the_manifest_replaces_the_built_in_github_definitions() {
         "pass it as git_ref to github_read_file",
         "continue with start_line",
         "Pull requests and issues share numbers",
-        "pass that SHA to github_checks",
+        "pass that SHA to github_list_checks",
     ] {
         assert!(guidance.contains(part), "{part}");
     }
@@ -135,10 +135,13 @@ async fn a_pull_request_investigation_dispatches_the_bound_host_actions() {
             json!({"repo":"hoot","number":42}),
         ),
         (
-            "github_pull_request_files",
+            "github_list_pull_request_files",
             json!({"repo":"hoot","number":42}),
         ),
-        ("github_checks", json!({"repo":"hoot","git_ref":"abcdef1"})),
+        (
+            "github_list_checks",
+            json!({"repo":"hoot","git_ref":"abcdef1"}),
+        ),
         (
             "github_read_file",
             json!({"repo":"hoot","path":"src/lib.rs","start_line":121,"git_ref":"abcdef1"}),
@@ -172,7 +175,7 @@ async fn invalid_github_calls_never_reach_the_host() {
     let offer = Arc::new(bundled().offer(&connected()));
     for (name, args) in [
         // A PR number is not a ref for checks.
-        ("github_checks", json!({"repo":"hoot","number":42})),
+        ("github_list_checks", json!({"repo":"hoot","number":42})),
         ("github_read_file", json!({"repo":"hoot","path":"../.env"})),
         (
             "github_read_file",
@@ -191,8 +194,8 @@ async fn invalid_github_calls_never_reach_the_host() {
         assert!(host.calls.lock().unwrap().is_empty());
         assert_eq!(host.failure.get(), Some(&Failure::Model));
     }
-    // Names from the closed rename proposal are not tools on this branch.
-    for name in ["github_list_pull_request_files", "github_list_checks"] {
+    // Former names are never advertised.
+    for name in ["github_pull_request_files", "github_checks"] {
         assert!(!offer.valid(name, r#"{"repo":"hoot","number":42}"#));
         assert!(!names(&offer).contains(name));
     }
@@ -270,17 +273,14 @@ async fn a_github_batch_is_validated_before_any_dispatch() {
             "github_get_pull_request",
             json!({"repo":"hoot","number":42}),
         ),
-        ("github_checks", json!({"repo":"hoot","number":42})),
+        ("github_list_checks", json!({"repo":"hoot","number":42})),
     ]);
     let (requests, result) =
         exchange_in(connected(), question, bundled(), true, vec![invalid]).await;
     assert_eq!(requests.len(), 1);
     assert_eq!(result.err(), Some(Failure::Model));
 
-    let renamed = batch(&[(
-        "github_list_checks",
-        json!({"repo":"hoot","git_ref":"main"}),
-    )]);
+    let renamed = batch(&[("github_checks", json!({"repo":"hoot","git_ref":"main"}))]);
     let (_, result) = exchange_in(connected(), question, bundled(), true, vec![renamed]).await;
     assert_eq!(result.err(), Some(Failure::Model));
 

@@ -6,6 +6,28 @@ import { OPERATION, PLUGIN_ID } from "./identity.js";
 
 export { z };
 
+/** JSON Schema maxLength counts code points. The host also enforces this byte budget. */
+export function utf8(input: z.ZodString, max: number) {
+  return input
+    .max(max)
+    .refine((value) => new TextEncoder().encode(value).length <= max)
+    .meta({ "x-maxUtf8Bytes": max });
+}
+
+/** Canonical positive decimal strings up to an inclusive bound, without JS number rounding. */
+export function decimalPattern(max: string) {
+  if (!/^[1-9][0-9]+$/.test(max)) throw new Error("Invalid decimal limit");
+  const alternatives = [`[1-9][0-9]{0,${max.length - 2}}`, max];
+  // For equal lengths the first unequal digit must be smaller than the bound's.
+  for (let i = 0; i < max.length; i++) {
+    const low = i === 0 ? 1 : 0;
+    const high = Number(max[i]) - 1;
+    if (high < low) continue;
+    alternatives.push(`${max.slice(0, i)}[${low}-${high}][0-9]{${max.length - i - 1}}`);
+  }
+  return `(?:${alternatives.join("|")})`;
+}
+
 /**
  * Version 2 adds each provider's planner `operations` and an optional
  * `output` schema per tool. Tools without a Rust host binding need one.
@@ -49,8 +71,8 @@ export const RESERVED_TOOLS: readonly string[] = Object.freeze([]);
  * only bound to the same planner operation, so the name keeps its meaning.
  */
 export const STANDALONE_TOOLS: Readonly<Record<string, string>> = Object.freeze({
-  linear_issue: "linear/issue",
-  sentry_issues: "sentry/issues",
+  linear_get_issue: "linear/issue",
+  sentry_list_issues: "sentry/issues",
 });
 
 /** A host-approved planner. REST plugins list operations automatically. */

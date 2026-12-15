@@ -313,7 +313,7 @@ impl Client {
         Ok(id)
     }
 
-    /// The issue read behind Slack evidence, `sentry_issues` and `sentry_project_issues`.
+    /// The issue read behind Slack evidence, `sentry_list_issues` and `sentry_list_project_issues`.
     pub(super) async fn read_issues(
         &self,
         key: &str,

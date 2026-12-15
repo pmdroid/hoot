@@ -3,12 +3,12 @@
 use super::*;
 
 const SHARED: [&str; 6] = [
-    "sentry_issue_details",
+    "sentry_get_issue",
     "sentry_list_environments",
     "sentry_list_projects",
-    "sentry_releases",
+    "sentry_list_releases",
     "sentry_search_events",
-    "sentry_stack_trace",
+    "sentry_get_stack_trace",
 ];
 
 fn bundled() -> Arc<Catalog> {
@@ -52,15 +52,21 @@ fn definition(tools: &[DynamicTool], name: &str) -> rig::completion::ToolDefinit
 fn restricted_and_all_project_grants_get_distinct_issue_lookups() {
     let catalog = bundled();
     assert!(catalog.migrated("sentry"));
-    assert_eq!(names(&catalog.offer(&fixed())), with("sentry_issues"));
-    assert_eq!(names(&catalog.offer(&all())), with("sentry_project_issues"));
+    assert_eq!(names(&catalog.offer(&fixed())), with("sentry_list_issues"));
+    assert_eq!(
+        names(&catalog.offer(&all())),
+        with("sentry_list_project_issues")
+    );
 
     // Disconnected or never approved: no Sentry tool and no Sentry guidance.
     let offer = catalog.offer(&sentry(""));
     assert!(offer.names().is_empty() && offer.guidance().is_empty());
 
     // The OpenRouter model check offers only the synthetic fixed lookup.
-    assert_eq!(names(&catalog.probe()), BTreeSet::from(["sentry_issues"]));
+    assert_eq!(
+        names(&catalog.probe()),
+        BTreeSet::from(["sentry_list_issues"])
+    );
 }
 
 #[test]
@@ -68,7 +74,7 @@ fn the_model_gets_declared_descriptions_schemas_and_one_guidance_block() {
     let host = Host::new(all());
     let offer = Arc::new(bundled().offer(&all()));
     let tools = offer.tools(&host);
-    for name in with("sentry_project_issues") {
+    for name in with("sentry_list_project_issues") {
         let def = definition(&tools, name);
         assert!(def.description.contains("Example arguments: {"), "{name}");
         assert_eq!(
@@ -78,7 +84,7 @@ fn the_model_gets_declared_descriptions_schemas_and_one_guidance_block() {
         );
         assert_eq!(def.annotations.read_only_hint, Some(true), "{name}");
     }
-    let issues = definition(&tools, "sentry_project_issues");
+    let issues = definition(&tools, "sentry_list_project_issues");
     assert_eq!(
         issues.parameters["required"],
         json!(["project", "environment", "minutes"])
@@ -87,9 +93,9 @@ fn the_model_gets_declared_descriptions_schemas_and_one_guidance_block() {
         issues.parameters["properties"]["minutes"]["maximum"],
         json!(60)
     );
-    let stack = definition(&tools, "sentry_stack_trace");
+    let stack = definition(&tools, "sentry_get_stack_trace");
     assert!(stack.description.contains("same sentry_search_events row"));
-    let releases = definition(&tools, "sentry_releases");
+    let releases = definition(&tools, "sentry_list_releases");
     assert!(releases.description.contains("project-wide"));
     assert!(
         releases.parameters["properties"]
@@ -113,7 +119,7 @@ fn the_model_gets_declared_descriptions_schemas_and_one_guidance_block() {
     assert!(!guidance.contains("acme") && !guidance.contains("production"));
 
     let fixed_tools = Arc::new(bundled().offer(&fixed())).tools(&Host::new(fixed()));
-    let recent = definition(&fixed_tools, "sentry_issues");
+    let recent = definition(&fixed_tools, "sentry_list_issues");
     assert_eq!(recent.parameters["required"], json!(["minutes"]));
     assert_eq!(
         recent.parameters["properties"].as_object().unwrap().len(),
@@ -125,12 +131,12 @@ fn the_model_gets_declared_descriptions_schemas_and_one_guidance_block() {
 async fn valid_calls_reach_the_existing_host_operations() {
     let host = Host::new(fixed());
     let tools = Arc::new(bundled().offer(&fixed())).tools(&host);
-    call(&tools, "sentry_issues", json!({"minutes":30}))
+    call(&tools, "sentry_list_issues", json!({"minutes":30}))
         .await
         .unwrap();
     let pair = json!({"issue_id":"4512345678","event_id":"0123456789abcdef0123456789abcdef"});
-    call(&tools, "sentry_stack_trace", pair).await.unwrap();
-    call(&tools, "sentry_releases", json!({"minutes":1440}))
+    call(&tools, "sentry_get_stack_trace", pair).await.unwrap();
+    call(&tools, "sentry_list_releases", json!({"minutes":1440}))
         .await
         .unwrap();
     let calls = host.calls.lock().unwrap().clone();
@@ -149,7 +155,9 @@ async fn valid_calls_reach_the_existing_host_operations() {
     let host = Host::new(all());
     let tools = Arc::new(bundled().offer(&all())).tools(&host);
     let args = json!({"project":"acme/api","environment":"production","minutes":15});
-    call(&tools, "sentry_project_issues", args).await.unwrap();
+    call(&tools, "sentry_list_project_issues", args)
+        .await
+        .unwrap();
     let page = json!({"query":"api","after":"25:1"});
     call(&tools, "sentry_list_projects", page).await.unwrap();
     let calls = host.calls.lock().unwrap().clone();
@@ -166,33 +174,33 @@ async fn invalid_sentry_calls_never_reach_the_host() {
     let fixed_offer = Arc::new(bundled().offer(&fixed()));
     let all_offer = Arc::new(bundled().offer(&all()));
     let cases = [
-        (true, "sentry_issues", json!({"minutes":61})),
-        (true, "sentry_issues", json!({"minutes":0})),
+        (true, "sentry_list_issues", json!({"minutes":61})),
+        (true, "sentry_list_issues", json!({"minutes":0})),
         (
             true,
-            "sentry_issues",
+            "sentry_list_issues",
             json!({"minutes":5,"project":"acme/api"}),
         ),
         (
             true,
-            "sentry_stack_trace",
+            "sentry_get_stack_trace",
             json!({"issue_id":"1","event_id":"../other"}),
         ),
-        (true, "sentry_issue_details", json!({"issue_id":"API-1A3"})),
+        (true, "sentry_get_issue", json!({"issue_id":"API-1A3"})),
         (
             true,
             "sentry_search_events",
             json!({"query":"is:unresolved","minutes":5}),
         ),
-        (true, "sentry_releases", json!({"minutes":43201})),
+        (true, "sentry_list_releases", json!({"minutes":43201})),
         (
             false,
-            "sentry_project_issues",
+            "sentry_list_project_issues",
             json!({"project":"api","environment":"production","minutes":5}),
         ),
         (
             false,
-            "sentry_project_issues",
+            "sentry_list_project_issues",
             json!({"project":"acme/api","minutes":5}),
         ),
         (false, "sentry_list_projects", json!({"after":"next"})),
@@ -211,8 +219,8 @@ async fn invalid_sentry_calls_never_reach_the_host() {
     }
     // A name from the other grant is not offered, so it never validates.
     let explicit = r#"{"project":"acme/api","environment":"production","minutes":5}"#;
-    assert!(!fixed_offer.valid("sentry_project_issues", explicit));
-    assert!(!all_offer.valid("sentry_issues", r#"{"minutes":5}"#));
+    assert!(!fixed_offer.valid("sentry_list_project_issues", explicit));
+    assert!(!all_offer.valid("sentry_list_issues", r#"{"minutes":5}"#));
 }
 
 #[tokio::test]
@@ -224,7 +232,11 @@ async fn a_changed_or_revoked_grant_between_offer_and_call_is_terminal() {
         let host = Host::new(live);
         let tools = offer.tools(&host);
         let args = json!({"project":"acme/api","environment":"production","minutes":5});
-        assert!(call(&tools, "sentry_project_issues", args).await.is_err());
+        assert!(
+            call(&tools, "sentry_list_project_issues", args)
+                .await
+                .is_err()
+        );
         assert_eq!(host.failure.get(), Some(&Failure::Revoked));
         assert!(host.calls.lock().unwrap().is_empty());
     }
@@ -232,7 +244,7 @@ async fn a_changed_or_revoked_grant_between_offer_and_call_is_terminal() {
     let host = Host::new(all());
     let tools = offer.tools(&host);
     assert!(
-        call(&tools, "sentry_issues", json!({"minutes":5}))
+        call(&tools, "sentry_list_issues", json!({"minutes":5}))
             .await
             .is_err()
     );

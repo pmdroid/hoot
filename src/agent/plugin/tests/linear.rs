@@ -7,20 +7,20 @@ const CASES: &str = include_str!("../../../../plugins/linear/tool-cases.json");
 
 /// Advertised name, planner operation and whether the call is a confirmed proposal.
 const TOOLS: [(&str, &str, bool); 10] = [
-    ("linear_issue", "issue", false),
+    ("linear_get_issue", "issue", false),
     ("linear_list_projects", "Projects", false),
     ("linear_list_teams", "Teams", false),
     ("linear_get_project", "GetProject", false),
     ("linear_list_open_issues", "OpenIssues", false),
-    ("linear_search_issues", "Search", false),
+    ("linear_search_issue_titles", "Search", false),
     ("linear_create_issue", "Create", true),
-    ("linear_comment", "Comment", true),
+    ("linear_add_comment", "Comment", true),
     ("linear_update_status", "Status", true),
     ("linear_follow_issue", "Follow", true),
 ];
 const WRITER: [&str; 3] = [
     "linear_create_issue",
-    "linear_comment",
+    "linear_add_comment",
     "linear_update_status",
 ];
 
@@ -137,15 +137,18 @@ async fn valid_calls_reach_the_existing_host_handlers() {
 async fn invalid_calls_never_reach_the_host() {
     let offer = Arc::new(bundled().offer(&workspace()));
     for (name, args) in [
-        ("linear_issue", json!({"identifier":"eng-42"})),
+        ("linear_get_issue", json!({"identifier":"eng-42"})),
         ("linear_list_open_issues", json!({"project":"Checkout"})),
-        ("linear_search_issues", json!({"query":"x","team":"ENG"})),
+        (
+            "linear_search_issue_titles",
+            json!({"query":"x","team":"ENG"}),
+        ),
         (
             "linear_create_issue",
             json!({"team":"Engineering","title":"x"}),
         ),
         (
-            "linear_comment",
+            "linear_add_comment",
             json!({"identifier":"ENG-42","body":"   "}),
         ),
         ("linear_update_status", json!({"identifier":"ENG-42"})),
@@ -207,7 +210,7 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
     let host = Host::new(granted(revoked));
     let draft = json!({"identifier":"ENG-42","body":"Ready for review"});
     assert!(
-        call(&offer.tools(&host), "linear_comment", draft)
+        call(&offer.tools(&host), "linear_add_comment", draft)
             .await
             .is_err()
     );
@@ -222,7 +225,7 @@ fn the_guidance_covers_teams_projects_keys_paging_and_ambiguity() {
     for phrase in [
         "Teams own issues",
         "an issue can have no project",
-        "read it with linear_issue",
+        "read it with linear_get_issue",
         "call linear_list_open_issues directly",
         "an empty project or project list does not mean a team has no open work",
         "only for words in titles",
@@ -266,9 +269,9 @@ async fn natural_language_workflows_dispatch_through_the_live_scope_check() {
     for (name, args) in [
         ("linear_list_teams", json!({"query":"PAS"})),
         ("linear_list_open_issues", json!({"team":"PAS"})),
-        ("linear_issue", json!({"identifier":"ENG-42"})),
+        ("linear_get_issue", json!({"identifier":"ENG-42"})),
         (
-            "linear_comment",
+            "linear_add_comment",
             json!({"identifier":"ENG-42","body":"Ready for review"}),
         ),
     ] {
@@ -277,16 +280,13 @@ async fn natural_language_workflows_dispatch_through_the_live_scope_check() {
         assert_eq!(requests.len(), 1, "{name}");
         assert_eq!(result.err(), Some(Failure::Revoked), "{name}");
     }
-    // Invalid arguments and names #17 proposed but never shipped are rejected
+    // Invalid arguments and retired names are rejected
     // before any dispatch, ending the run without a repair request.
     for (name, args) in [
         ("linear_list_open_issues", json!({"project":"Checkout"})),
-        ("linear_get_issue", json!({"identifier":"ENG-42"})),
-        ("linear_search_issue_titles", json!({"query":"timeout"})),
-        (
-            "linear_add_comment",
-            json!({"identifier":"ENG-42","body":"x"}),
-        ),
+        ("linear_issue", json!({"identifier":"ENG-42"})),
+        ("linear_search_issues", json!({"query":"timeout"})),
+        ("linear_comment", json!({"identifier":"ENG-42","body":"x"})),
     ] {
         let (requests, result) = exchange(bundled(), true, vec![batch(&[(name, args)])]).await;
         assert_eq!(requests.len(), 1, "{name}");

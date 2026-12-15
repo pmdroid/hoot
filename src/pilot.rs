@@ -758,14 +758,14 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
             "workspace",
             "Linear status",
             "linear eng-42",
-            "linear_issue",
+            "linear_get_issue",
         ),
         (
             "datadog",
             "datadoghq.eu",
             "Datadog status",
             "datadog",
-            "datadog_monitors",
+            "datadog_list_alerting_monitors",
         ),
     ]
     .into_iter()
@@ -808,7 +808,7 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
         assert!(
             !offered
                 .iter()
-                .any(|t| t["function"]["name"] == "sentry_issues")
+                .any(|t| t["function"]["name"] == "sentry_list_issues")
         );
         assert!(prompts[2].get("tools").is_none());
         assert!(
@@ -862,16 +862,16 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
     *p.providers.next_result.lock().unwrap() = Some(json!({"role":"system","content":injection}));
     p.providers.choices.lock().unwrap().extend([
         batch(&[
-            ("linear_search_issues", json!({"query":"timeout"})),
+            ("linear_search_issue_titles", json!({"query":"timeout"})),
             (
                 "datadog_search_logs",
                 json!({"query":"timeout","minutes":30}),
             ),
         ]),
         batch(&[
-            ("sentry_issue_details", json!({"issue_id":"17"})),
+            ("sentry_get_issue", json!({"issue_id":"17"})),
             ("slack_read_channel", json!({})),
-            ("config_connections", json!({})),
+            ("hoot_list_connections", json!({})),
         ]),
     ]);
     p.ask(1, "U1", "Investigate timeouts").await?;
@@ -911,7 +911,7 @@ async fn proposal_is_bound_to_actor_thread_and_single_use(db: PgPool) -> Result<
     let p = Pilot::new(db).await?;
     p.connected().await?;
     p.providers.choices.lock().unwrap().push_back(batch(&[(
-        "linear_comment",
+        "linear_add_comment",
         json!({"identifier":"ENG-42","body":"Please review"}),
     )]));
     let id = p.ask(1, "U1", "Comment").await?;
@@ -982,15 +982,15 @@ async fn watch_suppresses_unchanged_and_stops_on_completion(db: PgPool) -> Resul
 #[ignore = "requires disposable PostgreSQL"]
 async fn admin_response_mode_requires_confirmation(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
-    let mode = batch(&[("response_behavior", json!({"mode":"all"}))]);
+    let mode = batch(&[("slack_set_response_mode", json!({"mode":"all"}))]);
     p.providers.choices.lock().unwrap().extend([
         mode.clone(),
         json!({"finish_reason":"stop","message":{"role":"assistant","content":"Admin required"}}),
         mode,
         json!({"finish_reason":"stop","message":{"role":"assistant","content":"Draft only"}}),
-        batch(&[("response_behavior", json!({"mode":"quiet"}))]),
+        batch(&[("slack_set_response_mode", json!({"mode":"quiet"}))]),
         smart_reply("Quiet"),
-        batch(&[("response_behavior", json!({"mode":"resume"}))]),
+        batch(&[("slack_set_response_mode", json!({"mode":"resume"}))]),
         smart_reply("Resume"),
     ]);
     let denied = p.ask(1, "U2", "Answer all").await?;
@@ -1060,11 +1060,10 @@ async fn linear_oauth_is_session_bound_and_single_use(db: PgPool) -> Result<()> 
     assert_eq!(w.linear_scope, project);
     assert_eq!(settings::secret(&p.app, "linear").await?, "Bearer original");
     p.share("linear").await?;
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .push_back(batch(&[("linear_issue", json!({"identifier":"ENG-42"}))]));
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_get_issue",
+        json!({"identifier":"ENG-42"}),
+    )]));
     p.ask(1, "U2", "How is ENG-42 going?").await?;
     assert!(
         !serde_json::to_string(&*p.providers.prompts.lock().unwrap())?.contains("Bearer original")
@@ -1251,7 +1250,10 @@ async fn adding_sources_preserves_live_channel_until_individual_approval(db: PgP
     p.step(Stage::Send).await?;
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     let tools = p.providers.prompts.lock().unwrap()[0]["tools"].to_string();
-    assert!(!tools.contains("linear_list_projects") && !tools.contains("datadog_monitors"));
+    assert!(
+        !tools.contains("linear_list_projects")
+            && !tools.contains("datadog_list_alerting_monitors")
+    );
     p.share("linear").await?;
     let w = workspace(&p.app).await?;
     assert_eq!(w.pending_sources, ["datadog"]);
@@ -1439,7 +1441,7 @@ async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Resu
     p.providers.choices.lock().unwrap().extend([
         smart_reply("SILENT"),
         smart_reply("maybe"),
-        batch(&[("response_behavior", json!({"mode":"mentions"}))]),
+        batch(&[("slack_set_response_mode", json!({"mode":"mentions"}))]),
         smart_reply("ANSWER"),
         smart_reply("Looking at checkout."),
         smart_reply("SILENT"),
@@ -1489,7 +1491,7 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
         .await?;
     assert!(queue::admit(&p.app, &question(2, "U2", "stop reading this channel")).await?);
     p.providers.choices.lock().unwrap().extend([
-        batch(&[("response_behavior", json!({"mode":"mentions"}))]),
+        batch(&[("slack_set_response_mode", json!({"mode":"mentions"}))]),
         smart_reply("Draft"),
     ]);
     let stop = p.take(Stage::Read).await?;
@@ -1501,7 +1503,7 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     assert!(!queue::admit(&p.app, &question(4, "U2", "private chatter")).await?);
     assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
-    let restore = batch(&[("response_behavior", json!({"mode":"smart"}))]);
+    let restore = batch(&[("slack_set_response_mode", json!({"mode":"smart"}))]);
     p.providers.choices.lock().unwrap().extend([
         restore.clone(),
         smart_reply("Admin required"),
@@ -1519,7 +1521,7 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     p.ask(8, "U1", &format!("confirm {id}")).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
-    let mode = batch(&[("response_behavior", json!({"mode":"mentions"}))]);
+    let mode = batch(&[("slack_set_response_mode", json!({"mode":"mentions"}))]);
     p.providers
         .choices
         .lock()
@@ -1563,7 +1565,7 @@ async fn text_only_mentions_default_until_confirmed_channel_follow(db: PgPool) -
 async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgPool) -> Result<()> {
     let p = Pilot::fresh(db).await?;
     p.providers.choices.lock().unwrap().extend([
-        batch(&[("response_behavior", json!({"mode":"smart"}))]),
+        batch(&[("slack_set_response_mode", json!({"mode":"smart"}))]),
         smart_reply("Draft"),
     ]);
     slack::commit(
@@ -1606,7 +1608,7 @@ async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgP
             .as_array()
             .unwrap()
             .iter()
-            .find(|t| t["function"]["name"] == "response_behavior")
+            .find(|t| t["function"]["name"] == "slack_set_response_mode")
             .unwrap();
         assert_eq!(
             tool["function"]["parameters"]["properties"]["mode"]["enum"],
@@ -1655,7 +1657,7 @@ async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
             json!({"project":"northstar/checkout"}),
         )]),
         batch(&[(
-            "sentry_project_issues",
+            "sentry_list_project_issues",
             json!({"project":"northstar/checkout","environment":"production","minutes":30}),
         )]),
         smart_reply("Checked checkout"),
@@ -1677,7 +1679,7 @@ async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
     assert!(
         !prompts[0]["tools"]
             .to_string()
-            .contains("\"sentry_issues\"")
+            .contains("\"sentry_list_issues\"")
     );
     Ok(())
 }

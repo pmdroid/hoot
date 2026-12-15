@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { operationRefs, setupManifest } from "./setup";
-import { toolManifest } from "./tools";
+import { toolManifest, z } from "./tools";
 import matrix from "./fixtures/tool-parity.json";
 import references from "./fixtures/skill-references.json";
 
@@ -33,10 +33,41 @@ test("setup operations stay private and skill references belong to their provide
 
 test("guides use shipped names and omit retired or unmerged spellings", async () => {
   const docs = `${import.meta.dir}/../../docs`;
-  const excluded = [...matrix.removed, ...Object.values(matrix.proposed17)];
+  const excluded = [...matrix.removed, ...Object.keys(matrix.renamed)];
   for await (const path of new Bun.Glob("*.md").scan(docs)) {
     const guide = await Bun.file(`${docs}/${path}`).text();
     const words = new Set(guide.match(/\b[a-z]+_[a-z_]+\b/g));
     for (const name of excluded) expect(words.has(name), `${path}: ${name}`).toBe(false);
+  }
+});
+
+test("every bundled example and alias agrees with the public catalog", async () => {
+  for (const id of Object.keys(matrix.providers)) {
+    const source = (await import(`../../plugins/${id}/tools.ts`)).default;
+    const [provider] = JSON.parse(toolManifest([source])).providers;
+    const aliases = Object.entries(matrix.renamed).filter(([, name]) => name.startsWith(`${id}_`));
+    expect(Object.fromEntries(provider.legacy.map((a: any) => [a.name, a.tool]))).toEqual(
+      Object.fromEntries(aliases),
+    );
+    for (const tool of provider.tools) {
+      const input = z.fromJSONSchema(tool.parameters);
+      expect(input.safeParse(tool.example).success, tool.name).toBe(true);
+      expect(input.safeParse({ ...tool.example, unexpected: true }).success, tool.name).toBe(false);
+      for (const [field, spec] of Object.entries<any>(tool.parameters.properties)) {
+        const limit = spec["x-maxUtf8Bytes"];
+        if (!limit) continue;
+        const declaration = source.tools.find((t: any) => t.name === tool.local_name);
+        const exact = "é".repeat(limit / 2);
+        for (const [value, valid] of [
+          [exact, true],
+          [exact + "a", false],
+        ]) {
+          expect(
+            declaration.input.safeParse({ ...tool.example, [field]: value }).success,
+            tool.name,
+          ).toBe(valid);
+        }
+      }
+    }
   }
 });

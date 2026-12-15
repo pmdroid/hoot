@@ -2,11 +2,11 @@
 use rig::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 macro_rules! args {
-    ($name:ident {$($key:ident:$ty:ty),*})=>{
+    ($name:ident {$($(#[$attr:meta])* $key:ident:$ty:ty),*})=>{
         #[derive(Debug,Clone,Serialize,Deserialize,JsonSchema)]
         #[serde(deny_unknown_fields)]
         #[schemars(crate="rig::schemars")]
-        pub struct $name {$(pub $key:$ty,)*}
+        pub struct $name {$($(#[$attr])* pub $key:$ty,)*}
     }
 }
 args!(Empty {});
@@ -31,15 +31,30 @@ const MODES: [&str; 6] = ["smart", "mentions", "all", "threads", "quiet", "resum
 #[serde(deny_unknown_fields)]
 #[schemars(crate = "rig::schemars")]
 pub struct Mode {
+    /// Channel modes are smart (observe new messages and help selectively), mentions (wait for tags), all (answer every message) and threads (30-minute follow-ups). Thread-only modes are quiet (mute) and resume (unmute).
     #[schemars(extend("enum" = MODES))]
     pub mode: String,
 }
+const CONNECTIONS: [&str; 5] = ["sentry", "datadog", "linear", "github", "openrouter"];
+const OPERATIONS: [&str; 3] = ["test", "setup", "disconnect"];
 args!(Manage {
+    /// Exact service ID. Use the connection list to check configured services.
+    #[schemars(extend("enum" = CONNECTIONS))]
     provider: String,
+    /// test checks live access, setup opens secure setup or rotation, disconnect proposes removal. OpenRouter cannot be disconnected.
+    #[schemars(extend("enum" = OPERATIONS))]
     operation: String
 });
-args!(Html { html: String });
-args!(Search { query: String });
+args!(Html {
+    /// Static fragment, 1–2400 UTF-8 bytes, no NUL. Balance up to 20 nested div, span, p, section, main, h1, h2, h3, button, strong, ul or li tags. Only double-quoted style with ASCII letters, digits, spaces and .-:#%,;() is allowed. No url, scripts or images.
+    #[schemars(length(min = 1, max = 2400), extend("x-maxUtf8Bytes" = 2400))]
+    html: String
+});
+args!(Search {
+    /// Literal substring, 1–100 UTF-8 bytes. Reject blank text and control characters except LF.
+    #[schemars(length(min = 1, max = 100), extend("x-maxUtf8Bytes" = 100))]
+    query: String
+});
 args!(Directory {query:Option<String>,after:Option<String>});
 args!(Project { project: String });
 args!(OpenIssues { team:Option<String>,after:Option<String> });
@@ -279,11 +294,9 @@ impl Action {
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
             Self::Behavior(m) => MODES.contains(&m.mode.as_str()),
             Self::Manage(m) => {
-                matches!(
-                    m.provider.as_str(),
-                    "sentry" | "datadog" | "linear" | "github" | "openrouter"
-                ) && (matches!(m.operation.as_str(), "test" | "setup")
-                    || (m.operation == "disconnect" && m.provider != "openrouter"))
+                CONNECTIONS.contains(&m.provider.as_str())
+                    && OPERATIONS.contains(&m.operation.as_str())
+                    && !(m.operation == "disconnect" && m.provider == "openrouter")
             }
             Self::SlackSearch(a) => text(&a.query, 100),
             Self::Search(a) => {

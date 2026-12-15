@@ -51,11 +51,17 @@ async fn sdk_tools_keep_host_policy_confirmation_and_revocation_across_instances
         ] {
             assert!(names.iter().any(|n| n == name), "{name}");
         }
-        for legacy in ["linear_search_issues", "linear_issue"] {
+        for legacy in ["linear_search_issue_titles", "linear_get_issue"] {
             assert!(!names.iter().any(|n| n == legacy), "{legacy}");
         }
         // The alert summary is an SDK tool now, offered once.
-        assert_eq!(names.iter().filter(|n| *n == "datadog_monitors").count(), 1);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| *n == "datadog_list_alerting_monitors")
+                .count(),
+            1
+        );
         let system = prompts[0]["messages"][0].to_string();
         assert_eq!(system.matches("- Linear: ").count(), 1);
         assert!(system.contains("Draft a comment only"));
@@ -154,7 +160,11 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
     let instructions = |i| system(i).split_once("Only call tools").unwrap().1;
     assert_eq!(instructions(0), instructions(1));
     assert!(instructions(1).contains("- Linear: "));
-    assert!(offered(&prompts[1]).iter().any(|n| n == "linear_comment"));
+    assert!(
+        offered(&prompts[1])
+            .iter()
+            .any(|n| n == "linear_add_comment")
+    );
     assert!(!instructions(2).contains("- Linear: "));
     assert!(
         !offered(&prompts[2])
@@ -175,13 +185,13 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
         json!({"query":"timeout","minutes":30}),
     );
     let draft = (
-        "linear_comment",
+        "linear_add_comment",
         json!({"identifier":"ENG-42","body":"Please review"}),
     );
     p.providers.choices.lock().unwrap().push_back(batch(&[
         read.clone(),
         draft.clone(),
-        ("sentry_issues", json!({"minutes":0})),
+        ("sentry_list_issues", json!({"minutes":0})),
     ]));
     p.ask(1, "U1", "Check and comment").await?;
     assert!(p.providers.calls.lock().unwrap().is_empty());

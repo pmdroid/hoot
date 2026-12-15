@@ -720,7 +720,7 @@ async fn rig_tools_project_only_shareable_fields() -> Result<()> {
     Ok(())
 }
 
-/// Slack evidence (`@Hoot sentry 30m` and `sentry_issues`) uses the same plugin path.
+/// Slack evidence (`@Hoot sentry 30m` and `sentry_list_issues`) uses the same plugin path.
 #[tokio::test]
 async fn slack_evidence_keeps_exact_counts_and_canonical_links() -> Result<()> {
     let mock = mock().await?;

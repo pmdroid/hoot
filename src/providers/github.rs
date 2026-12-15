@@ -30,7 +30,7 @@ const fn spec(operation: &'static str, max_limit: u64) -> Spec {
 /// `github_search_code` → `search`, `github_read_file` → `contents`,
 /// `github_list_pull_requests` → `pulls`, `github_list_issues` → `issues`,
 /// `github_get_pull_request` → `pull`, `github_get_issue` → `issue`,
-/// `github_pull_request_files` → `files` and `github_checks` → `checks`.
+/// `github_list_pull_request_files` → `files` and `github_list_checks` → `checks`.
 const SPECS: &[Spec] = &[
     spec("repositories", PAGE),
     spec("search", 10),

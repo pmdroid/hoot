@@ -48,11 +48,11 @@ test("REST and GraphQL fixtures produce prefixed tools bound to planner operatio
     ["count", "save"],
   ]);
   expect(advertised().map((t: any) => [t.name, t.operation, t.access])).toEqual([
+    ["datadog_list_alerting_monitors", "alerts", "read"],
     ["datadog_list_monitors", "monitors", "read"],
-    ["datadog_monitors", "alerts", "read"],
     ["datadog_query_metrics", "metrics", "read"],
     ["datadog_search_logs", "logs", "read"],
-    ["datadog_traces", "traces", "read"],
+    ["datadog_search_traces", "traces", "read"],
     ["graphql_fixture_comment", "Comment", "write"],
     ["graphql_fixture_search_issues", "Search", "read"],
     ["memo_fixture_count_words", "count", "read"],
@@ -172,7 +172,7 @@ test("invalid declarations are rejected", () => {
       () =>
         provider({
           plugin: { id: "linear", operations: ["items"] },
-          tools: [items({ name: "issue" })],
+          tools: [items({ name: "get_issue" })],
         }),
     ],
     [
@@ -251,7 +251,7 @@ test("invalid declarations are rejected", () => {
     ],
     ["legacy still advertised", () => provider({ legacy: { sample_list_items: "list_items" } })],
     ["legacy to unknown tool", () => provider({ legacy: { sample_old: "missing" } })],
-    ["legacy reserved", () => provider({ legacy: { linear_issue: "list_items" } })],
+    ["legacy reserved", () => provider({ legacy: { linear_get_issue: "list_items" } })],
     ["non-object output", () => items({ output: z.string() })],
     [
       "non-strict output",

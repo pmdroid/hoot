@@ -98,7 +98,7 @@ pub(crate) fn stage_html(notes: &Mutex<Notes>, html: &str) -> Value {
         return json!({"generated":false,"reason":"This message already has a rendered visual. Hoot posts one visual per request."});
     }
     n.html = Some(html.to_owned());
-    json!({"generated":true,"next":"Call artifact_render once."})
+    json!({"generated":true,"next":"Call artifact_render_png once."})
 }
 
 /// Render the staged fragment at most once per run and keep the validated

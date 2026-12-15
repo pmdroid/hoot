@@ -446,9 +446,9 @@ impl Providers for FakeProviders {
             && prior == 0
         {
             let (name, args) = match messages.last().unwrap()["content"].as_str().unwrap() {
-                "Linear status" => ("linear_issue", r#"{"identifier":"ENG-42"}"#),
-                "Datadog status" => ("datadog_monitors", "{}"),
-                _ => ("sentry_issues", r#"{"minutes":30}"#),
+                "Linear status" => ("linear_get_issue", r#"{"identifier":"ENG-42"}"#),
+                "Datadog status" => ("datadog_list_alerting_monitors", "{}"),
+                _ => ("sentry_list_issues", r#"{"minutes":30}"#),
             };
             json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
                 "id":"call","type":"function","function":{"name":name,"arguments":args}

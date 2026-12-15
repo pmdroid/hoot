@@ -16,12 +16,12 @@ The model-facing tools are declared in `plugins/sentry/tools.ts` with the SDK: n
 | --- | --- | --- |
 | `sentry_list_projects` | Any Sentry grant | Visible projects as `org/project`, 25 per page. Pass `next_cursor` as `after` to continue. |
 | `sentry_list_environments` | Any Sentry grant | Exact environment names for one discovered project. |
-| `sentry_issues` | One project and environment | Up to five issues over 1–60 minutes. Takes `minutes` only. |
-| `sentry_project_issues` | All accessible projects | Up to five issues for an explicit `project` and `environment` over 1–60 minutes. |
-| `sentry_issue_details` | Any Sentry grant | Status, level, first and last seen times and occurrences for a numeric issue ID. |
+| `sentry_list_issues` | One project and environment | Up to five issues over 1–60 minutes. Takes `minutes` only. |
+| `sentry_list_project_issues` | All accessible projects | Up to five issues for an explicit `project` and `environment` over 1–60 minutes. |
+| `sentry_get_issue` | Any Sentry grant | Status, level, first and last seen times and occurrences for a numeric issue ID. |
 | `sentry_search_events` | Any Sentry grant | Up to ten error events with paired issue and event IDs over 1–1,440 minutes. |
-| `sentry_stack_trace` | Any Sentry grant | Up to 12 sanitized in-app frames for an issue ID and 32-hex event ID from the same event row. |
-| `sentry_releases` | Any Sentry grant | Project releases created over 1–43,200 minutes. Releases are project-wide. |
+| `sentry_get_stack_trace` | Any Sentry grant | Up to 12 sanitized in-app frames for an issue ID and 32-hex event ID from the same event row. |
+| `sentry_list_releases` | Any Sentry grant | Project releases created over 1–43,200 minutes. Releases are project-wide. |
 
 Both issue lookups run the same plugin handler. The host keeps a separate gate for each, so a channel never sees both. In an all-project channel, the other reads also need `project` and, where they filter by environment, `environment`. If a channel's grant changes or is revoked after the tools were offered, the next call stops the run before anything is read, on whichever server runs it. Discovery cursors hold only page positions, so another server can continue them against the current grant.
 
