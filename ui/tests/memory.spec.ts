@@ -224,3 +224,50 @@ test("pagination requests one page at a time", async ({ page, api }) => {
   await expect(page.getByText("Previous")).toBeEnabled();
   expect(api.reads.at(-1)).toContain("offset=10");
 });
+
+test("projects require confirmation and clear stale content on lost membership", async ({
+  page,
+  api,
+}) => {
+  api.role = "denied";
+  const changes: unknown[] = [];
+  await page.route("**/api/projects", (route) => {
+    const req = route.request();
+    if (req.method() === "POST") {
+      expect(req.headers()["x-csrf-token"]).toBe("test");
+      changes.push(req.postDataJSON());
+      return route.fulfill({ status: 403, json: { error: "Access ended" } });
+    }
+    return route.fulfill({
+      json: [
+        {
+          version: "revision",
+          channel: "C1",
+          root: "100.000001",
+          state: "active",
+          quiet: true,
+          until: null,
+          board: {
+            goal: "Checkout migration",
+            tasks: [{ text: "Run canary", done: false }],
+            decisions: ["Use a queue"],
+          },
+        },
+      ],
+    });
+  });
+  await page.goto("/?projects");
+  await expect(page.getByText("Open · Run canary")).toBeVisible();
+  await expect(page.getByText(/Quiet · Indefinite retention/)).toBeVisible();
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "End project" }).click();
+  expect(changes).toEqual([]);
+  page.once("dialog", async (dialog) => {
+    expect(dialog.message()).toContain("Slack keeps its messages");
+    await dialog.accept();
+  });
+  await page.getByRole("button", { name: "Forget project" }).click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  expect(changes).toEqual([{ version: "revision", change: "forget" }]);
+  await expect(page.getByText(/Run canary/)).toHaveCount(0);
+});

@@ -40,6 +40,8 @@ function App() {
   const linear = new URLSearchParams(location.search).get("linear");
   const [destination, setDestination] = useState<Destination>(() => {
     const query = new URLSearchParams(location.search);
+    if (query.has("projects") && !query.has("auth"))
+      return { page: "projects", failedLogin: false };
     if (query.has("memory") && !query.has("auth")) return { page: "memory", failedLogin: false };
     const app = appDestination();
     if (app) return { ...app, failedLogin: false };

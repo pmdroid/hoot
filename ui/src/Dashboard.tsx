@@ -1,3 +1,4 @@
+import { Projects, projectDescription } from "./Projects";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Memory, description } from "./Memory";
 import { Activation } from "./Activation";
@@ -15,7 +16,7 @@ const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefin
 function address(page: Page) {
   if (page === "memory") return;
   const id = appId(page);
-  const next = id ? "/?app=" + encodeURIComponent(id) : "/";
+  const next = page === "projects" ? "/?projects" : id ? "/?app=" + encodeURIComponent(id) : "/";
   if (location.pathname + location.search !== next) history.replaceState(null, "", next);
 }
 
@@ -77,6 +78,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     ["apps", "Apps"],
     ["activation", "Activation"],
     ["memory", "Memory"],
+    ["projects", "Projects"],
   ];
   if (session.role === "owner") pages.push(["admins", "Admins"]);
   const headings: Record<Exclude<Page, AppPage>, [string, string]> = {
@@ -84,6 +86,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
       ? ["Hoot is live", "Your team can ask @Hoot in Slack."]
       : ["Welcome, " + session.name.split(" ")[0], "Set up Hoot for " + session.team + "."],
     memory: ["Memory", description],
+    projects: ["Projects", projectDescription],
     apps: ["Apps", session.team + " · Shared workspace connections"],
     activation: [active ? "Team replies" : "Activate Hoot", session.team + " · Slack channels"],
     admins: ["Hoot admins", session.team + " · Dashboard roles"],
@@ -184,7 +187,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
             <Heading>{heading}</Heading>
           </div>
           <p>{subtitle}</p>
-          {active && page !== "memory" && (
+          {active && page !== "projects" && page !== "memory" && (
             <button className="button pause" onClick={pause}>
               Pause Hoot
             </button>
@@ -192,7 +195,13 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
         </div>
         <div className="content stack">
           <Notice message={message} error={error} good />
-          {page === "memory" ? <Memory request={request} /> : content(page)}
+          {page === "memory" ? (
+            <Memory request={request} />
+          ) : page === "projects" ? (
+            <Projects request={request} />
+          ) : (
+            content(page)
+          )}
         </div>
       </main>
     </DashboardContext.Provider>

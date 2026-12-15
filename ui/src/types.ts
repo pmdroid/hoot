@@ -1,7 +1,15 @@
 export type Provider = "openrouter" | "sentry" | "github" | "linear" | "datadog";
 // `app:<id>` is the generated setup screen of a plugin from the Apps manifest.
 export type AppPage = `app:${string}`;
-export type Page = "memory" | "home" | "apps" | "admins" | "activation" | Provider | AppPage;
+export type Page =
+  | "projects"
+  | "memory"
+  | "home"
+  | "apps"
+  | "admins"
+  | "activation"
+  | Provider
+  | AppPage;
 export type Member = { actor: string; name: string; role?: string };
 export type Session = Member & {
   role: "owner" | "admin" | "claim" | "denied";
