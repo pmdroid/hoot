@@ -43,6 +43,17 @@ GRANT INSERT ON audit_log TO hoot_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
 ```
 
+Migration 0015 adds the plugin_credentials table. Reapply the grants above before serving traffic. Existing grants stay in connection_credentials.
+
+### Upgrading app credentials
+
+1. Back up PostgreSQL and separately secure the original HOOT_ENCRYPTION_KEY and HOOT_ENCRYPTION_KEY_ID. Retain the existing environment and key mounts. Keep request bodies out of proxy logs.
+2. Migrate and start Hoot. Verify an existing Linear lookup and GitHub repository listing without reconnecting. Keep the registered callback URLs unchanged.
+3. Optionally save the same client ID and secret or GitHub App details in **Apps**. Each saved form takes precedence over its environment settings as a unit. Changes take effect without a restart. Hoot never displays saved values. A matching client ID cannot prove that a replacement secret is valid. Verify refresh before retiring the old secret.
+4. Disconnect before switching identities or deleting credentials used by a grant. Disconnecting removes the grant separately from the saved app configuration.
+
+For rollback, restore matching environment values and mounts before reverting the binary. Keep the database and current refresh tokens intact. An older binary cannot use dashboard-only client settings. If it rejects the newer migration, use a compatible build or restore the coordinated backup. Restoring stale refresh tokens can require reauthorization.
+
 Migration 0014 preserves your existing channel and reply mode. Reapply the grants above after migrating and add the two [Slack membership events](slack.md).
 
 Remove `MIGRATION_DATABASE_URL` from the runtime environment. Hoot rejects it on `check` and `serve`. Keep `DATABASE_URL` pointed at the same database using `hoot_app`.
@@ -53,7 +64,7 @@ The repository's `.env.example` lists every variable. Inject values into the Hoo
 
 | Runtime variable | What to set |
 | --- | --- |
-| `GITHUB_APP_SLUG`, `GITHUB_APP_ID`, `GITHUB_APP_OWNER`, `GITHUB_APP_PRIVATE_KEY_FILE` | Configure all four for [GitHub App installation](github.md). The key stays on the server. |
+| `GITHUB_APP_SLUG`, `GITHUB_APP_ID`, `GITHUB_APP_OWNER`, `GITHUB_APP_PRIVATE_KEY_FILE` | Optional fallback for [GitHub App installation](github.md). Supply all four together. |
 | `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` | Optional pair for [GitHub App OAuth](github.md). Register `/auth/github/callback` on the public origin. |
 | `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` | Optional pair for the [Linear OAuth app](linear.md). Register `/auth/linear/callback` on the public Hoot origin. |
 | `DATABASE_URL` | Runtime PostgreSQL connection, for example `postgresql://hoot_app@localhost/hoot` with credentials supplied securely. |
@@ -72,7 +83,7 @@ If a reverse proxy terminates HTTPS, forward requests to the loopback address, p
 1. Follow [Set up Slack](slack.md) for the app, scopes, redirect URL and all eight `SLACK_` variables. The bot token, app-level token and sign-in client secret serve different purposes.
 2. Run `hoot check`. It checks database migrations, the Slack bot and saved credentials. A fresh installation also checks the Socket Mode handshake. A passed check still requires a browser login to verify the redirect and sign-in credentials.
 3. Start one instance with `hoot serve`. Open `HOOT_PUBLIC_URL`. Choose **Sign in with Slack** as an active Slack workspace owner or admin and confirm **Claim ownership**. Hoot starts paused.
-4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one of [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Keep the GitHub App private key on the server. Tests expire after five minutes or a restart. Saving a key does not activate replies.
+4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one of [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
 5. Invite Hoot to each channel. Open the setup link or **Activation → Add channel**, verify the channel and select its sources. Select **Activate Hoot**. OpenRouter can charge for setup probes and answers.
 
 ## 5. Verify and operate

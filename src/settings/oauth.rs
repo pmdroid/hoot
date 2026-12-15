@@ -409,6 +409,103 @@ mod tests {
         Ok(())
     }
 
+    // Fixture values intentionally use the pre-plugin wire format, not Token::encode.
+    // A change to the serializer must not silently change these upgrade cases.
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn saved_grants_survive_restart_and_refresh_only_in_approved_channels(
+        db: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        use crate::fixtures::{FakeProviders, app};
+        use std::sync::Arc;
+
+        let old = app(db.clone()).await;
+        let linear = r#"oauth:{"access":"old","refresh":"refresh1","expires":0,"writes":true}"#;
+        let gh = r#"oauth:{"access":"old","refresh":"gh-refresh","expires":0,"writes":false}"#;
+        for (provider, raw) in [("linear", linear), ("github", gh)] {
+            let sealed = Bundle::seal(&old.config, provider, 1, "active", raw)?;
+            sqlx::query(
+                "INSERT INTO connection_credentials
+                 (team_id,provider,revision,key_id,nonce,ciphertext)
+                 VALUES ('T1',$1,1,$2,$3,$4)",
+            )
+            .bind(provider)
+            .bind(sealed.key_id)
+            .bind(sealed.nonce)
+            .bind(sealed.ciphertext)
+            .execute(&db)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE workspace SET active=true, channel='C2', scope_revision=2,
+             pending_sources=ARRAY['linear'], github_owner='acme', github_key_revision=1,
+             linear_key_revision=1, linear_oauth=true, linear_writes=true,
+             linear_scope='workspace'",
+        )
+        .execute(&db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO channel_settings
+             (team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
+             VALUES ('T1',1,'C1','engineering',true,1,'mentions',ARRAY['github']),
+                    ('T1',1,'C2','ops',true,2,'mentions',ARRAY['linear'])",
+        )
+        .execute(&db)
+        .await?;
+        drop(old);
+
+        let fake = Arc::new(FakeProviders::default());
+        for _ in 0..2 {
+            let mut host = app(db.clone()).await;
+            host.providers = fake.clone();
+            check(&host).await?;
+            let before = fake.grants.lock().unwrap().len();
+            assert!(run_secret(&host, "linear", 2).await.is_err());
+            assert!(run_secret(&host, "github", 1).await.is_err());
+            assert_eq!(fake.grants.lock().unwrap().len(), before);
+
+            for (provider, scope) in [("linear", 1), ("github", 2)] {
+                let header = run_secret(&host, provider, scope).await?;
+                assert_eq!(header.as_str(), "Bearer rotated");
+                let sealed = stored_bundle(&host, provider, Some(scope)).await?;
+                let token = decode(&sealed.open(&host.config, provider, "active")?)?;
+                assert_eq!(token.writes, provider == "linear");
+            }
+        }
+        let grants = fake.grants.lock().unwrap();
+        assert_eq!(*grants, ["refresh_token", "github-refresh"]);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn saved_linear_api_keys_do_not_trigger_oauth(db: sqlx::PgPool) -> anyhow::Result<()> {
+        let mut app = crate::fixtures::app(db).await;
+        let fake = std::sync::Arc::new(crate::fixtures::FakeProviders::default());
+        app.providers = fake.clone();
+        let pair = "fixture-secret-reader:fixture-secret-writer";
+        let sealed = Bundle::seal(&app.config, "linear", 1, "active", pair)?;
+        sqlx::query(
+            "INSERT INTO connection_credentials(team_id,provider,revision,key_id,nonce,ciphertext)
+             VALUES ('T1','linear',1,$1,$2,$3)",
+        )
+        .bind(sealed.key_id)
+        .bind(sealed.nonce)
+        .bind(sealed.ciphertext)
+        .execute(&app.db)
+        .await?;
+        sqlx::query(
+            "UPDATE workspace SET linear_scope='workspace', linear_key_revision=1,
+             linear_oauth=false, linear_writes=true",
+        )
+        .execute(&app.db)
+        .await?;
+        check(&app).await?;
+        assert_eq!(secret(&app, "linear").await?, pair);
+        assert!(fake.grants.lock().unwrap().is_empty());
+        Ok(())
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires disposable PostgreSQL"]
     async fn github_refresh_is_serialized_and_stored_encrypted(

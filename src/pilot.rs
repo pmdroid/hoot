@@ -1840,3 +1840,5 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert_eq!(p.slack.invitations.lock().unwrap().len(), 2);
     Ok(())
 }
+
+mod credentials;
