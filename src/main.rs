@@ -121,8 +121,10 @@ async fn serve(app: App, tls: Option<RustlsConfig>) -> Result<()> {
         }
         .in_current_span(),
     );
+    let (drain, _) = tokio::sync::watch::channel(());
+    let mut workers = JoinSet::new();
     for _ in 0..WORKERS {
-        tasks.spawn(worker::run(app.clone()).in_current_span());
+        workers.spawn(worker::run(app.clone(), drain.subscribe()).in_current_span());
     }
     let server_handle = handle.clone();
     let server = async move {
@@ -148,12 +150,21 @@ async fn serve(app: App, tls: Option<RustlsConfig>) -> Result<()> {
     );
     tokio::select! {
         result=&mut server=>result.context("Dashboard server stopped")?,
+        _=workers.join_next()=>anyhow::bail!("A queue worker stopped"),
         _=tasks.join_next()=>anyhow::bail!("A background worker stopped"),
         _=stop()=>{
             tracing::info!(event = "shutdown", outcome = "draining", "stopping on signal");
             handle.graceful_shutdown(Some(Duration::from_secs(8)));
+            drop(drain);
             tasks.shutdown().await;
-            server.await?;
+            let finish = async {
+                let _ = tokio::time::timeout(Duration::from_secs(8), async {
+                    while workers.join_next().await.is_some() {}
+                }).await;
+                workers.shutdown().await;
+            };
+            let (result, ()) = tokio::join!(server, finish);
+            result?;
         }
     }
     Ok(())

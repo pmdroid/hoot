@@ -356,7 +356,7 @@ pub(crate) async fn deliver(
             let png = open(&app.config, &v.key_id, v.id, "png", &v.png)?;
             ensure!(artifacts::png(&png), "invalid PNG");
             let name = format!("visual-v{}.png", v.version);
-            match app.slack.upload_private(&name, &v.title, png).await {
+            match queue::guard(app, job, app.slack.upload_private(&name, &v.title, png)).await? {
                 Ok(file) => {
                     sqlx::query(
                         "UPDATE visual_artifacts SET file_id=$2 WHERE id=$1 AND file_id IS NULL",
@@ -384,27 +384,23 @@ pub(crate) async fn deliver(
             // Keep the shared history truthful about what the thread shows,
             // and never post this version later. Regenerate stays available.
             let mut tx = app.db.begin().await?;
-            sqlx::query("UPDATE queue_runs SET answer=$3 WHERE id=$1 AND token=$2")
+            let updated = sqlx::query("UPDATE queue_runs SET answer=$3 WHERE id=$1 AND token=$2
+                AND stage='send' AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()")
                 .bind(job.id)
                 .bind(job.token)
                 .bind(text)
                 .execute(&mut *tx)
                 .await?;
+            ensure!(updated.rows_affected() == 1, "job lease lost");
             sqlx::query("DELETE FROM visual_artifacts WHERE id=$1")
                 .bind(v.id)
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
-            if !queue::mark_sending(app, job).await? {
-                return Ok(());
-            }
-            let delivery = app.slack.post(job, text).await;
+            let delivery = queue::dispatch(app, job, app.slack.post(job, text)).await?;
             return worker::settle(app, job, delivery, started).await;
         }
     };
-    if !queue::mark_sending(app, job).await? {
-        return Ok(());
-    }
     let post = VisualPost {
         file_id: file,
         handle: v.handle,
@@ -413,7 +409,7 @@ pub(crate) async fn deliver(
         alt_text: v.alt_text,
         version: v.version,
     };
-    let delivery = app.slack.post_visual(job, &post).await;
+    let delivery = queue::dispatch(app, job, app.slack.post_visual(job, &post)).await?;
     tracing::info!(event = "visual.post", outcome = if matches!(delivery, Delivery::Sent(_)) { "sent" } else { "pending" }, run_id = %job.id, version = v.version, "visual post");
     worker::settle(app, job, delivery, started).await
 }

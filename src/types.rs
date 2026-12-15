@@ -196,6 +196,7 @@ impl Stage {
 }
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
+    pub deadline: chrono::DateTime<chrono::Utc>,
     pub mention: bool,
     pub watch_parent: Option<uuid::Uuid>,
     pub proposal: Option<serde_json::Value>,

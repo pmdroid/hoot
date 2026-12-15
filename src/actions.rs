@@ -366,8 +366,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         return Ok(None);
     };
     // Consume before external I/O. An ambiguous response must never cause a second write.
-    let proposal:Option<Value>=sqlx::query_scalar("UPDATE queue_runs SET consumed_at=now() WHERE id=$1 AND actor=$2 AND team_id=$3 AND generation=$4 AND channel=$5 AND root=$6 AND scope_revision=$7 AND stage='sent' AND consumed_at IS NULL AND proposal_until>now() AND proposal IS NOT NULL RETURNING proposal")
- .bind(id).bind(&j.actor).bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(&j.root).bind(j.scope_revision).fetch_optional(&app.db).await?;
+    let proposal = queue::consume_proposal(app, j, id).await?;
     let Some(p) = proposal else {
         tracing::info!(event = "run.confirm", outcome = "ignored", reason = "no_pending_proposal", run_id = %id, "confirmation does not match a pending proposal");
         return Ok(Some("No pending proposal for you in this thread. Check for an earlier confirmation before trying again.".into()));
