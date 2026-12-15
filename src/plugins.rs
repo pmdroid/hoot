@@ -1,0 +1,100 @@
+//! Synchronous steps from trusted, embedded plugin bundles. Each call gets a
+//! fresh heap with no host functions, module loader, timers or credentials.
+//! QuickJS runs in process. These limits do not isolate hostile native code.
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, ensure};
+use rquickjs::{Context, Function, Runtime};
+use serde_json::Value;
+use tokio::sync::Semaphore;
+
+const HEAP: usize = 32 * 1024 * 1024;
+const MAX_INPUT: usize = 2 * 1024 * 1024;
+const MAX_OUTPUT: usize = 256 * 1024;
+const LIMIT: Duration = Duration::from_secs(1);
+static SLOTS: Semaphore = Semaphore::const_new(4);
+
+// No JavaScript exception, input or source text may enter host diagnostics.
+fn execute(source: &'static str, input: Vec<u8>) -> rquickjs::Result<Option<String>> {
+    let deadline = Instant::now() + LIMIT;
+    let runtime = Runtime::new()?;
+    runtime.set_memory_limit(HEAP);
+    runtime.set_max_stack_size(512 * 1024);
+    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    let context = Context::full(&runtime)?;
+    context.with(|ctx| {
+        ctx.eval::<(), _>(source)?;
+        let run: Function = ctx.globals().get("hootRun")?;
+        let result: rquickjs::Value = run.call((ctx.json_parse(input)?,))?;
+        let json = ctx.json_stringify(result)?;
+        json.map(|s| s.to_string()).transpose()
+    })
+}
+
+/// Execute one step. Only the host can interpret its result and authorize I/O.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn run(source: &'static str, input: Value) -> Result<Value> {
+    let input = serde_json::to_vec(&input)?;
+    ensure!(input.len() <= MAX_INPUT, "plugin input too large");
+    let slot = SLOTS.acquire().await?;
+    tokio::task::spawn_blocking(move || {
+        // Retain the slot even if the caller abandons this blocking task.
+        let _slot = slot;
+        let output = execute(source, input)
+            .ok()
+            .flatten()
+            .ok_or_else(|| anyhow!("plugin execution failed"))?;
+        ensure!(output.len() <= MAX_OUTPUT, "plugin output too large");
+        let result: Value =
+            serde_json::from_str(&output).map_err(|_| anyhow!("invalid plugin output"))?;
+        ensure!(result.is_object(), "plugin result must be an object");
+        Ok(result)
+    })
+    .await
+    .map_err(|_| anyhow!("plugin worker failed"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn input_is_data_and_state_is_fresh() -> Result<()> {
+        let source = r#"
+            globalThis.hootRun = input => ({
+                input,
+                previous: globalThis.previous++ || 0,
+                io: [typeof fetch, typeof require, typeof process, typeof Bun]
+            });
+            globalThis.previous = 0;
+        "#;
+        let input = json!({"title": "'); throw Error('oops') // 🦉"});
+        for _ in 0..2 {
+            let result = run(source, input.clone()).await?;
+            assert_eq!(result["input"], input);
+            assert_eq!(result["previous"], 0);
+            assert_eq!(result["io"], json!(vec!["undefined"; 4]));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_results_and_redacts_exceptions() {
+        for source in [
+            "globalThis.hootRun = () => undefined",
+            "globalThis.hootRun = () => []",
+            "globalThis.hootRun = () => ({s: 'a'.repeat(300000)})",
+            "throw Error('private data')",
+        ] {
+            let error = run(source, Value::Null).await.unwrap_err();
+            assert!(!error.to_string().contains("private data"));
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupts_runaway_scripts() {
+        let source = "globalThis.hootRun = () => { while (true) {} }";
+        assert!(run(source, Value::Null).await.is_err());
+    }
+}
