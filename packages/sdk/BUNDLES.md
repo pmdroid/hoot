@@ -78,7 +78,7 @@ On a worker with only Hoot, use the same check or
 reviewed digest. A locally computed checksum alone cannot establish trust.
 Both commands validate before loading the entry in bounded QuickJS and print
 the archive digest. They do not install, issue requests or enable a plugin.
-Use only reviewed code until isolated workers are available.
+Keep reviewing code and destinations for every release, including changes to skill text.
 
 Set a unique npm name and keep the scaffold's files allowlist. Add
 `plugin.hoot.sig` to it for signed releases. Inspect the tarball, then
@@ -94,3 +94,53 @@ gh release create v1.0.0 plugin.hoot plugin.hoot.sig --generate-notes
 
 The consumer needs only the prebuilt archive and an external trust anchor.
 Never run installation scripts to obtain a planner.
+
+## Running isolated plugins
+
+Use the same Hoot binary for the service and its children on each replica.
+Run as an unprivileged user on little-endian Linux x86-64 or arm64 with
+[close_range](https://man7.org/linux/man-pages/man2/close_range.2.html)
+(Linux 5.9 or later), [seccomp filters](https://docs.kernel.org/userspace-api/seccomp_filter.html),
+resource limits, procfs and permission to execute /proc/self/exe.
+Allow process creation by the service and budget four additional processes per
+instance. Test the deployment under the service account and container profile
+with the pinned check-bundle command above. Unsupported platforms or failed
+sandbox setup reject execution, including embedded planner and schema checks.
+This can prevent startup. There is no in-process fallback.
+
+The parent verifies archive bytes against the PostgreSQL pin and loads
+reviewed Markdown as data. Each registration, ECMAScript check and planner
+step starts a fresh child. The child starts before service configuration or
+Tokio, with an empty environment, two private pipes and discarded stderr.
+It closes other descriptors, disables core dumps and privilege gains, and
+installs a syscall allowlist before reading input. It can use memory, clocks,
+randomness, synchronization, signal handling, pipe I/O and exit. It cannot
+open files, create sockets or processes, or execute another program.
+
+Protocol v1 uses one request and one reply per process. The header has a
+version byte, operation byte (1 for execution, 2 for registration), then
+two big-endian unsigned 32-bit lengths for UTF-8 source and JSON input
+(up to 2 MiB each). The two payloads follow, then EOF. Registration has
+zero input bytes. A reply contains version and status bytes followed by at
+most 256 KiB of JSON on success and EOF. Status 0 means success, 1 invalid
+output, 2 timeout and 3 exception. The host checks exit status, framing and
+result shape. Diagnostics omit payloads and exception text.
+
+QuickJS gets a 32 MiB heap, 512 KiB stack and one-second interrupt deadline.
+Each process has 256 MiB of address space and two CPU seconds. The parent
+kills and waits for failed, canceled or stalled planner children with a
+three-second wall deadline. The kernel [kills children on parent thread loss](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html).
+Drain active jobs before stopping a replica. Another host can reclaim expired
+reads using the pinned revision without a shared filesystem. A started write
+receipt stays consumed even if the outcome is unknown. Reconcile such writes
+against the service before authorizing a new action.
+
+Treat even a compromised engine's replies as untrusted. Only the parent
+can check a lease, select the granted connection, authorize a destination,
+attach credentials, consume approval or audit a write. It rechecks scope
+after planner replies. Only scoped results return to a new child. Isolation
+cannot guarantee honest summaries or prevent misuse of data within an
+approved operation. Review grants, schemas and outbound destinations.
+The kernel, host binary, loader, database and build pipeline are trusted.
+The sandbox does not cover kernel exploits, timing channels or author-side
+Bun builds. Never build uploaded TypeScript on a service host.

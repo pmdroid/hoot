@@ -262,8 +262,19 @@ async fn run(command: &str) -> Result<()> {
     serve(app, tls).await
 }
 
+fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--plugin-worker") {
+        let Some(pid) = args.next().and_then(|v| v.to_str()?.parse().ok()) else {
+            return ExitCode::FAILURE;
+        };
+        hoot::plugin_worker(pid)
+    }
+    service()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn service() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [cmd, file, key, rest @ ..] if cmd == "check-bundle" => {
