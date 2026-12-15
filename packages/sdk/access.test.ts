@@ -243,3 +243,48 @@ test("the MCP SDK always emits the supported version and rejects failed replies"
   ])
     expect(() => mcp.result({ jsonrpc: "2.0", ...reply })).toThrow();
 });
+
+test("registration pins public S256 clients to reviewed issuer and endpoint origins", () => {
+  const issuer = "https://auth.fixture.example";
+  const registration = {
+    source: "metadata",
+    issuer,
+    registration_endpoint: API + "/register",
+    token_endpoint_auth_method: "none",
+  } as const;
+  const options = {
+    authorizationUrl: issuer + "/authorize",
+    tokenUrl: issuer + "/token",
+    scopes: ["read"],
+    publicClient: true as const,
+    registration,
+  };
+  const build = (overrides = {}, origins = [API, issuer]) =>
+    defineAccess({
+      plugin: "sample",
+      origins,
+      credential: credential.oauth2({ ...options, ...overrides }),
+      operations: { list: http.get(API, "/items") },
+    });
+  for (const source of ["metadata", "explicit"]) {
+    const r = { ...registration, source };
+    expect(build({ registration: r }).credential).toMatchObject({
+      pkce: true,
+      registration: r,
+      fields: [{ name: "client_id", label: "Client ID", kind: "text", max_bytes: 256 }],
+    });
+  }
+  expect(() => build({}, [API])).toThrow("registration origin");
+  for (const invalid of [{ publicClient: false }, { pkce: false }, { registration: null }])
+    expect(() => build(invalid)).toThrow();
+  for (const invalid of [
+    { issuer: "http://auth.fixture.example" },
+    { issuer: issuer + "?x" },
+    { registration_endpoint: "https://other.example/register" },
+    { registration_endpoint: API + "/register#fragment" },
+    { source: "auto" },
+    { token_endpoint_auth_method: "client_secret_post" },
+    { client_secret: "no" },
+  ])
+    expect(() => build({ registration: { ...registration, ...invalid } })).toThrow();
+});

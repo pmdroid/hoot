@@ -24,7 +24,7 @@ The output is deterministic. Plugins are sorted by id, object keys are sorted, a
 }
 ```
 
-**AuthChoice:** `{ id, kind, label, description?, fields }`. `kind` is `oauth2`, `githubApp` or `apiKey`. `fields` match the `auth.json` forms exactly: `{ name, label, kind: "text" | "secret" | "file", max_bytes, accept? }`. `apiKey` has one field named `api_key` of kind `secret`. Endpoints, scopes and OAuth parameters appear only in `auth.json`.
+**AuthChoice:** `{ id, kind, label, description?, fields, oauth? }`. `kind` is `oauth2`, `githubApp` or `apiKey`. `fields` match the `auth.json` forms exactly: `{ name, label, kind: "text" | "secret" | "file", max_bytes, accept? }`. `apiKey` has one field named `api_key` of kind `secret`. For opt-in public clients, `oauth` contains the reviewed `registration`, `scopes` and `write_scopes` from access. Hoot supplies the callback in the setup response. Authorization and token endpoints and OAuth parameters stay out of setup.
 
 **Section:** `{ id, title, description?, fields: [Field] }`.
 
@@ -60,7 +60,7 @@ Together these form an `OperationRef`, `{ plugin, revision, operation }`. `opera
 
 ## Host and renderer obligations
 
-- Render every string as text. The manifest has no HTML, URLs, scripts or component names, and the SDK rejects them. Hosts should still escape.
+- Render every string as text. Display registration URLs as text. The manifest has no HTML, scripts or component names. Hosts should still escape.
 - Treat secret and file fields as write-only. Show only whether a value is stored. Leaving a field empty keeps the stored value, and clearing or replacing it is an explicit action.
 - Fail closed. Refuse a manifest with an unknown `version`, refuse a plugin entry with an unknown field `kind`, condition shape, auth `kind`, action `id` or host source, and report the error instead of skipping it.
 - Validate every saved value on the server against the same constraints, including `visible_when`, choices, patterns and dynamic options checked again through the source.

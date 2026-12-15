@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { RegistrationDetails } from "./RegistrationDetails";
 import { ApiError } from "./api";
 import { CredentialInput } from "./CredentialForms";
 import { OptionPicker } from "./OptionPicker";
@@ -334,6 +335,17 @@ function SetupForm({
       };
     return changes;
   }
+  async function verifyIssuer() {
+    setNotice({});
+    try {
+      await write(() => request(appPath(entry.id, "verify-issuer"), { schema_revision: revision }));
+      if (!signal.aborted)
+        setNotice({ message: "Issuer metadata matches the reviewed registration endpoint." });
+    } catch (error) {
+      fail(error);
+    }
+  }
+
   async function test() {
     if (!auth || busy) return;
     const found = editing ? validate({ ...entry, sections: [] }, auth, {}, pending, stored) : {};
@@ -498,6 +510,21 @@ function SetupForm({
             <Badge on={on}>{badge}</Badge>
           </div>
           <Details state={state} />
+          {auth?.oauth && (
+            <>
+              <RegistrationDetails review={auth.oauth} callback={state.callback} />
+              {auth.oauth.registration.source === "metadata" && (
+                <button
+                  type="button"
+                  className="button"
+                  disabled={busy}
+                  onClick={() => void verifyIssuer()}
+                >
+                  Verify issuer metadata
+                </button>
+              )}
+            </>
+          )}
           {config && <small>Callback URL · {config.callback}</small>}
           {config?.source === "environment" && <small>Using server credentials</small>}
           {outdated && (

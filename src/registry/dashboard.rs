@@ -112,6 +112,9 @@ fn approval(m: &Value) -> Result<Value> {
                     approved[key] = value.clone();
                 }
             }
+            if let Some(registration) = c.get("registration") {
+                approved["registration_review"] = json!({"registration":registration,"scopes":c["scopes"],"write_scopes":c["write_scopes"]});
+            }
             approved
         }
         Some("private_key") => {
@@ -307,6 +310,7 @@ async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review
     .await?;
     Ok(Json(
         json!({"saved":saved,"id":r.id,"plugin":a.plugin_id,"revision":a.expected,"action":a.action(),"digest":a.digest,"source":a.source,"priorSource":a.previous_source,"evidence":a.evidence,
+        "callback":broker::oauth::redirect_uri(&app.config.public_url, &a.plugin_id),
         "candidate":describe(&a.payload)?,"prior":a.prior.as_deref().map(describe).transpose()?}),
     ))
 }
@@ -440,4 +444,91 @@ pub(super) fn candidate(source: String, payload: Vec<u8>) -> Result<Version> {
     };
     snapshot::check(&v, &data)?;
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::setup::manifest::revision;
+
+    fn bundle(source: &str) -> Value {
+        let mut data: Value = serde_json::from_slice(include_bytes!("queue.hoot")).unwrap();
+        let m = &mut data["manifest.json"];
+        let fields =
+            json!([{"name":"client_id","kind":"text","label":"Client ID","max_bytes":256}]);
+        let registration = json!({
+            "issuer":"https://auth.queue.example/tenant",
+            "source":source,
+            "registration_endpoint":"https://api.queue.example/register",
+            "token_endpoint_auth_method":"none"
+        });
+        let access = &mut m["access"]["plugins"][0];
+        access["origins"] = json!(["https://api.queue.example", "https://auth.queue.example"]);
+        access["credential"] = json!({
+            "kind":"oauth2","fields":fields,"public_client":true,"pkce":true,
+            "authorization_url":"https://auth.queue.example/login","token_url":"https://auth.queue.example/token",
+            "registration":registration,"scopes":["read"],"write_scopes":[],"separator":" "
+        });
+        let auth = &mut m["setup"]["plugins"][0]["auth"][0];
+        auth["kind"] = json!("oauth2");
+        auth["fields"] = fields;
+        auth["oauth"] = json!({"registration":registration,"scopes":["read"],"write_scopes":[]});
+        data
+    }
+
+    fn admit(mut data: Value) -> Result<Version> {
+        let setup = &mut data["manifest.json"]["setup"]["plugins"][0];
+        setup["revision"] = json!(revision(setup)?);
+        candidate("Local archive".into(), serde_json::to_vec(&data)?)
+    }
+
+    #[test]
+    fn registration_requires_exact_review_and_matching_setup() -> Result<()> {
+        for source in ["explicit", "metadata"] {
+            let data = bundle(source);
+            let approved = admit(data.clone())?;
+            let mut changed = data.clone();
+            let m = &mut changed["manifest.json"];
+            let new_url = json!("https://api.queue.example/other");
+            m["access"]["plugins"][0]["credential"]["registration"]["registration_endpoint"] =
+                new_url.clone();
+            assert!(admit(changed.clone()).is_err());
+            changed["manifest.json"]["setup"]["plugins"][0]["auth"][0]["oauth"]["registration"]["registration_endpoint"] =
+                new_url;
+            let mut updated = admit(changed)?;
+            updated.approval = approved.approval;
+            assert!(snapshot::check(&updated, &updated.validate()?).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registration_rejects_unsafe_declarations_even_when_setup_agrees() {
+        for (key, value) in [
+            ("issuer", "https://other.example"),
+            ("issuer", "http://auth.queue.example"),
+            ("registration_endpoint", "https://other.example/register"),
+            (
+                "registration_endpoint",
+                "https://api.queue.example/register?x",
+            ),
+            ("token_endpoint_auth_method", "client_secret_basic"),
+            ("source", "unknown"),
+            ("client_secret", "forbidden"),
+        ] {
+            let mut data = bundle("explicit");
+            let m = &mut data["manifest.json"];
+            m["access"]["plugins"][0]["credential"]["registration"][key] = json!(value);
+            m["setup"]["plugins"][0]["auth"][0]["oauth"]["registration"][key] = json!(value);
+            assert!(admit(data).is_err(), "{key}");
+        }
+        for key in ["pkce", "public_client"] {
+            let mut data = bundle("metadata");
+            data["manifest.json"]["access"]["plugins"][0]["credential"][key] = json!(false);
+            assert!(admit(data).is_err());
+        }
+        let mut data = bundle("explicit");
+        data["manifest.json"]["setup"]["plugins"][0]["auth"][0]["oauth"]["scopes"] = json!([]);
+        assert!(admit(data).is_err());
+    }
 }

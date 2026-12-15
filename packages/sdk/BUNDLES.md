@@ -166,3 +166,27 @@ This SDK supports **MCP 2026-07-28 only**. Use `http.mcp("read", origin, route)`
 * For each additional remote tool, review its behavior and map a fixed remote name to an explicit Hoot operation with a schema, capabilities, a projection, a skill and response fixtures. An unbound read can only send `tools/list`. For a reviewed read, declare `http.mcp("read", api, route, { mcpTool: "lookup_ticket" })`. The broker checks the name before sending. The planner can return `mcp.callTool("lookup_ticket", { id: args.id })`. Validate and project only the fields needed from `mcp.result(reply)`. For a generic dispatcher such as `arcade_call_tool`, use `http.mcp("write", api, route)` and a write tool. Every dynamic call requires confirmation, even if the server advertises it as a read. Set `mcpTool` on writes to narrow the allowed name.
 * If the provider genuinely uses the same scopes for reads and writes, a declaration containing a write can opt in with `allowWriteWithoutScope: true` on `credential.oauth2`. Leave `writeScopes` empty. Explicit write consent, a write grant and confirmation are still required. In Apps, select **Authorize writes with OAuth** for the installed plugin and finish consent. Reauthorizing can change accounts, so you must reapprove this connection in each channel.
 * Enter the Slack channel ID and select **Read and write** to allow members to propose actions. Slack asks the requester to confirm each write. **Read only** is the default and removes any existing write grant. **Disabled** revokes both grants for that plugin in the selected channel. Other plugins and channels retain their grants.
+
+### Optional OAuth client registration
+
+For an installed public client, share the same options between
+`credential.oauth2` and `auth.oauth2`. Add both the issuer and registration
+origins to `defineAccess({ origins })`. For example, extend the MCP template's
+`oauth` object with these properties.
+
+```ts
+publicClient: true as const,
+pkce: true as const,
+registration: {
+  source: "metadata",
+  issuer: "https://auth.sample.example",
+  registration_endpoint: "https://auth.sample.example/register",
+  token_endpoint_auth_method: "none",
+} as const,
+```
+
+Use `explicit` for a fixed HTTPS endpoint. With `metadata`, the endpoint is
+still pinned for review. Hoot checks the issuer's RFC 8414 document against
+both exact strings. A changed path requires a new review even on the same origin.
+Hoot owns the callback and S256 challenge. The manual client ID field remains
+available. Building, inspecting and installing bundles never register a client.

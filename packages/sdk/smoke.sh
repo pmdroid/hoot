@@ -190,6 +190,18 @@ reject cli init ../outside
   "$sdk/node_modules/.bin/tsc" --strict --skipLibCheck --target ES2022 --module NodeNext --noEmit ./*.ts
   cli test
   cli build
+  sed -i '/publicClient: true/a\  registration: {source: "metadata", issuer: "https://auth.gateway.example", registration_endpoint: "https://auth.gateway.example/register", token_endpoint_auth_method: "none"} as const,
+    s/publicClient: true/publicClient: true as const/
+    s/pkce: true/pkce: true as const/
+    s/origins: \[api\]/origins: [api, "https:\/\/auth.gateway.example"]/' access.ts
+  "$sdk/node_modules/.bin/tsc" --strict --skipLibCheck --target ES2022 --module NodeNext --noEmit ./*.ts
+  cli build
+  grep -q registration_endpoint plugin.hoot
+  cp setup.ts original
+  sed -i 's/\.\.\.oauth, provider/...oauth, scopes: ["other"], provider/' setup.ts
+  reject cli build
+  mv original setup.ts
+  cli build
   if [[ -n "${HOOT_BIN:-}" ]]; then "$HOOT_BIN" check-bundle plugin.hoot "$(sha256sum plugin.hoot | cut -d' ' -f1)"; fi
 )
 for dir in first different/depth; do

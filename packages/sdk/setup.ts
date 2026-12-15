@@ -2,8 +2,8 @@
 // a versioned JSON manifest that the Rust host serves and one generic React
 // renderer draws. The manifest is data only: ids, plain-text prose, field
 // constraints and references to host-approved operations. It never holds
-// code, HTML, URLs, component names, credential values or secret defaults.
-import type { CredentialField, CredentialForm } from "./auth.js";
+// code, HTML, component names, credential values or secret defaults.
+import { validateRegistration, type CredentialField, type CredentialForm } from "./auth.js";
 import type { Planner } from "./tools.js";
 import { sha256 } from "./sha256.js";
 import { OPERATION, PLUGIN_ID } from "./identity.js";
@@ -572,7 +572,7 @@ function compileAuth(raw: unknown, provider: string): Out {
     fail(`auth choice ${form.id} belongs to provider ${form.provider}`);
   const kind = form.auth.kind;
   if (!["oauth2", "githubApp", "apiKey"].includes(kind)) fail(`auth kind ${kind}`);
-  // Endpoints, scopes and parameters stay in auth.json for the host only.
+  // Only opt-in registration destinations and scopes are public.
   // Copy only the known input keys, so a hand-built form cannot add others.
   const fields = form.fields.map((raw: CredentialField) => {
     const f = only(raw, ["name", "label", "kind", "max_bytes", "accept"], `auth ${form.id} field`);
@@ -601,6 +601,14 @@ function compileAuth(raw: unknown, provider: string): Out {
     label: prose(form.label, SETUP_LIMITS.label, `auth ${form.id} label`),
     fields,
   };
+  if (form.auth.kind === "oauth2" && form.auth.registration !== undefined) {
+    const { registration, public_client, pkce, scopes, write_scopes } = form.auth;
+    out.oauth = {
+      registration: validateRegistration(registration, public_client, pkce),
+      scopes,
+      write_scopes,
+    };
+  }
   const description = optionalProse(
     choice.description,
     SETUP_LIMITS.help,

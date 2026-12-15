@@ -51,6 +51,7 @@ pub(crate) struct AuthField {
 pub(crate) struct AuthChoice {
     pub id: String,
     pub kind: AuthKind,
+    pub oauth: Option<crate::broker::manifest::RegistrationReview>,
     #[allow(dead_code)]
     label: String,
     #[allow(dead_code)]
@@ -406,6 +407,16 @@ fn entry(raw: Value) -> Result<Entry> {
         "duplicate field id"
     );
     for choice in &parsed.auth {
+        if let Some(review) = &choice.oauth {
+            ensure!(
+                choice.kind == AuthKind::Oauth2
+                    && choice.fields.len() == 1
+                    && choice.fields[0].name == "client_id"
+                    && choice.fields[0].kind == ByteKind::Text,
+                "registration requires public OAuth"
+            );
+            review.registration.check()?;
+        }
         ensure!(id_like(&choice.id, 48, false), "invalid auth choice id");
         ensure!(
             !choice.fields.is_empty()
