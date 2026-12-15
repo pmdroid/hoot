@@ -2,7 +2,9 @@
 //! model sees them and as the host accepts and dispatches their calls.
 use super::*;
 
-const SHARED: [&str; 8] = [
+const SHARED: [&str; 10] = [
+    "sentry_get_release",
+    "sentry_list_deploys",
     "sentry_get_issue",
     "sentry_list_environments",
     "sentry_list_projects",

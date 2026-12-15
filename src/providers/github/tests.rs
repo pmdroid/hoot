@@ -104,6 +104,7 @@ async fn github_tools_read_only_installed_repositories() -> Result<()> {
     assert_eq!(
         pull.data,
         json!({"summary":{"number":42,"title":"Fix","state":"open","author":null,"updated":null},
+            "merge_commit_sha":null,"merged_at":null,
             "body":"body","draft":null,"merged":null,"head_sha":"abcdef","base":null,"changed_files":null})
     );
     let files = query(&client, key, "files", num.clone()).await?;

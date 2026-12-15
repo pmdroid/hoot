@@ -3,7 +3,9 @@
 use super::*;
 
 const CASES: &str = include_str!("../../../../plugins/github/tool-cases.json");
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 11] = [
+    "github_compare_commits",
+    "github_get_commit",
     "github_list_checks",
     "github_get_issue",
     "github_get_pull_request",
