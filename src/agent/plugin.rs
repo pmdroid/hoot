@@ -44,7 +44,7 @@ pub(super) enum Call {
     Action(Action),
     Lookup(Option<String>),
     Plugin(Invocation),
-    /// The fixed-channel Sentry issue lookup over the last `minutes`.
+    /// Synthetic model check only.
     Recent(u32),
 }
 
@@ -97,18 +97,14 @@ pub(super) struct Binding {
 
 /// The reviewed host operation behind `<provider>/<operation>`, or `None`
 /// when the plugin's own bundle runs it. When one operation has several host
-/// bindings, such as Sentry issues for a fixed channel and for all projects,
+/// bindings,
 /// the declaration must name exactly one of their gates.
 fn binding(provider: &str, operation: &str, capabilities: &[String]) -> Result<Option<Binding>> {
     let key = format!("{provider}/{operation}");
-    let mut found: Vec<Binding> = [
-        super::extra::binding(&key),
-        super::datadog::binding(&key),
-        super::sentry::binding(&key),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let mut found: Vec<Binding> = [super::extra::binding(&key), super::datadog::binding(&key)]
+        .into_iter()
+        .flatten()
+        .collect();
     if found.len() > 1 {
         found.retain(|b| capabilities.iter().any(|c| c == b.gate));
         ensure!(found.len() == 1, "{key} needs exactly one host gate");
@@ -122,6 +118,16 @@ fn binding(provider: &str, operation: &str, capabilities: &[String]) -> Result<O
 pub(super) fn host_accepts_as(key: &str, capabilities: &[&str], raw: &str) -> bool {
     let (provider, operation) = key.split_once('/').unwrap_or_default();
     let capabilities: Vec<String> = capabilities.iter().map(|c| (*c).to_owned()).collect();
+    if let Some(c) = Catalog::shared()
+        && let Some(t) = c.providers.iter().flat_map(|p| &p.tools).find(|t| {
+            t.provider == provider
+                && t.operation == operation
+                && t.capabilities == capabilities
+                && matches!(t.host, Host::Generic { .. })
+        })
+    {
+        return t.accept(raw).is_some();
+    }
     raw.trim_start().starts_with('{')
         && binding(provider, operation, &capabilities)
             .ok()
@@ -161,6 +167,8 @@ struct RawTool {
     example: Value,
     parameters: Value,
     output: Option<Value>,
+    #[serde(default)]
+    minutes_command: bool,
 }
 
 #[derive(Deserialize)]
@@ -200,8 +208,7 @@ struct Declared {
     schema: schema::Object,
     host: Host,
     writes: bool,
-    /// Runs the fixed-channel Sentry lookup, the only tool a model probe offers.
-    recent: bool,
+    minutes_command: bool,
     capabilities: Vec<String>,
 }
 
@@ -519,7 +526,12 @@ impl Catalog {
         let grant = tool.grant(live)?;
         let declaration = self.registry.get(&tool.provider).ok()?;
         let operation = declaration.operations.get(&tool.operation)?;
-        operation.supports(&grant.resource).then_some(grant)
+        broker::scoped::scope(&tool.provider)
+            .map_or_else(
+                || operation.supports(&grant.resource),
+                |s| s.supports(grant),
+            )
+            .then_some(grant)
     }
 
     pub(crate) fn verify_http<'a>(
@@ -622,12 +634,71 @@ impl Catalog {
         offer
     }
 
-    /// The OpenRouter model check: only the fixed-channel Sentry lookup,
-    /// answered with synthetic evidence and no channel, credential or policy.
     pub(super) fn probe(self: &Arc<Self>) -> Offer {
-        let mut offer = self.select(|t| t.recent);
-        offer.guidance.clear();
+        let parameters = json!({"type":"object","properties":{"minutes":{"type":"integer","minimum":1,"maximum":60,"description":"Number of minutes"}},"required":["minutes"],"additionalProperties":false});
+        let mut offer = self.select(|_| false);
+        offer.tools.push(Declared {
+            provider: "hoot".into(),
+            name: super::probe::NAME.into(),
+            operation: "probe".into(),
+            revision: String::new(),
+            description: "Return synthetic connection test data.".into(),
+            schema: schema::Object::compile(&parameters).expect("probe schema"),
+            parameters,
+            host: Host::Bound(super::probe::binding()),
+            writes: false,
+            minutes_command: false,
+            capabilities: vec![],
+        });
         offer
+    }
+
+    pub(crate) fn command(
+        &self,
+        text: &str,
+        grants: &[crate::Grant],
+    ) -> Option<Result<Invocation, Failure>> {
+        let mut words = text.split_whitespace();
+        let provider = words.next()?;
+        let minutes = words.next()?.strip_suffix('m')?.parse::<u32>().ok()?;
+        if words.next().is_some() {
+            return None;
+        }
+        let args = json!({"minutes":minutes}).to_string();
+        let Some(p) = self
+            .providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(provider))
+        else {
+            // A job catalog omits disconnected providers. Recognize a bundled
+            // command only to report missing access, never to dispatch it.
+            let catalog = Self::shared()?;
+            let p = catalog
+                .providers
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(provider))?;
+            p.tools.iter().find(|t| t.minutes_command)?.accept(&args)?;
+            return Some(Err(Failure::Missing(bundle(&p.id)?.id)));
+        };
+        let t = p.tools.iter().find(|t| t.minutes_command)?;
+        let Call::Plugin(mut call) = t.accept(&args)? else {
+            return None;
+        };
+        let grant = grants
+            .iter()
+            .find(|g| g.plugin == p.id && g.approved && g.operation == crate::Access::Read);
+        let Some(grant) = grant else {
+            return Some(Err(Failure::Missing(bundle(&p.id)?.id)));
+        };
+        if !t
+            .capabilities
+            .iter()
+            .all(|c| grant.capabilities.contains(c))
+        {
+            return None;
+        }
+        call.connection = Some(grant.connection.clone());
+        Some(Ok(call))
     }
 
     fn select(self: &Arc<Self>, keep: impl Fn(&Declared) -> bool) -> Offer {
@@ -705,14 +776,6 @@ fn validate_tool(
         "{name} is a host-owned tool"
     );
     ensure!(names.insert(name.clone()), "duplicate tool {name}");
-    let key = format!("{provider}/{}", t.operation);
-    // A standalone lookup name keeps its meaning: only its own lookup may use it.
-    ensure!(
-        super::apps::STANDALONE
-            .iter()
-            .all(|(n, bound)| *n != name || *bound == key),
-        "{name} is reserved for its standalone lookup"
-    );
     ensure!(
         !t.capabilities.is_empty()
             && t.capabilities.len() <= 8
@@ -763,7 +826,7 @@ fn declare(
         "write" => true,
         _ => bail!("{name} access mode"),
     };
-    let mut recent = false;
+    ensure!(!t.minutes_command || !declared, "commands must be reads");
     let bound = if portable {
         None
     } else {
@@ -785,7 +848,7 @@ fn declare(
                 t.output.is_none(),
                 "{name} output belongs to its host operation"
             );
-            recent = matches!(call, Call::Recent(_));
+
             (Host::Bound(binding), declared)
         }
         None if !portable
@@ -880,7 +943,7 @@ fn declare(
         schema,
         host,
         writes,
-        recent,
+        minutes_command: t.minutes_command,
         capabilities,
     })
 }
@@ -1059,7 +1122,7 @@ impl Offer {
 pub(super) enum Dispatch {
     Host(Context),
     /// A model check without a channel. Only the synthetic lookup runs.
-    Probe(Arc<super::sentry::Recent>),
+    Probe(Arc<super::probe::Recent>),
     #[cfg(test)]
     Fake(Arc<fake::Host>),
 }
@@ -1104,7 +1167,7 @@ impl Dispatch {
                 // The worker verifies the invocation again against the
                 // build's catalog and the live scope before it runs.
                 Call::Plugin(invocation) => ctx.invoke(Action::Plugin(invocation)).await,
-                Call::Recent(minutes) => ctx.recent.read(minutes).await.map(ToolOutput::text),
+                Call::Recent(_) => Err(Failure::Model),
                 Call::Lookup(id) => {
                     match live.and_then(|w| super::apps::lookup(ctx, provider, w)) {
                         Some(read) => read.execute(id.as_deref()).await,
@@ -1134,6 +1197,10 @@ impl Dispatch {
                 // Generic calls really run the fixture bundle in QuickJS.
                 if let (Call::Plugin(i), Some(catalog)) = (call, &offer.catalog) {
                     let live = live.ok_or(Failure::Revoked)?;
+                    if catalog.registry.get(&i.plugin).is_ok() {
+                        catalog.verify_http(&i, live, None)?;
+                        return Ok(ToolOutput::text("{}"));
+                    }
                     let summary = catalog.execute(&i, live, None).await?;
                     return Ok(ToolOutput::text(summary.data.to_string()));
                 }

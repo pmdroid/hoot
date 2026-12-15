@@ -111,17 +111,37 @@ impl Version {
 pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
     let team = &app.config.team_id;
     for (id, payload) in DEFAULTS.iter() {
-        if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2)",
+        let installed: Option<(String, i64, String)> = sqlx::query_as(
+            "SELECT digest,revision,state FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2",
         )
         .bind(team)
         .bind(id)
-        .fetch_one(&mut **tx)
-        .await?
-        {
-            continue;
-        }
+        .fetch_optional(&mut **tx)
+        .await?;
         let digest = hash(payload);
+        let (revision, state) = if let Some((old, revision, state)) = installed {
+            if old == digest
+                || broker::approvals()
+                    .get(id)
+                    .and_then(|a| a.embedded_predecessor.as_ref())
+                    != Some(&old)
+            {
+                continue;
+            }
+            let previous: Vec<u8> = sqlx::query_scalar(
+                "SELECT payload FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2 AND digest=$3 AND source='embedded' AND publisher='embedded' AND reviewed",
+            ).bind(team).bind(id).bind(old).fetch_one(&mut **tx).await?;
+            let before: Value = serde_json::from_slice(&previous)?;
+            let after: Value = serde_json::from_slice(payload)?;
+            ensure!(
+                permissions(&before) == permissions(&after)
+                    && before["manifest.json"]["setup"] == after["manifest.json"]["setup"],
+                "incompatible embedded upgrade"
+            );
+            (revision + 1, state)
+        } else {
+            (1, "enabled".to_owned())
+        };
         let v = Version {
             plugin_id: id.clone(),
             release: digest.clone(),
@@ -138,15 +158,18 @@ pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
             team,
             &v,
             Change {
-                revision: 1,
-                epoch: 1,
-                state: "enabled",
-                action: "seed",
+                revision,
+                epoch: revision,
+                state: &state,
+                action: if revision == 1 { "seed" } else { "update" },
                 actor: "system",
                 reviewed: true,
             },
         )
         .await?;
+        if revision != 1 {
+            continue;
+        }
         sqlx::query("INSERT INTO plugin_pins SELECT id,team_id,$2,$3,1,1 FROM queue_runs WHERE team_id=$1 AND grants @> jsonb_build_array(jsonb_build_object('plugin',$2::text)) ON CONFLICT DO NOTHING")
         .bind(team).bind(id).bind(&v.digest).execute(&mut **tx).await?;
     }

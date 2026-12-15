@@ -9,7 +9,7 @@ fn escaped(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn render(body: &str, links: Option<(&crate::Source, &str)>) -> String {
+fn render(body: &str, links: Option<(&[crate::Grant], &str)>) -> String {
     let mut out = String::new();
     let mut lists = Vec::new();
     let mut bold = 0;
@@ -102,7 +102,7 @@ fn render(body: &str, links: Option<(&crate::Source, &str)>) -> String {
 
 // Split on paragraph or word boundaries, preserving UTF-8 and Slack entities.
 // Reopen fenced blocks so Slack displays long code samples as code throughout.
-pub(super) fn sections(body: &str, links: Option<(&crate::Source, &str)>) -> Vec<String> {
+pub(super) fn sections(body: &str, links: Option<(&[crate::Grant], &str)>) -> Vec<String> {
     let text = render(body, links);
     let mut rest = text.as_str();
     let mut parts = vec![];

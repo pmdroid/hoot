@@ -153,12 +153,11 @@ impl Reads for Pg {
                 Ok(data)
             }
             "sentry" => {
-                let cursor = providers::sentry::next_cursor(&links)?;
                 ensure!(
                     data.as_array().context("invalid list")?.len() <= limit as usize,
                     "truncated list"
                 );
-                Ok(json!({"rows":data,"cursor":cursor}))
+                Ok(json!({"rows":data,"links":links}))
             }
             _ => Ok(data),
         }

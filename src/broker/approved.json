@@ -53,22 +53,6 @@
         "project": "read"
       }
     },
-    "sentry": {
-      "origins": [
-        "https://sentry.io"
-      ],
-      "operations": {
-        "setup_organizations": "read",
-        "setup_projects": "read",
-        "setup_environments": "read"
-      },
-      "credential": {
-        "kind": "api_key",
-        "headers": [
-          "Authorization"
-        ]
-      }
-    },
     "datadog": {
       "origins": [
         "https://api.datadoghq.com",
@@ -92,6 +76,81 @@
           "DD-API-KEY",
           "DD-APPLICATION-KEY"
         ]
+      }
+    },
+    "sentry": {
+      "embedded_predecessor": "f9373e6f54e90858f5c424d59b9e81724d1fbd781f7588c25078ab1d4bce0ece",
+      "origins": [
+        "https://sentry.io"
+      ],
+      "operations": {
+        "setup_organizations": "read",
+        "setup_projects": "read",
+        "setup_environments": "read",
+        "organizations": "read",
+        "projects": "read",
+        "environments": "read",
+        "resolve": "read",
+        "environment": "read",
+        "issues": "read",
+        "details": "read",
+        "events": "read",
+        "stack": "read",
+        "releases": "read"
+      },
+      "credential": {
+        "kind": "api_key",
+        "headers": [
+          "Authorization"
+        ]
+      },
+      "scoped": {
+        "fields": [
+          "org",
+          "project",
+          "project_id",
+          "environment"
+        ],
+        "all": "sentry_all",
+        "fixed": "sentry_fixed",
+        "domain": "sentry.io",
+        "routes": {
+          "organizations": "/api/0/organizations/",
+          "projects": "/api/0/organizations/{org}/projects/",
+          "environments": "/api/0/projects/{org}/{project}/environments/",
+          "resolve": "/api/0/projects/{org}/{project}/",
+          "environment": "/api/0/projects/{org}/{project}/environments/{environment}/",
+          "issues": "/api/0/organizations/{org}/issues/",
+          "details": "/api/0/organizations/{org}/issues/{issue}/",
+          "events": "/api/0/organizations/{org}/events/",
+          "stack": "/api/0/projects/{org}/{project}/events/{event}/",
+          "releases": "/api/0/projects/{org}/{project}/releases/"
+        },
+        "constraints": {
+          "issues": {
+            "params.org": "org",
+            "query.project": "project_id",
+            "query.environment": "environment"
+          },
+          "details": {
+            "params.org": "org",
+            "query.environment": "environment"
+          },
+          "events": {
+            "params.org": "org",
+            "query.project": "project_id",
+            "query.environment": "environment"
+          },
+          "stack": {
+            "params.org": "org",
+            "params.project": "project",
+            "query.environment": "environment"
+          },
+          "releases": {
+            "params.org": "org",
+            "params.project": "project"
+          }
+        }
       }
     }
   }

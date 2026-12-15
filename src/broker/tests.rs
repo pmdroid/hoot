@@ -712,7 +712,7 @@ async fn api_keys_fill_several_headers() {
     let names: Vec<_> = headers.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["X-Api-Key", "X-Application-Key"]);
     assert_eq!(
-        b.read(&planned, &headers).await.unwrap(),
+        b.read(&planned, &headers).await.unwrap().0,
         json!({"series": []})
     );
     assert_eq!(service.log.lock().unwrap().as_slice(), ["GET /v1/metrics"]);
@@ -754,7 +754,7 @@ async fn private_keys_sign_on_the_host_and_exchange_for_installation_tokens() {
         json!({"owner": "acme", "repo": "hoot"}),
     );
     assert_eq!(
-        b.read(&planned, &headers).await.unwrap(),
+        b.read(&planned, &headers).await.unwrap().0,
         json!({"name": "hoot"})
     );
     assert_eq!(

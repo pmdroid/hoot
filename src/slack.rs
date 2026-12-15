@@ -7,7 +7,7 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{Channel, Config, Delivery, FileError, Job, Member, Slack, Source, VisualPost};
+use crate::{Channel, Config, Delivery, FileError, Job, Member, Slack, VisualPost};
 
 pub mod handoff;
 mod markdown;
@@ -185,13 +185,13 @@ fn parse_channel(channel: &Value, team: &str) -> Option<Channel> {
     })
 }
 
-pub(crate) fn citation(url: &str, source: &Source) -> Option<String> {
+pub(crate) fn citation(url: &str, source: &[crate::Grant]) -> Option<String> {
     if let Some(link) =
         markdown::citation(url).or_else(|| crate::broker::Registry::bundled().citation(url))
     {
         return Some(link);
     }
-    let label = crate::providers::sentry::citation_label(url, source)?;
+    let label = crate::plugins::citation(url, source)?;
     Some(format!("<{}|{label}>", url.replace('&', "&amp;")))
 }
 
@@ -216,13 +216,7 @@ pub(crate) fn multipart(job: &Job, text: &str, dashboard: &str) -> Option<Vec<Ve
     if text.starts_with("Proposed action\n") {
         return None;
     }
-    let source = Source {
-        org: job.org.clone(),
-        project: job.project.clone(),
-        project_id: job.project_id.clone(),
-        environment: job.environment.clone(),
-    };
-    let sections = markdown::sections(text, Some((&source, dashboard)));
+    let sections = markdown::sections(text, Some((job.pinned_grants(), dashboard)));
     // Four sections leave room for the mention and cap each post at 12k rendered characters.
     (sections.len() > 4 || text.chars().count() > 12_000)
         .then(|| sections.chunks(4).map(|s| s.to_vec()).collect())
@@ -259,7 +253,7 @@ fn reply(
     channel: &str,
     root: &str,
     text: &str,
-    source: &Source,
+    source: &[crate::Grant],
     dashboard: &str,
 ) -> Option<Value> {
     if unpostable(actor, channel, root, text).is_some() {
@@ -784,12 +778,6 @@ impl Slack for Client {
             );
             return Delivery::Rejected;
         }
-        let source = Source {
-            org: job.org.clone(),
-            project: job.project.clone(),
-            project_id: job.project_id.clone(),
-            environment: job.environment.clone(),
-        };
         let message = if let Some(parts) = &job.slack_parts {
             parts.first().and_then(|part| part_message(job, part))
         } else {
@@ -799,7 +787,7 @@ impl Slack for Client {
                 &job.channel,
                 &job.root,
                 text,
-                &source,
+                job.pinned_grants(),
                 &self.config.public_url,
             )
         };

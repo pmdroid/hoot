@@ -1,11 +1,4 @@
-// Sentry discovery and investigation reads. The Rust host in
-// src/providers/sentry.rs owns the credential, every endpoint, the project,
-// environment and event identity checks, cursors, time windows and links. It
-// passes 64-bit counts and IDs as decimal strings, so this planner never
-// converts them to JavaScript numbers. Each handler keeps only fields that are
-// safe to share with the whole channel.
-import { defineRestPlugin } from "../../packages/sdk";
-
+import { definePlugin, defineRestPlugin, type Invocation, type Step } from "../../packages/sdk";
 const text = (value: unknown) => (typeof value === "string" ? value : null);
 const ID = /^[1-9][0-9]{0,19}$/;
 const COUNT = /^(0|[1-9][0-9]{0,19})$/;
@@ -110,12 +103,31 @@ const SLUG = /^[a-z0-9][a-z0-9_-]{0,99}$/;
 const ENVIRONMENT = /^[^\s/]{1,64}$/;
 const OPTIONS = 100;
 
+function nextCursor(header: string) {
+  const next = header
+    .split(",")
+    .map((entry) => {
+      const attributes = new Map<string, string>();
+      for (const attr of entry.split(";").slice(1)) {
+        const match = /^([^=]+)=(?:"([^"]*)"|([^"]*))$/.exec(attr.trim());
+        if (match) attributes.set(match[1], match[2] ?? match[3]);
+      }
+      return attributes;
+    })
+    .find((attrs) => attrs.get("rel") === "next" && attrs.get("results") === "true");
+  if (!next) return undefined;
+  const cursor = next.get("cursor") ?? "";
+  check(cursor && encodeURIComponent(cursor).replace(/%../g, "x").length <= 512);
+  return cursor;
+}
+
 function page(input: any, project: (rows: unknown) => { items: unknown[] }) {
   if (Array.isArray(input)) return project(input);
   const result = project(input.rows);
+  const cursor = nextCursor(input.links ?? "") ?? input.cursor;
   return {
     ...result,
-    ...(input.cursor ? { cursor: input.cursor } : {}),
+    ...(cursor ? { cursor } : {}),
     complete: result.items.length === input.rows.length,
   };
 }
@@ -134,7 +146,7 @@ function slugs(rows: unknown, what: string, args: Record<string, any>) {
   };
 }
 
-export default defineRestPlugin("sentry", {
+const projection = defineRestPlugin("sentry", {
   setup_organizations: {
     plan: (args) => ({
       ...pagination(args),
@@ -191,7 +203,7 @@ export default defineRestPlugin("sentry", {
       environments: list(names, "environments").filter((n) => typeof n === "string"),
     }),
   },
-  // The host validated scope, IDs and time-range counts for each row.
+
   issues: {
     project: (rows) => ({
       issues: list(rows, "issues")
@@ -234,7 +246,7 @@ export default defineRestPlugin("sentry", {
         })),
     }),
   },
-  // The host already kept only releases created inside the requested window.
+
   releases: {
     plan: () => ({ limit: 25 }),
     project: (rows) => ({
@@ -250,5 +262,304 @@ export default defineRestPlugin("sentry", {
           created: time(release?.dateCreated),
         })),
     }),
+  },
+});
+
+function check(ok: unknown): asserts ok {
+  if (!ok) throw new Error("Invalid scope or response");
+}
+const segment = (x: unknown): x is string =>
+  typeof x === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(x) && x !== "." && x !== "..";
+const organization = (x: unknown) => segment(x) && !/[._]/.test(x);
+const decimal = (n: unknown) => {
+  const s = Number.isSafeInteger(n) ? String(n) : text(n);
+  return s && COUNT.test(s) && (s.length < 20 || s <= "18446744073709551615") ? s : null;
+};
+function positive(n: unknown) {
+  const value = decimal(n);
+  check(value && value !== "0");
+  return value;
+}
+const done = (data: unknown, link = ""): Step => ({ done: { data, link } });
+
+function scoped({ resource, operation, args, results, now, links = [] }: Invocation): Step {
+  check(resource && Number.isSafeInteger(now));
+  if (operation === "verify")
+    resource = { ...args, project_id: args.project_id || "0" } as Record<string, string>;
+  const all = resource.project_id === "*";
+  let index = 0;
+  // Replay only the deterministic prefix of this read. A missing page
+  // suspends the planner until the broker supplies its checked response.
+  function read(
+    name: string,
+    params: Record<string, string>,
+    query: Record<string, string | number | string[]> = {},
+  ) {
+    if (index === results.length)
+      throw new RequestStep({ call: { operation: name, params, query, body: null } });
+    return results[index++];
+  }
+  function directory(name: string, params: Record<string, string>) {
+    const values = new Set<string>();
+    let cursor = "";
+    for (let page = 0; page < 20; page++) {
+      const rows = read(name, params, cursor ? { cursor } : {});
+      for (const row of list(rows, name)) {
+        const value = name === "environments" ? row.name : row.slug;
+        check(typeof value === "string");
+        if (
+          segment(value) &&
+          (name !== "organizations" || organization(value)) &&
+          (name !== "environments" || value !== "None")
+        )
+          values.add(value);
+      }
+      check(values.size <= 2000);
+      cursor = nextCursor(links[index - 1] ?? "") ?? "";
+      if (!cursor) return [...values].sort();
+    }
+    throw new Error("Incomplete directory");
+  }
+  if (operation === "configure" || (operation === "verify" && all)) {
+    if (args.target === "all" || all) {
+      if (!all) check(args.org == null && args.project == null && args.environment == null);
+      for (const org of directory("organizations", {}).slice(0, 20)) {
+        if (directory("projects", { org }).length)
+          return done({ org: "*", project: "*", environment: "*", project_id: "*" });
+      }
+      throw new Error("No accessible projects");
+    }
+    check(args.target == null);
+    const scope: Record<string, string> = {};
+    for (const field of ["org", "project", "environment"]) {
+      const value = args[field];
+      if (value != null) {
+        check(
+          segment(value) &&
+            (field !== "org" || organization(value)) &&
+            (field !== "environment" || value !== "None"),
+        );
+        scope[field] = value;
+      } else {
+        const options = directory(
+          field === "org" ? "organizations" : field === "project" ? "projects" : "environments",
+          scope,
+        );
+        check(options.length);
+        if (options.length > 1) return done({ choose: field, options, scope });
+        scope[field] = options[0];
+      }
+    }
+    const step = scoped({
+      operation: "verify",
+      args: scope,
+      results: results.slice(index),
+      resource: {},
+      now,
+    });
+    if ("done" in step) return done({ ...scope, ...(step.done.data as object) });
+    return step;
+  }
+  if (!all)
+    check(
+      organization(resource.org) &&
+        segment(resource.project) &&
+        segment(resource.environment) &&
+        resource.environment !== "None" &&
+        (operation === "verify" || positive(resource.project_id)),
+    );
+  if (operation === "projects") {
+    const orgs = all ? directory("organizations", {}) : [resource.org];
+    const [start, offset] = (args.after ?? "0:0").split(":").map(Number);
+    check(
+      (args.after ?? "0:0") === start + ":" + offset &&
+        start >= 0 &&
+        start <= orgs.length &&
+        offset >= 0 &&
+        offset <= 2000,
+    );
+    const projects: string[] = [];
+    for (let i = start; i < orgs.length; i++) {
+      if (i - start >= 5) return done({ projects, next_cursor: i + ":0" });
+      const org = orgs[i];
+      const names = all ? directory("projects", { org }) : [resource.project];
+      for (let j = i === start ? offset : 0; j < names.length; j++) {
+        const name = org + "/" + names[j];
+        if (!name.toLowerCase().includes((args.query ?? "").toLowerCase())) continue;
+        if (projects.length === 25) return done({ projects, next_cursor: i + ":" + j });
+        projects.push(name);
+      }
+    }
+    return done({ projects, next_cursor: null });
+  }
+  const fixed = resource.org + "/" + resource.project;
+  const name = all ? args.project : fixed;
+  check(
+    typeof name === "string" && (operation === "verify" || !args.project || args.project === name),
+  );
+  const [org, project] = name.split("/");
+  check(organization(org) && segment(project) && name === org + "/" + project);
+  const params = { org, project };
+  if (operation === "environments")
+    return done({
+      project: name,
+      environments: all ? directory("environments", params) : [resource.environment],
+    });
+  const environment = all ? args.environment : resource.environment;
+  if (operation !== "releases")
+    check(
+      segment(environment) &&
+        environment !== "None" &&
+        (!args.environment || args.environment === environment),
+    );
+  let projectId = resource.project_id;
+  if (all || operation === "verify") {
+    const target = read("resolve", params);
+    check(target.slug === project && target.organization.slug === org);
+    projectId = positive(target.id);
+    check(all || !args.project_id || resource.project_id === projectId);
+  }
+  if (operation === "verify")
+    check(read("environment", { ...params, environment }).name === environment);
+  const base = "https://" + org + ".sentry.io/";
+  const suffix = "/?project=" + projectId;
+  const scopedSuffix = suffix + "&environment=" + environment;
+  const issueLink = (id: string) => base + "issues/" + id + scopedSuffix;
+  const minutes = operation === "verify" ? 1 : args.minutes;
+  const end = Math.floor(now! / 1000) * 1000;
+  const start = end - minutes * 60000;
+  const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+  const window = () => ({ project: projectId, environment, start: iso(start), end: iso(end) });
+  function identity(row: any) {
+    check(
+      row.project.id === projectId &&
+        row.project.slug === project &&
+        (row.environment === undefined || row.environment === environment),
+    );
+    check(typeof row.id === "string");
+    return positive(row.id);
+  }
+  function reduce(data: any) {
+    const step = projection.run({ operation, args, results: [data] });
+    check("done" in step);
+    return step.done.data;
+  }
+  switch (operation) {
+    case "verify":
+    case "issues": {
+      check(Number.isInteger(minutes) && minutes >= 1 && minutes <= 60);
+      const rows = read(
+        "issues",
+        { org },
+        { ...window(), query: "", sort: "date", limit: operation === "verify" ? 1 : 5 },
+      );
+      const issues = list(rows, "issues")
+        .slice(0, 5)
+        .map((row) => {
+          const id = identity(row);
+          const count = decimal(row.count);
+          check(count);
+          return all
+            ? { id, count, category: category(row) }
+            : { id, count, title: category(row), citation: issueLink(id) };
+        });
+      if (operation === "verify") return done({ project_id: projectId });
+      const range = { from: iso(start), to: iso(end), issues };
+      return all
+        ? done({ ...range, project: name, environment }, base + "issues" + scopedSuffix)
+        : done({ ...range, source: "sentry_list_issues", minutes });
+    }
+    case "details": {
+      const row = read(operation, { org, issue: positive(args.issue_id) }, { environment });
+      check(identity(row) === args.issue_id);
+      return done(reduce({ ...row, count: decimal(row.count) }), issueLink(row.id));
+    }
+    case "stack": {
+      check(EVENT.test(args.event_id));
+      const issue = positive(args.issue_id);
+      const row = read(operation, { ...params, event: args.event_id }, { environment });
+      const tags = list(row.tags, "tags").filter((t) => t.key === "environment");
+      check(
+        row.groupID === issue &&
+          row.eventID === args.event_id &&
+          tags.length &&
+          tags.every((t) => t.value === environment),
+      );
+      return done(reduce(row), issueLink(issue));
+    }
+    case "events": {
+      const result = read(
+        operation,
+        { org },
+        {
+          ...window(),
+          dataset: "errors",
+          query: args.query,
+          sort: "-timestamp",
+          per_page: 10,
+          field: ["id", "issue.id", "timestamp", "error.type", "release"],
+        },
+      );
+      const data = list(result.data, "events")
+        .slice(0, 10)
+        .map((row) => {
+          check(
+            (row.environment === undefined || row.environment === environment) &&
+              (row["project.id"] === undefined || decimal(row["project.id"]) === projectId),
+          );
+          return { ...row, "issue.id": decimal(row["issue.id"]) };
+        });
+      return done(reduce({ data }), base + "issues" + scopedSuffix);
+    }
+    case "releases": {
+      const rows = list(read(operation, params, { per_page: 25 }), "releases").flatMap((row) => {
+        const date = Date.parse(time(row.dateCreated) ?? "");
+        return date >= start && date <= now! ? [{ ...row, dateCreated: iso(date) }] : [];
+      });
+      return done(reduce(rows), base + "releases" + suffix);
+    }
+    default:
+      throw new Error("Unsupported operation");
+  }
+}
+
+class RequestStep {
+  constructor(readonly step: Step) {}
+}
+
+export default definePlugin({
+  id: "sentry",
+  operations: [...projection.operations!, "configure", "verify"],
+  run(input) {
+    if (input.operation === "citation") {
+      const match =
+        /^https:\/\/([A-Za-z0-9-]{1,64})\.sentry\.io\/(issues|releases)(?:\/(\d+))?\/\?project=(\d+)(?:&environment=([a-zA-Z0-9._-]{1,64}))?$/.exec(
+          input.args.url,
+        );
+      check(match && input.resource);
+      const [, org, path, id, project, env] = match;
+      const r = input.resource;
+      check(positive(project) && (!env || (segment(env) && env !== "None")));
+      check(
+        r.project_id === "*" ||
+          (org === r.org && project === r.project_id && (!env || env === r.environment)),
+      );
+      if (path === "releases") {
+        check(!env && !id);
+        return done({ label: "Sentry releases" });
+      }
+      if (id) {
+        check(env);
+        return done({ label: "Sentry #" + positive(id) });
+      }
+      return done({ label: "Sentry issues" });
+    }
+    if (!input.resource) return projection.run(input);
+    try {
+      return scoped(input);
+    } catch (error) {
+      if (error instanceof RequestStep) return error.step;
+      throw error;
+    }
   },
 });

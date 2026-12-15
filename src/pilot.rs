@@ -29,12 +29,11 @@ impl Pilot {
         Ok(pilot)
     }
     async fn fresh(pool: PgPool) -> Result<Self> {
-        let mut app = fixtures::app(pool).await;
         let slack = Arc::new(FakeSlack::default());
         let providers = Arc::new(FakeProviders::default());
         let renderer = Arc::new(FakeRenderer::default());
+        let mut app = fixtures::app_with_providers(pool, providers.clone()).await;
         app.slack = slack.clone();
-        app.providers = providers.clone();
         app.renderer = renderer.clone();
         let (cookie, csrf) = auth::fixture_session(&app, "U1").await?;
         let mut headers = HeaderMap::new();
@@ -152,8 +151,7 @@ async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<(
     p.step(Stage::Send).await?;
     // Replace the process-local state, recover a reader and reconcile an
     // already sent message via the test transport. A retry must not post twice.
-    let mut restart = fixtures::app(p.app.db.clone()).await;
-    restart.providers = p.providers.clone();
+    let mut restart = fixtures::app_with_providers(p.app.db.clone(), p.providers.clone()).await;
     restart.slack = p.slack.clone();
     p.app = restart;
     sqlx::query("UPDATE queue_runs SET ready_at=now() WHERE stage='reconcile'")
@@ -434,7 +432,7 @@ async fn failed_native_read_never_reaches_a_result_prompt(db: PgPool) -> Result<
     assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
-    assert!(posts[0].3.contains("couldn't verify the Sentry results"));
+    assert!(posts[0].3.contains("couldn't verify the results"));
     Ok(())
 }
 
@@ -1245,6 +1243,12 @@ async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) 
 #[ignore = "requires disposable PostgreSQL"]
 async fn slow_turns_show_thread_status_without_affecting_delivery(db: PgPool) -> Result<()> {
     let mut p = Pilot::new(db).await?;
+    // Keep the fast control independent of the default broker round trip.
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Hello"));
     p.ask(1, "U1", "Hello").await?;
     assert!(p.slack.statuses.lock().unwrap().is_empty());
 
@@ -1775,23 +1779,48 @@ async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgP
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
-    use crate::tools::{Action, SentryEnvironments, SentryProjects};
     let p = Pilot::new(db).await?;
-    let single = workspace(&p.app).await?;
-    let list = Action::SentryProjects(SentryProjects {
-        query: None,
-        after: None,
-    });
-    let other = Action::SentryEnvironments(SentryEnvironments {
-        project: "northstar/billing".into(),
-    });
-    let visible = providers::sentry::discovery(&*p.providers, "multiple", &single, &list).await?;
-    assert_eq!(visible.data["projects"], json!(["northstar/checkout"]));
-    assert!(
-        providers::sentry::discovery(&*p.providers, "multiple", &single, &other)
-            .await
-            .is_err()
-    );
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("load_skill", json!({"id":"sentry/sentry"}))]),
+        batch(&[("sentry_list_projects", json!({}))]),
+        batch(&[(
+            "sentry_list_environments",
+            json!({"project":"northstar/billing"}),
+        )]),
+        smart_reply("Only checkout"),
+    ]);
+    p.ask(10, "U1", "Which projects?").await?;
+    {
+        let mut prompts = p.providers.prompts.lock().unwrap();
+        let offered = |round: usize, name: &str| {
+            prompts[round]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == name)
+        };
+        for name in [
+            "sentry_list_projects",
+            "sentry_list_releases",
+            "sentry_get_stack_trace",
+        ] {
+            assert!(!offered(0, name));
+            assert!(offered(1, name));
+        }
+        assert!(!offered(1, "sentry_list_project_issues"));
+        assert!(
+            prompts[2]["messages"]
+                .to_string()
+                .contains("northstar/checkout")
+        );
+        assert!(
+            !prompts[2]["messages"]
+                .to_string()
+                .contains("northstar/billing")
+        );
+        assert!(prompts[3]["messages"].to_string().contains("unavailable"));
+        prompts.clear();
+    }
     p.configure(json!({"provider":"sentry","key":"multiple","target":"all"}))
         .await?;
     assert!(!workspace(&p.app).await?.active);
@@ -2264,18 +2293,7 @@ async fn thread_reader_isolates_shared_issue_and_rechecks_access(db: PgPool) -> 
     for row in rows {
         let links = &notes.lock().unwrap().links;
         let url = &links[row["evidence_id"].as_str().unwrap()];
-        assert!(
-            slack::citation(
-                url,
-                &Source {
-                    org: job.org.clone(),
-                    project: job.project.clone(),
-                    project_id: job.project_id.clone(),
-                    environment: job.environment.clone()
-                }
-            )
-            .is_some()
-        );
+        assert!(slack::citation(url, job.pinned_grants()).is_some());
     }
     sqlx::query("UPDATE queue_runs SET expires_at=now() WHERE ts=$1")
         .bind(&first.ts)

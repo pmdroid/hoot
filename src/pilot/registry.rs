@@ -763,3 +763,50 @@ async fn release_failover(db: PgPool) -> Result<()> {
     server.abort();
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn embedded_read_upgrade_keeps_grants_and_secrets(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db.clone()).await?;
+    let grants = "SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY plugin_id,operation) FROM channel_grants g";
+    let keys = "SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c";
+    let before: Value = sqlx::query_scalar(grants).fetch_one(&db).await?;
+    let encrypted: Value = sqlx::query_scalar(keys).fetch_one(&db).await?;
+    sqlx::raw_sql(include_str!(
+        "../../migrations/rollback/0026_plugin_registry.sql"
+    ))
+    .execute(&db)
+    .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0026_plugin_registry.sql"))
+        .execute(&db)
+        .await?;
+    let payload = include_bytes!("../../tests/fixtures/sentry-8ed7874.json").as_slice();
+    let old = digest(payload);
+    sqlx::query("INSERT INTO plugin_versions VALUES ('T1','sentry',$1,$2,'embedded',$1,'embedded',true,'null')").bind(&old).bind(payload).execute(&db).await?;
+    sqlx::query("INSERT INTO plugin_installations VALUES ('T1','sentry',$1,1,1,'enabled')")
+        .bind(&old)
+        .execute(&db)
+        .await?;
+    initialize(&p.app).await?;
+    initialize(&p.app).await?;
+    let (version, revision, epoch, state): (String, i64, i64, String) = sqlx::query_as(
+        "SELECT digest,revision,epoch,state FROM plugin_installations WHERE plugin_id='sentry'",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_ne!(version, old);
+    assert_eq!((revision, epoch, state.as_str()), (2, 2, "enabled"));
+    assert_eq!(
+        before,
+        sqlx::query_scalar::<_, Value>(grants)
+            .fetch_one(&db)
+            .await?
+    );
+    assert_eq!(
+        encrypted,
+        sqlx::query_scalar::<_, Value>(keys).fetch_one(&db).await?
+    );
+    p.ask(1, "U1", "sentry 5m").await?;
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
+    Ok(())
+}

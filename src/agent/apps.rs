@@ -7,7 +7,6 @@ use crate::{
 };
 
 use super::extra::Context;
-pub(super) const STANDALONE: [(&str, &str); 1] = [(super::sentry::SENTRY_TOOL, "sentry/issues")];
 
 /// A standalone lookup against the live connection of `provider`. Plugin
 /// tools bound to `datadog/alerts` run here too.

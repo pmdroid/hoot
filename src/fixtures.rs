@@ -30,9 +30,13 @@ pub fn config() -> Config {
 }
 
 pub async fn app(db: PgPool) -> App {
+    app_with_providers(db, Arc::new(FakeProviders::default())).await
+}
+pub async fn app_with_providers(db: PgPool, providers: Arc<FakeProviders>) -> App {
     let mut app = App::new(db, config()).unwrap();
     app.slack = Arc::new(FakeSlack::default());
-    app.providers = Arc::new(FakeProviders::default());
+    mock_reads(&mut app, providers.clone()).await;
+    app.providers = providers;
     app.renderer = Arc::new(FakeRenderer::default());
     initialize(&app).await.unwrap();
     app
@@ -382,51 +386,6 @@ impl Providers for FakeProviders {
         ensure!(key != "bad" && model.chat, "invalid chat model");
         Ok(())
     }
-    async fn sentry_choices(
-        &self,
-        key: &str,
-        org: Option<&str>,
-        project: Option<&str>,
-    ) -> Result<Vec<String>> {
-        ensure!(key != "bad", "invalid token");
-        Ok(match (org, project) {
-            (None, None) if key == "empty" => vec![],
-            (None, None) => vec!["northstar".into()],
-            (Some("northstar"), None) if key == "multiple" => {
-                vec!["billing".into(), "checkout".into()]
-            }
-            (Some("northstar"), None) => vec!["checkout".into()],
-            (Some("northstar"), Some("checkout")) => vec!["production".into()],
-            _ => anyhow::bail!("unknown target"),
-        })
-    }
-    async fn verify_sentry(&self, key: &str, source: &Source) -> Result<String> {
-        ensure!(
-            key != "bad"
-                && source.org == "northstar"
-                && source.project == "checkout"
-                && source.environment == "production"
-                && (source.project_id.is_empty() || source.project_id == "42"),
-            "wrong target"
-        );
-        Ok("42".into())
-    }
-    async fn issues(&self, key: &str, source: &Source, minutes: u32) -> Result<Evidence> {
-        self.verify_sentry(key, source).await?;
-        self.reads.lock().unwrap().push(source.clone());
-        ensure!(!self.fail_issues.load(Ordering::Relaxed), "unavailable");
-        Ok(Evidence {
-            minutes,
-            from: "2026-01-01T00:00:00Z".into(),
-            to: "2026-01-01T00:30:00Z".into(),
-            issues: vec![Issue {
-                id: "17".into(),
-                title: "Payment timeout".into(),
-                count: 42,
-                url: providers::sentry_url(source, "17")?,
-            }],
-        })
-    }
     async fn github_installation(&self, jwt: &str, login: &str) -> Result<u64> {
         ensure!(
             jwt.starts_with("Bearer ey") && login == "acme",
@@ -693,4 +652,89 @@ pub fn granted(mut w: Workspace) -> Workspace {
     }
     w.grants = sqlx::types::Json(grants);
     w
+}
+
+async fn mock_reads(app: &mut App, providers: Arc<FakeProviders>) {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode, Uri},
+        response::IntoResponse,
+    };
+    async fn serve(
+        axum::extract::State(p): axum::extract::State<Arc<FakeProviders>>,
+        uri: Uri,
+        headers: HeaderMap,
+    ) -> axum::response::Response {
+        let key = headers["authorization"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap();
+        if key == "bad" {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let issue = json!({"id":"17","project":{"id":"42","slug":"checkout"},"count":42,"title":"TimeoutError: private"});
+        let data = match uri.path() {
+            "/api/0/organizations/" if key == "empty" => json!([]),
+            "/api/0/organizations/" => json!([{"slug":"northstar"}]),
+            "/api/0/organizations/northstar/projects/" if key == "multiple" => {
+                json!([{"slug":"checkout"},{"slug":"billing"}])
+            }
+            "/api/0/organizations/northstar/projects/" => json!([{"slug":"checkout"}]),
+            "/api/0/projects/northstar/checkout/" => {
+                json!({"id":"42","slug":"checkout","organization":{"slug":"northstar"}})
+            }
+            "/api/0/projects/northstar/checkout/environments/" => json!([{"name":"production"}]),
+            "/api/0/projects/northstar/checkout/environments/production/" => {
+                json!({"name":"production"})
+            }
+            "/api/0/organizations/northstar/issues/17/" => {
+                p.calls.lock().unwrap().push(("sentry".into(), false));
+                issue
+            }
+            "/api/0/organizations/northstar/issues/" => {
+                let q = uri.query().unwrap();
+                assert!(q.contains("environment=production") && q.contains("project=42"));
+                if q.contains("limit=5") {
+                    p.reads.lock().unwrap().push(Source {
+                        org: "northstar".into(),
+                        project: "checkout".into(),
+                        project_id: "42".into(),
+                        environment: "production".into(),
+                    });
+                    if p.fail_issues.load(Ordering::Relaxed) {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                }
+                json!([issue])
+            }
+            _ => return StatusCode::FORBIDDEN.into_response(),
+        };
+        Json(data).into_response()
+    }
+    let router = Router::new()
+        .fallback(axum::routing::get(serve))
+        .with_state(providers);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    app.http = crate::broker::tests::client();
+    Arc::get_mut(&mut app.tools).unwrap().endpoint =
+        Some(format!("http://{}", listener.local_addr().unwrap()));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+}
+
+pub fn citation_grants(
+    org: &str,
+    project: &str,
+    project_id: &str,
+    environment: &str,
+) -> Vec<Grant> {
+    vec![Grant {
+        plugin: "sentry".into(),
+        connection: "shared".into(),
+        approved: true,
+        operation: Access::Read,
+        revision: 1,
+        capabilities: vec!["sentry".into(), "sentry_fixed".into()],
+        resource: json!({"org":org,"project":project,"project_id":project_id,"environment":environment}),
+    }]
 }
