@@ -187,7 +187,7 @@ impl Declared {
     /// named by an approved live grant of this tool's own plugin. A plugin can
     /// narrow access with capabilities but never widen it.
     fn enabled(&self, w: &Workspace) -> bool {
-        let enabled = |gate| super::extra::enabled(w, &self.provider, gate);
+        let enabled = |gate| w.capable(&self.provider, gate);
         let base = match &self.host {
             Host::Bound(b) => enabled(b.gate),
             Host::Generic { .. } => self.grant(w).is_some(),
@@ -445,16 +445,9 @@ impl Catalog {
         &self.revision
     }
 
-    /// Whether `provider` has migrated metadata. Its legacy tools are then never offered.
+    #[cfg(test)]
     pub(super) fn migrated(&self, provider: &str) -> bool {
         self.providers.iter().any(|p| p.id == provider)
-    }
-
-    /// Whether any provider declares `name`, offered to this channel or not.
-    fn declares(&self, name: &str) -> bool {
-        self.providers
-            .iter()
-            .any(|p| p.tools.iter().any(|t| t.name == name))
     }
 
     /// The tools and guidance for one run, from the channel's live workspace.
@@ -465,7 +458,9 @@ impl Catalog {
     /// The OpenRouter model check: only the fixed-channel Sentry lookup,
     /// answered with synthetic evidence and no channel, credential or policy.
     pub(super) fn probe(self: &Arc<Self>) -> Offer {
-        self.select(|t| t.recent)
+        let mut offer = self.select(|t| t.recent);
+        offer.guidance.clear();
+        offer
     }
 
     fn select(self: &Arc<Self>, keep: impl Fn(&Declared) -> bool) -> Offer {
@@ -497,6 +492,7 @@ impl Catalog {
             )
         };
         Offer {
+            #[cfg(test)]
             catalog: Some(self.clone()),
             tools,
             guidance,
@@ -622,6 +618,7 @@ fn declare(
 /// The plugin tools offered in one run, and the guidance that goes with them.
 #[derive(Default)]
 pub(crate) struct Offer {
+    #[cfg(test)]
     catalog: Option<Arc<Catalog>>,
     tools: Vec<Declared>,
     guidance: String,
@@ -637,18 +634,13 @@ impl Offer {
         &self.guidance
     }
 
-    pub(super) fn migrated(&self, provider: &str) -> bool {
-        self.catalog.as_ref().is_some_and(|c| c.migrated(provider))
-    }
-
     /// Batch validation before Rig runs any call. Offered plugin tools use
     /// their schema and binding. A declared tool this channel was not offered
-    /// is never valid. Every other name keeps the legacy check.
+    /// is never valid. Only host tools can bypass manifest lookup.
     pub(crate) fn valid(&self, name: &str, raw: &str) -> bool {
         match self.get(name) {
             Some(tool) => tool.accept(raw).is_some(),
-            None if self.catalog.as_ref().is_some_and(|c| c.declares(name)) => false,
-            None => valid_arguments(name, raw),
+            None => super::extra::host_owned(name) && valid_arguments(name, raw),
         }
     }
 

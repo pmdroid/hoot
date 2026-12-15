@@ -122,10 +122,6 @@ fn the_bundled_manifest_is_one_immutable_revision() {
     let b = Catalog::parse(BUNDLED).unwrap();
     assert_eq!(a.revision(), b.revision());
     assert_eq!(a.revision().len(), 64);
-    // Providers without plugins/<id>/tools.ts keep their legacy registration.
-    for p in ["datadog", "github", "linear", "sentry"] {
-        assert_eq!(a.migrated(p), BUNDLED.contains(&format!("\"id\": \"{p}\"")));
-    }
 }
 
 #[tokio::test]
@@ -566,9 +562,7 @@ fn offered(request: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Datadog has migrated metadata. Sentry stays legacy. GitHub is not
-/// connected. Linear has no legacy Rig definitions, so a manifest without it
-/// offers no Linear tools.
+/// Only one provider is declared, even though several are connected.
 fn mixed() -> Arc<Catalog> {
     let mut m = manifest();
     m["providers"]
@@ -579,7 +573,7 @@ fn mixed() -> Arc<Catalog> {
 }
 
 #[tokio::test]
-async fn mixed_legacy_and_sdk_runs_offer_each_name_once() {
+async fn host_and_sdk_runs_offer_each_name_once() {
     let (requests, result) = exchange(mixed(), true, vec![text()]).await;
     assert_eq!(result.unwrap().text, "Done.");
     let names = offered(&requests[0]);
@@ -662,6 +656,7 @@ async fn a_rejected_batch_runs_no_tool_and_a_valid_call_rechecks_live_scope() {
     assert_eq!(result.err(), Some(Failure::Revoked));
 }
 
+mod parity;
 mod sentry;
 
 // The bundled Datadog declarations from plugins/datadog/tools.ts, as the

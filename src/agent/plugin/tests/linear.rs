@@ -187,6 +187,7 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
     assert_eq!(linear(&offer), expected);
     assert_eq!(offer.guidance().matches("- Linear: ").count(), 1);
     assert!(offer.guidance().contains("the connection is read-only"));
+    assert!(!offer.guidance().contains("a team key alone is enough"));
 
     // Disconnected, or connected but not yet approved for this channel.
     let mut disconnected = workspace();
@@ -228,7 +229,6 @@ fn the_guidance_covers_teams_projects_keys_paging_and_ambiguity() {
         "pass next_cursor as after",
         "ask the user one focused question",
         "applies it only after the requester confirms in this thread",
-        "a team key alone is enough",
     ] {
         assert!(g.contains(phrase), "{phrase}");
     }
