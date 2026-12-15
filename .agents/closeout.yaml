@@ -1,5 +1,5 @@
 specVersion: "0.1"
-description: Build Hoot, check formatting, run Clippy and test the Rust binary before a pull request.
+description: Build Hoot, check formatting with Oxfmt and rustfmt, lint with Oxlint, the UI type check and Clippy, then test the Rust binary before a pull request.
 retry:
   maxFailedAttemptsPerItem: 3
   scope: task
