@@ -231,6 +231,15 @@ impl Slack for FakeSlack {
         ensure!(!self.reject_status.load(Ordering::Relaxed), "unsupported");
         Ok(())
     }
+    async fn update_private(
+        &self,
+        body: &Value,
+        _hook: Option<&str>,
+        _progress: bool,
+    ) -> EditDelivery {
+        assert!(body["user"].is_string());
+        self.update(body).await
+    }
     async fn update(&self, body: &Value) -> EditDelivery {
         self.updates.lock().unwrap().push(body.clone());
         if self.rate_limit.swap(false, Ordering::Relaxed) {

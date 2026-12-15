@@ -156,12 +156,13 @@ async fn button(app: &App, p: &Value) -> Result<()> {
     if let Some(click) = crate::visuals::click(p, &cfg.team_id, &cfg.app_id) {
         return crate::visuals::admit(app, click).await;
     }
+    let ephemeral = p["container"]["is_ephemeral"] == true;
     if p["type"] != "block_actions"
         || p["team"]["id"] != cfg.team_id
         || p["api_app_id"] != cfg.app_id
         || p["container"]["type"] != "message"
-        || super::private_message(&p["container"])
-        || super::private_message(&p["message"])
+        || (!ephemeral
+            && (super::private_message(&p["container"]) || super::private_message(&p["message"])))
         || p["message"]
             .get("user")
             .is_some_and(|user| user != &cfg.bot_user_id)
@@ -200,9 +201,9 @@ async fn button(app: &App, p: &Value) -> Result<()> {
     let root:Option<String>=sqlx::query_scalar(
         "SELECT r.root FROM queue_runs r JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
          WHERE w.active AND r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.channel=$4
-         AND r.reply_ts=$5 AND r.reply_ts<>r.root AND r.actor=$6 AND r.stage='sent' AND r.proposal IS NOT NULL
+         AND coalesce(r.proposal->>'ephemeral','false')=$7 AND r.reply_ts=$5 AND r.reply_ts<>r.root AND r.actor=$6 AND r.stage='sent' AND r.proposal IS NOT NULL
          AND r.consumed_at IS NULL AND r.proposal_until>clock_timestamp() AND r.expires_at>clock_timestamp()")
-        .bind(id).bind(&cfg.team_id).bind(cfg.generation).bind(channel).bind(message).bind(actor)
+        .bind(id).bind(&cfg.team_id).bind(cfg.generation).bind(channel).bind(message).bind(actor).bind(if ephemeral {"true"} else {"false"})
         .fetch_optional(&app.db).await?;
     if root.is_none() {
         tracing::info!(
@@ -222,6 +223,17 @@ async fn button(app: &App, p: &Value) -> Result<()> {
                 .is_some_and(|ts| ts != &root)
         {
             return Ok(());
+        }
+        if ephemeral
+            && let Some(raw) = p["response_url"]
+                .as_str()
+                .filter(|s| super::response_hook(s))
+        {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let sealed = crate::visuals::seal(cfg, id, "approval_response", raw.as_bytes())?;
+            sqlx::query("UPDATE queue_runs SET proposal=jsonb_set(proposal,'{response_hook}',to_jsonb($2::text))
+                WHERE id=$1 AND consumed_at IS NULL AND proposal_until>now() AND NOT (proposal ? 'response_hook')")
+                .bind(id).bind(STANDARD.encode(sealed)).execute(&app.db).await?;
         }
         // Both buttons share an inbox key. The first accepted click wins even
         // before the worker has consumed the proposal.

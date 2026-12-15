@@ -454,6 +454,30 @@ fn file_result(status: StatusCode, data: Value) -> Result<Value, FileError> {
     })
 }
 
+// Slack returns message_ts without a channel for chat.postEphemeral.
+// Only use that receipt for this recipient's approval, never chat.update.
+fn private_delivery(status: StatusCode, data: &Value, channel: &str) -> Delivery {
+    if status.is_success() && data["ok"] == true {
+        return match data["message_ts"].as_str().filter(|s| timestamp(s)) {
+            Some(ts) => Delivery::Sent(ts.into()),
+            None => Delivery::Uncertain,
+        };
+    }
+    delivery(status, data, channel)
+}
+
+pub(crate) fn response_hook(raw: &str) -> bool {
+    raw.len() <= 2048
+        && url::Url::parse(raw).is_ok_and(|url| {
+            url.origin().ascii_serialization() == "https://hooks.slack.com"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path().starts_with("/actions/")
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+}
+
 fn delivery(status: StatusCode, data: &Value, channel: &str) -> Delivery {
     if status == StatusCode::TOO_MANY_REQUESTS {
         return Delivery::Retry;
@@ -860,6 +884,54 @@ impl Slack for Client {
         Ok(())
     }
 
+    async fn update_private(
+        &self,
+        body: &Value,
+        hook: Option<&str>,
+        progress: bool,
+    ) -> EditDelivery {
+        use EditDelivery::*;
+        let Some(ts) = body["ts"].as_str().filter(|s| timestamp(s)) else {
+            return Rejected("target_invalid");
+        };
+        // Ephemeral cards cannot be edited with chat.update. A Slack action
+        // URL is a short-lived credential, so send only the replacement and
+        // never attach our bot token.
+        if let Some(url) = hook.filter(|s| response_hook(s)) {
+            #[cfg(test)]
+            let url = self
+                .test_api
+                .as_ref()
+                .map_or_else(|| url.to_owned(), |api| format!("{api}/actions/replace"));
+            let replacement = json!({"replace_original":true,"response_type":"ephemeral","text":body["text"],"blocks":body["blocks"],"unfurl_links":false,"unfurl_media":false});
+            let result = self
+                .http
+                .post(url)
+                .json(&replacement)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await;
+            match result {
+                Ok(r) if r.status().is_success() => return Applied(ts.into()),
+                Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => return RetryAfter(5),
+                Err(_) => return Uncertain,
+                _ => (),
+            }
+        }
+        // Expiry and typed decisions have no response URL. Never fall back
+        // to a public post, even if Slack cannot deliver privately.
+        if progress {
+            return Applied(ts.into());
+        }
+        let mut notice = body.clone();
+        notice.as_object_mut().unwrap().remove("ts");
+        match request(self.api_post("chat.postEphemeral").json(&notice)).await {
+            Ok((status, data)) if status.is_success() && data["ok"] == true => Applied(ts.into()),
+            Ok((status, _)) if status == StatusCode::TOO_MANY_REQUESTS => RetryAfter(5),
+            _ => Rejected("private_delivery_failed"),
+        }
+    }
+
     async fn update(&self, body: &Value) -> EditDelivery {
         use EditDelivery::*;
         let Ok(response) = self
@@ -943,14 +1015,19 @@ impl Slack for Client {
             return Delivery::Rejected;
         };
         if let Some(proposal) = &job.proposal {
-            body["text"] = json!(format!("<@{}> {}", job.actor, markdown::escaped(text)));
+            body["user"] = json!(job.actor);
+            body.as_object_mut().unwrap().remove("reply_broadcast");
+            body["text"] = json!(markdown::escaped(text));
             body["parse"] = json!("none");
             add_controls(&mut body, job.id, proposal);
         }
+        let private = job.proposal.is_some();
         let req = self
-            .http
-            .post(format!("{}/chat.postMessage", self.api()))
-            .bearer_auth(&self.config.bot_token)
+            .api_post(if private {
+                "chat.postEphemeral"
+            } else {
+                "chat.postMessage"
+            })
             .json(&body);
         let started = std::time::Instant::now();
         let result = request(req).await;
@@ -960,7 +1037,11 @@ impl Slack for Client {
                 let truncated = data["response_metadata"]["warnings"]
                     .as_array()
                     .is_some_and(|warnings| warnings.iter().any(|w| w == "message_truncated"));
-                let delivery = delivery(status, &data, &job.channel);
+                let delivery = if private {
+                    private_delivery(status, &data, &job.channel)
+                } else {
+                    delivery(status, &data, &job.channel)
+                };
                 let (outcome, reason) = match &delivery {
                     Delivery::Sent(_) if truncated => ("sent", "truncated"),
                     Delivery::Sent(_) => ("sent", "ok"),

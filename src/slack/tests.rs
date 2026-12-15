@@ -1033,3 +1033,77 @@ async fn edit_errors_have_safe_causes_and_honor_retry_after() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn approval_and_no_hook_receipt_are_requester_only() -> Result<()> {
+    use axum::{Json, Router, routing::post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(format!("http://{}", listener.local_addr()?));
+    let router = Router::new().route(
+        "/chat.postEphemeral",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["user"], "U2");
+            assert_eq!(body["channel"], "C1");
+            assert_eq!(body["thread_ts"], ROOT);
+            assert!(body.get("reply_broadcast").is_none() && body.get("ts").is_none());
+            if body["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Proposed action")
+            {
+                let buttons = body["blocks"].as_array().unwrap().last().unwrap();
+                assert_eq!(buttons["elements"][0]["action_id"], "hoot_confirm");
+                assert_eq!(buttons["elements"][1]["action_id"], "hoot_cancel");
+            } else {
+                assert_eq!(body["text"], "Approval expired");
+            }
+            Json(json!({"ok":true,"message_ts":TS}))
+        }),
+    );
+    let router = router.route(
+        "/actions/replace",
+        post(
+            |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                assert!(!headers.contains_key("authorization"));
+                assert_eq!(body["response_type"], "ephemeral");
+                assert_eq!(body["replace_original"], true);
+                assert!(body.get("channel").is_none());
+                assert!(!body.to_string().contains("button"));
+                "ok"
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let mut job = crate::fixtures::job(ROOT);
+    job.proposal = Some(json!({"action":{"Plugin":{}}}));
+    assert!(
+        matches!(client.post(&job,"Proposed action\nprivate action").await,Delivery::Sent(ts) if ts==TS)
+    );
+    let mut notice = proposal_update(&job, TS, Some(&crate::actions::Outcome::Expired), false)?;
+    notice["user"] = json!(job.actor);
+    notice["thread_ts"] = json!(job.root);
+    assert_eq!(
+        client.update_private(&notice, None, false).await,
+        EditDelivery::Applied(TS.into())
+    );
+    let hook = "https://hooks.slack.com/actions/T1/B1/secret";
+    assert!(response_hook(hook));
+    assert_eq!(
+        client.update_private(&notice, Some(hook), true).await,
+        EditDelivery::Applied(TS.into())
+    );
+    for url in [
+        "http://hooks.slack.com/actions/T1/B1/secret",
+        "https://hooks.slack.com.fake.example/actions/T1/B1/secret",
+        "https://hooks.slack.com/services/T1/B1/secret",
+        "https://example.org/actions/T1/B1/secret",
+    ] {
+        assert!(!response_hook(url));
+    }
+    server.abort();
+    Ok(())
+}
