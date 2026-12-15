@@ -538,10 +538,65 @@ async fn two_replicas_share_settings_candidates_and_revisions() {
     );
 }
 
+/// A reader that claims every plugin but whose reads all fail, like a broker
+/// whose provider is down.
+struct Down;
+
+#[async_trait::async_trait]
+impl Reads for Down {
+    async fn read(
+        &self,
+        _: &str,
+        _: &str,
+        _: &Map<String, Value>,
+        _: Option<&Fields>,
+    ) -> anyhow::Result<Value> {
+        anyhow::bail!("provider said: down")
+    }
+}
+
+#[tokio::test]
+async fn entries_without_a_reader_stay_inactive() {
+    // Until the broker serves a plugin, its entry is listed but inactive, so
+    // the dashboard keeps the plugin's previous setup screen.
+    let store = Memory::default();
+    let replica = Replica::new(Arc::new(Unavailable));
+    let host = replica.host(&store);
+    let who = admin("s");
+    let schema = revision(&replica.setup.registry);
+    let described = host
+        .describe_plugin("sample_agent", "shared")
+        .await
+        .unwrap();
+    assert_eq!(described["active"], json!(false));
+    let req: OptionsRequest =
+        serde_json::from_value(json!({"schema_revision": schema, "field": "organization"}))
+            .unwrap();
+    assert_eq!(
+        host.options(&who, "sample_agent", "shared", req).await,
+        Err(Error::Inactive)
+    );
+    let save = save_req(
+        json!({"revision": 0, "schema_revision": schema, "auth": "sample_agent_key", "values": base_values()}),
+    );
+    assert_eq!(
+        host.save(&who, "sample_agent", "shared", save).await,
+        Err(Error::Inactive)
+    );
+    assert!(store.audit().is_empty());
+    let served = Replica::new(Arc::new(Down));
+    let host = served.host(&store);
+    let described = host
+        .describe_plugin("sample_agent", "shared")
+        .await
+        .unwrap();
+    assert_eq!(described["active"], json!(true));
+}
+
 #[tokio::test]
 async fn refuses_unknown_inactive_and_unavailable_reads() {
     let store = Memory::default();
-    let replica = Replica::new(Arc::new(Unavailable));
+    let replica = Replica::new(Arc::new(Down));
     let host = replica.host(&store);
     let who = admin("s");
     let schema = revision(&replica.setup.registry);
@@ -566,7 +621,7 @@ async fn refuses_unknown_inactive_and_unavailable_reads() {
         host.options(&who, "github", "shared", inactive).await,
         Err(Error::Inactive)
     );
-    // Without the broker, reads fail closed with a generic error.
+    // A failed read fails closed with a generic error.
     assert_eq!(
         host.options(&who, "sample_agent", "shared", req()).await,
         Err(Error::Unavailable)

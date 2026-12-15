@@ -133,6 +133,14 @@ function series(s: any) {
 }
 
 export default defineRestPlugin("datadog", {
+  // Apps connection test (plugins/datadog/setup.ts): Datadog's key validation
+  // endpoint. Anything but `{ valid: true }` fails the test.
+  setup_validate: {
+    project: (data) => {
+      if (data?.valid !== true) throw new Error("Datadog rejected the API key");
+      return { valid: true };
+    },
+  },
   // The default connection summary: monitors that are currently alerting.
   alerts: monitors(() => "status:alert"),
   monitors: monitors((args) => (typeof args.query === "string" ? args.query : "")),

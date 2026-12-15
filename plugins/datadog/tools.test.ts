@@ -7,7 +7,7 @@ const manifest = () => JSON.parse(toolManifest([datadog])).providers[0];
 const byName = () => new Map<string, any>(manifest().tools.map((t: any) => [t.name, t]));
 const schema = (name: string) => z.fromJSONSchema(byName().get(name).parameters);
 
-test("the five public Datadog tools bind to the reviewed planner operations", () => {
+test("the five public Datadog tools and the Apps test bind to the reviewed planner operations", () => {
   expect(manifest().tools.map((t: any) => [t.name, t.operation, t.access, t.capabilities])).toEqual(
     [
       ["datadog_list_monitors", "monitors", "read", ["datadog"]],
@@ -22,6 +22,7 @@ test("the five public Datadog tools bind to the reviewed planner operations", ()
     "logs",
     "metrics",
     "monitors",
+    "setup_validate",
     "traces",
   ]);
   expect(manifest().legacy).toEqual([]);

@@ -49,3 +49,9 @@ Tool names, descriptions, input schemas, examples and the GitHub agent instructi
 | `github_get_issue` | `issue` |
 | `github_pull_request_files` | `files` |
 | `github_checks` | `checks` |
+
+## Generated Apps screen
+
+The GitHub card and setup screen are declared in [plugins/github/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/github/setup.ts) and drawn by the shared Apps renderer. The screen asks for the GitHub App with its App ID, slug, owner and PEM file, or the App's user OAuth with an owner login. **Install on GitHub** starts the installation and **List repositories** tests it. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
+
+Until this Hoot build can run the plugin's setup reads, the generated entry is listed as unavailable and Apps keeps the screen described above. The [parity matrix](https://github.com/pmdroid/hoot/blob/main/packages/sdk/SETUP_PARITY.md) lists what remains before the built-in screen is removed.
