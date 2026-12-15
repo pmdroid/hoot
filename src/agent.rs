@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 use crate::{Evidence, Turn, providers::openrouter};
 
 pub(crate) struct Input<'a> {
+    pub deadline: tokio::time::Instant,
     pub model: &'a str,
     pub tools: bool,
     pub question: &'a str,
@@ -101,7 +102,7 @@ pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
     if !value.is_object() {
         return "not_object";
     }
-    if name == "artifact_html"
+    if name == "artifact_create_html"
         && let Some(problem) = value["html"].as_str().and_then(crate::artifacts::problem)
     {
         return problem;
@@ -111,12 +112,15 @@ pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
 
 // Rig normally lets the model recover from tool errors. A failed or denied
 // read must end this investigation without sending the error back for repair.
-struct StopOnToolFailure;
+struct StopOnToolFailure(Arc<openrouter::Budget>);
 
 impl AgentHook for StopOnToolFailure {
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if event.tool_name().is_some() && !event.tool_result().is_some_and(|r| r.is_success()) {
-            return OutcomeAction::stop("Tool unavailable");
+        if let Some(name) = event.tool_name() {
+            let Some(result) = event.tool_result().filter(|r| r.is_success()) else {
+                return OutcomeAction::stop("Tool unavailable");
+            };
+            self.0.record(name, result.output().render());
         }
         OutcomeAction::proceed()
     }
@@ -256,15 +260,21 @@ where
         let offer = offer.clone();
         Arc::new(move |name: &str, raw: &str| offer.valid(name, raw))
     };
+    let budget = Arc::new(openrouter::Budget::new(
+        input.deadline,
+        tools,
+        stats.clone(),
+    ));
+    let complete = Arc::new(complete);
+    let send = complete.clone();
     let mut builder = openrouter::builder(
         input.model,
-        tools,
+        budget.clone(),
         tools && scope.is_some(),
-        complete,
+        move |body| send(body),
         failure.clone(),
         offer.guidance(),
         check,
-        stats.clone(),
     )?;
 
     if tools {
@@ -287,29 +297,38 @@ where
             Message::assistant(&turn.answer),
         ]
     });
-    let response = builder
-        .build()
-        .prompt(question)
+    let agent = builder.build();
+    let prompt = agent
+        .prompt(question.clone())
         .history(history)
         .add_hook(trace::Trace {
             stats: stats.clone(),
             failure: failure.clone(),
             started: Default::default(),
         })
-        .add_hook(StopOnToolFailure)
+        .add_hook(StopOnToolFailure(budget.clone()))
         .max_turns(if tools { MAX_CALLS + 1 } else { 1 })
         .tool_concurrency(1)
         .max_invalid_tool_call_retries(0)
         .max_consecutive_malformed_tool_calls(0)
-        .record_content_telemetry(false)
-        .await;
-    if let Some(failure) = failure.get() {
-        return Err(*failure);
-    }
-    // Rig errors can include conversation data. Never log or forward them.
+        .record_content_telemetry(false);
+    // Drop the entire Rig future at the cutoff, including any slow tool.
+    // Synthesis uses the same authorized callback and cannot dispatch tools.
+    let response = tokio::time::timeout_at(budget.cutoff(), async { prompt.await }).await;
+    let text = match response {
+        Ok(Ok(response)) if failure.get().is_none() => response.output(),
+        result => {
+            if result.is_err() {
+                budget.stop("deadline");
+            }
+            budget
+                .finish(&input, &question, &*complete, failure.get().copied())
+                .await?
+        }
+    };
     let collected = std::mem::take(&mut *notes.lock().unwrap());
     Ok(Answer {
-        text: response.map_err(|_| Failure::Model)?.output(),
+        text,
         evidence: collected.evidence.first().cloned(),
         notes: collected,
     })

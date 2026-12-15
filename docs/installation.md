@@ -244,7 +244,8 @@ Inside a run, the agent, the bundled plugins and the provider clients log the st
 | `agent.scope` | Capabilities of the channel's approved grants, such as `datadog:datadog,linear:linear,linear:writer`. A missing capability explains a missing tool. |
 | `agent.tools` | Tools offered to the model, or `outcome="none"` with `text_only_route`, `explicit_lookup` or `evidence_preloaded`. |
 | `model.call` | Each model attempt: `turn`, `attempt`, `tool_calls`, `finish`, and the budgets left after it: `requests_left` model requests and `calls_left` tool calls. A rejected attempt adds a reason. A local limit is `tool_budget` (too many tool calls), `call_budget` (too many model requests), `token_budget` or `cost_budget`. A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object`, `schema`, or for HTML mockups `unsupported_tag`, `oversize`, `unbalanced`, `unsupported_attribute`, `unsafe_style`, `too_deep`, `empty` or `no_markup`. Errors use `model_error` or `model_temporary`. |
-| `agent.budget` | A local limit was reached: `limit` (`tool_calls`, `model_requests`, `input_tokens`, `output_tokens` or `cost` in hundredths of a cent), `used`, `max`, the `requests` and `tool_calls` so far, and `outcome="stopped"`. |
+| `agent.budget` | A local limit was reached: `limit` (`tool_calls`, `model_requests`, `input_tokens`, `output_tokens` or `cost` in hundredths of a cent), `used`, `max`, the `requests` and `tool_calls` so far, and `outcome="synthesizing"` or `outcome="stopped"`. |
+| `model.synthesis` | Hoot stops tool use. The event records the reason, completed batches and remaining requests and calls. |
 | `tool.rejected`, `tool.correction` | A call Rig refused (`unknown_tool`, `disallowed_tool`, `invalid_arguments`) with the run's `invalid_calls`, and `outcome="corrected"` when the next model reply was accepted, with the run's `corrections`. |
 | `model.usage` | Token counts and cost of an accepted model reply. |
 | `tool.call` | Each executed tool with `elapsed_ms` and one outcome: `ok`, `empty` with `count=0`, `partial`, `drafted`, `unavailable` or `error`. |
@@ -303,12 +304,15 @@ WARN …:agent: giving up on temporary provider failure event="provider.retry" p
 WARN …:agent: investigation finished event="agent.run" model="google/flash" outcome="failed" reason="model_temporary" tools_offered=24 tool_calls=0 rounds=1 elapsed_ms=91530
 ```
 
-**Example: the model asked for a seventh tool call.** Six calls are allowed per run. Hoot refuses the whole batch before anything runs, and the run ends at a local limit rather than as a model error:
+**Example of a batch exceeding the call limit**
+
+After five calls the model requested two more. Hoot skipped both and used the earlier results to answer with tools disabled.
 
 ```text
 WARN …:agent: model call event="model.call" model="google/flash" turn=4 attempt=1 outcome="rejected" reason="tool_budget" tools_offered=24 tool_calls=2 finish="tool_calls" requests_left=3 calls_left=0 elapsed_ms=2140
-WARN …:agent: investigation budget reached event="agent.budget" limit="tool_calls" used=7 max=6 outcome="stopped" requests=4 tool_calls=5
-WARN …:agent: investigation finished event="agent.run" model="google/flash" outcome="failed" reason="limit_reached" cause="tool_budget" tools_offered=24 tool_calls=5 rounds=4 requests=4 invalid_calls=0 corrections=0 elapsed_ms=9820
+WARN …:agent: investigation budget reached event="agent.budget" limit="tool_calls" used=7 max=6 outcome="synthesizing" requests=4 tool_calls=5
+INFO …:agent: ending investigation event="model.synthesis" reason="tool_budget" requests_left=3 calls_left=1 turn=3
+INFO …:agent: investigation finished event="agent.run" model="google/flash" outcome="answered" reason="answered_with_tools" tools_offered=24 tool_calls=5 rounds=5 requests=5 invalid_calls=0 corrections=0 elapsed_ms=9820
 ```
 
-A reply cut off by the output token limit shows `reason="truncated_reply" finish="length"` instead, and no `agent.budget` line. A mockup refused for a tag outside the allowed list shows `reason="invalid_arguments" cause="unsupported_tag" tool="artifact_html"`. One refused for length shows `cause="oversize"`.
+A reply cut off by the output token limit shows `reason="truncated_reply" finish="length"` instead, and no `agent.budget` line. A mockup refused for a tag outside the allowed list shows `reason="invalid_arguments" cause="unsupported_tag" tool="artifact_create_html"`. One refused for length shows `cause="oversize"`.

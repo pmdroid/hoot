@@ -533,6 +533,7 @@ async fn exchange_in(
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     let input = Input {
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: model_tools,
         question,

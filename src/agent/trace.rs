@@ -28,6 +28,7 @@ pub(crate) struct Stats {
     /// Accepted model replies that followed a refused call.
     corrections: AtomicUsize,
     pending: std::sync::atomic::AtomicBool,
+    partial: OnceLock<&'static str>,
     /// The first rejection that ended the run, as a fixed reason.
     terminal: OnceLock<&'static str>,
 }
@@ -83,9 +84,13 @@ impl Stats {
         let _ = self.terminal.set(reason);
     }
 
+    pub(crate) fn partial(&self, reason: &'static str) {
+        let _ = self.partial.set(reason);
+    }
+
     /// A local limit was reached. `limit` is `model_requests`, `tool_calls`,
-    /// `output_tokens` or `cost`; `outcome` is `stopped`, or `synthesized`
-    /// once a forced final answer is in place (PAS-3933). `used` and `max`
+    /// `output_tokens` or `cost`; `outcome` is `stopped`, or `synthesizing`
+    /// when a final answer is requested. `used` and `max`
     /// are bounded counters, never content.
     pub(crate) fn exhausted(
         &self,
@@ -278,6 +283,8 @@ pub(super) fn finish(
                 "clarification"
             } else if notes.draft.is_some() {
                 "drafted"
+            } else if let Some(reason) = stats.partial.get() {
+                *reason
             } else if let Err(off) = tools {
                 off
             } else if offered == 0 {
@@ -290,7 +297,7 @@ pub(super) fn finish(
             tracing::info!(
                 event = "agent.run",
                 model,
-                outcome = if notes.unavailable.is_empty() {
+                outcome = if notes.unavailable.is_empty() && stats.partial.get().is_none() {
                     "answered"
                 } else {
                     "partial"

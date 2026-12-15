@@ -221,3 +221,62 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn six_reads_and_a_refused_seventh_produce_one_slack_answer(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    {
+        let mut choices = p.providers.choices.lock().unwrap();
+        for n in 1..=6 {
+            let mut read = batch(&[("sentry_list_issues", json!({"minutes":n}))]);
+            read["message"]["tool_calls"][0]["id"] = json!(format!("lookup-{n}"));
+            choices.push_back(read);
+        }
+        choices.push_back(batch(&[("hoot_list_connections", json!({}))]));
+    }
+    p.ask(1, "U1", "Investigate timeouts").await?;
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 6);
+    assert!(p.providers.calls.lock().unwrap().is_empty());
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 7);
+    assert!(offered(&prompts[6]).is_empty());
+    assert!(prompts[6].to_string().contains("Payment timeout"));
+    let posts = p.slack.sent.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    let answer = &posts[0].3;
+    assert!(answer.contains("Partial answer") && answer.contains("Sentry #17"));
+    assert!(!answer.contains("OpenRouter") && !answer.contains("admin"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn repeated_draft_is_previewed_once_and_never_committed(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let draft = batch(&[(
+        "linear_add_comment",
+        json!({"identifier":"ENG-42","body":"Please review"}),
+    )]);
+    let mut repeat = draft.clone();
+    repeat["message"]["tool_calls"][0]["id"] = json!("second");
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([draft, repeat.clone(), repeat]);
+    p.ask(1, "U1", "Comment on ENG-42").await?;
+    assert_eq!(
+        *p.providers.calls.lock().unwrap(),
+        [("linear".into(), false)]
+    );
+    let posts = p.slack.sent.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].3.contains("Please review"));
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    assert!(offered(&prompts[2]).is_empty());
+    assert!(!prompts[2].to_string().contains("Please review"));
+    Ok(())
+}
