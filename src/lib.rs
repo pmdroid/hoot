@@ -41,6 +41,8 @@ pub struct App {
     pub providers: Arc<dyn Providers>,
     pub policy: Arc<dyn AccessPolicy>,
     pub candidates: Arc<settings::Candidates>,
+    /// Reviewed Apps setup entries and the option reader.
+    pub setup: Arc<settings::setup::Setup>,
     /// The reviewed tool manifest compiled into this binary.
     pub(crate) tools: Arc<agent::Catalog>,
 }
@@ -67,6 +69,7 @@ impl App {
             http,
             policy: Arc::new(TeamPolicy),
             candidates: Arc::default(),
+            setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
         })
     }

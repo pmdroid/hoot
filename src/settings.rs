@@ -27,6 +27,7 @@ use crate::{ApiError, App, Config, Source, Workspace, audit, auth, policy, works
 
 pub(crate) mod credentials;
 mod oauth;
+pub mod setup;
 mod vault;
 pub fn routes() -> Router<App> {
     Router::new()
