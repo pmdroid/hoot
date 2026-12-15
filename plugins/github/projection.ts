@@ -1,4 +1,5 @@
 import { defineRestPlugin } from "../../packages/sdk";
+import { absoluteRange, iso } from "../window";
 import { coverage, type CoverageReason } from "./coverage";
 
 const REPOSITORIES = 30;
@@ -8,6 +9,9 @@ const SHOWN = 10;
 const FILES = 20;
 const CHECKS = 20;
 const CHECKS_PAGE = 50;
+const WORKFLOWS = 30,
+  RUNS = 30,
+  RUNS_PAGE = 50;
 const EXCERPT_LINES = 120;
 const EXCERPT_BYTES = 5000;
 const LINE = 500;
@@ -303,6 +307,107 @@ export const projections = defineRestPlugin("github", {
       };
     },
   },
+  workflows: {
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 10) throw new Error("Invalid page");
+      const all = rows(data?.workflows, "workflows");
+      const seen = all.length,
+        rawTotal = int(data?.total_count);
+      const total = rawTotal !== null && rawTotal >= 0 ? rawTotal : null;
+      const reason: CoverageReason | null =
+        total === null
+          ? "unknown_total"
+          : (page - 1) * WORKFLOWS + seen < total
+            ? "more_pages"
+            : seen > WORKFLOWS
+              ? "row_cap"
+              : null;
+      const scope = `workflows in ${clip(args.repo, 100) || "repo"}${page > 1 ? `, page ${page}` : ""}`;
+      const workflows = all.slice(0, WORKFLOWS).map((row) => ({
+        id: decimalId(row?.id),
+        name: text(row?.name),
+        path: text(row?.path, 400),
+        state: text(row?.state),
+      }));
+      return { page, ...coverage({ scope, pages: 1, seen, total, reason }), workflows };
+    },
+  },
+  runs: {
+    project: (data, args) => {
+      const startPage = args.page ?? 1;
+      if (!Number.isInteger(startPage) || startPage < 1 || startPage > 20)
+        throw new Error("Invalid page");
+      const { start: s, end: e } = absoluteRange(args.start, args.end, 1440);
+      const pages = Array.isArray(data?.pages) ? data.pages : [data];
+      const workflowId = args.workflow_id !== undefined ? decimalId(args.workflow_id) : null;
+      const seenIds = new Set<string>(),
+        unique: ReturnType<typeof workflowRun>[] = [];
+      let rawCount = 0,
+        lastLen = 0;
+      for (const p of pages) {
+        const pageRows = rows(p?.workflow_runs, "runs");
+        rawCount += pageRows.length;
+        lastLen = pageRows.length;
+        for (const r of pageRows) {
+          const entry = workflowRun(r);
+          if (!seenIds.has(entry.id)) {
+            seenIds.add(entry.id);
+            unique.push(entry);
+          }
+        }
+      }
+      const seen = unique.length;
+      const filtered = workflowId ? unique.filter((r) => r.workflow_id === workflowId) : unique;
+      const counts = Object.fromEntries(
+        [...CHECK_CONCLUSIONS, "pending", "other"].map((k) => [k, 0]),
+      );
+      for (const r of filtered)
+        counts[
+          r.status !== "completed"
+            ? "pending"
+            : r.conclusion && CHECK_CONCLUSIONS.has(r.conclusion)
+              ? r.conclusion
+              : "other"
+        ]++;
+      const runs = filtered.sort(compareRuns).slice(0, RUNS);
+      const rawTotal = int(pages[pages.length - 1]?.total_count);
+      const total = rawTotal !== null && rawTotal >= 0 ? rawTotal : null;
+      const more = (startPage - 1) * RUNS_PAGE + rawCount < (total ?? 0);
+      const reason: CoverageReason | null =
+        total === null
+          ? "unknown_total"
+          : total > 1000
+            ? "search_cap"
+            : data?.budget_stopped === true
+              ? "request_budget"
+              : more
+                ? lastLen === 0
+                  ? "incomplete"
+                  : "more_pages"
+                : filtered.length - counts.success > RUNS
+                  ? "row_cap"
+                  : null;
+      const suffix = "; runs created before the window and re-run inside it are not included";
+      const parts = [`workflow runs in ${clip(args.repo, 80) || "repo"}`];
+      if (args.branch) parts.push(`head ${clip(args.branch, 60)}`);
+      if (args.event) parts.push(`event ${clip(args.event, 30)}`);
+      if (args.status) parts.push(`status ${clip(args.status, 20)}`);
+      if (workflowId) parts.push(`workflow ${workflowId}`);
+      if (startPage > 1) parts.push(`page ${startPage}`);
+      const scope = `${clip(parts.join(", "), 300 - suffix.length)}${suffix}`;
+      return {
+        start: iso(s),
+        end: iso(e),
+        time_field: "created",
+        page: startPage,
+        ...coverage({ scope, pages: pages.length, seen, total, reason }),
+        counts,
+        runs,
+      };
+    },
+  },
+  run: { project: (row) => workflowRun(row) },
 });
 
 const CHECK_CONCLUSIONS = new Set([
@@ -315,6 +420,26 @@ const CHECK_CONCLUSIONS = new Set([
   "action_required",
   "stale",
 ]);
+export const RUN_STATUSES =
+  "completed action_required cancelled failure neutral skipped stale success timed_out in_progress queued requested waiting pending".split(
+    " ",
+  ) as [string, ...string[]];
+const workflowRun = (row: any) => ({
+  id: decimalId(row?.id),
+  workflow_id: decimalId(row?.workflow_id),
+  name: text(row?.name),
+  number: int(row?.run_number),
+  attempt: int(row?.run_attempt),
+  event: text(row?.event),
+  branch: text(row?.head_branch),
+  sha: text(row?.head_sha, 40),
+  pr_base: Array.isArray(row?.pull_requests) ? text(row.pull_requests[0]?.base?.ref) : null,
+  status: text(row?.status),
+  conclusion: text(row?.conclusion),
+  created: text(row?.created_at),
+  started: text(row?.run_started_at),
+  updated: text(row?.updated_at),
+});
 type CheckKey = {
   id: string;
   status: string | null;
@@ -341,6 +466,17 @@ function compareChecks(a: CheckKey, b: CheckKey) {
   if (secondary !== 0) return secondary;
   const [aId, bId] = [BigInt(a.id), BigInt(b.id)];
   return bId > aId ? 1 : bId < aId ? -1 : 0;
+}
+type RunRow = ReturnType<typeof workflowRun>;
+const runTime = (r: RunRow) =>
+  [r.updated, r.started, r.created].map(instant).find((ms) => ms !== -Infinity) ?? -Infinity;
+function compareRuns(a: RunRow, b: RunRow) {
+  const ok = (r: RunRow) => (r.status === "completed" && r.conclusion === "success" ? 1 : 0);
+  if (ok(a) !== ok(b)) return ok(a) - ok(b);
+  const p = rankTime(runTime(a), runTime(b)) || rankTime(instant(a.created), instant(b.created));
+  if (p !== 0) return p;
+  const [ai, bi] = [BigInt(a.id), BigInt(b.id)];
+  return bi > ai ? 1 : bi < ai ? -1 : 0;
 }
 
 export const operations = projections.operations!;

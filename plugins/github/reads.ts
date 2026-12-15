@@ -1,5 +1,8 @@
 import type { Call, Invocation, Step } from "../../packages/sdk";
-import { decimalId, fullSha, project } from "./projection";
+import { absoluteRange, iso } from "../window";
+import { decimalId, fullSha, project, RUN_STATUSES } from "./projection";
+
+const RUN_STATUS_SET = new Set<string>(RUN_STATUSES);
 
 const segment = (s: unknown): s is string =>
   typeof s === "string" && /^[a-zA-Z0-9._-]{1,100}$/.test(s) && s !== "." && s !== "..";
@@ -121,6 +124,31 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     requireValue(checksFilter === "latest" || checksFilter === "all");
     if (checksPage > 1) requireValue(fullSha(ref));
   }
+  const wfPage = args.page ?? 1;
+  if (op === "workflows") requireValue(Number.isInteger(wfPage) && wfPage >= 1 && wfPage <= 10);
+  if (op === "run") requireValue(typeof args.run_id === "string" && decimalId(args.run_id));
+  let runsStart = "",
+    runsEnd = "",
+    runsPage = 1;
+  if (op === "runs") {
+    const range = absoluteRange(args.start, args.end, 1440);
+    [runsStart, runsEnd] = [iso(range.start), iso(range.end)];
+    runsPage = args.page ?? 1;
+    requireValue(Number.isInteger(runsPage) && runsPage >= 1 && runsPage <= 20);
+    if (args.branch !== undefined)
+      requireValue(
+        typeof args.branch === "string" &&
+          args.branch.length <= 200 &&
+          args.branch.split("/").every(segment),
+      );
+    if (args.event !== undefined)
+      requireValue(typeof args.event === "string" && /^[a-z][a-z0-9_]{0,49}$/.test(args.event));
+    if (args.status !== undefined)
+      requireValue(typeof args.status === "string" && RUN_STATUS_SET.has(args.status));
+    if (args.head_sha !== undefined) requireValue(fullSha(args.head_sha));
+    if (args.workflow_id !== undefined)
+      requireValue(typeof args.workflow_id === "string" && decimalId(args.workflow_id));
+  }
   if (op === "search")
     requireValue(
       typeof args.query === "string" &&
@@ -161,6 +189,39 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     }
     const base = { owner, repo },
       full = owner + "/" + repo;
+    if (op === "runs") {
+      const query = (p: number) => {
+        const q: Record<string, unknown> = {
+          per_page: 50,
+          page: p,
+          created: runsStart + ".." + runsEnd,
+        };
+        for (const k of ["branch", "event", "status", "head_sha"])
+          if (args[k] !== undefined) q[k] = args[k];
+        return q;
+      };
+      const pages = results.slice(i);
+      requireValue(pages.length <= 6 && results.length <= 12);
+      if (!pages.length) return call(op, base, query(runsPage));
+      let rawCount = 0;
+      for (const p of pages) {
+        requireValue(Array.isArray(p?.workflow_runs));
+        rawCount += p.workflow_runs.length;
+      }
+      const last = pages[pages.length - 1],
+        lastLen = last.workflow_runs.length,
+        raw = last?.total_count;
+      const total = Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+      const next = runsPage + pages.length;
+      const more =
+        lastLen > 0 && (total === null ? lastLen >= 50 : (runsPage - 1) * 50 + rawCount < total);
+      const outArgs = { ...args, start: runsStart, end: runsEnd, page: runsPage };
+      if (more && pages.length < 6 && next <= 20)
+        return results.length < 12
+          ? call(op, base, query(next))
+          : project(op, { pages, budget_stopped: true }, outArgs);
+      return project(op, { pages, budget_stopped: false }, outArgs);
+    }
     if (i === results.length) {
       switch (op) {
         case "commit":
@@ -177,6 +238,10 @@ export function read({ operation: op, args, results, connection }: Invocation): 
             { ...base, ref },
             { per_page: 50, page: checksPage, filter: checksFilter },
           );
+        case "workflows":
+          return call(op, base, { per_page: 30, page: wfPage });
+        case "run":
+          return call(op, { ...base, run_id: args.run_id });
         case "pulls":
         case "issues":
           return call(op, base, { state: args.state ?? "open", sort: "updated", per_page: 20 });
@@ -192,6 +257,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     requireValue(results.length === i + 1);
     let data = results[i];
     if (op === "pull" || op === "issue") requireValue(data?.number === number);
+    if (op === "run") requireValue(decimalId(data?.id) === args.run_id);
     if (op === "search") {
       requireValue(
         Array.isArray(data?.items) &&

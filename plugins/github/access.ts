@@ -32,11 +32,13 @@ export default defineAccess({
       owner: "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?",
       repo: "[a-zA-Z0-9._-]{1,100}",
       number: "[1-9][0-9]{0,9}",
+      run_id: "[1-9][0-9]{0,19}",
     },
     labels: {
       default: "{owner}/{repo}",
       pull: "{owner}/{repo} PR #{number}",
       issue: "{owner}/{repo} Issue #{number}",
+      run: "{owner}/{repo} Run #{run_id}",
     },
     paths: { contents: "path", checks: "ref" },
     citations: Object.fromEntries(
@@ -51,10 +53,19 @@ export default defineAccess({
         "issue",
         "files",
         "checks",
+        "workflows",
+        "runs",
+        "run",
       ].map((op) => [
         op,
         "https://github.com/{owner}/{repo}" +
-          (op === "pull" ? "/pull/{number}" : op === "issue" ? "/issues/{number}" : ""),
+          (op === "pull"
+            ? "/pull/{number}"
+            : op === "issue"
+              ? "/issues/{number}"
+              : op === "run"
+                ? "/actions/runs/{run_id}"
+                : ""),
       ]),
     ),
   },
@@ -74,5 +85,11 @@ export default defineAccess({
     commit: get(repo + "/commits/{sha}"),
     compare: get(repo + "/compare/{range}"),
     checks: get(repo + "/commits/{ref}/check-runs", "per_page", "page", "filter"),
+    workflows: pages(repo + "/actions/workflows"),
+    runs: get(
+      repo + "/actions/runs",
+      ..."per_page,page,created,branch,event,status,head_sha".split(","),
+    ),
+    run: get(repo + "/actions/runs/{run_id}"),
   },
 });

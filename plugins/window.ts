@@ -24,6 +24,13 @@ function instant(value: unknown) {
 
 export type Window = { start: number; end: number; mode: "absolute" | "relative" };
 
+export function absoluteRange(start: unknown, end: unknown, maxMinutes = 1440) {
+  const from = instant(start);
+  const until = instant(end);
+  if (from < 0 || until <= from || until - from > maxMinutes * 60000) invalid();
+  return { start: from, end: until };
+}
+
 export function resolveWindow(
   args: Record<string, unknown>,
   now: number,
@@ -44,9 +51,8 @@ export function resolveWindow(
     const until = Math.floor(now / 1000) * 1000;
     return { start: until - minutes * 60000, end: until, mode: "relative" };
   }
-  const from = instant(start);
-  const until = instant(end);
-  if (from < 0 || until > now || until <= from || until - from > maxMinutes * 60000) invalid();
+  const { start: from, end: until } = absoluteRange(start, end, maxMinutes);
+  if (until > now) invalid();
   return { start: from, end: until, mode: "absolute" };
 }
 

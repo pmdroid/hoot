@@ -3,7 +3,7 @@ use crate::broker::Broker;
 use anyhow::Result;
 use axum::{
     Json, Router,
-    http::{HeaderMap, Method, Uri},
+    http::{HeaderMap, Method, StatusCode, Uri},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -15,11 +15,17 @@ async fn query(client: &Client, key: &str, op: &str, args: Value) -> Result<Summ
         .await
 }
 
-async fn fake(method: Method, uri: Uri, headers: HeaderMap) -> Json<Value> {
+async fn fake(method: Method, uri: Uri, headers: HeaderMap) -> (StatusCode, Json<Value>) {
     assert_eq!(method, Method::GET);
     assert_eq!(headers["authorization"], "Bearer github-test");
     let row = json!({"number":42,"title":"Fix","state":"open","head":{"sha":"abcdef","repo":{"url":"omit"}},"body":"body","private":"omit","html_url":"omit","_links":{"self":"omit"}});
-    Json(match uri.path() {
+    if uri.path() == "/repos/acme/hoot/actions/runs" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"message":"Resource not accessible by integration"})),
+        );
+    }
+    let body = match uri.path() {
         "/user/installations" => {
             json!({"installations":[{"id":u64::MAX,"account":{"login":"acme"}}]})
         }
@@ -41,8 +47,15 @@ async fn fake(method: Method, uri: Uri, headers: HeaderMap) -> Json<Value> {
         "/repos/acme/hoot/commits/abcdef/check-runs" => {
             json!({"total_count":1,"check_runs":[{"id":1,"head_sha":"abcdef0123456789abcdef0123456789abcdef01","name":"test","status":"completed","conclusion":"success","output":{"text":"omit"}}]})
         }
+        "/repos/acme/hoot/actions/workflows" => {
+            json!({"total_count":1,"workflows":[{"id":454547110,"name":"CI","path":".github/workflows/ci.yml","state":"active"}]})
+        }
+        "/repos/acme/hoot/actions/runs/49616421435" => {
+            json!({"id":49616421435u64,"workflow_id":454547110,"name":"CI","run_number":128,"run_attempt":1,"event":"pull_request","head_branch":"feat","head_sha":"abcdef0123456789abcdef0123456789abcdef01","pull_requests":[{"base":{"ref":"main"}}],"status":"completed","conclusion":"success","created_at":"2026-12-15T18:33:58Z","run_started_at":"2026-12-15T18:33:58Z","updated_at":"2026-12-15T18:34:09Z","html_url":"omit"})
+        }
         _ => panic!("unexpected path"),
-    })
+    };
+    (StatusCode::OK, Json(body))
 }
 #[tokio::test]
 async fn github_tools_read_only_installed_repositories() -> Result<()> {
@@ -89,6 +102,8 @@ async fn github_tools_read_only_installed_repositories() -> Result<()> {
             json!({"repo":"hoot","git_ref":"abcdef"}),
             "success",
         ),
+        ("workflows", list.clone(), "CI"),
+        ("run", json!({"repo":"hoot","run_id":"49616421435"}), "main"),
         ("issues", list, "Fix"),
         ("issue", num.clone(), "body"),
     ] {
@@ -107,6 +122,23 @@ async fn github_tools_read_only_installed_repositories() -> Result<()> {
             "merge_commit_sha":null,"merged_at":null,
             "body":"body","draft":null,"merged":null,"head_sha":"abcdef","base":null,"changed_files":null})
     );
+    let run_id = json!({"repo":"hoot","run_id":"49616421435"});
+    let run = query(&client, key, "run", run_id).await?;
+    assert_eq!(
+        run.link,
+        "https://github.com/acme/hoot/actions/runs/49616421435"
+    );
+    let runs_args =
+        json!({"repo":"hoot","start":"2026-12-15T00:00:00Z","end":"2026-12-15T23:59:59Z"});
+    assert!(query(&client, key, "runs", runs_args).await.is_err());
+    let chk = query(
+        &client,
+        key,
+        "checks",
+        json!({"repo":"hoot","git_ref":"abcdef"}),
+    )
+    .await?;
+    assert_eq!(chk.data["counts"]["success"], 1);
     let files = query(&client, key, "files", num.clone()).await?;
     assert_eq!(
         files.data,

@@ -11,7 +11,7 @@ export default defineSetup({
   summary: "Explore repositories, code, pull requests and checks with read-only access.",
   category: "code",
   guide: [
-    "Create a GitHub App owned by your organization with read-only access to contents, metadata, pull requests and checks.",
+    "Create a GitHub App owned by your organization with read-only access to contents, metadata, issues, pull requests and checks. Add read-only actions for workflow history (supported on user OAuth connections today; GitHub App tokens do not request it yet).",
     "Enter its App ID, slug and owner, and upload the private key file GitHub generated.",
     "Install the App on the repositories Hoot may read. Hoot verifies the installation when you return.",
     "Save, then approve GitHub for each channel in Activation.",
