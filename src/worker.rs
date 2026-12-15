@@ -831,7 +831,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
     let started = std::time::Instant::now();
     match job.stage {
         Stage::Read => {
-            let Ok(read) = queue::guard(app, job, read_turn(app, job)).await else {
+            let Ok(read) = queue::guard(app, job, Box::pin(read_turn(app, job))).await else {
                 // A failed heartbeat already logged the reason. Leave the row
                 // for its current owner or for recovery after expiry.
                 return Ok(());
