@@ -408,8 +408,127 @@ export const projections = defineRestPlugin("github", {
     },
   },
   run: { project: (row) => workflowRun(row) },
+  attempt: {
+    project: (data, args) => {
+      const attempt = args.attempt;
+      if (!Number.isInteger(attempt) || attempt < 1 || attempt > 50)
+        throw new Error("Invalid attempt");
+      const run_id = decimalId(data?.id);
+      if (run_id !== decimalId(args.run_id) || data?.run_attempt !== attempt)
+        throw new Error("Workflow run attempt mismatch");
+      return {
+        run_id,
+        attempt,
+        sha: fullSha(data?.head_sha) ? data.head_sha : null,
+        status: text(data?.status),
+        conclusion: text(data?.conclusion),
+        started: text(data?.run_started_at),
+        updated: text(data?.updated_at),
+        previous_attempt: attempt > 1 ? attempt - 1 : null,
+      };
+    },
+  },
+  jobs: {
+    project: (data, args) => {
+      const startPage = args.page ?? 1,
+        attempt = args.attempt;
+      if (!Number.isInteger(startPage) || startPage < 1 || startPage > 20)
+        throw new Error("Invalid page");
+      if (!Number.isInteger(attempt) || attempt < 1 || attempt > 50)
+        throw new Error("Invalid attempt");
+      const run_id = decimalId(args.run_id);
+      const pages = Array.isArray(data?.pages) ? data.pages : [data];
+      let sha: string | null = null,
+        rawCount = 0,
+        lastLen = 0;
+      const seenIds = new Set<string>(),
+        unique: ReturnType<typeof workflowJob>[] = [];
+      for (const p of pages) {
+        const pageRows = rows(p?.jobs, "jobs");
+        rawCount += pageRows.length;
+        lastLen = pageRows.length;
+        for (const r of pageRows) {
+          if (decimalId(r?.run_id) !== run_id) throw new Error("Job run ID mismatch");
+          if (!fullSha(r?.head_sha)) throw new Error("Missing job SHA");
+          if (sha === null) sha = r.head_sha;
+          else if (sha !== r.head_sha) throw new Error("Job SHA mismatch");
+          const entry = workflowJob(r);
+          if (!seenIds.has(entry.id)) {
+            seenIds.add(entry.id);
+            unique.push(entry);
+          }
+        }
+      }
+      const counts = Object.fromEntries(
+        [...CHECK_CONCLUSIONS, "pending", "other"].map((k) => [k, 0]),
+      );
+      for (const j of unique)
+        counts[
+          j.status !== "completed"
+            ? "pending"
+            : j.conclusion && CHECK_CONCLUSIONS.has(j.conclusion)
+              ? j.conclusion
+              : "other"
+        ]++;
+      const jobs = unique.sort(compareChecks).slice(0, 30);
+      const rawTotal = int(pages[pages.length - 1]?.total_count);
+      const total = rawTotal !== null && rawTotal >= 0 ? rawTotal : null;
+      const more = (startPage - 1) * 50 + rawCount < (total ?? 0);
+      const reason: CoverageReason | null =
+        total === null
+          ? "unknown_total"
+          : data?.budget_stopped === true
+            ? "request_budget"
+            : more
+              ? lastLen === 0
+                ? "incomplete"
+                : "more_pages"
+              : unique.length - counts.success > 30
+                ? "row_cap"
+                : null;
+      const scope = `jobs in ${clip(args.repo, 80) || "repo"} run ${run_id} attempt ${attempt}${startPage > 1 ? `, page ${startPage}` : ""}`;
+      return {
+        run_id,
+        attempt,
+        sha,
+        page: startPage,
+        ...coverage({ scope, pages: pages.length, seen: unique.length, total, reason }),
+        counts,
+        jobs,
+      };
+    },
+  },
+  job: {
+    project: (row, args) => {
+      const id = decimalId(row?.id);
+      const allSteps = Array.isArray(row?.steps) ? row.steps : [];
+      const steps = allSteps.slice(0, 40).map((s: any) => ({
+        number: int(s?.number),
+        name: text(s?.name),
+        status: text(s?.status),
+        conclusion: text(s?.conclusion),
+        started: text(s?.started_at),
+        completed: text(s?.completed_at),
+      }));
+      const scope = `steps for job ${id} in ${clip(args.repo, 80) || "repo"}`;
+      return {
+        ...workflowJob(row),
+        run_id: decimalId(row?.run_id),
+        sha: fullSha(row?.head_sha) ? row.head_sha : null,
+        ...coverage({
+          scope,
+          pages: 1,
+          seen: allSteps.length,
+          total: allSteps.length,
+          reason: allSteps.length > 40 ? "row_cap" : null,
+        }),
+        steps,
+      };
+    },
+  },
 });
 
+const FAILED_STEPS = new Set(["failure", "timed_out", "action_required"]);
 const CHECK_CONCLUSIONS = new Set([
   "success",
   "failure",
@@ -439,6 +558,26 @@ const workflowRun = (row: any) => ({
   created: text(row?.created_at),
   started: text(row?.run_started_at),
   updated: text(row?.updated_at),
+});
+function firstFailedStep(steps: unknown) {
+  if (!Array.isArray(steps)) return null;
+  let best: { number: number; name: string | null } | null = null;
+  for (const s of steps) {
+    const num = int(s?.number);
+    if (num !== null && num >= 1 && FAILED_STEPS.has(s?.conclusion) && (!best || num < best.number))
+      best = { number: num, name: text(s?.name) };
+  }
+  return best;
+}
+const workflowJob = (row: any) => ({
+  id: decimalId(row?.id),
+  name: text(row?.name),
+  attempt: int(row?.run_attempt),
+  status: text(row?.status),
+  conclusion: text(row?.conclusion),
+  started: text(row?.started_at),
+  completed: text(row?.completed_at),
+  first_failed_step: firstFailedStep(row?.steps),
 });
 type CheckKey = {
   id: string;

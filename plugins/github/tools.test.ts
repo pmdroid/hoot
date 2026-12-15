@@ -20,12 +20,15 @@ test("the public GitHub tools keep their names and bind to the execution handler
     ["github_get_commit", "commit"],
     ["github_get_issue", "issue"],
     ["github_get_pull_request", "pull"],
+    ["github_get_workflow_job", "job"],
     ["github_get_workflow_run", "run"],
+    ["github_get_workflow_run_attempt", "attempt"],
     ["github_list_checks", "checks"],
     ["github_list_issues", "issues"],
     ["github_list_pull_request_files", "files"],
     ["github_list_pull_requests", "pulls"],
     ["github_list_repositories", "repositories"],
+    ["github_list_workflow_jobs", "jobs"],
     ["github_list_workflow_runs", "runs"],
     ["github_list_workflows", "workflows"],
     ["github_read_file", "contents"],
@@ -82,6 +85,7 @@ test("checks description and SKILL.md state the one-commit rule", () => {
   expect(description).toContain("which SHA was checked");
   expect(skill).toContain("one commit at read time");
   expect(skill).toContain("a latest success does not rule out a failed earlier attempt");
+  expect(skill).toContain("recovered on retry");
 });
 
 test("provider instructions cover discovery, refs, paging, excerpts and PRs versus issues and checks", () => {

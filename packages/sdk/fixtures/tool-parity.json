@@ -61,7 +61,10 @@
       "github_search_code": "search",
       "github_list_workflows": "workflows",
       "github_list_workflow_runs": "runs",
-      "github_get_workflow_run": "run"
+      "github_get_workflow_run": "run",
+      "github_get_workflow_run_attempt": "attempt",
+      "github_list_workflow_jobs": "jobs",
+      "github_get_workflow_job": "job"
     },
     "linear": {
       "linear_add_comment": "Comment",

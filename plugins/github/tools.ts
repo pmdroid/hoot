@@ -106,6 +106,24 @@ const workflowRun = z.strictObject({
   started: string,
   updated: string,
 });
+const workflowJob = z.strictObject({
+  id: z.string().min(1).max(20),
+  name: string,
+  attempt: int,
+  status: string,
+  conclusion: string,
+  started: string,
+  completed: string,
+  first_failed_step: z.strictObject({ number: z.number().int().min(1), name: string }).nullable(),
+});
+const jobStep = z.strictObject({
+  number: int,
+  name: string,
+  status: string,
+  conclusion: string,
+  started: string,
+  completed: string,
+});
 const output = {
   repositories: z.strictObject({
     owner: z.string(),
@@ -162,6 +180,31 @@ const output = {
     runs: z.array(workflowRun).max(30),
   }),
   run: workflowRun,
+  attempt: z.strictObject({
+    run_id: z.string().min(1).max(20),
+    attempt: z.number().int().min(1).max(50),
+    sha: z.string().min(40).max(40).nullable(),
+    status: string,
+    conclusion: string,
+    started: string,
+    updated: string,
+    previous_attempt: z.number().int().min(1).max(49).nullable(),
+  }),
+  jobs: z.strictObject({
+    run_id: z.string().min(1).max(20),
+    attempt: z.number().int().min(1).max(50),
+    sha: z.string().min(40).max(40).nullable(),
+    page: z.number().int().min(1).max(20),
+    ...coverageFields(z),
+    counts: checkCounts,
+    jobs: z.array(workflowJob).max(30),
+  }),
+  job: workflowJob.extend({
+    run_id: z.string().min(1).max(20),
+    sha: z.string().min(40).max(40).nullable(),
+    ...coverageFields(z),
+    steps: z.array(jobStep).max(40),
+  }),
 };
 
 const tools = defineTools({
@@ -412,6 +455,57 @@ const tools = defineTools({
       example: { repo: "api", run_id: "49616421435" },
     }),
     tool({
+      name: "get_workflow_run_attempt",
+      operation: "attempt",
+      output: output.attempt,
+      access: "read",
+      capabilities: read,
+      description:
+        "Read one GitHub Actions workflow run attempt by run_id and attempt (1 to 50) to inspect sha, status, conclusion, timing and previous_attempt when a rerun succeeded.",
+      input: z.strictObject({
+        repo,
+        run_id: decimal.describe("Decimal GitHub Actions run ID, 1–20 digits. Never a URL."),
+        attempt: z.number().int().min(1).max(50).describe("Workflow run attempt number, 1 to 50."),
+      }),
+      example: { repo: "api", run_id: "49170469580", attempt: 1 },
+    }),
+    tool({
+      name: "list_workflow_jobs",
+      operation: "jobs",
+      output: output.jobs,
+      access: "read",
+      capabilities: read,
+      description:
+        "List jobs for one GitHub Actions attempt (up to 4 pages of 50 per call, capping returned jobs at 30, non-success first) with first_failed_step, sha and separate outcome counts. Pass page on more_pages.",
+      input: z.strictObject({
+        repo,
+        run_id: decimal.describe("Decimal GitHub Actions run ID, 1–20 digits. Never a URL."),
+        attempt: z.number().int().min(1).max(50).describe("Workflow run attempt number, 1 to 50."),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(20)
+          .optional()
+          .describe("Starting page of 50 jobs, 1 to 20."),
+      }),
+      example: { repo: "api", run_id: "49170469580", attempt: 1 },
+    }),
+    tool({
+      name: "get_workflow_job",
+      operation: "job",
+      output: output.job,
+      access: "read",
+      capabilities: read,
+      description:
+        "Read one GitHub Actions job by numeric job_id with up to 40 steps, step timing and first_failed_step. Never pass a URL or download logs.",
+      input: z.strictObject({
+        repo,
+        job_id: decimal.describe("Decimal GitHub Actions job ID, 1–20 digits. Never a URL."),
+      }),
+      example: { repo: "api", job_id: "151260277575" },
+    }),
+    tool({
       name: "list_issues",
       operation: "issues",
       output: output.issues,
@@ -459,6 +553,9 @@ export default definePlugin({
         "github_list_workflows",
         "github_list_workflow_runs",
         "github_get_workflow_run",
+        "github_get_workflow_run_attempt",
+        "github_list_workflow_jobs",
+        "github_get_workflow_job",
         "github_list_issues",
         "github_get_issue",
       ],

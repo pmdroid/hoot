@@ -33,12 +33,16 @@ export default defineAccess({
       repo: "[a-zA-Z0-9._-]{1,100}",
       number: "[1-9][0-9]{0,9}",
       run_id: "[1-9][0-9]{0,19}",
+      attempt: "(?:[1-9]|[1-4][0-9]|50)",
+      job_id: "[1-9][0-9]{0,19}",
     },
     labels: {
       default: "{owner}/{repo}",
       pull: "{owner}/{repo} PR #{number}",
       issue: "{owner}/{repo} Issue #{number}",
       run: "{owner}/{repo} Run #{run_id}",
+      attempt: "{owner}/{repo} Run #{run_id} Attempt {attempt}",
+      jobs: "{owner}/{repo} Run #{run_id} Attempt {attempt}",
     },
     paths: { contents: "path", checks: "ref" },
     citations: Object.fromEntries(
@@ -56,6 +60,9 @@ export default defineAccess({
         "workflows",
         "runs",
         "run",
+        "attempt",
+        "jobs",
+        "job",
       ].map((op) => [
         op,
         "https://github.com/{owner}/{repo}" +
@@ -65,7 +72,11 @@ export default defineAccess({
               ? "/issues/{number}"
               : op === "run"
                 ? "/actions/runs/{run_id}"
-                : ""),
+                : op === "attempt" || op === "jobs"
+                  ? "/actions/runs/{run_id}/attempts/{attempt}"
+                  : op === "job"
+                    ? "/actions/runs"
+                    : ""),
       ]),
     ),
   },
@@ -91,5 +102,8 @@ export default defineAccess({
       ..."per_page,page,created,branch,event,status,head_sha".split(","),
     ),
     run: get(repo + "/actions/runs/{run_id}"),
+    attempt: get(repo + "/actions/runs/{run_id}/attempts/{attempt}"),
+    jobs: pages(repo + "/actions/runs/{run_id}/attempts/{attempt}/jobs"),
+    job: get(repo + "/actions/jobs/{job_id}"),
   },
 });

@@ -127,6 +127,16 @@ export function read({ operation: op, args, results, connection }: Invocation): 
   const wfPage = args.page ?? 1;
   if (op === "workflows") requireValue(Number.isInteger(wfPage) && wfPage >= 1 && wfPage <= 10);
   if (op === "run") requireValue(typeof args.run_id === "string" && decimalId(args.run_id));
+  let attNum = 1,
+    jobsPage = 1;
+  if (op === "attempt" || op === "jobs") {
+    requireValue(typeof args.run_id === "string" && decimalId(args.run_id));
+    attNum = args.attempt;
+    requireValue(Number.isInteger(attNum) && attNum >= 1 && attNum <= 50);
+    jobsPage = args.page ?? 1;
+    if (op === "jobs") requireValue(Number.isInteger(jobsPage) && jobsPage >= 1 && jobsPage <= 20);
+  }
+  if (op === "job") requireValue(typeof args.job_id === "string" && decimalId(args.job_id));
   let runsStart = "",
     runsEnd = "",
     runsPage = 1;
@@ -222,6 +232,30 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           : project(op, { pages, budget_stopped: true }, outArgs);
       return project(op, { pages, budget_stopped: false }, outArgs);
     }
+    if (op === "jobs") {
+      const pages = results.slice(i);
+      requireValue(pages.length <= 4 && results.length <= 12);
+      const params = { ...base, run_id: args.run_id, attempt: attNum };
+      if (!pages.length) return call(op, params, { per_page: 50, page: jobsPage });
+      let rawCount = 0;
+      for (const p of pages) {
+        requireValue(Array.isArray(p?.jobs));
+        rawCount += p.jobs.length;
+      }
+      const last = pages[pages.length - 1],
+        lastLen = last.jobs.length,
+        raw = last?.total_count;
+      const total = Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+      const next = jobsPage + pages.length;
+      const more =
+        lastLen > 0 && (total === null ? lastLen >= 50 : (jobsPage - 1) * 50 + rawCount < total);
+      const outArgs = { ...args, page: jobsPage };
+      if (more && pages.length < 4 && next <= 20)
+        return results.length < 12
+          ? call(op, params, { per_page: 50, page: next })
+          : project(op, { pages, budget_stopped: true }, outArgs);
+      return project(op, { pages, budget_stopped: false }, outArgs);
+    }
     if (i === results.length) {
       switch (op) {
         case "commit":
@@ -242,6 +276,10 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           return call(op, base, { per_page: 30, page: wfPage });
         case "run":
           return call(op, { ...base, run_id: args.run_id });
+        case "attempt":
+          return call(op, { ...base, run_id: args.run_id, attempt: attNum });
+        case "job":
+          return call(op, { ...base, job_id: args.job_id });
         case "pulls":
         case "issues":
           return call(op, base, { state: args.state ?? "open", sort: "updated", per_page: 20 });
@@ -258,6 +296,9 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     let data = results[i];
     if (op === "pull" || op === "issue") requireValue(data?.number === number);
     if (op === "run") requireValue(decimalId(data?.id) === args.run_id);
+    if (op === "attempt")
+      requireValue(decimalId(data?.id) === args.run_id && data?.run_attempt === attNum);
+    if (op === "job") requireValue(decimalId(data?.id) === args.job_id);
     if (op === "search") {
       requireValue(
         Array.isArray(data?.items) &&

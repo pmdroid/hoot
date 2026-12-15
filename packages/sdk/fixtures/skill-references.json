@@ -54,6 +54,9 @@
         "github_list_workflows",
         "github_list_workflow_runs",
         "github_get_workflow_run",
+        "github_get_workflow_run_attempt",
+        "github_list_workflow_jobs",
+        "github_get_workflow_job",
         "github_list_issues",
         "github_get_issue"
       ]
