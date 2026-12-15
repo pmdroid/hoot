@@ -20,6 +20,10 @@
     "./auth": {
       "types": "./dist/auth.d.ts",
       "import": "./dist/auth.js"
+    },
+    "./tools": {
+      "types": "./dist/tools.d.ts",
+      "import": "./dist/tools.js"
     }
   },
   "publishConfig": {
@@ -29,9 +33,12 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build",
-    "test": "bun test index.test.ts rest.test.ts auth.test.ts"
+    "test": "bun test index.test.ts rest.test.ts auth.test.ts tools.test.ts"
   },
   "devDependencies": {
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
   }
 }

@@ -174,3 +174,62 @@ where
         notes: collected,
     })
 }
+
+#[cfg(test)]
+mod tool_manifest {
+    use super::valid_arguments;
+    use serde_json::Value;
+
+    const FIXTURES: &str = include_str!(concat!(env!("OUT_DIR"), "/tool-fixtures.json"));
+    const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/tools.json"));
+    const CASES: &str = include_str!("../packages/sdk/fixtures/tool-cases.json");
+
+    /// The host tool that validates the same operation as a fixture tool.
+    fn host(name: &str) -> &str {
+        match name {
+            "graphql_fixture_search_issues" => "linear_search_issues",
+            "graphql_fixture_comment" => "linear_comment",
+            other => other,
+        }
+    }
+
+    #[test]
+    fn manifests_are_versioned() {
+        for text in [FIXTURES, MANIFEST] {
+            let manifest: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(manifest["version"], 1);
+            assert!(manifest["providers"].is_array());
+        }
+    }
+
+    #[test]
+    fn every_fixture_example_passes_host_validation() {
+        let manifest: Value = serde_json::from_str(FIXTURES).unwrap();
+        let mut checked = 0;
+        for provider in manifest["providers"].as_array().unwrap() {
+            for tool in provider["tools"].as_array().unwrap() {
+                let name = tool["name"].as_str().unwrap();
+                let example = tool["example"].to_string();
+                assert!(valid_arguments(host(name), &example), "{name} {example}");
+                let description = tool["description"].as_str().unwrap();
+                assert!(description.ends_with(&format!(" Example arguments: {example}")));
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 6);
+    }
+
+    #[test]
+    fn shared_cases_match_generated_schemas() {
+        let cases: Value = serde_json::from_str(CASES).unwrap();
+        for case in cases["cases"].as_array().unwrap() {
+            let (tool, args) = (case["tool"].as_str().unwrap(), case["args"].to_string());
+            assert_eq!(case["host"].as_str().unwrap(), host(tool));
+            assert_eq!(
+                valid_arguments(host(tool), &args),
+                case["valid"].as_bool().unwrap(),
+                "{tool} {args}"
+            );
+        }
+    }
+}

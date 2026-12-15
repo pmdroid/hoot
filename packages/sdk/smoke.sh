@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise both exported modules and their declarations outside the source tree.
+# Exercise every exported module and their declarations outside the source tree.
 set -euo pipefail
 sdk="$(pwd)"
 consumer="$(mktemp -d)"
@@ -11,6 +11,7 @@ npm install --ignore-scripts --no-audit --no-fund "$sdk/pmdroid-hoot-$version.tg
 cat > consumer.ts <<'TS'
 import { definePlugin, defineRestPlugin } from "@pmdroid/hoot";
 import { auth } from "@pmdroid/hoot/auth";
+import { defineTools, tool, toolManifest, z } from "@pmdroid/hoot/tools";
 
 const plugin = definePlugin({
   id: "sample",
@@ -21,6 +22,26 @@ const rest = defineRestPlugin("sample_rest", {
 });
 if (!("read" in rest.run({ operation: "items", args: {}, results: [] }))) throw Error("SDK smoke test failed");
 const form = auth.githubApp({ id: "github_app", provider: "github", label: "GitHub" });
+const tools = defineTools({
+  plugin: rest,
+  displayName: "Sample",
+  description: "Items from the sample service.",
+  instructions: "Prefer small limits.",
+  tools: [
+    tool({
+      name: "list_items",
+      operation: "items",
+      access: "read",
+      capabilities: ["sample_rest"],
+      description: "List open items.",
+      input: z.strictObject({ limit: z.number().int().min(1).max(10).optional().describe("Items, 1 to 10.") }),
+      example: { limit: 3 },
+    }),
+  ],
+});
+const manifest = JSON.parse(toolManifest([tools]));
+if (manifest.version !== 1 || manifest.providers[0].tools[0].name !== "sample_rest_list_items")
+  throw Error("SDK smoke test failed");
 if (plugin.id !== "sample" || form.id !== "github_app") throw Error("SDK smoke test failed");
 TS
 "$sdk/node_modules/.bin/tsc" --strict --target ES2022 --module NodeNext consumer.ts
