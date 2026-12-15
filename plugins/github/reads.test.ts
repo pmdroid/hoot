@@ -444,3 +444,153 @@ test("workflows, single run lookup, and unknown repo validation", () => {
   expect(bad).toThrow();
   expect(() => run("runs", { repo: "missing", ...win }, [membership])).toThrow();
 });
+
+const job = (id: number, over: Record<string, unknown> = {}) => ({
+  id,
+  run_id: 49170469580,
+  run_attempt: 1,
+  head_sha: headSha,
+  name: `job-${id}`,
+  status: "completed",
+  conclusion: "success",
+  started_at: "2026-12-13T22:09:41Z",
+  completed_at: "2026-12-13T22:11:10Z",
+  html_url: `https://github.com/ACME/hoot/actions/runs/49170469580/job/${id}`,
+  steps: [],
+  ...over,
+});
+const runAtt = (
+  op: "attempt" | "jobs" | "job",
+  tool: string,
+  a: any,
+  res: unknown[],
+  m: "exchange" | "oauth" = "exchange",
+) => {
+  const step = run(op, a, m === "oauth" ? res : [membership, ...res], m);
+  if (!("done" in step)) throw new Error(`expected ${op}`);
+  expect(schema(tool).safeParse(step.done.data).success).toBe(true);
+  return step.done.data as any;
+};
+
+test("attempt, jobs, and first_failed_step diagnose failed attempts and partial re-runs", () => {
+  const rid = "49170469580";
+  const a1 = runAtt("attempt", "get_workflow_run_attempt", { repo, run_id: rid, attempt: 1 }, [
+    act(49170469580, { run_attempt: 1, conclusion: "failure" }),
+  ]);
+  const a2 = runAtt("attempt", "get_workflow_run_attempt", { repo, run_id: rid, attempt: 2 }, [
+    act(49170469580, { run_attempt: 2, conclusion: "success" }),
+  ]);
+  expect([a1.previous_attempt, a1.conclusion, a2.previous_attempt, a2.sha]).toEqual([
+    null,
+    "failure",
+    1,
+    headSha,
+  ]);
+
+  const step5 = {
+    number: 5,
+    name: "Run taiki-e/setup-cross-toolchain-action@v1",
+    status: "completed",
+    conclusion: "failure",
+  };
+  const p50 = Array.from({ length: 50 }, (_, i) => job(i + 1));
+  const p2Rows = [
+    job(51, { conclusion: "cancelled" }),
+    job(52, { conclusion: "timed_out" }),
+    job(53, { conclusion: "skipped" }),
+    job(54, { status: "in_progress", conclusion: null }),
+    job(151260277575, {
+      conclusion: "failure",
+      steps: [{ number: 1, conclusion: "success" }, step5],
+    }),
+    ...Array.from({ length: 5 }, (_, i) => job(55 + i)),
+  ];
+  const j1 = runAtt("jobs", "list_workflow_jobs", { repo, run_id: rid, attempt: 1 }, [
+    { total_count: 60, jobs: p50 },
+    { total_count: 60, jobs: p2Rows },
+  ]);
+  expect([j1.partial, j1.coverage.pages, j1.coverage.seen]).toEqual([false, 2, 60]);
+  expect(j1.counts).toMatchObject({
+    failure: 1,
+    cancelled: 1,
+    timed_out: 1,
+    skipped: 1,
+    pending: 1,
+    success: 55,
+  });
+  expect(j1.jobs[0]).toMatchObject({
+    id: "151260277575",
+    first_failed_step: { number: 5, name: step5.name },
+  });
+
+  const mixed = runAtt("jobs", "list_workflow_jobs", { repo, run_id: rid, attempt: 2 }, [
+    { total_count: 2, jobs: [job(1, { run_attempt: 1 }), job(2, { run_attempt: 2 })] },
+  ]);
+  expect(mixed.jobs.map((x: any) => [x.id, x.attempt])).toEqual([
+    ["2", 2],
+    ["1", 1],
+  ]);
+});
+
+test("jobs enforce budgets, bind run_id/sha, cap job steps, and reject invalid args", () => {
+  const rid = "49170469580";
+  const other = { repositories: Array(30).fill({ owner: { login: "acme" }, name: "other" }) };
+  const jp = { total_count: 60, jobs: Array.from({ length: 50 }, (_, i) => job(i + 1)) };
+  const oRes = [
+    { installations: [{ id: 7, account: { login: "acme" } }] },
+    ...Array(9).fill(other),
+    membership,
+    jp,
+  ];
+  const b1 = runAtt("jobs", "list_workflow_jobs", { repo, run_id: rid, attempt: 1 }, oRes, "oauth");
+  expect([b1.partial, b1.coverage.pages, b1.coverage.reason]).toEqual([true, 1, "request_budget"]);
+  const b2 = run("jobs", { repo, run_id: rid, attempt: 1 }, [
+    ...Array(8).fill(other),
+    membership,
+    ...Array(3).fill({ ...jp, total_count: 160 }),
+  ]) as any;
+  expect([b2.done.data.partial, b2.done.data.coverage.pages, b2.done.data.coverage.reason]).toEqual(
+    [true, 3, "request_budget"],
+  );
+
+  const steps55 = Array.from({ length: 55 }, (_, i) => ({
+    number: i + 1,
+    name: `s-${i + 1}`,
+    status: "completed",
+    conclusion: i === 44 ? "failure" : "success",
+  }));
+  const one = runAtt("job", "get_workflow_job", { repo, job_id: "151260277575" }, [
+    job(151260277575, { steps: steps55 }),
+  ]);
+  expect([
+    one.steps.length,
+    one.partial,
+    one.coverage.reason,
+    one.first_failed_step?.number,
+  ]).toEqual([40, true, "row_cap", 45]);
+  expect(JSON.stringify(one)).not.toContain("ACME/hoot/actions");
+  expect((run("job", { repo, job_id: "151260277575" }, [membership]) as any).call.params).toEqual({
+    owner: "acme",
+    repo: "hoot",
+    job_id: "151260277575",
+  });
+
+  expect(() =>
+    runAtt("jobs", "list_workflow_jobs", { repo, run_id: rid, attempt: 1 }, [
+      { total_count: 1, jobs: [job(1, { run_id: 99 })] },
+    ]),
+  ).toThrow();
+  expect(() =>
+    runAtt("jobs", "list_workflow_jobs", { repo, run_id: rid, attempt: 1 }, [
+      { total_count: 2, jobs: [job(1), job(2, { head_sha: "b".repeat(40) })] },
+    ]),
+  ).toThrow();
+  for (const [op, badArgs] of [
+    ["attempt", { repo, run_id: rid, attempt: 0 }],
+    ["attempt", { repo, run_id: rid, attempt: 51 }],
+    ["jobs", { repo, run_id: "abc", attempt: 1 }],
+    ["job", { repo, job_id: "bad" }],
+  ] as const)
+    expect(() => run(op, badArgs, [])).toThrow();
+  expect(() => run("job", { repo: "missing", job_id: "151260277575" }, [membership])).toThrow();
+});

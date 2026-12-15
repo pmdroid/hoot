@@ -53,6 +53,15 @@ async fn fake(method: Method, uri: Uri, headers: HeaderMap) -> (StatusCode, Json
         "/repos/acme/hoot/actions/runs/49616421435" => {
             json!({"id":49616421435u64,"workflow_id":454547110,"name":"CI","run_number":128,"run_attempt":1,"event":"pull_request","head_branch":"feat","head_sha":"abcdef0123456789abcdef0123456789abcdef01","pull_requests":[{"base":{"ref":"main"}}],"status":"completed","conclusion":"success","created_at":"2026-12-15T18:33:58Z","run_started_at":"2026-12-15T18:33:58Z","updated_at":"2026-12-15T18:34:09Z","html_url":"omit"})
         }
+        "/repos/acme/hoot/actions/runs/49170469580/attempts/2" => {
+            json!({"id":49170469580u64,"run_attempt":2,"head_sha":"abcdef0123456789abcdef0123456789abcdef01","status":"completed","conclusion":"success","run_started_at":"2026-12-13T23:13:45Z","updated_at":"2026-12-13T23:23:58Z","html_url":"omit"})
+        }
+        "/repos/acme/hoot/actions/runs/49170469580/attempts/2/jobs" => {
+            json!({"total_count":1,"jobs":[{"id":151260277575u64,"run_id":49170469580u64,"run_attempt":2,"head_sha":"abcdef0123456789abcdef0123456789abcdef01","name":"job-1","status":"completed","conclusion":"success","started_at":"2026-12-13T23:13:52Z","completed_at":"2026-12-13T23:20:18Z","html_url":"omit","steps":[]}]})
+        }
+        "/repos/acme/hoot/actions/jobs/151260277575" => {
+            json!({"id":151260277575u64,"run_id":49170469580u64,"run_attempt":1,"head_sha":"abcdef0123456789abcdef0123456789abcdef01","name":"job-1","status":"completed","conclusion":"failure","started_at":"2026-12-13T22:09:41Z","completed_at":"2026-12-13T22:11:10Z","html_url":"omit","steps":[{"number":5,"name":"Run setup","status":"completed","conclusion":"failure"}]})
+        }
         _ => panic!("unexpected path"),
     };
     (StatusCode::OK, Json(body))
@@ -82,6 +91,8 @@ async fn github_tools_read_only_installed_repositories() -> Result<()> {
     );
     let num = json!({"repo":"hoot","number":42});
     let list = json!({"repo":"hoot"});
+    let att = json!({"repo":"hoot","run_id":"49170469580","attempt":2});
+    let job_args = json!({"repo":"hoot","job_id":"151260277575"});
     for (op, args, expected) in [
         ("repositories", json!({}), "hoot"),
         (
@@ -104,6 +115,9 @@ async fn github_tools_read_only_installed_repositories() -> Result<()> {
         ),
         ("workflows", list.clone(), "CI"),
         ("run", json!({"repo":"hoot","run_id":"49616421435"}), "main"),
+        ("attempt", att.clone(), "success"),
+        ("jobs", att.clone(), "job-1"),
+        ("job", job_args.clone(), "Run setup"),
         ("issues", list, "Fix"),
         ("issue", num.clone(), "body"),
     ] {
@@ -127,6 +141,16 @@ async fn github_tools_read_only_installed_repositories() -> Result<()> {
     assert_eq!(
         run.link,
         "https://github.com/acme/hoot/actions/runs/49616421435"
+    );
+    let att_link = "https://github.com/acme/hoot/actions/runs/49170469580/attempts/2";
+    assert_eq!(
+        query(&client, key, "attempt", att.clone()).await?.link,
+        att_link
+    );
+    assert_eq!(query(&client, key, "jobs", att).await?.link, att_link);
+    assert_eq!(
+        query(&client, key, "job", job_args).await?.link,
+        "https://github.com/acme/hoot/actions/runs"
     );
     let runs_args =
         json!({"repo":"hoot","start":"2026-12-15T00:00:00Z","end":"2026-12-15T23:59:59Z"});
