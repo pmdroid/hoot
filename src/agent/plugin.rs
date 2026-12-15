@@ -236,10 +236,12 @@ impl Declared {
     /// The approved live grant a generic call runs through: the plugin's read
     /// grant for a read and its write grant for a write.
     fn grant<'w>(&self, w: &'w Workspace) -> Option<&'w crate::Grant> {
-        let access = if self.writes {
-            crate::Access::Write
-        } else {
-            crate::Access::Read
+        // A confirmed local proposal can use only provider reads. Pin
+        // the workflow's reviewed access independently of confirmation.
+        let access = match &self.host {
+            Host::Workflow { access, .. } => *access,
+            _ if self.writes => crate::Access::Write,
+            _ => crate::Access::Read,
         };
         let mut grants = w
             .approved()
