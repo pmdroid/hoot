@@ -17,6 +17,7 @@ const HELP: &str = concat!(
 
 Usage: hoot [COMMAND]
 
+  check-bundle FILE SHA256 | FILE PUBLIC.der SIGNATURE    Load a reviewed plugin offline
   migrate          Apply embedded PostgreSQL migrations with MIGRATION_DATABASE_URL
   check            Validate configuration, database, Slack bot and saved credentials
   serve            Start the dashboard, Slack Socket Mode and background workers
@@ -254,6 +255,24 @@ async fn run(command: &str) -> Result<()> {
 async fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
+        [cmd, file, key, rest @ ..] if cmd == "check-bundle" => {
+            use hoot::archive::{Trust, check};
+            let trust = match rest {
+                [] => Trust::Digest(key.to_str().unwrap_or_default()),
+                [sig] => Trust::Ed25519 {
+                    public_key: key.as_ref(),
+                    signature: sig.as_ref(),
+                },
+                _ => return ExitCode::FAILURE,
+            };
+            match check(file.as_ref(), trust) {
+                Ok(hash) => println!("{hash}"),
+                Err(_) => {
+                    eprintln!("Bundle rejected");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         [] => println!("{HELP}"),
         [arg] if arg == "-h" || arg == "--help" => println!("{HELP}"),
         [arg] if arg == "-V" || arg == "--version" => {

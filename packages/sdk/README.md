@@ -1,5 +1,7 @@
 # Hoot plugin SDK
 
+See [Author a portable HTTP plugin](BUNDLES.md) for the Bun CLI, offline fixtures, archive format and release process.
+
 Install with `npm install @pmdroid/hoot` or `bun add @pmdroid/hoot`. The package ships ESM JavaScript and TypeScript declarations.
 
 ```ts

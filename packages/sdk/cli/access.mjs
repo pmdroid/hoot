@@ -1,0 +1,39 @@
+import assert from "node:assert/strict";
+import { accessManifest, defineAccess, ACCESS_VERSION } from "../dist/access.js";
+
+// The broker declarations are structural TypeScript types. Refuse extra
+// data (especially credential values) before serializing reviewed source.
+function keys(value, allowed) {
+  for (const key of Object.keys(value)) assert(allowed.includes(key), "Unknown access property");
+}
+export function permissions(input, setup) {
+  const { version, ...rest } = input;
+  assert.equal(version, ACCESS_VERSION);
+  const access = defineAccess(rest);
+  const c = access.credential;
+  const properties = {
+    api_key: ["headers"],
+    oauth2: ["authorization_url", "token_url", "scopes", "write_scopes", "pkce", "separator"],
+    private_key: ["algorithm", "lifetime_seconds", "exchange"],
+  };
+  assert(Object.hasOwn(properties, c.kind), "Unknown credential");
+  keys(c, ["kind", "fields", ...properties[c.kind]]);
+  for (const field of c.fields) keys(field, ["name", "label", "kind", "max_bytes", "accept"]);
+  for (const choice of setup.auth)
+    assert.deepEqual(choice.fields, c.fields, "Credential fields differ from setup");
+  for (const header of c.headers ?? []) keys(header, ["name", "field", "prefix"]);
+  if (c.exchange) keys(c.exchange, ["origin", "route", "token_field"]);
+  for (const op of Object.values(access.operations))
+    keys(op, [
+      "access",
+      "method",
+      "origin",
+      "route",
+      "body",
+      "graphql",
+      "query",
+      "max_bytes",
+      "timeout_ms",
+    ]);
+  return JSON.parse(accessManifest([access]));
+}

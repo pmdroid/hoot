@@ -28,6 +28,8 @@ use crate::{
     tools::{Action, INVOCATION_VERSION, Invocation},
 };
 
+pub mod archive;
+
 pub(crate) const BUNDLED: &str = include_str!(concat!(env!("OUT_DIR"), "/tools.json"));
 const VERSION: u64 = 2;
 const MAX_DESCRIPTION: usize = 1200;
@@ -519,13 +521,12 @@ fn proposal(step: Value) -> Option<Value> {
         .then(|| json!({"summary": summary, "data": propose["data"]}))
 }
 
-fn declare(
+fn validate_tool(
     provider: &str,
-    revision: &str,
-    t: RawTool,
+    t: &RawTool,
     names: &mut HashSet<String>,
-) -> Result<Declared> {
-    let name = t.name;
+) -> Result<schema::Object> {
+    let name = t.name.clone();
     ensure!(
         tool_name(&name) && name == format!("{provider}_{}", t.local_name),
         "tool name {name}"
@@ -552,11 +553,23 @@ fn declare(
     ensure!(prose(&t.description, MAX_DESCRIPTION), "{name} description");
     let schema =
         schema::Object::compile(&t.parameters).with_context(|| format!("{name} schema"))?;
-    let example = t.example.to_string();
+
     ensure!(
         t.example.is_object() && schema.check(&t.example),
         "{name} example does not match its schema"
     );
+    Ok(schema)
+}
+
+fn declare(
+    provider: &str,
+    revision: &str,
+    t: RawTool,
+    names: &mut HashSet<String>,
+) -> Result<Declared> {
+    let schema = validate_tool(provider, &t, names)?;
+    let name = t.name;
+    let example = t.example.to_string();
     let mut capabilities = t.capabilities;
     capabilities.sort();
     let declared = match t.access.as_str() {

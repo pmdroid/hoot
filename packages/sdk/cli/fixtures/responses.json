@@ -1,0 +1,4 @@
+[
+ {"operation":"items","args":{},"response":{"items":[{},{}]},"expected":{"count":2}},
+ {"operation":"alerts","args":{},"response":{"alerts":[]},"expected":{"count":0}}
+]

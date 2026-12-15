@@ -5,6 +5,7 @@
 Draft release notes. Not yet published. Follow [RELEASING.md](RELEASING.md) to choose the version, then publish.
 
 ### Added
+- Bun CLI for scaffolding, testing and building versioned portable HTTP plugin archives.
 
 - `@pmdroid/hoot/setup`: describe a plugin's whole Apps entry in TypeScript, so new plugins need no dashboard code. It covers the card text, setup guide, auth choices, ordered settings sections, text, number, secret, file, boolean and select fields, searchable dynamic dropdowns that depend on other fields, the host's Slack channel picker, visibility conditions, safe defaults and connect, test, rotate and disconnect actions.
 - `setupManifest()` emits a deterministic, versioned (`version: 1`) JSON manifest. `defineSetup()` rejects duplicate ids, unknown references, dependency cycles, unsupported properties, markup, URLs and unsafe defaults, including any default on a secret or file.

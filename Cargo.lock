@@ -869,6 +869,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "rig",
+ "ring",
  "rquickjs",
  "rsa",
  "serde",
