@@ -40,6 +40,7 @@ async fn setup(db: PgPool) -> (App, Source) {
     let source = Source {
         scope: scope("C1", 1),
         run: Uuid::new_v4(),
+        actor: None,
         grants: vec![w.grant("linear", Access::Read).unwrap().clone()],
         team_id: "T1".into(),
         app_id: "A1".into(),

@@ -13,6 +13,11 @@ use crate::{
     queue, settings, telemetry,
 };
 
+mod learning;
+#[cfg(test)]
+pub(crate) use learning::learn_one;
+pub use learning::run_learning;
+
 /// Only the maintenance worker can construct the capability for note writes.
 pub(crate) struct NoteMaintenance(());
 #[cfg(test)]
@@ -321,12 +326,14 @@ const NO_DATA: &str =
 const NO_MODEL: &str =
     "The selected OpenRouter model couldn't answer. Ask an admin to test it in Apps.";
 
-async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Result<String> {
+async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Result<Read> {
     if let Some(reply) = crate::actions::handle(app, job).await? {
-        return Ok(reply);
+        return Ok(Read::notice(reply));
     }
     if job.text.len() > 6000 {
-        return Ok("Please shorten the question and try again.".into());
+        return Ok(Read::notice(
+            "Please shorten the question and try again.".into(),
+        ));
     }
     let mut history = queue::history(app, job).await?;
     trim_history(&mut history);
@@ -375,31 +382,35 @@ async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Re
         },
     )
     .await;
-    let failed = |reason, text| Ok(failure_reply(job, reason, text));
+    let failed = |reason, text| Ok(Read::notice(failure_reply(job, reason, text)));
     match result {
         Ok(answer) => {
             let notes = answer.notes;
             if notes.render_failed {
-                return Ok(crate::visuals::fallback(
+                return Ok(Read::notice(crate::visuals::fallback(
                     notes.html.as_deref().unwrap_or_default(),
                     &answer.text,
                     crate::visuals::RENDER_FAILED,
-                ));
+                )));
             }
             if let Some(question) = notes.clarification {
-                return Ok(question);
+                return Ok(Read::notice(question));
             }
             if let Some((action, target)) = notes.draft {
-                return crate::actions::stage(app, job, action, target).await;
+                return crate::actions::stage(app, job, action, target)
+                    .await
+                    .map(Read::notice);
             }
             if let Some(visual) = notes.visual {
-                return crate::visuals::save(app, job, visual, &answer.text).await;
+                return crate::visuals::save(app, job, visual, &answer.text)
+                    .await
+                    .map(Read::notice);
             }
             // Generated markup never reaches Slack, even if the model pasted it.
             if (notes.html.is_some() || crate::visuals::requested(&job.text))
                 && crate::artifacts::has_markup(&answer.text)
             {
-                return Ok(crate::visuals::NO_MARKUP.into());
+                return Ok(Read::notice(crate::visuals::NO_MARKUP.into()));
             }
             let mut text = response(&answer.text, &notes.links, &source(job))?;
             if notes.setup {
@@ -408,7 +419,10 @@ async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Re
                     app.config.public_url
                 ));
             }
-            Ok(text)
+            Ok(Read::Answer {
+                text,
+                eligible: !notes.setup,
+            })
         }
         Err(Failure::Missing(provider)) => failed(
             "connection_missing",
@@ -431,8 +445,17 @@ async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Re
 }
 
 enum Read {
-    Answer(String),
+    Answer { text: String, eligible: bool },
     Silent(&'static str),
+}
+
+impl Read {
+    fn notice(text: String) -> Self {
+        Self::Answer {
+            text,
+            eligible: false,
+        }
+    }
 }
 
 // Keep the status inside the read lease. A detached update could arrive
@@ -540,14 +563,14 @@ async fn read_turn(app: &App, job: &Job) -> Result<Read> {
         }
     };
     let (_, answer) = tokio::join!(acknowledge, investigate_with_status(app, job, deadline));
-    answer.map(Read::Answer)
+    answer
 }
 
 async fn investigate_with_status(
     app: &App,
     job: &Job,
     deadline: tokio::time::Instant,
-) -> Result<String> {
+) -> Result<Read> {
     let work = tokio::time::timeout_at(deadline, investigate(app, job, deadline));
     tokio::pin!(work);
     if job.watch_parent.is_some() {
@@ -626,8 +649,11 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 return Ok(());
             };
             match read {
-                Ok(Read::Answer(answer)) => {
-                    queue::complete(app, job, &answer).await?;
+                Ok(Read::Answer {
+                    text: answer,
+                    eligible,
+                }) => {
+                    queue::complete_turn(app, job, &answer, eligible).await?;
                     tracing::info!(
                         event = "run.read",
                         outcome = "answered",

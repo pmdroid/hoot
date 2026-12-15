@@ -55,6 +55,8 @@ pub(crate) struct Audience<'a> {
 pub(crate) struct Source {
     pub scope: Scope,
     pub run: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
     pub grants: Vec<Grant>,
     pub team_id: String,
     pub app_id: String,

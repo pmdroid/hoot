@@ -474,9 +474,14 @@ impl Providers for FakeProviders {
             json!({"finish_reason":"stop","message":{"role":"assistant",
                 "content":format!("42 timeouts. Earlier answers: {prior}")}})
         };
+        let cost = if request["response_format"]["type"] == "json_object" {
+            0.00004
+        } else {
+            0.001
+        };
         Ok(
             json!({"choices":[choice],"model":request["model"],"id":"simulated",
-            "usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"cost":0.001}}),
+            "usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"cost":cost}}),
         )
     }
 }
