@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "plugins": {
+    "github": {
+      "oauth": {
+        "github_oauth": {
+          "authorization_url": "https://github.com/login/oauth/authorize",
+          "token_url": "https://github.com/login/oauth/access_token"
+        }
+      }
+    },
+    "linear": {
+      "oauth": {
+        "linear": {
+          "authorization_url": "https://linear.app/oauth/authorize",
+          "token_url": "https://api.linear.app/oauth/token"
+        }
+      }
+    }
+  }
+}

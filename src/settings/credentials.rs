@@ -45,38 +45,36 @@ static FORMS: LazyLock<Vec<Form>> = LazyLock::new(|| {
         .expect("invalid bundled credential declarations")
 });
 
+// The one reviewed OAuth form for a provider whose destinations the
+// independent approval policy pins. A plugin metadata edit must never
+// redirect a client secret off-provider.
+fn oauth_form(provider: &str) -> anyhow::Result<&'static Form> {
+    let approved = crate::broker::approvals()
+        .get(provider)
+        .context("unknown OAuth provider")?;
+    let mut forms = FORMS
+        .iter()
+        .filter(|f| f.provider == provider && f.auth.kind == "oauth2");
+    let form = forms.next().context("missing OAuth configuration")?;
+    ensure!(forms.next().is_none(), "ambiguous OAuth configuration");
+    let endpoints = approved
+        .oauth
+        .get(&form.id)
+        .context("unapproved OAuth destination")?;
+    ensure!(
+        form.auth.authorization_url == endpoints.authorization_url
+            && form.auth.token_url == endpoints.token_url,
+        "unapproved OAuth destination"
+    );
+    Ok(form)
+}
+
 fn oauth_id(provider: &str) -> anyhow::Result<&'static str> {
-    match provider {
-        "linear" => Ok("linear"),
-        "github" => Ok("github_oauth"),
-        _ => Err(anyhow!("unknown OAuth provider")),
-    }
+    Ok(&oauth_form(provider)?.id)
 }
 
 pub(crate) fn oauth(provider: &str) -> anyhow::Result<&'static Auth> {
-    let id = oauth_id(provider)?;
-    let auth = &FORMS
-        .iter()
-        .find(|f| f.id == id && f.provider == provider && f.auth.kind == "oauth2")
-        .context("missing OAuth configuration")?
-        .auth;
-    // A plugin metadata edit must never redirect a client secret off-provider.
-    let trusted = match provider {
-        "linear" => (
-            "https://linear.app/oauth/authorize",
-            "https://api.linear.app/oauth/token",
-        ),
-        "github" => (
-            "https://github.com/login/oauth/authorize",
-            "https://github.com/login/oauth/access_token",
-        ),
-        _ => return Err(anyhow!("unknown OAuth provider")),
-    };
-    ensure!(
-        (auth.authorization_url.as_str(), auth.token_url.as_str()) == trusted,
-        "unapproved OAuth destination"
-    );
-    Ok(auth)
+    Ok(&oauth_form(provider)?.auth)
 }
 
 fn env_client<'a>(app: &'a App, provider: &str) -> Option<&'a (String, String)> {

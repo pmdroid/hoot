@@ -97,6 +97,21 @@ fn main() {
         assert!(setup.success(), "Apps setup manifest build failed");
     }
 
+    // Network and credential declarations. access-build.ts loads every
+    // `plugins/<id>/access.ts`; the host admits only approved declarations.
+    for (file, args) in [
+        ("access.json", None),
+        ("access-fixtures.json", Some("--fixtures")),
+    ] {
+        let status = Command::new("bun")
+            .arg("packages/sdk/access-build.ts")
+            .arg(output.join(file))
+            .args(args)
+            .status()
+            .expect("Building the access manifest requires Bun 1.3");
+        assert!(status.success(), "Access manifest build failed");
+    }
+
     // `$OUT_DIR/bundles.rs` registers every bundle with the generic tool
     // dispatcher. Test-only SDK fixtures in `packages/sdk/fixtures/<dir>` are
     // bundled as `<dir>_fixture` and registered only in test builds.

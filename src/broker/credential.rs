@@ -1,0 +1,106 @@
+//! Host-side credential placement. Values come from the encrypted store and go
+//! only into request headers. Nothing here is returned to plugin code.
+use anyhow::{Context, Result, ensure};
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use serde_json::json;
+use zeroize::Zeroizing;
+
+use super::{
+    Broker,
+    manifest::{Access, Credential, Declaration},
+    store::Fields,
+};
+
+type Headers = Vec<(String, Zeroizing<String>)>;
+
+pub(super) fn text<'a>(fields: &'a Fields, name: &str) -> Result<&'a str> {
+    let value = std::str::from_utf8(fields.get(name).context("missing credential field")?)?;
+    ensure!(
+        !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid credential field"
+    );
+    Ok(value)
+}
+
+pub(super) async fn headers(
+    broker: &Broker,
+    declaration: &Declaration,
+    connection: &str,
+    access: Access,
+) -> Result<Headers> {
+    let plugin = declaration.plugin.as_str();
+    match &declaration.credential {
+        Credential::ApiKey { headers, .. } => {
+            let fields = broker
+                .store
+                .fields(plugin, connection)
+                .await?
+                .context("credential is not configured")?;
+            headers
+                .iter()
+                .map(|h| {
+                    let mut value = Zeroizing::new(h.prefix.clone());
+                    value.push_str(text(&fields, &h.field)?);
+                    Ok((h.name.clone(), value))
+                })
+                .collect()
+        }
+        Credential::Oauth2 { .. } => {
+            let header =
+                super::oauth::authorization(broker, declaration, connection, access).await?;
+            Ok(vec![("Authorization".into(), header)])
+        }
+        Credential::PrivateKey {
+            lifetime_seconds,
+            exchange,
+            ..
+        } => {
+            let fields = broker
+                .store
+                .fields(plugin, connection)
+                .await?
+                .context("credential is not configured")?;
+            let jwt = sign(&fields, *lifetime_seconds)?;
+            let Some(exchange) = exchange else {
+                return Ok(vec![("Authorization".into(), bearer(&jwt))]);
+            };
+            let url = super::fill(&exchange.origin, &exchange.route, |name| {
+                text(&fields, name).ok().map(str::to_owned)
+            })?;
+            ensure!(
+                declaration.origins.contains(&exchange.origin)
+                    && url.origin().ascii_serialization() == exchange.origin,
+                "unapproved destination"
+            );
+            let data = broker.token(url.as_str(), &[], Some(&bearer(&jwt))).await?;
+            let token = data[&exchange.token_field]
+                .as_str()
+                .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()))
+                .context("missing exchanged token")?;
+            Ok(vec![("Authorization".into(), bearer(token))])
+        }
+    }
+}
+
+fn bearer(token: &str) -> Zeroizing<String> {
+    let mut value = Zeroizing::new("Bearer ".to_owned());
+    value.push_str(token);
+    value
+}
+
+/// Sign a short-lived RS256 JWT with the stored private key.
+pub(super) fn sign(fields: &Fields, lifetime: i64) -> Result<Zeroizing<String>> {
+    let issuer = text(fields, "issuer")?;
+    ensure!(issuer.len() <= 256, "invalid issuer");
+    let pem = fields.get("private_key").context("missing private key")?;
+    ensure!(pem.len() <= 8192, "invalid private key");
+    let key = EncodingKey::from_rsa_pem(pem).map_err(|_| anyhow::anyhow!("invalid private key"))?;
+    let now = chrono::Utc::now().timestamp();
+    let token = jsonwebtoken::encode(
+        &Header::new(Algorithm::RS256),
+        &json!({"iss": issuer, "iat": now - 60, "exp": now + lifetime}),
+        &key,
+    )
+    .map_err(|_| anyhow::anyhow!("signing failed"))?;
+    Ok(Zeroizing::new(token))
+}

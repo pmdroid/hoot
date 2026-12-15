@@ -1,0 +1,297 @@
+//! Authorization-code OAuth for declared plugins. State is single-use and
+//! stored as a digest in PostgreSQL, so consent may start on one replica and
+//! finish on another. Tokens are bound to the workspace, plugin and connection
+//! by the encrypted store. Refresh is serialized under a row lock and rereads
+//! the grant, so concurrent replicas rotate a refresh token once.
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use url::Url;
+use zeroize::Zeroizing;
+
+use super::{
+    Broker, connection_id,
+    credential::text,
+    manifest::{Access, Credential, Declaration},
+    state_digest,
+    store::Pending,
+};
+
+const STATE_TTL: i64 = 600;
+/// Refresh when the access token has less than this many seconds left.
+const MARGIN: i64 = 120;
+
+/// Keep this stable: providers register it as the redirect URI.
+pub(crate) fn redirect_uri(public_url: &str, plugin: &str) -> String {
+    format!("{public_url}/auth/plugins/{plugin}/callback")
+}
+
+#[derive(Serialize, Deserialize)]
+struct Token {
+    access: String,
+    refresh: Option<String>,
+    expires: i64,
+    writes: bool,
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access.zeroize();
+        if let Some(r) = &mut self.refresh {
+            r.zeroize();
+        }
+    }
+}
+
+impl Token {
+    fn parse(data: &Value, writes: bool, previous: Option<&str>) -> Result<Self> {
+        let get = |name: &str| {
+            data[name]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty() && s.len() <= 4096 && s.bytes().all(|b| b.is_ascii_graphic())
+                })
+                .map(str::to_owned)
+        };
+        let expires = match data.get("expires_in") {
+            None | Some(Value::Null) => i64::MAX,
+            Some(ttl) => {
+                let ttl = ttl
+                    .as_i64()
+                    .filter(|n| *n > MARGIN)
+                    .context("invalid expiry")?;
+                Utc::now()
+                    .timestamp()
+                    .checked_add(ttl)
+                    .context("invalid expiry")?
+            }
+        };
+        Ok(Self {
+            access: get("access_token").context("missing access token")?,
+            // Providers that do not rotate refresh tokens omit a new one.
+            refresh: get("refresh_token").or_else(|| previous.map(str::to_owned)),
+            expires,
+            writes,
+        })
+    }
+    fn encode(&self) -> Result<Zeroizing<String>> {
+        Ok(Zeroizing::new(serde_json::to_string(self)?))
+    }
+    fn decode(raw: &str) -> Result<Self> {
+        serde_json::from_str(raw).context("invalid stored grant")
+    }
+    fn fresh(&self) -> bool {
+        self.expires > Utc::now().timestamp() + MARGIN
+    }
+    fn header(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!("Bearer {}", self.access))
+    }
+}
+
+struct Client<'a> {
+    authorization_url: &'a str,
+    token_url: &'a str,
+    scopes: &'a [String],
+    write_scopes: &'a [String],
+    pkce: bool,
+    separator: &'a str,
+}
+
+fn client(declaration: &Declaration) -> Result<Client<'_>> {
+    match &declaration.credential {
+        Credential::Oauth2 {
+            authorization_url,
+            token_url,
+            scopes,
+            write_scopes,
+            pkce,
+            separator,
+            ..
+        } => Ok(Client {
+            authorization_url,
+            token_url,
+            scopes,
+            write_scopes,
+            pkce: *pkce,
+            separator,
+        }),
+        _ => bail!("plugin does not use OAuth"),
+    }
+}
+
+async fn secrets(
+    broker: &Broker,
+    plugin: &str,
+    connection: &str,
+) -> Result<(String, Zeroizing<String>)> {
+    let fields = broker
+        .store
+        .fields(plugin, connection)
+        .await?
+        .context("configure the OAuth client first")?;
+    Ok((
+        text(&fields, "client_id")?.to_owned(),
+        Zeroizing::new(text(&fields, "client_secret")?.to_owned()),
+    ))
+}
+
+/// Begin consent for one plugin connection. Returns the provider URL.
+pub(crate) async fn start(
+    broker: &Broker,
+    plugin: &str,
+    connection: &str,
+    session: &str,
+    writes: bool,
+    public_url: &str,
+) -> Result<Url> {
+    ensure!(connection_id(connection), "invalid connection");
+    let declaration = broker.registry.get(plugin)?;
+    let spec = client(declaration)?;
+    let (client_id, _) = secrets(broker, plugin, connection).await?;
+    let mut url = super::manifest::endpoint(spec.authorization_url)?;
+    let state = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let mut verifier = None;
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("client_id", &client_id)
+            .append_pair("redirect_uri", &redirect_uri(public_url, plugin))
+            .append_pair("response_type", "code")
+            .append_pair("state", &state);
+        let mut scopes = spec.scopes.to_vec();
+        if writes {
+            ensure!(
+                !spec.write_scopes.is_empty(),
+                "plugin declares no write scope"
+            );
+            scopes.extend_from_slice(spec.write_scopes);
+        }
+        if !scopes.is_empty() {
+            query.append_pair("scope", &scopes.join(spec.separator));
+        }
+        if spec.pkce {
+            let v = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(v.as_bytes()));
+            query
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256");
+            verifier = Some(Zeroizing::new(v));
+        }
+    }
+    broker
+        .store
+        .put_state(
+            &state_digest(&state),
+            Pending {
+                plugin: plugin.into(),
+                connection: connection.into(),
+                session: session.into(),
+                writes,
+                verifier,
+                expires: Utc::now().timestamp() + STATE_TTL,
+            },
+        )
+        .await?;
+    Ok(url)
+}
+
+/// Finish consent at `/auth/plugins/{plugin}/callback`. The state must have
+/// been minted for this plugin and dashboard session and is consumed before
+/// the code is redeemed, so a replayed callback cannot change anything.
+pub(crate) async fn finish(
+    broker: &Broker,
+    plugin: &str,
+    session: &str,
+    state: &str,
+    code: &str,
+    public_url: &str,
+) -> Result<()> {
+    ensure!(!state.is_empty() && state.len() <= 128, "invalid state");
+    let pending = broker
+        .store
+        .take_state(
+            &state_digest(state),
+            plugin,
+            session,
+            Utc::now().timestamp(),
+        )
+        .await?
+        .context("invalid or expired state")?;
+    ensure!(!code.is_empty() && code.len() <= 4096, "invalid code");
+    let declaration = broker.registry.get(plugin)?;
+    let spec = client(declaration)?;
+    ensure!(spec.pkce == pending.verifier.is_some(), "invalid state");
+    let (client_id, secret) = secrets(broker, plugin, &pending.connection).await?;
+    let uri = redirect_uri(public_url, plugin);
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", uri.as_str()),
+        ("client_id", client_id.as_str()),
+        ("client_secret", secret.as_str()),
+    ];
+    if let Some(v) = &pending.verifier {
+        form.push(("code_verifier", v.as_str()));
+    }
+    let data = broker.token(spec.token_url, &form, None).await?;
+    let token = Token::parse(&data, pending.writes, None)?;
+    broker
+        .store
+        .save_grant(plugin, &pending.connection, &token.encode()?)
+        .await
+}
+
+/// The Authorization header for a request, refreshing near expiry.
+pub(super) async fn authorization(
+    broker: &Broker,
+    declaration: &Declaration,
+    connection: &str,
+    access: Access,
+) -> Result<Zeroizing<String>> {
+    let plugin = declaration.plugin.as_str();
+    let raw = broker
+        .store
+        .grant(plugin, connection)
+        .await?
+        .context("connection has no grant")?;
+    let token = Token::decode(&raw)?;
+    ensure!(
+        access == Access::Read || token.writes,
+        "connection was not granted write access"
+    );
+    if token.fresh() {
+        return Ok(token.header());
+    }
+    let spec = client(declaration)?;
+    // Load the client before locking. Never wait on another store call while
+    // holding the refresh lock.
+    let (client_id, secret) = secrets(broker, plugin, connection).await?;
+    let lock = broker.store.lock_grant(plugin, connection).await?;
+    let current = Token::decode(lock.current().context("connection has no grant")?)?;
+    if current.fresh() {
+        return Ok(current.header());
+    }
+    let refresh = current
+        .refresh
+        .as_deref()
+        .context("grant cannot be refreshed")?;
+    let data = broker
+        .token(
+            spec.token_url,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", &client_id),
+                ("client_secret", &secret),
+            ],
+            None,
+        )
+        .await?;
+    let next = Token::parse(&data, current.writes, Some(refresh))?;
+    lock.replace(&next.encode()?).await?;
+    Ok(next.header())
+}

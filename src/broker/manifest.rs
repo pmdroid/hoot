@@ -1,0 +1,403 @@
+//! Access manifest v1, built from `plugins/<id>/access.ts` by
+//! `packages/sdk/access-build.ts`. The host revalidates every field here and
+//! never trusts the SDK's own checks.
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use url::Url;
+
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const MAX_RESPONSE: usize = 1024 * 1024;
+pub(crate) const MAX_BODY: usize = 64 * 1024;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 30_000;
+const RESERVED: &[&str] = &[
+    "host",
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "connection",
+    "cookie",
+    "proxy-authorization",
+    "user-agent",
+    "accept-encoding",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Access {
+    Read,
+    Write,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest {
+    pub version: u32,
+    pub plugins: Vec<Declaration>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Declaration {
+    pub version: u32,
+    pub plugin: String,
+    pub origins: Vec<String>,
+    pub credential: Credential,
+    pub operations: BTreeMap<String, Operation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Operation {
+    pub access: Access,
+    pub method: String,
+    pub origin: String,
+    pub route: String,
+    pub body: bool,
+    pub graphql: Option<String>,
+    pub query: Vec<String>,
+    pub max_bytes: usize,
+    pub timeout_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Field {
+    pub name: String,
+    pub label: String,
+    pub kind: String,
+    pub max_bytes: usize,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub accept: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Header {
+    pub name: String,
+    pub field: String,
+    pub prefix: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Exchange {
+    pub origin: String,
+    pub route: String,
+    pub token_field: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Credential {
+    ApiKey {
+        fields: Vec<Field>,
+        headers: Vec<Header>,
+    },
+    Oauth2 {
+        fields: Vec<Field>,
+        authorization_url: String,
+        token_url: String,
+        scopes: Vec<String>,
+        write_scopes: Vec<String>,
+        pkce: bool,
+        separator: String,
+    },
+    PrivateKey {
+        fields: Vec<Field>,
+        algorithm: String,
+        lifetime_seconds: i64,
+        exchange: Option<Exchange>,
+    },
+}
+
+impl Credential {
+    pub fn fields(&self) -> &[Field] {
+        match self {
+            Self::ApiKey { fields, .. }
+            | Self::Oauth2 { fields, .. }
+            | Self::PrivateKey { fields, .. } => fields,
+        }
+    }
+}
+
+fn name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    s.len() <= 48
+        && bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn operation_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    s.len() <= 48
+        && bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A bare `https://host[:port]` origin.
+pub(crate) fn origin(raw: &str) -> Result<()> {
+    let url = Url::parse(raw).context("invalid origin")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.origin().ascii_serialization() == raw,
+        "origin must be https://host[:port]"
+    );
+    Ok(())
+}
+
+/// An absolute HTTPS endpoint without credentials, query or fragment.
+pub(crate) fn endpoint(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw).context("invalid endpoint")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.as_str() == raw,
+        "endpoint must be an absolute HTTPS URL"
+    );
+    Ok(url)
+}
+
+/// Placeholders of a route. Each must fill one whole path segment.
+pub(crate) fn placeholders(route: &str) -> Result<Vec<&str>> {
+    ensure!(
+        route.starts_with('/')
+            && route.len() <= 256
+            && !route.contains("//")
+            && route.bytes().all(|b| b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'_' | b'.' | b'~' | b'-' | b'{' | b'}')),
+        "invalid route"
+    );
+    let mut names = Vec::new();
+    for segment in route.split('/').skip(1) {
+        ensure!(segment != "." && segment != "..", "invalid route");
+        if segment.contains(['{', '}']) {
+            let inner = segment
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .filter(|s| name(s))
+                .context("placeholders must be whole segments")?;
+            ensure!(!names.contains(&inner), "duplicate placeholder");
+            names.push(inner);
+        }
+    }
+    Ok(names)
+}
+
+/// Whether a fixed GraphQL document holds exactly one query or mutation.
+pub(crate) fn graphql_access(document: &str) -> Result<Access> {
+    ensure!(
+        !document.trim().is_empty()
+            && document.len() <= 8192
+            && !document
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+        "invalid GraphQL document"
+    );
+    let words: Vec<&str> = document
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| matches!(*w, "query" | "mutation" | "subscription"))
+        .collect();
+    ensure!(
+        words.len() == 1,
+        "GraphQL document must hold one query or mutation"
+    );
+    let text = document.trim_start();
+    match words[0] {
+        "query" if text.starts_with("query") => Ok(Access::Read),
+        "mutation" if text.starts_with("mutation") => Ok(Access::Write),
+        _ => anyhow::bail!("GraphQL document must start with query or mutation"),
+    }
+}
+
+fn header_value_safe(prefix: &str) -> bool {
+    matches!(prefix, "" | "Bearer " | "Token " | "Basic ")
+}
+
+impl Field {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            name(&self.name)
+                && !self.label.trim().is_empty()
+                && self.label.len() <= 80
+                && (1..=8192).contains(&self.max_bytes)
+                && matches!(self.kind.as_str(), "text" | "secret" | "file"),
+            "invalid credential field"
+        );
+        Ok(())
+    }
+}
+
+impl Operation {
+    fn check(&self, origins: &[String]) -> Result<()> {
+        origin(&self.origin)?;
+        ensure!(
+            origins.contains(&self.origin),
+            "operation origin is not declared"
+        );
+        placeholders(&self.route)?;
+        ensure!(
+            (1..=MAX_RESPONSE).contains(&self.max_bytes)
+                && (100..=MAX_TIMEOUT_MS).contains(&self.timeout_ms),
+            "invalid operation limits"
+        );
+        ensure!(
+            self.query.iter().all(|q| name(q)),
+            "invalid query parameter"
+        );
+        match self.method.as_str() {
+            "GET" | "DELETE" => ensure!(!self.body, "body not allowed"),
+            "POST" | "PUT" | "PATCH" => ensure!(self.body, "body expected"),
+            _ => anyhow::bail!("unsupported method"),
+        }
+        // Only GET is implicitly a read. Any other method must say so, and a
+        // DELETE, PUT or PATCH is always a write.
+        match self.method.as_str() {
+            "GET" => ensure!(self.access == Access::Read, "GET must be a read"),
+            "POST" => {}
+            _ => ensure!(self.access == Access::Write, "method must be a write"),
+        }
+        if let Some(document) = &self.graphql {
+            ensure!(
+                self.method == "POST" && self.query.is_empty(),
+                "GraphQL operations POST variables only"
+            );
+            ensure!(
+                graphql_access(document)? == self.access,
+                "GraphQL access does not match its document"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Declaration {
+    /// Structural validation independent of any approval.
+    pub fn check(&self) -> Result<()> {
+        ensure!(self.version == VERSION, "unsupported access manifest");
+        ensure!(name(&self.plugin), "invalid plugin id");
+        ensure!(!self.origins.is_empty(), "no origins");
+        for (i, o) in self.origins.iter().enumerate() {
+            origin(o)?;
+            ensure!(!self.origins[..i].contains(o), "duplicate origin");
+        }
+        ensure!(!self.operations.is_empty(), "no operations");
+        for (name, op) in &self.operations {
+            ensure!(operation_name(name), "invalid operation name");
+            op.check(&self.origins)?;
+        }
+        let fields = self.credential.fields();
+        ensure!(!fields.is_empty(), "no credential fields");
+        for (i, f) in fields.iter().enumerate() {
+            f.check()?;
+            ensure!(
+                !fields[..i].iter().any(|g| g.name == f.name),
+                "duplicate field"
+            );
+        }
+        let text_field = |n: &str| fields.iter().any(|f| f.name == n && f.kind != "file");
+        match &self.credential {
+            Credential::ApiKey { headers, .. } => {
+                ensure!((1..=4).contains(&headers.len()), "invalid headers");
+                for (i, h) in headers.iter().enumerate() {
+                    let lower = h.name.to_ascii_lowercase();
+                    ensure!(
+                        !h.name.is_empty()
+                            && h.name.len() <= 64
+                            && h.name
+                                .bytes()
+                                .next()
+                                .is_some_and(|b| b.is_ascii_alphabetic())
+                            && h.name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            && !RESERVED.contains(&lower.as_str())
+                            && header_value_safe(&h.prefix)
+                            && text_field(&h.field)
+                            && !headers[..i]
+                                .iter()
+                                .any(|g| g.name.eq_ignore_ascii_case(&h.name)),
+                        "invalid credential header"
+                    );
+                }
+            }
+            Credential::Oauth2 {
+                fields,
+                authorization_url,
+                token_url,
+                scopes,
+                write_scopes,
+                separator,
+                ..
+            } => {
+                endpoint(authorization_url)?;
+                endpoint(token_url)?;
+                let names: Vec<_> = fields.iter().map(|f| f.name.as_str()).collect();
+                ensure!(
+                    names == ["client_id", "client_secret"],
+                    "OAuth fields are host-defined"
+                );
+                ensure!(matches!(separator.as_str(), " " | ","), "invalid separator");
+                let all: Vec<_> = scopes.iter().chain(write_scopes).collect();
+                for (i, s) in all.iter().enumerate() {
+                    ensure!(
+                        !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b'"' | b'\\'))
+                            && !all[..i].contains(s),
+                        "invalid scope"
+                    );
+                }
+            }
+            Credential::PrivateKey {
+                fields,
+                algorithm,
+                lifetime_seconds,
+                exchange,
+            } => {
+                ensure!(algorithm == "RS256", "unsupported signature algorithm");
+                ensure!(
+                    (60..=600).contains(lifetime_seconds),
+                    "invalid signature lifetime"
+                );
+                ensure!(
+                    fields
+                        .iter()
+                        .any(|f| f.name == "issuer" && f.kind == "text")
+                        && fields
+                            .iter()
+                            .any(|f| f.name == "private_key" && f.kind == "file"),
+                    "private key credentials need issuer and private_key"
+                );
+                if let Some(x) = exchange {
+                    origin(&x.origin)?;
+                    ensure!(
+                        self.origins.contains(&x.origin),
+                        "exchange origin is not declared"
+                    );
+                    for p in placeholders(&x.route)? {
+                        ensure!(
+                            fields.iter().any(|f| f.name == p && f.kind == "text"),
+                            "exchange placeholder must name a text field"
+                        );
+                    }
+                    ensure!(name(&x.token_field), "invalid token field");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn parse(raw: &str) -> Result<Manifest> {
+    let manifest: Manifest = serde_json::from_str(raw).context("invalid access manifest")?;
+    ensure!(manifest.version == VERSION, "unsupported access manifest");
+    Ok(manifest)
+}

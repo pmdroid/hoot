@@ -8,6 +8,7 @@ mod actions;
 mod agent;
 mod artifacts;
 pub mod auth;
+pub(crate) mod broker;
 pub mod config;
 mod plugins;
 pub mod policy;
