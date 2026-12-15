@@ -31,7 +31,10 @@ async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, F
     let run = crate::agent::execute(
         input,
         Some(scope),
-        Some(workspace()),
+        Some((
+            workspace(),
+            prepared(&bundled(), &workspace(), &["linear/linear"]).await,
+        )),
         move |_| {
             let mut seen = seen.lock().unwrap();
             let reply = replies[(*seen).min(replies.len() - 1)].clone();

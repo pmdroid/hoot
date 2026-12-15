@@ -221,8 +221,15 @@ async fn access_revoked_after_the_offer_is_terminal_on_any_instance() {
 #[tokio::test]
 async fn the_model_receives_manifest_tools_and_github_notes_once() {
     let question = "What changed in PR 42 and which checks failed?";
-    let (requests, result) =
-        exchange_in(connected(), question, bundled(), true, vec![text()]).await;
+    let (requests, result) = exchange_in(
+        &["github/github"],
+        connected(),
+        question,
+        bundled(),
+        true,
+        vec![text()],
+    )
+    .await;
     assert_eq!(result.unwrap().text, "Done.");
     let names = offered(&requests[0]);
     let unique: BTreeSet<_> = names.iter().map(String::as_str).collect();
@@ -269,6 +276,7 @@ async fn a_github_batch_is_validated_before_any_dispatch() {
         ("github_list_checks", json!({"repo":"hoot","number":42})),
     ]);
     let (requests, result) = exchange_in(
+        &["github/github"],
         connected(),
         question,
         bundled(),
@@ -281,7 +289,15 @@ async fn a_github_batch_is_validated_before_any_dispatch() {
     assert!(requests[1].to_string().contains("invalid_arguments"));
 
     let renamed = batch(&[("github_checks", json!({"repo":"hoot","git_ref":"main"}))]);
-    let (_, result) = exchange_in(connected(), question, bundled(), true, vec![renamed]).await;
+    let (_, result) = exchange_in(
+        &["github/github"],
+        connected(),
+        question,
+        bundled(),
+        true,
+        vec![renamed],
+    )
+    .await;
     assert_eq!(
         result.err(),
         Some(Failure::Stopped(crate::agent::Gap::Arguments))
@@ -292,14 +308,22 @@ async fn a_github_batch_is_validated_before_any_dispatch() {
         "github_get_pull_request",
         json!({"repo":"hoot","number":42}),
     )]);
-    let (requests, result) =
-        exchange_in(connected(), question, bundled(), true, vec![valid, text()]).await;
+    let (requests, result) = exchange_in(
+        &["github/github"],
+        connected(),
+        question,
+        bundled(),
+        true,
+        vec![valid, text()],
+    )
+    .await;
     assert_eq!(requests.len(), 1);
     assert_eq!(result.err(), Some(Failure::Revoked));
 
     // A disconnected channel is offered no GitHub tool to call.
     let call = batch(&[("github_list_repositories", json!({}))]);
-    let (requests, result) = exchange_in(workspace(), question, bundled(), true, vec![call]).await;
+    let (requests, result) =
+        exchange_in(&[], workspace(), question, bundled(), true, vec![call]).await;
     assert!(
         !offered(&requests[0])
             .iter()

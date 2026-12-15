@@ -486,7 +486,7 @@ impl Providers for FakeProviders {
         }
         self.prompts.lock().unwrap().push(request.clone());
         let messages = request["messages"].as_array().unwrap();
-        let content = messages.last().unwrap()["content"]
+        let content = messages.iter().rev().find(|m| m["role"] == "user").unwrap()["content"]
             .as_str()
             .unwrap_or_default();
         let envelope = serde_json::from_str::<Value>(content).unwrap_or_default();
@@ -496,10 +496,13 @@ impl Providers for FakeProviders {
                 || messages.iter().filter(|m| m["role"] == "user").count() - 1,
                 |replies| replies.iter().filter(|m| m["author"] == "Hoot").count(),
             );
-        let choice = if let Some(choice) = self.choices.lock().unwrap().pop_front() {
+        let mut choices = self.choices.lock().unwrap();
+        let scripted = !choices.is_empty();
+        let choice = if let Some(choice) = choices.pop_front() {
             choice
         } else if request.get("tools").is_some()
-            && messages.last().unwrap()["role"] == "user"
+            && (messages.last().unwrap()["role"] == "user"
+                || messages.last().unwrap()["tool_call_id"] == "default-discovery")
             && prior == 0
         {
             let (name, args) = match envelope["current"].as_str().unwrap_or(content) {
@@ -514,6 +517,39 @@ impl Providers for FakeProviders {
             json!({"finish_reason":"stop","message":{"role":"assistant",
                 "content":format!("42 timeouts. Earlier answers: {prior}")}})
         };
+        // Scripted investigations request any missing provider schemas in
+        // one batch before attempting the operation. Record every round.
+        let offered = |name: &str| {
+            request["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == name))
+        };
+        if offered("discover_tools") {
+            let missing: std::collections::BTreeSet<_> = choice["message"]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["function"]["name"].as_str())
+                .filter(|n| !offered(n) && !n.starts_with("memory_"))
+                .collect();
+            if !missing.is_empty()
+                && !messages
+                    .iter()
+                    .any(|m| m["tool_call_id"] == "default-discovery")
+            {
+                let calls: Vec<_> = missing.iter().map(|name| {
+                    let id = if scripted { format!("discover-{name}") } else { "default-discovery".to_string() };
+                    json!({"id":id,"type":"function","function":{"name":"discover_tools","arguments":json!({"query":name}).to_string()}})
+                }).collect();
+                if scripted {
+                    choices.push_front(choice);
+                }
+                return Ok(
+                    json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":calls}}],"model":request["model"],"id":"simulated",
+                    "usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"cost":0.001}}),
+                );
+            }
+        }
         let cost = if request["response_format"]["type"] == "json_object" {
             0.00004
         } else {
