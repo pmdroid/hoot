@@ -300,7 +300,7 @@ pub(crate) async fn save(app: &App, job: &Job, visual: Visual, model_text: &str)
     .await?;
     ensure!(inserted.rows_affected() == 1, "read lease lost");
     tx.commit().await?;
-    tracing::info!(run=%job.id, version, png_bytes = visual.png.len(), "visual rendered");
+    tracing::info!(event = "visual.render", outcome = "rendered", run_id = %job.id, version, "visual rendered");
     Ok(caption)
 }
 
@@ -370,7 +370,7 @@ pub(crate) async fn deliver(app: &App, job: &Job, v: Stored) -> Result<()> {
         Ok(file) => file,
         Err(FileError::Retry) => return queue::retry(app, job).await,
         Err(e) => {
-            tracing::warn!(run=%job.id, reason=%e, "visual upload unavailable");
+            tracing::warn!(event = "visual.upload", outcome = "failed", run_id = %job.id, reason = e.reason(), "visual upload unavailable");
             let text = if e == FileError::MissingScope {
                 UPLOAD_SCOPE
             } else {
@@ -402,7 +402,7 @@ pub(crate) async fn deliver(app: &App, job: &Job, v: Stored) -> Result<()> {
         version: v.version,
     };
     let delivery = app.slack.post_visual(job, &post).await;
-    tracing::info!(run=%job.id, version=v.version, sent=matches!(delivery, Delivery::Sent(_)), "visual post");
+    tracing::info!(event = "visual.post", outcome = if matches!(delivery, Delivery::Sent(_)) { "sent" } else { "pending" }, run_id = %job.id, version = v.version, "visual post");
     worker::settle(app, job, delivery).await
 }
 
@@ -662,7 +662,7 @@ pub(crate) async fn prepare(app: &App, job: &Job) -> Result<Option<Prepared>> {
                 .await
             {
                 Ok(()) => {
-                    tracing::info!(run=%job.id, version, "visual source sent privately");
+                    tracing::info!(event = "visual.download", outcome = "sent", run_id = %job.id, version, "visual source sent privately");
                     return Ok(Some(Prepared::Done));
                 }
                 Err(FileError::MissingScope) => DOWNLOAD_SCOPE,

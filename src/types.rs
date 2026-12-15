@@ -87,6 +87,16 @@ pub enum FileError {
     Retry,
     Failed,
 }
+impl FileError {
+    /// A stable log reason. Never a Slack response body.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::MissingScope => "missing_scope",
+            Self::Retry => "retry",
+            Self::Failed => "upload_failed",
+        }
+    }
+}
 impl std::fmt::Display for FileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
