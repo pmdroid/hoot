@@ -1,0 +1,116 @@
+import { expect, test } from "bun:test";
+import { toolManifest, z } from "../../packages/sdk/tools";
+import plugin from "./index";
+import datadog from "./tools";
+
+const manifest = () => JSON.parse(toolManifest([datadog])).providers[0];
+const byName = () => new Map<string, any>(manifest().tools.map((t: any) => [t.name, t]));
+const schema = (name: string) => z.fromJSONSchema(byName().get(name).parameters);
+
+test("the five public Datadog tools bind to the reviewed planner operations", () => {
+  expect(manifest().tools.map((t: any) => [t.name, t.operation, t.access, t.capabilities])).toEqual(
+    [
+      ["datadog_list_monitors", "monitors", "read", ["datadog"]],
+      ["datadog_monitors", "alerts", "read", ["datadog"]],
+      ["datadog_query_metrics", "metrics", "read", ["datadog"]],
+      ["datadog_search_logs", "logs", "read", ["datadog"]],
+      ["datadog_traces", "traces", "read", ["datadog"]],
+    ],
+  );
+  expect([...plugin.operations!].sort()).toEqual([
+    "alerts",
+    "logs",
+    "metrics",
+    "monitors",
+    "traces",
+  ]);
+  expect(manifest().legacy).toEqual([]);
+});
+
+test("each example plans one read for its bound operation", () => {
+  for (const t of manifest().tools) {
+    const step: any = plugin.run({ operation: t.operation, args: t.example, results: [] });
+    expect(step.read.operation, t.name).toBe(t.operation);
+  }
+});
+
+test("active alerts and monitor search stay distinct", () => {
+  const tools = byName();
+  const alerts = tools.get("datadog_monitors");
+  const search = tools.get("datadog_list_monitors");
+  expect(alerts.parameters.properties).toEqual({});
+  expect(alerts.example).toEqual({});
+  expect(alerts.description).toMatch(/alerting now/);
+  expect(alerts.description).toContain("datadog_list_monitors");
+  expect(search.description).toMatch(/any state/);
+  expect(search.description).toContain("datadog_monitors");
+  // The alert lookup ignores any query and always asks for alerting monitors.
+  expect(plugin.run({ operation: "alerts", args: {}, results: [] })).toEqual({
+    read: { operation: "alerts", options: { query: "status:alert", limit: 10 } },
+  });
+  expect(plugin.run({ operation: "monitors", args: {}, results: [] })).toEqual({
+    read: { operation: "monitors", options: { query: "", limit: 10 } },
+  });
+  expect(schema("datadog_monitors").safeParse({ query: "checkout" }).success).toBe(false);
+  expect(schema("datadog_list_monitors").safeParse({}).success).toBe(true);
+});
+
+test("no Datadog tool needs a configured monitor ID", () => {
+  for (const t of manifest().tools) {
+    const fields = Object.keys(t.parameters.properties);
+    expect(
+      fields.some((f) => /monitor|_id$|^id$/.test(f)),
+      t.name,
+    ).toBe(false);
+    expect(t.parameters.required ?? [], t.name).not.toContain("monitor_id");
+  }
+});
+
+test("descriptions and instructions explain units, filters, trace IDs and aggregation", () => {
+  const tools = byName();
+  const p = manifest();
+  expect(p.instructions).toMatch(/minutes ending now, 1 to 1440/);
+  expect(p.instructions).toMatch(/service and environment as separate tags/);
+  expect(p.instructions).toMatch(/hex trace ID belongs in datadog_traces/);
+  expect(p.instructions).toMatch(/aggregation combines every matching series/);
+  expect(p.instructions).toMatch(/datadog_monitors/);
+  expect(p.instructions).not.toMatch(/datadoghq|key|secret/i);
+
+  const traces = tools.get("datadog_traces");
+  expect(traces.description).toMatch(/hexadecimal APM trace ID/);
+  expect(tools.get("datadog_search_logs").description).toMatch(/datadog_traces/);
+  for (const name of ["datadog_search_logs", "datadog_traces", "datadog_query_metrics"]) {
+    const props = tools.get(name).parameters.properties;
+    expect(props.minutes.description, name).toMatch(/minutes/);
+    expect(props.service.description, name).toMatch(/service tag/);
+    expect(props.environment.description, name).toMatch(/environment tag/);
+    expect(tools.get(name).parameters.required, name).not.toContain("service");
+  }
+  const metrics = tools.get("datadog_query_metrics").parameters.properties;
+  expect(metrics.aggregation.enum).toEqual(["avg", "sum", "min", "max"]);
+  expect(metrics.aggregation.description).toMatch(/combines all matching series/);
+});
+
+test("typed schemas reject calls the host would reject", () => {
+  const valid: [string, unknown][] = [
+    ["datadog_monitors", {}],
+    ["datadog_list_monitors", { query: "checkout latency" }],
+    ["datadog_search_logs", { query: "", minutes: 1440, environment: "prod" }],
+    ["datadog_traces", { query: "4bf92f3577b34da6a3ce929d0e0e4736", minutes: 15 }],
+    ["datadog_query_metrics", { metric: "a.b_c", aggregation: "sum", minutes: 1, service: "api" }],
+  ];
+  const invalid: [string, unknown][] = [
+    ["datadog_monitors", { monitor_id: 1 }],
+    ["datadog_list_monitors", { query: "status:alert" }],
+    ["datadog_search_logs", { query: "x", minutes: 1.5 }],
+    ["datadog_search_logs", { query: "x", minutes: 30, service: "api prod" }],
+    ["datadog_traces", { query: "x", minutes: 2000 }],
+    ["datadog_traces", { minutes: 30 }],
+    ["datadog_query_metrics", { metric: "avg:a{*}", aggregation: "avg", minutes: 5 }],
+    ["datadog_query_metrics", { metric: "a", aggregation: "p95", minutes: 5 }],
+  ];
+  for (const [name, args] of valid)
+    expect(schema(name).safeParse(args).success, `${name} ${JSON.stringify(args)}`).toBe(true);
+  for (const [name, args] of invalid)
+    expect(schema(name).safeParse(args).success, `${name} ${JSON.stringify(args)}`).toBe(false);
+});

@@ -494,3 +494,59 @@ fn summaries_must_match_host_scope_and_limits() {
         .is_err()
     );
 }
+
+// Two app instances, each with its own client and plugin runtime, serve the
+// same Datadog site. The SDK tool examples and the alert default must give
+// the same requests and the same sanitized summaries on either one.
+#[tokio::test]
+async fn two_instances_produce_equivalent_sanitized_projections() -> Result<()> {
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let (client, mock, server) = serve().await?;
+        mock.respond("/api/v1/monitor/search", 200, fixture(MONITORS));
+        mock.respond("/api/v1/query", 200, fixture(METRICS));
+        mock.respond("/api/v2/logs/events/search", 200, fixture(LOGS));
+        mock.respond("/api/v2/spans/events/search", 200, fixture(SPANS));
+        let mut out = Vec::new();
+        let alerts = read(&client, KEY, "datadoghq.eu").await?;
+        private(&alerts);
+        out.push((alerts.link, alerts.data, mock.last().query.clone()));
+        for action in [
+            Action::Monitors(MonitorSearch {
+                query: Some("checkout".into()),
+            }),
+            Action::Logs(telemetry("timeout", Some("checkout"), Some("prod"))),
+            Action::Traces(telemetry(
+                "5f2b9c0e1a3d4b6c",
+                Some("checkout"),
+                Some("prod"),
+            )),
+            Action::Metrics(Metric {
+                service: Some("checkout".into()),
+                environment: Some("prod".into()),
+                minutes: 30,
+                metric: "system.cpu.user".into(),
+                aggregation: "avg".into(),
+            }),
+        ] {
+            let mut summary = query(&client, KEY, "datadoghq.eu", &action).await?;
+            private(&summary);
+            // Only the clock may differ between instances.
+            summary.data.as_object_mut().unwrap().remove("as_of_unix");
+            let seen = mock.last();
+            let mut query = seen.query.clone();
+            query.remove("from");
+            query.remove("to");
+            query.insert("body".into(), seen.body.to_string());
+            out.push((summary.link, summary.data, query));
+        }
+        // The alert default searches alerting monitors, monitor search does not.
+        assert_eq!(out[0].2["query"], "status:alert");
+        assert_eq!(out[1].2["query"], "checkout");
+        assert_ne!(out[0].1, Value::Null);
+        runs.push(out);
+        server.abort();
+    }
+    assert_eq!(runs[0], runs[1]);
+    Ok(())
+}
