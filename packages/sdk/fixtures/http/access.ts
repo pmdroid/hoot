@@ -62,7 +62,30 @@ export const signed = defineAccess({
       tokenField: "token",
     },
   }),
-  operations: { repo: http.get(API, "/repos/{owner}/{repo}") },
+  operations: {
+    setup: http.get(API, "/app/installations"),
+    members: http.get(API, "/members/{owner}"),
+    repo: http.get(API, "/repos/{owner}/{repo}"),
+    extra: http.get(API, "/extra/{owner}"),
+    plain: http.get(API, "/plain/{owner}"),
+  },
+  connection: {
+    resource: "owner",
+    oauth: "fixture_oauth",
+    discovery: "setup",
+    prerequisites: ["members"],
+    headers: { "X-Fixture": "yes" },
+    exchange_body: { permissions: { contents: "read" } },
+    exchange_extra: {
+      repo: { permissions: { actions: "read" } },
+      extra: { permissions: { deployments: "read" } },
+    },
+    omit: [],
+    paths: {},
+    citations: {},
+    labels: {},
+    patterns: { owner: "[a-z0-9-]+" },
+  },
 });
 
 export default [oauth, keys, signed];

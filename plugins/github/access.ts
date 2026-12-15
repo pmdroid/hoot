@@ -27,6 +27,14 @@ export default defineAccess({
     exchange_body: {
       permissions: { contents: "read", issues: "read", pull_requests: "read", checks: "read" },
     },
+    exchange_extra: {
+      workflows: { permissions: { actions: "read" } },
+      runs: { permissions: { actions: "read" } },
+      run: { permissions: { actions: "read" } },
+      attempt: { permissions: { actions: "read" } },
+      jobs: { permissions: { actions: "read" } },
+      job: { permissions: { actions: "read" } },
+    },
     omit: ["patch", "url", "_links", "*_url"],
     patterns: {
       owner: "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?",

@@ -54,6 +54,43 @@ pub(crate) struct Declaration {
     pub connection: Option<Connection>,
 }
 
+/// Merge one operation's exchange extras into the fixed body. Only new keys
+/// are added, recursively through objects; an existing leaf may not change.
+pub(crate) fn merge_exchange_body(
+    base: &serde_json::Value,
+    extra: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    fn merge(
+        target: &mut serde_json::Map<String, serde_json::Value>,
+        extra: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
+        for (key, value) in extra {
+            match target.get_mut(key) {
+                None => {
+                    target.insert(key.clone(), value.clone());
+                }
+                Some(serde_json::Value::Object(current)) => {
+                    let Some(extra) = value.as_object() else {
+                        anyhow::bail!("exchange extra changes exchange body");
+                    };
+                    merge(current, extra)?;
+                }
+                Some(_) => anyhow::bail!("exchange extra changes exchange body"),
+            }
+        }
+        Ok(())
+    }
+    let mut merged = base.clone();
+    let target = merged
+        .as_object_mut()
+        .context("exchange body must be an object")?;
+    let extra = extra
+        .as_object()
+        .context("exchange extra must be an object")?;
+    merge(target, extra)?;
+    Ok(merged)
+}
+
 #[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Connection {
@@ -63,6 +100,8 @@ pub(crate) struct Connection {
     pub prerequisites: Vec<String>,
     pub headers: BTreeMap<String, String>,
     pub exchange_body: serde_json::Value,
+    #[serde(default)]
+    pub exchange_extra: BTreeMap<String, serde_json::Value>,
     pub omit: Vec<String>,
     pub paths: BTreeMap<String, String>,
     pub citations: BTreeMap<String, String>,
@@ -501,6 +540,13 @@ impl Declaration {
                         .chain(c.citations.keys())
                         .chain([&c.discovery])
                         .all(|k| self.operations.contains_key(k))
+                    && c.exchange_extra.iter().all(|(name, extra)| {
+                        self.operations.contains_key(name)
+                            && *name != c.discovery
+                            && !c.prerequisites.contains(name)
+                            && extra.is_object()
+                            && merge_exchange_body(&c.exchange_body, extra).is_ok()
+                    })
                     && c.headers
                         .iter()
                         .all(|(k, v)| k.to_ascii_lowercase().starts_with("x-")

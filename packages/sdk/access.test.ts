@@ -3,6 +3,7 @@ import { accessManifest, credential, defineAccess, http } from "./access";
 import { defineHttpPlugin } from "./index";
 import fixtures, { keys, oauth, signed } from "./fixtures/http/access";
 import planner from "./fixtures/http/index";
+import githubAccess from "../../plugins/github/access";
 
 const API = "https://api.fixture.example";
 const declare = (operations: Record<string, any>, origins = [API]) =>
@@ -49,6 +50,80 @@ test("fixture declarations produce a versioned, deterministic manifest", () => {
   });
   expect(accessManifest(fixtures)).toBe(accessManifest(fixtures));
   expect(() => accessManifest([oauth, oauth])).toThrow("Duplicate");
+});
+
+test("connection exchange_extra adds per-operation token permissions only", () => {
+  const app = (exchange_extra?: Record<string, unknown>) =>
+    defineAccess({
+      plugin: "sample",
+      origins: [API],
+      credential: credential.privateKey({
+        issuerLabel: "App ID",
+        extraFields: [{ name: "installation", label: "Installation", kind: "text", max_bytes: 20 }],
+        exchange: {
+          origin: API,
+          route: "/app/installations/{installation}/access_tokens",
+          tokenField: "token",
+        },
+      }),
+      operations: {
+        setup: http.get(API, "/app/installations"),
+        members: http.get(API, "/members/{owner}"),
+        repo: http.get(API, "/repos/{owner}/{repo}"),
+        extra: http.get(API, "/extra/{owner}"),
+      },
+      connection: {
+        resource: "owner",
+        oauth: "sample",
+        discovery: "setup",
+        prerequisites: ["members"],
+        headers: { "X-Fixture": "yes" },
+        exchange_body: { permissions: { contents: "read" } },
+        ...(exchange_extra !== undefined && { exchange_extra }),
+        omit: [],
+        paths: {},
+        citations: {},
+        labels: {},
+        patterns: { owner: "[a-z0-9-]+" },
+      },
+    });
+  expect(app().connection?.exchange_extra).toBeUndefined();
+  expect(
+    app({
+      repo: { permissions: { actions: "read" } },
+      extra: { permissions: { deployments: "read" }, audience: "sample" },
+    }).connection?.exchange_extra,
+  ).toEqual({
+    repo: { permissions: { actions: "read" } },
+    extra: { permissions: { deployments: "read" }, audience: "sample" },
+  });
+  for (const bad of [
+    null,
+    [],
+    { missing: { permissions: { actions: "read" } } },
+    { members: { permissions: { actions: "read" } } },
+    { setup: { permissions: { actions: "read" } } },
+    { repo: null },
+    { repo: [] },
+    { repo: "read" },
+    { repo: { permissions: { contents: "write" } } },
+    { repo: { permissions: "read" } },
+    { repo: { permissions: { contents: "read" } } },
+  ])
+    expect(() => app(bad as any)).toThrow("exchange extra");
+});
+
+test("the GitHub declaration requests Actions only for workflow operations", () => {
+  const operations = Object.keys(githubAccess.operations!);
+  const extra = githubAccess.connection!.exchange_extra!;
+  expect(Object.keys(extra).sort()).toEqual(["attempt", "job", "jobs", "run", "runs", "workflows"]);
+  for (const name of Object.keys(extra)) {
+    expect(operations).toContain(name);
+    expect(extra[name]).toEqual({ permissions: { actions: "read" } });
+  }
+  expect(githubAccess.connection!.exchange_body).toEqual({
+    permissions: { contents: "read", issues: "read", pull_requests: "read", checks: "read" },
+  });
 });
 
 test("origins must be bare HTTPS origins and cover every operation", () => {

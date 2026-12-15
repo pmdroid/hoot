@@ -2,7 +2,7 @@ use std::{env, fmt::Write as _, fs, path::Path, process::Command};
 
 /// SDK fixtures bundle as `<dir>_fixture` unless listed here. The Apps setup
 /// sample keeps the plugin id its setup entries and settings tests use.
-const FIXTURE_IDS: &[(&str, &str)] = &[("setup", "sample_agent")];
+const FIXTURE_IDS: &[(&str, &str)] = &[("setup", "sample_agent"), ("connected", "app_fixture")];
 
 /// Directories under `dir` that contain `index.ts`, sorted. Every reviewed
 /// planner in `plugins/<id>/index.ts` is bundled as `$OUT_DIR/<id>.js`, so a

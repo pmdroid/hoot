@@ -66,6 +66,21 @@ function fail(message: string): never {
   throw new Error(`Invalid access declaration: ${message}`);
 }
 
+function object(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function checkExchangeExtra(base: Record<string, unknown>, extra: Record<string, unknown>) {
+  for (const [key, value] of Object.entries(extra)) {
+    if (!Object.hasOwn(base, key)) continue;
+    const current = base[key];
+    if (object(current) && object(value)) checkExchangeExtra(current, value);
+    else fail(`exchange extra changes ${key}`);
+  }
+}
+
 function origin(raw: string) {
   let url: URL;
   try {
@@ -395,6 +410,7 @@ export interface AccessDeclaration<
     prerequisites: string[];
     headers: Record<string, string>;
     exchange_body: Record<string, unknown>;
+    exchange_extra?: Record<string, Record<string, unknown>>;
     omit: string[];
     paths: Record<string, string>;
     citations: Record<string, string>;
@@ -487,6 +503,7 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
       !NAME.test(c.oauth) ||
       declaration.credential.kind !== "private_key" ||
       !declaration.credential.exchange ||
+      !object(c.exchange_body) ||
       ![
         c.discovery,
         ...c.prerequisites,
@@ -497,6 +514,19 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
       Object.keys(c.headers).some((key) => !/^x-[a-z0-9-]+$/i.test(key)))
   )
     fail("shared connection");
+  if (c?.exchange_extra !== undefined) {
+    if (!object(c.exchange_extra)) fail("exchange extra");
+    for (const [operation, extra] of Object.entries(c.exchange_extra)) {
+      if (
+        !names.includes(operation) ||
+        operation === c.discovery ||
+        c.prerequisites.includes(operation) ||
+        !object(extra)
+      )
+        fail(`exchange extra ${operation}`);
+      checkExchangeExtra(c.exchange_body, extra);
+    }
+  }
   const exchange =
     declaration.credential.kind === "private_key" ? declaration.credential.exchange : null;
   if (exchange && !origins.includes(exchange.origin)) fail("exchange origin is not listed");

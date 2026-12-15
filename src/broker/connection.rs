@@ -125,6 +125,7 @@ impl Broker {
         d: &Declaration,
         c: &Connection,
         key: &str,
+        body: &Value,
     ) -> Result<Zeroizing<String>> {
         let Credential::PrivateKey {
             exchange: Some(x),
@@ -143,7 +144,7 @@ impl Broker {
             .post(self.wire(&url))
             .header("Authorization", auth)
             .header("Accept", "application/json")
-            .json(&c.exchange_body);
+            .json(body);
         for (name, value) in &c.headers {
             req = req.header(name, value)
         }
@@ -185,6 +186,13 @@ impl Broker {
             "shared credentials require an embedded release"
         );
         let source = bundled_source(plugin).context("missing plugin")?;
+        let exchange_body = match (mode == "exchange")
+            .then(|| c.exchange_extra.get(operation))
+            .flatten()
+        {
+            Some(extra) => super::manifest::merge_exchange_body(&c.exchange_body, extra)?,
+            None => c.exchange_body.clone(),
+        };
         let mut input = json!({"operation":operation,"args":args,"connection":{"mode":mode,"resource":resource},"results":[]});
         let mut headers = Vec::new();
         for count in 0..=12 {
@@ -222,7 +230,7 @@ impl Broker {
             }
             if headers.is_empty() {
                 let auth = if mode == "exchange" {
-                    self.exchange(d, c, key).await?
+                    self.exchange(d, c, key, &exchange_body).await?
                 } else {
                     ensure!(
                         key.strip_prefix("Bearer ").is_some_and(
