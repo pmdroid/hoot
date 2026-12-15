@@ -4,9 +4,10 @@ import { LIMITS, MANIFEST_VERSION, defineTools, tool, toolManifest, z } from "./
 import datadog from "../../plugins/datadog/tools";
 import graphql from "./fixtures/graphql/tools";
 import graphqlPlanner from "./fixtures/graphql/index";
+import memo from "./fixtures/memo/tools";
 import cases from "./fixtures/tool-cases.json";
 
-const manifest = () => JSON.parse(toolManifest([datadog, graphql]));
+const manifest = () => JSON.parse(toolManifest([datadog, graphql, memo]));
 const advertised = () => manifest().providers.flatMap((p: any) => p.tools);
 
 const planner = defineRestPlugin("sample", {
@@ -40,7 +41,12 @@ const provider = (overrides: Record<string, unknown> = {}) =>
 test("REST and GraphQL fixtures produce prefixed tools bound to planner operations", () => {
   const m = manifest();
   expect(m.version).toBe(MANIFEST_VERSION);
-  expect(m.providers.map((p: any) => p.id)).toEqual(["datadog", "graphql_fixture"]);
+  expect(m.providers.map((p: any) => p.id)).toEqual(["datadog", "graphql_fixture", "memo_fixture"]);
+  expect(m.providers.map((p: any) => p.operations)).toEqual([
+    ["alerts", "logs", "metrics", "monitors", "setup_validate", "traces"],
+    ["Comment", "Search"],
+    ["count", "save"],
+  ]);
   expect(advertised().map((t: any) => [t.name, t.operation, t.access])).toEqual([
     ["datadog_list_monitors", "monitors", "read"],
     ["datadog_monitors", "alerts", "read"],
@@ -49,6 +55,9 @@ test("REST and GraphQL fixtures produce prefixed tools bound to planner operatio
     ["datadog_traces", "traces", "read"],
     ["graphql_fixture_comment", "Comment", "write"],
     ["graphql_fixture_search_issues", "Search", "read"],
+    ["memo_fixture_count_words", "count", "read"],
+    ["memo_fixture_save", "save", "write"],
+    ["memo_fixture_tally", "count", "read"],
   ]);
   const gql = m.providers[1];
   expect(gql.display_name).toBe("GraphQL fixture");
@@ -75,7 +84,9 @@ test("every example is in the description Rig sends and validates against the ge
 test("generated schemas and Zod agree with the host on shared argument cases", () => {
   const byName = new Map(advertised().map((t: any) => [t.name, t]));
   const source = new Map(
-    [datadog, graphql].flatMap((p) => p.tools.map((t) => [`${p.id}_${t.name}`, t.input] as const)),
+    [datadog, graphql, memo].flatMap((p) =>
+      p.tools.map((t) => [`${p.id}_${t.name}`, t.input] as const),
+    ),
   );
   for (const c of cases.cases) {
     const t: any = byName.get(c.tool);
@@ -94,7 +105,7 @@ test("the manifest is deterministic and independent of declaration order", () =>
 });
 
 test("the manifest carries only metadata", () => {
-  const text = toolManifest([datadog, graphql]);
+  const text = toolManifest([datadog, graphql, memo]);
   const keys = new Set<string>();
   const walk = (v: unknown) => {
     if (Array.isArray(v)) v.forEach(walk);
@@ -113,6 +124,7 @@ test("the manifest carries only metadata", () => {
     "instructions",
     "legacy",
     "name",
+    "operations",
     "tool",
     "write_instructions",
   ]);
@@ -125,6 +137,7 @@ test("the manifest carries only metadata", () => {
     "local_name",
     "name",
     "operation",
+    "output",
     "parameters",
   ]);
   expect(text).not.toMatch(/=>|function|token|secret|password/i);
@@ -239,6 +252,22 @@ test("invalid declarations are rejected", () => {
     ["legacy still advertised", () => provider({ legacy: { sample_list_items: "list_items" } })],
     ["legacy to unknown tool", () => provider({ legacy: { sample_old: "missing" } })],
     ["legacy reserved", () => provider({ legacy: { linear_issue: "list_items" } })],
+    ["non-object output", () => items({ output: z.string() })],
+    [
+      "non-strict output",
+      () => provider({ tools: [items({ output: z.looseObject({ n: z.number() }) })] }),
+    ],
+    [
+      "unbounded output array",
+      () => provider({ tools: [items({ output: z.strictObject({ n: z.array(z.string()) }) })] }),
+    ],
+    [
+      "unsupported output type",
+      () =>
+        provider({
+          tools: [items({ output: z.strictObject({ n: z.union([z.string(), z.number()]) }) })],
+        }),
+    ],
     ["duplicate provider", () => toolManifest([provider(), provider()])],
     ["hand-built provider", () => toolManifest([{ ...provider() }])],
   ];
@@ -275,4 +304,31 @@ test("the GraphQL fixture planner runs the operation a tool binds", () => {
   expect(graphqlPlanner.run({ operation: "Search", args: {}, results: [{ ok: 1 }] })).toEqual({
     done: { data: { ok: 1 }, link: "" },
   });
+});
+
+test("output schemas are strict, bounded and in the manifest", () => {
+  const count = manifest().providers[2].tools[0];
+  expect(count.output).toEqual({
+    type: "object",
+    properties: {
+      words: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+      longest: { type: "string", maxLength: 500 },
+    },
+    required: ["words", "longest"],
+    additionalProperties: false,
+  });
+  const nested = provider({
+    tools: [
+      items({
+        output: z.strictObject({
+          items: z.array(z.strictObject({ id: z.string(), note: z.string().nullable() })).max(5),
+        }),
+      }),
+    ],
+  });
+  const out = JSON.parse(toolManifest([nested])).providers[0].tools[0].output;
+  expect(out.properties.items.maxItems).toBe(5);
+  expect(out.properties.items.items.properties.note.type).toEqual(["string", "null"]);
+  // Tools without an output schema keep their Rust host binding.
+  expect(manifest().providers[0].tools[0].output).toBeUndefined();
 });

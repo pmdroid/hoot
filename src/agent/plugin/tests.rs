@@ -25,11 +25,18 @@ fn tool<'a>(m: &'a mut Value, name: &str) -> &'a mut Value {
         .unwrap()
 }
 
+pub(crate) mod generic;
+
 /// The SDK fixtures from `packages/sdk/fixtures`, retargeted at host
 /// bindings. The GraphQL fixture becomes a Linear provider with new names,
 /// and Datadog gains `datadog_recent_errors`, which no Rust code declares.
+/// The generic memo fixture is left out here; see [`generic`].
 pub(crate) fn manifest() -> Value {
     let mut m: Value = serde_json::from_str(FIXTURES).unwrap();
+    m["providers"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["id"] != "memo_fixture");
     let mut extra = tool(&mut m, "datadog_search_logs").clone();
     extra["name"] = json!("datadog_recent_errors");
     extra["local_name"] = json!("recent_errors");
@@ -253,10 +260,36 @@ fn disabled_providers_and_write_guidance_are_left_out() {
 fn conflicting_or_unsupported_declarations_reject_the_manifest() {
     catalog(&manifest());
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit); 19] = [
-        ("unsupported version", |m| m["version"] = json!(2)),
+    let cases: [(&str, Edit); 24] = [
+        ("unsupported version", |m| m["version"] = json!(1)),
+        ("provider without bindings or a bundle", |m| {
+            m["providers"][1]["id"] = json!("unknown_plugin");
+            for t in m["providers"][1]["tools"].as_array_mut().unwrap() {
+                let local = t["local_name"].as_str().unwrap().to_owned();
+                t["name"] = json!(format!("unknown_plugin_{local}"));
+            }
+        }),
+        ("operation the planner does not list", |m| {
+            m["providers"][0]["operations"] = json!(["alerts", "logs", "metrics", "monitors"])
+        }),
+        ("duplicate planner operation", |m| {
+            m["providers"][0]["operations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("logs"))
+        }),
+        ("missing planner operations", |m| {
+            m["providers"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("operations");
+        }),
+        ("output for a host-bound operation", |m| {
+            tool(m, "datadog_traces")["output"] =
+                json!({"type":"object","properties":{},"additionalProperties":false})
+        }),
         ("unknown manifest field", |m| m["code"] = json!("x")),
-        ("unknown provider", |m| {
+        ("provider id that does not match its tools", |m| {
             m["providers"][1]["id"] = json!("graphql_fixture")
         }),
         ("duplicate provider", |m| {

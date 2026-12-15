@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "plugin": "memo_fixture",
+  "revision": "4f1c2b7a9e0d3c6b8a5f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b",
+  "tool": "memo_fixture_save",
+  "operation": "save",
+  "connection": "shared",
+  "args": { "title": "Deploy", "body": "Rolled back at 14:05." },
+  "capabilities": ["memo"],
+  "writes": true
+}

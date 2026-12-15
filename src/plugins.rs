@@ -8,6 +8,10 @@ use rquickjs::{Context, Function, Runtime};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
+// `BUNDLES` lists every reviewed `plugins/<id>` bundle and, in test builds,
+// `FIXTURE_BUNDLES` the SDK fixtures. `build.rs` discovers and writes both.
+include!(concat!(env!("OUT_DIR"), "/bundles.rs"));
+
 const HEAP: usize = 32 * 1024 * 1024;
 const MAX_INPUT: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT: usize = 256 * 1024;

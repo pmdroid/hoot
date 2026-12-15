@@ -87,6 +87,58 @@ args!(Stack {
 });
 args!(Period { minutes: u32,project:Option<String> });
 
+/// Version of [`Invocation`]. `packages/sdk/index.ts` exports the same value.
+pub const INVOCATION_VERSION: u32 = 1;
+
+/// One call to a manifest tool that has no Rust provider binding. Rig calls,
+/// stored proposals and confirmations all carry it, and the host checks it
+/// again against the compiled manifest each time it runs. Mirrors
+/// `HostInvocation` in `packages/sdk/index.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invocation {
+    pub version: u32,
+    pub plugin: String,
+    /// Digest of the tool manifest this call was validated against.
+    pub revision: String,
+    /// Advertised tool name, or an approved legacy alias of it.
+    pub tool: String,
+    pub operation: String,
+    /// The connection of the approved channel grant the call runs through.
+    /// Set by the host from the live grant and checked again at every replay
+    /// and confirmation. None only before the host has looked it up.
+    pub connection: Option<String>,
+    pub args: serde_json::Value,
+    /// Host capability references, sorted.
+    pub capabilities: Vec<String>,
+    /// Whether the manifest declares a write. Rechecked against the manifest.
+    pub writes: bool,
+}
+
+impl Invocation {
+    /// Shape only. The manifest check in `agent::plugin` decides the rest.
+    pub fn valid(&self) -> bool {
+        let name = |s: &str| {
+            (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        self.version == INVOCATION_VERSION
+            && name(&self.plugin)
+            && name(&self.tool)
+            && name(&self.operation)
+            && self.revision.len() == 64
+            && self.revision.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.args.is_object()
+            && self.connection.as_deref().is_none_or(|c| {
+                (1..=64).contains(&c.len())
+                    && c.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                    })
+            })
+            && !self.capabilities.is_empty()
+            && self.capabilities.iter().all(|c| name(c))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {
     Repos(GhRepos),
@@ -125,6 +177,8 @@ pub enum Action {
     Stack(Stack),
     Events(Window),
     Releases(Period),
+    /// A manifest tool dispatched without a provider binding.
+    Plugin(Invocation),
 }
 fn tag(value: &Option<String>) -> bool {
     value.as_ref().is_none_or(|s| {
@@ -165,6 +219,7 @@ impl Action {
             | Self::Manage(_)
             | Self::Mockup(_)
             | Self::Render(_) => "local",
+            Self::Plugin(_) => "plugin",
             _ => "linear",
         }
     }
@@ -172,7 +227,8 @@ impl Action {
         matches!(self, Self::Create(_) | Self::Comment(_) | Self::Status(_))
     }
     pub fn preview(&self) -> bool {
-        matches!(self,Self::Manage(m) if m.operation=="disconnect")
+        matches!(self, Self::Plugin(i) if i.writes)
+            || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || self.writes()
             || matches!(self, Self::Follow(_) | Self::Behavior(_))
     }
@@ -273,6 +329,7 @@ impl Action {
                     && a.event_id.bytes().all(|c| c.is_ascii_hexdigit())
             }
             Self::Releases(a) => (1..=43200).contains(&a.minutes),
+            Self::Plugin(i) => i.valid(),
             Self::OpenIssues(d) => {
                 d.team.as_ref().is_none_or(|team| key(&format!("{team}-1")))
                     && d.after.as_deref().is_none_or(|s| text(s, 512))

@@ -1,11 +1,17 @@
 //! SDK-declared plugin tools. `build.rs` compiles the reviewed `tools.json`
 //! manifest into the binary, so every replica of a build offers tools from the
-//! same immutable revision. Each declaration binds to a reviewed host operation
-//! in `extra.rs`, `apps.rs` or `datadog.rs`. The manifest supplies names, prose and schemas
-//! only. Tools are offered only through approved channel grants. Write
-//! confirmation, credentials, endpoints and policy stay in Rust and are
-//! checked again at every invocation.
-use std::collections::HashSet;
+//! same immutable revision.
+//!
+//! A declaration runs in one of two ways. Providers that predate the generic
+//! path still bind to a reviewed host operation in `extra.rs`, `apps.rs` or
+//! `datadog.rs` until their migrations remove it. Every other declaration is
+//! dispatched generically: the host builds a versioned [`Invocation`], checks
+//! it against the manifest, runs the plugin's bundle in QuickJS and checks
+//! the result against the declared output schema. Tools are offered only
+//! through approved channel grants. Read and write access, capabilities and
+//! confirmation are enforced by the host, never the plugin, and are checked
+//! again at every call, replay and confirmation.
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use rig::{
@@ -15,24 +21,50 @@ use rig::{
 use sha2::{Digest, Sha256};
 
 use super::{extra::Context, *};
-use crate::{Workspace, queue, tools::Action};
+use crate::{
+    Workspace,
+    providers::apps::Summary,
+    queue,
+    tools::{Action, INVOCATION_VERSION, Invocation},
+};
 
 pub(crate) const BUNDLED: &str = include_str!(concat!(env!("OUT_DIR"), "/tools.json"));
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 const MAX_DESCRIPTION: usize = 1200;
 const MAX_INSTRUCTIONS: usize = 1500;
+/// Longest confirmation text a generic write may propose.
+const MAX_SUMMARY: usize = 1500;
 
-/// What a validated call runs: a reviewed action or a standalone lookup.
+/// What a validated call runs: a reviewed action, a standalone lookup or a
+/// generic plugin invocation.
 pub(super) enum Call {
     Action(Action),
     Lookup(Option<String>),
+    Plugin(Invocation),
 }
 
 impl Call {
     /// Whether a person must confirm the result before anything changes.
     fn confirms(&self) -> bool {
-        matches!(self, Self::Action(a) if a.preview())
+        match self {
+            Self::Action(a) => a.preview(),
+            Self::Plugin(i) => i.writes,
+            Self::Lookup(_) => false,
+        }
     }
+}
+
+/// The reviewed QuickJS bundle of `plugin`, as registered by `build.rs`.
+fn bundle(plugin: &str) -> Option<&'static str> {
+    let find = |list: &[(&str, &'static str)]| {
+        list.iter()
+            .find(|(id, _)| *id == plugin)
+            .map(|(_, source)| *source)
+    };
+    let found = find(crate::plugins::BUNDLES);
+    #[cfg(test)]
+    let found = found.or_else(|| find(crate::plugins::FIXTURE_BUNDLES));
+    found
 }
 
 /// A host operation a manifest tool may bind to. `parse` deserializes the raw
@@ -73,6 +105,7 @@ struct RawProvider {
     description: String,
     instructions: Option<String>,
     write_instructions: Option<String>,
+    operations: Vec<String>,
     tools: Vec<RawTool>,
     legacy: Vec<RawLegacy>,
 }
@@ -88,6 +121,7 @@ struct RawTool {
     description: String,
     example: Value,
     parameters: Value,
+    output: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -97,15 +131,29 @@ struct RawLegacy {
     tool: String,
 }
 
+/// How the host runs a declaration.
+#[derive(Clone)]
+enum Host {
+    /// A reviewed provider operation. Removed by each provider's migration.
+    Bound(Binding),
+    /// The plugin's own bundle, with its result checked against `output`.
+    Generic {
+        source: &'static str,
+        output: schema::Shape,
+    },
+}
+
 /// One declared tool after the host accepted its binding and schema.
 #[derive(Clone)]
 struct Declared {
     provider: String,
     name: String,
+    operation: String,
+    revision: String,
     description: String,
     parameters: Value,
     schema: schema::Object,
-    binding: Binding,
+    host: Host,
     writes: bool,
     capabilities: Vec<String>,
 }
@@ -116,7 +164,22 @@ impl Declared {
     /// narrow access with capabilities but never widen it.
     fn enabled(&self, w: &Workspace) -> bool {
         let enabled = |gate| super::extra::enabled(w, &self.provider, gate);
-        enabled(self.binding.gate) && self.capabilities.iter().all(|c| enabled(c))
+        let base = match &self.host {
+            Host::Bound(b) => enabled(b.gate),
+            Host::Generic { .. } => self.grant(w).is_some(),
+        };
+        base && self.capabilities.iter().all(|c| enabled(c))
+    }
+
+    /// The approved live grant a generic call runs through: the plugin's read
+    /// grant for a read and its write grant for a write.
+    fn grant<'w>(&self, w: &'w Workspace) -> Option<&'w crate::Grant> {
+        let access = if self.writes {
+            crate::Access::Write
+        } else {
+            crate::Access::Read
+        };
+        w.grant(&self.provider, access)
     }
 
     /// Check raw model arguments against the declared schema, then the host
@@ -129,7 +192,25 @@ impl Declared {
         if !self.schema.check(&value) {
             return None;
         }
-        (self.binding.parse)(raw).filter(|call| call.confirms() == self.writes)
+        match &self.host {
+            Host::Bound(b) => (b.parse)(raw).filter(|call| call.confirms() == self.writes),
+            Host::Generic { .. } => Some(Call::Plugin(self.invocation(value))),
+        }
+    }
+
+    /// The versioned record of one generic call with validated arguments.
+    fn invocation(&self, args: Value) -> Invocation {
+        Invocation {
+            version: INVOCATION_VERSION,
+            plugin: self.provider.clone(),
+            revision: self.revision.clone(),
+            tool: self.name.clone(),
+            operation: self.operation.clone(),
+            connection: None,
+            args,
+            capabilities: self.capabilities.clone(),
+            writes: self.writes,
+        }
     }
 }
 
@@ -145,6 +226,8 @@ struct Provider {
 pub(crate) struct Catalog {
     revision: String,
     providers: Vec<Provider>,
+    /// Approved former names mapped to their current advertised name.
+    legacy: HashMap<String, String>,
 }
 
 fn prose(text: &str, max: usize) -> bool {
@@ -173,14 +256,24 @@ impl Catalog {
     pub(crate) fn parse(text: &str) -> Result<Self> {
         let raw: RawManifest = serde_json::from_str(text).context("invalid tool manifest")?;
         ensure!(raw.version == VERSION, "unsupported tool manifest version");
+        let revision = format!("{:x}", Sha256::digest(text.as_bytes()));
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
-        let mut legacy = HashSet::new();
+        let mut legacy = HashMap::new();
         let mut providers = Vec::new();
         for p in raw.providers {
-            // Unknown providers fail below: none of their operations bind.
-            ensure!(tool_name(&p.id), "invalid provider {}", p.id);
+            ensure!(
+                tool_name(&p.id) && p.id.len() <= 48,
+                "invalid provider {}",
+                p.id
+            );
             ensure!(ids.insert(p.id.clone()), "duplicate provider {}", p.id);
+            let operations: HashSet<&str> = p.operations.iter().map(String::as_str).collect();
+            ensure!(
+                !operations.is_empty() && operations.len() == p.operations.len(),
+                "{} operations",
+                p.id
+            );
             ensure!(
                 prose(&p.display_name, 80) && !p.display_name.contains('\n'),
                 "{} display name",
@@ -193,7 +286,12 @@ impl Catalog {
             ensure!(!p.tools.is_empty(), "{} declares no tools", p.id);
             let mut tools = Vec::new();
             for t in p.tools {
-                tools.push(declare(&p.id, t, &mut names)?);
+                ensure!(
+                    operations.contains(t.operation.as_str()),
+                    "{} binds an operation its planner does not list",
+                    t.name
+                );
+                tools.push(declare(&p.id, &revision, t, &mut names)?);
             }
             ensure!(
                 p.write_instructions.is_none() || tools.iter().any(|t| t.writes),
@@ -202,7 +300,7 @@ impl Catalog {
             );
             for l in p.legacy {
                 ensure!(
-                    tool_name(&l.name) && legacy.insert(l.name.clone()),
+                    tool_name(&l.name) && !legacy.contains_key(&l.name),
                     "legacy name {}",
                     l.name
                 );
@@ -211,6 +309,7 @@ impl Catalog {
                     "legacy name {} maps to an unknown tool",
                     l.name
                 );
+                legacy.insert(l.name, l.tool);
             }
             providers.push(Provider {
                 id: p.id,
@@ -220,13 +319,91 @@ impl Catalog {
                 tools,
             });
         }
-        if let Some(name) = legacy.iter().find(|n| names.contains(*n)) {
+        if let Some(name) = legacy.keys().find(|n| names.contains(*n)) {
             bail!("legacy name {name} is still advertised");
         }
         providers.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Self {
-            revision: format!("{:x}", Sha256::digest(text.as_bytes())),
+            revision,
             providers,
+            legacy,
+        })
+    }
+
+    /// Recheck a generic invocation from a Rig call, a replay or a stored
+    /// proposal against this build's manifest and the live channel scope.
+    /// Anything that no longer matches exactly is refused, so a proposal made
+    /// under another manifest revision or with revoked access cannot run.
+    fn verify(&self, call: &Invocation, live: &Workspace) -> Result<&Declared, Failure> {
+        if !call.valid() || call.revision != self.revision {
+            return Err(Failure::Revoked);
+        }
+        let name = self.legacy.get(&call.tool).unwrap_or(&call.tool);
+        let tool = self
+            .providers
+            .iter()
+            .flat_map(|p| &p.tools)
+            .find(|t| &t.name == name)
+            .ok_or(Failure::Revoked)?;
+        let mut expected = tool.invocation(call.args.clone());
+        // The connection must be the one the live grant still names.
+        expected.connection = tool.grant(live).map(|g| g.connection.clone());
+        let same = Invocation {
+            tool: tool.name.clone(),
+            ..call.clone()
+        };
+        if !matches!(tool.host, Host::Generic { .. })
+            || same != expected
+            || !tool.schema.check(&call.args)
+        {
+            return Err(Failure::Revoked);
+        }
+        if !tool.enabled(live) {
+            return Err(Failure::Revoked);
+        }
+        Ok(tool)
+    }
+
+    /// Run one verified generic invocation. Reads return their checked
+    /// result. A write returns a draft without a commit target and applies it
+    /// only with the target the requester confirmed.
+    pub(crate) async fn execute(
+        &self,
+        call: &Invocation,
+        live: &Workspace,
+        commit: Option<&Value>,
+    ) -> Result<Summary, Failure> {
+        let tool = self.verify(call, live)?;
+        let Host::Generic { source, output } = &tool.host else {
+            return Err(Failure::Revoked);
+        };
+        let phase = match (tool.writes, commit) {
+            (false, None) => "read",
+            (true, None) => "preview",
+            (true, Some(_)) => "commit",
+            (false, Some(_)) => return Err(Failure::Revoked),
+        };
+        let mut input = json!({
+            "operation": tool.operation,
+            "args": call.args,
+            "results": [],
+            "phase": phase,
+        });
+        if let Some(target) = commit {
+            let data = target.get("data").filter(|d| d.is_object());
+            input["target"] = data.cloned().ok_or(Failure::Revoked)?;
+        }
+        let failed = Failure::App("plugin");
+        let step = crate::plugins::run(source, input)
+            .await
+            .map_err(|_| failed)?;
+        let data = match phase {
+            "preview" => proposal(step).ok_or(failed)?,
+            _ => finished(step).filter(|d| output.check(d)).ok_or(failed)?,
+        };
+        Ok(Summary {
+            data,
+            link: String::new(),
         })
     }
 
@@ -277,7 +454,31 @@ impl Catalog {
     }
 }
 
-fn declare(provider: &str, t: RawTool, names: &mut HashSet<String>) -> Result<Declared> {
+/// Exactly `{"done": {"data": {..}, "link": ""}}`. Links stay empty until
+/// the host can verify them against a generic connection.
+fn finished(mut step: Value) -> Option<Value> {
+    let done = step.as_object().filter(|o| o.len() == 1)?.get("done")?;
+    let done = done.as_object().filter(|d| d.len() == 2)?;
+    (done.get("link") == Some(&json!("")) && done.get("data")?.is_object())
+        .then(|| step["done"]["data"].take())
+}
+
+/// Exactly `{"propose": {"summary": "..", "data": {..}}}`. The summary is the
+/// text the requester confirms. A write can never finish without one.
+fn proposal(step: Value) -> Option<Value> {
+    let propose = step.as_object().filter(|o| o.len() == 1)?.get("propose")?;
+    let propose = propose.as_object().filter(|p| p.len() == 2)?;
+    let summary = propose.get("summary")?.as_str()?;
+    (prose(summary, MAX_SUMMARY) && propose.get("data")?.is_object())
+        .then(|| json!({"summary": summary, "data": propose["data"]}))
+}
+
+fn declare(
+    provider: &str,
+    revision: &str,
+    t: RawTool,
+    names: &mut HashSet<String>,
+) -> Result<Declared> {
     let name = t.name;
     ensure!(
         tool_name(&name) && name == format!("{provider}_{}", t.local_name),
@@ -296,8 +497,6 @@ fn declare(provider: &str, t: RawTool, names: &mut HashSet<String>) -> Result<De
             .all(|(n, bound)| *n != name || *bound == key),
         "{name} is reserved for its standalone lookup"
     );
-    let binding = binding(provider, &t.operation)
-        .with_context(|| format!("{name} binds unknown operation {}", t.operation))?;
     ensure!(
         !t.capabilities.is_empty()
             && t.capabilities.len() <= 8
@@ -312,28 +511,56 @@ fn declare(provider: &str, t: RawTool, names: &mut HashSet<String>) -> Result<De
         t.example.is_object() && schema.check(&t.example),
         "{name} example does not match its schema"
     );
-    let call = (binding.parse)(&example)
-        .with_context(|| format!("{name} example fails host validation"))?;
-    // The host decides whether an operation writes. A declaration that
-    // disagrees, in either direction, is a conflict.
-    let writes = call.confirms();
-    ensure!(
-        match t.access.as_str() {
-            "read" => !writes,
-            "write" => writes,
-            _ => false,
-        },
-        "{name} access conflicts with its host operation"
-    );
+    let mut capabilities = t.capabilities;
+    capabilities.sort();
+    let declared = match t.access.as_str() {
+        "read" => false,
+        "write" => true,
+        _ => bail!("{name} access mode"),
+    };
+    let (host, writes) = match binding(provider, &t.operation) {
+        // A provider operation reviewed in Rust. The host decides whether it
+        // writes, and a declaration that disagrees in either direction is a
+        // conflict.
+        Some(binding) => {
+            let call = (binding.parse)(&example)
+                .with_context(|| format!("{name} example fails host validation"))?;
+            ensure!(
+                call.confirms() == declared,
+                "{name} access conflicts with its host operation"
+            );
+            ensure!(
+                t.output.is_none(),
+                "{name} output belongs to its host operation"
+            );
+            (Host::Bound(binding), declared)
+        }
+        // No provider-specific Rust: the plugin's reviewed bundle runs it.
+        // The manifest's access mode decides confirmation, and every result
+        // must match the declared output schema.
+        None => {
+            let source = bundle(provider)
+                .with_context(|| format!("{name} has no host binding or plugin bundle"))?;
+            let output = t
+                .output
+                .as_ref()
+                .with_context(|| format!("{name} needs an output schema"))
+                .and_then(schema::Shape::compile)
+                .with_context(|| format!("{name} output schema"))?;
+            (Host::Generic { source, output }, declared)
+        }
+    };
     Ok(Declared {
         provider: provider.to_owned(),
         name,
+        operation: t.operation,
+        revision: revision.to_owned(),
         description: t.description,
         parameters: t.parameters,
         schema,
-        binding,
+        host,
         writes,
-        capabilities: t.capabilities,
+        capabilities,
     })
 }
 
@@ -443,7 +670,11 @@ impl Offer {
         if !tool.enabled(&live) {
             return Err(fail(Failure::Revoked));
         }
-        dispatch.run(&tool.provider, call, &live).await
+        let mut call = call;
+        if let Call::Plugin(invocation) = &mut call {
+            invocation.connection = tool.grant(&live).map(|g| g.connection.clone());
+        }
+        dispatch.run(self, &tool.provider, call, &live).await
     }
 }
 
@@ -480,13 +711,18 @@ impl Dispatch {
 
     async fn run(
         &self,
+        offer: &Offer,
         provider: &str,
         call: Call,
         live: &Workspace,
     ) -> Result<ToolOutput, Failure> {
+        let _ = offer;
         match self {
             Self::Host(ctx) => match call {
                 Call::Action(action) => ctx.invoke(action).await,
+                // The worker verifies the invocation again against the
+                // build's catalog and the live scope before it runs.
+                Call::Plugin(invocation) => ctx.invoke(Action::Plugin(invocation)).await,
                 Call::Lookup(id) => match super::apps::lookup(ctx, provider, live) {
                     Some(read) => read.execute(id.as_deref()).await,
                     None => {
@@ -497,11 +733,17 @@ impl Dispatch {
             },
             #[cfg(test)]
             Self::Fake(host) => {
-                let label = match call {
-                    Call::Action(a) => serde_json::to_string(&a).unwrap(),
+                let label = match &call {
+                    Call::Action(a) => serde_json::to_string(a).unwrap(),
                     Call::Lookup(id) => format!("{provider}:{id:?}"),
+                    Call::Plugin(i) => serde_json::to_string(i).unwrap(),
                 };
                 host.calls.lock().unwrap().push(label);
+                // Generic calls really run the fixture bundle in QuickJS.
+                if let (Call::Plugin(i), Some(catalog)) = (call, &offer.catalog) {
+                    let summary = catalog.execute(&i, live, None).await?;
+                    return Ok(ToolOutput::text(summary.data.to_string()));
+                }
                 Ok(ToolOutput::text("{}"))
             }
         }
@@ -680,35 +922,179 @@ mod schema {
                 let Some((_, kind)) = self.fields.iter().find(|(name, _)| name == key) else {
                     return false;
                 };
-                let ok = match kind {
+                // JSON Schema lengths count code points.
+                if let (
                     Kind::String {
-                        min,
-                        max,
-                        pattern,
-                        choices,
-                    } => v.as_str().is_some_and(|s| {
-                        // JSON Schema lengths count code points.
-                        let n = s.chars().count();
-                        if let Some(p) = pattern {
-                            patterns.push((p.as_str(), Some(s)));
-                        }
-                        min.is_none_or(|m| n >= m)
-                            && max.is_none_or(|m| n <= m)
-                            && choices.as_ref().is_none_or(|c| c.iter().any(|c| c == s))
-                    }),
-                    Kind::Integer { min, max } => v
-                        .as_i64()
-                        .is_some_and(|n| min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m)),
-                    Kind::Number { min, max } => v
-                        .as_f64()
-                        .is_some_and(|n| min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m)),
-                    Kind::Boolean => v.is_boolean(),
-                };
+                        pattern: Some(p), ..
+                    },
+                    Some(s),
+                ) = (kind, v.as_str())
+                {
+                    patterns.push((p.as_str(), Some(s)));
+                }
+                let ok = scalar(kind, v);
                 if !ok {
                     return false;
                 }
             }
             crate::plugins::patterns(&patterns)
+        }
+    }
+    /// A result schema: the subset `packages/sdk/tools.ts` emits for `output`.
+    /// Objects are strict and arrays bounded, so a plugin cannot pass extra
+    /// or unbounded data to the model.
+    #[derive(Clone)]
+    pub(super) struct Shape {
+        kind: Node,
+        nullable: bool,
+    }
+
+    #[derive(Clone)]
+    enum Node {
+        Object {
+            fields: Vec<(String, Shape)>,
+            required: Vec<String>,
+        },
+        Array {
+            items: Box<Shape>,
+            min: usize,
+            max: usize,
+        },
+        Scalar(Kind),
+    }
+
+    impl Shape {
+        pub(super) fn compile(schema: &Value) -> Result<Self> {
+            let shape = Self::node(schema, 0)?;
+            ensure!(
+                matches!(shape.kind, Node::Object { .. }) && !shape.nullable,
+                "output must be an object"
+            );
+            Ok(shape)
+        }
+
+        fn node(schema: &Value, depth: usize) -> Result<Self> {
+            ensure!(depth <= 6, "output schema too deep");
+            let spec = schema.as_object().context("schema must be an object")?;
+            let (kind, nullable) = match spec.get("type") {
+                Some(Value::String(t)) => (t.as_str(), false),
+                Some(Value::Array(types)) => {
+                    let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
+                    match names.as_slice() {
+                        [t, "null"] | ["null", t] if *t != "null" && types.len() == 2 => (*t, true),
+                        _ => bail!("unsupported type list"),
+                    }
+                }
+                _ => bail!("missing type"),
+            };
+            let node = match kind {
+                "object" => {
+                    only(
+                        spec,
+                        &[
+                            "type",
+                            "properties",
+                            "required",
+                            "additionalProperties",
+                            "description",
+                        ],
+                    )?;
+                    ensure!(
+                        spec.get("additionalProperties") == Some(&Value::Bool(false)),
+                        "objects must be strict"
+                    );
+                    let properties = spec
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .context("missing properties")?;
+                    ensure!(properties.len() <= 32, "too many fields");
+                    let fields = properties
+                        .iter()
+                        .map(|(k, v)| Ok((k.clone(), Self::node(v, depth + 1)?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    let required: Vec<String> = match spec.get("required") {
+                        None => Vec::new(),
+                        Some(r) => serde_json::from_value(r.clone()).context("invalid required")?,
+                    };
+                    ensure!(
+                        required.iter().all(|r| properties.contains_key(r)),
+                        "required field is not declared"
+                    );
+                    Node::Object { fields, required }
+                }
+                "array" => {
+                    only(
+                        spec,
+                        &["type", "items", "minItems", "maxItems", "description"],
+                    )?;
+                    let max = size(spec.get("maxItems"))?.context("arrays need maxItems")?;
+                    ensure!(max <= 1000, "array too long");
+                    Node::Array {
+                        items: Box::new(Self::node(
+                            spec.get("items").context("missing items")?,
+                            depth + 1,
+                        )?),
+                        min: size(spec.get("minItems"))?.unwrap_or(0),
+                        max,
+                    }
+                }
+                "string" | "integer" | "number" | "boolean" => {
+                    // Output strings are data, not model input, so patterns
+                    // are not part of the subset.
+                    let mut copy = spec.clone();
+                    copy.insert("type".into(), Value::from(kind));
+                    copy.entry("description").or_insert(Value::from(""));
+                    ensure!(!copy.contains_key("pattern"), "unsupported keyword pattern");
+                    Node::Scalar(field(&Value::Object(copy))?)
+                }
+                _ => bail!("unsupported output type"),
+            };
+            Ok(Self {
+                kind: node,
+                nullable,
+            })
+        }
+
+        pub(super) fn check(&self, value: &Value) -> bool {
+            if value.is_null() {
+                return self.nullable;
+            }
+            match &self.kind {
+                Node::Object { fields, required } => value.as_object().is_some_and(|o| {
+                    required.iter().all(|r| o.contains_key(r))
+                        && o.iter().all(|(k, v)| {
+                            fields
+                                .iter()
+                                .find(|(name, _)| name == k)
+                                .is_some_and(|(_, s)| s.check(v))
+                        })
+                }),
+                Node::Array { items, min, max } => value.as_array().is_some_and(|a| {
+                    (*min..=*max).contains(&a.len()) && a.iter().all(|v| items.check(v))
+                }),
+                Node::Scalar(kind) => scalar(kind, value),
+            }
+        }
+    }
+
+    /// Type and bounds of one scalar. Patterns are checked separately.
+    fn scalar(kind: &Kind, v: &Value) -> bool {
+        match kind {
+            Kind::String {
+                min, max, choices, ..
+            } => v.as_str().is_some_and(|s| {
+                let n = s.chars().count();
+                min.is_none_or(|m| n >= m)
+                    && max.is_none_or(|m| n <= m)
+                    && choices.as_ref().is_none_or(|c| c.iter().any(|c| c == s))
+            }),
+            Kind::Integer { min, max } => v
+                .as_i64()
+                .is_some_and(|n| min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m)),
+            Kind::Number { min, max } => v
+                .as_f64()
+                .is_some_and(|n| min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m)),
+            Kind::Boolean => v.is_boolean(),
         }
     }
 }

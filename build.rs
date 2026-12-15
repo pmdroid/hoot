@@ -1,18 +1,31 @@
-use std::{env, path::Path, process::Command};
+use std::{env, fmt::Write as _, fs, path::Path, process::Command};
 
-/// Reviewed planners bundled into the binary as `$OUT_DIR/<id>.js`. A provider
-/// PR adds its id here in the same change that adds `plugins/<id>/index.ts`
-/// and the `include_str!` in its Rust host module, so every commit builds.
-const PLUGINS: &[&str] = &["linear", "datadog", "sentry", "github"];
+/// SDK fixtures bundle as `<dir>_fixture` unless listed here. The Apps setup
+/// sample keeps the plugin id its setup entries and settings tests use.
+const FIXTURE_IDS: &[(&str, &str)] = &[("setup", "sample_agent")];
 
-/// Test-only bundles: (id, entry). They exercise the SDK inside QuickJS and
-/// are never registered as providers.
-const FIXTURES: &[(&str, &str)] = &[
-    ("rest_fixture", "packages/sdk/fixtures/rest/index.ts"),
-    // The Apps setup sample planner. Settings host tests replay its option
-    // sources and connection test through QuickJS.
-    ("sample_agent", "packages/sdk/fixtures/setup/index.ts"),
-];
+/// Directories under `dir` that contain `index.ts`, sorted. Every reviewed
+/// planner in `plugins/<id>/index.ts` is bundled as `$OUT_DIR/<id>.js`, so a
+/// new plugin needs no change here.
+fn discover(dir: &str) -> Vec<String> {
+    let mut found: Vec<String> = fs::read_dir(dir)
+        .unwrap_or_else(|_| panic!("missing {dir}"))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().join("index.ts").is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    found.sort();
+    for id in &found {
+        assert!(
+            id.starts_with(|c: char| c.is_ascii_lowercase())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            "invalid plugin directory {dir}/{id}"
+        );
+    }
+    found
+}
 
 fn bundle(id: &str, entry: Option<&str>, output: &Path) {
     let status = Command::new("bun")
@@ -84,20 +97,43 @@ fn main() {
         assert!(setup.success(), "Apps setup manifest build failed");
     }
 
-    for id in PLUGINS {
+    // `$OUT_DIR/bundles.rs` registers every bundle with the generic tool
+    // dispatcher. Test-only SDK fixtures in `packages/sdk/fixtures/<dir>` are
+    // bundled as `<dir>_fixture` and registered only in test builds.
+    let mut registry = String::from("pub(crate) const BUNDLES: &[(&str, &str)] = &[\n");
+    let plugins = discover("plugins");
+    for id in &plugins {
         bundle(id, None, &output);
+        writeln!(
+            registry,
+            "    (\"{id}\", include_str!(concat!(env!(\"OUT_DIR\"), \"/{id}.js\"))),"
+        )
+        .unwrap();
     }
     // Planner registry for the settings host: plugin id → reviewed bundle.
     // A setup entry without a planner here is inactive.
-    let planners: String = PLUGINS
+    let planners: String = plugins
         .iter()
         .map(|id| format!("({id:?}, include_str!(concat!(env!(\"OUT_DIR\"), \"/{id}.js\"))),\n"))
         .collect();
-    std::fs::write(output.join("planners.rs"), format!("&[\n{planners}]\n"))
+    fs::write(output.join("planners.rs"), format!("&[\n{planners}]\n"))
         .expect("write planner registry");
-    for (id, entry) in FIXTURES {
-        bundle(id, Some(entry), &output);
+    registry.push_str("];\n#[cfg(test)]\npub(crate) const FIXTURE_BUNDLES: &[(&str, &str)] = &[\n");
+    for dir in discover("packages/sdk/fixtures") {
+        let id = FIXTURE_IDS
+            .iter()
+            .find(|(d, _)| *d == dir)
+            .map_or_else(|| format!("{dir}_fixture"), |(_, id)| (*id).to_string());
+        let entry = format!("packages/sdk/fixtures/{dir}/index.ts");
+        bundle(&id, Some(&entry), &output);
+        writeln!(
+            registry,
+            "    (\"{id}\", include_str!(concat!(env!(\"OUT_DIR\"), \"/{id}.js\"))),"
+        )
+        .unwrap();
     }
+    registry.push_str("];\n");
+    fs::write(output.join("bundles.rs"), registry).unwrap();
 
     // Keep the frontend in Cargo's profile-specific build directory. No
     // source-tree assets are rewritten and no package installs occur here.
