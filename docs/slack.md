@@ -40,6 +40,12 @@ For requests taking longer than half a second, Hoot shows **Hoot is working…**
 
 Short answers stay in one reply. Long answers continue in the same thread, with up to four 3,000-character sections per post. Only the first post mentions the requester. Hoot waits for confirmation before scheduling the next part and rechecks access each time. A rate limit retries that part. An uncertain write waits for a verified Slack echo. Earlier posts remain visible if access changes, but only a fully confirmed answer enters shared history.
 
+### Approving a change
+
+Review the destination and exact change in Hoot’s thread reply. Only the requester can approve or cancel within ten minutes. The first accepted decision replaces the buttons on that reply. Cancellation names the requester. Approval shows progress while Hoot rechecks access and applies the change.
+
+The same reply shows the result and approver. A verified issue creation includes the approved title and issue link. A start receipt means the task has started. If access or the proposal changed, review a fresh proposal. If Hoot could not verify the outcome, check the service before requesting another change. Hoot can retry the Slack edit without repeating the operation.
+
 ## 3. Pin the installation
 
 Hoot reads these eight environment variables at startup. Inject them into the process through your deployment's secret manager. The example environment file is a template. Keep tokens and the client secret out of Git, shell history and logs.
