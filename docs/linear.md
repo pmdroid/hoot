@@ -41,7 +41,7 @@ Choose a model with tool calling in Apps → OpenRouter. Ask `@Hoot which Linear
 
 Ask `@Hoot what’s still open for PAS?` or use a team name. Hoot can discover the team key and call `linear_list_open_issues` in the same turn. Each page contains up to ten issues in triage, backlog, unstarted or started states. Issues without a project are included. Try following up with `Can you create a test issue for that team?` A description is optional.
 
-Search up to ten matching issue titles across all accessible projects or a specific project. Try `@Hoot find Linear issues about timeouts in Checkout`. An issue lookup like `@Hoot is ENG-42 done?` also works on accessible issues without a project.
+`linear_search_issue_titles` matches a substring of up to 100 UTF-8 bytes in titles only. It returns up to ten results across visible teams or within one project. Use `linear_get_issue` for a key such as `ENG-42`. The team key takes 1–32 uppercase ASCII letters or digits. The number after the hyphen must be 1–2147483647 without leading zeros. Try `@Hoot find Linear issues about timeouts in Checkout`. An issue lookup like `@Hoot is ENG-42 done?` also works on accessible issues without a project.
 
 To draft a team issue without a project, try `@Hoot create an issue for team PAS without a project titled Test checkout. Description is Verify checkout on staging.` Include the project name or ID if you want one. Hoot checks the destination against Linear before drafting. If names collide or more than one team could own the issue, it asks for clarification. Check the team and whether the preview names a project or says “without a project”. Hoot checks them again before applying a confirmation.
 

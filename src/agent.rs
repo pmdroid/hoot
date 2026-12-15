@@ -175,6 +175,7 @@ where
     let mut builder = openrouter::builder(
         input.model,
         tools,
+        tools && scope.is_some(),
         complete,
         failure.clone(),
         offer.guidance(),

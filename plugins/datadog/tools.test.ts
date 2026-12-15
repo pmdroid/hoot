@@ -10,11 +10,11 @@ const schema = (name: string) => z.fromJSONSchema(byName().get(name).parameters)
 test("the five public Datadog tools and the Apps test bind to the reviewed planner operations", () => {
   expect(manifest().tools.map((t: any) => [t.name, t.operation, t.access, t.capabilities])).toEqual(
     [
+      ["datadog_list_alerting_monitors", "alerts", "read", ["datadog"]],
       ["datadog_list_monitors", "monitors", "read", ["datadog"]],
-      ["datadog_monitors", "alerts", "read", ["datadog"]],
       ["datadog_query_metrics", "metrics", "read", ["datadog"]],
       ["datadog_search_logs", "logs", "read", ["datadog"]],
-      ["datadog_traces", "traces", "read", ["datadog"]],
+      ["datadog_search_traces", "traces", "read", ["datadog"]],
     ],
   );
   expect([...plugin.operations!].sort()).toEqual([
@@ -25,7 +25,7 @@ test("the five public Datadog tools and the Apps test bind to the reviewed plann
     "setup_validate",
     "traces",
   ]);
-  expect(manifest().legacy).toEqual([]);
+  expect(manifest().legacy).toHaveLength(2);
 });
 
 test("each example plans one read for its bound operation", () => {
@@ -37,14 +37,14 @@ test("each example plans one read for its bound operation", () => {
 
 test("active alerts and monitor search stay distinct", () => {
   const tools = byName();
-  const alerts = tools.get("datadog_monitors");
+  const alerts = tools.get("datadog_list_alerting_monitors");
   const search = tools.get("datadog_list_monitors");
   expect(alerts.parameters.properties).toEqual({});
   expect(alerts.example).toEqual({});
   expect(alerts.description).toMatch(/alerting now/);
   expect(alerts.description).toContain("datadog_list_monitors");
   expect(search.description).toMatch(/any state/);
-  expect(search.description).toContain("datadog_monitors");
+  expect(search.description).toContain("datadog_list_alerting_monitors");
   // The alert lookup ignores any query and always asks for alerting monitors.
   expect(plugin.run({ operation: "alerts", args: {}, results: [] })).toEqual({
     read: { operation: "alerts", options: { query: "status:alert", limit: 10 } },
@@ -52,7 +52,9 @@ test("active alerts and monitor search stay distinct", () => {
   expect(plugin.run({ operation: "monitors", args: {}, results: [] })).toEqual({
     read: { operation: "monitors", options: { query: "", limit: 10 } },
   });
-  expect(schema("datadog_monitors").safeParse({ query: "checkout" }).success).toBe(false);
+  expect(schema("datadog_list_alerting_monitors").safeParse({ query: "checkout" }).success).toBe(
+    false,
+  );
   expect(schema("datadog_list_monitors").safeParse({}).success).toBe(true);
 });
 
@@ -72,15 +74,15 @@ test("descriptions and instructions explain units, filters, trace IDs and aggreg
   const p = manifest();
   expect(p.instructions).toMatch(/minutes ending now, 1 to 1440/);
   expect(p.instructions).toMatch(/service and environment as separate tags/);
-  expect(p.instructions).toMatch(/hex trace ID belongs in datadog_traces/);
+  expect(p.instructions).toMatch(/hex trace ID belongs in datadog_search_traces/);
   expect(p.instructions).toMatch(/aggregation combines every matching series/);
-  expect(p.instructions).toMatch(/datadog_monitors/);
+  expect(p.instructions).toMatch(/datadog_list_alerting_monitors/);
   expect(p.instructions).not.toMatch(/datadoghq|key|secret/i);
 
-  const traces = tools.get("datadog_traces");
+  const traces = tools.get("datadog_search_traces");
   expect(traces.description).toMatch(/hexadecimal APM trace ID/);
-  expect(tools.get("datadog_search_logs").description).toMatch(/datadog_traces/);
-  for (const name of ["datadog_search_logs", "datadog_traces", "datadog_query_metrics"]) {
+  expect(tools.get("datadog_search_logs").description).toMatch(/datadog_search_traces/);
+  for (const name of ["datadog_search_logs", "datadog_search_traces", "datadog_query_metrics"]) {
     const props = tools.get(name).parameters.properties;
     expect(props.minutes.description, name).toMatch(/minutes/);
     expect(props.service.description, name).toMatch(/service tag/);
@@ -94,19 +96,19 @@ test("descriptions and instructions explain units, filters, trace IDs and aggreg
 
 test("typed schemas reject calls the host would reject", () => {
   const valid: [string, unknown][] = [
-    ["datadog_monitors", {}],
+    ["datadog_list_alerting_monitors", {}],
     ["datadog_list_monitors", { query: "checkout latency" }],
     ["datadog_search_logs", { query: "", minutes: 1440, environment: "prod" }],
-    ["datadog_traces", { query: "4bf92f3577b34da6a3ce929d0e0e4736", minutes: 15 }],
+    ["datadog_search_traces", { query: "4bf92f3577b34da6a3ce929d0e0e4736", minutes: 15 }],
     ["datadog_query_metrics", { metric: "a.b_c", aggregation: "sum", minutes: 1, service: "api" }],
   ];
   const invalid: [string, unknown][] = [
-    ["datadog_monitors", { monitor_id: 1 }],
+    ["datadog_list_alerting_monitors", { monitor_id: 1 }],
     ["datadog_list_monitors", { query: "status:alert" }],
     ["datadog_search_logs", { query: "x", minutes: 1.5 }],
     ["datadog_search_logs", { query: "x", minutes: 30, service: "api prod" }],
-    ["datadog_traces", { query: "x", minutes: 2000 }],
-    ["datadog_traces", { minutes: 30 }],
+    ["datadog_search_traces", { query: "x", minutes: 2000 }],
+    ["datadog_search_traces", { minutes: 30 }],
     ["datadog_query_metrics", { metric: "avg:a{*}", aggregation: "avg", minutes: 5 }],
     ["datadog_query_metrics", { metric: "a", aggregation: "p95", minutes: 5 }],
   ];

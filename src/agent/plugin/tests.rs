@@ -41,7 +41,7 @@ pub(crate) fn manifest() -> Value {
     extra["name"] = json!("datadog_recent_errors");
     extra["local_name"] = json!("recent_errors");
     extra["description"] = json!(
-        "Find recent error log metadata for one service. Use datadog_traces for spans. Example arguments: {\"minutes\":30,\"query\":\"error\",\"service\":\"api\"}"
+        "Find recent error log metadata for one service. Use datadog_search_traces for spans. Example arguments: {\"minutes\":30,\"query\":\"error\",\"service\":\"api\"}"
     );
     extra["example"] = json!({"minutes":30,"query":"error","service":"api"});
     extra["parameters"]["examples"] = json!([extra["example"]]);
@@ -131,11 +131,11 @@ async fn a_fixture_adds_tools_for_approved_operations_without_rust_tools() {
         names(&offer),
         BTreeSet::from([
             "datadog_list_monitors",
-            "datadog_monitors",
+            "datadog_list_alerting_monitors",
             "datadog_query_metrics",
             "datadog_recent_errors",
             "datadog_search_logs",
-            "datadog_traces",
+            "datadog_search_traces",
             "linear_draft_comment",
             "linear_find_issues",
         ])
@@ -204,9 +204,12 @@ async fn invalid_arguments_never_reach_the_host() {
         assert!(host.calls.lock().unwrap().is_empty());
         assert_eq!(host.failure.get(), Some(&Failure::Model));
     }
-    assert!(!offer.valid("datadog_traces", r#"["x",5]"#));
-    assert!(!offer.valid("datadog_traces", r#"{"query":"x","minutes":5,"minutes":6}"#));
-    assert!(offer.valid("datadog_traces", r#"{"query":"x","minutes":5}"#));
+    assert!(!offer.valid("datadog_search_traces", r#"["x",5]"#));
+    assert!(!offer.valid(
+        "datadog_search_traces",
+        r#"{"query":"x","minutes":5,"minutes":6}"#
+    ));
+    assert!(offer.valid("datadog_search_traces", r#"{"query":"x","minutes":5}"#));
 
     // A schema looser than the host never widens what the host accepts.
     let mut m = manifest();
@@ -281,7 +284,7 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
                 .remove("operations");
         }),
         ("output for a host-bound operation", |m| {
-            tool(m, "datadog_traces")["output"] =
+            tool(m, "datadog_search_traces")["output"] =
                 json!({"type":"object","properties":{},"additionalProperties":false})
         }),
         ("unknown manifest field", |m| m["code"] = json!("x")),
@@ -293,31 +296,31 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
             m["providers"].as_array_mut().unwrap().push(copy);
         }),
         ("duplicate tool", |m| {
-            let copy = tool(m, "datadog_traces").clone();
+            let copy = tool(m, "datadog_search_traces").clone();
             tools_of(m, "datadog").push(copy);
         }),
         ("downgraded write", |m| {
             tool(m, "linear_draft_comment")["access"] = json!("read")
         }),
         ("upgraded read", |m| {
-            tool(m, "datadog_traces")["access"] = json!("write")
+            tool(m, "datadog_search_traces")["access"] = json!("write")
         }),
         ("unknown operation", |m| {
-            tool(m, "datadog_traces")["operation"] = json!("delete")
+            tool(m, "datadog_search_traces")["operation"] = json!("delete")
         }),
         ("malformed capability", |m| {
-            tool(m, "datadog_traces")["capabilities"] = json!(["Fixture!"])
+            tool(m, "datadog_search_traces")["capabilities"] = json!(["Fixture!"])
         }),
         ("capability that bypasses grants", |m| {
-            tool(m, "datadog_traces")["capabilities"] = json!(["always"])
+            tool(m, "datadog_search_traces")["capabilities"] = json!(["always"])
         }),
         ("host-owned standalone name", |m| {
             let t = tool(m, "linear_find_issues");
-            t["name"] = json!("linear_issue");
-            t["local_name"] = json!("issue");
+            t["name"] = json!("linear_get_issue");
+            t["local_name"] = json!("get_issue");
         }),
         ("host-owned Slack name", |m| {
-            tool(m, "datadog_traces")["name"] = json!("slack_read_channel")
+            tool(m, "datadog_search_traces")["name"] = json!("slack_read_channel")
         }),
         ("advertised legacy name", |m| {
             m["providers"][1]["legacy"][0]["name"] = json!("linear_find_issues")
@@ -331,14 +334,15 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
             t["example"]["body"] = json!("x".repeat(2000));
         }),
         ("unsupported schema keyword", |m| {
-            tool(m, "datadog_traces")["parameters"]["properties"]["query"]["format"] =
+            tool(m, "datadog_search_traces")["parameters"]["properties"]["query"]["format"] =
                 json!("email")
         }),
         ("non-strict schema", |m| {
-            tool(m, "datadog_traces")["parameters"]["additionalProperties"] = json!(true)
+            tool(m, "datadog_search_traces")["parameters"]["additionalProperties"] = json!(true)
         }),
         ("invalid pattern", |m| {
-            tool(m, "datadog_traces")["parameters"]["properties"]["query"]["pattern"] = json!("(")
+            tool(m, "datadog_search_traces")["parameters"]["properties"]["query"]["pattern"] =
+                json!("(")
         }),
         ("write guidance without a write tool", |m| {
             m["providers"][0]["write_instructions"] = json!("Confirm changes.")
@@ -356,16 +360,16 @@ fn a_capability_no_grant_names_keeps_the_tool_hidden() {
     // Capabilities are not a host list. A tool needing one that no approved
     // grant of its own plugin names is simply never offered.
     let mut m = manifest();
-    tool(&mut m, "datadog_traces")["capabilities"] = json!(["datadog", "fixture"]);
+    tool(&mut m, "datadog_search_traces")["capabilities"] = json!(["datadog", "fixture"]);
     let offer = catalog(&m).offer(&workspace());
-    assert!(!names(&offer).contains("datadog_traces"));
+    assert!(!names(&offer).contains("datadog_search_traces"));
     assert!(names(&offer).contains("datadog_search_logs"));
 
     // Another plugin's grant never satisfies it either.
     let mut w = workspace();
     w.grants.0[0].capabilities.push("fixture".into());
     assert_ne!(w.grants.0[0].plugin, "datadog");
-    assert!(!names(&catalog(&m).offer(&w)).contains("datadog_traces"));
+    assert!(!names(&catalog(&m).offer(&w)).contains("datadog_search_traces"));
     let datadog = w
         .grants
         .0
@@ -373,7 +377,7 @@ fn a_capability_no_grant_names_keeps_the_tool_hidden() {
         .find(|g| g.plugin == "datadog")
         .unwrap();
     datadog.capabilities.push("fixture".into());
-    assert!(names(&catalog(&m).offer(&w)).contains("datadog_traces"));
+    assert!(names(&catalog(&m).offer(&w)).contains("datadog_search_traces"));
 }
 
 #[tokio::test]
@@ -399,7 +403,7 @@ async fn revoked_access_between_offer_and_call_is_terminal() {
     let host = Host::new(granted(disconnected));
     let args = json!({"query":"x","minutes":5});
     assert!(
-        call(&offer.tools(&host), "datadog_traces", args)
+        call(&offer.tools(&host), "datadog_search_traces", args)
             .await
             .is_err()
     );
@@ -582,11 +586,11 @@ async fn host_and_sdk_runs_offer_each_name_once() {
     assert_eq!(unique.len(), names.len(), "duplicate tool names");
     for name in [
         "datadog_recent_errors",
-        "datadog_monitors",
+        "datadog_list_alerting_monitors",
         "datadog_list_monitors",
         "slack_read_channel",
-        "artifact_html",
-        "config_connections",
+        "artifact_create_html",
+        "hoot_list_connections",
     ] {
         assert!(unique.contains(name), "{name}");
     }
@@ -595,7 +599,7 @@ async fn host_and_sdk_runs_offer_each_name_once() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["function"]["name"] == "datadog_monitors")
+        .find(|t| t["function"]["name"] == "datadog_list_alerting_monitors")
         .unwrap();
     assert!(
         alerts["function"]["description"]
@@ -635,14 +639,14 @@ async fn a_rejected_batch_runs_no_tool_and_a_valid_call_rechecks_live_scope() {
             "datadog_recent_errors",
             json!({"query":"timeout","minutes":30}),
         ),
-        ("datadog_traces", json!({"query":"x","minutes":5000})),
+        ("datadog_search_traces", json!({"query":"x","minutes":5000})),
     ]);
     let (requests, result) = exchange(mixed(), true, vec![invalid]).await;
     assert_eq!(requests.len(), 1);
     assert_eq!(result.err(), Some(Failure::Model));
 
     // The alert lookup takes no arguments, so a monitor ID rejects the batch.
-    let legacy = batch(&[("datadog_monitors", json!({"monitor_id":101}))]);
+    let legacy = batch(&[("datadog_list_alerting_monitors", json!({"monitor_id":101}))]);
     let (requests, result) = exchange(mixed(), true, vec![legacy]).await;
     assert_eq!(requests.len(), 1);
     assert_eq!(result.err(), Some(Failure::Model));
@@ -675,10 +679,10 @@ fn datadog_only() -> Workspace {
 
 const DATADOG: [&str; 5] = [
     "datadog_list_monitors",
-    "datadog_monitors",
+    "datadog_list_alerting_monitors",
     "datadog_query_metrics",
     "datadog_search_logs",
-    "datadog_traces",
+    "datadog_search_traces",
 ];
 
 #[test]
@@ -706,7 +710,7 @@ fn bundled_datadog_tools_and_instructions_are_what_the_model_receives() {
             "{name}"
         );
     }
-    let alerts = &defs["datadog_monitors"];
+    let alerts = &defs["datadog_list_alerting_monitors"];
     assert_eq!(alerts.parameters["properties"], json!({}));
     assert!(alerts.parameters.get("required").is_none());
     assert!(alerts.description.contains("alerting now"));
@@ -717,7 +721,7 @@ fn bundled_datadog_tools_and_instructions_are_what_the_model_receives() {
             .contains("any state")
     );
     assert!(
-        defs["datadog_traces"]
+        defs["datadog_search_traces"]
             .description
             .contains("hexadecimal APM trace ID")
     );
@@ -728,7 +732,7 @@ fn bundled_datadog_tools_and_instructions_are_what_the_model_receives() {
     );
     for name in [
         "datadog_search_logs",
-        "datadog_traces",
+        "datadog_search_traces",
         "datadog_query_metrics",
     ] {
         let p = &defs[name].parameters;
@@ -745,10 +749,10 @@ fn bundled_datadog_tools_and_instructions_are_what_the_model_receives() {
     let guidance = offer.guidance();
     assert_eq!(guidance.matches("- Datadog: ").count(), 1);
     for phrase in [
-        "datadog_monitors",
+        "datadog_list_alerting_monitors",
         "minutes ending now, 1 to 1440",
         "service and environment as separate tags",
-        "trace ID belongs in datadog_traces",
+        "trace ID belongs in datadog_search_traces",
         "aggregation combines every matching series",
     ] {
         assert!(guidance.contains(phrase), "{phrase}");
@@ -767,7 +771,7 @@ async fn the_two_monitor_tools_run_distinct_host_operations_on_every_instance() 
         let host = Host::new(datadog_only());
         let tools = offer.tools(&host);
         for (name, args) in [
-            ("datadog_monitors", json!({})),
+            ("datadog_list_alerting_monitors", json!({})),
             ("datadog_list_monitors", json!({"query":"checkout"})),
             ("datadog_list_monitors", json!({})),
             (
@@ -775,7 +779,7 @@ async fn the_two_monitor_tools_run_distinct_host_operations_on_every_instance() 
                 json!({"query":"timeout","minutes":30,"service":"api","environment":"prod"}),
             ),
             (
-                "datadog_traces",
+                "datadog_search_traces",
                 json!({"query":"4bf92f3577b34da6","minutes":60}),
             ),
             (
@@ -806,8 +810,11 @@ async fn the_two_monitor_tools_run_distinct_host_operations_on_every_instance() 
 async fn invalid_datadog_calls_never_reach_the_host() {
     let offer = Arc::new(bundled().offer(&datadog_only()));
     for (name, args) in [
-        ("datadog_monitors", json!({"monitor_id":101})),
-        ("datadog_monitors", json!({"query":"checkout"})),
+        ("datadog_list_alerting_monitors", json!({"monitor_id":101})),
+        (
+            "datadog_list_alerting_monitors",
+            json!({"query":"checkout"}),
+        ),
         ("datadog_list_monitors", json!({"query":"status:alert"})),
         ("datadog_list_monitors", json!({"query":"x".repeat(101)})),
         ("datadog_search_logs", json!({"query":"x"})),
@@ -822,10 +829,10 @@ async fn invalid_datadog_calls_never_reach_the_host() {
             json!({"query":"x","minutes":30,"environment":""}),
         ),
         (
-            "datadog_traces",
+            "datadog_search_traces",
             json!({"query":"trace_id:abc","minutes":30}),
         ),
-        ("datadog_traces", json!({"query":"x","minutes":"30"})),
+        ("datadog_search_traces", json!({"query":"x","minutes":"30"})),
         (
             "datadog_query_metrics",
             json!({"metric":"avg:cpu{*}","aggregation":"avg","minutes":5}),
@@ -842,9 +849,9 @@ async fn invalid_datadog_calls_never_reach_the_host() {
         assert_eq!(host.failure.get(), Some(&Failure::Model));
     }
     // Removed hardcoded names are not valid on their own.
-    assert!(!valid_arguments("datadog_monitors", "{}"));
+    assert!(!valid_arguments("datadog_list_alerting_monitors", "{}"));
     assert!(!valid_arguments(
-        "datadog_traces",
+        "datadog_search_traces",
         r#"{"query":"x","minutes":5}"#
     ));
 }
@@ -866,7 +873,7 @@ async fn disconnected_or_unapproved_datadog_is_neither_offered_nor_run() {
     // Offered, then disconnected or unshared before the call: terminal, no read.
     let offer = Arc::new(catalog.offer(&datadog_only()));
     for live in [granted(disconnected), granted(pending)] {
-        for name in ["datadog_monitors", "datadog_list_monitors"] {
+        for name in ["datadog_list_alerting_monitors", "datadog_list_monitors"] {
             let host = Host::new(live.clone());
             assert!(call(&offer.tools(&host), name, json!({})).await.is_err());
             assert_eq!(host.failure.get(), Some(&Failure::Revoked));
@@ -884,14 +891,14 @@ async fn ask_bundled(replies: Vec<Value>) -> (Vec<Value>, Result<Answer, Failure
 async fn natural_language_datadog_requests_reach_the_bound_tools() {
     // "Is anything alerting?" and "compare logs and traces" style requests.
     for calls in [
-        vec![("datadog_monitors", json!({}))],
+        vec![("datadog_list_alerting_monitors", json!({}))],
         vec![
             (
                 "datadog_search_logs",
                 json!({"query":"timeout","minutes":30,"service":"checkout","environment":"prod"}),
             ),
             (
-                "datadog_traces",
+                "datadog_search_traces",
                 json!({"query":"timeout","minutes":30,"service":"checkout","environment":"prod"}),
             ),
         ],

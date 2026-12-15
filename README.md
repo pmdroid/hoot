@@ -82,19 +82,19 @@ A text-only model can discuss shared evidence. It cannot initiate service reads.
 
 ### Agent loop and sessions
 
-Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, connected Datadog sites also enable `datadog_monitors`. Linear tools, including the `linear_issue` lookup, and their guidance come from [plugins/linear/tools.ts](plugins/linear/tools.ts). A run allows up to six distinct tool calls across providers and seven model requests. Rig can request a batch or use earlier results to plan the next lookup. Temporary read failures and failed model requests can retry twice with backoff. Model attempts share the same seven-request limit and retrying a model step preserves completed tool results. Calls run serially within the 90-second investigation deadline. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
+Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, connected Datadog sites also enable `datadog_list_alerting_monitors`. Linear tools, including the `linear_get_issue` lookup, and their guidance come from [plugins/linear/tools.ts](plugins/linear/tools.ts). A run allows up to six distinct tool calls across providers and seven model requests. Rig can request a batch or use earlier results to plan the next lookup. Temporary read failures and failed model requests can retry twice with backoff. Model attempts share the same seven-request limit and retrying a model step preserves completed tool results. Calls run serially within the 90-second investigation deadline. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
 
 Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentry errors with Datadog traces and find related Linear issues.`
 
 | Capability | Rig tools |
 | --- | --- |
-| GitHub | `github_list_repositories`, `github_search_code`, `github_read_file`, `github_list_issues`, `github_get_issue`, `github_list_pull_requests`, `github_get_pull_request`, `github_pull_request_files`, `github_checks` |
-| Linear | `linear_list_projects`, `linear_list_teams`, `linear_get_project`, `linear_list_open_issues`, `linear_search_issues`, `linear_issue`, `linear_create_issue`, `linear_comment`, `linear_update_status`, `linear_follow_issue` |
-| Datadog | `datadog_monitors`, `datadog_list_monitors`, `datadog_search_logs`, `datadog_query_metrics`, `datadog_traces` |
-| Sentry | `sentry_issues`, `sentry_issue_details`, `sentry_search_events`, `sentry_stack_trace`, `sentry_releases` |
-| Slack | `slack_read_channel`, `slack_search_messages`, `response_behavior` |
-| Visuals | `artifact_html`, `artifact_render` |
-| Configuration | `config_connections`, `manage_connection` |
+| GitHub | `github_list_repositories`, `github_search_code`, `github_read_file`, `github_list_issues`, `github_get_issue`, `github_list_pull_requests`, `github_get_pull_request`, `github_list_pull_request_files`, `github_list_checks` |
+| Linear | `linear_list_projects`, `linear_list_teams`, `linear_get_project`, `linear_list_open_issues`, `linear_search_issue_titles`, `linear_get_issue`, `linear_create_issue`, `linear_add_comment`, `linear_update_status`, `linear_follow_issue` |
+| Datadog | `datadog_list_alerting_monitors`, `datadog_list_monitors`, `datadog_search_logs`, `datadog_query_metrics`, `datadog_search_traces` |
+| Sentry | `sentry_list_projects`, `sentry_list_environments`, `sentry_list_issues` (fixed scope) or `sentry_list_project_issues` (all projects), `sentry_get_issue`, `sentry_search_events`, `sentry_get_stack_trace`, `sentry_list_releases` |
+| Slack | `slack_read_channel`, `slack_search_messages`, `slack_set_response_mode` |
+| Visuals | `artifact_create_html`, `artifact_render_png` |
+| Configuration | `hoot_list_connections`, `hoot_manage_connection` |
 
 Requested mockups and diagrams are posted as images in the thread without a preview, with **Download HTML** and **Regenerate** buttons for the requester. Hoot previews one action per investigation. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management, mockups and diagrams.
 

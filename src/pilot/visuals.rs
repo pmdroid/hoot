@@ -23,8 +23,8 @@ impl crate::AccessPolicy for Switchable {
 fn draw(caption: &str) -> [Value; 2] {
     [
         batch(&[
-            ("artifact_html", json!({"html":RULECHECK})),
-            ("artifact_render", json!({})),
+            ("artifact_create_html", json!({"html":RULECHECK})),
+            ("artifact_render_png", json!({})),
         ]),
         smart_reply(caption),
     ]
@@ -351,8 +351,8 @@ async fn requested_diagram_posts_one_threaded_png_with_working_buttons(db: PgPoo
     p.renderer.fail.store(true, Ordering::Relaxed);
     p.providers.choices.lock().unwrap().extend([
         batch(&[
-            ("artifact_html", json!({"html":RULECHECK})),
-            ("artifact_render", json!({})),
+            ("artifact_create_html", json!({"html":RULECHECK})),
+            ("artifact_render_png", json!({})),
         ]),
         smart_reply(RULECHECK),
     ]);
@@ -366,7 +366,7 @@ async fn requested_diagram_posts_one_threaded_png_with_working_buttons(db: PgPoo
 
     // 8. External mutations keep their approval.
     p.providers.choices.lock().unwrap().push_back(batch(&[(
-        "linear_comment",
+        "linear_add_comment",
         json!({"identifier":"ENG-42","body":"Diagram posted"}),
     )]));
     p.mention(4, "U1", "Comment on ENG-42 that the diagram is posted")

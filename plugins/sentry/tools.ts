@@ -3,7 +3,7 @@
 // the handlers in ./index.ts and the host in src/providers/sentry.rs, which
 // resolves the approved scope, checks identity and builds links. Constraints
 // mirror Action::valid in src/tools.rs. The host checks both on every call.
-import { defineTools, tool, z } from "../../packages/sdk/tools";
+import { decimalPattern, defineTools, tool, utf8, z } from "../../packages/sdk/tools";
 import plugin from "./index";
 
 const PROJECT = /^[A-Za-z0-9-]{1,64}\/[A-Za-z0-9._-]{1,64}$/;
@@ -13,13 +13,13 @@ const project = z
   .string()
   .regex(PROJECT)
   .describe(
-    "Exact org/project from sentry_list_projects, such as acme/api. Never guess or shorten it.",
+    "Exact org/project from sentry_list_projects, such as acme/api. Each part is 1–64 ASCII letters, digits or hyphens. The project also allows dots and underscores.",
   );
 const environment = z
   .string()
   .regex(ENVIRONMENT)
   .describe(
-    "Exact environment name from sentry_list_environments, such as production. Case matters.",
+    "Exact environment name from sentry_list_environments, such as production. Case matters. Use 1–64 ASCII letters, digits, dots, underscores or hyphens.",
   );
 const scoped = {
   project: project
@@ -35,15 +35,22 @@ const scoped = {
 };
 const issueId = z
   .string()
-  .regex(/^[1-9][0-9]{0,19}$/)
+  .regex(new RegExp(`^${decimalPattern("18446744073709551615")}$`))
   .describe(
-    "Numeric Sentry issue (group) ID as a decimal string, such as 4512345678. Not a short ID like API-1A3 and not an event ID.",
+    "Numeric Sentry issue (group) ID as a decimal string from 1 to 18446744073709551615 without leading zeros, such as 4512345678. Not a short ID like API-1A3 and not an event ID.",
   );
 
 const read = ["sentry"] as const;
 
 export default defineTools({
   plugin,
+  legacy: {
+    sentry_issues: "list_issues",
+    sentry_project_issues: "list_project_issues",
+    sentry_issue_details: "get_issue",
+    sentry_stack_trace: "get_stack_trace",
+    sentry_releases: "list_releases",
+  },
   displayName: "Sentry",
   description:
     "Sentry projects, environments, issue summaries, error events, sanitized in-app stack frames and project releases visible to the channel's approved Sentry connection.",
@@ -65,21 +72,24 @@ export default defineTools({
       description:
         "Discover accessible Sentry projects as org/project names, 25 per page. Use before any scoped read when the project is not already known. Pass next_cursor as after for more and say when the list is partial. Use sentry_list_environments for deployment names.",
       input: z.strictObject({
-        query: z
-          .string()
-          .min(1)
-          .max(130)
-          .regex(/\S/)
+        query: utf8(
+          z
+            .string()
+            .min(1)
+            // oxlint-disable-next-line no-control-regex -- Match the host text predicate.
+            .regex(/^(?=[\s\S]*\S)[^\u0000-\u0009\u000B-\u001F\u007F-\u009F]*$/),
+          130,
+        )
           .optional()
           .describe(
-            "Optional case-insensitive substring of org/project, up to 130 characters. Omit to list all.",
+            "Optional case-insensitive substring of org/project, nonblank, up to 130 UTF-8 bytes. Only LF allowed among controls. Omit to list all.",
           ),
         after: z
           .string()
           .regex(/^[0-9]{1,10}:[0-9]{1,4}$/)
           .optional()
           .describe(
-            "Copy next_cursor from the previous page unchanged to continue. Omit for the first page.",
+            "Use 1–10 digits, a colon and 1–4 digits. Copy next_cursor from the previous page unchanged to continue. Omit for the first page.",
           ),
       }),
       example: { query: "api" },
@@ -95,19 +105,24 @@ export default defineTools({
       example: { project: "acme/api" },
     }),
     tool({
-      name: "issues",
+      name: "list_issues",
       operation: "issues",
       access: "read",
       capabilities: ["sentry_fixed"],
       description:
         "List up to five issues, most recently seen first, for this channel's approved project and environment over the last 1 to 60 minutes. Takes minutes only. Results include issue IDs, generic categories and counts. For individual events use sentry_search_events.",
       input: z.strictObject({
-        minutes: z.number().int().min(1).max(60).describe("Look-back window in minutes, 1 to 60."),
+        minutes: z
+          .number()
+          .int()
+          .min(1)
+          .max(60)
+          .describe("Look-back ending now in minutes, 1 to 60."),
       }),
       example: { minutes: 30 },
     }),
     tool({
-      name: "project_issues",
+      name: "list_project_issues",
       operation: "issues",
       access: "read",
       capabilities: ["sentry_all"],
@@ -116,12 +131,17 @@ export default defineTools({
       input: z.strictObject({
         project,
         environment,
-        minutes: z.number().int().min(1).max(60).describe("Look-back window in minutes, 1 to 60."),
+        minutes: z
+          .number()
+          .int()
+          .min(1)
+          .max(60)
+          .describe("Look-back ending now in minutes, 1 to 60."),
       }),
       example: { project: "acme/api", environment: "production", minutes: 30 },
     }),
     tool({
-      name: "issue_details",
+      name: "get_issue",
       operation: "details",
       access: "read",
       capabilities: read,
@@ -131,7 +151,7 @@ export default defineTools({
       example: { issue_id: "4512345678" },
     }),
     tool({
-      name: "stack_trace",
+      name: "get_stack_trace",
       operation: "stack",
       access: "read",
       capabilities: read,
@@ -153,27 +173,27 @@ export default defineTools({
       access: "read",
       capabilities: read,
       description:
-        "Find up to ten recent error events with paired issue and event IDs, error types and releases over 1 to 1440 minutes. Use an empty query for all events. For releases use sentry_releases.",
+        "Find up to ten recent error events with paired issue and event IDs, error types and releases over 1 to 1440 minutes. Use an empty query for all events. For releases use sentry_list_releases.",
       input: z.strictObject({
         query: z
           .string()
           .max(100)
           .regex(/^[A-Za-z0-9 ._-]*$/)
           .describe(
-            "Plain search words, or an empty string for all events. Letters, digits, spaces, dots, underscores and hyphens, up to 100 characters. No search syntax.",
+            "Plain search words, or an empty string for all events. ASCII letters, digits, spaces, dots, underscores and hyphens, up to 100 characters. No search syntax.",
           ),
         minutes: z
           .number()
           .int()
           .min(1)
           .max(1440)
-          .describe("Look-back window in minutes, 1 to 1440."),
+          .describe("Look-back ending now in minutes, 1 to 1440."),
         ...scoped,
       }),
       example: { query: "timeout", minutes: 30 },
     }),
     tool({
-      name: "releases",
+      name: "list_releases",
       operation: "releases",
       access: "read",
       capabilities: read,
@@ -185,7 +205,7 @@ export default defineTools({
           .int()
           .min(1)
           .max(43200)
-          .describe("Look-back window in minutes, 1 to 43200."),
+          .describe("Look-back ending now in minutes, 1 to 43200."),
         project: project
           .optional()
           .describe(

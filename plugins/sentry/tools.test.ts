@@ -7,24 +7,24 @@ const manifest = JSON.parse(toolManifest([sentry])).providers[0];
 
 test("declares the eight public Sentry tools on the existing handlers", () => {
   expect(Object.keys(byName).sort()).toEqual([
-    "sentry_issue_details",
-    "sentry_issues",
+    "sentry_get_issue",
+    "sentry_get_stack_trace",
     "sentry_list_environments",
+    "sentry_list_issues",
+    "sentry_list_project_issues",
     "sentry_list_projects",
-    "sentry_project_issues",
-    "sentry_releases",
+    "sentry_list_releases",
     "sentry_search_events",
-    "sentry_stack_trace",
   ]);
   for (const t of sentry.tools) {
     expect(sentry.operations).toContain(t.operation);
     expect(t.access).toBe("read");
   }
   // Both issue lookups run the same handler behind distinct host gates.
-  expect(byName.sentry_issues!.operation).toBe("issues");
-  expect(byName.sentry_project_issues!.operation).toBe("issues");
-  expect(byName.sentry_issues!.capabilities).toEqual(["sentry_fixed"]);
-  expect(byName.sentry_project_issues!.capabilities).toEqual(["sentry_all"]);
+  expect(byName.sentry_list_issues!.operation).toBe("issues");
+  expect(byName.sentry_list_project_issues!.operation).toBe("issues");
+  expect(byName.sentry_list_issues!.capabilities).toEqual(["sentry_fixed"]);
+  expect(byName.sentry_list_project_issues!.capabilities).toEqual(["sentry_all"]);
 });
 
 test("every example satisfies its own schema", () => {
@@ -34,16 +34,16 @@ test("every example satisfies its own schema", () => {
 
 test("schemas reject calls the host would refuse", () => {
   const rejects: [string, unknown][] = [
-    ["sentry_issues", { minutes: 61 }],
-    ["sentry_issues", { minutes: 5, project: "acme/api" }],
-    ["sentry_project_issues", { project: "api", environment: "production", minutes: 5 }],
-    ["sentry_project_issues", { project: "acme/api", minutes: 5 }],
-    ["sentry_issue_details", { issue_id: "API-1A3" }],
-    ["sentry_stack_trace", { issue_id: "1", event_id: "../other" }],
+    ["sentry_list_issues", { minutes: 61 }],
+    ["sentry_list_issues", { minutes: 5, project: "acme/api" }],
+    ["sentry_list_project_issues", { project: "api", environment: "production", minutes: 5 }],
+    ["sentry_list_project_issues", { project: "acme/api", minutes: 5 }],
+    ["sentry_get_issue", { issue_id: "API-1A3" }],
+    ["sentry_get_stack_trace", { issue_id: "1", event_id: "../other" }],
     ["sentry_search_events", { query: "is:unresolved", minutes: 5 }],
     ["sentry_search_events", { query: "", minutes: 1441 }],
-    ["sentry_releases", { minutes: 43201 }],
-    ["sentry_releases", { minutes: 60, environment: "production" }],
+    ["sentry_list_releases", { minutes: 43201 }],
+    ["sentry_list_releases", { minutes: 60, environment: "production" }],
     ["sentry_list_projects", { after: "next" }],
   ];
   for (const [name, args] of rejects)
@@ -61,4 +61,16 @@ test("instructions explain discovery, identifiers and windows once", () => {
     "Releases apply to the whole project",
   ])
     expect(text).toContain(part);
+});
+
+test("group IDs stay exact through the unsigned 64-bit boundary", () => {
+  const input = byName.sentry_get_issue!.input;
+  for (const [issue_id, valid] of [
+    ["18446744073709551615", true],
+    ["18446744073709551616", false],
+    ["099", false],
+    ["0", false],
+  ] as const) {
+    expect(input.safeParse({ issue_id }).success).toBe(valid);
+  }
 });

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 struct Matrix {
     host: BTreeSet<String>,
     removed: Vec<String>,
-    proposed17: BTreeMap<String, String>,
+    renamed: BTreeMap<String, String>,
     providers: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -65,6 +65,41 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
         } else {
             BTreeSet::new()
         };
+        let host = Host::new(w.clone());
+        let dynamic = Arc::new(catalog.offer(&w)).tools(&host);
+        for name in &matrix.host {
+            if !tools {
+                assert!(!wire.contains(name), "disabled reference to {name}");
+                continue;
+            }
+            let def = &request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["function"]["name"] == *name)
+                .unwrap()["function"];
+            let params = &def["parameters"];
+            let example = &params["examples"][0];
+            assert!(
+                def["description"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!(" Example arguments: {example}")),
+                "{name}"
+            );
+            assert!(
+                schema::Object::compile(params).unwrap().check(example),
+                "{name}"
+            );
+            assert!(offer.valid(name, &example.to_string()), "{name}");
+            for bad in ["[]", "null", "{", r#"{"extra":true}"#] {
+                assert!(!offer.valid(name, bad), "{name}");
+            }
+        }
+        if !tools {
+            assert!(wire.contains("No tools are available"));
+            assert!(!wire.contains("Use at most six distinct tool calls"));
+        }
         for provider in providers {
             let id = provider["id"].as_str().unwrap();
             let inventory = &matrix.providers[id];
@@ -89,6 +124,33 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
                     continue;
                 }
                 active = true;
+                assert!(
+                    call(&dynamic, name, t["example"].clone()).await.is_ok(),
+                    "{name}"
+                );
+                for bad in ["[]", "null", "{", r#"{"extra":true}"#] {
+                    assert!(!offer.valid(name, bad), "{name}");
+                }
+                for (field, spec) in t["parameters"]["properties"].as_object().unwrap() {
+                    let Some(limit) = spec["x-maxUtf8Bytes"].as_u64() else {
+                        continue;
+                    };
+                    let mut args = t["example"].clone();
+                    let exact = "é".repeat(limit as usize / 2);
+                    for (value, valid) in [(&exact, true), (&format!("{exact}a"), false)] {
+                        args[field] = json!(value);
+                        assert_eq!(
+                            offer.get(name).unwrap().schema.check(&args),
+                            valid,
+                            "{name}.{field}"
+                        );
+                        assert_eq!(
+                            offer.valid(name, &args.to_string()),
+                            valid,
+                            "{name}.{field}"
+                        );
+                    }
+                }
                 assert!(expected.insert(name.to_owned()), "{name}");
                 let def = request["tools"]
                     .as_array()
@@ -134,21 +196,22 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
             );
         }
         assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
-        seen.extend(actual);
-        for name in matrix.removed.iter().chain(matrix.proposed17.values()) {
-            assert!(!wire.contains(name), "unexpected alias {name}");
+        seen.extend(actual.iter().cloned());
+        for name in matrix.removed.iter().chain(matrix.renamed.keys()) {
+            assert!(
+                !wire
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| word == name),
+                "unexpected alias {name}"
+            );
         }
     }
     for inventory in matrix.providers.values() {
         assert!(inventory.keys().all(|name| seen.contains(name)));
     }
-    assert_eq!(matrix.proposed17.len(), 18);
-    for name in matrix.proposed17.keys() {
-        assert_eq!(
-            seen.contains(name),
-            !matrix.removed.contains(name),
-            "{name}"
-        );
+    assert_eq!(matrix.renamed.len(), 17);
+    for name in matrix.renamed.values() {
+        assert!(seen.contains(name), "{name}");
     }
 }
 
@@ -164,4 +227,26 @@ fn missing_declarations_cannot_fall_back_to_host_parsers() {
         }
     }
     assert!(bundled().probe().guidance().is_empty());
+}
+
+#[test]
+fn host_boundaries_match_the_published_units() {
+    let offer = bundled().offer(&workspace());
+    for (name, field, exact) in [
+        ("slack_search_messages", "query", "é".repeat(50)),
+        (
+            "artifact_create_html",
+            "html",
+            format!("<p>{}a</p>", "é".repeat(1196)),
+        ),
+    ] {
+        assert!(offer.valid(name, &json!({(field):exact}).to_string()));
+        assert!(!offer.valid(name, &json!({(field):format!("{exact}a")}).to_string()));
+    }
+    assert!(!offer.valid(
+        "hoot_manage_connection",
+        r#"{"provider":"openrouter","operation":"disconnect"}"#
+    ));
+    assert!(!offer.valid("slack_set_response_mode", r#"{"mode":"history"}"#));
+    assert!(!offer.valid("artifact_create_html", r#"{"html":"<script></script>"}"#));
 }

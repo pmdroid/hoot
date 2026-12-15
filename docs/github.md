@@ -32,7 +32,7 @@ Enter the ID and secret in **GitHub user OAuth credentials** to authorize a user
 
 Try “Which repositories can you see?”, “Where is the Slack event handler in hoot?” or “What changed in PR 42 and which checks failed?” Hoot reads GitHub.com through the API. It does not clone repositories, run code, push commits or merge pull requests.
 
-Discovery checks the first 100 installations and up to ten pages of 30 repositories for the selected owner. Code search uses GitHub's default branch index. File reads accept a branch or SHA and return bounded text excerpts. Lists and excerpts can be partial.
+Discovery checks the first 100 installations and up to ten pages of 30 repositories for the selected owner. Pass the repository name alone, without the owner or URL. Names allow 1–100 ASCII letters, digits, dots, underscores or hyphens, excluding `.` and `..`. Code search uses GitHub's default branch index. Keywords allow the same characters and spaces, up to 100 characters. Blank searches, paths and qualifiers such as `repo:` are rejected. File reads accept a branch or SHA and return bounded text excerpts. Lists and excerpts can be partial.
 
 The nine tools run through the bundled [GitHub plugin](https://github.com/pmdroid/hoot/blob/main/plugins/github/index.ts). Hoot checks installation membership before every repository read and validates the repository, path and ref. It also decodes files, rejects binary and private key content and refreshes or signs credentials. The plugin chooses page sizes and keeps only shareable fields. Patches, check output, API links and private response fields are never returned. Excerpts stop at 120 lines, about 5000 bytes or 500 characters per line. Hoot removes patches and API links before the plugin sees a response. A read with more than 1 MiB remaining fails rather than returning a partial result. Check the GitHub App permissions, owner login and repository selection if data is missing. To remove access, disconnect GitHub in Apps and revoke the authorization in GitHub settings.
 
@@ -47,8 +47,8 @@ Tool names, descriptions, input schemas, examples and the GitHub agent instructi
 | `github_list_issues` | `issues` |
 | `github_get_pull_request` | `pull` |
 | `github_get_issue` | `issue` |
-| `github_pull_request_files` | `files` |
-| `github_checks` | `checks` |
+| `github_list_pull_request_files` | `files` |
+| `github_list_checks` | `checks` |
 
 ## Generated Apps screen
 

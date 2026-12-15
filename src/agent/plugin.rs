@@ -833,6 +833,7 @@ mod schema {
         String {
             min: Option<usize>,
             max: Option<usize>,
+            max_bytes: Option<usize>,
             pattern: Option<String>,
             choices: Option<Vec<String>>,
         },
@@ -880,6 +881,7 @@ mod schema {
                         "description",
                         "minLength",
                         "maxLength",
+                        "x-maxUtf8Bytes",
                         "pattern",
                         "enum",
                     ],
@@ -903,6 +905,7 @@ mod schema {
                 Kind::String {
                     min: size(spec.get("minLength"))?,
                     max: size(spec.get("maxLength"))?,
+                    max_bytes: size(spec.get("x-maxUtf8Bytes"))?,
                     pattern,
                     choices,
                 }
@@ -1153,11 +1156,16 @@ mod schema {
     fn scalar(kind: &Kind, v: &Value) -> bool {
         match kind {
             Kind::String {
-                min, max, choices, ..
+                min,
+                max,
+                max_bytes,
+                choices,
+                ..
             } => v.as_str().is_some_and(|s| {
                 let n = s.chars().count();
                 min.is_none_or(|m| n >= m)
                     && max.is_none_or(|m| n <= m)
+                    && max_bytes.is_none_or(|m| s.len() <= m)
                     && choices.as_ref().is_none_or(|c| c.iter().any(|c| c == s))
             }),
             Kind::Integer { min, max } => v

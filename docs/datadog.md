@@ -19,10 +19,10 @@ A tool-capable model gets these read-only tools while Datadog is shared with the
 
 | Tool | Use it for |
 | --- | --- |
-| `datadog_monitors` | Monitors that are alerting now. Takes no arguments. This is the same summary as `@Hoot datadog`. |
+| `datadog_list_alerting_monitors` | Monitors that are alerting now. Takes no arguments. This is the same summary as `@Hoot datadog`. |
 | `datadog_list_monitors` | Browsing up to ten monitors in any state, or finding monitors by name keywords. |
 | `datadog_search_logs` | Log metadata matching a phrase. |
-| `datadog_traces` | Indexed APM spans matching a phrase, or one trace by its hexadecimal trace ID. |
+| `datadog_search_traces` | Indexed APM spans matching a phrase, or one trace by its hexadecimal trace ID. |
 | `datadog_query_metrics` | A summary of one metric, combined across matching series with `avg`, `sum`, `min` or `max`. |
 
 Log, trace and metric tools take a window in minutes ending now, from 1 to 1,440. Service and environment are optional exact tag values and never part of the search text. Search text allows letters, digits, spaces, dots, underscores and hyphens, without Datadog query syntax.

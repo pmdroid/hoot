@@ -12,7 +12,7 @@ const words = (what: string) =>
     .max(100)
     .regex(/^[A-Za-z0-9 ._-]*$/)
     .describe(
-      `${what}. Letters, digits, spaces, dots, underscores and hyphens, up to 100 characters. No Datadog query syntax.`,
+      `${what}. ASCII letters, digits, spaces, dots, underscores and hyphens, up to 100 characters. No Datadog query syntax.`,
     );
 const tag = (what: string, example: string) =>
   z
@@ -20,7 +20,7 @@ const tag = (what: string, example: string) =>
     .regex(/^[A-Za-z0-9._-]{1,60}$/)
     .optional()
     .describe(
-      `Optional exact ${what} tag value, such as ${example}. Hoot adds it as a filter. Omit to search every ${what}.`,
+      `Optional exact ${what} tag value, such as ${example}. Use 1–60 ASCII letters, digits, dots, underscores or hyphens. Omit to search every ${what}.`,
     );
 const minutes = z
   .number()
@@ -41,14 +41,15 @@ const read = ["datadog"] as const;
 
 export default defineTools({
   plugin,
+  legacy: { datadog_monitors: "list_alerting_monitors", datadog_traces: "search_traces" },
   displayName: "Datadog",
   description:
     "Alerting monitors, monitor search, log metadata, metric summaries and APM spans from the connected Datadog site.",
   instructions:
-    "Reads cover only the connected Datadog site. No monitor ID is needed. For what is alerting or firing now use datadog_monitors. Use datadog_list_monitors only to browse or find monitors by name. Windows are in minutes ending now, 1 to 1440. Start short and widen only when results are empty. Pass service and environment as separate tags, never in query text. A 16+ hex trace ID belongs in datadog_traces; log search treats it as text. Metric aggregation combines every matching series. Empty results can mean sampling or missing tags. Say when a summary is partial.",
+    "Reads cover only the connected Datadog site. No monitor ID is needed. For what is alerting or firing now use datadog_list_alerting_monitors. Use datadog_list_monitors only to browse or find monitors by name. Windows are in minutes ending now, 1 to 1440. Start short and widen only when results are empty. Pass service and environment as separate tags, never in query text. A 16+ hex trace ID belongs in datadog_search_traces; log search treats it as text. Metric aggregation combines every matching series. Empty results can mean sampling or missing tags. Say when a summary is partial.",
   tools: [
     tool({
-      name: "monitors",
+      name: "list_alerting_monitors",
       operation: "alerts",
       access: "read",
       capabilities: read,
@@ -63,7 +64,7 @@ export default defineTools({
       access: "read",
       capabilities: read,
       description:
-        "Browse up to ten monitors in any state, or filter them by name keywords. Omit query to list the first ten. Returns ID, name and state. For currently alerting monitors use datadog_monitors. For log or span evidence use datadog_search_logs or datadog_traces.",
+        "Browse up to ten monitors in any state, or filter them by name keywords. Omit query to list the first ten. Returns ID, name and state. For currently alerting monitors use datadog_list_alerting_monitors. For log or span evidence use datadog_search_logs or datadog_search_traces.",
       input: z.strictObject({
         query: words("Monitor name keywords, such as checkout latency").optional(),
       }),
@@ -75,7 +76,7 @@ export default defineTools({
       access: "read",
       capabilities: read,
       description:
-        "Find up to ten recent log events by phrase. Returns metadata only: time, status, service, trace ID, HTTP status and error kind. Message bodies are never returned. Use an empty query for all logs in the window. For APM spans or a trace ID lookup use datadog_traces.",
+        "Find up to ten recent log events by phrase. Returns metadata only: time, status, service, trace ID, HTTP status and error kind. Message bodies are never returned. Use an empty query for all logs in the window. For APM spans or a trace ID lookup use datadog_search_traces.",
       input: telemetry("Phrase to match in log events. Empty string for all"),
       example: { query: "timeout", minutes: 30, service: "api" },
     }),
@@ -91,7 +92,7 @@ export default defineTools({
           .string()
           .regex(/^[A-Za-z0-9._]{1,100}$/)
           .describe(
-            "Metric name such as system.cpu.user or trace.http.request.duration. Letters, digits, dots and underscores.",
+            "Metric name such as system.cpu.user or trace.http.request.duration. Use 1–100 ASCII letters, digits, dots or underscores.",
           ),
         aggregation: z
           .enum(["avg", "sum", "min", "max"])
@@ -105,7 +106,7 @@ export default defineTools({
       example: { metric: "system.cpu.user", aggregation: "avg", minutes: 60 },
     }),
     tool({
-      name: "traces",
+      name: "search_traces",
       operation: "traces",
       access: "read",
       capabilities: read,

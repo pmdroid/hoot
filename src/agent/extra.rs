@@ -73,7 +73,7 @@ impl Context {
 // no Rig definition here: its provider declares the tool in
 // `plugins/<id>/tools.ts`, and the row keeps only the host checks. Rig owns dispatch.
 macro_rules! tools{
-    ($($name:literal,$variant:ident,$args:ty,$gate:ident,$bind:literal$(,$desc:literal)?;)*)=>{
+    ($($name:literal,$variant:ident,$args:ty,$gate:ident,$bind:literal$(,$desc:literal,$example:tt)?;)*)=>{
         pub(super) fn valid(name:&str,raw:&str)->bool{
             match name{
                 $($name=>serde_json::from_str::<$args>(raw).is_ok_and(|a|Action::$variant(a).valid()),)*
@@ -102,10 +102,17 @@ macro_rules! tools{
                     type Args=$args;
                     type Output=ToolOutput;
                     type Error=Failure;
-                    fn description(&self)->String{$desc.into()}
+                    fn description(&self)->String{format!("{} Example arguments: {}",$desc,json!($example))}
                     fn parameters(&self)->Value{
                         let mut schema=rig::schemars::schema_for!($args);
-                        schema.remove("$schema");schema.remove("title");schema.to_value()
+                        schema.remove("$schema");
+                        schema.remove("title");
+                        // Schemars omits properties for an empty argument struct.
+                        if schema.get("properties").is_none(){
+                            schema.insert("properties".into(),json!({}));
+                        }
+                        schema.insert("examples".into(),json!([$example]));
+                        schema.to_value()
                     }
                     async fn call(&self,_:&mut ToolContext,args:$args)->Result<ToolOutput,Failure>{
                         self.0.invoke(Action::$variant(args)).await
@@ -125,36 +132,36 @@ tools! {
     "github_read_file",ReadFile,GhFile,github,"github/contents";
     "github_list_pull_requests",Pulls,GhList,github,"github/pulls";
     "github_get_pull_request",Pull,GhNumber,github,"github/pull";
-    "github_pull_request_files",PullFiles,GhNumber,github,"github/files";
-    "github_checks",Checks,GhChecks,github,"github/checks";
+    "github_list_pull_request_files",PullFiles,GhNumber,github,"github/files";
+    "github_list_checks",Checks,GhChecks,github,"github/checks";
     "github_list_issues",GhIssues,GhList,github,"github/issues";
     "github_get_issue",GhIssue,GhNumber,github,"github/issue";
-    "slack_search_messages",SlackSearch,Search,always,"","Find a substring in the last page of up to 100 top-level messages of this channel. Returns up to 10 human posts.";
-    "slack_read_channel",SlackHistory,Empty,always,"","One-time lookup of up to ten recent human posts for history questions. For ongoing reading use response_behavior.";
-    "response_behavior",Behavior,Mode,always,"","Change participation on the current speaker’s request. Channel modes: smart = read all new messages and help when useful, mentions = stop following and wait for tags, all = reply to every message, threads = 30-minute follow-ups. Thread only: quiet = mute, resume = unmute. Hoot verifies permissions and handles confirmation.";
-    "config_connections",Connections,Empty,always,"","List installed apps, current model and channel response mode.";
-    "manage_connection",Manage,Manage,always,"","Admin operation test for a live check or setup for secure add or rotation, or disconnect to propose removal and pause Hoot. Providers github, linear, datadog, sentry or openrouter.";
-    "artifact_html",Mockup,Html,always,"","Only when the current speaker explicitly asks for a mockup, diagram or other visual. Write one static fragment under 2400 bytes. Balanced div, span, p, section, main, h1, h2, h3, button, strong, ul, li only. Only attribute style with double quotes, simple CSS. No URLs, scripts or images. Use h1 for the title and h2 for each section. Then call artifact_render once.";
-    "artifact_render",Render,Empty,always,"","Render the current artifact_html once to a 1200x900 PNG. Hoot posts the image in this thread with Download HTML and Regenerate buttons. No approval or upload step is needed. Then reply with one short caption sentence. Never repeat the HTML.";
+    "slack_search_messages",SlackSearch,Search,always,"","Find a substring in up to 100 recent top-level messages of this channel. Returns up to ten human posts. For a one-time summary without keywords use slack_read_channel.",{"query":"release"};
+    "slack_read_channel",SlackHistory,Empty,always,"","Read up to ten recent human posts in this channel once. For ongoing participation use slack_set_response_mode.",{};
+    "slack_set_response_mode",Behavior,Mode,always,"","Change ongoing participation only on the current speaker’s request. For past messages use slack_read_channel. Hoot verifies permissions and handles confirmation.",{"mode":"smart"};
+    "hoot_list_connections",Connections,Empty,always,"","Inspect installed apps, current model and channel response mode. For a live test or setup use hoot_manage_connection.",{};
+    "hoot_manage_connection",Manage,Manage,always,"","Admin only. Test or set up one connection, or propose disconnection and pause Hoot. To see the current configuration use hoot_list_connections.",{"provider":"openrouter","operation":"test"};
+    "artifact_create_html",Mockup,Html,always,"","Stage a diagram, mockup or other visual only when explicitly requested. Use headings for the title and sections. Then call artifact_render_png once. This cannot create arbitrary files or attachments.",{"html":"<main><h1>Flow</h1><p>Queue → Worker</p></main>"};
+    "artifact_render_png",Render,Empty,always,"","Render the staged artifact_create_html fragment once to a 1200x900 PNG. Hoot posts the image in this thread with Download HTML and Regenerate buttons. No approval or upload step is needed. Reply with one short caption. Never repeat the HTML.",{};
     // Linear: descriptions, schemas and guidance live in plugins/linear/tools.ts.
     "linear_list_projects",Projects,Directory,linear,"linear/Projects";
     "linear_list_teams",Teams,Directory,linear,"linear/Teams";
     "linear_get_project",GetProject,Project,linear,"linear/GetProject";
     "linear_list_open_issues",OpenIssues,OpenIssues,linear,"linear/OpenIssues";
-    "linear_search_issues",Search,IssueSearch,linear,"linear/Search";
+    "linear_search_issue_titles",Search,IssueSearch,linear,"linear/Search";
     "linear_create_issue",Create,Create,writer,"linear/Create";
-    "linear_comment",Comment,Comment,writer,"linear/Comment";
+    "linear_add_comment",Comment,Comment,writer,"linear/Comment";
     "linear_update_status",Status,Status,writer,"linear/Status";
     "linear_follow_issue",Follow,Issue,linear,"linear/Follow";
     // Sentry names, descriptions, schemas and guidance live in
     // plugins/sentry/tools.ts. These rows keep only the existing host
-    // bindings until PAS-3922 moves them. The fixed-channel `sentry_issues`
+    // bindings until PAS-3922 moves them. The fixed-channel `sentry_list_issues`
     // lookup binds the same `sentry/issues` operation in sentry.rs.
     "sentry_list_projects",SentryProjects,SentryProjects,sentry,"sentry/projects";
     "sentry_list_environments",SentryEnvironments,SentryEnvironments,sentry,"sentry/environments";
-    "sentry_project_issues",ProjectIssues,ProjectIssues,sentry_all,"sentry/issues";
-    "sentry_issue_details",Details,Detail,sentry,"sentry/details";
-    "sentry_stack_trace",Stack,Stack,sentry,"sentry/stack";
+    "sentry_list_project_issues",ProjectIssues,ProjectIssues,sentry_all,"sentry/issues";
+    "sentry_get_issue",Details,Detail,sentry,"sentry/details";
+    "sentry_get_stack_trace",Stack,Stack,sentry,"sentry/stack";
     "sentry_search_events",Events,Window,sentry,"sentry/events";
-    "sentry_releases",Releases,Period,sentry,"sentry/releases";
+    "sentry_list_releases",Releases,Period,sentry,"sentry/releases";
 }

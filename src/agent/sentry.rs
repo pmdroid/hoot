@@ -8,7 +8,7 @@ use super::plugin::{Binding, Call};
 use super::*;
 
 /// The advertised name. Results and the explicit `sentry 30m` command use it.
-pub(super) const SENTRY_TOOL: &str = "sentry_issues";
+pub(super) const SENTRY_TOOL: &str = "sentry_list_issues";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

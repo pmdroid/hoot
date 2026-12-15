@@ -4,31 +4,34 @@
 // host revalidates every call, gates it on the channel's live connection and
 // writer access, and turns writes and follows into confirmed proposals.
 // `access` and the intermediate GraphQL steps stay internal: no tool binds them.
-import { defineTools, tool, z } from "../../packages/sdk/tools";
+import { decimalPattern, defineTools, tool, utf8, z } from "../../packages/sdk/tools";
 import plugin from "./index";
 
 /** Nonblank text without control characters except newlines, as the host checks. */
 const text = (max: number, what: string) =>
-  z
-    .string()
-    .min(1)
-    .max(max)
-    // oxlint-disable-next-line no-control-regex -- Rejects control characters like the host.
-    .regex(/^(?=[\s\S]*\S)[^\u0000-\u0009\u000B-\u001F\u007F-\u009F]*$/)
-    .describe(`${what} Nonblank, up to ${max} UTF-8 bytes, no control characters.`);
+  utf8(
+    z
+      .string()
+      .min(1)
+      // oxlint-disable-next-line no-control-regex -- Rejects control characters like the host.
+      .regex(/^(?=[\s\S]*\S)[^\u0000-\u0009\u000B-\u001F\u007F-\u009F]*$/),
+    max,
+  ).describe(`${what} Nonblank, up to ${max} UTF-8 bytes, only LF allowed among controls.`);
 
 const identifier = z
   .string()
-  .regex(/^[A-Z0-9]{1,32}-[1-9][0-9]{0,9}$/)
+  .regex(new RegExp(`^[A-Z0-9]{1,32}-${decimalPattern("2147483647")}$`))
   .describe(
-    "Issue key such as ENG-42: the uppercase team key, a hyphen and the issue number without leading zeros.",
+    "Issue key such as ENG-42: 1–32 uppercase ASCII letters or digits, a hyphen and 1–2147483647 without leading zeros.",
   );
 
 const team = (what: string) =>
   z
     .string()
     .regex(/^[A-Z0-9]{1,32}$/)
-    .describe(`${what} Uppercase team key such as ENG from linear_list_teams, not the team name.`);
+    .describe(
+      `${what} Team key of 1–32 uppercase ASCII letters or digits such as ENG from linear_list_teams, not the team name.`,
+    );
 
 const after = text(
   512,
@@ -49,14 +52,19 @@ const WRITE = ["linear", "writer"];
 
 export default defineTools({
   plugin,
+  legacy: {
+    linear_issue: "get_issue",
+    linear_search_issues: "search_issue_titles",
+    linear_comment: "add_comment",
+  },
   displayName: "Linear",
   description:
     "Linear teams, projects and issues in the connected workspace, with confirmed drafts for new issues, comments, status changes and follows.",
   instructions: [
     "Teams own issues and have short uppercase keys such as ENG. Projects are optional groupings that can span teams, so an issue can have no project.",
-    "An issue key such as ENG-42 names one issue: read it with linear_issue and never search for it.",
+    "An issue key such as ENG-42 names one issue: read it with linear_get_issue and never search for it.",
     "For open, current or backlog work call linear_list_open_issues directly, for all teams or one team key. It needs no project or keyword and includes issues without a project, so an empty project or project list does not mean a team has no open work.",
-    "Use linear_search_issues only for words in titles.",
+    "Use linear_search_issue_titles only for words in titles.",
     "Resolve team names with linear_list_teams and project names with linear_list_projects or linear_get_project. Never guess keys or IDs.",
     "Lists are paged: pass next_cursor as after to continue and say when results are partial.",
     "When several teams or projects match, or Hoot returns a clarification, ask the user one focused question.",
@@ -69,12 +77,12 @@ export default defineTools({
   ].join(" "),
   tools: [
     tool({
-      name: "issue",
+      name: "get_issue",
       operation: "issue",
       access: "read",
       capabilities: READ,
       description:
-        "Read the title, current status and project of one Linear issue by its key, such as ENG-42. Works for issues without a project. For title words use linear_search_issues. To browse open work use linear_list_open_issues.",
+        "Read the title, current status and project of one Linear issue by its key, such as ENG-42. Works for issues without a project. For title words use linear_search_issue_titles. To browse open work use linear_list_open_issues.",
       input: z.strictObject({ identifier }),
       example: { identifier: "ENG-42" },
     }),
@@ -114,7 +122,7 @@ export default defineTools({
       access: "read",
       capabilities: READ,
       description:
-        "Browse open Linear issues in triage, backlog, unstarted or started states, up to ten per page, including issues without a project. Needs no project or keyword. Omit team for all visible teams. Pass next_cursor as after to continue. For title words use linear_search_issues.",
+        "Browse open Linear issues in triage, backlog, unstarted or started states, up to ten per page, including issues without a project. Needs no project or keyword. Omit team for all visible teams. Pass next_cursor as after to continue. For title words use linear_search_issue_titles.",
       input: z.strictObject({
         team: team("Optional team to list.").optional(),
         after: after.optional(),
@@ -122,14 +130,14 @@ export default defineTools({
       example: { team: "ENG" },
     }),
     tool({
-      name: "search_issues",
+      name: "search_issue_titles",
       operation: "Search",
       access: "read",
       capabilities: READ,
       description:
-        "Match a substring in Linear issue titles across visible teams, optionally within one project, and return up to ten issues in any state. Descriptions are not searched. For a known key use linear_issue. To browse open work use linear_list_open_issues.",
+        "Match a substring in Linear issue titles across visible teams, optionally within one project, and return up to ten issues in any state. Descriptions are not searched. For a known key use linear_get_issue. To browse open work use linear_list_open_issues.",
       input: z.strictObject({
-        query: text(100, "Words to find in issue titles."),
+        query: text(100, "Title substring only. Use linear_get_issue for a key."),
         project: project("Optional project to search in.").optional(),
       }),
       example: { query: "timeout" },
@@ -142,7 +150,9 @@ export default defineTools({
       description:
         "Draft a new Linear issue for confirmation, only on explicit request. For a new issue a team key alone is enough. Draft a short title, including for a test issue. Include a project only when requested. The description is optional. Omit unknown fields and ask about ambiguous choices. Nothing is created until the requester confirms.",
       input: z.strictObject({
-        team: team("Team that owns the issue. Required without a project.").optional(),
+        team: team(
+          "Team that owns the issue. Omitting both team and project can require clarification.",
+        ).optional(),
         project: project("Optional project, only when requested.").optional(),
         title: text(180, "Short issue title."),
         description: text(1500, "Optional issue description in Markdown.").optional(),
@@ -150,7 +160,7 @@ export default defineTools({
       example: { team: "ENG", title: "Fix checkout timeout" },
     }),
     tool({
-      name: "comment",
+      name: "add_comment",
       operation: "Comment",
       access: "write",
       capabilities: WRITE,
@@ -175,7 +185,7 @@ export default defineTools({
       access: "write",
       capabilities: READ,
       description:
-        "On explicit request, propose following one Linear issue's state and linked pull requests in this thread for 24 hours. The requester confirms before following starts. For a one-time check use linear_issue.",
+        "On explicit request, propose following one Linear issue's state and linked pull requests in this thread for 24 hours. The requester confirms before following starts. For a one-time check use linear_get_issue.",
       input: z.strictObject({ identifier }),
       example: { identifier: "ENG-42" },
     }),
