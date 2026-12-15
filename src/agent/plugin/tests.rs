@@ -62,6 +62,13 @@ pub(crate) fn manifest() -> Value {
         } else {
             ("draft_comment", json!(["linear", "writer"]))
         };
+        let original = linear::declared()
+            .into_iter()
+            .find(|d| d["operation"] == t["operation"])
+            .unwrap();
+        for key in ["parameters", "output", "preview"] {
+            t[key] = original[key].clone();
+        }
         t["name"] = json!(format!("linear_{local}"));
         t["local_name"] = json!(local);
         t["capabilities"] = caps;
@@ -158,13 +165,13 @@ async fn a_fixture_adds_tools_for_approved_operations_without_rust_tools() {
     call(&tools, "datadog_recent_errors", args).await.unwrap();
     let draft = json!({"identifier":"ENG-7","body":"Seen again"});
     call(&tools, "linear_draft_comment", draft).await.unwrap();
+    let calls = host.calls.lock().unwrap();
     assert_eq!(
-        *host.calls.lock().unwrap(),
-        [
-            r#"{"Logs":{"minutes":30,"query":"timeout","service":"api","environment":null}}"#,
-            r#"{"Comment":{"identifier":"ENG-7","body":"Seen again"}}"#,
-        ]
+        calls[0],
+        r#"{"Logs":{"minutes":30,"query":"timeout","service":"api","environment":null}}"#
     );
+    let saved: Invocation = serde_json::from_str(&calls[1]).unwrap();
+    assert_eq!(saved.operation, "Comment");
     // The write keeps the host's confirmation path: Comment is a preview.
     let comment = tools
         .iter()
@@ -215,7 +222,7 @@ async fn invalid_arguments_never_reach_the_host() {
     ));
     assert!(offer.valid("datadog_search_traces", r#"{"query":"x","minutes":5}"#));
 
-    // A schema looser than the host never widens what the host accepts.
+    // A looser character limit still enforces the declared byte limit.
     let mut m = manifest();
     tool(&mut m, "linear_draft_comment")["parameters"]["properties"]["body"]["maxLength"] =
         json!(5000);

@@ -100,6 +100,7 @@ export interface ToolOptions<Input extends z.ZodObject, Operation extends string
    * binding: Hoot rejects any result that does not match before the model
    * sees it. Objects, arrays, strings, numbers, booleans and nullable values.
    */
+  preview?: z.ZodObject;
   output?: z.ZodObject;
 }
 
@@ -111,6 +112,7 @@ export interface ToolDeclaration<Operation extends string = string> {
   readonly capabilities: readonly string[];
   readonly operation: Operation;
   readonly example: Record<string, unknown>;
+  readonly preview?: z.ZodObject;
   readonly output?: z.ZodObject;
 }
 
@@ -199,6 +201,7 @@ export function tool<
     capabilities: Object.freeze([...capabilities]),
     operation,
     example: example as Record<string, unknown>,
+    ...(options.preview && { preview: options.preview }),
     ...(output === undefined ? {} : { output }),
   });
 }
@@ -322,6 +325,16 @@ const OUTPUT_KEYS: Record<string, readonly string[]> = {
 /** Check one output schema node against the subset the Rust host enforces. */
 function outputNode(name: string, node: any, depth: number) {
   if (!plain(node) || depth > 6) fail(`${name} output schema is too deep or invalid`);
+  if (
+    Array.isArray(node.anyOf) &&
+    node.anyOf.length === 2 &&
+    node.anyOf[1].type === "null" &&
+    typeof node.anyOf[0].type === "string"
+  ) {
+    const [base] = node.anyOf;
+    delete node.anyOf;
+    Object.assign(node, base, { type: [base.type, "null"] });
+  }
   const types = Array.isArray(node.type) ? node.type : [node.type];
   const kinds = types.filter((t: unknown) => t !== "null");
   if (kinds.length !== 1 || types.length > 2 || !(kinds[0] in OUTPUT_KEYS))
@@ -381,6 +394,7 @@ function entry(provider: string, t: ToolDeclaration) {
     description: `${t.description} Example arguments: ${example}`,
     example: t.example,
     parameters: parameters(name, t),
+    ...(t.preview && { preview: outputSchema(name, { ...t, output: t.preview }) }),
     ...(t.output === undefined ? {} : { output: outputSchema(name, t) }),
   };
 }

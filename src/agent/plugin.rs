@@ -161,6 +161,7 @@ struct RawTool {
     example: Value,
     parameters: Value,
     output: Option<Value>,
+    preview: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -175,11 +176,12 @@ struct RawLegacy {
 enum Host {
     /// A reviewed provider operation. Removed by each provider's migration.
     Bound(Binding),
-    /// Preserve the externally tagged action format used by pending approvals.
+    /// Confirmed subscriptions require only read access.
     Workflow {
         access: crate::Access,
         resource: Value,
-        lookup: Option<String>,
+        output: schema::Shape,
+        preview: Option<schema::Shape>,
     },
     /// The plugin's own bundle, with its result checked against `output`.
     Generic {
@@ -266,14 +268,9 @@ impl Declared {
         }
         match &self.host {
             Host::Bound(b) => (b.parse)(raw).filter(|call| call.confirms() == self.writes),
-            Host::Workflow {
-                lookup: Some(field),
-                ..
-            } => Some(Call::Lookup(Some(value.get(field)?.as_str()?.to_owned()))),
-            Host::Workflow { lookup: None, .. } => {
-                stored_action(&self.provider, &self.operation, value, self.writes).map(Call::Action)
+            Host::Workflow { .. } | Host::Generic { .. } => {
+                Some(Call::Plugin(self.invocation(value)))
             }
-            Host::Generic { .. } => Some(Call::Plugin(self.invocation(value))),
         }
     }
 
@@ -486,14 +483,12 @@ impl Catalog {
             .ok_or(Failure::Revoked)?;
         let mut expected = tool.invocation(call.args.clone());
         // The connection must be the one the live grant still names.
-        expected.connection = tool.grant(live).map(|g| g.connection.clone());
+        expected.connection = Some(tool.grant(live).ok_or(Failure::Revoked)?.connection.clone());
         let same = Invocation {
             tool: tool.name.clone(),
             ..call.clone()
         };
-        if !matches!(tool.host, Host::Generic { .. })
-            || same != expected
-            || !tool.schema.check(&call.args)
+        if matches!(tool.host, Host::Bound(_)) || same != expected || !tool.schema.check(&call.args)
         {
             return Err(Failure::Revoked);
         }
@@ -529,6 +524,9 @@ impl Catalog {
         result: Option<&Value>,
     ) -> Result<&'a crate::Grant, Failure> {
         let tool = self.verify(call, live)?;
+        if matches!(tool.host, Host::Workflow { .. }) && result.is_none() {
+            return tool.grant(live).ok_or(Failure::Revoked);
+        }
         let Host::Generic { output, .. } = &tool.host else {
             return Err(Failure::Revoked);
         };
@@ -730,10 +728,77 @@ fn validate_tool(
     Ok(schema)
 }
 
-fn stored_action(provider: &str, operation: &str, args: Value, preview: bool) -> Option<Action> {
-    let action: Action = serde_json::from_value(serde_json::json!({(operation):args})).ok()?;
-    (action.provider() == provider && action.valid() && action.preview() == preview)
-        .then_some(action)
+impl Catalog {
+    pub(crate) fn workflow(&self, call: &Invocation) -> Option<crate::Access> {
+        let name = self.legacy.get(&call.tool).unwrap_or(&call.tool);
+        let p = self.providers.iter().find(|p| p.id == call.plugin)?;
+        match p.tools.iter().find(|t| t.name == *name)?.host {
+            Host::Workflow { access, .. } => Some(access),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn watch(&self, call: &Invocation) -> bool {
+        call.writes && self.workflow(call) == Some(crate::Access::Read)
+    }
+
+    pub(crate) async fn decode(&self, workflow: &str, args: Value) -> Result<Option<Invocation>> {
+        let mut found = None;
+        for p in &self.providers {
+            let workflows = |t: &Declared| matches!(t.host, Host::Workflow { .. });
+            if !p.tools.iter().any(workflows) {
+                continue;
+            }
+            let input = json!({"workflow":workflow,"args":args});
+            let decoded =
+                crate::plugins::run(&bundle(&p.id).context("missing planner")?, input).await?;
+            if decoded == json!({}) {
+                continue;
+            }
+            let t = p
+                .tools
+                .iter()
+                .find(|t| workflows(t) && t.operation == decoded["operation"])
+                .context("unknown workflow")?;
+            ensure!(
+                found.is_none() && t.schema.check(&decoded["input"]),
+                "invalid workflow"
+            );
+            let mut call = t.invocation(decoded["input"].clone());
+            call.connection = Some(broker::SHARED.into());
+            found = Some(call);
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn check_workflow(
+        &self,
+        call: &Invocation,
+        live: &Workspace,
+        data: &Value,
+        commit: bool,
+    ) -> Result<(), Failure> {
+        let Host::Workflow {
+            output, preview, ..
+        } = &self.verify(call, live)?.host
+        else {
+            return Err(Failure::Revoked);
+        };
+        let schema = if commit {
+            output
+        } else {
+            preview.as_ref().unwrap_or(output)
+        };
+        let clarification = !commit
+            && data.as_object().is_some_and(|o| o.len() == 1)
+            && data["clarification"]
+                .as_str()
+                .is_some_and(|s| prose(s, 8192));
+        if !clarification && !schema.check(data) {
+            return Err(Failure::App("plugin"));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -821,16 +886,15 @@ fn declare(
                     }
                 }
             }
-            ensure!(t.output.is_none() && read, "incompatible workflow");
+            ensure!(
+                read && (!write || declared) && write == t.preview.is_some(),
+                "incompatible workflow"
+            );
             if let Some(field) = &lookup {
                 ensure!(
                     !declared && !write && t.example.get(field).is_some_and(Value::is_string),
                     "invalid lookup"
                 );
-            } else {
-                let action = stored_action(provider, &t.operation, t.example, declared)
-                    .context("invalid stored action")?;
-                ensure!(write == action.writes(), "incompatible workflow");
             }
             let broker::manifest::Credential::HostAuthorization { resource, .. } = &d.credential
             else {
@@ -844,7 +908,8 @@ fn declare(
                         crate::Access::Read
                     },
                     resource: resource.clone(),
-                    lookup,
+                    output: schema::Shape::compile(&t.output.context("missing workflow output")?)?,
+                    preview: t.preview.as_ref().map(schema::Shape::compile).transpose()?,
                 },
                 declared,
             )
@@ -1134,6 +1199,9 @@ impl Dispatch {
                 // Generic calls really run the fixture bundle in QuickJS.
                 if let (Call::Plugin(i), Some(catalog)) = (call, &offer.catalog) {
                     let live = live.ok_or(Failure::Revoked)?;
+                    if matches!(catalog.verify(&i, live)?.host, Host::Workflow { .. }) {
+                        return Ok(ToolOutput::text("{}"));
+                    }
                     let summary = catalog.execute(&i, live, None).await?;
                     return Ok(ToolOutput::text(summary.data.to_string()));
                 }

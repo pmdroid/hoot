@@ -181,3 +181,15 @@ test("saved watches pin issue and project and stop only on terminal states", () 
   ])
     expect(() => update(patch)).toThrow();
 });
+
+test("only standalone commands resolve to workflow inputs", () => {
+  const { command } = plugin.workflow!;
+  expect(command("Linear Teams Core API", "directory")).toEqual({
+    operation: "Teams",
+    input: { query: "Core API" },
+  });
+  expect(command("linear projects", "directory")?.operation).toBe("Projects");
+  expect(command("linear eng-42", "lookup")?.input).toEqual({ identifier: "ENG-42" });
+  expect(command("unfollow ENG-42", "stop")?.operation).toBe("Follow");
+  expect(command("> unfollow ENG-42", "stop")).toBeNull();
+});

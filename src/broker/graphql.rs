@@ -59,6 +59,7 @@ async fn send(
     plugin: &'static str,
     plan: Planned,
     success_field: Option<&str>,
+    guard: Option<&dyn super::Guard>,
     #[cfg(test)] endpoint: Option<&str>,
 ) -> Result<Value> {
     let url = plan.url.as_str();
@@ -74,6 +75,9 @@ async fn send(
     let read = plan.access == Access::Read;
     let mut attempt = 1;
     let result = loop {
+        if let Some(g) = guard {
+            g.check().await?;
+        }
         let request = req.try_clone().context("invalid GraphQL request")?;
         let response = providers::receive_page(
             request.send(),
@@ -132,6 +136,7 @@ impl Broker {
             source.id,
             request,
             None,
+            None,
             #[cfg(test)]
             Some(url.as_str()),
         )
@@ -139,6 +144,7 @@ impl Broker {
     }
 }
 
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 pub(crate) async fn invoke(
     http: &reqwest::Client,
     plugin: &str,
@@ -146,6 +152,7 @@ pub(crate) async fn invoke(
     operation: &str,
     args: Value,
     access: Access,
+    guard: Option<&dyn super::Guard>,
     #[cfg(test)] endpoint: Option<&str>,
 ) -> Result<Summary> {
     let registry = Registry::bundled();
@@ -183,6 +190,7 @@ pub(crate) async fn invoke(
                 source.id,
                 request,
                 success_field,
+                guard,
                 #[cfg(test)]
                 endpoint,
             )

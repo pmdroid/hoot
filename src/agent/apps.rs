@@ -1,10 +1,5 @@
 use super::*;
-use crate::{
-    App, Job, policy,
-    providers::{apps::Target, connection},
-    queue, settings,
-    tools::issue_key,
-};
+use crate::{App, Job, policy, providers::apps::Target, queue, settings};
 
 use super::extra::Context;
 pub(super) const STANDALONE: [(&str, &str); 1] = [(super::sentry::SENTRY_TOOL, "sentry/issues")];
@@ -13,7 +8,6 @@ pub(super) const STANDALONE: [(&str, &str); 1] = [(super::sentry::SENTRY_TOOL, "
 /// tools bound to `datadog/alerts` run here too.
 pub(super) fn lookup(ctx: &Context, provider: &str, w: &crate::Workspace) -> Option<Read> {
     let target = match provider {
-        p if p == connection::id() => Target::Shared(w.linear_scope.clone()),
         "datadog" => Target::Datadog(w.datadog_site.clone()),
         _ => return None,
     };
@@ -74,21 +68,25 @@ pub(super) async fn explicit(
     failure: Arc<OnceLock<Failure>>,
 ) -> Result<Option<String>, Failure> {
     let (app, job) = &*scope;
+    if let Some(call) = app
+        .tools
+        .decode("command", json!({"text":job.text,"mode":"lookup"}))
+        .await
+        .map_err(|_| Failure::Stopped(Gap::Arguments))?
+    {
+        if call.writes {
+            return Err(Failure::Revoked);
+        }
+        let row = Box::pin(crate::worker::plugin(app, job, &call, None)).await?;
+        return Ok(Some(citation.lock().unwrap().summary(row)));
+    }
     let words: Vec<_> = job.text.split_whitespace().collect();
     let (target, id) = match words.as_slice() {
-        [cmd, key] if cmd.eq_ignore_ascii_case("linear") && key.contains('-') => {
-            let key = key.to_ascii_uppercase();
-            issue_key(&key).map_err(|_| Failure::Stopped(Gap::Arguments))?;
-            let w = queue::live_workspace(app, job)
-                .await
-                .map_err(|_| Failure::Revoked)?;
-            (Target::Shared(w.linear_scope), Some(key))
-        }
         [cmd] if cmd.eq_ignore_ascii_case("datadog") => {
             let w = queue::live_workspace(app, job)
                 .await
                 .map_err(|_| Failure::Revoked)?;
-            (Target::Datadog(w.datadog_site), None)
+            (Target::Datadog(w.datadog_site), None::<String>)
         }
         _ => return Ok(None),
     };

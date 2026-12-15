@@ -49,7 +49,7 @@ pub(crate) async fn query(
         );
         Failure::Revoked
     };
-    if !action.valid() || (commit.is_some() && !action.writes()) {
+    if !action.valid() || commit.is_some() {
         return Err(denied("invalid_action", "report the run_id"));
     }
     queue::live_workspace(app, job)
@@ -58,9 +58,8 @@ pub(crate) async fn query(
         .approved()
         .find(|g| g.plugin == provider)
         .ok_or(Failure::Revoked)?;
-    let key = settings::load_secret(app, provider, Some(job.scope_revision), action.writes())
+    let key = settings::run_secret(app, provider, job.scope_revision)
         .await
-        .map(zeroize::Zeroizing::new)
         .map_err(|_| {
             denied(
                 "credential",
@@ -76,11 +75,7 @@ pub(crate) async fn query(
     let w = queue::live_workspace(app, job)
         .await
         .map_err(|_| denied("scope_changed", "channel scope changed, ask again"))?;
-    let access = if action.writes() {
-        Access::Write
-    } else {
-        Access::Read
-    };
+    let access = Access::Read;
     let request = policy::Request::plugin(job, provider, access);
     if !policy::allow(app, &w, &request, &app.db)
         .await
@@ -120,7 +115,7 @@ pub(crate) async fn plugin(
 ) -> Result<crate::providers::apps::Summary, Failure> {
     let live = plugin_scope(app, job, call).await?;
     if app.tools.registry.get(&call.plugin).is_ok() {
-        http::run(app, job, &live, call, commit).await
+        Box::pin(http::run(app, job, &live, call, commit)).await
     } else {
         app.tools
             .execute(call, &live, commit.map(|(target, _)| target))
@@ -133,7 +128,7 @@ async fn plugin_scope(
     job: &Job,
     call: &crate::tools::Invocation,
 ) -> Result<crate::Workspace, Failure> {
-    let access = if call.writes {
+    let access = if call.writes && !app.tools.watch(call) {
         Access::Write
     } else {
         Access::Read
@@ -819,7 +814,8 @@ fn retried(job: &Job, reason: &'static str, last: &'static str, started: std::ti
 
 async fn job_catalog(app: &App, job: &Job) -> Result<Arc<agent::Catalog>> {
     #[cfg(test)]
-    if app.tools.revision() != agent::Catalog::bundled()?.revision() {
+    if app.tools.endpoint.is_some() || app.tools.revision() != agent::Catalog::bundled()?.revision()
+    {
         return Ok(app.tools.clone());
     }
     Ok(crate::registry::load(app, Some(job)).await?.tools.clone())

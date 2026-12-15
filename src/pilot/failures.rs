@@ -143,7 +143,7 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     p.configure(json!({"provider":"openrouter","model":"google/flash"}))
         .await?;
     p.connected().await?;
-    *p.providers.next_result.lock().unwrap() = Some(json!({"projects":[]}));
+    *p.providers.next_result.lock().unwrap() = Some(json!({"projects":[],"next_cursor":null}));
     replies(vec![
         batch(&[("linear_list_projects", json!({}))]),
         smart_reply("No matching projects."),

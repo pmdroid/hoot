@@ -410,7 +410,7 @@ pub(crate) async fn consume_proposal(
            AND o.lease_until>clock_timestamp() AND o.expires_at>clock_timestamp()
            AND (p.actor,p.team_id,p.generation,p.channel,p.root,p.scope_revision)
              = (o.actor,o.team_id,o.generation,o.channel,o.root,o.scope_revision)
-         RETURNING p.proposal",
+         RETURNING CASE WHEN p.grants=o.grants THEN p.proposal ELSE '{}'::jsonb END",
     )
     .bind(job.id)
     .bind(job.token)
@@ -648,7 +648,7 @@ async fn release(app: &App, job: &Job, next: &str) -> Result<()> {
 
 /// Conversation content has a shorter lifetime than delivery deduplication.
 pub async fn cleanup(app: &App) -> Result<()> {
-    // Enqueue each due watch under a row lock, without holding it while calling Linear.
+    // Enqueue each due watch under a row lock, without holding it while polling the provider.
     // A follow-up keeps its parent's grants and never gains newer ones.
     sqlx::query("WITH due AS (
       UPDATE queue_runs SET next_poll=now()+interval '5 minutes'
@@ -656,7 +656,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
        WHERE w.active AND r.team_id=$1 AND r.generation=$2 AND r.stage='sent' AND r.next_poll<=now() AND r.expires_at>now()
        ORDER BY next_poll LIMIT 10 FOR UPDATE OF r SKIP LOCKED) RETURNING *)
       INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,actor,ts,text,cutoff,model_revision,model,tools,org,project,project_id,environment,mention,admitted,watch_parent,grants)
-      SELECT gen_random_uuid(),team_id,generation,channel,root,scope_revision,actor,'watch:'||gen_random_uuid()::text,'Linear follow-up',cutoff,model_revision,model,tools,org,project,project_id,environment,false,true,id,COALESCE(grants,'[]') FROM due")
+      SELECT gen_random_uuid(),team_id,generation,channel,root,scope_revision,actor,'watch:'||gen_random_uuid()::text,'Plugin follow-up',cutoff,model_revision,model,tools,org,project,project_id,environment,false,true,id,COALESCE(grants,'[]') FROM due")
     .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await?;
     // Runs that expire before a terminal stage are silent failures. Name them.
     let expired: Vec<(Uuid, String, i32)> = sqlx::query_as(

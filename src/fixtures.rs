@@ -283,10 +283,18 @@ impl Providers for FakeProviders {
         a: &crate::tools::Action,
         commit: Option<&Value>,
     ) -> Result<crate::providers::apps::Summary> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((a.provider().into(), commit.is_some()));
+        let (provider, op, input) = match a {
+            Action::Plugin(i) => (i.plugin.as_str(), i.operation.as_str(), &i.args),
+            _ => (a.provider(), "", &Value::Null),
+        };
+        if op == "issue" {
+            self.external.lock().unwrap().push("workspace".into());
+        } else {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((provider.into(), commit.is_some()));
+        }
         if let Some(data) = self.next_result.lock().unwrap().take() {
             return Ok(crate::providers::apps::Summary {
                 data,
@@ -303,28 +311,37 @@ impl Providers for FakeProviders {
                 link: format!("https://github.com/acme/{}/pull/{}", pr.repo, pr.number),
             });
         }
-        let data = match a {
-            Action::Repos(_) => {
+        let issue = json!({"source":"linear","project":null,"identifier":"ENG-42","title":"Timeout","state":"Todo"});
+        let project = json!({"id":"original","name":"Checkout","status":"Active","teams":["ENG"],"more_teams":false});
+        let data = match op {
+            _ if matches!(a, Action::Repos(_)) => {
                 Some(json!({"repositories":[{"repo":"unrelated"},{"repo":"hoot"}]}))
             }
-            Action::Projects(_) => {
-                Some(json!({"projects":[{"name":"Checkout","status":"Active"}],"next_cursor":null}))
-            }
-            Action::Teams(_) => {
-                Some(json!({"teams":[{"name":"Engineering","key":"ENG"}],"next_cursor":null}))
-            }
-            Action::GetProject(_) => Some(json!({"name":"Checkout","teams":["ENG"]})),
-            Action::OpenIssues(_) => Some(
-                json!({"issues":[{"identifier":"ENG-42","title":"Timeout","state":"Todo"}],"next_cursor":null}),
+            "issue" => Some(issue),
+            "Search" => Some(json!({"issues":[],"more":false})),
+            "Projects" => Some(json!({"projects":[project],"next_cursor":null})),
+            "Teams" => Some(
+                json!({"teams":[{"id":"team","name":"Engineering","key":"ENG"}],"next_cursor":null}),
             ),
-            Action::Create(c) if c.project.is_none() && c.team.is_some() => {
-                Some(json!({"team":c.team,"team_id":"team","project":null}))
+            "GetProject" => {
+                let mut p = project;
+                p["start_date"] = Value::Null;
+                p["target_date"] = Value::Null;
+                Some(p)
             }
-            Action::Create(c) if c.project.is_none() => Some(
+            "OpenIssues" => Some(json!({"issues":[issue],"next_cursor":null})),
+            _ if commit.is_some() => Some(issue),
+            "Comment" => {
+                Some(json!({"issue_id":"one","project":null,"identifier":input["identifier"]}))
+            }
+            "Create" if input["project"].is_null() && input["team"].is_null() => Some(
                 json!({"clarification":"Which team key should own the issue? A project is optional."}),
             ),
-            Action::Create(_) if commit.is_none() => Some(
-                json!({"project_name":"Checkout","team":"ENG","project":if self.completed.load(Ordering::Relaxed){"changed"}else{"original"}}),
+            "Create" if input["project"].is_null() => {
+                Some(json!({"team":input["team"],"team_id":"team","project":null}))
+            }
+            "Create" => Some(
+                json!({"team_id":"team","project_name":"Checkout","team":"ENG","project":if self.completed.load(Ordering::Relaxed){"changed"}else{"original"}}),
             ),
             _ => None,
         };
@@ -334,10 +351,10 @@ impl Providers for FakeProviders {
                 link: String::new(),
             });
         }
-        if let Action::Follow(f) = a {
+        if op == "Follow" {
             let done = self.completed.load(Ordering::Relaxed);
             return Ok(crate::providers::apps::Summary {
-                data: json!({"issue_id":"11111111-2222-4333-8444-555555555555","identifier":f.identifier,"project":null,"type":if done{"completed"}else{"started"},"state":if done{"Done"}else{"Active"},"prs":["https://github.com/team/repo/pull/2"]}),
+                data: json!({"issue_id":"11111111-2222-4333-8444-555555555555","identifier":input["identifier"],"project":null,"type":if done{"completed"}else{"started"},"state":if done{"Done"}else{"Active"},"prs":["https://github.com/team/repo/pull/2"]}),
                 link: String::new(),
             });
         }

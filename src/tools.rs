@@ -51,11 +51,17 @@ pub struct Mode {
     #[schemars(extend("enum" = MODES))]
     pub mode: String,
 }
-const CONNECTIONS: [&str; 5] = ["sentry", "datadog", "linear", "github", "openrouter"];
+fn connections() -> Vec<&'static str> {
+    crate::plugins::BUNDLES
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(["openrouter"])
+        .collect()
+}
 const OPERATIONS: [&str; 3] = ["test", "setup", "disconnect"];
 args!(Manage {
     /// Exact service ID. Use the connection list to check configured services.
-    #[schemars(extend("enum" = CONNECTIONS))]
+    #[schemars(extend("enum" = connections()))]
     provider: String,
     /// test checks live access, setup opens secure setup or rotation, disconnect proposes removal. OpenRouter cannot be disconnected.
     #[schemars(extend("enum" = OPERATIONS))]
@@ -71,25 +77,6 @@ args!(Search {
     #[schemars(length(min = 1, max = 100), extend("x-maxUtf8Bytes" = 100))]
     query: String
 });
-args!(Directory {query:Option<String>,after:Option<String>});
-args!(Project { project: String });
-args!(OpenIssues { team:Option<String>,after:Option<String> });
-args!(IssueSearch {query:String,project:Option<String>});
-args!(Create {
-    project:Option<String>,
-    team: Option<String>,
-    title: String,
-    description: Option<String>
-});
-args!(Comment {
-    identifier: String,
-    body: String
-});
-args!(Status {
-    identifier: String,
-    status: String
-});
-args!(Issue { identifier: String });
 args!(SentryProjects {query:Option<String>,after:Option<String>});
 args!(SentryEnvironments { project: String });
 args!(ProjectIssues {
@@ -188,15 +175,6 @@ pub enum Action {
     Manage(Manage),
     Mockup(Html),
     Render(Empty),
-    Projects(Directory),
-    Teams(Directory),
-    GetProject(Project),
-    OpenIssues(OpenIssues),
-    Search(IssueSearch),
-    Create(Create),
-    Comment(Comment),
-    Status(Status),
-    Follow(Issue),
     Monitors(MonitorSearch),
     Logs(Telemetry),
     Metrics(Metric),
@@ -251,17 +229,12 @@ impl Action {
             | Self::Mockup(_)
             | Self::Render(_) => "local",
             Self::Plugin(_) => "plugin",
-            _ => "linear",
         }
-    }
-    pub fn writes(&self) -> bool {
-        matches!(self, Self::Create(_) | Self::Comment(_) | Self::Status(_))
     }
     pub fn preview(&self) -> bool {
         matches!(self, Self::Plugin(i) if i.writes)
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
-            || self.writes()
-            || matches!(self, Self::Follow(_) | Self::Behavior(_))
+            || matches!(self, Self::Behavior(_))
     }
     pub fn valid(&self) -> bool {
         let text = |v: &str, max: usize| {
@@ -269,7 +242,6 @@ impl Action {
                 && v.len() <= max
                 && !v.chars().any(|c| c.is_control() && c != '\n')
         };
-        let key = |s: &str| crate::tools::issue_key(s).is_ok();
         let id = |s: &str| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s);
         match self {
             Self::Repos(a) => (1..=10).contains(&a.page.unwrap_or(1)),
@@ -297,28 +269,15 @@ impl Action {
                 crate::providers::github::repo(&a.repo)
                     && crate::providers::github::git_ref(&a.git_ref)
             }
-            Self::Create(a) => {
-                a.team.as_ref().is_none_or(|team| key(&format!("{team}-1")))
-                    && a.project.as_deref().is_none_or(|p| text(p, 256))
-                    && text(&a.title, 180)
-                    && a.description.as_deref().is_none_or(|d| text(d, 1500))
-            }
-            Self::Comment(a) => key(&a.identifier) && text(&a.body, 1500),
-            Self::Status(a) => key(&a.identifier) && text(&a.status, 80),
-            Self::Follow(a) => key(&a.identifier),
             Self::Connections(_) | Self::Render(_) | Self::SlackHistory(_) => true,
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
             Self::Behavior(m) => MODES.contains(&m.mode.as_str()),
             Self::Manage(m) => {
-                CONNECTIONS.contains(&m.provider.as_str())
+                connections().contains(&m.provider.as_str())
                     && OPERATIONS.contains(&m.operation.as_str())
                     && !(m.operation == "disconnect" && m.provider == "openrouter")
             }
             Self::SlackSearch(a) => text(&a.query, 100),
-            Self::Search(a) => {
-                text(&a.query, 100) && a.project.as_deref().is_none_or(|p| text(p, 256))
-            }
-            Self::GetProject(a) => text(&a.project, 256),
             Self::Monitors(m) => m.query.as_deref().is_none_or(words),
             Self::Logs(a) | Self::Traces(a) => {
                 (1..=1440).contains(&a.minutes)
@@ -359,14 +318,6 @@ impl Action {
             }
             Self::Releases(a) => (1..=43200).contains(&a.minutes),
             Self::Plugin(i) => i.valid(),
-            Self::OpenIssues(d) => {
-                d.team.as_ref().is_none_or(|team| key(&format!("{team}-1")))
-                    && d.after.as_deref().is_none_or(|s| text(s, 512))
-            }
-            Self::Projects(d) | Self::Teams(d) => {
-                d.query.as_deref().is_none_or(|q| text(q, 100))
-                    && d.after.as_deref().is_none_or(|s| text(s, 512))
-            }
         }
     }
 }

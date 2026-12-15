@@ -68,15 +68,12 @@ impl Providers for Client {
         key: &str,
         w: &crate::Workspace,
         action: &crate::tools::Action,
-        commit: Option<&Value>,
+        _commit: Option<&Value>,
     ) -> Result<apps::Summary> {
         ensure!(action.valid(), "invalid request");
         let _slot = self.slots.try_acquire()?;
         match action.provider() {
             "github" => github::query(self, key, &w.github_owner, action).await,
-            p if p == connection::id() => {
-                connection::query(self, key, &w.linear_scope, action, commit).await
-            }
             "datadog" => datadog::query(self, key, &w.datadog_site, action).await,
             _ => sentry::query(self, key, w, action).await,
         }

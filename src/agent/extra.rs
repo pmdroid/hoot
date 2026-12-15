@@ -42,10 +42,8 @@ impl Context {
             }
         };
         let mut notes = self.notes.lock().unwrap();
-        if matches!(
-            action,
-            Action::Create(_) | Action::GetProject(_) | Action::Search(_) | Action::Behavior(_)
-        ) && let Some(question) = summary.data["clarification"].as_str()
+        if matches!(action, Action::Plugin(_) | Action::Behavior(_))
+            && let Some(question) = summary.data["clarification"].as_str()
         {
             notes.clarification = Some(question.to_owned());
             return Ok(ToolOutput::text(summary.data.to_string()));

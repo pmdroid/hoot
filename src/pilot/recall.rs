@@ -110,7 +110,9 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
         batch(&[("linear_search_issue_titles", json!({"query":"arcade-api"}))]),
         smart_reply("Goembed moved to new-api."),
     ]);
-    *p.providers.next_result.lock().unwrap() = Some(json!({"current":"Goembed moved to new-api"}));
+    *p.providers.next_result.lock().unwrap() = Some(
+        json!({"issues":[{"source":"linear","identifier":"ENG-42","project":null,"title":"Goembed moved to new-api","state":"Done"}],"more":false}),
+    );
     worker::process(&second, &job).await?;
     p.step(Stage::Send).await?;
     {
