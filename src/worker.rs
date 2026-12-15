@@ -1,12 +1,12 @@
 //! A claimed job is a snapshot, never an authorization grant. Recheck the live
 //! audience and scope at provider and delivery boundaries without holding locks.
 use anyhow::{Context as _, Result, ensure};
-use std::{fmt::Write, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 use tracing::Instrument;
 
 use crate::{
-    Access, App, Delivery, Evidence, Job, Operation, Source, Stage, Turn,
+    Access, App, Delivery, Evidence, Job, Operation, Source, Stage,
     agent::{self, Failure},
     policy,
     providers::sentry_url,
@@ -196,28 +196,33 @@ fn trim_history(history: &mut Vec<crate::Turn>) {
 
 fn response(
     text: &str,
-    history: &[Turn],
-    evidence: Option<&Evidence>,
-    target: &Source,
+    links: &std::collections::BTreeMap<String, String>,
+    source: &Source,
 ) -> Result<String> {
-    // Model text is never interpreted as a link, command or upload. Citations
-    // come from this run or confirmed, same-scope turns at the immutable cutoff.
-    let mut answer = text
+    // Filter model tokens before expanding references. Never mine thread text for links.
+    let clean = text
         .lines()
         .map(|line| {
-            if !["://", "www.", "<@", "<!"]
+            let unsafe_token = |part: &str| {
+                let lower = part.to_ascii_lowercase();
+                [
+                    "://",
+                    "www.",
+                    "<@",
+                    "<!",
+                    "mailto:",
+                    "javascript:",
+                    "<data:",
+                    "<slack:",
+                ]
                 .iter()
-                .any(|needle| line.contains(needle))
-            {
+                .any(|needle| lower.contains(needle))
+            };
+            if !unsafe_token(line) {
                 return line.to_owned();
             }
             line.split_whitespace()
-                .filter(|part| {
-                    !part.contains("://")
-                        && !part.contains("www.")
-                        && !part.contains("<@")
-                        && !part.contains("<!")
-                })
+                .filter(|part| !unsafe_token(part))
                 .collect::<Vec<_>>()
                 .join(" ")
         })
@@ -225,38 +230,27 @@ fn response(
         .join("\n")
         .trim()
         .to_owned();
+    let mut answer = String::new();
+    let mut rest = clean.as_str();
+    while let Some((prefix, tail)) = rest.split_once("[[ref:") {
+        answer.push_str(prefix);
+        let Some((id, suffix)) = tail.split_once("]]") else {
+            rest = tail;
+            break;
+        };
+        if let Some(url) = links.get(id)
+            && crate::slack::citation(url, source).is_some()
+        {
+            answer.push_str(&format!("<{url}>"));
+        }
+        rest = suffix;
+    }
+    answer.push_str(rest);
+    let answer = answer.trim().to_owned();
     ensure!(
         !answer.is_empty() && answer.len() <= 8192 && !answer.contains('\0'),
         "invalid response"
     );
-    let mut references = Vec::new();
-    if let Some(evidence) = evidence {
-        write!(answer, "\nSentry · {} – {}", evidence.from, evidence.to)?;
-        for issue in &evidence.issues {
-            let url = sentry_url(target, &issue.id)?;
-            references.push(format!("Sentry #{} · {url}", issue.id));
-        }
-    } else {
-        for turn in history.iter().rev() {
-            for line in turn.answer.lines() {
-                let Some((id, url)) = line
-                    .strip_prefix("Sentry #")
-                    .and_then(|s| s.split_once(" · "))
-                else {
-                    continue;
-                };
-                if sentry_url(target, id).is_ok_and(|canonical| canonical == url)
-                    && references.len() < 5
-                    && !references.iter().any(|s| s == line)
-                {
-                    references.push(line.to_owned());
-                }
-            }
-        }
-    }
-    for link in references {
-        write!(answer, "\n{link}")?;
-    }
     Ok(answer)
 }
 
@@ -322,7 +316,7 @@ const NO_DATA: &str =
 const NO_MODEL: &str =
     "The selected OpenRouter model couldn't answer. Ask an admin to test it in Apps.";
 
-async fn investigate(app: &App, job: &Job) -> Result<String> {
+async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Result<String> {
     if let Some(reply) = crate::actions::handle(app, job).await? {
         return Ok(reply);
     }
@@ -338,6 +332,7 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
     let model_scope = scope.clone();
     let result = agent::run(
         agent::Input {
+            deadline: deadline - Duration::from_secs(2),
             model: &job.model,
             tools: job.tools,
             history: &history,
@@ -397,31 +392,12 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
             {
                 return Ok(crate::visuals::NO_MARKUP.into());
             }
-            let mut text = response(
-                &answer.text,
-                if notes.links.is_empty() {
-                    &history
-                } else {
-                    &[]
-                },
-                answer.evidence.as_ref(),
-                &source(job),
-            )?;
-            for evidence in notes.evidence.iter().skip(1) {
-                write!(text, "\nSentry · {} – {}", evidence.from, evidence.to)?;
-                for issue in &evidence.issues {
-                    if !text.contains(&issue.url) {
-                        write!(text, "\nSentry #{} · {}", issue.id, issue.url)?;
-                    }
-                }
-            }
-            for link in notes.links {
-                if !link.is_empty() && !text.contains(&link) {
-                    write!(text, "\n{link}")?;
-                }
-            }
-            for provider in notes.unavailable {
-                write!(text, "\n{provider} unavailable.")?;
+            let mut text = response(&answer.text, &notes.links, &source(job))?;
+            if notes.setup {
+                text.push_str(&format!(
+                    " Open <{}> to manage connections.",
+                    app.config.public_url
+                ));
             }
             Ok(text)
         }
@@ -563,7 +539,7 @@ async fn investigate_with_status(
     job: &Job,
     deadline: tokio::time::Instant,
 ) -> Result<String> {
-    let work = tokio::time::timeout_at(deadline, investigate(app, job));
+    let work = tokio::time::timeout_at(deadline, investigate(app, job, deadline));
     tokio::pin!(work);
     if job.watch_parent.is_some() {
         return work.await?;
@@ -888,21 +864,51 @@ mod tests {
     }
     #[test]
     fn preserves_paragraphs_and_final_line_while_filtering_mentions() {
+        let body = format!(
+            "{}\n\n1. Title <@U1>\n2. Team\n3. Description\nReply when ready.",
+            "Intro ".repeat(100).trim()
+        );
+        assert_eq!(
+            response(&body, &Default::default(), &Source::all_projects()).unwrap(),
+            body.replace(" <@U1>", "")
+        );
+    }
+    #[test]
+    fn only_selected_current_evidence_is_linked() {
         let source = Source {
             org: "example".into(),
             project: "app".into(),
             project_id: "5".into(),
             environment: "prod".into(),
         };
-        let body = format!(
-            "{}\n\n1. Title <@U1>\n2. Team\n3. Description\nReply when ready.",
-            "Intro ".repeat(100).trim()
-        );
+        let url = sentry_url(&source, "17").unwrap();
+        let links = std::collections::BTreeMap::from([
+            ("issue".into(), url.clone()),
+            ("repo".into(), "https://github.com/acme/unrelated".into()),
+            ("wrong".into(), url.replace("project=5", "project=6")),
+            ("bad".into(), "https://example.invalid".into()),
+        ]);
+        let plain = "42 timeouts between 10:00 and 10:30 UTC.";
+        assert_eq!(response(plain, &links, &source).unwrap(), plain);
         assert_eq!(
-            response(&body, &[], None, &source).unwrap(),
-            body.replace(" <@U1>", "")
+            response("See [[ref:issue]].", &links, &source).unwrap(),
+            format!("See <{url}>.")
         );
+        for token in [
+            "[[ref:wrong]]",
+            "[[ref:bad]]",
+            "[[ref:unknown]]",
+            "<https://github.com/acme/unknown|PR>",
+            "[label](https://bad.test)",
+            "WWW.bad.test",
+        ] {
+            assert_eq!(
+                response(&format!("Result. {token}"), &links, &source).unwrap(),
+                "Result."
+            );
+        }
     }
+
     #[test]
     fn fixed_command_only() {
         assert_eq!(explicit("Sentry 30m"), Some(30));

@@ -240,6 +240,7 @@ pub struct FakeProviders {
     pub reads: Mutex<Vec<Source>>,
     pub prompts: Mutex<Vec<Value>>,
     pub fail_issues: AtomicBool,
+    pub fail_logs: AtomicBool,
     pub external: Mutex<Vec<String>>,
 }
 #[async_trait]
@@ -262,7 +263,19 @@ impl Providers for FakeProviders {
             });
         }
         use crate::tools::Action;
+        if matches!(a, Action::Logs(_)) && self.fail_logs.load(Ordering::Relaxed) {
+            anyhow::bail!("synthetic read failure");
+        }
+        if let Action::Pull(pr) = a {
+            return Ok(crate::providers::apps::Summary {
+                data: json!({"number":pr.number,"state":"merged"}),
+                link: format!("https://github.com/acme/{}/pull/{}", pr.repo, pr.number),
+            });
+        }
         let data = match a {
+            Action::Repos(_) => {
+                Some(json!({"repositories":[{"repo":"unrelated"},{"repo":"hoot"}]}))
+            }
             Action::Projects(_) => {
                 Some(json!({"projects":[{"name":"Checkout","status":"Active"}],"next_cursor":null}))
             }
