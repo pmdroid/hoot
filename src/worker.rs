@@ -553,7 +553,8 @@ async fn read_with_limits(
     if !job.mention
         && job.watch_parent.is_none()
         && !crate::actions::stop_reading(&job.text)
-        && queue::live_workspace(app, job).await?.reply_mode == "smart"
+        && let Some(workspace) =
+            Some(queue::live_workspace(app, job).await?).filter(|w| w.reply_mode == "smart")
     {
         let started = std::time::Instant::now();
         let decision = timeout(
@@ -561,6 +562,7 @@ async fn read_with_limits(
             crate::providers::openrouter::should_engage(
                 app,
                 job,
+                &workspace,
                 &initial.history,
                 initial.thread.as_ref(),
                 limits,
@@ -594,7 +596,11 @@ async fn read_with_limits(
                     event = "run.smart",
                     outcome = "silent",
                     reason = "smart_unavailable",
-                    cause = c.detail,
+                    cause = e
+                        .downcast_ref::<crate::providers::openrouter::Rejection>()
+                        .map(|r| r.reason)
+                        .or(c.detail)
+                        .unwrap_or(c.reason),
                     code = c.code.as_deref(),
                     elapsed_ms,
                     "Smart decision unavailable, staying silent"

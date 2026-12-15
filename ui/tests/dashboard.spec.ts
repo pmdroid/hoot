@@ -243,7 +243,7 @@ test("admins can change the model without replacing the saved key or managing ow
   api.expectPost(
     "settings/test",
     { revision: 4, provider: "openrouter", model: chat.id },
-    { test_id: "switch-proof", expires_in: 300, tools: false },
+    { test_id: "switch-proof", expires_in: 300, tools: false, smart: false },
   );
   api.expectPost(
     "settings/save",
@@ -257,6 +257,7 @@ test("admins can change the model without replacing the saved key or managing ow
   await button(page, /Gemini Flash/).click();
   await button(page, /DeepSeek R1/).click();
   await button(page, /Test model/).click();
+  await expect(page.getByRole("alert")).toContainText("Smart mode test failed");
   await button(page, /Save model/).click();
   await expect(page.getByText(/OpenRouter saved/)).toBeVisible();
   await expect(page.getByText(chat.id, { exact: true })).toBeVisible();

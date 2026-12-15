@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ModelPicker, mode, useModelPicker } from "./ModelPicker";
 import { Guide, Notice, names, useDashboard } from "./shared";
 import type { Settings } from "./types";
-type Test = { test_id: string; expires_in: number; tools?: boolean };
+type Test = { test_id: string; expires_in: number; tools?: boolean; smart?: boolean };
 export function OpenRouter() {
   const provider = "openrouter";
   const { settings, signal, request, write, navigate, busy } = useDashboard();
@@ -201,6 +201,12 @@ export function OpenRouter() {
             </div>
           )}
           <Notice error={error} message={note} good={!!proof && !pending} />
+          {proof?.smart === false && (
+            <div className="notice" role="alert">
+              The Smart mode test failed. You can still save this model and use mentions, but Hoot
+              may miss messages without a mention.
+            </div>
+          )}
           {proof ? (
             <div className="actions">
               <button type="button" className="button" onClick={reset} disabled={disabled}>

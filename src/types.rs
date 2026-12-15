@@ -346,6 +346,7 @@ pub trait Providers: Send + Sync {
         Ok((None, None))
     }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
+    async fn test_smart(&self, key: &str, model: &Model) -> anyhow::Result<()>;
     async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
     async fn discover_binding(
         &self,

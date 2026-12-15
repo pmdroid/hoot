@@ -400,6 +400,13 @@ impl Providers for FakeProviders {
             })
             .collect())
     }
+    async fn test_smart(&self, _key: &str, _model: &Model) -> Result<()> {
+        ensure!(
+            !self.deny_chat.load(Ordering::Relaxed),
+            "smart_probe_unavailable"
+        );
+        Ok(())
+    }
     async fn test_model(&self, key: &str, model: &Model) -> Result<()> {
         ensure!(key != "bad" && model.chat, "invalid chat model");
         Ok(())
