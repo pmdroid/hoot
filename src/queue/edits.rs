@@ -28,8 +28,17 @@ pub(crate) async fn update(app: &App, job: &Job) -> Result<EditDelivery> {
     if !authorized && let Err(e) = app.slack.channel(&job.channel, None).await {
         return Ok(verification_error(e, "channel_inaccessible"));
     }
-    let target: Option<(String, Option<Json<Outcome>>)> = sqlx::query_as(
-        "SELECT r.edit_ts,r.edit_outcome FROM queue_runs r
+    #[derive(sqlx::FromRow)]
+    struct Target {
+        edit_ts: String,
+        edit_outcome: Option<Json<Outcome>>,
+        private: bool,
+        hook: Option<String>,
+        edit_of: Uuid,
+    }
+    let target: Option<Target> = sqlx::query_as(
+        "SELECT r.edit_ts,r.edit_outcome,r.edit_of,coalesce(p.proposal->>'ephemeral','false')='true' AS private,
+         p.proposal->>'response_hook' AS hook FROM queue_runs r
          JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
          JOIN queue_runs p ON p.id=r.edit_of AND p.reply_ts=r.edit_ts
            AND (p.team_id,p.generation,p.channel,p.root,p.actor,p.scope_revision)
@@ -44,14 +53,45 @@ pub(crate) async fn update(app: &App, job: &Job) -> Result<EditDelivery> {
     .bind(&app.config.team_id).bind(app.config.generation)
     .bind(&job.channel).bind(&job.root).bind(&job.actor).bind(job.scope_revision)
     .fetch_optional(&app.db).await?;
-    let Some((ts, outcome)) = target else {
+    let Some(Target {
+        edit_ts: ts,
+        edit_outcome: outcome,
+        private,
+        hook,
+        edit_of,
+    }) = target
+    else {
         ensure!(!progress, "edit target or lease lost");
         return Ok(Rejected("target_invalid"));
     };
-    let Ok(body) = crate::slack::proposal_update(job, &ts, outcome.as_deref(), authorized) else {
+    let Ok(mut body) = crate::slack::proposal_update(job, &ts, outcome.as_deref(), authorized)
+    else {
         return Ok(Rejected("target_invalid"));
     };
-    let result = app.slack.update(&body).await;
+    let result = if private {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let hook = hook
+            .and_then(|s| STANDARD.decode(s).ok())
+            .and_then(|sealed| {
+                crate::visuals::open(
+                    &app.config,
+                    &app.config.key_id,
+                    edit_of,
+                    "approval_response",
+                    &sealed,
+                )
+                .ok()
+            })
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(zeroize::Zeroizing::new);
+        body["user"] = serde_json::json!(job.actor);
+        body["thread_ts"] = serde_json::json!(job.root);
+        app.slack
+            .update_private(&body, hook.as_ref().map(|v| v.as_str()), progress)
+            .await
+    } else {
+        app.slack.update(&body).await
+    };
     if progress && let RetryAfter(delay) = result {
         defer(app, job, delay).await?;
     }

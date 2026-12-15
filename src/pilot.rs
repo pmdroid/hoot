@@ -1855,11 +1855,27 @@ async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgP
             json!(["smart", "mentions", "all", "threads", "quiet", "resume"])
         );
     }
-    slack::commit(&p.app,&json!({"type":"interactive","envelope_id":"approval","payload":{
+    let mut click = json!({"type":"interactive","envelope_id":"approval","payload":{
         "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U1"},
         "container":{"type":"message","channel_id":"C1","message_ts":"200.000001"},
+        "response_url":"https://hooks.slack.com/actions/T1/B1/private-marker",
         "actions":[{"type":"button","action_id":"hoot_confirm","block_id":format!("proposal:{id}"),"value":id}]
-    }})).await?;
+    }});
+    slack::commit(&p.app, &click).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    click["payload"]["container"]["is_ephemeral"] = json!(true);
+    click["payload"]["user"]["id"] = json!("U2");
+    slack::commit(&p.app, &click).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    click["payload"]["user"]["id"] = json!("U1");
+    slack::commit(&p.app, &click).await?;
+    let proposal: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
+        .bind(id)
+        .fetch_one(&p.app.db)
+        .await?;
+    assert!(
+        proposal["response_hook"].is_string() && !proposal.to_string().contains("private-marker")
+    );
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "smart");

@@ -172,8 +172,9 @@ async fn boundary_retry_and_revoked_actor(db: PgPool) -> Result<()> {
     let edits = p.slack.updates.lock().unwrap();
     let last = edits.last().unwrap();
     assert_eq!(last["text"], "✅ Change applied");
+    assert_eq!(last["user"], "U2");
     for secret in ["Confidential", "ENG-42", "U2", "button"] {
-        assert!(!last.to_string().contains(secret));
+        assert!(!last["blocks"].to_string().contains(secret));
     }
     assert_eq!(writes(&p), 1);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 2);

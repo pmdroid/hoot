@@ -427,7 +427,7 @@ pub(crate) async fn consume_proposal(
            AND o.lease_until>clock_timestamp() AND o.expires_at>clock_timestamp()
            AND (p.actor,p.team_id,p.generation,p.channel,p.root,p.scope_revision)
              = (o.actor,o.team_id,o.generation,o.channel,o.root,o.scope_revision)
-         RETURNING p.id,p.reply_ts,CASE WHEN p.grants=o.grants THEN p.proposal ELSE '{}'::jsonb END AS payload
+         RETURNING p.id,p.reply_ts,CASE WHEN p.grants=o.grants THEN p.proposal - 'response_hook' ELSE '{}'::jsonb END AS payload
          )
          UPDATE queue_runs r SET edit_of=c.id,edit_ts=c.reply_ts,edit_version=1
          FROM consumed c WHERE r.id=$1 AND r.token=$2
@@ -491,7 +491,8 @@ pub async fn mark_sending(app: &App, job: &Job) -> Result<bool> {
         "WITH owned AS MATERIALIZED (
             SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
          )
-         UPDATE queue_runs r SET stage='reconcile'
+         UPDATE queue_runs r SET stage='reconcile',
+             proposal=CASE WHEN r.proposal IS NOT NULL THEN r.proposal || '{\"ephemeral\":true}'::jsonb END
          FROM owned, channel_workspace w WHERE r.id=owned.id AND r.token=$2 AND r.stage='send'
             AND owned.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
             AND w.active AND w.team_id=r.team_id AND w.generation=r.generation

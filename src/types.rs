@@ -341,6 +341,12 @@ pub trait Slack: Send + Sync {
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
     async fn acknowledge(&self, job: &Job) -> anyhow::Result<()>;
     async fn working(&self, job: &Job, status: &str) -> anyhow::Result<()>;
+    async fn update_private(
+        &self,
+        body: &serde_json::Value,
+        hook: Option<&str>,
+        progress: bool,
+    ) -> EditDelivery;
     async fn update(&self, body: &serde_json::Value) -> EditDelivery;
     async fn post(&self, job: &Job, text: &str) -> Delivery;
     async fn reconcile(&self, job: &Job) -> anyhow::Result<Option<String>>; // Some(reply_ts) or leave uncertain

@@ -42,13 +42,13 @@ Short answers stay in one reply. Long answers continue in the same thread, with 
 
 ### Approving a change
 
-Review the destination and exact change in Hoot’s thread reply. Only the requester can approve or cancel within ten minutes. The first accepted decision replaces the buttons on that reply. Cancellation names the requester. Approval shows progress while Hoot rechecks access and applies the change.
+Hoot sends the proposed change and buttons as an ephemeral message in the original thread. Only the requester can see the card or approve or cancel it within ten minutes. Hoot checks the Slack user, workspace, channel and original message receipt again on click. A shared connection or a shared thread does not give another person approval rights. The first accepted decision replaces the buttons on that reply. Cancellation names the requester. Approval shows progress while Hoot rechecks access and applies the change.
 
-The same reply shows the result and approver. A verified issue creation includes the approved title and issue link. A start receipt means the task has started. If access or the proposal changed, review a fresh proposal. If Hoot could not verify the outcome, check the service before requesting another change. Hoot can retry the Slack edit without repeating the operation.
+Hoot uses Slack’s short-lived response URL to replace the private card with the result. It encrypts that URL in the proposal. If Slack supplies no usable URL, Hoot sends a separate private receipt. Hoot never falls back to a public message. A verified issue creation includes the approved title and issue link. A start receipt means the task has started. If access or the proposal changed, review a fresh proposal. If Hoot could not verify the outcome, check the service before requesting another change. Hoot can retry the Slack edit without repeating the operation.
 
 ### Expiry and interrupted approvals
 
-After ten minutes, a worker replaces an untouched proposal with **Approval expired** on the original message. No click is needed. The database deadline applies to both buttons and text decisions. A decision accepted before the deadline can finish later. Extra clicks have no effect.
+After ten minutes, the controls stop working and a worker sends a private **Approval expired** notice. Slack may drop ephemeral messages when you are offline or reload the client. If the card disappears, request a new proposal. No click is needed. The database deadline applies to both buttons and text decisions. A decision accepted before the deadline can finish later. Extra clicks have no effect.
 
 After a restart, workers recover interrupted approvals from saved receipts. Without a definitive receipt, Hoot reports an unverified outcome. Check the service before starting another request. Restarting a worker never repeats the write. If the requester or service loses access, the replacement can show just the status, without a name, title or link.
 
