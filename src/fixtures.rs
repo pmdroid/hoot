@@ -312,9 +312,6 @@ impl Providers for FakeProviders {
             });
         }
         use crate::tools::Action;
-        if matches!(a, Action::Logs(_)) && self.fail_logs.load(Ordering::Relaxed) {
-            anyhow::bail!("synthetic read failure");
-        }
         if let Action::Pull(pr) = a {
             return Ok(crate::providers::apps::Summary {
                 data: json!({"number":pr.number,"state":"merged"}),
@@ -481,10 +478,6 @@ impl Providers for FakeProviders {
             }
             _ => anyhow::bail!("bad grant"),
         }
-    }
-    async fn verify_datadog(&self, key: &str, _site: &str) -> Result<()> {
-        ensure!(key.starts_with("fixture-secret"), "key");
-        Ok(())
     }
     async fn read_external(
         &self,

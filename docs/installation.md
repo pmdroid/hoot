@@ -57,7 +57,11 @@ older workers before the first upgrade so they cannot bypass registry checks.
 Start one replica first to seed the bundled defaults and pin existing queued
 work. Other replicas can then start against the same database. All replicas
 must have identical embedded planners while those plugins use legacy host
-outputs. Hoot rejects a mismatched embedded release at startup.
+outputs. Hoot rejects a mismatched active embedded release at startup unless the exact
+old and new digests are approved together in the host. Drain workers before
+upgrading. A reviewed replacement starts a new epoch, so queued work cannot
+use the replacement under an old approval. Disabled installations stay
+disabled and removed plugins stay removed.
 
 Use **hoot plugins** on a trusted administration host with the service
 configuration. It reads one JSON change from standard input and prints the

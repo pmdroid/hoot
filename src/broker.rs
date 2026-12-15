@@ -154,7 +154,14 @@ impl Registry {
         let origin = parsed.origin().ascii_serialization();
         for declaration in self.declarations.values() {
             for op in declaration.operations.values() {
-                if op.origin != origin || op.method != "GET" || op.access != Access::Read {
+                if op.regions.values().any(|r| r.link == url) {
+                    return Some(format!("<{url}|{}>", declaration.plugin));
+                }
+                if !op.regions.is_empty()
+                    || op.origin != origin
+                    || op.method != "GET"
+                    || op.access != Access::Read
+                {
                     continue;
                 }
                 let mut path = parsed.path().split('/');
@@ -211,6 +218,7 @@ pub(crate) struct Planned {
     params: Value,
     input: Value,
     source: crate::plugins::Planner,
+    link: Option<String>,
 }
 
 impl Operation {
@@ -218,6 +226,12 @@ impl Operation {
         let Some(params) = resource.as_object() else {
             return false;
         };
+        if !self.regions.is_empty() {
+            return params.len() == 1
+                && resource["site"]
+                    .as_str()
+                    .is_some_and(|s| self.regions.contains_key(s));
+        }
         manifest::placeholders(&self.route).is_ok_and(|names| {
             names.len() == params.len()
                 && names.iter().all(|name| {
@@ -237,6 +251,9 @@ impl Planned {
     }
 
     pub fn source_link(&self) -> String {
+        if let Some(link) = &self.link {
+            return link.clone();
+        }
         if self.method != Method::GET {
             return String::new();
         }
@@ -276,6 +293,8 @@ pub(crate) trait Guard: Send + Sync {
 }
 
 pub(crate) struct Broker {
+    resource: Value,
+    legacy: Option<(String, store::Fields)>,
     guard: Option<Box<dyn Guard>>,
     registry: Arc<Registry>,
     store: Arc<dyn Store>,
@@ -310,6 +329,8 @@ impl Broker {
     /// Callers must supply the approved revision and a client that refuses redirects.
     pub fn new(registry: Arc<Registry>, store: Arc<dyn Store>, http: reqwest::Client) -> Self {
         Self {
+            resource: Value::Null,
+            legacy: None,
             guard: None,
             registry,
             store,
@@ -318,6 +339,33 @@ impl Broker {
             #[cfg(test)]
             rewrite: None,
         }
+    }
+
+    pub fn scoped(mut self, resource: &Value) -> Self {
+        self.resource = resource.clone();
+        self
+    }
+    pub fn paired(mut self, plugin: &str, key: &str) -> Result<Self> {
+        let approval = approvals()
+            .get(plugin)
+            .context("unapproved legacy connection")?;
+        let parts: Vec<_> = key.split(':').collect();
+        ensure!(
+            !approval.legacy_fields.is_empty() && parts.len() == approval.legacy_fields.len(),
+            "invalid key count"
+        );
+        let fields = approval
+            .legacy_fields
+            .iter()
+            .cloned()
+            .zip(
+                parts
+                    .into_iter()
+                    .map(|s| Zeroizing::new(s.as_bytes().to_vec())),
+            )
+            .collect();
+        self.legacy = Some((plugin.to_owned(), fields));
+        Ok(self)
     }
 
     pub fn guarded(mut self, guard: impl Guard + 'static) -> Self {
@@ -349,12 +397,28 @@ impl Broker {
                 .context("plugin bundle unavailable")?
                 .into()
         };
+        let mut args = args;
+        if !op.regions.is_empty() {
+            ensure!(op.supports(&self.resource), "unsupported site");
+        }
+        if op.clock {
+            args["now"] = json!(chrono::Utc::now().timestamp());
+        }
         let input = json!({"operation": operation, "args": args, "results": []});
         let step = source.run(input.clone()).await?;
-        Self::validate(declaration, operation, op, step, input, source)
+        Self::validate(
+            &self.resource,
+            declaration,
+            operation,
+            op,
+            step,
+            input,
+            source,
+        )
     }
 
     fn validate(
+        resource: &Value,
         declaration: &Declaration,
         operation: &str,
         op: &Operation,
@@ -379,10 +443,19 @@ impl Broker {
             Some(Value::Object(o)) => Some(o),
             _ => bail!("invalid call body"),
         };
-        let url = build_url(op, &params, &query)?;
+        let region = if op.regions.is_empty() {
+            None
+        } else {
+            Some(
+                op.regions
+                    .get(resource["site"].as_str().context("missing site")?)
+                    .context("unsupported site")?,
+            )
+        };
+        let origin = region.map_or(&op.origin, |r| &r.origin);
+        let url = build_url(op, origin, &params, &query)?;
         ensure!(
-            url.origin().ascii_serialization() == op.origin
-                && declaration.origins.contains(&op.origin),
+            url.origin().ascii_serialization() == *origin && declaration.origins.contains(origin),
             "unapproved destination"
         );
         let body = match (&op.graphql, body) {
@@ -420,7 +493,12 @@ impl Broker {
             max_bytes: op.max_bytes,
             timeout: Duration::from_millis(op.timeout_ms),
             digest,
-            params: Value::Object(params),
+            link: region.map(|r| r.link.clone()),
+            params: if region.is_some() {
+                resource.clone()
+            } else {
+                Value::Object(params)
+            },
             input,
             source: source.into(),
         })
@@ -478,6 +556,7 @@ impl Broker {
                 "unexpected continuation"
             );
             let next = Self::validate(
+                &self.resource,
                 declaration,
                 &planned.operation,
                 op,
@@ -509,6 +588,15 @@ impl Broker {
         let mut input = plan.input;
         input["results"] = json!([response]);
         finished(plan.source.run(input).await?)
+    }
+
+    pub async fn validate_keys(&self, plugin: &str, operation: &str) -> Result<()> {
+        ensure!(self.legacy.is_some(), "missing candidate keys");
+        let result = self
+            .setup_read(plugin, SHARED, operation, json!({}), None)
+            .await?;
+        ensure!(result["valid"] == true, "invalid credentials");
+        Ok(())
     }
 
     /// Convenience for reads: plan and execute.
@@ -644,6 +732,7 @@ impl Broker {
             "not a setup read"
         );
         let plan = Self::validate(
+            &self.resource,
             d,
             operation,
             op,
@@ -837,6 +926,7 @@ pub(crate) fn fill(base: &str, route: &str, value: impl Fn(&str) -> Option<Strin
 
 fn build_url(
     op: &Operation,
+    origin: &str,
     params: &Map<String, Value>,
     query: &Map<String, Value>,
 ) -> Result<Url> {
@@ -845,14 +935,16 @@ fn build_url(
         params.len() == names.len() && params.keys().all(|k| names.contains(&k.as_str())),
         "route parameters do not match the declaration"
     );
-    let mut url = fill(&op.origin, &op.route, |name| {
-        params.get(name).and_then(scalar)
-    })?;
+    let mut url = fill(origin, &op.route, |name| params.get(name).and_then(scalar))?;
     if !query.is_empty() {
         let mut pairs = url.query_pairs_mut();
         for (name, value) in query {
             ensure!(op.query.contains(name), "undeclared query parameter");
-            pairs.append_pair(name, &scalar(value).context("invalid query value")?);
+            if value == "" {
+                pairs.append_pair(name, "");
+            } else {
+                pairs.append_pair(name, &scalar(value).context("invalid query value")?);
+            }
         }
     }
     Ok(url)

@@ -2,8 +2,8 @@
 //! catalog seeds first-party defaults and supports offline probes.
 //!
 //! A declaration runs in one of two ways. Providers that predate the generic
-//! path still bind to a reviewed host operation in `extra.rs`, `apps.rs` or
-//! `datadog.rs` until their migrations remove it. Every other declaration is
+//! path still bind to a reviewed host operation in `extra.rs` or
+//! `sentry.rs` until their migrations remove it. Every other declaration is
 //! dispatched generically: the host builds a versioned [`Invocation`], checks
 //! it against the manifest, runs the plugin's bundle in QuickJS and checks
 //! the result against the declared output schema. Tools are offered only
@@ -101,14 +101,10 @@ pub(super) struct Binding {
 /// the declaration must name exactly one of their gates.
 fn binding(provider: &str, operation: &str, capabilities: &[String]) -> Result<Option<Binding>> {
     let key = format!("{provider}/{operation}");
-    let mut found: Vec<Binding> = [
-        super::extra::binding(&key),
-        super::datadog::binding(&key),
-        super::sentry::binding(&key),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let mut found: Vec<Binding> = [super::extra::binding(&key), super::sentry::binding(&key)]
+        .into_iter()
+        .flatten()
+        .collect();
     if found.len() > 1 {
         found.retain(|b| capabilities.iter().any(|c| c == b.gate));
         ensure!(found.len() == 1, "{key} needs exactly one host gate");
@@ -306,8 +302,6 @@ struct Provider {
 pub(crate) struct Catalog {
     pub(crate) registry: Arc<broker::Registry>,
     pub(crate) installed: std::collections::BTreeMap<String, Arc<crate::registry::Portable>>,
-    #[cfg(test)]
-    pub(crate) endpoint: Option<String>,
     revision: String,
     providers: Vec<Provider>,
     /// Approved former names mapped to their current advertised name.
@@ -456,8 +450,6 @@ impl Catalog {
         Ok(Self {
             registry,
             installed: installed.clone(),
-            #[cfg(test)]
-            endpoint: None,
             revision,
             providers,
             legacy,
@@ -513,6 +505,35 @@ impl Catalog {
                     .iter()
                     .any(|tool| matches!(tool.host, Host::Generic { .. }))
         })
+    }
+
+    pub(super) fn default_read(
+        &self,
+        cmd: &str,
+        w: &Workspace,
+    ) -> Option<Result<Invocation, Failure>> {
+        let p = self
+            .providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(cmd))?;
+        let access = self.registry.get(&p.id).ok()?;
+        let t = p.tools.iter().find(|t| {
+            access
+                .operations
+                .get(&t.operation)
+                .is_some_and(|o| o.default_read)
+        })?;
+        let Call::Plugin(mut call) = t.accept("{}")? else {
+            return None;
+        };
+        let Host::Generic { source, .. } = &t.host else {
+            return None;
+        };
+        let Some(grant) = self.http_grant(t, w) else {
+            return Some(Err(Failure::Missing(source.as_ref()?.id)));
+        };
+        call.connection = Some(grant.connection.clone());
+        Some(Ok(call))
     }
 
     fn http_grant<'a>(&self, tool: &Declared, live: &'a Workspace) -> Option<&'a crate::Grant> {
@@ -1134,6 +1155,10 @@ impl Dispatch {
                 // Generic calls really run the fixture bundle in QuickJS.
                 if let (Call::Plugin(i), Some(catalog)) = (call, &offer.catalog) {
                     let live = live.ok_or(Failure::Revoked)?;
+                    if catalog.registry.get(&i.plugin).is_ok() {
+                        catalog.verify_http(&i, live, None)?;
+                        return Ok(ToolOutput::text("{}"));
+                    }
                     let summary = catalog.execute(&i, live, None).await?;
                     return Ok(ToolOutput::text(summary.data.to_string()));
                 }

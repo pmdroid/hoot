@@ -165,7 +165,7 @@ async fn replicas_pin_retries_and_revoke_without_notifications(db: PgPool) -> Re
     let retry = queue::claim(&b).await?.unwrap();
     assert_eq!(retry.id, job.id);
     assert_eq!(skills(&b, &retry, "queue").await?, stable);
-    let mut pinned = load(&b, Some(&retry)).await?;
+    let pinned = load(&b, Some(&retry)).await?;
 
     let live = queue::live_workspace(&b, &retry).await?;
     let offer = pinned.tools.offer(&live);
@@ -188,11 +188,8 @@ async fn replicas_pin_retries_and_revoke_without_notifications(db: PgPool) -> Re
         }),
     );
     let server = tokio::spawn(async move { axum::serve(tcp, router).await.unwrap() });
-    // Release the cache's reference before redirecting only this job's HTTP.
-    load(&b, None).await?;
-    let tools = &mut Arc::get_mut(&mut pinned).unwrap().tools;
-    Arc::get_mut(tools).unwrap().endpoint = Some(base.clone());
-    b.tools = tools.clone();
+    b.broker_endpoint = Some(base.clone());
+    b.tools = pinned.tools.clone();
     let setup = second.broker(&b, "queue", None).with_rewrite(&base);
     assert_eq!(
         setup

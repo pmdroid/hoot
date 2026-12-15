@@ -1,12 +1,32 @@
 import { credential, defineAccess, http } from "../../packages/sdk/access";
-const origins = [
-  "https://api.datadoghq.com",
-  "https://api.us3.datadoghq.com",
-  "https://api.us5.datadoghq.com",
-  "https://api.datadoghq.eu",
-  "https://api.ap1.datadoghq.com",
-  "https://api.ap2.datadoghq.com",
+
+const sites = [
+  "datadoghq.com",
+  "us3.datadoghq.com",
+  "us5.datadoghq.com",
+  "datadoghq.eu",
+  "ap1.datadoghq.com",
+  "ap2.datadoghq.com",
 ];
+const origins = sites.map((site) => "https://api." + site);
+const api = origins[0];
+function regions(path: string) {
+  return Object.fromEntries(
+    sites.map((site, i) => [
+      site,
+      {
+        origin: origins[i],
+        link: path
+          ? "https://" + (site.startsWith("datadoghq.") ? "app." : "") + site + "/" + path
+          : "",
+      },
+    ]),
+  );
+}
+const monitors = http.get(api, "/api/v1/monitor/search", {
+  regions: regions("monitors/manage"),
+  query: ["query", "per_page"],
+});
 export default defineAccess({
   plugin: "datadog",
   origins,
@@ -21,11 +41,21 @@ export default defineAccess({
     ],
   }),
   operations: {
-    setup_validate0: http.get(origins[0], "/api/v2/validate_keys", {}),
-    setup_validate1: http.get(origins[1], "/api/v2/validate_keys", {}),
-    setup_validate2: http.get(origins[2], "/api/v2/validate_keys", {}),
-    setup_validate3: http.get(origins[3], "/api/v2/validate_keys", {}),
-    setup_validate4: http.get(origins[4], "/api/v2/validate_keys", {}),
-    setup_validate5: http.get(origins[5], "/api/v2/validate_keys", {}),
+    setup_validate: http.get(api, "/api/v2/validate_keys", { regions: regions("") }),
+    alerts: { ...monitors, default_read: true },
+    monitors,
+    metrics: http.get(api, "/api/v1/query", {
+      clock: true,
+      regions: regions("metric/explorer"),
+      query: ["query", "from", "to"],
+    }),
+    logs: http.post("read", api, "/api/v2/logs/events/search", {
+      clock: true,
+      regions: regions("logs"),
+    }),
+    traces: http.post("read", api, "/api/v2/spans/events/search", {
+      clock: true,
+      regions: regions("apm/traces"),
+    }),
   },
 });

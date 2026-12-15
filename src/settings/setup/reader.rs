@@ -20,7 +20,9 @@ pub(super) fn field<'a>(fields: &'a Fields, name: &str) -> Result<&'a str> {
 #[async_trait]
 impl Reads for Pg {
     fn serves(&self, plugin: &str) -> bool {
-        (plugin == providers::connection::id() || matches!(plugin, "github" | "sentry" | "datadog"))
+        (plugin == providers::connection::id()
+            || plugin == settings::regional_id()
+            || matches!(plugin, "github" | "sentry"))
             && broker::Registry::bundled().get(plugin).is_ok()
     }
 
@@ -54,6 +56,7 @@ impl Reads for Pg {
         let mut owner = None;
         let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(50);
         ensure!((1..=100).contains(&limit), "invalid limit");
+        let mut broker = broker;
         match (plugin, operation) {
             (p, op)
                 if p == providers::connection::id()
@@ -99,21 +102,26 @@ impl Reads for Pg {
                 );
                 query = json!({"per_page":limit,"page":options.get("page").and_then(Value::as_u64).unwrap_or(1)});
             }
-            ("datadog", "setup_validate") => {
+            (p, op)
+                if p == settings::regional_id()
+                    && app
+                        .setup
+                        .registry
+                        .entry(p)
+                        .and_then(|entry| entry.test_operation())
+                        == Some(op) =>
+            {
+                let approval = broker::approvals()
+                    .get(plugin)
+                    .context("unapproved plugin")?;
+                ensure!(
+                    !approval.legacy_fields.is_empty(),
+                    "unsupported setup operation"
+                );
                 let keys = credentials.context("missing keys")?;
-                let site = field(keys, "site")?;
-                let registry = broker::Registry::bundled();
-                let origin = format!("https://api.{site}");
-                op = registry
-                    .get(plugin)?
-                    .operations
-                    .iter()
-                    .find(|(id, o)| id.starts_with(operation) && o.origin == origin)
-                    .context("invalid site")?
-                    .0
-                    .clone();
-                for name in ["api_key", "application_key"] {
-                    fields.insert(name.into(), bytes(field(keys, name)?));
+                broker = broker.scoped(&json!({"site":field(keys,"site")?}));
+                for name in &approval.legacy_fields {
+                    fields.insert(name.clone(), bytes(field(keys, name)?));
                 }
             }
             ("sentry", "setup_organizations" | "setup_projects" | "setup_environments") => {
@@ -165,11 +173,20 @@ impl Reads for Pg {
     }
 }
 
-pub(super) fn supplement(keys: &mut Fields, checked: &super::values::Validated) {
+pub(super) fn supplement(
+    entry: &super::manifest::Entry,
+    keys: &mut Fields,
+    checked: &super::values::Validated,
+) {
     if let Some(site) = checked.values.get("site").and_then(Value::as_str) {
         keys.insert("site".into(), bytes(site));
     }
-    if let Some(app) = checked.private.get("applicationKey") {
-        keys.insert("application_key".into(), app.clone());
+    if let Some(field) = super::shared::regional_secret(entry)
+        && let Some(secret) = checked.private.get(field)
+        && let Some(name) = broker::approvals()
+            .get(&entry.id)
+            .and_then(|a| a.legacy_fields.get(1))
+    {
+        keys.insert(name.clone(), secret.clone());
     }
 }

@@ -106,17 +106,30 @@ impl Version {
 pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
     let team = &app.config.team_id;
     for (id, payload) in DEFAULTS.iter() {
-        if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2)",
+        let installed: Option<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT digest, revision, state, source FROM plugin_installations
+             JOIN plugin_versions USING(team_id,plugin_id,digest)
+             WHERE team_id=$1 AND plugin_id=$2",
         )
         .bind(team)
         .bind(id)
-        .fetch_one(&mut **tx)
-        .await?
-        {
-            continue;
-        }
+        .fetch_optional(&mut **tx)
+        .await?;
         let digest = hash(payload);
+        let (revision, state, action) = match installed {
+            None => (1, "enabled".to_owned(), "seed"),
+            Some((old, revision, state, source))
+                if source == "embedded"
+                    && state != "removed"
+                    && broker::approvals()
+                        .get(id)
+                        .and_then(|a| a.embedded_upgrades.get(&old))
+                        == Some(&digest) =>
+            {
+                (revision + 1, state, "upgrade")
+            }
+            _ => continue,
+        };
         let v = Version {
             plugin_id: id.clone(),
             release: digest.clone(),
@@ -133,15 +146,19 @@ pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
             team,
             &v,
             Change {
-                revision: 1,
-                epoch: 1,
-                state: "enabled",
-                action: "seed",
+                revision,
+                epoch: revision,
+                state: &state,
+                action,
                 actor: "system",
                 reviewed: true,
             },
         )
         .await?;
+        // Old jobs must never execute under a replacement planner.
+        if revision != 1 {
+            continue;
+        }
         sqlx::query("INSERT INTO plugin_pins SELECT id,team_id,$2,$3,1,1 FROM queue_runs WHERE team_id=$1 AND grants @> jsonb_build_array(jsonb_build_object('plugin',$2::text)) ON CONFLICT DO NOTHING")
         .bind(team).bind(id).bind(&v.digest).execute(&mut **tx).await?;
     }

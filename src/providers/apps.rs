@@ -1,11 +1,10 @@
 //! Shared connection metadata and bounded JSON transport.
-use super::{connection, datadog};
+use super::connection;
 use anyhow::Result;
 use serde_json::Value;
 #[derive(Clone, Debug)]
 pub enum Target {
     Shared(String),
-    Datadog(String),
     Github(String),
 }
 
@@ -19,20 +18,17 @@ impl Target {
         match self {
             Self::Shared(_) => connection::id(),
             Self::Github(_) => "github",
-            Self::Datadog(_) => "datadog",
         }
     }
     pub fn id(&self) -> &str {
         match self {
-            Self::Shared(id) | Self::Datadog(id) => id,
-            Self::Github(id) => id,
+            Self::Shared(id) | Self::Github(id) => id,
         }
     }
     pub fn valid(&self) -> bool {
         match self {
             Self::Shared(id) => connection::scope().is_ok_and(|scope| *id == scope),
             Self::Github(id) => super::github::owner(id),
-            Self::Datadog(id) => datadog::valid(id),
         }
     }
 }
@@ -48,8 +44,6 @@ pub(super) async fn logged(
 ) -> Result<Value> {
     let start = std::time::Instant::now();
     let safe = match provider {
-        // Investigation reads use the REST plugin host. Only key validation remains.
-        "datadog" => operation == "validate",
         "github" => !matches!(operation, "oauth" | "installation_token"),
         _ => false,
     };

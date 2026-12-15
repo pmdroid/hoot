@@ -102,7 +102,7 @@ impl Workspace {
         if self.grant(paired, Access::Write).is_none() {
             self.linear_writes = false;
         }
-        if !read(&self, "datadog") {
+        if !read(&self, crate::settings::regional_id()) {
             self.datadog_site.clear();
         }
         self
@@ -348,7 +348,6 @@ pub trait Providers: Send + Sync {
         provider: &'static str,
         form: &[(&str, &str)],
     ) -> anyhow::Result<serde_json::Value>;
-    async fn verify_datadog(&self, key: &str, site: &str) -> anyhow::Result<()>;
     async fn read_external(
         &self,
         key: &str,

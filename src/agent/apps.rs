@@ -9,12 +9,9 @@ use crate::{
 use super::extra::Context;
 pub(super) const STANDALONE: [(&str, &str); 1] = [(super::sentry::SENTRY_TOOL, "sentry/issues")];
 
-/// A standalone lookup against the live connection of `provider`. Plugin
-/// tools bound to `datadog/alerts` run here too.
 pub(super) fn lookup(ctx: &Context, provider: &str, w: &crate::Workspace) -> Option<Read> {
     let target = match provider {
         p if p == connection::id() => Target::Shared(w.linear_scope.clone()),
-        "datadog" => Target::Datadog(w.datadog_site.clone()),
         _ => return None,
     };
     Some(Read {
@@ -84,11 +81,31 @@ pub(super) async fn explicit(
                 .map_err(|_| Failure::Revoked)?;
             (Target::Shared(w.linear_scope), Some(key))
         }
-        [cmd] if cmd.eq_ignore_ascii_case("datadog") => {
+        [cmd] => {
+            let id = cmd.to_ascii_lowercase();
+            // Ungranted plugins have no run pin. Only report a missing connection
+            // for an enabled bundled command, never run it from the global catalog.
+            if app.tools.registry.get(&id).is_err() {
+                if let Some(source) = crate::broker::bundled_source(&id)
+                    && crate::broker::Registry::bundled()
+                        .get(&id)
+                        .is_ok_and(|d| d.operations.values().any(|op| op.default_read))
+                    && !crate::registry::disabled(app, &id)
+                        .await
+                        .map_err(|_| Failure::Revoked)?
+                {
+                    return Err(Failure::Missing(source.id));
+                }
+                return Ok(None);
+            }
             let w = queue::live_workspace(app, job)
                 .await
                 .map_err(|_| Failure::Revoked)?;
-            (Target::Datadog(w.datadog_site), None)
+            let Some(call) = app.tools.default_read(cmd, &w).transpose()? else {
+                return Ok(None);
+            };
+            let summary = Box::pin(crate::worker::plugin(app, job, &call, None)).await?;
+            return Ok(Some(citation.lock().unwrap().summary(summary)));
         }
         _ => return Ok(None),
     };

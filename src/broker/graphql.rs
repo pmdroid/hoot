@@ -38,7 +38,7 @@ fn plan(
                 .is_some_and(|positions| positions.contains(&index)),
         "unexpected workflow step"
     );
-    Broker::validate(d, &name, op, step, Value::Null, source)
+    Broker::validate(&Value::Null, d, &name, op, step, Value::Null, source)
 }
 
 fn data(mut response: Value) -> Result<Value> {

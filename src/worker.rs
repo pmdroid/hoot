@@ -120,7 +120,7 @@ pub(crate) async fn plugin(
 ) -> Result<crate::providers::apps::Summary, Failure> {
     let live = plugin_scope(app, job, call).await?;
     if app.tools.registry.get(&call.plugin).is_ok() {
-        http::run(app, job, &live, call, commit).await
+        Box::pin(http::run(app, job, &live, call, commit)).await
     } else {
         app.tools
             .execute(call, &live, commit.map(|(target, _)| target))
@@ -153,7 +153,7 @@ async fn plugin_scope(
         return Err(Failure::Revoked);
     }
     let grant = w.grant(&call.plugin, access).ok_or(Failure::Revoked)?;
-    http::current(app, grant)
+    http::current(app, &w.channel, grant)
         .await
         .map_err(|_| Failure::Revoked)?;
     Ok(w)
@@ -183,7 +183,7 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
     let live = queue::live_workspace(app, job).await?;
     if let Some(grants) = &job.grants {
         for grant in grants.iter() {
-            http::current(app, grant).await?;
+            http::current(app, &live.channel, grant).await?;
         }
     }
     let reading_thread = follow_up(job)

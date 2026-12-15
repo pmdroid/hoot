@@ -1,7 +1,7 @@
 {
   "version": 1,
   "plugin": "datadog",
-  "tool_revision": "4ca5f7b9aae40fcfaa8cb54045961163dc741cbecc63013b343b1b0c7f2b64ae",
+  "tool_revision": "c573f76608a9fd16e5b1b8a84ce39eacbe6961e271654324f6368c0e3d3936ab",
   "skills": [
     {
       "id": "datadog/analyze_latency",
@@ -69,7 +69,7 @@
       "sha256": "639f9f1aa00c1d75638a056ca0065bcdb5dbd12cb140f9e83a7030633a97aa21"
     }
   ],
-  "revision": "bfdd0e0011480b667c48f535716ff2be668095caebce3f2dd8212d210dcd8e63",
+  "revision": "15c321351605f3a1f14d40cb3490050318e1eb24d8a932a85cb415210d239405",
   "bodies": {
     "datadog/analyze_latency": "Compare the latency spike with slow spans in the same window.\n",
     "datadog/datadog": "Identify the affected service and time window before choosing a signal.\n",

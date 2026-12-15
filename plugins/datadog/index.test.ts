@@ -11,7 +11,7 @@ function run(operation: string, args: Record<string, any>, results: any[] = []):
   return plugin.run({ operation, args, results });
 }
 const plan = (operation: string, args: Record<string, any> = {}) =>
-  run(operation, args).read.options;
+  run(operation, { minutes: 30, now: scope.now, ...args }).call;
 const done = (operation: string, args: Record<string, any>, response: unknown) =>
   run(operation, args, [response]).done;
 
@@ -20,11 +20,19 @@ const PRIVATE = /private|secret|4111|@example\.org|Bearer/;
 
 test("alert default and monitor searches plan bounded queries", () => {
   expect(run("alerts", {})).toEqual({
-    read: { operation: "alerts", options: { query: "status:alert", limit: 10 } },
+    call: {
+      operation: "alerts",
+      params: {},
+      body: null,
+      query: { query: "status:alert", per_page: 10 },
+    },
   });
-  expect(plan("alerts", { query: "ignored" }).query).toBe("status:alert");
-  expect(plan("monitors", { query: "checkout" })).toEqual({ query: "checkout", limit: 10 });
-  expect(plan("monitors", { query: null })).toEqual({ query: "", limit: 10 });
+  expect(plan("alerts", { query: "ignored" }).query.query).toBe("status:alert");
+  expect(plan("monitors", { query: "checkout" }).query).toEqual({
+    query: "checkout",
+    per_page: 10,
+  });
+  expect(plan("monitors", { query: null }).query).toEqual({ query: "", per_page: 10 });
 });
 
 test("monitor summaries keep only id, label and state", () => {
@@ -67,16 +75,40 @@ test("monitor labels must be present, bounded and free of control characters", (
 });
 
 test("log and trace terms quote phrases and recognise trace IDs", () => {
-  expect(plan("logs", { query: "" })).toEqual({ term: "", limit: 10 });
-  expect(plan("logs", { query: "payment timeout" }).term).toBe('"payment timeout"');
-  expect(plan("logs", { query: "5f2b9c0e1a3d4b6c" }).term).toBe('"5f2b9c0e1a3d4b6c"');
-  expect(plan("traces", { query: "5f2b9c0e1a3d4b6c" }).term).toBe("trace_id:5f2b9c0e1a3d4b6c");
-  expect(plan("traces", { query: "5F2B9C0E1A3D4B6C00" }).term).toBe("trace_id:5F2B9C0E1A3D4B6C00");
+  expect(plan("logs", { query: "" }).body).toEqual({
+    filter: { query: "*", from: "now-30m", to: "now" },
+    sort: "-timestamp",
+    page: { limit: 10 },
+  });
+  expect(plan("logs", { query: "payment timeout" }).body.filter.query).toBe('"payment timeout"');
+  expect(plan("logs", { query: "5f2b9c0e1a3d4b6c" }).body.filter.query).toBe('"5f2b9c0e1a3d4b6c"');
+  expect(plan("traces", { query: "5f2b9c0e1a3d4b6c" }).body.filter.query).toBe(
+    "trace_id:5f2b9c0e1a3d4b6c",
+  );
+  expect(plan("traces", { query: "5F2B9C0E1A3D4B6C00" }).body.filter.query).toBe(
+    "trace_id:5F2B9C0E1A3D4B6C00",
+  );
   // Fewer than 16 hex digits or any non-hex character is a phrase.
-  expect(plan("traces", { query: "5f2b9c0e1a3d4b6" }).term).toBe('"5f2b9c0e1a3d4b6"');
-  expect(plan("traces", { query: "5f2b9c0e1a3d4b6z" }).term).toBe('"5f2b9c0e1a3d4b6z"');
-  // Service, environment and time are never planned by the plugin.
-  expect(Object.keys(plan("traces", { ...scope, query: "x" }))).toEqual(["term", "limit"]);
+  expect(plan("traces", { query: "5f2b9c0e1a3d4b6" }).body.filter.query).toBe('"5f2b9c0e1a3d4b6"');
+  expect(plan("traces", { query: "5f2b9c0e1a3d4b6z" }).body.filter.query).toBe(
+    '"5f2b9c0e1a3d4b6z"',
+  );
+  expect(plan("traces", { ...scope, query: "x" }).body.filter.query).toBe(
+    'service:checkout env:prod "x"',
+  );
+});
+
+test("reject mismatched telemetry even beyond the displayed rows", () => {
+  for (const [operation, data] of [
+    ["logs", logs],
+    ["traces", spans],
+    ["metrics", metrics],
+  ] as const) {
+    for (const mismatch of [{ service: "other" }, { environment: "dev" }]) {
+      expect(() => done(operation, { ...scope, ...mismatch }, data)).toThrow();
+    }
+  }
+  expect(() => done("logs", scope, { data: [...Array(10).fill(logs.data[0]), {}] })).toThrow();
 });
 
 test("log summaries exclude bodies, tags, custom attributes and secrets", () => {
@@ -131,7 +163,8 @@ test("event rows are capped and long or odd values are bounded", () => {
     id: "x".repeat(500),
     attributes: { status: 5, attributes: { http: { status_code: -1 } } },
   };
-  const rows = done("logs", scope, { data: Array(25).fill(item) }).data.rows;
+  const rows = done("logs", { minutes: 30, now: scope.now }, { data: Array(25).fill(item) }).data
+    .rows;
   expect(rows).toHaveLength(10);
   expect(rows[0].id).toHaveLength(100);
   expect(rows[0].status).toBeNull();
@@ -139,8 +172,12 @@ test("event rows are capped and long or odd values are bounded", () => {
 });
 
 test("metric summaries aggregate valid samples per series", () => {
-  expect(plan("metrics", { ...scope, aggregation: "avg", metric: "system.cpu.user" })).toEqual({
-    query: "avg:system.cpu.user",
+  expect(
+    plan("metrics", { ...scope, aggregation: "avg", metric: "system.cpu.user" }).query,
+  ).toEqual({
+    from: scope.now - 1800,
+    to: scope.now,
+    query: "avg:system.cpu.user{service:checkout,env:prod}",
   });
   const data = done(
     "metrics",
@@ -153,7 +190,7 @@ test("metric summaries aggregate valid samples per series", () => {
     { samples: 0, latest_ms_value: null, min: null, max: null },
   ]);
   expect(JSON.stringify(data)).not.toMatch(PRIVATE);
-  const series = Array(8).fill({ pointlist: [[1, 2]] });
+  const series = Array(8).fill({ scope: "service:checkout,env:prod", pointlist: [[1, 2]] });
   expect(done("metrics", scope, { series }).data.rows).toHaveLength(5);
   expect(() => done("metrics", scope, { series: [{}] })).toThrow();
 });

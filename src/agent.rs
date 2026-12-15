@@ -56,8 +56,6 @@ impl Notes {
 }
 type Shared = Arc<Mutex<Notes>>;
 
-mod datadog;
-
 mod sentry;
 use sentry::Recent;
 use std::sync::{Arc, OnceLock};
