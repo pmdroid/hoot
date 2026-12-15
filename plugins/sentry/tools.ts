@@ -1,7 +1,7 @@
 import { coverageSchema, historicalTool } from "../window-schema";
 import { decimalPattern, defineTools, tool, utf8, z } from "../../packages/sdk/tools";
 import { definePlugin, defineSkill } from "../../packages/sdk/index";
-import plugin from "./index";
+import plugin, { VERSION } from "./index";
 
 const PROJECT = /^[A-Za-z0-9-]{1,64}\/[A-Za-z0-9._-]{1,64}$/;
 const ENVIRONMENT = /^[A-Za-z0-9._-]{1,64}$/;
@@ -43,6 +43,14 @@ const short = z.string().max(130);
 const optional = short.nullable();
 const range = { from: short, to: short };
 const identity = { id: short, count: short };
+const version = z
+  .string()
+  .regex(VERSION)
+  .describe(
+    "Exact Sentry version, 1–200 characters. No slashes, backslashes, controls or dot segments.",
+  );
+const releaseInput = z.strictObject({ project: scoped.project, version });
+const deploy = z.strictObject({ environment: short, finished: optional });
 const outputs = {
   list_projects: z.strictObject({ projects: z.array(short).max(25), next_cursor: optional }),
   list_environments: z.strictObject({ project: short, environments: z.array(short).max(1000) }),
@@ -65,6 +73,8 @@ const outputs = {
     category: short,
     level: optional,
     status: optional,
+    first_release: z.string().max(200).nullable(),
+    last_release: z.string().max(200).nullable(),
     first_seen: optional,
     last_seen: optional,
     count: optional,
@@ -255,7 +265,7 @@ const tools = defineTools({
       access: "read",
       capabilities: read,
       description:
-        "Get status, level, first and last seen times and total occurrences for a known numeric issue ID. Search events or list issues first when the ID is unknown.",
+        "Get status, level, first and last releases, first and last seen times and total occurrences for a known numeric issue ID. Search events or list issues first when the ID is unknown.",
       input: z.strictObject({ issue_id: issueId, ...scoped }),
       example: { issue_id: "4512345678" },
     }),
@@ -276,6 +286,41 @@ const tools = defineTools({
         ...scoped,
       }),
       example: { issue_id: "4512345678", event_id: "0123456789abcdef0123456789abcdef" },
+    }),
+    tool({
+      name: "get_release",
+      operation: "release",
+      access: "read",
+      capabilities: read,
+      description:
+        "Read a project release's commit, repository, dates and last visible deploy. If the revision is unknown, never infer it from timing.",
+      input: releaseInput,
+      example: { version: "api@1.2.3" },
+      output: z.strictObject({
+        version: z.string().max(200),
+        created: optional,
+        released: optional,
+        last_commit: z.strictObject({ sha: short, repository: z.string().max(201) }).nullable(),
+        revision_unknown: z.boolean(),
+        last_deploy: deploy.nullable(),
+        commit_count: z.number().int().nullable(),
+        first_event: optional,
+        last_event: optional,
+      }),
+    }),
+    tool({
+      name: "list_deploys",
+      operation: "deploys",
+      access: "read",
+      capabilities: read,
+      description:
+        "Read up to ten deployments for a verified project release, restricted to the approved environment when fixed. Check finished against event time.",
+      input: releaseInput,
+      example: { version: "api@1.2.3" },
+      output: z.strictObject({
+        deploys: z.array(deploy.extend({ started: optional })).max(10),
+        deployment_unknown: z.boolean(),
+      }),
     }),
     events,
     releases,
@@ -305,6 +350,8 @@ export default definePlugin({
       tools: [
         "sentry_list_projects",
         "sentry_list_environments",
+        "sentry_get_release",
+        "sentry_list_deploys",
         "sentry_get_issue",
         "sentry_search_events",
         "sentry_get_stack_trace",

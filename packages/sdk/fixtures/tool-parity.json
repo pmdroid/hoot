@@ -72,6 +72,8 @@
       "linear_update_status": "Status"
     },
     "sentry": {
+      "sentry_get_release": "release",
+      "sentry_list_deploys": "deploys",
       "sentry_get_issue": "details",
       "sentry_list_issues": "issues",
       "sentry_list_environments": "environments",

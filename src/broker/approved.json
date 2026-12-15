@@ -185,6 +185,8 @@
         "details": "read",
         "events": "read",
         "stack": "read",
+        "release": "read",
+        "deploys": "read",
         "releases": "read"
       },
       "credential": {
@@ -213,6 +215,8 @@
           "details": "/api/0/organizations/{org}/issues/{issue}/",
           "events": "/api/0/organizations/{org}/events/",
           "stack": "/api/0/projects/{org}/{project}/events/{event}/",
+          "release": "/api/0/projects/{org}/{project}/releases/{version}/",
+          "deploys": "/api/0/organizations/{org}/releases/{version}/deploys/",
           "releases": "/api/0/projects/{org}/{project}/releases/"
         },
         "constraints": {
@@ -234,6 +238,13 @@
             "params.org": "org",
             "params.project": "project",
             "query.environment": "environment"
+          },
+          "release": {
+            "params.org": "org",
+            "params.project": "project"
+          },
+          "deploys": {
+            "params.org": "org"
           },
           "releases": {
             "params.org": "org",

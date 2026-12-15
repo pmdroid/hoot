@@ -98,6 +98,8 @@
       "tools": [
         "sentry_list_projects",
         "sentry_list_environments",
+        "sentry_get_release",
+        "sentry_list_deploys",
         "sentry_get_issue",
         "sentry_search_events",
         "sentry_get_stack_trace",

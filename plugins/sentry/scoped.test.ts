@@ -157,3 +157,75 @@ test("generated setup projects only the next cursor from broker Link headers", (
   });
   expect(() => page('<https://other.invalid/>; rel="next"; results="true"')).toThrow();
 });
+
+const version = "checkout@1.2.3";
+const finished = "2026-12-01T14:00:00Z";
+const deploy = { environment: "prod", dateFinished: finished };
+const release = {
+  version,
+  lastCommit: { id: "abc1234", repository: { name: "shops/checkout" } },
+  lastDeploy: deploy,
+  commitCount: 2,
+  dateReleased: finished,
+};
+
+test("release evidence binds the repository and hides out-of-scope deploys", () => {
+  const step = run("release", { version }, [release]);
+  if (!("done" in step)) throw new Error("expected release");
+  expect(
+    tools.tools.find((t) => t.name === "get_release")!.output!.parse(step.done.data),
+  ).toMatchObject({
+    version,
+    last_commit: { sha: "abc1234", repository: "shops/checkout" },
+    revision_unknown: false,
+    last_deploy: { environment: "prod", finished },
+    commit_count: 2,
+    released: finished,
+  });
+  const missing = { version, lastCommit: null, lastDeploy: { environment: "dev" } };
+  expect(run("release", { version }, [missing])).toMatchObject({
+    done: { data: { last_commit: null, revision_unknown: true, last_deploy: null } },
+  });
+});
+
+test("verify the project release before reading and filtering organization deploys", () => {
+  const args = { version };
+  expect(run("deploys", args)).toMatchObject({
+    call: { operation: "release", params: { org: "shops", project: "checkout", version } },
+  });
+  for (const bad of [null, { detail: "unavailable" }, { version: "other" }])
+    expect(() => run("deploys", args, [bad])).toThrow();
+  expect(run("deploys", args, [release])).toMatchObject({
+    call: { operation: "deploys", params: { org: "shops", version } },
+  });
+  const dev = { environment: "dev", dateFinished: finished };
+  const rows = [dev, ...Array(12).fill(deploy)];
+  expect(run("deploys", args, [release, rows])).toMatchObject({
+    done: {
+      data: {
+        deploys: Array(10).fill({ environment: "prod", started: null, finished }),
+        deployment_unknown: false,
+      },
+    },
+  });
+  for (const empty of [[], [dev]])
+    expect(run("deploys", args, [release, empty])).toMatchObject({
+      done: { data: { deploys: [], deployment_unknown: true } },
+    });
+});
+
+test("all-project release reads resolve the chosen project first", () => {
+  const input = {
+    operation: "deploys",
+    args: { project: "shops/checkout", version },
+    resource: { project_id: "*" },
+    now,
+  };
+  expect(plugin.run({ ...input, results: [] })).toMatchObject({ call: { operation: "resolve" } });
+  const target = { slug: "checkout", organization: { slug: "shops" }, id: "21" };
+  expect(
+    plugin.run({ ...input, results: [target, release, [deploy, { environment: "dev" }]] }),
+  ).toMatchObject({
+    done: { data: { deploys: [{ environment: "prod" }, { environment: "dev" }] } },
+  });
+});
