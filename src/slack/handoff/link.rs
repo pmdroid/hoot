@@ -74,12 +74,22 @@ pub(super) fn request(text: &str) -> Option<&str> {
     let text = text.trim();
     let lower = text.to_ascii_lowercase();
     let command = lower.strip_prefix("please ").unwrap_or(&lower);
-    for verb in ["answer", "reply", "respond", "post the answer"] {
+    for verb in [
+        "answer",
+        "reply",
+        "respond",
+        "post the answer",
+        "continue the investigation",
+        "continue investigating",
+    ] {
         let Some(rest) = command.strip_prefix(verb) else {
             continue;
         };
         let rest = rest.strip_prefix(" the question").unwrap_or(rest);
         for phrase in [
+            " to this question in",
+            " to this question",
+            " this question in",
             " in this other thread",
             " in the other thread",
             " in this thread",
@@ -94,8 +104,21 @@ pub(super) fn request(text: &str) -> Option<&str> {
                 let raw = text[text.len() - tail.len()..]
                     .trim_start_matches(':')
                     .trim();
-                if phrase == " in" && !raw.trim_start_matches('<').starts_with("https://") {
+                if matches!(
+                    phrase,
+                    " in" | " to this question" | " to this question in" | " this question in"
+                ) && !raw.trim_start_matches('<').starts_with("https://")
+                {
                     return None;
+                }
+                for suffix in [
+                    " with what we found",
+                    " and continue the investigation there",
+                    " and continue investigating there",
+                ] {
+                    if raw.to_ascii_lowercase().ends_with(suffix) {
+                        return Some(raw[..raw.len() - suffix.len()].trim_end());
+                    }
                 }
                 return Some(raw);
             }

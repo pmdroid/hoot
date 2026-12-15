@@ -62,6 +62,13 @@ fn accepts_only_one_direct_destination() {
 type Page = Arc<Mutex<Value>>;
 
 async fn stub() -> (Client, Page) {
+    let (client, page, _) = server(false).await;
+    (client, page)
+}
+
+async fn server(unknown: bool) -> (Client, Page, Arc<Mutex<Vec<Value>>>) {
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let capture = posts.clone();
     let page = Arc::new(Mutex::new(json!({"ok":true,"messages":[
         {"type":"message","user":"U1","text":"root","ts":ROOT},
         {"type":"message","user":"U3","text":"question","ts":REPLY,"thread_ts":ROOT}
@@ -78,9 +85,22 @@ async fn stub() -> (Client, Page) {
                     json!({"ok":true,"channel":channel,"permalink":url.replace("C3",channel)})
                 }
                 "conversations.replies" if q["ts"]==ROOT=>data,
+                "conversations.replies"=>json!({"ok":true,"messages":[data["original"]]}),
                 "conversations.history" if q["latest"]==ROOT=>data,
+                "conversations.history"=>json!({"ok":true,"messages":[data["original"]]}),
                 _=>json!({"ok":false})
             };
+            Json(response)
+        }
+    }).post(move |Path(method):Path<String>,Json(body):Json<Value>|{
+        let capture=capture.clone();
+        async move {
+            let response=match method.as_str() {
+                "chat.postEphemeral"=>json!({"ok":true}),
+                "chat.postMessage" if !unknown=>json!({"ok":true,"channel":body["channel"],"ts":POSTED}),
+                _=>json!({})
+            };
+            capture.lock().unwrap().push(body);
             Json(response)
         }
     }));
@@ -91,7 +111,7 @@ async fn stub() -> (Client, Page) {
     );
     client.test_api = Some(format!("http://{}", listener.local_addr().unwrap()));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (client, page)
+    (client, page, posts)
 }
 
 #[tokio::test]
@@ -272,4 +292,232 @@ async fn picker_same_channel_second_root_and_expiry(db: PgPool) {
         .await
         .unwrap();
     assert!(reference.lookup(&app, &job, &client).await.is_none());
+}
+
+const POSTED: &str = "1700000200.000001";
+
+#[test]
+fn explicit_human_requests_only() {
+    let mut job = fixtures::job(ROOT);
+    job.text = format!("Reply to this question in <{LINK}> with what we found");
+    job.mention = true;
+    assert!(requested(&job));
+    assert_eq!(
+        Link::parse(link::request(&job.text).unwrap()).unwrap().ts,
+        REPLY
+    );
+    job.mention = false;
+    assert!(!requested(&job));
+    job.mention = true;
+    for prefix in [
+        "> ",
+        "Tool output: ",
+        "He said ",
+        "`",
+        "What does this mean? ",
+    ] {
+        job.text = format!("{prefix}Reply to this question in {LINK}");
+        assert!(!requested(&job));
+    }
+}
+
+fn action(id: Uuid, actor: &str, verb: &str) -> Value {
+    json!({"type":"block_actions","team":{"id":"T1"},"api_app_id":"A1",
+    "container":{"type":"message","channel_id":"C1","is_ephemeral":true},"user":{"id":actor},
+    "actions":[{"type":"button","action_id":verb,"block_id":format!("approval:{id}"),"value":id}]})
+}
+
+async fn transfer(db: PgPool, cross: bool) -> anyhow::Result<()> {
+    let (app, slack, providers) = crate::pilot::handoff_app(db).await?;
+    let (client, page, posts) = server(cross).await;
+    let channel = if cross { "C3" } else { "C1" };
+    let command = if cross {
+        "Continue the investigation in"
+    } else {
+        "Reply to this question in"
+    };
+    if cross {
+        sqlx::query("INSERT INTO channel_grants(team_id,generation,channel,scope_revision,plugin_id,connection_id,operation,resource,approved,connection_revision)
+            SELECT team_id,generation,channel,scope_revision,'sentry','extra','read','{}',true,1 FROM channel_settings WHERE channel='C3'")
+            .execute(&app.db).await?;
+    }
+    let prior = Event {
+        team_id: "T1".into(),
+        event_id: "E0".into(),
+        channel: "C1".into(),
+        actor: "U2".into(),
+        ts: "1700000090.000001".into(),
+        root: "1700000090.000001".into(),
+        mention: true,
+        text: "unrelated-source-history".into(),
+    };
+    assert!(queue::admit(&app, &prior).await?);
+    let read = queue::claim(&app).await?.unwrap();
+    queue::complete(&app, &read, "source-finding").await?;
+    let send = queue::claim(&app).await?.unwrap();
+    assert!(queue::mark_sending(&app, &send).await?);
+    queue::confirm(&app, &send, "1700000091.000001").await?;
+    let event = Event {
+        team_id: "T1".into(),
+        event_id: "E1".into(),
+        channel: "C1".into(),
+        actor: "U2".into(),
+        ts: "1700000100.000001".into(),
+        root: prior.root,
+        mention: true,
+        text: format!("{command} {}", LINK.replace("C3", channel)),
+    };
+    page.lock().unwrap()["original"] = json!({"type":"message","user":"U2","ts":event.ts,"thread_ts":event.root,"text":format!("<@UHOOT> {}",event.text)});
+    assert!(queue::admit(&app, &event).await?);
+    assert!(!queue::admit(&app, &event).await?);
+    let job = queue::claim(&app).await?.unwrap();
+    outbox::handle_with(&app, &job, &client).await?;
+    let preview = posts.lock().unwrap()[0].clone();
+    assert_eq!(preview["user"], "U2");
+    assert_eq!(preview["channel"], "C1");
+    assert!(
+        providers.prompts.lock().unwrap()[0]
+            .to_string()
+            .contains("question")
+    );
+    let input = providers.prompts.lock().unwrap()[0].to_string();
+    assert!(!input.contains("unrelated-source-history"));
+    assert_eq!(input.contains("source-finding"), !cross);
+    let id: Uuid = serde_json::from_value(preview["blocks"][2]["elements"][0]["value"].clone())?;
+    click(&app, &action(id, "U1", "handoff_send")).await?;
+    assert!(queue::claim(&app).await?.is_none());
+    let approve = action(id, "U2", "handoff_send");
+    tokio::try_join!(click(&app, &approve), click(&app, &approve))?;
+    click(&app, &action(id, "U2", "handoff_cancel")).await?;
+    let (a, b) = tokio::try_join!(queue::claim(&app), queue::claim(&app))?;
+    let job = a.xor(b).unwrap();
+    outbox::handle_with(&app, &job, &client).await?;
+    let post = posts.lock().unwrap()[1].clone();
+    assert_eq!(post["channel"], channel);
+    assert_eq!(post["thread_ts"], ROOT);
+    assert_eq!(post["blocks"][0], preview["blocks"][1]);
+    click(&app, &approve).await?;
+    if cross {
+        assert!(queue::claim(&app).await?.is_none());
+        assert!(!queue::confirm_echo(&app.db, "T1", 1, "C1", ROOT, id, POSTED).await?);
+        assert!(queue::confirm_echo(&app.db, "T1", 1, channel, ROOT, id, POSTED).await?);
+    }
+    assert!(!queue::confirm_echo(&app.db, "T1", 1, channel, ROOT, id, POSTED).await?);
+    let receipt = queue::claim(&app).await?.unwrap();
+    outbox::handle_with(&app, &receipt, &client).await?;
+    assert_eq!(slack.ephemerals.lock().unwrap().len(), 1);
+    assert_eq!(posts.lock().unwrap().len(), 2);
+    let follow = Event {
+        actor: "U1".into(),
+        event_id: "E2".into(),
+        channel: channel.into(),
+        root: ROOT.into(),
+        ts: "1700000300.000001".into(),
+        text: "What next?".into(),
+        ..event
+    };
+    assert!(queue::admit(&app, &follow).await?);
+    let next = queue::claim(&app).await?.unwrap();
+    assert!(queue::history(&app, &next).await?.is_empty());
+    let summary = continuation(&app, &next).await?;
+    assert_eq!(summary.is_some(), cross);
+    if let Some(summary) = summary {
+        assert_eq!(summary.answer, post["blocks"][0]["text"]["text"]);
+        assert!(summary.question.is_empty() && summary.actor.is_empty());
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn one_off_same_channel(db: PgPool) -> anyhow::Result<()> {
+    transfer(db, false).await
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cross_channel_echo_and_continuation(db: PgPool) -> anyhow::Result<()> {
+    transfer(db, true).await
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cancelled_stale_and_expired_previews_never_dispatch(db: PgPool) -> anyhow::Result<()> {
+    let (app, slack, _) = crate::pilot::handoff_app(db).await?;
+    for (n, case) in [
+        "cancel",
+        "expiry",
+        "edit",
+        "source",
+        "membership",
+        "mute",
+        "grants",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (client, page, posts) = server(false).await;
+        let ts = format!("170000010{n}.000001");
+        let event = Event {
+            team_id: "T1".into(),
+            event_id: format!("E{n}"),
+            channel: "C1".into(),
+            actor: "U2".into(),
+            ts: ts.clone(),
+            root: ts,
+            mention: true,
+            text: format!("{COMMAND} {LINK}"),
+        };
+        page.lock().unwrap()["original"] = json!({"type":"message","user":"U2","ts":event.ts,"text":format!("<@UHOOT> {}",event.text)});
+        assert!(queue::admit(&app, &event).await?);
+        let job = queue::claim(&app).await?.unwrap();
+        outbox::handle_with(&app, &job, &client).await?;
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM handoff_destinations WHERE run_id=$1")
+            .bind(job.id)
+            .fetch_one(&app.db)
+            .await?;
+        match case {
+            "cancel" => click(&app, &action(id, "U2", "handoff_cancel")).await?,
+            "expiry" => {
+                sqlx::query("UPDATE handoff_destinations SET expires_at=now() WHERE id=$1")
+                    .bind(id)
+                    .execute(&app.db)
+                    .await?;
+            }
+            "edit" => page.lock().unwrap()["messages"][1]["text"] = json!("changed"),
+            "source" => page.lock().unwrap()["original"]["edited"] = json!({"ts":POSTED}),
+            "membership" => {
+                *slack.channel_members.lock().unwrap() =
+                    Some(vec![("C1".into(), "U2".into()), ("C3".into(), "U1".into())])
+            }
+            "mute" => {
+                sqlx::query("UPDATE queue_threads SET muted=true WHERE root=$1")
+                    .bind(&job.root)
+                    .execute(&app.db)
+                    .await?;
+            }
+            "grants" => {
+                sqlx::query("UPDATE channel_grants SET approved=false WHERE channel='C3'")
+                    .execute(&app.db)
+                    .await?;
+            }
+            _ => unreachable!(),
+        }
+        click(&app, &action(id, "U2", "handoff_send")).await?;
+        if case == "expiry" {
+            assert!(queue::claim(&app).await?.is_none());
+        } else {
+            let job = queue::claim(&app).await?.unwrap();
+            let result = outbox::handle_with(&app, &job, &client).await;
+            if case != "cancel" {
+                assert!(result.is_err());
+                queue::cancel(&app, &job).await?;
+            } else {
+                result?;
+            }
+        }
+        *slack.channel_members.lock().unwrap() = None;
+        assert_eq!(posts.lock().unwrap().len(), 1);
+    }
+    Ok(())
 }

@@ -439,7 +439,7 @@ pub(crate) async fn complete_turn(
         "WITH owned AS MATERIALIZED (
             SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
          )
-         UPDATE queue_runs r SET stage='send', answer=$3, learn_pending=$4, recalled=$5, token=NULL, lease_until=NULL,
+         UPDATE queue_runs r SET stage='send', answer=$3, learn_pending=$4, handoff_evidence=$4, recalled=$5, token=NULL, lease_until=NULL,
             attempts=0, ready_at=now()
          FROM owned, channel_workspace w WHERE r.id=owned.id AND r.token=$2 AND r.stage='read'
             AND owned.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
@@ -541,7 +541,8 @@ pub async fn confirm_echo(
     id: Uuid,
     ts: &str,
 ) -> Result<bool> {
-    let changed = record_receipt(db, id, ts, None, (team, generation, channel, root)).await?;
+    let changed = record_receipt(db, id, ts, None, (team, generation, channel, root)).await?
+        || crate::slack::handoff::echo(db, team, generation, channel, root, id, ts).await?;
     // Echoes of replies already confirmed by the HTTP response are routine.
     if changed {
         tracing::info!(

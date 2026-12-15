@@ -2210,3 +2210,13 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
     Ok(())
 }
 mod registry;
+
+pub(crate) async fn handoff_app(pool: PgPool) -> Result<(App, Arc<FakeSlack>, Arc<FakeProviders>)> {
+    let p = Pilot::new(pool).await?;
+    p.post(
+        "/api/settings/activate",
+        json!({"channel":"C3","revision":workspace(&p.app).await?.revision}),
+    )
+    .await?;
+    Ok((p.app, p.slack, p.providers))
+}
