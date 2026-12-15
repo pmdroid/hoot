@@ -19,6 +19,19 @@ impl broker::Guard for Scope {
     async fn check(&self) -> Result<()> {
         let live = super::plugin_scope(&self.app, &self.job, &self.call).await?;
         self.app.tools.verify_http(&self.call, &live, None)?;
+        if let Some(ticket) = self.job.mcp_ticket {
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM queue_runs
+                WHERE id=$1 AND token=$2 AND mcp_ticket=$3 AND mcp_choice='resume'
+                AND mcp_until>clock_timestamp() AND lease_until>clock_timestamp())",
+            )
+            .bind(self.job.id)
+            .bind(self.job.token)
+            .bind(ticket)
+            .fetch_one(&self.app.db)
+            .await?;
+            ensure!(valid, "expired MCP continuation");
+        }
         Ok(())
     }
 }
@@ -305,7 +318,7 @@ pub(super) async fn run(
     } else {
         broker
     };
-    let plan = broker
+    let mut plan = broker
         .plan(&call.plugin, &call.operation, call.args.clone())
         .await
         .map_err(|_| failed)?;
@@ -341,12 +354,25 @@ pub(super) async fn run(
         None
     };
     let link = plan.source_link();
+    let digest = plan.digest().to_owned();
+    let origin = plan.mcp_origin();
+    super::resume::attach(&mut plan, call, job).map_err(|_| Failure::Revoked)?;
     let data = match broker.execute(plan, &principal, approval.as_ref()).await {
         Ok(data) => data,
         Err(e) => {
             let Some(login) = e.downcast_ref::<broker::mcp::Login>() else {
                 return Err(e.downcast_ref::<Failure>().copied().unwrap_or(failed));
             };
+            if login.1.is_some()
+                && (!call.writes || login.1.as_ref().is_some_and(|c| c.state.is_some()))
+                && job.mcp_ticket.is_none()
+                && job.watch_parent.is_none()
+            {
+                super::resume::pause(app, job, call, origin.ok_or(failed)?, &digest, login)
+                    .await
+                    .map_err(|_| failed)?;
+                return Err(Failure::Revoked);
+            }
             for url in &login.0 {
                 let live = super::plugin_scope(app, job, call).await?;
                 app.tools.verify_http(call, &live, None)?;

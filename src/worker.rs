@@ -1,6 +1,7 @@
 //! A claimed job is a snapshot, never an authorization grant. Recheck the live
 //! audience and scope at provider and delivery boundaries without holding locks.
 mod http;
+pub(crate) mod resume;
 use anyhow::{Context as _, Result, ensure};
 pub(crate) use http::current as current_connection;
 use std::{sync::Arc, time::Duration};
@@ -509,6 +510,9 @@ async fn read_with_limits(
         ),
     )
     .await??;
+    if let Some(ticket) = job.mcp_ticket {
+        return Box::pin(resume::continue_run(app, job, ticket, deadline, *limits)).await;
+    }
     if let Some((id, cancel)) = crate::actions::decision(job) {
         let acknowledge = async {
             if !job.ts.starts_with("button:") {
@@ -768,6 +772,9 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 // for its current owner or for recovery after expiry.
                 return Ok(());
             };
+            if job.paused.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
             match read {
                 Ok(Read::Edit(outcome)) => queue::edits::finish(app, job, outcome).await,
                 Ok(Read::Answer {

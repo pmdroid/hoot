@@ -251,7 +251,7 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
             JOIN channel_workspace w USING (team_id, generation, channel, scope_revision)
             WHERE w.active AND r.team_id=$1 AND r.generation=$2
               AND r.stage IN ('read','send','reconcile') AND r.attempts < 5
-              AND r.edit_version IS DISTINCT FROM 1
+              AND (r.edit_version IS DISTINCT FROM 1 OR r.mcp_ticket IS NOT NULL)
               AND r.ready_at <= now() AND r.expires_at > now()
               AND (r.lease_until IS NULL OR r.lease_until <= now())
               AND (r.stage <> 'read' OR r.admitted OR NOT EXISTS (
@@ -713,6 +713,8 @@ async fn release(app: &App, job: &Job, next: &str) -> Result<()> {
 
 /// Conversation content has a shorter lifetime than delivery deduplication.
 pub async fn cleanup(app: &App) -> Result<()> {
+    sqlx::query("UPDATE queue_runs SET mcp_sealed=NULL WHERE team_id=$1 AND generation=$2 AND mcp_until<=now() AND mcp_sealed IS NOT NULL")
+        .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await?;
     // Enqueue each due watch under a row lock, without holding it while polling the provider.
     // A follow-up keeps its parent's grants and never gains newer ones.
     sqlx::query("WITH due AS (

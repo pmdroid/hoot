@@ -278,6 +278,35 @@ impl Planned {
     pub fn access(&self) -> Access {
         self.access
     }
+    pub(crate) fn mcp_origin(&self) -> Option<url::Origin> {
+        self.mcp.as_ref().map(|_| self.url.origin())
+    }
+
+    // Keep the confirmed digest bound to the original request. The only
+    // additional fields come from the host's authenticated continuation.
+    pub(crate) fn resume(&mut self, digest: &str, input: &mcp::Continuation) -> Result<()> {
+        ensure!(
+            self.mcp.is_some() && self.digest == digest,
+            "MCP request changed"
+        );
+        let body = self.body.as_mut().context("missing MCP request")?;
+        if let Some(state) = &input.state {
+            body["params"]["requestState"] = json!(state);
+        }
+        body["params"]["inputResponses"] = Value::Object(
+            input
+                .ids
+                .iter()
+                .map(|id| (id.clone(), json!({"action":"accept"})))
+                .collect(),
+        );
+        ensure!(
+            serde_json::to_vec(body)?.len() <= MAX_BODY,
+            "MCP continuation too large"
+        );
+        Ok(())
+    }
+
     /// Binds a confirmation to this plugin, operation, URL and body.
     pub fn digest(&self) -> &str {
         &self.digest
@@ -639,7 +668,22 @@ impl Broker {
                 credential::headers(self, declaration, connection, planned.access, &planned.url)
                     .await?;
             let response = match planned.access {
-                Access::Read => self.read(&planned, &headers).await?.0,
+                Access::Read => {
+                    self.read(&planned, &headers)
+                        .await
+                        .map_err(|e| {
+                            if planned.input["results"]
+                                .as_array()
+                                .is_some_and(|pages| !pages.is_empty())
+                                && e.is::<mcp::Login>()
+                            {
+                                anyhow!("MCP input on a later page is unsupported")
+                            } else {
+                                e
+                            }
+                        })?
+                        .0
+                }
                 Access::Write => {
                     let receipt = &confirmation.expect("checked above").receipt;
                     self.write(&planned, connection, receipt, &headers).await?

@@ -612,3 +612,23 @@ Grant the runtime role SELECT, INSERT, UPDATE and DELETE on `plugin_oauth_client
 If a registration outcome is unknown, reconcile it with the issuer before retrying. Prefer entering the recovered public client ID in Apps. Only after confirming that no client was created, stop all replicas and have the database operator remove the specific unresolved row by team, plugin, connection and attempt UUID with `ciphertext IS NULL`. Restart and click Connect.
 
 To roll back, stop all replicas and back up the table securely. Run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0037_oauth_clients.sql` as the migration role. This removes registration history including unresolved attempts. Restore the history before re-enabling automatic registration.
+
+### Resume Slack requests after MCP login (0038)
+
+Run `hoot migrate` before starting the updated workers. Drain older workers before enabling this flow. All replicas need the same encryption key and status configuration. Enable Slack interactivity with Socket Mode. No public callback URL is required.
+
+When a gateway sends a structured URL challenge, the requester sees private sign-in links, **I’ve signed in** and **Cancel** in the original thread. Only that requester can use the controls. Access acquired through the gateway can be shared by the channel. If you use only gateway OAuth, click **I’ve signed in** after completing all links. Hoot keeps the original question and tool arguments.
+
+For automatic completion checks, configure these three environment variables together on each worker. The first value is the actual installed plugin ID. This release supports one polling endpoint per installation.
+
+```sh
+HOOT_MCP_STATUS_PLUGIN=arcade
+HOOT_MCP_STATUS_URL=https://api.arcade.dev/v1/auth/status
+HOOT_MCP_STATUS_TOKEN=<server-side API key for the gateway's project>
+```
+
+Inject the token from secret storage. Use a credential allowed to read authorization status in the gateway's project. The gateway OAuth grant alone does not establish this permission. Hoot sends a bearer-authenticated GET to the configured HTTPS endpoint on the gateway origin with `id` and `include_token=false`. The endpoint must recognize the challenge IDs. The plugin and model never receive the status credential or response. Hoot polls about every ten seconds while pending. A failed authorization stops the request. If the endpoint is unavailable the private button still works.
+
+Hoot stores the invocation and opaque state encrypted in the existing queue. It releases the worker while waiting, then rechecks channel access, plugin revision, connection and the planned request. A completed read goes back to the model as evidence for the original question. Hoot resumes a confirmed write only for a stateful challenge on that exact operation within its original approval window, using a single-use receipt. An ambiguous write is never automatically repeated. Waits expire after at most 15 minutes. A second challenge or a legacy `-32042` error requires a fresh request. Dashboard connection tests still require a manual retest.
+
+To roll back, drain all workers first. The rollback for 0038 cancels pending authorizations and drops their encrypted payloads.
