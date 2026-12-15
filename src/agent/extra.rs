@@ -158,10 +158,6 @@ tools! {
     "linear_comment",Comment,Comment,writer,"linear/Comment","Draft a comment on an issue for confirmation only on explicit request.";
     "linear_update_status",Status,Status,writer,"linear/Status","Draft a workflow transition for confirmation on explicit request. Use exact status name.";
     "linear_follow_issue",Follow,Issue,linear,"linear/Follow","On request, propose following issue state and linked pull requests in this thread for 24 hours.";
-    "datadog_list_monitors",Monitors,MonitorSearch,datadog,"datadog/monitors","Find monitors by simple name keywords. Omit query to list up to ten monitors.";
-    "datadog_search_logs",Logs,Telemetry,datadog,"datadog/logs","Find log metadata by simple search words (empty for all), 1 to 1440 minutes.";
-    "datadog_query_metrics",Metrics,Metric,datadog,"datadog/metrics","Get metric summaries. Optional service and environment tags. Use a metric name, avg/sum/min/max and 1 to 1440 minutes.";
-    "datadog_traces",Traces,Telemetry,datadog,"datadog/traces","Search indexed APM spans by simple search words or trace ID, 1 to 1440 minutes. Empty query for recent spans.";
     "sentry_list_projects",SentryProjects,SentryProjects,sentry,"sentry/projects","List visible Sentry projects as org/project. Optional query filters by name. Continue using next_cursor as after. Report partial results.";
     "sentry_list_environments",SentryEnvironments,SentryEnvironments,sentry,"sentry/environments","List available Sentry environments for one discovered org/project.";
     "sentry_project_issues",ProjectIssues,ProjectIssues,sentry_all,"sentry/issues","Read up to five issue summaries from a discovered Sentry org/project and exact environment, over 1 to 60 minutes.";

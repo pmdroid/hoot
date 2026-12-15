@@ -51,9 +51,11 @@ async fn sdk_tools_keep_host_policy_confirmation_and_revocation_across_instances
         ] {
             assert!(names.iter().any(|n| n == name), "{name}");
         }
-        for legacy in ["linear_search_issues", "linear_issue", "datadog_monitors"] {
+        for legacy in ["linear_search_issues", "linear_issue"] {
             assert!(!names.iter().any(|n| n == legacy), "{legacy}");
         }
+        // The alert summary is an SDK tool now, offered once.
+        assert_eq!(names.iter().filter(|n| *n == "datadog_monitors").count(), 1);
         let system = prompts[0]["messages"][0].to_string();
         assert_eq!(system.matches("- Linear: ").count(), 1);
         assert!(system.contains("Draft a comment only"));

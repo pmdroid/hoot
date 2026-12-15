@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { definePlugin, defineRestPlugin } from "./index";
 import { LIMITS, MANIFEST_VERSION, defineTools, tool, toolManifest, z } from "./tools";
-import datadog from "./fixtures/datadog/tools";
+import datadog from "../../plugins/datadog/tools";
 import graphql from "./fixtures/graphql/tools";
 import graphqlPlanner from "./fixtures/graphql/index";
 import cases from "./fixtures/tool-cases.json";
@@ -43,6 +43,7 @@ test("REST and GraphQL fixtures produce prefixed tools bound to planner operatio
   expect(m.providers.map((p: any) => p.id)).toEqual(["datadog", "graphql_fixture"]);
   expect(advertised().map((t: any) => [t.name, t.operation, t.access])).toEqual([
     ["datadog_list_monitors", "monitors", "read"],
+    ["datadog_monitors", "alerts", "read"],
     ["datadog_query_metrics", "metrics", "read"],
     ["datadog_search_logs", "logs", "read"],
     ["datadog_traces", "traces", "read"],
@@ -157,8 +158,8 @@ test("invalid declarations are rejected", () => {
       "reserved tool",
       () =>
         provider({
-          plugin: { id: "datadog", operations: ["items"] },
-          tools: [items({ name: "monitors" })],
+          plugin: { id: "linear", operations: ["items"] },
+          tools: [items({ name: "issue" })],
         }),
     ],
     [

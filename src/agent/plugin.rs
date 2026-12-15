@@ -1,7 +1,7 @@
 //! SDK-declared plugin tools. `build.rs` compiles the reviewed `tools.json`
 //! manifest into the binary, so every replica of a build offers tools from the
 //! same immutable revision. Each declaration binds to a reviewed host operation
-//! in `extra.rs` or `apps.rs`. The manifest supplies names, prose and schemas
+//! in `extra.rs`, `apps.rs` or `datadog.rs`. The manifest supplies names, prose and schemas
 //! only. Gates, write confirmation, credentials, endpoints and policy stay in
 //! Rust and are checked again at every invocation.
 use std::collections::HashSet;
@@ -46,7 +46,17 @@ pub(super) struct Binding {
 
 fn binding(provider: &str, operation: &str) -> Option<Binding> {
     let key = format!("{provider}/{operation}");
-    super::extra::binding(&key).or_else(|| super::apps::binding(&key))
+    super::extra::binding(&key)
+        .or_else(|| super::apps::binding(&key))
+        .or_else(|| super::datadog::binding(&key))
+}
+
+/// Whether the host operation behind `provider/operation` accepts `raw`.
+#[cfg(test)]
+pub(super) fn host_accepts(key: &str, raw: &str) -> bool {
+    let (provider, operation) = key.split_once('/').unwrap_or_default();
+    raw.trim_start().starts_with('{')
+        && binding(provider, operation).is_some_and(|b| (b.parse)(raw).is_some())
 }
 
 #[derive(Deserialize)]
