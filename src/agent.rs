@@ -101,7 +101,7 @@ pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
     if !value.is_object() {
         return "not_object";
     }
-    if name == "artifact_html"
+    if name == "artifact_create_html"
         && let Some(problem) = value["html"].as_str().and_then(crate::artifacts::problem)
     {
         return problem;
