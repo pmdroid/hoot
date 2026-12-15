@@ -15,15 +15,20 @@ const NAMES: [&str; 9] = [
     "github_search_code",
 ];
 
-fn bundled() -> Arc<Catalog> {
-    Arc::new(Catalog::bundled().unwrap())
-}
-
 fn connected() -> Workspace {
-    Workspace {
+    granted(Workspace {
         github_owner: "acme".into(),
         ..workspace()
-    }
+    })
+}
+
+/// GitHub is connected, but the channel has not approved it yet.
+fn unapproved() -> Workspace {
+    granted(Workspace {
+        github_owner: "acme".into(),
+        pending_sources: vec!["github".into()],
+        ..workspace()
+    })
 }
 
 fn github(offer: &Offer) -> BTreeSet<&str> {
@@ -91,11 +96,7 @@ fn disconnected_or_unapproved_channels_get_no_github_tools_or_notes() {
     assert!(github(&offer).is_empty());
     assert!(!offer.guidance().contains("GitHub"));
 
-    let pending = Workspace {
-        pending_sources: vec!["github".into()],
-        ..connected()
-    };
-    let offer = catalog.offer(&pending.for_channel());
+    let offer = catalog.offer(&unapproved().for_channel());
     assert!(github(&offer).is_empty());
     assert!(!offer.guidance().contains("GitHub"));
 }
@@ -203,11 +204,7 @@ async fn invalid_github_calls_never_reach_the_host() {
 async fn access_revoked_after_the_offer_is_terminal_on_any_instance() {
     let offer = Arc::new(bundled().offer(&connected()));
     let args = json!({"repo":"hoot","number":42});
-    let unapproved = Workspace {
-        pending_sources: vec!["github".into()],
-        ..connected()
-    };
-    for live in [workspace(), unapproved.for_channel()] {
+    for live in [workspace(), unapproved().for_channel()] {
         let host = Host::new(live);
         let tools = offer.tools(&host);
         assert!(

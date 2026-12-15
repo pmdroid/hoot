@@ -1,0 +1,120 @@
+// Model-facing Datadog tools. Build-time only: tools-build.ts turns these
+// declarations into the manifest the Rust host registers with Rig. Each tool
+// binds to a planner operation in ./index.ts. The host keeps the regional
+// site, both keys, the service and environment tags, the time window and
+// channel scope, and checks every call again against src/tools.rs.
+import { defineTools, tool, z } from "../../packages/sdk/tools";
+import plugin from "./index";
+
+const words = (what: string) =>
+  z
+    .string()
+    .max(100)
+    .regex(/^[A-Za-z0-9 ._-]*$/)
+    .describe(
+      `${what}. Letters, digits, spaces, dots, underscores and hyphens, up to 100 characters. No Datadog query syntax.`,
+    );
+const tag = (what: string, example: string) =>
+  z
+    .string()
+    .regex(/^[A-Za-z0-9._-]{1,60}$/)
+    .optional()
+    .describe(
+      `Optional exact ${what} tag value, such as ${example}. Hoot adds it as a filter. Omit to search every ${what}.`,
+    );
+const minutes = z
+  .number()
+  .int()
+  .min(1)
+  .max(1440)
+  .describe(
+    "Look-back window in minutes ending now, 1 to 1440. Use 60 for an hour, 1440 for a day.",
+  );
+const telemetry = (query: string) =>
+  z.strictObject({
+    query: words(query),
+    minutes,
+    service: tag("service", "checkout"),
+    environment: tag("environment", "prod"),
+  });
+const read = ["datadog"] as const;
+
+export default defineTools({
+  plugin,
+  displayName: "Datadog",
+  description:
+    "Alerting monitors, monitor search, log metadata, metric summaries and APM spans from the connected Datadog site.",
+  instructions:
+    "Reads cover only the connected Datadog site. No monitor ID is needed. For what is alerting or firing now use datadog_monitors. Use datadog_list_monitors only to browse or find monitors by name. Windows are in minutes ending now, 1 to 1440. Start short and widen only when results are empty. Pass service and environment as separate tags, never in query text. A 16+ hex trace ID belongs in datadog_traces; log search treats it as text. Metric aggregation combines every matching series. Empty results can mean sampling or missing tags. Say when a summary is partial.",
+  tools: [
+    tool({
+      name: "monitors",
+      operation: "alerts",
+      access: "read",
+      capabilities: read,
+      description:
+        "Check which monitors are alerting now across the connected site. Takes no arguments and needs no monitor ID. Use first for incidents or 'is anything firing'. To browse monitors or find one by name use datadog_list_monitors.",
+      input: z.strictObject({}),
+      example: {},
+    }),
+    tool({
+      name: "list_monitors",
+      operation: "monitors",
+      access: "read",
+      capabilities: read,
+      description:
+        "Browse up to ten monitors in any state, or filter them by name keywords. Omit query to list the first ten. Returns ID, name and state. For currently alerting monitors use datadog_monitors. For log or span evidence use datadog_search_logs or datadog_traces.",
+      input: z.strictObject({
+        query: words("Monitor name keywords, such as checkout latency").optional(),
+      }),
+      example: { query: "checkout" },
+    }),
+    tool({
+      name: "search_logs",
+      operation: "logs",
+      access: "read",
+      capabilities: read,
+      description:
+        "Find up to ten recent log events by phrase. Returns metadata only: time, status, service, trace ID, HTTP status and error kind. Message bodies are never returned. Use an empty query for all logs in the window. For APM spans or a trace ID lookup use datadog_traces.",
+      input: telemetry("Phrase to match in log events. Empty string for all"),
+      example: { query: "timeout", minutes: 30, service: "api" },
+    }),
+    tool({
+      name: "query_metrics",
+      operation: "metrics",
+      access: "read",
+      capabilities: read,
+      description:
+        "Summarize one metric over a window: sample count, latest point, minimum and maximum for up to five series. Give a metric name and an aggregation, never raw query syntax such as avg:cpu{*}.",
+      input: z.strictObject({
+        metric: z
+          .string()
+          .regex(/^[A-Za-z0-9._]{1,100}$/)
+          .describe(
+            "Metric name such as system.cpu.user or trace.http.request.duration. Letters, digits, dots and underscores.",
+          ),
+        aggregation: z
+          .enum(["avg", "sum", "min", "max"])
+          .describe(
+            "How Datadog combines all matching series into one: avg for typical value, sum for totals such as request counts, min or max for extremes.",
+          ),
+        minutes,
+        service: tag("service", "checkout"),
+        environment: tag("environment", "prod"),
+      }),
+      example: { metric: "system.cpu.user", aggregation: "avg", minutes: 60 },
+    }),
+    tool({
+      name: "traces",
+      operation: "traces",
+      access: "read",
+      capabilities: read,
+      description:
+        "Find up to ten indexed APM spans by phrase, or look up one trace by its hexadecimal APM trace ID of 16 or more characters. Returns span and trace IDs, timing, status, HTTP status and error kind. Use an empty query for recent spans. For log metadata use datadog_search_logs.",
+      input: telemetry(
+        "Phrase to match in spans, or a 16+ character hexadecimal trace ID. Empty string for all",
+      ),
+      example: { query: "checkout", minutes: 30 },
+    }),
+  ],
+});

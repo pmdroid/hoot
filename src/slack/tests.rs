@@ -523,3 +523,99 @@ fn markdown_investigation_and_verified_github_footer() {
     );
     assert_eq!(code.concat().matches('🦉').count(), 8000);
 }
+
+// Every reply attempt names its outcome and Slack's error code inside the run
+// span, and never the reply text, the token or Slack's response body.
+#[tokio::test]
+async fn reply_attempts_log_outcomes_and_codes_without_content() -> Result<()> {
+    use crate::telemetry::capture::Capture;
+    use axum::{Json, Router, http::StatusCode as Status, response::IntoResponse};
+    use tracing::Instrument;
+    async fn post(Json(body): Json<Value>) -> axum::response::Response {
+        let ok = json!({"ok":true,"channel":"C1","ts":TS});
+        match body["thread_ts"].as_str() {
+            Some("100.000001") => Json(ok).into_response(),
+            Some("100.000002") => {
+                let mut truncated = ok;
+                truncated["response_metadata"] = json!({"warnings":["message_truncated"]});
+                Json(truncated).into_response()
+            }
+            Some("100.000003") => Json(json!({"ok":false,"error":"ratelimited"})).into_response(),
+            Some("100.000004") => {
+                Json(json!({"ok":false,"error":"invalid_blocks","detail":"private-slack-body"}))
+                    .into_response()
+            }
+            Some("100.000005") => {
+                Json(json!({"ok":false,"error":"Bearer private-slack-body"})).into_response()
+            }
+            _ => (Status::INTERNAL_SERVER_ERROR, "private-slack-body").into_response(),
+        }
+    }
+    let (log, _guard) = Capture::start();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(format!("http://{}", listener.local_addr()?));
+    let router = Router::new().route("/chat.postMessage", axum::routing::post(post));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let mut ids = Vec::new();
+    let mut outcomes = Vec::new();
+    for n in 1..=6 {
+        let job = crate::fixtures::job(&format!("100.00000{n}"));
+        ids.push(job.id.to_string());
+        let delivery = client
+            .post(&job, "private-answer")
+            .instrument(crate::telemetry::run_span(&job))
+            .await;
+        outcomes.push(delivery);
+    }
+    let long = crate::fixtures::job(ROOT);
+    ids.push(long.id.to_string());
+    let rejected = client
+        .post(&long, &"x".repeat(12_001))
+        .instrument(crate::telemetry::run_span(&long))
+        .await;
+    server.abort();
+
+    assert!(matches!(outcomes[0], Delivery::Sent(_)));
+    assert!(matches!(outcomes[1], Delivery::Sent(_)));
+    assert!(matches!(outcomes[2], Delivery::Retry));
+    assert!(matches!(outcomes[3], Delivery::Rejected));
+    assert!(matches!(outcomes[4], Delivery::Uncertain));
+    assert!(matches!(outcomes[5], Delivery::Uncertain));
+    assert!(matches!(rejected, Delivery::Rejected));
+    log.assert_safe(&["private-", "bot-test", "socket-test", "xxxxxxxx"]);
+    let replies = log.named("slack.reply");
+    assert_eq!(replies.len(), 7);
+    let field = |i: usize, k: &str| replies[i].get(k).cloned().unwrap_or_default();
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(&field(i, "span.run_id"), id);
+        assert_eq!(field(i, "span.stage"), "send");
+    }
+    let expected = [
+        ("sent", "ok", "", "INFO"),
+        ("sent", "truncated", "", "WARN"),
+        ("retry", "rate_limited", "ratelimited", "WARN"),
+        ("rejected", "slack_error", "invalid_blocks", "WARN"),
+        ("uncertain", "unexpected_response", "", "WARN"),
+        ("uncertain", "http_status", "", "WARN"),
+        ("rejected", "reply_too_long", "", "WARN"),
+    ];
+    for (i, (outcome, reason, code, level)) in expected.into_iter().enumerate() {
+        assert_eq!(
+            (
+                field(i, "outcome"),
+                field(i, "reason"),
+                field(i, "code"),
+                field(i, "level")
+            ),
+            (outcome.into(), reason.into(), code.into(), level.into()),
+            "attempt {i}"
+        );
+    }
+    assert_eq!(field(1, "truncated"), "true");
+    assert_eq!(field(5, "status"), "500");
+    Ok(())
+}

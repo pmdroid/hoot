@@ -13,10 +13,7 @@ if (!output || (flag !== undefined && flag !== "--fixtures"))
   throw new Error("Usage: bun packages/sdk/tools-build.ts <output.json> [--fixtures]");
 
 const root = resolve(import.meta.dir, "../..");
-const FIXTURES = [
-  "packages/sdk/fixtures/datadog/tools.ts",
-  "packages/sdk/fixtures/graphql/tools.ts",
-];
+const FIXTURES = ["plugins/datadog/tools.ts", "packages/sdk/fixtures/graphql/tools.ts"];
 
 async function declarations(): Promise<[string, string | undefined][]> {
   if (flag) return FIXTURES.map((path) => [path, undefined]);

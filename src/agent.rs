@@ -229,20 +229,39 @@ where
 
 #[cfg(test)]
 mod tool_manifest {
-    use super::valid_arguments;
+    use super::{plugin::host_accepts, valid_arguments};
     use serde_json::Value;
 
     const FIXTURES: &str = include_str!(concat!(env!("OUT_DIR"), "/tool-fixtures.json"));
     const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/tools.json"));
     const CASES: &str = include_str!("../packages/sdk/fixtures/tool-cases.json");
 
-    /// The host tool that validates the same operation as a fixture tool.
-    fn host(name: &str) -> &str {
+    /// What validates the same operation as a fixture tool on the host: a
+    /// `provider/operation` binding for migrated tools, else a built-in tool.
+    fn host(name: &str, operation: &str) -> String {
         match name {
-            "graphql_fixture_search_issues" => "linear_search_issues",
-            "graphql_fixture_comment" => "linear_comment",
-            other => other,
+            "graphql_fixture_search_issues" => "linear_search_issues".into(),
+            "graphql_fixture_comment" => "linear_comment".into(),
+            _ => format!("{}/{operation}", name.split('_').next().unwrap()),
         }
+    }
+
+    fn accepts(host: &str, raw: &str) -> bool {
+        if host.contains('/') {
+            host_accepts(host, raw)
+        } else {
+            valid_arguments(host, raw)
+        }
+    }
+
+    fn tools(text: &str) -> Vec<Value> {
+        let manifest: Value = serde_json::from_str(text).unwrap();
+        manifest["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["tools"].as_array().unwrap().clone())
+            .collect()
     }
 
     #[test]
@@ -255,32 +274,37 @@ mod tool_manifest {
     }
 
     #[test]
-    fn every_fixture_example_passes_host_validation() {
-        let manifest: Value = serde_json::from_str(FIXTURES).unwrap();
+    fn every_example_passes_host_validation() {
         let mut checked = 0;
-        for provider in manifest["providers"].as_array().unwrap() {
-            for tool in provider["tools"].as_array().unwrap() {
+        for (text, expected) in [(FIXTURES, 7), (MANIFEST, 24)] {
+            let tools = tools(text);
+            for tool in &tools {
                 let name = tool["name"].as_str().unwrap();
+                let host = host(name, tool["operation"].as_str().unwrap());
                 let example = tool["example"].to_string();
-                assert!(valid_arguments(host(name), &example), "{name} {example}");
+                assert!(accepts(&host, &example), "{name} {example}");
                 let description = tool["description"].as_str().unwrap();
                 assert!(description.ends_with(&format!(" Example arguments: {example}")));
-                checked += 1;
             }
+            assert_eq!(tools.len(), expected);
+            checked += tools.len();
         }
-        assert_eq!(checked, 6);
+        assert_eq!(checked, 31);
     }
 
     #[test]
     fn shared_cases_match_generated_schemas() {
+        let tools = tools(FIXTURES);
         let cases: Value = serde_json::from_str(CASES).unwrap();
         for case in cases["cases"].as_array().unwrap() {
-            let (tool, args) = (case["tool"].as_str().unwrap(), case["args"].to_string());
-            assert_eq!(case["host"].as_str().unwrap(), host(tool));
+            let (name, args) = (case["tool"].as_str().unwrap(), case["args"].to_string());
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let host = host(name, tool["operation"].as_str().unwrap());
+            assert_eq!(case["host"].as_str().unwrap(), host);
             assert_eq!(
-                valid_arguments(host(tool), &args),
+                accepts(&host, &args),
                 case["valid"].as_bool().unwrap(),
-                "{tool} {args}"
+                "{name} {args}"
             );
         }
     }

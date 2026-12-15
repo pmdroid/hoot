@@ -283,7 +283,7 @@ async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize)
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn native_tool_request_rechecks_access_before_sentry_fetch(db: PgPool) -> Result<()> {
-    check_native_revocation(db, Operation::SentryRead, 0).await
+    check_native_revocation(db, Operation::PluginRead, 0).await
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -422,7 +422,7 @@ async fn rechecks_actor_source_and_delivery(db: PgPool) -> Result<()> {
         mention: true,
         ..question(i, "U2", "sentry 30m")
     };
-    p.app.policy = Arc::new(Deny(Operation::SentryRead));
+    p.app.policy = Arc::new(Deny(Operation::PluginRead));
     assert!(queue::admit(&p.app, &ask(1)).await?);
     p.step(Stage::Read).await?;
     assert!(p.providers.reads.lock().unwrap().is_empty());
@@ -528,7 +528,7 @@ impl AccessPolicy for DenyActivation {
     fn decide(&self, w: &Workspace, req: &AccessRequest<'_>) -> Decision {
         assert_eq!(req.operation, Operation::Activate);
         assert_eq!(req.channel, "C1");
-        assert_eq!(req.project, "checkout");
+        assert!(req.pinned.is_none() && req.plugin.is_empty());
         Decision {
             allowed: false,
             reason: "channel_denied",
@@ -654,13 +654,13 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             "linear",
             "workspace",
             "Linear status",
-            Operation::LinearRead,
+            Operation::PluginRead,
         ),
         (
             "datadog",
             "datadoghq.eu",
             "Datadog status",
-            Operation::DatadogRead,
+            Operation::PluginRead,
         ),
     ];
     for (provider, target, _, _) in apps {
@@ -1844,3 +1844,103 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
 mod credentials;
 
 mod plugin_tools;
+
+// An operator can follow each request from admission to its terminal state
+// by run_id. Success, denial, retry and Smart silence log no content.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn journal_traces_success_denial_retry_and_silence_without_content(db: PgPool) -> Result<()> {
+    use crate::telemetry::capture::{Capture, Fields};
+    use tracing::Instrument;
+    let (log, _guard) = Capture::start();
+    let mut p = Pilot::new(db).await?;
+    async fn traced(p: &Pilot, stage: Stage) -> Result<String> {
+        let job = p.take(stage).await?;
+        worker::process(&p.app, &job)
+            .instrument(telemetry::run_span(&job))
+            .await?;
+        Ok(job.id.to_string())
+    }
+    let first = question(1, "U1", "private-question one");
+    assert!(queue::admit(&p.app, &first).await?);
+    assert!(!queue::admit(&p.app, &first).await?);
+    let ok = traced(&p, Stage::Read).await?;
+    assert_eq!(traced(&p, Stage::Send).await?, ok);
+
+    p.app.policy = Arc::new(Deny(Operation::ModelInput));
+    assert!(queue::admit(&p.app, &question(2, "U2", "private-question two")).await?);
+    let denied = traced(&p, Stage::Read).await?;
+
+    p.app.policy = Arc::new(TeamPolicy);
+    assert!(queue::admit(&p.app, &question(3, "U1", "private-question three")).await?);
+    let retry = traced(&p, Stage::Read).await?;
+    p.slack.lost.store(true, Ordering::Relaxed);
+    assert_eq!(traced(&p, Stage::Send).await?, retry);
+
+    let mut ambient = question(4, "U1", "private-question four");
+    ambient.root = ambient.ts.clone();
+    assert!(!queue::admit(&p.app, &ambient).await?);
+
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("SILENT"));
+    assert!(queue::admit(&p.app, &question(5, "U1", "private-question five")).await?);
+    let silent = traced(&p, Stage::Read).await?;
+
+    log.assert_safe(&[
+        "private-question",
+        "timeouts",
+        "fixture-secret",
+        "sentry.io",
+        "bot-test",
+    ]);
+    let admissions = log.named("slack.admission");
+    let queued: Vec<_> = admissions
+        .iter()
+        .filter(|e| e["outcome"] == "enqueued")
+        .map(|e| e["run_id"].clone())
+        .collect();
+    assert_eq!(
+        queued,
+        [ok.clone(), denied.clone(), retry.clone(), silent.clone()]
+    );
+    let ignored: Vec<_> = admissions
+        .iter()
+        .filter(|e| e["outcome"] == "ignored")
+        .map(|e| (e["reason"].as_str(), e["event_ref"].as_str()))
+        .collect();
+    assert_eq!(ignored, [("duplicate", "Ev1"), ("not_in_thread", "Ev4")]);
+    let of = |id: &str| -> Vec<Fields> {
+        log.events()
+            .into_iter()
+            .filter(|e| e.get("span.run_id").map(String::as_str) == Some(id))
+            .collect()
+    };
+    let finish = |id: &str| -> (String, String) {
+        let events = of(id);
+        let last = events
+            .iter()
+            .rfind(|e| e["event"] == "run.finish")
+            .expect("terminal event");
+        (last["outcome"].clone(), last["reason"].clone())
+    };
+    assert_eq!(finish(&ok), ("sent".into(), "delivered".into()));
+    assert!(of(&ok).iter().any(|e| e["event"] == "slack.receipt"));
+    assert!(of(&denied).iter().any(|e| e["event"] == "policy.deny"));
+    assert_eq!(
+        finish(&denied),
+        ("cancelled".into(), "authorization_lost".into())
+    );
+    assert!(of(&retry).iter().any(|e| e["event"] == "queue.retry"
+        && e["reason"] == "delivery_uncertain"
+        && e["span.stage"] == "send"));
+    assert_eq!(finish(&silent), ("silent".into(), "smart_declined".into()));
+    Ok(())
+}
+
+mod grants;

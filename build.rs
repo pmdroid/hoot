@@ -62,6 +62,16 @@ fn main() {
         );
     }
 
+    // Apps metadata from every `plugins/<id>/setup.ts`. Building it here makes
+    // an invalid declaration fail the build. The host loads `setup.json` in
+    // PAS-3916; the dashboard renders it in PAS-3917.
+    let setup = Command::new("bun")
+        .arg("packages/sdk/setup-build.ts")
+        .arg(output.join("setup.json"))
+        .status()
+        .expect("Building the Apps setup manifest requires Bun 1.3");
+    assert!(setup.success(), "Apps setup manifest build failed");
+
     for id in PLUGINS {
         bundle(id, None, &output);
     }

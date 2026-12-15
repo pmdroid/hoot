@@ -62,11 +62,11 @@ impl Context {
 // Registration, plugin bindings and strict validation share the same argument
 // types. Each row binds an advertised name to one reviewed Action, its host
 // gate and, for provider tools, the "<provider>/<operation>" a manifest may
-// bind to. Host-owned rows have no binding. A row without a description is
-// declared only in its plugin's tools.ts: it keeps the binding and host
-// validation but has no built-in Rig definition. Rig owns dispatch.
+// bind to. Host-owned rows have no binding. A row without a description has
+// no Rig definition here: its provider declares the tool in
+// `plugins/<id>/tools.ts`, and the row keeps only the host checks. Rig owns dispatch.
 macro_rules! tools{
-    ($($name:literal,$variant:ident,$args:ty,$gate:ident,$bind:literal $(,$desc:literal)?;)*)=>{
+    ($($name:literal,$variant:ident,$args:ty,$gate:ident,$bind:literal$(,$desc:literal)?;)*)=>{
         pub(super) fn valid(name:&str,raw:&str)->bool{
             match name{
                 $($name=>serde_json::from_str::<$args>(raw).is_ok_and(|a|Action::$variant(a).valid()),)*
@@ -90,7 +90,7 @@ macro_rules! tools{
         /// Host-owned tools always. A provider's rows only while the manifest
         /// has no metadata for that provider.
         pub(super) fn register(mut builder:rig::AgentBuilder,w:&Workspace,ctx:&Context,migrated:&dyn Fn(&str)->bool)->rig::AgentBuilder{
-            $($(if enabled(w,stringify!($gate))&&($bind.is_empty()||!migrated($bind.split('/').next().unwrap_or_default())){
+            $($(if enabled(w,$bind.split('/').next().unwrap_or_default(),stringify!($gate))&&($bind.is_empty()||!migrated($bind.split('/').next().unwrap_or_default())){
                 struct Handler(Context);
                 impl Tool for Handler{
                     const NAME:&'static str=$name;
@@ -112,29 +112,16 @@ macro_rules! tools{
         }
     }
 }
-/// Host gates a binding or a declared capability may name.
-pub(super) const GATES: [&str; 6] = [
-    "github",
-    "linear",
-    "writer",
-    "datadog",
-    "sentry",
-    "sentry_all",
-];
-pub(super) fn enabled(w: &Workspace, gate: &str) -> bool {
-    match gate {
-        "always" => true,
-        "github" => !w.github_owner.is_empty(),
-        "linear" => !w.linear_scope.is_empty(),
-        "writer" => w.linear_writes && !w.linear_scope.is_empty(),
-        "datadog" => !w.datadog_site.is_empty(),
-        "sentry" => !w.project_id.is_empty(),
-        "sentry_all" => w.project_id == crate::Source::ALL,
-        _ => false,
-    }
+/// Whether a live grant of `plugin` enables `gate`. Gates and declared
+/// capabilities are capability names on approved channel grants, so the
+/// offered tools follow the grants with no list of providers or gates here.
+/// Host-owned rows use `always`.
+pub(super) fn enabled(w: &Workspace, plugin: &str, gate: &str) -> bool {
+    gate == "always" || (!plugin.is_empty() && w.capable(plugin, gate))
 }
 tools! {
     // GitHub names, descriptions and schemas come from plugins/github/tools.ts.
+    // These rows keep only the existing host bindings until PAS-3923 moves them.
     "github_list_repositories",Repos,GhRepos,github,"github/repositories";
     "github_search_code",Code,GhSearch,github,"github/search";
     "github_read_file",ReadFile,GhFile,github,"github/contents";
@@ -152,19 +139,16 @@ tools! {
     "artifact_html",Mockup,Html,always,"","Generate a static mockup fragment under 2400 bytes. Balanced div, span, p, section, main, h1, h2, h3, button, strong, ul, li only. Only attribute style with double quotes, simple CSS. No URLs, scripts or images. Then render or upload.";
     "artifact_render",Render,Empty,always,"","Render the current artifact_html to a 1200x900 PNG, then use artifact_upload.";
     "artifact_upload",Upload,File,always,"","Propose posting the generated html or rendered png file to this thread. Specify format html or png.";
-    "linear_list_projects",Projects,Directory,linear,"linear/Projects","Discover visible Linear projects with IDs and teams. Optional name query. Pass next_cursor as after for more pages. State when results are partial.";
-    "linear_list_teams",Teams,Directory,linear,"linear/Teams","List visible Linear teams and keys. Optional name query and after cursor.";
-    "linear_get_project",GetProject,Project,linear,"linear/GetProject","Read Linear project details by exact name or discovered ID. Ask which project when multiple match.";
-    "linear_list_open_issues",OpenIssues,OpenIssues,linear,"linear/OpenIssues","List open issues across visible teams or pass a team key. No project or keyword required. Includes backlog, triage and in-progress work. Use next_cursor as after to continue.";
-    "linear_search_issues",Search,IssueSearch,linear,"linear/Search","Find up to ten issues by title across visible teams. Optional project name or ID.";
-    "linear_create_issue",Create,Create,writer,"linear/Create","Draft a Linear issue for confirmation only on explicit request. Supply a title summarizing the user request. Description is optional. A team key alone creates an issue without a project. Include a project only when requested. Never guess. Omit unknown fields and ask the user to clarify ambiguous choices.";
-    "linear_comment",Comment,Comment,writer,"linear/Comment","Draft a comment on an issue for confirmation only on explicit request.";
-    "linear_update_status",Status,Status,writer,"linear/Status","Draft a workflow transition for confirmation on explicit request. Use exact status name.";
-    "linear_follow_issue",Follow,Issue,linear,"linear/Follow","On request, propose following issue state and linked pull requests in this thread for 24 hours.";
-    "datadog_list_monitors",Monitors,MonitorSearch,datadog,"datadog/monitors","Find monitors by simple name keywords. Omit query to list up to ten monitors.";
-    "datadog_search_logs",Logs,Telemetry,datadog,"datadog/logs","Find log metadata by simple search words (empty for all), 1 to 1440 minutes.";
-    "datadog_query_metrics",Metrics,Metric,datadog,"datadog/metrics","Get metric summaries. Optional service and environment tags. Use a metric name, avg/sum/min/max and 1 to 1440 minutes.";
-    "datadog_traces",Traces,Telemetry,datadog,"datadog/traces","Search indexed APM spans by simple search words or trace ID, 1 to 1440 minutes. Empty query for recent spans.";
+    // Linear: descriptions, schemas and guidance live in plugins/linear/tools.ts.
+    "linear_list_projects",Projects,Directory,linear,"linear/Projects";
+    "linear_list_teams",Teams,Directory,linear,"linear/Teams";
+    "linear_get_project",GetProject,Project,linear,"linear/GetProject";
+    "linear_list_open_issues",OpenIssues,OpenIssues,linear,"linear/OpenIssues";
+    "linear_search_issues",Search,IssueSearch,linear,"linear/Search";
+    "linear_create_issue",Create,Create,writer,"linear/Create";
+    "linear_comment",Comment,Comment,writer,"linear/Comment";
+    "linear_update_status",Status,Status,writer,"linear/Status";
+    "linear_follow_issue",Follow,Issue,linear,"linear/Follow";
     "sentry_list_projects",SentryProjects,SentryProjects,sentry,"sentry/projects","List visible Sentry projects as org/project. Optional query filters by name. Continue using next_cursor as after. Report partial results.";
     "sentry_list_environments",SentryEnvironments,SentryEnvironments,sentry,"sentry/environments","List available Sentry environments for one discovered org/project.";
     "sentry_project_issues",ProjectIssues,ProjectIssues,sentry_all,"sentry/issues","Read up to five issue summaries from a discovered Sentry org/project and exact environment, over 1 to 60 minutes.";

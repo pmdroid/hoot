@@ -2,6 +2,7 @@
 // bundle: `tools-build.ts` turns reviewed declarations into a JSON manifest
 // that the Rust host reads. The manifest holds model-facing metadata only.
 import { z } from "zod";
+import { OPERATION, PLUGIN_ID } from "./identity.js";
 
 export { z };
 
@@ -10,8 +11,8 @@ export const MANIFEST_VERSION = 1;
 /** Whether a tool only reads data or proposes a change that a person must confirm. */
 export type Access = "read" | "write";
 
+/** Tool names and capabilities. */
 const NAME = /^[a-z][a-z0-9_]{0,47}$/;
-const OPERATION = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
 const ADVERTISED = /^[a-z][a-z0-9_]{0,63}$/;
 const ACCESS: readonly string[] = ["read", "write"];
 
@@ -27,7 +28,7 @@ export const LIMITS = Object.freeze({
   tools: 64,
 });
 
-/** Provider ids owned by the host, and host tools whose names a plugin may not take. */
+/** Provider ids owned by the host. */
 export const RESERVED_PROVIDERS: readonly string[] = Object.freeze([
   "artifact",
   "config",
@@ -37,11 +38,15 @@ export const RESERVED_PROVIDERS: readonly string[] = Object.freeze([
   "response",
   "slack",
 ]);
-export const RESERVED_TOOLS: readonly string[] = Object.freeze([
-  "datadog_monitors",
-  "linear_issue",
-  "sentry_issues",
-]);
+/** Host tools whose names a plugin may not take, and legacy names never reused. */
+export const RESERVED_TOOLS: readonly string[] = Object.freeze(["sentry_issues"]);
+/**
+ * Standalone lookups a provider may declare under their original name, but
+ * only bound to the same planner operation, so the name keeps its meaning.
+ */
+export const STANDALONE_TOOLS: Readonly<Record<string, string>> = Object.freeze({
+  linear_issue: "linear/issue",
+});
 
 /** A host-approved planner. REST plugins list operations automatically. */
 export interface Planner<Operation extends string = string> {
@@ -171,7 +176,7 @@ export function defineTools<const Operation extends string>(
     tools,
     legacy = {},
   } = options;
-  if (!plugin || typeof plugin.id !== "string" || !NAME.test(plugin.id)) fail("provider id");
+  if (!plugin || typeof plugin.id !== "string" || !PLUGIN_ID.test(plugin.id)) fail("provider id");
   const id = plugin.id;
   if (RESERVED_PROVIDERS.includes(id)) fail(`provider id ${id} is reserved`);
   if (!Array.isArray(plugin.operations) || !plugin.operations.length)
@@ -195,6 +200,11 @@ export function defineTools<const Operation extends string>(
     const advertised = `${id}_${t.name}`;
     if (!ADVERTISED.test(advertised)) fail(`name ${advertised} is too long`);
     if (RESERVED_TOOLS.includes(advertised)) fail(`name ${advertised} is reserved`);
+    const standalone = Object.hasOwn(STANDALONE_TOOLS, advertised)
+      ? STANDALONE_TOOLS[advertised]
+      : undefined;
+    if (standalone !== undefined && standalone !== `${id}/${t.operation}`)
+      fail(`name ${advertised} is reserved for ${standalone}`);
     if (names.has(t.name)) fail(`duplicate tool ${advertised}`);
     names.add(t.name);
     if (!operations.has(t.operation)) fail(`${advertised} binds unknown operation ${t.operation}`);
@@ -202,7 +212,12 @@ export function defineTools<const Operation extends string>(
   if (!plain(legacy)) fail("legacy names");
   const advertisedNames = new Set([...names].map((n) => `${id}_${n}`));
   for (const [old, current] of Object.entries(legacy)) {
-    if (!ADVERTISED.test(old) || RESERVED_TOOLS.includes(old)) fail(`legacy name ${old}`);
+    if (
+      !ADVERTISED.test(old) ||
+      RESERVED_TOOLS.includes(old) ||
+      Object.hasOwn(STANDALONE_TOOLS, old)
+    )
+      fail(`legacy name ${old}`);
     if (advertisedNames.has(old)) fail(`legacy name ${old} is still advertised`);
     if (typeof current !== "string" || !names.has(current))
       fail(`legacy name ${old} maps to unknown tool`);

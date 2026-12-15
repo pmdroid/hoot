@@ -235,6 +235,20 @@ function mutate(operation, input, target, response) {
 
 export default definePlugin({
   id: "linear",
+  // Operations tools.ts may bind. The run() below also handles the `access`
+  // connection probe, which the host calls directly and no tool may bind.
+  operations: [
+    "issue",
+    "Projects",
+    "Teams",
+    "GetProject",
+    "OpenIssues",
+    "Search",
+    "Create",
+    "Comment",
+    "Status",
+    "Follow",
+  ],
   run({ operation, args, results }) {
     const first = results[0];
     const q = args.input;

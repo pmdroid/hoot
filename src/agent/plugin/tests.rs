@@ -1,6 +1,6 @@
 use super::fake::Host;
 use super::*;
-use crate::{App, Job, Stage, fixtures};
+use crate::{App, Job, Stage, fixtures, fixtures::granted};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -67,7 +67,7 @@ fn catalog(m: &Value) -> Arc<Catalog> {
 }
 
 fn workspace() -> Workspace {
-    Workspace {
+    granted(Workspace {
         team_id: "T1".into(),
         generation: 1,
         active: true,
@@ -88,7 +88,8 @@ fn workspace() -> Workspace {
         github_owner: String::new(),
         datadog_site: "datadoghq.eu".into(),
         pending_sources: vec![],
-    }
+        grants: Default::default(),
+    })
 }
 
 fn names(offer: &Offer) -> BTreeSet<&str> {
@@ -115,7 +116,7 @@ fn the_bundled_manifest_is_one_immutable_revision() {
     assert_eq!(a.revision(), b.revision());
     assert_eq!(a.revision().len(), 64);
     // Providers without plugins/<id>/tools.ts keep their legacy registration.
-    for p in PROVIDERS {
+    for p in ["datadog", "github", "linear", "sentry"] {
         assert_eq!(a.migrated(p), BUNDLED.contains(&format!("\"id\": \"{p}\"")));
     }
 }
@@ -127,6 +128,7 @@ async fn a_fixture_adds_tools_for_approved_operations_without_rust_tools() {
         names(&offer),
         BTreeSet::from([
             "datadog_list_monitors",
+            "datadog_monitors",
             "datadog_query_metrics",
             "datadog_recent_errors",
             "datadog_search_logs",
@@ -220,19 +222,19 @@ fn disabled_providers_and_write_guidance_are_left_out() {
     none.linear_scope.clear();
     none.linear_writes = false;
     none.datadog_site.clear();
-    let offer = catalog.offer(&none);
+    let offer = catalog.offer(&granted(none));
     assert!(offer.names().is_empty() && offer.guidance().is_empty());
 
     // An unapproved pending source is not offered.
     let mut pending = workspace();
     pending.pending_sources = vec!["datadog".into()];
-    let offer = catalog.offer(&pending.for_channel());
+    let offer = catalog.offer(&granted(pending));
     assert!(names(&offer).iter().all(|n| n.starts_with("linear_")));
     assert!(!offer.guidance().contains("Datadog"));
 
     let mut read_only = workspace();
     read_only.linear_writes = false;
-    let offer = catalog.offer(&read_only);
+    let offer = catalog.offer(&granted(read_only));
     assert!(names(&offer).contains("linear_find_issues"));
     assert!(!names(&offer).contains("linear_draft_comment"));
     assert!(offer.guidance().contains("Linear: Search before answering"));
@@ -251,7 +253,7 @@ fn disabled_providers_and_write_guidance_are_left_out() {
 fn conflicting_or_unsupported_declarations_reject_the_manifest() {
     catalog(&manifest());
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit); 18] = [
+    let cases: [(&str, Edit); 19] = [
         ("unsupported version", |m| m["version"] = json!(2)),
         ("unknown manifest field", |m| m["code"] = json!("x")),
         ("unknown provider", |m| {
@@ -274,13 +276,16 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
         ("unknown operation", |m| {
             tool(m, "datadog_traces")["operation"] = json!("delete")
         }),
-        ("unknown capability", |m| {
-            tool(m, "datadog_traces")["capabilities"] = json!(["fixture"])
+        ("malformed capability", |m| {
+            tool(m, "datadog_traces")["capabilities"] = json!(["Fixture!"])
+        }),
+        ("capability that bypasses grants", |m| {
+            tool(m, "datadog_traces")["capabilities"] = json!(["always"])
         }),
         ("host-owned standalone name", |m| {
-            let t = tool(m, "datadog_list_monitors");
-            t["name"] = json!("datadog_monitors");
-            t["local_name"] = json!("monitors");
+            let t = tool(m, "linear_find_issues");
+            t["name"] = json!("linear_issue");
+            t["local_name"] = json!("issue");
         }),
         ("host-owned Slack name", |m| {
             tool(m, "datadog_traces")["name"] = json!("slack_read_channel")
@@ -317,12 +322,37 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
     }
 }
 
+#[test]
+fn a_capability_no_grant_names_keeps_the_tool_hidden() {
+    // Capabilities are not a host list. A tool needing one that no approved
+    // grant of its own plugin names is simply never offered.
+    let mut m = manifest();
+    tool(&mut m, "datadog_traces")["capabilities"] = json!(["datadog", "fixture"]);
+    let offer = catalog(&m).offer(&workspace());
+    assert!(!names(&offer).contains("datadog_traces"));
+    assert!(names(&offer).contains("datadog_search_logs"));
+
+    // Another plugin's grant never satisfies it either.
+    let mut w = workspace();
+    w.grants.0[0].capabilities.push("fixture".into());
+    assert_ne!(w.grants.0[0].plugin, "datadog");
+    assert!(!names(&catalog(&m).offer(&w)).contains("datadog_traces"));
+    let datadog = w
+        .grants
+        .0
+        .iter_mut()
+        .find(|g| g.plugin == "datadog")
+        .unwrap();
+    datadog.capabilities.push("fixture".into());
+    assert!(names(&catalog(&m).offer(&w)).contains("datadog_traces"));
+}
+
 #[tokio::test]
 async fn revoked_access_between_offer_and_call_is_terminal() {
     let offer = Arc::new(catalog(&manifest()).offer(&workspace()));
     let mut revoked = workspace();
     revoked.linear_writes = false;
-    let host = Host::new(revoked);
+    let host = Host::new(granted(revoked));
     let tools = offer.tools(&host);
     let draft = json!({"identifier":"ENG-7","body":"x"});
     assert!(call(&tools, "linear_draft_comment", draft).await.is_err());
@@ -337,7 +367,7 @@ async fn revoked_access_between_offer_and_call_is_terminal() {
 
     let mut disconnected = workspace();
     disconnected.datadog_site.clear();
-    let host = Host::new(disconnected);
+    let host = Host::new(granted(disconnected));
     let args = json!({"query":"x","minutes":5});
     assert!(
         call(&offer.tools(&host), "datadog_traces", args)
@@ -374,7 +404,7 @@ async fn two_instances_offer_the_same_tools_and_honor_revocation_between_them() 
     // instance B reclaims the job: the call is rejected against current scope.
     let mut revoked = workspace();
     revoked.linear_writes = false;
-    let reclaimed = Host::new(revoked.clone());
+    let reclaimed = Host::new(granted(revoked.clone()));
     let draft = json!({"identifier":"ENG-7","body":"x"});
     assert!(
         call(&offer_a.tools(&reclaimed), "linear_draft_comment", draft)
@@ -382,7 +412,7 @@ async fn two_instances_offer_the_same_tools_and_honor_revocation_between_them() 
             .is_err()
     );
     assert!(reclaimed.calls.lock().unwrap().is_empty());
-    let rebuilt = b.offer(&revoked);
+    let rebuilt = b.offer(&granted(revoked));
     assert!(!names(&rebuilt).contains("linear_draft_comment"));
     assert!(!rebuilt.guidance().contains("Draft a comment"));
 }
@@ -421,6 +451,7 @@ fn scope(tools: Arc<Catalog>) -> Arc<(App, Job)> {
         stage: Stage::Read,
         answer: None,
         attempts: 0,
+        grants: Some(workspace().grants),
     };
     Arc::new((app, job))
 }
@@ -502,7 +533,9 @@ fn offered(request: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Datadog has migrated metadata. Linear and Sentry stay legacy. GitHub is not connected.
+/// Datadog has migrated metadata. Sentry stays legacy. GitHub is not
+/// connected. Linear has no legacy Rig definitions, so a manifest without it
+/// offers no Linear tools.
 fn mixed() -> Arc<Catalog> {
     let mut m = manifest();
     m["providers"]
@@ -521,22 +554,31 @@ async fn mixed_legacy_and_sdk_runs_offer_each_name_once() {
     assert_eq!(unique.len(), names.len(), "duplicate tool names");
     for name in [
         "datadog_recent_errors",
+        "datadog_monitors",
         "datadog_list_monitors",
-        "linear_search_issues",
-        "linear_comment",
-        "linear_issue",
         "slack_read_channel",
         "artifact_html",
         "config_connections",
     ] {
         assert!(unique.contains(name), "{name}");
     }
-    // The standalone Datadog lookup is legacy registration for a migrated provider.
-    assert!(!unique.contains("datadog_monitors"));
+    // The alert summary is now an SDK tool, registered once with its declared prose.
+    let alerts = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "datadog_monitors")
+        .unwrap();
     assert!(
-        !unique
-            .iter()
-            .any(|n| n.starts_with("github_") || n.starts_with("sentry_"))
+        alerts["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("datadog_list_monitors")
+    );
+    assert!(
+        !unique.iter().any(|n| n.starts_with("github_")
+            || n.starts_with("sentry_")
+            || n.starts_with("linear_"))
     );
     // Guidance follows the core instructions in the system message, once.
     let system = &requests[0]["messages"][0];
@@ -571,8 +613,8 @@ async fn a_rejected_batch_runs_no_tool_and_a_valid_call_rechecks_live_scope() {
     assert_eq!(requests.len(), 1);
     assert_eq!(result.err(), Some(Failure::Model));
 
-    // Legacy names of a migrated provider are unknown tools for this run.
-    let legacy = batch(&[("datadog_monitors", json!({}))]);
+    // The alert lookup takes no arguments, so a monitor ID rejects the batch.
+    let legacy = batch(&[("datadog_monitors", json!({"monitor_id":101}))]);
     let (requests, result) = exchange(mixed(), true, vec![legacy]).await;
     assert_eq!(requests.len(), 1);
     assert_eq!(result.err(), Some(Failure::Model));
@@ -586,5 +628,259 @@ async fn a_rejected_batch_runs_no_tool_and_a_valid_call_rechecks_live_scope() {
     assert_eq!(requests.len(), 1);
     assert_eq!(result.err(), Some(Failure::Revoked));
 }
+
+// The bundled Datadog declarations from plugins/datadog/tools.ts, as the
+// production catalog compiles them into the binary.
+fn bundled() -> Arc<Catalog> {
+    Arc::new(Catalog::bundled().unwrap())
+}
+
+fn datadog_only() -> Workspace {
+    let mut w = workspace();
+    w.linear_scope.clear();
+    w.linear_writes = false;
+    granted(w)
+}
+
+const DATADOG: [&str; 5] = [
+    "datadog_list_monitors",
+    "datadog_monitors",
+    "datadog_query_metrics",
+    "datadog_search_logs",
+    "datadog_traces",
+];
+
+#[test]
+fn bundled_datadog_tools_and_instructions_are_what_the_model_receives() {
+    let catalog = bundled();
+    assert!(catalog.migrated("datadog"));
+    let offer = Arc::new(catalog.offer(&datadog_only()));
+    assert_eq!(names(&offer), BTreeSet::from(DATADOG));
+    let host = Host::new(datadog_only());
+    let defs: std::collections::BTreeMap<_, _> = offer
+        .tools(&host)
+        .iter()
+        .map(|t| (t.name().as_str().to_owned(), t.definition()))
+        .collect();
+    for (name, def) in &defs {
+        assert_eq!(def.annotations.read_only_hint, Some(true), "{name}");
+        assert_eq!(def.parameters["additionalProperties"], false, "{name}");
+        assert!(def.description.contains(" Example arguments: {"), "{name}");
+        // No tool needs a configured monitor ID.
+        let fields = def.parameters["properties"].as_object().unwrap();
+        assert!(
+            fields
+                .keys()
+                .all(|f| !f.contains("monitor") && !f.ends_with("id")),
+            "{name}"
+        );
+    }
+    let alerts = &defs["datadog_monitors"];
+    assert_eq!(alerts.parameters["properties"], json!({}));
+    assert!(alerts.parameters.get("required").is_none());
+    assert!(alerts.description.contains("alerting now"));
+    assert!(alerts.description.ends_with("Example arguments: {}"));
+    assert!(
+        defs["datadog_list_monitors"]
+            .description
+            .contains("any state")
+    );
+    assert!(
+        defs["datadog_traces"]
+            .description
+            .contains("hexadecimal APM trace ID")
+    );
+    let metrics = &defs["datadog_query_metrics"].parameters["properties"];
+    assert_eq!(
+        metrics["aggregation"]["enum"],
+        json!(["avg", "sum", "min", "max"])
+    );
+    for name in [
+        "datadog_search_logs",
+        "datadog_traces",
+        "datadog_query_metrics",
+    ] {
+        let p = &defs[name].parameters;
+        assert_eq!(p["properties"]["minutes"]["minimum"], 1, "{name}");
+        assert_eq!(p["properties"]["minutes"]["maximum"], 1440, "{name}");
+        assert!(
+            !p["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("service"))
+        );
+    }
+
+    let guidance = offer.guidance();
+    assert_eq!(guidance.matches("- Datadog: ").count(), 1);
+    for phrase in [
+        "datadog_monitors",
+        "minutes ending now, 1 to 1440",
+        "service and environment as separate tags",
+        "trace ID belongs in datadog_traces",
+        "aggregation combines every matching series",
+    ] {
+        assert!(guidance.contains(phrase), "{phrase}");
+    }
+    assert!(!guidance.contains("datadoghq.eu"));
+}
+
+#[tokio::test]
+async fn the_two_monitor_tools_run_distinct_host_operations_on_every_instance() {
+    // Two app instances load the same bundled revision and replay the same calls.
+    let (a, b) = (bundled(), Arc::new(Catalog::parse(BUNDLED).unwrap()));
+    assert_eq!(a.revision(), b.revision());
+    let mut labels = Vec::new();
+    for catalog in [a, b] {
+        let offer = Arc::new(catalog.offer(&datadog_only()));
+        let host = Host::new(datadog_only());
+        let tools = offer.tools(&host);
+        for (name, args) in [
+            ("datadog_monitors", json!({})),
+            ("datadog_list_monitors", json!({"query":"checkout"})),
+            ("datadog_list_monitors", json!({})),
+            (
+                "datadog_search_logs",
+                json!({"query":"timeout","minutes":30,"service":"api","environment":"prod"}),
+            ),
+            (
+                "datadog_traces",
+                json!({"query":"4bf92f3577b34da6","minutes":60}),
+            ),
+            (
+                "datadog_query_metrics",
+                json!({"metric":"system.cpu.user","aggregation":"max","minutes":15}),
+            ),
+        ] {
+            call(&tools, name, args).await.unwrap();
+        }
+        labels.push(host.calls.lock().unwrap().clone());
+    }
+    assert_eq!(labels[0], labels[1]);
+    assert_eq!(
+        labels[0],
+        [
+            // The alert default is the fixed connection summary, never a search.
+            "datadog:None",
+            r#"{"Monitors":{"query":"checkout"}}"#,
+            r#"{"Monitors":{"query":null}}"#,
+            r#"{"Logs":{"minutes":30,"query":"timeout","service":"api","environment":"prod"}}"#,
+            r#"{"Traces":{"minutes":60,"query":"4bf92f3577b34da6","service":null,"environment":null}}"#,
+            r#"{"Metrics":{"service":null,"environment":null,"minutes":15,"metric":"system.cpu.user","aggregation":"max"}}"#,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn invalid_datadog_calls_never_reach_the_host() {
+    let offer = Arc::new(bundled().offer(&datadog_only()));
+    for (name, args) in [
+        ("datadog_monitors", json!({"monitor_id":101})),
+        ("datadog_monitors", json!({"query":"checkout"})),
+        ("datadog_list_monitors", json!({"query":"status:alert"})),
+        ("datadog_list_monitors", json!({"query":"x".repeat(101)})),
+        ("datadog_search_logs", json!({"query":"x"})),
+        ("datadog_search_logs", json!({"query":"x","minutes":0})),
+        ("datadog_search_logs", json!({"query":"x","minutes":1441})),
+        (
+            "datadog_search_logs",
+            json!({"query":"x","minutes":30,"service":"a b"}),
+        ),
+        (
+            "datadog_search_logs",
+            json!({"query":"x","minutes":30,"environment":""}),
+        ),
+        (
+            "datadog_traces",
+            json!({"query":"trace_id:abc","minutes":30}),
+        ),
+        ("datadog_traces", json!({"query":"x","minutes":"30"})),
+        (
+            "datadog_query_metrics",
+            json!({"metric":"avg:cpu{*}","aggregation":"avg","minutes":5}),
+        ),
+        (
+            "datadog_query_metrics",
+            json!({"metric":"cpu","aggregation":"p99","minutes":5}),
+        ),
+    ] {
+        assert!(!offer.valid(name, &args.to_string()), "{name} {args}");
+        let host = Host::new(datadog_only());
+        assert!(call(&offer.tools(&host), name, args).await.is_err());
+        assert!(host.calls.lock().unwrap().is_empty());
+        assert_eq!(host.failure.get(), Some(&Failure::Model));
+    }
+    // Removed hardcoded names are not valid on their own.
+    assert!(!valid_arguments("datadog_monitors", "{}"));
+    assert!(!valid_arguments(
+        "datadog_traces",
+        r#"{"query":"x","minutes":5}"#
+    ));
+}
+
+#[tokio::test]
+async fn disconnected_or_unapproved_datadog_is_neither_offered_nor_run() {
+    let catalog = bundled();
+    let mut disconnected = datadog_only();
+    disconnected.datadog_site.clear();
+    let offer = catalog.offer(&granted(disconnected.clone()));
+    assert!(offer.names().is_empty() && offer.guidance().is_empty());
+
+    // Saved but not approved for this channel.
+    let mut pending = datadog_only();
+    pending.pending_sources = vec!["datadog".into()];
+    let offer = catalog.offer(&granted(pending.clone()));
+    assert!(offer.names().is_empty() && !offer.guidance().contains("Datadog"));
+
+    // Offered, then disconnected or unshared before the call: terminal, no read.
+    let offer = Arc::new(catalog.offer(&datadog_only()));
+    for live in [granted(disconnected), granted(pending)] {
+        for name in ["datadog_monitors", "datadog_list_monitors"] {
+            let host = Host::new(live.clone());
+            assert!(call(&offer.tools(&host), name, json!({})).await.is_err());
+            assert_eq!(host.failure.get(), Some(&Failure::Revoked));
+            assert!(host.calls.lock().unwrap().is_empty());
+        }
+    }
+}
+
+/// The production catalog, offline, with the real Rig agent.
+async fn ask_bundled(replies: Vec<Value>) -> (Vec<Value>, Result<Answer, Failure>) {
+    exchange(bundled(), true, replies).await
+}
+
+#[tokio::test]
+async fn natural_language_datadog_requests_reach_the_bound_tools() {
+    // "Is anything alerting?" and "compare logs and traces" style requests.
+    for calls in [
+        vec![("datadog_monitors", json!({}))],
+        vec![
+            (
+                "datadog_search_logs",
+                json!({"query":"timeout","minutes":30,"service":"checkout","environment":"prod"}),
+            ),
+            (
+                "datadog_traces",
+                json!({"query":"timeout","minutes":30,"service":"checkout","environment":"prod"}),
+            ),
+        ],
+    ] {
+        let (requests, result) = ask_bundled(vec![batch(&calls), text()]).await;
+        let names = offered(&requests[0]);
+        for name in DATADOG {
+            assert_eq!(names.iter().filter(|n| *n == name).count(), 1, "{name}");
+        }
+        let system = requests[0]["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(system.matches("- Datadog: ").count(), 1);
+        // Valid calls pass batch validation and reach the dispatcher, whose
+        // live scope check fails offline: the run ends as revoked.
+        assert_eq!(requests.len(), 1);
+        assert_eq!(result.err(), Some(Failure::Revoked));
+    }
+}
+
+mod linear;
 
 mod github;

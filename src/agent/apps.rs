@@ -6,9 +6,8 @@ use crate::{
 };
 
 use super::{
-    datadog::{Datadog, MonitorArgs},
     extra::Context,
-    linear::{IssueArgs, Linear},
+    linear::{self, IssueArgs},
     plugin::{Binding, Call},
 };
 /// Standalone lookups a manifest may bind to. They run through [`Read`].
@@ -23,22 +22,18 @@ pub(super) fn binding(key: &str) -> Option<Binding> {
                     .map(|a| Call::Lookup(Some(a.identifier)))
             },
         }),
-        "datadog/alerts" => Some(Binding {
-            gate: "datadog",
-            parse: |raw| {
-                serde_json::from_str::<MonitorArgs>(raw)
-                    .ok()
-                    .map(|_| Call::Lookup(None))
-            },
-        }),
         _ => None,
     }
 }
 
-/// The legacy advertised names of the standalone lookups. Plugins may not take them.
-pub(super) const STANDALONE: [&str; 2] = [Linear::NAME, Datadog::NAME];
+/// The advertised name of the standalone lookup and the only binding a
+/// manifest tool with that name may use, so the name never changes meaning.
+/// Datadog's alert summary is declared in `plugins/datadog/tools.ts` and bound
+/// in `datadog.rs`, and Linear's lookup in `plugins/linear/tools.ts`.
+pub(super) const STANDALONE: [(&str, &str); 1] = [(linear::NAME, "linear/issue")];
 
-/// A standalone lookup against the live connection of `provider`.
+/// A standalone lookup against the live connection of `provider`. Plugin
+/// tools bound to `datadog/alerts` run here too.
 pub(super) fn lookup(ctx: &Context, provider: &str, w: &crate::Workspace) -> Option<Read> {
     let target = match provider {
         "linear" => Target::Linear(w.linear_scope.clone()),
@@ -55,9 +50,8 @@ pub(super) fn lookup(ctx: &Context, provider: &str, w: &crate::Workspace) -> Opt
 
 pub(super) fn valid(name: &str, raw: &str) -> bool {
     match name {
-        Linear::NAME => serde_json::from_str::<IssueArgs>(raw)
+        linear::NAME => serde_json::from_str::<IssueArgs>(raw)
             .is_ok_and(|args| issue_key(&args.identifier).is_ok()),
-        Datadog::NAME => serde_json::from_str::<MonitorArgs>(raw).is_ok(),
         _ => false,
     }
 }
@@ -88,14 +82,7 @@ impl Read {
         let w = queue::live_workspace(app, job)
             .await
             .map_err(|_| Failure::Revoked)?;
-        let request = policy::Request {
-            connection: self.target.provider(),
-            project_id: self.target.id(),
-            org: "",
-            project: "",
-            environment: "",
-            ..policy::Request::job(job, self.target.operation())
-        };
+        let request = policy::Request::plugin(job, self.target.provider(), crate::Access::Read);
         if !policy::allow(app, &w, &request, &app.db)
             .await
             .unwrap_or(false)
@@ -113,26 +100,14 @@ impl Read {
 }
 
 /// Legacy registration for providers the manifest does not describe yet.
+/// Both standalone lookups are SDK-declared, so only the built-in tools remain.
 pub(super) fn register(
-    mut builder: rig::AgentBuilder,
+    builder: rig::AgentBuilder,
     w: &crate::Workspace,
     ctx: &Context,
     migrated: &dyn Fn(&str) -> bool,
 ) -> rig::AgentBuilder {
-    builder = super::extra::register(builder, w, ctx, migrated);
-    for provider in ["linear", "datadog"] {
-        if migrated(provider) || !super::extra::enabled(w, provider) {
-            continue;
-        }
-        let Some(read) = lookup(ctx, provider, w) else {
-            continue;
-        };
-        builder = match provider {
-            "linear" => builder.tool(Linear(read)),
-            _ => builder.tool(Datadog(read)),
-        };
-    }
-    builder
+    super::extra::register(builder, w, ctx, migrated)
 }
 
 /// Only the current human message can select a fixed lookup.
