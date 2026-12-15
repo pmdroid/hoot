@@ -286,7 +286,7 @@ pub(crate) fn options(
 }
 
 impl Host<'_> {
-    fn entry(&self, plugin: &str) -> Outcome<(&Entry, &'static str)> {
+    fn entry(&self, plugin: &str) -> Outcome<(&Entry, crate::plugins::Bundle)> {
         let entry = self.registry.entry(plugin).ok_or(Error::NotFound)?;
         let planner = self
             .registry
@@ -308,7 +308,7 @@ impl Host<'_> {
     async fn read(
         &self,
         entry: &Entry,
-        planner: &'static str,
+        planner: crate::plugins::Bundle,
         operation: &str,
         args: Map<String, Value>,
         page: Option<u32>,
@@ -316,14 +316,14 @@ impl Host<'_> {
     ) -> Outcome<Map<String, Value>> {
         let work = async {
             let mut input = json!({"operation": operation, "args": args, "results": []});
-            let step = crate::plugins::run(planner, input.clone()).await?;
+            let step = crate::plugins::run(&planner, input.clone()).await?;
             let opts = planned(step, operation, page)?;
             let response = self
                 .reads
                 .read(&entry.id, operation, &opts, credentials)
                 .await?;
             input["results"] = Value::Array(vec![response]);
-            finished(crate::plugins::run(planner, input).await?)
+            finished(crate::plugins::run(&planner, input).await?)
         };
         match tokio::time::timeout(READ_TIMEOUT, work).await {
             Ok(Ok(data)) => Ok(data),
@@ -335,7 +335,7 @@ impl Host<'_> {
     async fn page(
         &self,
         entry: &Entry,
-        planner: &'static str,
+        planner: crate::plugins::Bundle,
         source: &Source,
         inputs: &BTreeMap<String, String>,
         query: Option<&str>,
@@ -585,7 +585,7 @@ impl Host<'_> {
     async fn revalidate(
         &self,
         entry: &Entry,
-        planner: &'static str,
+        planner: crate::plugins::Bundle,
         validated: &values::Validated,
         credentials: Option<&Fields>,
     ) -> Outcome<()> {

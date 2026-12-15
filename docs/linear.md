@@ -59,7 +59,7 @@ Migration 0010 preserves encrypted credentials, removes the previous single-proj
 
 Ask which teams and projects Hoot can see, then ask what is open for a specific team. An empty project list only describes the projects visible to this connection. Teams can own issues independently.
 
-For a systemd service named hoot, use `journalctl -u hoot -f` and look for `provider request`. Linear and Datadog record the provider, operation, elapsed milliseconds and success. Linear list requests include an empty flag. For example, `operation="projects" ok=true empty=true` means Linear returned an empty page. A GraphQL error, including a partial result with errors, produces `ok=false`. A missing log line means no completed request was recorded. The logs omit tokens, filters, response bodies and issue text.
+For a systemd service named hoot, run `journalctl -u hoot -g 'event="(agent|tool|provider)'` to see one question's path. `agent.tools` lists the tools offered to the model, for example `linear_list_projects`. If no `tool.call` follows and `agent.run` shows `reason="model_chose_no_tools"`, the model answered without calling a tool. `model.call outcome="rejected" reason="invalid_arguments"` means Hoot refused the call before it ran. `provider.request provider="linear" operation="projects" outcome="empty" count=0` means Linear returned no projects. An error never reports a count or an empty flag. `reason="graphql_partial"` and `reason="graphql_errors"` mean Linear answered with GraphQL errors, often with HTTP 200. `reason="unauthorized" status=401` means the connection needs a new login. Logs never include tokens, filters, response bodies or issue text. [Installation](installation.md) lists every event.
 
 ## Generated Apps screen
 

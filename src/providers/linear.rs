@@ -1,11 +1,17 @@
 //! Host boundary for the bundled Linear plugin. Keep the installed credential,
 //! endpoint and decision to execute a write outside JavaScript.
 use super::apps::Summary;
-use crate::tools::Action;
+use crate::{
+    diag::{Class, Fault},
+    tools::Action,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-const PLUGIN: &str = include_str!(concat!(env!("OUT_DIR"), "/linear.js"));
+static PLUGIN: crate::plugins::Bundle = crate::plugins::Bundle {
+    id: "linear",
+    source: include_str!(concat!(env!("OUT_DIR"), "/linear.js")),
+};
 pub(crate) const WORKSPACE: &str = "workspace";
 
 pub fn issue_key(id: &str) -> Result<(&str, i32)> {
@@ -54,13 +60,21 @@ async fn graphql(
         .header("Authorization", key)
         .json(&body);
     super::apps::logged("linear", operation, req, |mut res| {
-        ensure!(
-            res["errors"].is_null() && res["data"].is_object(),
-            "Linear rejected query"
-        );
+        // HTTP 200 can still carry GraphQL errors, with or without partial data.
+        if !res["errors"].is_null() || !res["data"].is_object() {
+            let class = if res["data"].is_object() {
+                Class::GraphqlPartial
+            } else {
+                Class::GraphqlErrors
+            };
+            return Err(Fault::new(class, "Linear rejected query").into());
+        }
         let data = res["data"].take();
         if matches!(operation, "issueCreate" | "issueUpdate" | "commentCreate") {
-            ensure!(data[operation]["success"] == true, "mutation rejected");
+            ensure!(
+                data[operation]["success"] == true,
+                Fault::new(Class::WriteRejected, "mutation rejected")
+            );
         }
         Ok(data)
     })
@@ -123,27 +137,35 @@ async fn invoke(
     let mut results = Vec::<Value>::new();
     loop {
         let input = json!({"operation":operation,"args":args,"results":results});
-        let plan = crate::plugins::run(PLUGIN, input).await?;
+        let start = std::time::Instant::now();
+        let plan = crate::plugins::run(&PLUGIN, input).await?;
         if let Some(done) = plan.get("done") {
-            ensure!(plan.get("request").is_none(), "ambiguous plugin step");
-            ensure!(
-                args["target"].is_null() || results.len() == 1,
-                "missing mutation receipt"
-            );
-            return Ok(Summary {
-                data: done.get("data").context("missing result")?.clone(),
-                link: done["link"].as_str().context("missing link")?.into(),
-            });
+            let summary = (|| {
+                ensure!(plan.get("request").is_none(), "ambiguous plugin step");
+                ensure!(
+                    args["target"].is_null() || results.len() == 1,
+                    "missing mutation receipt"
+                );
+                Ok(Summary {
+                    data: done.get("data").context("missing result")?.clone(),
+                    link: done["link"].as_str().context("missing link")?.into(),
+                })
+            })();
+            return super::rest::contract(&PLUGIN, start, summary);
         }
-        let (expected, write) =
-            allowed(operation, &args, results.len()).context("unexpected plugin request")?;
-        let request = &plan["request"];
-        authorize(request, expected, write)?;
-        let mut body = json!({"query":request["query"]});
-        if let Some(vars) = request.get("variables") {
-            ensure!(vars.is_object(), "invalid variables");
-            body["variables"] = vars.clone();
-        }
+        let checked = (|| {
+            let (expected, write) =
+                allowed(operation, &args, results.len()).context("unexpected plugin request")?;
+            let request = &plan["request"];
+            authorize(request, expected, write)?;
+            let mut body = json!({"query":request["query"]});
+            if let Some(vars) = request.get("variables") {
+                ensure!(vars.is_object(), "invalid variables");
+                body["variables"] = vars.clone();
+            }
+            Ok((expected, body))
+        })();
+        let (expected, body) = super::rest::contract(&PLUGIN, start, checked)?;
         results.push(graphql(client, credential, expected, body).await?);
     }
 }

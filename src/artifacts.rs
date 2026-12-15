@@ -4,17 +4,30 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{os::unix::fs::DirBuilderExt, process::Stdio, time::Duration};
 
 pub fn valid(html: &str) -> bool {
-    if html.trim().is_empty() || html.len() > 2400 || html.contains('\0') {
-        return false;
+    problem(html).is_none()
+}
+
+/// Why a fragment is refused, as a fixed label for logs and corrections.
+/// `oversize` is only about length; a tag outside the list is
+/// `unsupported_tag`, never folded into another class.
+pub fn problem(html: &str) -> Option<&'static str> {
+    if html.trim().is_empty() {
+        return Some("empty");
+    }
+    if html.len() > 2400 {
+        return Some("oversize");
+    }
+    if html.contains('\0') {
+        return Some("control_character");
     }
     let mut stack = Vec::new();
     for part in html.split('<').skip(1) {
         let Some((tag, _)) = part.split_once('>') else {
-            return false;
+            return Some("unclosed_tag");
         };
         if let Some(end) = tag.strip_prefix('/') {
             if stack.pop() != Some(end) {
-                return false;
+                return Some("unbalanced");
             }
             continue;
         }
@@ -33,28 +46,33 @@ pub fn valid(html: &str) -> bool {
                 | "strong"
                 | "ul"
                 | "li"
-        ) || stack.len() >= 20
-        {
-            return false;
+        ) {
+            return Some("unsupported_tag");
+        }
+        if stack.len() >= 20 {
+            return Some("too_deep");
         }
         if !style.is_empty() {
             let Some(css) = style
                 .strip_prefix("style=\"")
                 .and_then(|s| s.strip_suffix('"'))
             else {
-                return false;
+                return Some("unsupported_attribute");
             };
             if !css
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b" .-:#%,;()".contains(&c))
                 || css.to_ascii_lowercase().contains("url")
             {
-                return false;
+                return Some("unsafe_style");
             }
         }
         stack.push(name)
     }
-    stack.is_empty() && html.contains('<')
+    if !stack.is_empty() {
+        return Some("unbalanced");
+    }
+    (!html.contains('<')).then_some("no_markup")
 }
 pub fn document(html: &str) -> Result<String> {
     ensure!(valid(html), "invalid fragment");
@@ -312,6 +330,26 @@ mod tests {
         ] {
             assert!(!valid(bad));
         }
+    }
+    #[test]
+    fn problems_separate_unsupported_tags_from_oversize() {
+        let big = format!("<div>{}</div>", "x".repeat(2400));
+        let deep = format!("{}{}", "<div>".repeat(21), "</div>".repeat(21));
+        for (html, label) in [
+            ("<img>", "unsupported_tag"),
+            ("<script>x</script>", "unsupported_tag"),
+            (big.as_str(), "oversize"),
+            ("  ", "empty"),
+            ("<p>open", "unbalanced"),
+            ("<div onclick=\"x\"></div>", "unsupported_attribute"),
+            ("<div style=\"background:url(x)\"></div>", "unsafe_style"),
+            (deep.as_str(), "too_deep"),
+            ("plain text", "no_markup"),
+            ("<div", "unclosed_tag"),
+        ] {
+            assert_eq!(problem(html), Some(label), "{html}");
+        }
+        assert_eq!(problem("<p>ok</p>"), None);
     }
     #[tokio::test]
     async fn screenshot() {

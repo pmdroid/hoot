@@ -682,7 +682,11 @@ fn direct(b: &Broker, plugin: &str, operation: &str, params: Value) -> Planned {
     let op = &declaration.operations[operation];
     let step =
         json!({"call": {"operation": operation, "params": params, "query": {}, "body": null}});
-    b.validate(declaration, operation, op, step, json!({}), "")
+    let source = crate::plugins::Bundle {
+        id: "test",
+        source: "",
+    };
+    b.validate(declaration, operation, op, step, json!({}), source)
         .unwrap()
 }
 

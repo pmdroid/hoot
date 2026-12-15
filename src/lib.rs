@@ -10,6 +10,7 @@ mod artifacts;
 pub mod auth;
 pub(crate) mod broker;
 pub mod config;
+pub(crate) mod diag;
 mod plugins;
 pub mod policy;
 pub mod providers;

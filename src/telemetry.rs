@@ -45,6 +45,38 @@ pub const FIELDS: &[&str] = &[
     "address",
     "workers",
     "revision",
+    // Agent, plugin, provider and connection events (src/diag.rs).
+    "provider",
+    "plugin",
+    "tool",
+    "tools",
+    "model",
+    "gates",
+    "turn",
+    "tools_offered",
+    "tool_calls",
+    "rounds",
+    "finish",
+    "unavailable",
+    "empty",
+    "partial",
+    "replayable",
+    "decision",
+    "limit",
+    "hint",
+    "input",
+    "output",
+    "cost",
+    "estimated",
+    // Investigation budgets, corrections and plugin skills.
+    "requests",
+    "requests_left",
+    "calls_left",
+    "invalid_calls",
+    "corrections",
+    "used",
+    "max",
+    "skill",
 ];
 
 /// Hoot-only level filter. Framework targets stay off because their
@@ -417,18 +449,66 @@ pub(crate) mod capture {
         }
     }
 
+    thread_local! {
+        static CURRENT: std::cell::RefCell<Option<Capture>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Forwards to the capture of the emitting thread, if any.
+    struct Route;
+
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> tracing_subscriber::Layer<S> for Route {
+        fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+            // Span fields are recorded for every thread, so a span created
+            // before a capture starts still labels its events.
+            Capture::default().on_new_span(attrs, id, ctx);
+        }
+        fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
+            if let Some(capture) = CURRENT.with(|c| c.borrow().clone()) {
+                capture.on_event(event, ctx);
+            }
+        }
+    }
+
+    /// Ends a capture on drop.
+    pub struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT.with(|c| c.borrow_mut().take());
+        }
+    }
+
     impl Capture {
-        /// Install for the current thread. Use a current-thread runtime.
-        pub fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        /// Capture events emitted on the current thread. Use a current-thread
+        /// runtime. One process-wide subscriber avoids the callsite interest
+        /// races that thread-local subscribers have when tests run in parallel.
+        pub fn start() -> (Self, Guard) {
+            static INSTALL: std::sync::Once = std::sync::Once::new();
+            INSTALL.call_once(|| {
+                let hoot = tracing_subscriber::filter::Targets::new()
+                    .with_target("hoot", tracing::level_filters::LevelFilter::TRACE);
+                let _ = tracing::subscriber::set_global_default(
+                    tracing_subscriber::registry().with(Route.with_filter(hoot)),
+                );
+            });
             let capture = Self::default();
-            let guard = tracing::subscriber::set_default(
-                tracing_subscriber::registry().with(capture.clone()),
-            );
-            tracing::callsite::rebuild_interest_cache();
-            (capture, guard)
+            CURRENT.with(|c| *c.borrow_mut() = Some(capture.clone()));
+            (capture, Guard)
         }
         pub fn events(&self) -> Vec<Fields> {
             self.0.lock().unwrap().clone()
+        }
+        /// Each event named `name` as one `key=value` line, for assertions.
+        pub fn lines(&self, name: &str) -> Vec<String> {
+            self.named(name)
+                .iter()
+                .map(|e| {
+                    e.iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
         }
         pub fn named(&self, name: &str) -> Vec<Fields> {
             self.events()
@@ -436,24 +516,15 @@ pub(crate) mod capture {
                 .filter(|e| e.get("event").map(String::as_str) == Some(name))
                 .collect()
         }
-        /// No event contains any of `secrets`. Events from the Slack, queue,
-        /// worker and startup paths also have a name and approved fields only.
-        /// Provider and agent events have their own conventions.
+        /// No event contains any of `secrets`, and every event has a name
+        /// and approved fields only.
         pub fn assert_safe(&self, secrets: &[&str]) {
             for event in self.events() {
-                let target = event["target"].as_str();
-                let owned = !["hoot::providers", "hoot::agent", "hoot::plugins"]
-                    .iter()
-                    .any(|prefix| target.starts_with(prefix));
-                if owned {
-                    assert!(event.contains_key("event"), "unnamed event {event:?}");
-                }
+                assert!(event.contains_key("event"), "unnamed event {event:?}");
                 for (key, value) in &event {
                     let name = key.strip_prefix("span.").unwrap_or(key);
                     assert!(
-                        !owned
-                            || matches!(name, "level" | "target")
-                            || super::FIELDS.contains(&name),
+                        matches!(name, "level" | "target") || super::FIELDS.contains(&name),
                         "unapproved field {key} in {event:?}"
                     );
                     for secret in secrets {

@@ -80,23 +80,7 @@ pub(super) async fn logged(
         send(req).await
     }
     .and_then(validate);
-    let empty = result.as_ref().ok().and_then(|v| {
-        let field = match (provider, operation) {
-            ("linear", "projects" | "project") => "projects",
-            ("linear", "teams" | "team") => "teams",
-            ("linear", "search" | "open_issues") => "issues",
-            _ => return None,
-        };
-        v[field]["nodes"].as_array().map(Vec::is_empty)
-    });
-    tracing::info!(
-        provider,
-        operation,
-        elapsed_ms = start.elapsed().as_millis() as u64,
-        ok = result.is_ok(),
-        empty,
-        "provider request"
-    );
+    crate::diag::provider(provider, operation, start, &result, true, safe);
     result
 }
 // The tracing subscriber in the log redaction test is thread-local. Avoid

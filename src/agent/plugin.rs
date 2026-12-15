@@ -57,11 +57,11 @@ impl Call {
 }
 
 /// The reviewed QuickJS bundle of `plugin`, as registered by `build.rs`.
-fn bundle(plugin: &str) -> Option<&'static str> {
-    let find = |list: &[(&str, &'static str)]| {
+fn bundle(plugin: &str) -> Option<crate::plugins::Bundle> {
+    let find = |list: &[(&'static str, &'static str)]| {
         list.iter()
             .find(|(id, _)| *id == plugin)
-            .map(|(_, source)| *source)
+            .map(|&(id, source)| crate::plugins::Bundle { id, source })
     };
     let found = find(crate::plugins::BUNDLES);
     #[cfg(test)]
@@ -160,7 +160,7 @@ enum Host {
     Bound(Binding),
     /// The plugin's own bundle, with its result checked against `output`.
     Generic {
-        source: &'static str,
+        source: crate::plugins::Bundle,
         output: schema::Shape,
     },
 }
@@ -712,11 +712,25 @@ impl Offer {
             return Err(Failure::Model);
         }
         let tool = self.get(name).ok_or_else(|| fail(Failure::Model))?;
-        let call = tool
-            .accept(&args.to_string())
-            .ok_or_else(|| fail(Failure::Model))?;
-        let live = dispatch.live().await.map_err(fail)?;
+        let denied = |reason: &'static str| {
+            tracing::warn!(
+                event = "tool.denied",
+                tool = tool.name.as_str(),
+                provider = tool.provider.as_str(),
+                reason,
+                "tool call denied"
+            );
+        };
+        let call = tool.accept(&args.to_string()).ok_or_else(|| {
+            denied("invalid_arguments");
+            fail(Failure::Model)
+        })?;
+        let live = dispatch.live().await.map_err(|e| {
+            denied("scope_changed");
+            fail(e)
+        })?;
         if live.as_ref().is_some_and(|w| !tool.enabled(w)) {
+            denied("gate_revoked");
             return Err(fail(Failure::Revoked));
         }
         let mut call = call;

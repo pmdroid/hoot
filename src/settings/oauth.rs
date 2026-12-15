@@ -110,7 +110,11 @@ pub(super) async fn callback(
     headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Redirect {
-    if finish(&app, &headers, q).await.is_ok() {
+    let start = std::time::Instant::now();
+    let span = tracing::info_span!("connection", provider = "linear");
+    let result = tracing::Instrument::instrument(finish(&app, &headers, q), span).await;
+    crate::diag::connection("oauth.callback", "linear", start, &result);
+    if result.is_ok() {
         Redirect::to("/?linear=connected")
     } else {
         Redirect::to("/?linear=failed")
@@ -284,10 +288,47 @@ pub(super) async fn authorization(
     if token.expires > Utc::now().timestamp() + 120 {
         return Ok(token.header());
     }
+    let start = std::time::Instant::now();
+    let reason = match refresh(app, provider, revision).await {
+        // Another worker already rotated the pair. Nothing was exchanged.
+        Ok((header, false)) => return Ok(header),
+        Ok((header, true)) => {
+            crate::diag::connection_outcome("oauth.refresh", provider, start, None);
+            return Ok(header);
+        }
+        Err(Refresh::Client) => "client_missing",
+        Err(Refresh::Grant) => "refresh_failed",
+        Err(Refresh::Store) => "error",
+    };
+    crate::diag::connection_outcome("oauth.refresh", provider, start, Some(reason));
+    anyhow::bail!("OAuth refresh failed")
+}
+
+/// Where a refresh failed. The grant step is the provider token exchange.
+enum Refresh {
+    Client,
+    Grant,
+    Store,
+}
+
+impl From<anyhow::Error> for Refresh {
+    fn from(_: anyhow::Error) -> Self {
+        Self::Store
+    }
+}
+
+impl From<sqlx::Error> for Refresh {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Store
+    }
+}
+
+/// The current authorization header and whether this call exchanged a grant.
+async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(String, bool), Refresh> {
     // Never acquire another database connection while holding the refresh lock.
     let creds = credentials::client(app, provider)
         .await?
-        .context("OAuth client unavailable")?;
+        .ok_or(Refresh::Client)?;
     // Refresh tokens rotate. Serialize only near expiry and reread after locking
     // so a concurrent worker can use the already refreshed pair.
     let mut tx = app.db.begin().await?;
@@ -299,7 +340,7 @@ pub(super) async fn authorization(
         "active",
     )?))?;
     if current.expires > Utc::now().timestamp() + 120 {
-        return Ok(current.header());
+        return Ok((current.header(), false));
     }
     let next = exchange(
         app,
@@ -308,12 +349,13 @@ pub(super) async fn authorization(
         Grant::Refresh(&current.refresh),
         current.writes,
     )
-    .await?;
+    .await
+    .map_err(|_| Refresh::Grant)?;
     let sealed = Bundle::seal(&app.config, provider, revision, "active", &next.encode()?)?;
     sqlx::query("UPDATE connection_credentials SET key_id=$1,nonce=$2,ciphertext=$3 WHERE team_id=$4 AND provider=$6 AND revision=$5")
  .bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).bind(&app.config.team_id).bind(revision).bind(provider).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok(next.header())
+    Ok((next.header(), true))
 }
 
 #[cfg(test)]
@@ -619,7 +661,11 @@ pub(super) async fn github_callback(
     headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Redirect {
-    if github_finish(&app, &headers, q).await.is_ok() {
+    let start = std::time::Instant::now();
+    let span = tracing::info_span!("connection", provider = "github");
+    let result = tracing::Instrument::instrument(github_finish(&app, &headers, q), span).await;
+    crate::diag::connection("oauth.callback", "github", start, &result);
+    if result.is_ok() {
         Redirect::to("/?github=connected")
     } else {
         Redirect::to("/?github=failed")

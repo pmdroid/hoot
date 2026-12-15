@@ -290,15 +290,22 @@ pub(super) async fn save(
         .iter()
         .find(|f| f.id == req.id)
         .ok_or_else(|| ApiError::bad("Unknown credential type."))?;
+    let start = std::time::Instant::now();
+    let result = store(&app, &session, form, req).await;
+    crate::diag::connection("credential.save", &form.provider, start, &result);
+    result
+}
+
+async fn store(app: &App, session: &auth::Session, form: &Form, req: Update) -> Response {
     let fields = validate(form, req.fields).map_err(|_| {
         ApiError::bad("Check all credential fields and the private key format and size.")
     })?;
     if form.auth.kind == "githubApp" && !fields.is_empty() {
-        verify_rotation(&app, req.revision, &fields).await?;
+        verify_rotation(app, req.revision, &fields).await?;
     }
     let mut tx = app.db.begin().await?;
-    auth::check_write(&mut tx, &session).await?;
-    let old = vault::load_in(&app, &mut tx, &form.id, SHARED).await?;
+    auth::check_write(&mut tx, session).await?;
+    let old = vault::load_in(app, &mut tx, &form.id, SHARED).await?;
     let saved = sqlx::query_as::<_, Workspace>(
         "UPDATE workspace SET revision=revision+1
          WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
@@ -325,13 +332,13 @@ pub(super) async fn save(
     .await?;
     if let Some(grant) = grant {
         let raw = Zeroizing::new(grant.open(&app.config, &form.provider, "active")?);
-        if !preserves_grant(&app, form, old.as_ref(), &fields, &raw) {
+        if !preserves_grant(app, form, old.as_ref(), &fields, &raw) {
             return Err(ApiError::bad(
                 "Disconnect this account before deleting credentials or changing its identity.",
             ));
         }
     }
-    vault::replace(&app, &mut tx, &form.id, SHARED, saved.revision, &fields).await?;
+    vault::replace(app, &mut tx, &form.id, SHARED, saved.revision, &fields).await?;
     let operation = if fields.is_empty() { "remove" } else { "save" };
     audit(
         &mut tx,
@@ -341,5 +348,5 @@ pub(super) async fn save(
     )
     .await?;
     tx.commit().await?;
-    response(&app, &saved).await
+    response(app, &saved).await
 }

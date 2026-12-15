@@ -29,7 +29,7 @@ pub(crate) struct Spec {
 
 /// A planned read whose options passed validation. Consume it with `finish`.
 pub(crate) struct Read {
-    source: &'static str,
+    plugin: &'static crate::plugins::Bundle,
     input: Value,
     operation: &'static str,
     options: Map<String, Value>,
@@ -38,7 +38,7 @@ pub(crate) struct Read {
 impl Read {
     /// Ask the plugin for its single read. Unknown operations never reach JavaScript.
     pub async fn plan(
-        source: &'static str,
+        plugin: &'static crate::plugins::Bundle,
         specs: &'static [Spec],
         operation: &str,
         args: Value,
@@ -49,12 +49,13 @@ impl Read {
             .context("unknown REST operation")?;
         ensure!(args.is_object(), "invalid REST arguments");
         let input = json!({"operation": spec.operation, "args": args, "results": []});
-        let step = crate::plugins::run(source, input.clone()).await?;
+        let start = std::time::Instant::now();
+        let step = crate::plugins::run(plugin, input.clone()).await?;
         Ok(Self {
-            source,
+            plugin,
             input,
             operation: spec.operation,
-            options: planned(step, spec)?,
+            options: contract(plugin, start, planned(step, spec))?,
         })
     }
 
@@ -85,12 +86,26 @@ impl Read {
     /// the host, which builds it from the endpoint it actually called.
     pub async fn finish(mut self, response: Value, link: String) -> Result<Summary> {
         self.input["results"] = Value::Array(vec![response]);
-        let step = crate::plugins::run(self.source, self.input).await?;
+        let start = std::time::Instant::now();
+        let step = crate::plugins::run(self.plugin, self.input).await?;
         Ok(Summary {
-            data: finished(step)?,
+            data: contract(self.plugin, start, finished(step))?,
             link,
         })
     }
+}
+
+/// A step the plugin ran but the host refused is a plugin contract failure.
+pub(crate) fn contract<T>(
+    plugin: &crate::plugins::Bundle,
+    start: std::time::Instant,
+    checked: Result<T>,
+) -> Result<T> {
+    checked.map_err(|e| {
+        let class = crate::diag::Class::PluginContract;
+        crate::plugins::rejected(plugin, class, start);
+        e.context(crate::diag::Fault::new(class, "plugin step rejected"))
+    })
 }
 
 fn only<'a>(value: &'a Value, key: &str) -> Option<&'a Map<String, Value>> {

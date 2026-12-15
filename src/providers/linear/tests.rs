@@ -60,14 +60,14 @@ fn plugin_cannot_elevate_a_read_or_repeat_a_write() {
 #[tokio::test]
 async fn bundled_plugin_checks_issue_scope_and_redacts_private_fields() -> Result<()> {
     let input = |id: &str, i: Value| json!({"operation":"issue","args":{"identifier":id},"results":[{"issue":i}]});
-    let row = crate::plugins::run(PLUGIN, input("ENG-42", issue())).await?;
+    let row = crate::plugins::run(&PLUGIN, input("ENG-42", issue())).await?;
     assert_eq!(row["done"]["link"], "https://linear.app/hoot/issue/ENG-42");
     assert_eq!(row["done"]["data"]["project"], "Checkout");
     assert!(!row.to_string().contains("private"));
     let mut bad = issue();
     bad["team"]["key"] = json!("QA");
     assert!(
-        crate::plugins::run(PLUGIN, input("ENG-42", bad))
+        crate::plugins::run(&PLUGIN, input("ENG-42", bad))
             .await
             .is_err()
     );
@@ -238,56 +238,77 @@ async fn live_directory_search_and_confirmed_creation_use_server_ids() -> Result
 }
 
 // Run before the other HTTP cases so they cannot race registration of the same tracing callsite.
+// A Linear projects lookup through the bundled plugin: zero projects, HTTP
+// 200 with GraphQL errors (with and without data), and HTTP rejections are
+// all distinct. Planted secrets in the credential, the query and vendor
+// errors never reach the log.
 async fn logs_distinguish_empty_and_partial_without_request_or_response_content() -> Result<()> {
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let log = Capture::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
+    let (log, _guard) = crate::telemetry::capture::Capture::start();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
     client.linear_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    let replies = Arc::new(Mutex::new(vec![
+        (401, json!({"errors":[{"message":"private-unauthorized"}]})),
+        (400, json!({"errors":[{"message":"private-bad-request"}]})),
+        (
+            200,
+            json!({"errors":[{"message":"private-forbidden","extensions":{"code":"FORBIDDEN"}}]}),
+        ),
+        (
+            200,
+            json!({"data":projects(vec![]),"errors":[{"message":"private-error"}]}),
+        ),
+        (200, json!({"data":projects(vec![])})),
+    ]));
+    let queue = replies.clone();
     let router = Router::new().route(
         "/",
-        post(|Json(body): Json<Value>| async move {
-            let mut res = json!({"data":projects(vec![])});
-            if body["partial"] == true {
-                res["errors"] = json!([{"message":"private-error"}]);
-            }
-            Json(res)
+        post(move || {
+            let (status, body) = queue.lock().unwrap().pop().unwrap();
+            async move { (reqwest::StatusCode::from_u16(status).unwrap(), Json(body)) }
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    for partial in [false, true] {
-        let r = graphql(
-            &client,
-            "Bearer private-secret",
-            "projects",
-            json!({"partial":partial,"query":"private-filter"}),
-        )
-        .await;
-        assert_eq!(r.is_err(), partial);
+    let ask = Action::Projects(Directory {
+        query: Some("private-filter".into()),
+        after: None,
+    });
+    let mut ok = Vec::new();
+    for _ in 0..5 {
+        let r = query(&client, "Bearer private-secret", WORKSPACE, &ask, None).await;
+        ok.push(r.is_ok());
     }
     server.abort();
-    let output = String::from_utf8(log.0.lock().unwrap().clone())?;
+    assert_eq!(ok, [true, false, false, false, false]);
+    let lines = log.lines("provider.request");
+    assert_eq!(lines.len(), 5, "{:?}", log.events());
+    let expect = [
+        &["outcome=empty", "count=0", "empty=true"][..],
+        &["outcome=error", "reason=graphql_partial"],
+        &["outcome=error", "reason=graphql_errors"],
+        &["outcome=error", "reason=http_rejected", "status=400"],
+        &[
+            "outcome=error",
+            "reason=unauthorized",
+            "status=401",
+            "hint=",
+        ],
+    ];
+    for (line, fields) in lines.iter().zip(expect) {
+        assert!(
+            line.contains("provider=linear") && line.contains("operation=projects"),
+            "{line}"
+        );
+        for field in fields {
+            assert!(line.contains(field), "{field} missing in {line}");
+        }
+    }
+    // An error never reports a count or an empty flag.
     assert!(
-        output.contains("ok=true") && output.contains("empty=true") && output.contains("ok=false")
+        lines[1..]
+            .iter()
+            .all(|l| !l.contains("empty=") && !l.contains("count="))
     );
-    assert!(!output.contains("private-"));
+    log.assert_safe(&["private-", "Bearer"]);
     Ok(())
 }

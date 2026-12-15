@@ -23,6 +23,9 @@ impl ApiError {
             "You do not have permission for this action.",
         )
     }
+    pub fn status(&self) -> StatusCode {
+        self.0
+    }
     pub fn internal() -> Self {
         Self(
             StatusCode::INTERNAL_SERVER_ERROR,
