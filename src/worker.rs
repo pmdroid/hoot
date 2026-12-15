@@ -58,8 +58,9 @@ pub(crate) async fn query(
         .approved()
         .find(|g| g.plugin == provider)
         .ok_or(Failure::Revoked)?;
-    let key = settings::run_secret(app, provider, job.scope_revision)
+    let key = settings::load_secret(app, provider, Some(job.scope_revision), action.writes())
         .await
+        .map(zeroize::Zeroizing::new)
         .map_err(|_| {
             denied(
                 "credential",

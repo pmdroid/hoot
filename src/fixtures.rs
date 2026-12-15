@@ -263,6 +263,7 @@ pub struct FakeProviders {
     pub next_cost: Mutex<Option<f64>>,
     pub deny_chat: AtomicBool,
     pub grants: Mutex<Vec<String>>,
+    pub refresh_scope: Mutex<Option<String>>,
     pub choices: Mutex<std::collections::VecDeque<Value>>,
     pub calls: Mutex<Vec<(String, bool)>>,
     pub next_result: Mutex<Option<Value>>,
@@ -414,21 +415,26 @@ impl Providers for FakeProviders {
         );
         Ok(7)
     }
-    async fn github_token(&self, form: &[(&str, &str)]) -> Result<Value> {
-        if form.contains(&("grant_type", "refresh_token")) {
-            ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
-            self.grants.lock().unwrap().push("github-refresh".into());
-            return Ok(json!({"access_token":"rotated","refresh_token":"next","expires_in":28800}));
+    async fn oauth_token(&self, provider: &'static str, form: &[(&str, &str)]) -> Result<Value> {
+        if provider == "github" {
+            if form.contains(&("grant_type", "refresh_token")) {
+                ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
+                self.grants.lock().unwrap().push("github-refresh".into());
+                return Ok(
+                    json!({"access_token":"rotated","refresh_token":"next","expires_in":28800}),
+                );
+            }
+            ensure!(
+                form.iter()
+                    .any(|(k, v)| *k == "code_verifier" && v.len() >= 43),
+                "pkce"
+            );
+            self.grants.lock().unwrap().push("github".into());
+            return Ok(
+                json!({"access_token":"original","refresh_token":"gh-refresh","expires_in":28800}),
+            );
         }
-        ensure!(
-            form.iter()
-                .any(|(k, v)| *k == "code_verifier" && v.len() >= 43),
-            "pkce"
-        );
-        self.grants.lock().unwrap().push("github".into());
-        Ok(json!({"access_token":"original","refresh_token":"gh-refresh","expires_in":28800}))
-    }
-    async fn linear_token(&self, form: &[(&str, &str)]) -> Result<Value> {
+        ensure!(provider == "linear", "unknown provider");
         let values: std::collections::HashMap<_, _> = form.iter().copied().collect();
         ensure!(
             values["client_id"] == "test-client" && values["client_secret"] == "test-secret",
@@ -447,7 +453,12 @@ impl Providers for FakeProviders {
             }
             "refresh_token" => {
                 ensure!(values["refresh_token"] == "refresh1", "bad refresh");
-                Ok(json!({"access_token":"rotated","refresh_token":"refresh2","expires_in":86400}))
+                let mut response =
+                    json!({"access_token":"rotated","refresh_token":"refresh2","expires_in":86400});
+                if let Some(scope) = self.refresh_scope.lock().unwrap().take() {
+                    response["scope"] = json!(scope);
+                }
+                Ok(response)
             }
             _ => anyhow::bail!("bad grant"),
         }

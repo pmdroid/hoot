@@ -32,9 +32,9 @@ pub(crate) struct Auth {
 }
 
 #[derive(Deserialize)]
-struct Form {
+pub(super) struct Form {
     id: String,
-    provider: String,
+    pub(super) provider: String,
     label: String,
     fields: Vec<Field>,
     auth: Auth,
@@ -48,7 +48,7 @@ static FORMS: LazyLock<Vec<Form>> = LazyLock::new(|| {
 // The one reviewed OAuth form for a provider whose destinations the
 // independent approval policy pins. A plugin metadata edit must never
 // redirect a client secret off-provider.
-fn oauth_form(provider: &str) -> anyhow::Result<&'static Form> {
+pub(super) fn oauth_form(provider: &str) -> anyhow::Result<&'static Form> {
     let approved = crate::broker::approvals()
         .get(provider)
         .context("unknown OAuth provider")?;
@@ -79,7 +79,7 @@ pub(crate) fn oauth(provider: &str) -> anyhow::Result<&'static Auth> {
 
 fn env_client<'a>(app: &'a App, provider: &str) -> Option<&'a (String, String)> {
     match provider {
-        "linear" => app.config.linear_client.as_ref(),
+        p if p == connection::id() => app.config.linear_client.as_ref(),
         "github" => app.config.github_client.as_ref(),
         _ => None,
     }

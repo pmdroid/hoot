@@ -1,10 +1,10 @@
 //! Shared connection metadata and bounded JSON transport.
-use super::{datadog, linear};
+use super::{connection, datadog};
 use anyhow::Result;
 use serde_json::Value;
 #[derive(Clone, Debug)]
 pub enum Target {
-    Linear(String),
+    Shared(String),
     Datadog(String),
     Github(String),
 }
@@ -17,20 +17,20 @@ pub struct Summary {
 impl Target {
     pub fn provider(&self) -> &'static str {
         match self {
-            Self::Linear(_) => "linear",
+            Self::Shared(_) => connection::id(),
             Self::Github(_) => "github",
             Self::Datadog(_) => "datadog",
         }
     }
     pub fn id(&self) -> &str {
         match self {
-            Self::Linear(id) | Self::Datadog(id) => id,
+            Self::Shared(id) | Self::Datadog(id) => id,
             Self::Github(id) => id,
         }
     }
     pub fn valid(&self) -> bool {
         match self {
-            Self::Linear(id) => id == linear::WORKSPACE,
+            Self::Shared(id) => connection::scope().is_ok_and(|scope| *id == scope),
             Self::Github(id) => super::github::owner(id),
             Self::Datadog(id) => datadog::valid(id),
         }

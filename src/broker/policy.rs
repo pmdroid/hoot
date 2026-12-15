@@ -42,21 +42,18 @@ pub(crate) struct Approval {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Approved {
     HostAuthorization {
+        pair_identity: Option<String>,
         resource: serde_json::Value,
     },
     /// Header names the credential may fill, compared case-insensitively.
-    ApiKey {
-        headers: Vec<String>,
-    },
+    ApiKey { headers: Vec<String> },
     Oauth2 {
         authorization_url: String,
         token_url: String,
     },
     /// `exchange` is the full origin plus route template, or absent when the
     /// signed JWT itself is the credential.
-    PrivateKey {
-        exchange: Option<String>,
-    },
+    PrivateKey { exchange: Option<String> },
 }
 
 pub(crate) fn parse(raw: &str) -> Result<Approvals> {
@@ -94,10 +91,23 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
         .context("unapproved credential")?;
     match (&declaration.credential, approved) {
         (
-            Credential::HostAuthorization { resource, .. },
-            Approved::HostAuthorization { resource: allowed },
+            Credential::HostAuthorization {
+                resource,
+                pair_identity,
+                ..
+            },
+            Approved::HostAuthorization {
+                resource: allowed,
+                pair_identity: identity,
+            },
         ) => ensure!(
-            resource.is_object() && resource == allowed,
+            resource.is_object()
+                && resource == allowed
+                && pair_identity == identity
+                && identity.as_ref().is_none_or(|name| declaration
+                    .operations
+                    .get(name)
+                    .is_some_and(|op| op.access == Access::Read)),
             "unapproved resource"
         ),
         (Credential::ApiKey { headers, .. }, Approved::ApiKey { headers: allowed }) => {

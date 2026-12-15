@@ -104,6 +104,7 @@ pub(crate) struct Exchange {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Credential {
     HostAuthorization {
+        pair_identity: Option<String>,
         resource: serde_json::Value,
         fields: Vec<Field>,
     },
