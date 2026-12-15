@@ -25,8 +25,8 @@ use zeroize::Zeroizing;
 
 use crate::{ApiError, App, Config, Source, Workspace, audit, auth, policy, workspace};
 
+pub(crate) mod credentials;
 mod oauth;
-#[cfg(test)]
 mod vault;
 pub fn routes() -> Router<App> {
     Router::new()
@@ -38,6 +38,7 @@ pub fn routes() -> Router<App> {
         .route("/api/channel", post(preview))
         .route("/api/channels", get(channels))
         .route("/api/models", post(models))
+        .route("/api/settings/credentials", post(credentials::save))
         .route("/api/settings/test", post(test))
         .route("/api/settings/save", post(save))
         .route("/api/settings/disconnect", post(disconnect))
@@ -68,6 +69,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
         FROM channel_settings WHERE team_id=$1 AND generation=$2 ORDER BY name,channel")
         .bind(&w.team_id).bind(w.generation).fetch_all(&app.db).await?;
     Ok(Json(json!({
+        "credential_forms":credentials::forms(app).await?,
         "channels":channels,
         "revision": w.revision,
         "active": w.active,

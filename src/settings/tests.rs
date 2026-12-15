@@ -31,10 +31,10 @@ fn config() -> Config {
 #[test]
 fn credentials_are_bound_to_connection_and_key_version() {
     let mut cfg = config();
-    let seal = || Bundle::seal(&cfg, "sentry", 5, "active", "private").unwrap();
+    let seal = || Bundle::seal(&cfg, "sentry", 5, "active", "private-fixture").unwrap();
     let mut b = seal();
     assert_ne!(b.nonce, seal().nonce);
-    assert_eq!(b.open(&cfg, "sentry", "active").unwrap(), "private");
+    assert_eq!(b.open(&cfg, "sentry", "active").unwrap(), "private-fixture");
     assert!(b.open(&cfg, "openrouter", "active").is_err());
     assert!(b.open(&cfg, "sentry", "candidate").is_err());
     cfg.team_id.push('2');
@@ -105,7 +105,7 @@ async fn post_json(
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     let data = serde_json::from_slice::<Value>(&bytes).unwrap();
-    assert!(!data.to_string().contains("private"));
+    assert!(!data.to_string().contains("private-fixture"));
     (status, data)
 }
 
@@ -123,14 +123,14 @@ async fn credential_rotation_and_concurrent_edits(db: PgPool) {
     let app = fixtures::app(db).await;
     let h = auth::admin_headers(&app).await;
     let revision = workspace(&app).await.unwrap().revision;
-    let malformed = json!({"provider":"private-input","revision":revision});
+    let malformed = json!({"provider":"private-fixture-input","revision":revision});
     assert_eq!(
         post_json(&app, &h, "test", malformed).await.0,
         StatusCode::BAD_REQUEST
     );
-    let save = start(&app, &h, revision, "private1").await;
+    let save = start(&app, &h, revision, "private-fixture1").await;
     let mut tampered = save.clone();
-    tampered["key"] = json!("private-override");
+    tampered["key"] = json!("private-fixture-override");
     assert_eq!(
         post_json(&app, &h, "save", tampered).await.0,
         StatusCode::BAD_REQUEST
@@ -152,10 +152,13 @@ async fn credential_rotation_and_concurrent_edits(db: PgPool) {
         post_json(&app, &h, "test", bad).await.0,
         StatusCode::BAD_REQUEST
     );
-    assert_eq!(secret(&app, "openrouter").await.unwrap(), "private1");
+    assert_eq!(
+        secret(&app, "openrouter").await.unwrap(),
+        "private-fixture1"
+    );
 
-    let save = start(&app, &h, revision + 1, "private2").await;
-    let source = json!({"provider":"sentry","revision":revision+1,"org":"northstar","project":"checkout","environment":"production","key":"private3"});
+    let save = start(&app, &h, revision + 1, "private-fixture2").await;
+    let source = json!({"provider":"sentry","revision":revision+1,"org":"northstar","project":"checkout","environment":"production","key":"private-fixture3"});
     let (status, test) = post_json(&app, &h, "test", source).await;
     assert_eq!(status, StatusCode::OK, "{test}");
     let second = json!({"test_id":test["test_id"]});
@@ -172,15 +175,18 @@ async fn credential_rotation_and_concurrent_edits(db: PgPool) {
     assert_eq!(
         secret(&app, "openrouter").await.unwrap(),
         if a == StatusCode::OK {
-            "private2"
+            "private-fixture2"
         } else {
-            "private1"
+            "private-fixture1"
         }
     );
     assert_eq!(secret(&app, "sentry").await.is_ok(), b == StatusCode::OK);
-    let next = start(&app, &h, current.revision, "private4").await;
+    let next = start(&app, &h, current.revision, "private-fixture4").await;
     assert_eq!(post_json(&app, &h, "save", next).await.0, StatusCode::OK);
-    assert_eq!(secret(&app, "openrouter").await.unwrap(), "private4");
+    assert_eq!(
+        secret(&app, "openrouter").await.unwrap(),
+        "private-fixture4"
+    );
 
     let cipher: Vec<u8> = sqlx::query_scalar(
         "SELECT ciphertext FROM connection_credentials WHERE provider='openrouter'",
@@ -188,7 +194,11 @@ async fn credential_rotation_and_concurrent_edits(db: PgPool) {
     .fetch_one(&app.db)
     .await
     .unwrap();
-    assert!(!cipher.windows(7).any(|win| win == b"private"));
+    assert!(
+        !cipher
+            .windows(b"private-fixture".len())
+            .any(|win| win == b"private-fixture")
+    );
     sqlx::query(
         "UPDATE connection_credentials SET revision=revision-1 WHERE provider='openrouter'",
     )
@@ -204,7 +214,7 @@ async fn pause_invalidates_old_tests_and_blocks_stale_activation(db: PgPool) {
     let app = fixtures::app(db).await;
     let h = auth::admin_headers(&app).await;
     let revision = workspace(&app).await.unwrap().revision;
-    let save = start(&app, &h, revision, "private1").await;
+    let save = start(&app, &h, revision, "private-fixture1").await;
     let (status, paused) = post_json(&app, &h, "pause", json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(paused["revision"], revision + 1);
@@ -232,12 +242,12 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     let app = fixtures::app(db).await;
     let h = auth::admin_headers(&app).await;
     let revision = workspace(&app).await.unwrap().revision;
-    let first = start(&app, &h, revision, "private-key").await;
+    let first = start(&app, &h, revision, "private-fixture-key").await;
     let (status, _) = post_json(&app, &h, "save", first).await;
     assert_eq!(status, StatusCode::OK);
 
     let source = json!({"provider":"sentry","revision":revision+1,"org":"northstar",
-        "project":"checkout","environment":"production","key":"private-token"});
+        "project":"checkout","environment":"production","key":"private-fixture-token"});
     let (status, proof) = post_json(&app, &h, "test", source).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = post_json(&app, &h, "save", json!({"test_id":proof["test_id"]})).await;
@@ -259,7 +269,7 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
         *run_secret(&app, "sentry", active.scope_revision)
             .await
             .unwrap(),
-        "private-token"
+        "private-fixture-token"
     );
 
     let model = json!({"provider":"openrouter","revision":active.revision,"model":"other/chat"});
@@ -276,10 +286,10 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
         *run_secret(&app, "openrouter", active.scope_revision)
             .await
             .unwrap(),
-        "private-key"
+        "private-fixture-key"
     );
 
-    let rotated = start(&app, &h, changed.revision, "private-new").await;
+    let rotated = start(&app, &h, changed.revision, "private-fixture-new").await;
     let (status, _) = post_json(&app, &h, "save", rotated).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
@@ -287,7 +297,10 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
             .await
             .is_err()
     );
-    assert_eq!(secret(&app, "openrouter").await.unwrap(), "private-new");
+    assert_eq!(
+        secret(&app, "openrouter").await.unwrap(),
+        "private-fixture-new"
+    );
     assert!(!workspace(&app).await.unwrap().active);
 
     // A valid ciphertext copied from another row cannot be opened here.

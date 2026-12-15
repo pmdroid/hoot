@@ -28,6 +28,7 @@ fn purpose(connection: &str, field: &str, names: &[&str]) -> Result<String> {
     ))?)
 }
 
+#[cfg(test)]
 pub(super) async fn load(app: &App, plugin: &str, connection: &str) -> Result<Option<Record>> {
     read(app, &app.db, plugin, connection).await
 }
