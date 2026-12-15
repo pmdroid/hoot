@@ -6,6 +6,8 @@
 4. For a failed attempt, call `github_list_workflow_jobs` to list its jobs and name the failed job and its first failed step. Call `github_get_workflow_job` for up to 40 step details when the job summary is not enough. Never download job logs or claim a cause that the steps do not show.
 5. Inspect `sha`, `counts`, `partial` and `coverage` on every result. Continue with `page` on `more_pages`, and narrow the interval on `search_cap` or `request_budget`. Lead with the verified answer. Then state the scope (repository, branch or all branches), the time field (`created`) and interval, and every gap.
 
+For checks outside GitHub Actions, call `github_list_commits` for the window newest first and scan each commit with `github_list_checks` and `github_list_commit_statuses`. Stop when the call budget is nearly spent and report “scanned N of M commits”. A check can finish inside the window on an older commit, so compare `completed` and `updated` with the window. The commit list is today's history of the pinned tip; commits removed by a force push are not visible, so say so. `github_list_checks` separates `github-actions` from other apps with `app`. Count a GitHub Actions job once by ID: a check run whose `app` is `github-actions` has the same ID as the workflow job. A status context and a check run with the same name stay separate rows; never merge them by name. If the statuses call fails, checks and workflow reads keep working, so report that commit statuses were not checked.
+
 Never claim:
 
 * A failed tool or a `partial: true` result is never “no failures”. Name the failed operation or coverage reason as a gap.

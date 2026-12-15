@@ -11,6 +11,7 @@ use std::sync::Mutex;
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const FAILED: &str = "2222222222222222222222222222222222222222";
 const RECOVERED: &str = "3333333333333333333333333333333333333333";
+const EARLY: &str = "4444444444444444444444444444444444444444";
 const REPO: &str = "monorepo";
 type Requests = Arc<Mutex<Vec<Uri>>>;
 
@@ -22,6 +23,7 @@ enum Case {
     Busy,
     Clean,
     Empty,
+    ThirdParty,
 }
 
 fn run_row(id: u64, sha: &str, attempt: u64, conclusion: &str, at: &str, number: u64) -> Value {
@@ -41,6 +43,19 @@ fn run_row(id: u64, sha: &str, attempt: u64, conclusion: &str, at: &str, number:
         "run_started_at": at,
         "updated_at": at,
         "html_url": format!("https://github.com/acme/monorepo/actions/runs/{id}")
+    })
+}
+
+fn commit_row(sha: &str, day: NaiveDate, author: &str, committer: &str) -> Value {
+    json!({
+        "sha": sha,
+        "parents": [{"sha": HEAD}],
+        "commit": {
+            "message": format!("Change {sha}\n"),
+            "author": {"date": format!("{day}T{author}:00Z")},
+            "committer": {"date": format!("{day}T{committer}:00Z")}
+        },
+        "author": {"login": "octo"}
     })
 }
 
@@ -140,6 +155,60 @@ fn recorded(case: Case, uri: &Uri, day: NaiveDate) -> (StatusCode, Value) {
             json!({"repositories":[{"name":REPO,"owner":{"login":"acme"},"default_branch":"main"}]}),
         ),
         "/repos/acme/monorepo/commits/main/check-runs" => check(),
+        path if matches!(case, Case::ThirdParty)
+            && path == format!("/repos/acme/monorepo/commits/{EARLY}/check-runs") =>
+        {
+            get(
+                path,
+                json!({
+                    "total_count": 2,
+                    "check_runs": [
+                        {
+                            "id": 7001u64,
+                            "head_sha": EARLY,
+                            "name": "build",
+                            "app": {"slug": "github-actions"},
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "started_at": format!("{day}T08:00:00Z"),
+                            "completed_at": format!("{day}T08:05:00Z"),
+                            "output": {"text": "hidden"}
+                        },
+                        {
+                            "id": 8001u64,
+                            "head_sha": EARLY,
+                            "name": "external-ci",
+                            "app": {"slug": "third-party"},
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "started_at": format!("{day}T08:00:00Z"),
+                            "completed_at": format!("{day}T08:03:00Z"),
+                            "output": {"text": "hidden"}
+                        }
+                    ]
+                }),
+            )
+        }
+        "/repos/acme/monorepo/commits" => match case {
+            Case::ThirdParty => {
+                let sha = params.get("sha").map(String::as_str).unwrap_or_default();
+                if sha == "main" && params.get("per_page").map(String::as_str) == Some("1") {
+                    get(uri.path(), json!([commit_row(HEAD, day, "10:50", "10:50")]))
+                } else {
+                    get(
+                        uri.path(),
+                        json!([
+                            commit_row(HEAD, day, "10:50", "10:50"),
+                            commit_row(EARLY, day, "07:55", "08:00")
+                        ]),
+                    )
+                }
+            }
+            _ => (
+                StatusCode::NOT_FOUND,
+                json!({"message":"unrecorded synthetic path"}),
+            ),
+        },
         "/repos/acme/monorepo/actions/runs" => match case {
             Case::ChecksOnly => forbidden(),
             Case::DeniedPage => {
@@ -182,6 +251,13 @@ fn recorded(case: Case, uri: &Uri, day: NaiveDate) -> (StatusCode, Value) {
                     )
                 }
             }
+            Case::ThirdParty => get(
+                uri.path(),
+                json!({
+                    "total_count": 1,
+                    "workflow_runs": [run_row(5100, EARLY, 1, "failure", &format!("{day}T08:00:00Z"), 300)]
+                }),
+            ),
         },
         "/repos/acme/monorepo/actions/runs/5001/attempts/1" => get(
             uri.path(),
@@ -231,6 +307,30 @@ fn recorded(case: Case, uri: &Uri, day: NaiveDate) -> (StatusCode, Value) {
                 ]
             }),
         ),
+        "/repos/acme/monorepo/actions/runs/5100/attempts/1/jobs" => get(
+            uri.path(),
+            json!({
+                "total_count": 1,
+                "jobs": [{
+                    "id": 7001u64,
+                    "run_id": 5100u64,
+                    "run_attempt": 1,
+                    "head_sha": EARLY,
+                    "name": "build",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "started_at": format!("{day}T08:00:00Z"),
+                    "completed_at": format!("{day}T08:05:00Z"),
+                    "html_url": "https://github.com/acme/monorepo/actions/runs/5100/job/7001",
+                    "steps": [{"number":2,"name":"Compile","status":"completed","conclusion":"failure"}]
+                }]
+            }),
+        ),
+        path if path.ends_with("/statuses")
+            && path.starts_with("/repos/acme/monorepo/commits/") =>
+        {
+            forbidden()
+        }
         path if path == format!("/repos/acme/monorepo/commits/{FAILED}") => get(
             path,
             json!({
@@ -664,5 +764,55 @@ async fn ci_history_forced_final_answer_keeps_earlier_coverage(db: PgPool) -> Re
         assert!(prompt.contains(token), "final synthesis missing {token}");
     }
     assert!(posted(&p).contains("Final synthesis used the earlier coverage."));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn ci_history_reconciles_third_party_checks_and_actions_jobs_when_statuses_fail(
+    db: PgPool,
+) -> Result<()> {
+    let (day, start, end) = window();
+    let (p, _log) = fixture(db, Case::ThirdParty, day).await?;
+    p.providers.choices.lock().unwrap().extend([
+        guide(),
+        batch(&[("github_list_workflow_runs", run_args(&start, &end, "main"))]),
+        batch(&[(
+            "github_list_workflow_jobs",
+            json!({"repo":REPO,"run_id":"5100","attempt":1}),
+        )]),
+        batch(&[(
+            "github_list_commits",
+            json!({"repo":REPO,"git_ref":"main","since":start,"until":end}),
+        )]),
+        batch(&[("github_list_checks", json!({"repo":REPO,"git_ref":EARLY}))]),
+        batch(&[("github_list_commit_statuses", json!({"repo":REPO,"sha":EARLY}))]),
+        smart_reply(&format!(
+            "Earlier commit {EARLY} failed: third-party check external-ci failed, and the build job 7001 failed once (its Actions check run shares ID 7001 and is counted once). Commit statuses were not checked."
+        )),
+    ]);
+    p.ask(
+        1,
+        "U2",
+        "Any CI failures on main in monorepo over the last 24 hours?",
+    )
+    .await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    let data = evidence(prompts.last().unwrap());
+    for token in [
+        EARLY,
+        "external-ci",
+        "third-party",
+        "7001",
+        "\"operation_failed\":true",
+        "\"conclusion\":\"failure\"",
+    ] {
+        assert!(data.contains(token), "missing evidence {token}: {data}");
+    }
+    let reply = posted(&p);
+    assert!(reply.contains("external-ci") && reply.contains("7001"));
+    assert_eq!(reply.matches("build").count(), 1);
+    assert!(reply.contains("counted once"));
+    assert!(reply.contains("Commit statuses were not checked"));
     Ok(())
 }

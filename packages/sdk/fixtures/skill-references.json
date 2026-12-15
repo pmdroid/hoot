@@ -66,7 +66,9 @@
         "github_get_workflow_run",
         "github_get_workflow_run_attempt",
         "github_list_workflow_jobs",
-        "github_get_workflow_job"
+        "github_get_workflow_job",
+        "github_list_commits",
+        "github_list_commit_statuses"
       ]
     },
     {

@@ -14,6 +14,8 @@ const WORKFLOWS = 30,
   RUNS_PAGE = 50;
 const COMMITS = 30;
 const COMMIT_PULLS = 10;
+const STATUS_PAGE = 100;
+const STATUS_CONTEXTS = 30;
 const same = (a: unknown, b: string) =>
   typeof a === "string" && a.toLowerCase() === b.toLowerCase();
 const EXCERPT_LINES = 120;
@@ -329,6 +331,68 @@ export const projections = defineRestPlugin("github", {
           reason,
         }),
         pull_requests: rowsOut.slice(0, COMMIT_PULLS),
+      };
+    },
+  },
+  statuses: {
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 5) throw new Error("Invalid page");
+      if (typeof args.sha !== "string" || !/^[0-9a-f]{7,40}$/.test(args.sha))
+        throw new Error("Invalid commit SHA");
+      const all = rows(data, "statuses");
+      const groups = new Map<string, any[]>();
+      for (const row of all) {
+        const context = text(row?.context, 200);
+        if (context === null) throw new Error("Missing status context");
+        const list = groups.get(context) ?? [];
+        list.push(row);
+        groups.set(context, list);
+      }
+      const time = (row: any) => {
+        const ms = Date.parse(text(row?.updated_at) ?? text(row?.created_at) ?? "");
+        return Number.isFinite(ms) ? ms : -Infinity;
+      };
+      const counts = { success: 0, failure: 0, error: 0, pending: 0 };
+      const contexts = [];
+      for (const [context, list] of groups) {
+        list.sort((a, b) => time(b) - time(a));
+        const newest = list[0];
+        const state = text(newest?.state, 40);
+        if (state === null) throw new Error("Missing status state");
+        if (state === "success" || state === "failure" || state === "error" || state === "pending")
+          counts[state]++;
+        const earlier: string[] = [];
+        for (const row of list.slice(1)) {
+          const older = text(row?.state, 40);
+          if (older !== null && older !== state && !earlier.includes(older) && earlier.length < 3)
+            earlier.push(older);
+        }
+        const oldest = list[list.length - 1];
+        contexts.push({
+          context,
+          state,
+          updated: text(newest?.updated_at ?? newest?.created_at),
+          created: text(oldest?.created_at ?? oldest?.updated_at),
+          earlier_states: earlier,
+        });
+      }
+      const reason: CoverageReason | null =
+        all.length >= STATUS_PAGE
+          ? "more_pages"
+          : contexts.length > STATUS_CONTEXTS
+            ? "row_cap"
+            : null;
+      const scope = clip(
+        `commit statuses for ${args.sha} in ${clip(args.repo, 80) || "repo"}${page > 1 ? `, page ${page}` : ""}`,
+        300,
+      );
+      return {
+        sha: args.sha,
+        page,
+        ...coverage({ scope, pages: 1, seen: all.length, total: null, reason }),
+        counts,
+        contexts: contexts.slice(0, STATUS_CONTEXTS),
       };
     },
   },

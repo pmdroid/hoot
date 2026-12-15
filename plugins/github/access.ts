@@ -34,6 +34,7 @@ export default defineAccess({
       attempt: { permissions: { actions: "read" } },
       jobs: { permissions: { actions: "read" } },
       job: { permissions: { actions: "read" } },
+      statuses: { permissions: { statuses: "read" } },
     },
     omit: ["patch", "url", "_links", "*_url"],
     patterns: {
@@ -74,6 +75,7 @@ export default defineAccess({
         "job",
         "commits",
         "commit_pulls",
+        "statuses",
       ].map((op) => [
         op,
         "https://github.com/{owner}/{repo}" +
@@ -120,5 +122,6 @@ export default defineAccess({
     job: get(repo + "/actions/jobs/{job_id}"),
     commits: get(repo + "/commits", "sha", "since", "until", "path", "per_page", "page"),
     commit_pulls: get(repo + "/commits/{sha}/pulls"),
+    statuses: get(repo + "/commits/{sha}/statuses", "per_page", "page"),
   },
 });

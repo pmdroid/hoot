@@ -38,7 +38,8 @@
         "jobs": "read",
         "job": "read",
         "commits": "read",
-        "commit_pulls": "read"
+        "commit_pulls": "read",
+        "statuses": "read"
       },
       "connection": {
         "resource": "owner",
@@ -90,6 +91,11 @@
             "permissions": {
               "actions": "read"
             }
+          },
+          "statuses": {
+            "permissions": {
+              "statuses": "read"
+            }
           }
         },
         "omit": [
@@ -137,7 +143,8 @@
           "jobs": "https://github.com/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt}",
           "job": "https://github.com/{owner}/{repo}/actions/runs",
           "commits": "https://github.com/{owner}/{repo}",
-          "commit_pulls": "https://github.com/{owner}/{repo}/commit/{sha}"
+          "commit_pulls": "https://github.com/{owner}/{repo}/commit/{sha}",
+          "statuses": "https://github.com/{owner}/{repo}"
         }
       }
     },
