@@ -4,6 +4,7 @@ mod apps;
 mod extra;
 mod gap;
 mod memory;
+pub(crate) mod pause;
 pub(crate) use gap::Gap;
 pub(crate) mod plugin;
 mod trace;
@@ -18,6 +19,11 @@ use std::sync::Mutex;
 pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
+    pending: Option<rig::AgentRun>,
+    pub checkpoint: Option<String>,
+    reads: crate::broker::mcp::reads::Reads,
+    allowed: Vec<crate::tools::Invocation>,
+    completed: Vec<crate::tools::Invocation>,
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     pub setup: bool,
@@ -135,7 +141,7 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Effect {
     BoundedLocal(usize),
     Local,
@@ -261,8 +267,12 @@ where
     let probe = Arc::new(Recent::new(lookup, notes.clone(), failure.clone()));
     let mut question = input.question.to_owned();
 
+    let continuing = pause::take();
+    let resuming = continuing.is_some();
+    let declined = continuing.as_ref().is_some_and(|s| s.declined);
     let command = scope
         .as_ref()
+        .filter(|_| !resuming)
         .and_then(|s| s.0.tools.command(&s.1.text, s.1.pinned_grants()))
         .transpose()?;
     let resumed = crate::worker::resume::take_evidence();
@@ -358,11 +368,42 @@ where
     }
     let check = {
         let offer = offer.clone();
-        Arc::new(move |name: &str, raw: &str| offer.validate(name, raw))
+        let notes = notes.clone();
+        let host = scope.clone();
+        Arc::new(move |name: &str, raw: &str| {
+            let effect = offer.validate(name, raw)?;
+            if resuming
+                && (extra::host_owned(name)
+                    || (effect == Effect::Draft
+                        && (declined || offer.dispatcher(name, raw).is_none())))
+            {
+                return None;
+            }
+            if effect == Effect::Draft
+                && let Some(host) = host.as_ref()
+                && let Some(call) = offer.dispatcher(name, raw)
+            {
+                let mut state = notes.lock().unwrap();
+                if state.reads.classified(&host.0, &call) {
+                    state.allowed.push(call);
+                    return Some(Effect::Read);
+                }
+            }
+            Some(effect)
+        })
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
     budget.recall = recall_scope;
     budget.history = input.history.cloned();
+    let saved = match continuing {
+        Some(saved) => Some(
+            saved
+                .restore(&mut budget, &notes, &offer)
+                .ok_or(Failure::Model)?,
+        ),
+        None => None,
+    };
+    let owner = scope.clone();
     let budget = Arc::new(budget);
     let complete = Arc::new(complete);
     let send = complete.clone();
@@ -390,23 +431,28 @@ where
         }
     }
     let agent = builder.build();
-    let prompt = agent
-        .prompt(question.clone())
-        .add_hook(trace::Trace {
-            stats: stats.clone(),
-            failure: failure.clone(),
-            started: Default::default(),
-        })
-        .add_hook(StopOnToolFailure(budget.clone()))
-        .max_turns(if tools { input.limits.attempts } else { 1 })
-        .tool_concurrency(1)
-        .max_invalid_tool_call_retries(0)
-        .max_consecutive_malformed_tool_calls(0)
-        .record_content_telemetry(false);
+    let prompt = match saved {
+        Some(run) => agent.resume(run),
+        None => agent.prompt(question.clone()),
+    }
+    .add_hook(pause::Pause::new(notes.clone(), input.limits.attempts))
+    .add_hook(trace::Trace {
+        stats: stats.clone(),
+        failure: failure.clone(),
+        started: Default::default(),
+    })
+    .add_hook(StopOnToolFailure(budget.clone()))
+    .max_turns(if tools { input.limits.attempts } else { 1 })
+    .tool_concurrency(1)
+    .max_invalid_tool_call_retries(0)
+    .max_consecutive_malformed_tool_calls(0)
+    .record_content_telemetry(false);
     // Drop the entire Rig future at the cutoff, including any slow tool.
     // Synthesis uses the same authorized callback and cannot dispatch tools.
     let response = tokio::time::timeout_at(budget.cutoff(), async { prompt.await }).await;
+    let paused = notes.lock().unwrap().pending.is_some();
     let text = match response {
+        _ if paused && failure.get().is_none() => String::new(),
         Ok(Ok(response)) if failure.get().is_none() => response.output(),
         result => {
             if result.is_err() {
@@ -431,6 +477,20 @@ where
         }
     };
     let mut collected = std::mem::take(&mut *notes.lock().unwrap());
+    if let Some(host) = owner
+        && paused
+    {
+        collected.checkpoint =
+            pause::seal(&host.0, &host.1, &input, &mut collected, &budget, &offer);
+        tracing::info!(
+            event = "agent.pause",
+            outcome = if collected.checkpoint.is_some() {
+                "saved"
+            } else {
+                "unavailable"
+            }
+        );
+    }
     collected.gap = if collected.render_failed {
         Some(Gap::Renderer)
     } else if collected.clarification.is_some() {

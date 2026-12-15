@@ -174,3 +174,19 @@ Eligible channel members can ask “What did we decide?”, “Summarize the pro
 Active projects accept eligible replies after 30 minutes. Mention Hoot if Slack does not deliver untagged replies through `message.channels`. Smart still chooses when to answer. Other threads keep the channel setting, which defaults to Mentions. “Pause the project” returns to channel rules. Mention Hoot to resume the project. “Quiet” mutes unmentioned replies separately, until you mention Hoot and say “resume”.
 
 “End the project” stops project participation and keeps the record until expiry. “Forget the project” deletes Hoot’s project and thread history, including pending work. Slack keeps its messages. The Projects dashboard also offers End and Forget. Notes remain separate and read-only.
+
+## Channel write approvals
+
+Each requester approves or cancels a plugin change privately within ten minutes. A dashboard admin who requested the action can also choose **Always allow in this channel**. This saves a channel rule for the previewed tool, including the remote and nested tool names for MCP where present. The rule covers other arguments and every participant in the channel.
+
+In an active channel's settings, open **Review write approvals**. Select individual tools or **Allow all current write tools without approval**, then save. Selecting a whole MCP dispatcher covers every remote operation it can reach. This includes requests Hoot engages with in Smart mode. Review the channel membership and grants first. Clear selections and save to restore prompts for future requests. A narrower rule has no effect while its parent dispatcher is selected.
+
+Exceptions apply only to existing plugin write grants. Channel access changes and installed plugin revision changes require a fresh review. Hoot still checks authorization, ownership of each private approval and the action target. Watches and Hoot's own administrative controls retain their separate checks.
+
+Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The follow-up stays private. If the checkpoint exceeds 2 MiB, the model changes, or the remaining budget runs out, the action receipt can still appear without a model follow-up.
+
+## Saving a note
+
+Ask Hoot to remember a short note, for example “Remember that I use Gmail for email”. Hoot previews the note privately. Choose **Save** within ten minutes. Hoot confirms only after the encrypted Markdown file and operation receipt have been committed. If the model misses a clear request to remember something, Hoot can still offer the preview.
+
+The note appears in **Memory**. Only the requester can recall it in other threads in that channel, subject to the original access checks and the 30-day Notes lifetime. A note can help Hoot choose an available tool. It cannot authorize an action, connect an account or override a newer request. Other members still share automatically learned engineering notes.

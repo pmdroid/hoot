@@ -196,7 +196,7 @@ pub(super) struct Run {
     cache: Mutex<Cache>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Cache {
     active: HashSet<String>,
     calls: usize,
@@ -278,6 +278,19 @@ struct Lookup {
 }
 
 impl Offer {
+    pub(crate) fn discovery_state(&self) -> Option<Value> {
+        serde_json::to_value(&*self.skills.cache.lock().ok()?).ok()
+    }
+
+    pub(crate) fn restore_discovery(&self, state: Value) -> Option<()> {
+        let mut cache: Cache = serde_json::from_value(state).ok()?;
+        // Schemas and grants come from the new offer. Only restore the
+        // intersection with the old run's discovered names and usage.
+        cache.active.retain(|name| self.get(name).is_some());
+        *self.skills.cache.lock().ok()? = cache;
+        Some(())
+    }
+
     // Rig registers the dispatcher once. Only the active subset crosses
     // the transport, before context accounting and reply validation.
     pub(crate) fn filter_schemas(&self, body: &mut Value) {

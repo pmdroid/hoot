@@ -21,7 +21,7 @@ Send `values` and `private` with a test to include the selected site and additio
 
 `POST /api/apps/setup/{plugin}/connect` takes `revision`, `schema_revision`, `auth`, `values` and optional credential `fields`. Omit fields to use an existing client. Encode PEM bytes as base64. Navigate to the same-origin `location` returned by the host. It checks the session and pending authorization before redirecting to the provider. The registered callback URLs remain unchanged. Disconnect removes the shared grant or installation binding. Client configuration can be deleted separately.
 
-For installed public OAuth plugins with a reviewed `auth.oauth.registration`, echo the displayed `callback` in Connect. Hoot compares it to its own callback and never uses the submitted URL as a destination. Omit `fields` to keep a saved client or register one. To supply a verified manual client, confirm replacement first and send `reviewed_client: true` and `fields: { client_id }`. The response contains only the local login location. Automatic registration never grants channel access. See [Arcade setup](BUNDLES.md) for recovery after an uncertain response.
+For installed public OAuth plugins with a reviewed `auth.oauth.registration`, echo the displayed `callback` in Connect. Hoot compares it to its own callback and never uses the submitted URL as a destination. Omit `fields` to keep a saved client or register one. To supply a verified manual client, confirm replacement first and send `reviewed_client: true` and `fields: { client_id }`. The response contains only the local login location. Automatic registration never grants channel access. See [MCP gateway setup](BUNDLES.md#connect-an-mcp-gateway) for recovery after an uncertain response.
 
 
 ## Reading settings

@@ -14,9 +14,11 @@ pub struct Policy {
     context: usize,
     tokens: usize,
     micros: usize,
+    per_request: usize,
+    profiles: [[usize; 4]; 3],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Limits {
     pub calls: usize,
     pub reads: usize,
@@ -26,6 +28,7 @@ pub(crate) struct Limits {
     pub context: usize,
     pub tokens: usize,
     pub micros: u64,
+    pub per_request: u64,
     pub attempts: usize,
     pub final_tokens: u64,
     pub model_output: u64,
@@ -38,6 +41,10 @@ impl Default for Policy {
 }
 
 impl Policy {
+    pub(crate) fn longest(&self) -> Duration {
+        Duration::from_secs(self.seconds as u64)
+    }
+
     pub(crate) fn accepts(self, text: &str) -> bool {
         text.len() <= self.message_bytes
     }
@@ -58,7 +65,28 @@ impl Policy {
             Ok(n)
         };
         let calls = setting("HOOT_MAX_TOOL_CALLS", 50, 1, 50)?;
+        let profile = |name: &str, defaults: [usize; 4]| -> Result<[usize; 4]> {
+            let Some(raw) = get(name) else {
+                return Ok(defaults);
+            };
+            let fields = raw
+                .split(',')
+                .map(|v| v.trim().parse::<usize>())
+                .collect::<Result<Vec<_>, _>>()
+                .with_context(|| format!("Invalid {name}"))?;
+            ensure!(
+                matches!(&fields[..], [1..=50, 20..=480, 8192..=524288, 1800..=16000]),
+                "Invalid {name}"
+            );
+            Ok(fields.try_into().unwrap())
+        };
         let policy = Self {
+            profiles: [
+                profile("HOOT_EFFORT_QUICK", [10, 60, 65536, 1800])?,
+                profile("HOOT_EFFORT_INVESTIGATION", [25, 180, 262144, 1800])?,
+                profile("HOOT_EFFORT_DEEP", [50, 480, 524288, 5000])?,
+            ],
+            per_request: setting("HOOT_REQUEST_MICRO_USD", 720000, 720000, 3600000)?,
             message_bytes: setting("HOOT_SLACK_MESSAGE_BYTES", 6000, 1, 40000)?,
             calls,
             reads: setting("HOOT_MAX_PROVIDER_READS", calls, 1, calls)?,
@@ -73,44 +101,19 @@ impl Policy {
             policy.tokens >= 2 * policy.context.min(65536 + 1800).min(policy.bytes + 2056),
             "HOOT_RUN_TOKENS must cover exploration and synthesis"
         );
+        ensure!(
+            policy.micros >= policy.per_request * 2,
+            "HOOT_RUN_MICRO_USD must cover two requests"
+        );
         Ok(policy)
     }
 
-    pub(crate) fn resolve(self, text: &str) -> Limits {
-        let lower = text.to_ascii_lowercase();
-        let has = |markers: &[&str]| markers.iter().any(|m| lower.contains(m));
-        let sources = crate::plugins::BUNDLES
-            .iter()
-            .filter(|(id, _)| lower.contains(*id))
-            .count();
-        let (calls, seconds, bytes, final_tokens) = if has(&[
-            "deep dive",
-            "deep-dive",
-            "deeply investigate",
-            "comprehensive investigation",
-            "exhaustive",
-        ]) || sources >= 3
-        {
-            (50, 480, 512 * 1024, 5000)
-        } else if sources >= 2
-            || has(&[
-                "investigat",
-                "root cause",
-                "incident",
-                "correlate",
-                "compare",
-                "diagnose",
-                "outage",
-                "analyz",
-                "analyse",
-                "why did",
-                "trace the",
-            ])
-        {
-            (25, 180, 256 * 1024, 1800)
-        } else {
-            (10, 60, 64 * 1024, 1800)
-        };
+    pub(crate) fn resolve(self, profile: &str) -> Limits {
+        let [calls, seconds, bytes, final_tokens] = self.profiles[match profile {
+            "investigation" => 1,
+            "deep dive" => 2,
+            _ => 0,
+        }];
         let calls = self.calls.min(calls);
         Limits {
             calls,
@@ -122,7 +125,8 @@ impl Policy {
             tokens: self.tokens,
             micros: self.micros as u64,
             attempts: calls + 1,
-            final_tokens,
+            final_tokens: final_tokens as u64,
+            per_request: self.per_request as u64,
             model_output: u64::MAX,
         }
     }
@@ -146,9 +150,20 @@ mod tests {
     }
     #[test]
     fn intent_and_startup_validation() {
+        let raised = Policy::load(|k| match k {
+            "HOOT_EFFORT_QUICK" => Some("25,180,262144,8000".into()),
+            "HOOT_REQUEST_MICRO_USD" => Some("1500000".into()),
+            _ => None,
+        })
+        .unwrap()
+        .resolve("quick");
+        assert_eq!(
+            (raised.calls, raised.final_tokens, raised.per_request),
+            (25, 8000, 1500000)
+        );
         for (text, calls, seconds) in [
             ("hello", 10, 60),
-            ("compare Sentry and GitHub", 25, 180),
+            ("investigation", 25, 180),
             ("deep dive", 50, 480),
         ] {
             let l = Policy::default().resolve(text);
@@ -159,6 +174,8 @@ mod tests {
         }
         for (key, value) in [
             ("HOOT_MAX_TOOL_CALLS", "51"),
+            ("HOOT_EFFORT_DEEP", "1,2"),
+            ("HOOT_EFFORT_QUICK", "51,30,65536,2000"),
             ("HOOT_SLACK_MESSAGE_BYTES", "40001"),
             ("HOOT_RUN_DEADLINE_SECS", "0"),
             ("HOOT_RUN_TOKENS", "8192"),

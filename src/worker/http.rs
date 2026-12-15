@@ -145,6 +145,7 @@ pub(super) async fn run(
     live: &Workspace,
     call: &Invocation,
     commit: Option<(&Value, uuid::Uuid)>,
+    reads: Option<&broker::mcp::reads::Reads>,
 ) -> Result<Summary, Failure> {
     let grant = app.tools.verify_http(call, live, None)?;
     if app.tools.workflow(call).is_some() {
@@ -330,7 +331,17 @@ pub(super) async fn run(
     if plan.access() != access || !plan.covers(&grant.resource) {
         return Err(Failure::Revoked);
     }
-    let approval = if call.writes {
+    let direct = call.writes && reads.is_some();
+    let approval = if direct {
+        if commit.is_some() || !reads.is_some_and(|r| r.matches(app, call, &plan)) {
+            return Err(Failure::Revoked);
+        }
+        // Preserve the existing digest, write grants and one-shot receipt.
+        Some(Confirmation::approved(
+            uuid::Uuid::new_v4().to_string(),
+            plan.digest(),
+        ))
+    } else if call.writes {
         let preview = plan.preview();
         let summary = format!(
             "{} {} {}",
@@ -341,7 +352,23 @@ pub(super) async fn run(
         if summary.len() > 1500 {
             return Err(failed);
         }
-        let target = json!({"summary":summary, "digest":plan.digest(), "grant": grant});
+        let mut target = json!({"summary":summary, "digest":plan.digest(), "grant": grant});
+        if plan.mcp_origin().is_some() {
+            let params = &preview["body"]["params"];
+            let name = params["name"]
+                .as_str()
+                .filter(|n| broker::mcp::tool_name(n))
+                .ok_or(failed)?;
+            target["remote"] = json!(name);
+            if let Some(inner) = params["arguments"].get("tool_name") {
+                target["inner"] = json!(
+                    inner
+                        .as_str()
+                        .filter(|n| broker::mcp::tool_name(n))
+                        .ok_or(failed)?
+                );
+            }
+        }
         let Some((confirmed, receipt)) = commit else {
             return Ok(Summary {
                 data: target,
@@ -362,7 +389,15 @@ pub(super) async fn run(
     let digest = plan.digest().to_owned();
     let origin = plan.mcp_origin();
     super::resume::attach(&mut plan, call, job).map_err(|_| Failure::Revoked)?;
-    let data = match broker.execute(plan, &principal, approval.as_ref()).await {
+    let data = match broker
+        .execute_observed(
+            plan,
+            &principal,
+            approval.as_ref(),
+            reads.map(|r| (r, &app.config.mcp_reads)),
+        )
+        .await
+    {
         Ok(data) => data,
         Err(e) => {
             let Some(login) = e.downcast_ref::<broker::mcp::Login>() else {
@@ -407,5 +442,17 @@ pub(super) async fn run(
     };
     let live = super::plugin_scope(app, job, call).await?;
     app.tools.verify_http(call, &live, Some(&data))?;
+    let data = if direct {
+        let is_error = data["isError"] == true || data["is_error"] == true;
+        tracing::info!(
+            event = "tool.read_only",
+            outcome = "executed",
+            reason = if is_error { "provider_failed" } else { "ok" },
+            chars = data.to_string().len()
+        );
+        json!({"status":"executed","tool":call.args["name"],"note":"This read already ran. Use this result now. Do not request approval or repeat it.","result":data})
+    } else {
+        data
+    };
     Ok(Summary { data, link })
 }

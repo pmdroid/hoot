@@ -365,8 +365,19 @@ pub(crate) fn proposal_update(
 }
 
 // Buttons come only from persisted proposals. Model output cannot create controls.
+pub(crate) fn append_result(body: &mut Value, text: &str, job: &Job) {
+    let blocks = body["blocks"].as_array_mut().unwrap();
+    for part in markdown::sections(text, None).into_iter().take(44) {
+        blocks.push(json!({"type":"section","text":{"type":"mrkdwn","text":part,"verbatim":true}}));
+    }
+    if let Some(p) = &job.proposal {
+        add_controls(body, job.id, p);
+    }
+}
+
 fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
     let label = match &proposal["action"] {
+        a if a.get("SaveNote").is_some() => "Save",
         a if a.get("Create").is_some() => "Create issue",
         a if a.get("Comment").is_some() => "Post comment",
         a if a.get("Status").is_some() => "Update status",
@@ -381,6 +392,10 @@ fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
             {"type":"button","action_id":"hoot_cancel","value":id,"text":{"type":"plain_text","text":"Cancel"}}
         ]
     }));
+    if let Some(tool) = proposal["always"]["tool"].as_str() {
+        let actions = body["blocks"].as_array_mut().unwrap().last_mut().unwrap();
+        actions["elements"].as_array_mut().unwrap().push(json!({"type":"button","action_id":"hoot_always","value":id,"text":{"type":"plain_text","text":"Always allow in this channel"},"confirm":{"title":{"type":"plain_text","text":"Allow channel writes?"},"text":{"type":"plain_text","text":format!("Approve this action and let everyone in this channel run {tool} with any arguments without confirmation.")},"confirm":{"type":"plain_text","text":"Always allow"},"deny":{"type":"plain_text","text":"Back"}}}));
+    }
 }
 
 /// One threaded message: requester mention and caption, the private PNG as an
@@ -926,7 +941,18 @@ impl Slack for Client {
         let mut notice = body.clone();
         notice.as_object_mut().unwrap().remove("ts");
         match request(self.api_post("chat.postEphemeral").json(&notice)).await {
-            Ok((status, data)) if status.is_success() && data["ok"] == true => Applied(ts.into()),
+            Ok((status, data)) if status.is_success() && data["ok"] == true => {
+                if body["blocks"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|b| b["type"] == "actions"))
+                {
+                    return match data["message_ts"].as_str().filter(|s| timestamp(s)) {
+                        Some(new_ts) => Applied(new_ts.into()),
+                        None => Uncertain,
+                    };
+                }
+                Applied(ts.into())
+            }
             Ok((status, _)) if status == StatusCode::TOO_MANY_REQUESTS => RetryAfter(5),
             _ => Rejected("private_delivery_failed"),
         }

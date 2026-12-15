@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::{ApiError, App, Config, Source, Workspace, audit, auth, policy, workspace};
 
+pub(crate) mod approvals;
 mod apps;
 pub(crate) mod credentials;
 pub(crate) mod grants;
@@ -61,6 +62,7 @@ pub fn routes() -> Router<App> {
         .route("/api/settings", get(settings))
         .route("/api/apps", get(apps::list))
         .route("/api/channel", post(preview))
+        .route("/api/channel/actions", post(approvals::configure))
         .route("/api/channels", get(channels))
         .route("/api/models", post(models))
         .route("/api/settings/credentials", post(credentials::save))

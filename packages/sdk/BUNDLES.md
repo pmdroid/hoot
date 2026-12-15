@@ -153,21 +153,23 @@ This SDK supports **MCP 2026-07-28 only**. Use `http.mcp("read", origin, route)`
 
 Hoot handles URL mode `elicitation/create` requests inside `input_required` and gateway errors with code `-32042` before the plugin receives a reply. Only HTTPS links on the reviewed API origins or OAuth authorization origin are allowed. Hoot shows up to four links privately to the Slack requester or in **Test connection**. Check the destination and remember that the connection is shared. In Slack, use **I’ve signed in** after login or configure [automatic completion checks](../../docs/installation.md#resume-slack-requests-after-mcp-login-0038). The host alone attaches the original opaque `requestState` and keyed `inputResponses` to an unchanged request. Plugins must never supply these fields. Writes require a valid original approval and gateway state. Hoot supports one continuation per request. Legacy errors, writes without state and dashboard tests require a fresh request or retest. Hoot never opens login URLs or collects form data.
 
-### Connect Arcade
+### Connect an MCP gateway
 
-1. In the generated `access.ts`, set the API origin to `https://api.arcade.dev`. Keep `/mcp/{gateway}` and set the OAuth URLs to `https://cloud.arcade.dev/oauth2/authorize` and `https://cloud.arcade.dev/oauth2/token`. Keep `mcp` and `offline_access` in the base scopes so reads can refresh. Arcade publishes its [authorization metadata](https://cloud.arcade.dev/.well-known/oauth-authorization-server/oauth2) and [gateway resource metadata](https://api.arcade.dev/.well-known/oauth-protected-resource/mcp/arcade).
-2. Add `https://cloud.arcade.dev` alongside the API origin in `origins`. In the shared `oauth` options use `publicClient: true as const`, `pkce: true as const` and the following reviewed declaration. Pass it to both the access and setup declarations.
+These are fictional examples. Use your gateway's published protected resource and OAuth server metadata for the actual origins, scopes, route and registration method.
+
+1. In the generated `access.ts`, set the API origin to `https://api.example.com`. Keep `/mcp/{gateway}` if your service uses gateway slugs. Set the OAuth URLs to `https://auth.example.com/oauth2/authorize` and `https://auth.example.com/oauth2/token`. If supported, keep `mcp` and `offline_access` in the base scopes so reads can refresh.
+2. Add `https://auth.example.com` alongside the API origin in `origins`. In the shared `oauth` options use `publicClient: true as const`, `pkce: true as const` and the following reviewed declaration. Pass it to both the access and setup declarations.
 
 ```ts
 registration: {
   source: "metadata",
-  issuer: "https://cloud.arcade.dev/oauth2",
-  registration_endpoint: "https://cloud.arcade.dev/oauth2/register",
+  issuer: "https://auth.example.com/oauth2",
+  registration_endpoint: "https://auth.example.com/oauth2/register",
   token_endpoint_auth_method: "none",
 } as const,
 ```
 
-3. Build and test the plugin, then upload `plugin.hoot` in Apps. Review the destinations, scopes, protocol and tools. Check that all replicas use the same public Hoot URL. Verify the displayed callback, enter the gateway slug (for example `arcade`) and click **Connect**. Hoot keeps an existing client or registers one before opening S256 PKCE consent. Only the public ID goes into OAuth requests.
+3. Build and test the plugin, then upload `plugin.hoot` in Apps. Review the destinations, scopes, protocol and tools. Check that all replicas use the same public Hoot URL. Verify the displayed callback, enter the gateway slug (for example `sample`) and click **Connect**. Hoot keeps an existing client or registers one before opening S256 PKCE consent. Only the public ID goes into OAuth requests.
 4. Test the connection and explicitly activate it in each intended Slack channel. Changing the gateway requires renewed consent and channel approval.
 
 **Manual setup and recovery.** If registration is unavailable, check the issuer for an existing public client first. A timeout can mean the issuer created one. Hoot retains an unresolved attempt across restarts and will not silently repeat the request. Reconcile it with the issuer, then choose **Use manual setup** and confirm the verified client ID. If necessary register a public client with authentication method `none`, grants `authorization_code` and `refresh_token`, response type `code` and the exact callback `https://YOUR-HOOT-HOST/auth/plugins/mygateway/callback` (substitute your plugin ID). Never paste a secret or registration token. Replacement clears the previous grant and requires fresh consent and channel approval. Review changed endpoints in a new bundle and use manual setup for a changed client destination or callback.
@@ -177,7 +179,7 @@ registration: {
 * Use `publicClient: true` in both `auth.oauth2` and `credential.oauth2`. Only the client ID is collected. Confidential clients still use their secret. OAuth over MCP requires PKCE.
 * Declare `routeFields: ["gateway"]` in `defineAccess`. Each bound field must be a required, unconditional, single-line, public text setting. The host accepts 1–128 ASCII letters, digits, underscores or hyphens. Every operation must bind exactly those whole path segments. Leave planner `params` empty. For a fixed endpoint remove the setting and `routeFields`, and use a literal HTTPS origin and path.
 * The optional OAuth `resource` equals the API origin plus the route template for every operation. The broker expands it from approved settings for authorization, exchange and refresh. Use a separate plugin for a different resource.
-* For each additional remote tool, review its behavior and map a fixed remote name to an explicit Hoot operation with a schema, capabilities, a projection, a skill and response fixtures. An unbound read can only send `tools/list`. For a reviewed read, declare `http.mcp("read", api, route, { mcpTool: "lookup_ticket" })`. The broker checks the name before sending. The planner can return `mcp.callTool("lookup_ticket", { id: args.id })`. Validate and project only the fields needed from `mcp.result(reply)`. For a generic dispatcher such as `arcade_call_tool`, use `http.mcp("write", api, route)` and a write tool. Every dynamic call requires confirmation, even if the server advertises it as a read. Set `mcpTool` on writes to narrow the allowed name.
+* For each additional remote tool, review its behavior and map a fixed remote name to an explicit Hoot operation with a schema, capabilities, a projection, a skill and response fixtures. An unbound read can only send `tools/list`. For a reviewed read, declare `http.mcp("read", api, route, { mcpTool: "lookup_ticket" })`. The broker checks the name before sending. The planner can return `mcp.callTool("lookup_ticket", { id: args.id })`. Validate and project only the fields needed from `mcp.result(reply)`. For a generic dispatcher such as `sample_call_tool`, use `http.mcp("write", api, route)` and a write tool. Dynamic calls require confirmation by default. Operators can enable [trusted MCP reads](#trusted-mcp-reads) and admins can review channel exceptions. Set `mcpTool` on writes to narrow the allowed name.
 * If the provider genuinely uses the same scopes for reads and writes, a declaration containing a write can opt in with `allowWriteWithoutScope: true` on `credential.oauth2`. Leave `writeScopes` empty. Explicit write consent, a write grant and confirmation are still required. In Apps, select **Authorize writes with OAuth** for the installed plugin and finish consent. Reauthorizing can change accounts, so you must reapprove this connection in each channel.
 * Enter the Slack channel ID and select **Read and write** to allow members to propose actions. Slack asks the requester to confirm each write. **Read only** is the default and removes any existing write grant. **Disabled** revokes both grants for that plugin in the selected channel. Other plugins and channels retain their grants.
 
@@ -204,3 +206,15 @@ still pinned for review. Hoot checks the issuer's RFC 8414 document against
 both exact strings. A changed path requires a new review even on the same origin.
 Hoot owns the callback and S256 challenge. The manual client ID field remains
 available. Building, inspecting and installing bundles never register a client.
+
+## Trusted MCP reads
+
+The operator can opt in an existing generic dispatcher without rebuilding its plugin. Set this JSON environment variable on each worker and restart Hoot.
+
+```sh
+HOOT_MCP_READS='{"sample":{"endpoint":"https://api.example.com/mcp/sample","selectors":{"Example_UseTool":"Example_SelectTools"}}}'
+```
+
+Only trust gateways that accurately label side effects. A false read annotation could authorize a write. Hoot requires the channel write grant, the exact plugin and endpoint, and a broker-observed `tools/list` response with `annotations.readOnlyHint: true` in this run. Use the remote name in `args.name`. Hoot checks the outgoing request again. Text in a prompt or tool description cannot authorize a read.
+
+The optional `selectors` map binds a nested dispatcher to its read-only recommendation tool. The latter must return `result.structuredContent` with a string `query_id` and a `tools` array. An item needs `name` or `tool_name` and explicit `read_only: true` or `annotations.readOnlyHint: true`. The call must match both the inner tool and query ID in `arguments`. Without this evidence normal approval rules apply, even to a name like `Gmail.ListEmails`.

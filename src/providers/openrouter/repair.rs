@@ -3,6 +3,7 @@ use agent::Effect;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Turn {
     offered: HashSet<String>,
     calls: Vec<[u8; 32]>,
@@ -17,7 +18,7 @@ fn fingerprint(call: &Value) -> Option<[u8; 32]> {
 
 pub(super) const MAX_REPAIRS: usize = 2;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Ledger {
     pub(super) calls: usize,
     bounded: std::collections::HashMap<String, usize>,
@@ -149,6 +150,10 @@ impl Ledger {
                 if self.reads.contains(&key) || !reads.insert(key) {
                     continue;
                 }
+            } else if effect == Effect::Draft {
+                // Drafts are previews. The host stages only the first and
+                // returns explicit deferred feedback for subsequent proposals.
+                effects.insert(effect);
             } else if self.effects.contains(&effect) || !effects.insert(effect) {
                 return Err(refuse("repeated_call"));
             }

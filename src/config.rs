@@ -82,6 +82,7 @@ impl Threads {
 }
 
 pub struct Config {
+    pub(crate) mcp_reads: crate::broker::mcp::reads::Policy,
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
     pub threads: Threads,
     pub limits: crate::limits::Policy,
@@ -168,6 +169,9 @@ impl Config {
                 )),
             },
             github_app: GithubApp::from_env()?,
+            mcp_reads: crate::broker::mcp::reads::policy(
+                &env::var("HOOT_MCP_READS").unwrap_or_else(|_| "{}".into()),
+            )?,
             mcp_status: crate::worker::resume::Status::from_env()?,
             github_client: match (
                 env::var_os("GITHUB_CLIENT_ID"),

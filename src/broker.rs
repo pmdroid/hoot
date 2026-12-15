@@ -640,9 +640,20 @@ impl Broker {
     /// from the verified channel, so a plan can never pick another one.
     pub async fn execute(
         &self,
+        planned: Planned,
+        principal: &Principal,
+        confirmation: Option<&Confirmation>,
+    ) -> Result<Value> {
+        self.execute_observed(planned, principal, confirmation, None)
+            .await
+    }
+
+    pub(crate) async fn execute_observed(
+        &self,
         mut planned: Planned,
         principal: &Principal,
         confirmation: Option<&Confirmation>,
+        observe: Option<(&mcp::reads::Reads, &mcp::reads::Policy)>,
     ) -> Result<Value> {
         ensure!(
             principal.plugin() == planned.plugin && principal.access() == planned.access,
@@ -690,6 +701,18 @@ impl Broker {
                 }
             };
             self.check().await?;
+            if let Some((reads, policy)) = observe
+                && planned.mcp.is_some()
+                && let Some(body) = planned.body.as_ref()
+            {
+                reads.observe(
+                    policy,
+                    &planned.plugin,
+                    planned.url.as_str(),
+                    body,
+                    &response,
+                );
+            }
             let mut input = planned.input;
             let pages = input["results"].as_array_mut().context("missing results")?;
             pages.push(response);

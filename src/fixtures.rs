@@ -20,6 +20,7 @@ pub fn config() -> Config {
         client_id: "client".into(),
         linear_client: Some(("test-client".into(), "test-secret".into())),
         github_app: None,
+        mcp_reads: Default::default(),
         mcp_status: None,
         github_client: Some(("test-client".into(), "test-secret".into())),
         client_secret: "secret".into(),
@@ -302,6 +303,7 @@ impl crate::artifacts::Renderer for FakeRenderer {
 
 #[derive(Default)]
 pub struct FakeProviders {
+    pub effort: Mutex<Option<String>>,
     pub slow_chat: AtomicBool,
     pub chat_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub next_cost: Mutex<Option<f64>>,
@@ -501,6 +503,14 @@ impl Providers for FakeProviders {
         })
     }
     async fn chat(&self, _key: &str, request: &Value) -> Result<Value> {
+        if request["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Classify effort"))
+        {
+            return Ok(
+                json!({"usage":{"prompt_tokens":80,"completion_tokens":2},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":self.effort.lock().unwrap().as_deref().unwrap_or("QUICK")}}]}),
+            );
+        }
         if self.deny_chat.load(Ordering::Relaxed) {
             return Err(
                 crate::diag::Fault::new(crate::diag::Class::Unauthorized, "PLANTED-ERROR").into(),

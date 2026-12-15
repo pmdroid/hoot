@@ -40,7 +40,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     queue_threads, queue_inbox, queue_runs, thread_turns, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, plugin_oauth_state, plugin_oauth_clients, plugin_grants, plugin_write_receipts,
-    note_scopes, note_files, note_operations TO hoot_app;
+    note_scopes, note_files, note_operations, channel_action_policy, channel_action_runs TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT SELECT,INSERT,UPDATE,DELETE ON plugin_workers TO hoot_app;
 GRANT SELECT,INSERT ON plugin_provenance,plugin_notices TO hoot_app;
@@ -624,8 +624,8 @@ When a gateway sends a structured URL challenge, the requester sees private sign
 For automatic completion checks, configure these three environment variables together on each worker. The first value is the actual installed plugin ID. This release supports one polling endpoint per installation.
 
 ```sh
-HOOT_MCP_STATUS_PLUGIN=arcade
-HOOT_MCP_STATUS_URL=https://api.arcade.dev/v1/auth/status
+HOOT_MCP_STATUS_PLUGIN=sample
+HOOT_MCP_STATUS_URL=https://api.example.com/v1/auth/status
 HOOT_MCP_STATUS_TOKEN=<server-side API key for the gateway's project>
 ```
 
@@ -634,3 +634,13 @@ Inject the token from secret storage. Use a credential allowed to read authoriza
 Hoot stores the invocation and opaque state encrypted in the existing queue. It releases the worker while waiting, then rechecks channel access, plugin revision, connection and the planned request. A completed read goes back to the model as evidence for the original question. Hoot resumes a confirmed write only for a stateful challenge on that exact operation within its original approval window, using a single-use receipt. An ambiguous write is never automatically repeated. Waits expire after at most 15 minutes. A second challenge or a legacy `-32042` error requires a fresh request. Dashboard connection tests still require a manual retest.
 
 To roll back, drain all workers first. The rollback for 0038 cancels pending authorizations and drops their encrypted payloads.
+
+## Channel approvals and Notes
+
+Stop older workers and apply migration 0039 before starting the new binary. For an existing installation, run the following as the migration owner.
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON channel_action_policy, channel_action_runs TO hoot_app;
+```
+
+Explicitly saved notes use the existing encrypted Notes tables and grants. They follow the 30-day Notes lifetime. Drain pending actions before rolling back migration 0039.

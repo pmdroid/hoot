@@ -79,6 +79,9 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
 }
 
 impl Initial {
+    pub(super) fn active(&self) -> bool {
+        !self.history.is_empty() || self.checkpoint.is_some()
+    }
     // Attach only after tool schemas and independently scoped Notes are on
     // the wire. The original user message may include explicit lookup data.
     pub(crate) fn attach(&self, job: &Job, body: &mut Value, cap: usize, smart: bool) {

@@ -646,6 +646,24 @@ impl Catalog {
         self.scoped_offer(w, |_, _| true)
     }
 
+    pub(crate) fn write_names(self: &Arc<Self>, w: &Workspace) -> Vec<String> {
+        self.scoped_offer(w, |_, _| true)
+            .tools
+            .iter()
+            .filter(|t| {
+                t.writes
+                    && w.grant(&t.provider, crate::Access::Write).is_some()
+                    && !matches!(
+                        t.host,
+                        Host::Workflow {
+                            access: crate::Access::Read,
+                            ..
+                        }
+                    )
+            })
+            .map(|t| format!("{}/{}", t.provider, t.name))
+            .collect()
+    }
     pub(super) fn scoped_offer(
         self: &Arc<Self>,
         w: &Workspace,
@@ -1071,6 +1089,12 @@ impl Offer {
     /// Batch validation before Rig runs any call. Offered plugin tools use
     /// their schema and binding. A declared tool this channel was not offered
     /// is never valid. Only host tools can bypass manifest lookup.
+    pub(super) fn dispatcher(&self, name: &str, raw: &str) -> Option<Invocation> {
+        match self.get(name)?.accept(raw)? {
+            Call::Plugin(c) if c.writes => Some(c),
+            _ => None,
+        }
+    }
     pub(super) fn validate(&self, name: &str, raw: &str) -> Option<Effect> {
         if name == skills::DISCOVER {
             return self

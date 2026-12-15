@@ -173,6 +173,7 @@ async fn button(app: &App, p: &Value) -> Result<()> {
         return Ok(());
     };
     let verb = match action["action_id"].as_str() {
+        Some("hoot_always") if ephemeral => "always",
         Some("hoot_confirm") => "confirm",
         Some("hoot_cancel") => "cancel",
         _ => return Ok(()),

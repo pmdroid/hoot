@@ -225,3 +225,239 @@ async fn recheck_target_installation_and_grants_before_editing(db: PgPool) -> Re
     assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let id = proposal(&p, 1).await?;
+    let card: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
+        .bind(id)
+        .fetch_one(&p.app.db)
+        .await?;
+    assert!(card["rig_run"].is_string());
+    assert!(card["always"].is_null());
+    let j = approve(&p, 2, id).await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("The tracker returned ENG-42 after approval."));
+    worker::process(&p.app, &j).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(writes(&p), 1);
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    let last = p.providers.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool"
+                && m["tool_call_id"] == "id_linear_create_issue"
+                && m.to_string().contains("ENG-42")),
+        "missing tool result"
+    );
+    assert!(
+        p.slack.updates.lock().unwrap().last().unwrap()["blocks"]
+            .to_string()
+            .contains("tracker returned")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn channel_approval_exceptions_require_review_and_do_not_widen_grants(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    let key = "linear/linear_create_issue";
+    assert!(
+        review["available"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == key)
+    );
+    let updated = p
+        .post(
+            "/api/channel/actions",
+            json!({"channel":"C1","version":review["version"],"tools":[key]}),
+        )
+        .await?;
+    assert_eq!(updated["tools"], json!([key]));
+    let id = proposal(&p, 1).await?;
+    assert_eq!(writes(&p), 1);
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT proposal IS NULL FROM queue_runs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    p.post(
+        "/api/channel/actions",
+        json!({"channel":"C1","version":updated["version"],"tools":[]}),
+    )
+    .await?;
+    let second = proposal(&p, 2).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT proposal IS NOT NULL FROM queue_runs WHERE id=$1")
+            .bind(second)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    assert_eq!(writes(&p), 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn admin_can_allow_for_channel_from_private_card(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_create_issue",
+        json!({"team":"ENG","title":"Admin test"}),
+    )]));
+    let id = p.ask(1, "U1", "Create a test issue").await?;
+    let (card, ts): (Value, String) =
+        sqlx::query_as("SELECT proposal,reply_ts FROM queue_runs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&p.app.db)
+            .await?;
+    assert_eq!(card["always"]["tool"], "linear/linear_create_issue");
+    let click = json!({"type":"interactive","envelope_id":"admin","payload":{
+       "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U1"},
+       "container":{"type":"message","channel_id":"C1","is_ephemeral":true,"message_ts":ts},
+       "actions":[{"type":"button","action_id":"hoot_always","block_id":format!("proposal:{id}"),"value":id}]
+    }});
+    slack::commit(&p.app, &click).await?;
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(writes(&p), 1);
+    slack::commit(&p.app, &click).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    proposal(&p, 3).await?;
+    assert_eq!(writes(&p), 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cancellation_resumes_with_decline(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let id = proposal(&p, 1).await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("No issue was created."));
+    let mut event = question(2, "U2", &format!("cancel {id}"));
+    event.mention = true;
+    assert!(queue::admit(&p.app, &event).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(writes(&p), 0);
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert!(
+        prompts.last().unwrap()["messages"]
+            .to_string()
+            .contains("Declined by requester")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn successive_plugin_writes_get_distinct_private_approvals(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let id = proposal(&p, 1).await?;
+    let mut next = batch(&[(
+        "linear_create_issue",
+        json!({"team":"ENG","title":"Another issue"}),
+    )]);
+    next["message"]["tool_calls"][0]["id"] = json!("second-write");
+    p.providers.choices.lock().unwrap().push_back(next);
+    let second = p.ask(2, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(writes(&p), 1);
+    let card: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
+        .bind(second)
+        .fetch_one(&p.app.db)
+        .await?;
+    assert!(card["rig_run"].is_string());
+    assert!(
+        p.slack.updates.lock().unwrap().last().unwrap()["blocks"]
+            .to_string()
+            .contains(&format!("proposal:{second}"))
+    );
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Both done."));
+    p.ask(3, "U2", &format!("confirm {second}")).await?;
+    assert_eq!(writes(&p), 2);
+    assert!(
+        p.slack.updates.lock().unwrap().last().unwrap()["blocks"]
+            .to_string()
+            .contains("Both done.")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn rig_saves_real_notes_only_for_the_requester(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([batch(&[("memory_save", json!({}))]), smart_reply("Draft")]);
+    let id = p
+        .ask(
+            1,
+            "U2",
+            "When I want to list email this should always be Gmail",
+        )
+        .await?;
+    let count =
+        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files").fetch_one(&p.app.db);
+    assert_eq!(count().await?, 0);
+    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Save this note"));
+    p.ask(2, "U1", &format!("confirm {id}")).await?;
+    assert_eq!(count().await?, 0);
+    p.ask(3, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(count().await?, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_operations WHERE consumed")
+            .fetch_one(&p.app.db)
+            .await?,
+        1
+    );
+    for (n, actor) in [(4, "U2"), (5, "U1")] {
+        let mut event = question(n, actor, "List my emails");
+        event.root = event.ts.clone();
+        event.mention = true;
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(smart_reply("Checking mail"));
+        assert!(queue::admit(&p.app, &event).await?);
+        p.step(Stage::Read).await?;
+        p.step(Stage::Send).await?;
+        let prompts = p.providers.prompts.lock().unwrap();
+        let messages = prompts.last().unwrap()["messages"].to_string();
+        assert_eq!(messages.contains("Gmail"), actor == "U2");
+    }
+    Ok(())
+}

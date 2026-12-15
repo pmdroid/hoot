@@ -418,6 +418,9 @@ pub(crate) async fn consume_proposal(
          UPDATE queue_runs p SET consumed_at=clock_timestamp()
          FROM owner o, locked l WHERE p.id=l.id AND p.stage='sent' AND p.consumed_at IS NULL
            AND p.reply_ts<>p.root AND p.expires_at>clock_timestamp()
+           AND NOT EXISTS (SELECT FROM queue_threads t
+             WHERE (t.team_id,t.generation,t.channel,t.root)=(p.team_id,p.generation,p.channel,p.root)
+             AND t.forgotten_through>=p.cutoff)
            AND NOT EXISTS (SELECT FROM plugin_pins pin
               JOIN plugin_installations i USING(team_id,plugin_id)
               LEFT JOIN plugin_pins confirm ON confirm.run_id=o.id AND confirm.plugin_id=pin.plugin_id
@@ -616,7 +619,7 @@ async fn record_receipt(
          WHERE ((part_id IS NULL AND id=$1) OR part_id=$1)
            AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5
            AND ((stage='reconcile' AND edit_of IS NULL)
-                OR (stage='send' AND edit_version=2 AND edit_ts=$6 AND token=$7))
+                OR (stage='send' AND edit_version=2 AND (edit_ts=$6 OR (proposal->>'ephemeral'='true' AND continuation_reply IS NOT NULL)) AND token=$7))
            AND expires_at > now() FOR UPDATE",
     )
     .bind(id)

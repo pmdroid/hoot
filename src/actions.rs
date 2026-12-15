@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::sync::Mutex;
 use uuid::Uuid;
 
-async fn admin(db: &mut sqlx::PgConnection, j: &Job) -> Result<bool> {
+pub(crate) async fn admin(db: &mut sqlx::PgConnection, j: &Job) -> Result<bool> {
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT FROM dashboard_owner WHERE team_id=$1 AND actor=$2 UNION ALL SELECT FROM dashboard_admin WHERE team_id=$1 AND actor=$2)").bind(&j.team_id).bind(&j.actor).fetch_one(db).await?)
 }
 pub(crate) async fn local(
@@ -55,6 +55,7 @@ pub(crate) async fn local(
                 .await
                 .map_err(|_| Failure::App("Slack"))?
         }
+        SaveNote(_) => json!({}),
         Project(p) => queue::history::project::inspect(app, j, p)
             .await
             .map_err(|_| Failure::Revoked)?,
@@ -168,6 +169,15 @@ async fn current_thread(app: &App, job: &Job, notes: &Mutex<Notes>) -> Result<Va
 }
 
 pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<String> {
+    stage_run(app, j, a, target, None).await
+}
+pub(crate) async fn stage_run(
+    app: &App,
+    j: &Job,
+    a: Action,
+    target: Value,
+    checkpoint: Option<String>,
+) -> Result<String> {
     ensure!(a.valid() && a.preview(), "invalid proposal");
     // A model prediction is never enough to change settings. Only preserve
     // immediate controls when the current speaker independently requested them.
@@ -186,6 +196,17 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
         }
     }
     let detail = match &a {
+        Action::SaveNote(_) => {
+            let Some(note) = worker::proposed_note(&j.text) else {
+                return Ok(
+                    "I didn’t save anything. Ask me to remember a short, non-sensitive note."
+                        .into(),
+                );
+            };
+            format!(
+                "Save this note for your future requests in this channel?\n{note}\nUntil you save, it only applies to this thread."
+            )
+        }
         Action::Manage(m) => format!(
             "Disconnect {}, delete the stored credentials and pause Hoot. Reactivate in the dashboard. This stops Slack replies immediately.",
             m.provider
@@ -217,8 +238,13 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
             .to_owned(),
         _ => anyhow::bail!("invalid proposal"),
     };
+    let always = if let Action::Plugin(call) = &a {
+        settings::approvals::button(app, j, call, &target).await
+    } else {
+        None
+    };
     let result=sqlx::query("UPDATE queue_runs SET proposal=$3,proposal_until=now()+interval '10 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
- .bind(j.id).bind(j.token).bind(json!({"action":a,"target":target})).execute(&app.db).await?;
+ .bind(j.id).bind(j.token).bind(json!({"action":a,"target":target,"always":always,"rig_run":checkpoint,"ephemeral":true})).execute(&app.db).await?;
     ensure!(result.rows_affected() == 1, "expired");
     Ok(format!(
         "Proposed action\n{detail}\nOnly you can approve or cancel this request within 10 minutes."
@@ -403,6 +429,7 @@ pub(crate) enum Outcome {
 pub(crate) fn decision(job: &Job) -> Option<(Uuid, bool)> {
     let mut words = job.text.split_whitespace();
     let cancel = match words.next()? {
+        "always" if job.ts.starts_with("button:") => false,
         "confirm" => false,
         "cancel" => true,
         _ => return None,
@@ -433,6 +460,7 @@ pub(crate) async fn decide(
     };
     if cancel {
         tracing::info!(event="run.confirm",outcome="cancelled",run_id=%id,"proposal cancelled");
+        continue_after(app, j, id, &p, None, deadline).await;
         return Ok(Read::Edit(Outcome::Cancelled));
     }
     tracing::info!(event="run.confirm",outcome="confirmed",run_id=%id,"proposal confirmed, applying");
@@ -443,7 +471,7 @@ pub(crate) async fn decide(
     let _ = queue::edits::update(app, j).await;
     let result = tokio::time::timeout_at(
         deadline - std::time::Duration::from_secs(1),
-        apply(app, j, id, &p),
+        apply_inner(app, j, id, &p, deadline),
     )
     .await;
     Ok(Read::Edit(match result {
@@ -454,9 +482,60 @@ pub(crate) async fn decide(
 }
 
 pub(crate) async fn apply(app: &App, j: &Job, id: Uuid, p: &Value) -> Result<Outcome> {
+    apply_inner(
+        app,
+        j,
+        id,
+        p,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+    )
+    .await
+}
+
+async fn continue_after(
+    app: &App,
+    j: &Job,
+    id: Uuid,
+    p: &Value,
+    data: Option<Value>,
+    deadline: tokio::time::Instant,
+) {
+    if p["rig_run"].is_string() {
+        let outcome = tokio::time::timeout_at(
+            deadline - std::time::Duration::from_secs(3),
+            Box::pin(crate::agent::pause::resume(app, j, id, p, data)),
+        )
+        .await;
+        tracing::info!(
+            event = "agent.resume",
+            outcome = if matches!(outcome, Ok(Ok(()))) {
+                "resumed"
+            } else {
+                "unavailable"
+            }
+        );
+    }
+}
+
+async fn apply_inner(
+    app: &App,
+    j: &Job,
+    id: Uuid,
+    p: &Value,
+    deadline: tokio::time::Instant,
+) -> Result<Outcome> {
     let a = replay(app, &p["action"]).await?;
     ensure!(a.valid() && a.preview(), "invalid proposal");
     let target = &p["target"];
+    if matches!(a, Action::SaveNote(_)) {
+        worker::save_requested_note(app, j, id).await?;
+        return Ok(Outcome::Succeeded {
+            label: Some("Note saved".into()),
+            title: None,
+            identifier: None,
+            link: None,
+        });
+    }
     if let Action::Project(p) = &a {
         return Ok(
             if queue::history::project::confirm(app, j, p, target).await? {
@@ -483,6 +562,14 @@ pub(crate) async fn apply(app: &App, j: &Job, id: Uuid, p: &Value) -> Result<Out
         ensure!(saved.rows_affected() == 1, "expired");
         return Ok(Outcome::Started);
     }
+    if j.ts == format!("button:{id}")
+        && j.text == format!("always {id}")
+        && settings::approvals::remember(app, j, call, &p["always"], target)
+            .await
+            .is_err()
+    {
+        return Ok(Outcome::Changed);
+    }
     let Ok(row) = worker::plugin(app, j, call, Some((target, id))).await else {
         // Only a durable, definitive rejection can disambiguate a write error.
         let rejected = sqlx::query_scalar::<_, bool>(
@@ -494,6 +581,7 @@ pub(crate) async fn apply(app: &App, j: &Job, id: Uuid, p: &Value) -> Result<Out
             Outcome::Unknown
         });
     };
+    continue_after(app, j, id, p, Some(row.data.clone()), deadline).await;
     let label = if app.tools.workflow(call).is_some() {
         presentation(call, target, None)
             .await
