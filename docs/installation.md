@@ -37,7 +37,7 @@ GRANT USAGE ON SCHEMA public TO hoot_app;
 GRANT SELECT ON _sqlx_migrations TO hoot_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
-    queue_threads, queue_inbox, queue_runs, channel_settings, channel_invitations TO hoot_app;
+    queue_threads, queue_inbox, queue_runs, channel_settings, channel_invitations, plugin_credentials TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT INSERT ON audit_log TO hoot_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;

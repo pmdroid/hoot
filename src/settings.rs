@@ -26,6 +26,8 @@ use zeroize::Zeroizing;
 use crate::{ApiError, App, Config, Source, Workspace, audit, auth, policy, workspace};
 
 mod oauth;
+#[cfg(test)]
+mod vault;
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/api/github/authorize", post(oauth::github_start))
