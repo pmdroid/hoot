@@ -57,7 +57,15 @@ older workers before the first upgrade so they cannot bypass registry checks.
 Start one replica first to seed the bundled defaults and pin existing queued
 work. Other replicas can then start against the same database. All replicas
 must have identical embedded planners while those plugins use legacy host
-outputs. Hoot rejects a mismatched embedded release at startup.
+outputs. Hoot rejects a mismatched active embedded release at startup unless
+the build explicitly approves its previous digest and the tool permissions
+and setup declaration are unchanged.
+
+For the Sentry migration from the initial registry release, drain all workers
+before starting the new binary. The first replica records the new embedded
+revision and preserves channel grants, saved credentials and installation
+state. Work pinned to the previous Sentry revision loses access to that
+plugin. Submit a fresh request after the upgrade if needed.
 
 Use **hoot plugins** on a trusted administration host with the service
 configuration. It reads one JSON change from standard input and prints the

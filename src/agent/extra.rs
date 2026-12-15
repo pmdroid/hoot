@@ -8,8 +8,6 @@ pub(super) struct Context {
     pub(super) scope: Arc<(App, Job)>,
     pub(super) notes: Shared,
     pub(super) failure: Arc<OnceLock<Failure>>,
-    /// The fixed-channel Sentry lookup for this run.
-    pub(super) recent: Arc<super::sentry::Recent>,
 }
 
 impl Context {
@@ -146,15 +144,4 @@ tools! {
     "hoot_manage_connection",Manage,Manage,always,"","Admin only. Test or set up one connection, or propose disconnection and pause Hoot. To see the current configuration use hoot_list_connections.",{"provider":"openrouter","operation":"test"};
     "artifact_create_html",Mockup,Html,always,"","Stage a requested diagram (steps or relationships) or mockup (screen layout). Use static boxes and text arrows. Then call artifact_render_png once.",{"html":"<div style='display:flex;gap:8px'><div style='border:1px solid'>Input</div>→<div style='border:1px solid'>Check</div></div>"};
     "artifact_render_png",Render,Empty,always,"","Render the staged artifact_create_html fragment once to a 1200x900 PNG. Hoot posts the image in this thread with Download HTML and Regenerate buttons. No approval or upload step is needed. Explain the visual in one short caption. Never repeat the HTML.",{};
-    // Sentry names, descriptions, schemas and guidance live in
-    // plugins/sentry/tools.ts. These rows keep only the existing host
-    // bindings until PAS-3922 moves them. The fixed-channel `sentry_list_issues`
-    // lookup binds the same `sentry/issues` operation in sentry.rs.
-    "sentry_list_projects",SentryProjects,SentryProjects,sentry,"sentry/projects";
-    "sentry_list_environments",SentryEnvironments,SentryEnvironments,sentry,"sentry/environments";
-    "sentry_list_project_issues",ProjectIssues,ProjectIssues,sentry_all,"sentry/issues";
-    "sentry_get_issue",Details,Detail,sentry,"sentry/details";
-    "sentry_get_stack_trace",Stack,Stack,sentry,"sentry/stack";
-    "sentry_search_events",Events,Window,sentry,"sentry/events";
-    "sentry_list_releases",Releases,Period,sentry,"sentry/releases";
 }

@@ -230,6 +230,14 @@ pub struct Job {
     #[sqlx(default)]
     pub grants: Option<sqlx::types::Json<Vec<Grant>>>,
 }
+impl Job {
+    pub(crate) fn pinned_grants(&self) -> &[Grant] {
+        self.grants
+            .as_ref()
+            .map(|g| g.0.as_slice())
+            .unwrap_or_default()
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
     pub ts: String,
@@ -337,14 +345,6 @@ pub trait Providers: Send + Sync {
     }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
     async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
-    async fn sentry_choices(
-        &self,
-        key: &str,
-        org: Option<&str>,
-        project: Option<&str>,
-    ) -> anyhow::Result<Vec<String>>;
-    async fn verify_sentry(&self, key: &str, source: &Source) -> anyhow::Result<String>; // return verified project_id
-    async fn issues(&self, key: &str, source: &Source, minutes: u32) -> anyhow::Result<Evidence>;
     async fn github_installation(&self, jwt: &str, login: &str) -> anyhow::Result<u64>;
     async fn oauth_token(
         &self,

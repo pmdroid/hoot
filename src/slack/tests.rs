@@ -4,13 +4,8 @@ use super::*;
 const ROOT: &str = "1731234710.123456";
 const TS: &str = "1731234720.654321";
 
-fn source() -> Source {
-    Source {
-        org: "northstar".into(),
-        project: "checkout".into(),
-        project_id: "42".into(),
-        environment: "production".into(),
-    }
+fn source() -> Vec<crate::Grant> {
+    crate::fixtures::citation_grants("northstar", "checkout", "42", "production")
 }
 
 fn human() -> Value {

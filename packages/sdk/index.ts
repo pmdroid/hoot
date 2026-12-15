@@ -11,6 +11,10 @@ export interface Invocation {
   operation: string;
   args: Record<string, any>;
   results: any[];
+  /** Host-pinned inputs for a bounded, grant-scoped read. */
+  resource?: Record<string, string>;
+  now?: number;
+  links?: string[];
   /**
    * Set by the generic tool dispatcher only. `read` answers a read tool,
    * `preview` drafts a write for confirmation and `commit` applies the
@@ -179,7 +183,7 @@ export function defineRestPlugin<Handlers extends Record<string, RestHandler>>(
 export interface Call {
   operation: string;
   params: Record<string, string | number>;
-  query: Record<string, ReadOption>;
+  query: Record<string, ReadOption | string[]>;
   body: Record<string, unknown> | null;
 }
 

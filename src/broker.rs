@@ -27,6 +27,7 @@ pub(crate) mod manifest;
 pub(crate) mod oauth;
 pub(crate) mod policy;
 pub(crate) mod principal;
+pub(crate) mod scoped;
 pub(crate) mod store;
 
 use std::{
@@ -153,6 +154,9 @@ impl Registry {
         }
         let origin = parsed.origin().ascii_serialization();
         for declaration in self.declarations.values() {
+            if scoped::scope(&declaration.plugin).is_some() {
+                continue;
+            }
             for op in declaration.operations.values() {
                 if op.origin != origin || op.method != "GET" || op.access != Access::Read {
                     continue;
@@ -332,14 +336,7 @@ impl Broker {
         Ok(())
     }
 
-    /// Run the plugin's planner and validate the single call it asks for.
-    pub async fn plan(&self, plugin: &str, operation: &str, args: Value) -> Result<Planned> {
-        let declaration = self.registry.get(plugin)?;
-        let op = declaration
-            .operations
-            .get(operation)
-            .context("undeclared operation")?;
-        ensure!(args.is_object(), "invalid arguments");
+    async fn planner(&self, plugin: &str) -> Result<crate::plugins::Planner> {
         let source = if let Some(r) = &self.runtime {
             ensure!(r.id == plugin, "wrong planner");
             r.check().await?;
@@ -349,6 +346,18 @@ impl Broker {
                 .context("plugin bundle unavailable")?
                 .into()
         };
+        Ok(source)
+    }
+
+    /// Run the plugin's planner and validate the single call it asks for.
+    pub async fn plan(&self, plugin: &str, operation: &str, args: Value) -> Result<Planned> {
+        let declaration = self.registry.get(plugin)?;
+        let op = declaration
+            .operations
+            .get(operation)
+            .context("undeclared operation")?;
+        ensure!(args.is_object(), "invalid arguments");
+        let source = self.planner(plugin).await?;
         let input = json!({"operation": operation, "args": args, "results": []});
         let step = source.run(input.clone()).await?;
         Self::validate(declaration, operation, op, step, input, source)
@@ -379,7 +388,12 @@ impl Broker {
             Some(Value::Object(o)) => Some(o),
             _ => bail!("invalid call body"),
         };
-        let url = build_url(op, &params, &query)?;
+        let url = build_url(
+            op,
+            &params,
+            &query,
+            scoped::scope(&declaration.plugin).is_some(),
+        )?;
         ensure!(
             url.origin().ascii_serialization() == op.origin
                 && declaration.origins.contains(&op.origin),
@@ -458,7 +472,7 @@ impl Broker {
             let headers =
                 credential::headers(self, declaration, connection, planned.access).await?;
             let response = match planned.access {
-                Access::Read => self.read(&planned, &headers).await?,
+                Access::Read => self.read(&planned, &headers).await?.0,
                 Access::Write => {
                     let receipt = &confirmation.expect("checked above").receipt;
                     self.write(&planned, connection, receipt, &headers).await?
@@ -505,7 +519,7 @@ impl Broker {
             Some(fields) => credential::api_headers(d, fields)?,
             None => credential::headers(self, d, connection, Access::Read).await?,
         };
-        let response = self.read(&plan, &headers).await?;
+        let (response, _) = self.read(&plan, &headers).await?;
         let mut input = plan.input;
         input["results"] = json!([response]);
         finished(plan.source.run(input).await?)
@@ -530,7 +544,7 @@ impl Broker {
         &self,
         planned: &Planned,
         headers: &[(String, Zeroizing<String>)],
-    ) -> Result<Value> {
+    ) -> Result<(Value, String)> {
         let mut attempt = 1;
         loop {
             self.check().await?;
@@ -569,7 +583,7 @@ impl Broker {
             })
             .await?;
         self.check().await?;
-        let result = self.send(planned, headers).await;
+        let result = self.send(planned, headers).await.map(|p| p.0);
         let outcome = match &result {
             Ok(_) => Outcome::Succeeded,
             Err(Failure::Rejected(_)) => Outcome::Failed,
@@ -605,7 +619,7 @@ impl Broker {
         &self,
         planned: &Planned,
         headers: &[(String, Zeroizing<String>)],
-    ) -> Result<Value, Failure> {
+    ) -> Result<(Value, String), Failure> {
         let mut req = self
             .http
             .request(planned.method.clone(), self.wire(&planned.url))
@@ -622,7 +636,7 @@ impl Broker {
         if let Some(r) = &self.runtime {
             r.check().await.map_err(Failure::Rejected)?;
         }
-        receive(req, planned.max_bytes, planned.timeout).await
+        receive_page(req, planned.max_bytes, planned.timeout).await
     }
 
     /// Admin discovery uses a session-bound candidate or a resolved workspace
@@ -839,6 +853,7 @@ fn build_url(
     op: &Operation,
     params: &Map<String, Value>,
     query: &Map<String, Value>,
+    scoped: bool,
 ) -> Result<Url> {
     let names = manifest::placeholders(&op.route)?;
     ensure!(
@@ -852,7 +867,26 @@ fn build_url(
         let mut pairs = url.query_pairs_mut();
         for (name, value) in query {
             ensure!(op.query.contains(name), "undeclared query parameter");
-            pairs.append_pair(name, &scalar(value).context("invalid query value")?);
+            if !scoped {
+                pairs.append_pair(name, &scalar(value).context("invalid query value")?);
+                continue;
+            }
+            let values = value
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(value));
+            ensure!((1..=16).contains(&values.len()), "invalid query length");
+            for v in values {
+                if let Some(text) = v.as_str() {
+                    ensure!(
+                        text.len() <= 512 && !text.chars().any(char::is_control),
+                        "invalid query value"
+                    );
+                    pairs.append_pair(name, text);
+                } else {
+                    pairs.append_pair(name, &scalar(v).context("invalid query value")?);
+                }
+            }
         }
     }
     Ok(url)
@@ -883,3 +917,6 @@ pub(crate) fn state_digest(state: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod sentry_tests;

@@ -104,7 +104,7 @@ impl Client {
             model: &model.id,
             tools: model.tools,
             question: if model.tools {
-                "Run sentry_list_issues with minutes=30 exactly once and report the count from the result."
+                "Run hoot_probe with minutes=30 exactly once and report the count from the result."
             } else {
                 "For this connection check, reply with the word ready."
             },
@@ -113,7 +113,7 @@ impl Client {
             explicit: None,
         };
         // The same Rig exchange as a live question, with no path to Slack,
-        // stored thread history, or the organization's actual Sentry data.
+        // stored thread history, or the organization's data.
         let client = self.clone();
         let key = Arc::new(zeroize::Zeroizing::new(key.to_owned()));
         let answer = agent::run(
@@ -757,7 +757,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        let offered = ["sentry_list_issues"];
+        let offered = ["hoot_probe"];
         let local = |_: &str, _: &str| Some(agent::Effect::Local);
         assert!(matches!(
             ledger.prepare(&mut calls, &offered, &local, &mut history, limits),
@@ -783,7 +783,7 @@ mod tests {
     }
 
     fn text() -> Value {
-        json!({"model":"provider/test:free","id":"fixture","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"sentry_list_issues({minutes:30})"}}],
+        json!({"model":"provider/test:free","id":"fixture","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hoot_probe({minutes:30})"}}],
             "usage":{"prompt_tokens":100,"completion_tokens":10,"cost":0.001}})
     }
 
@@ -792,7 +792,7 @@ mod tests {
         data["choices"][0] = json!({"finish_reason":"tool_calls","message":{
             "role":"assistant","tool_calls":[{
                 "type":"function","id":"call-1",
-                "function":{"name":"sentry_list_issues","arguments":args},
+                "function":{"name":"hoot_probe","arguments":args},
                 "extra_content":{"google":{"thought_signature":"opaque"}}
             }]
         }});
@@ -929,7 +929,7 @@ mod tests {
             let mut job = input(tools);
             job.explicit = Some(30);
             let (calls, answer) = exercise(job, vec![text()], Ok(evidence())).await;
-            assert_eq!(answer.unwrap().text, "sentry_list_issues({minutes:30})");
+            assert_eq!(answer.unwrap().text, "hoot_probe({minutes:30})");
             assert_eq!(*calls.reads.lock().unwrap(), [30]);
             let requests = calls.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
@@ -944,7 +944,7 @@ mod tests {
     async fn direct_answers_do_not_execute_tool_looking_text() {
         for tools in [false, true] {
             let (calls, answer) = exercise(input(tools), vec![text()], Ok(evidence())).await;
-            assert_eq!(answer.unwrap().text, "sentry_list_issues({minutes:30})");
+            assert_eq!(answer.unwrap().text, "hoot_probe({minutes:30})");
             assert!(calls.reads.lock().unwrap().is_empty());
             assert_eq!(calls.requests.lock().unwrap().len(), 1);
         }
@@ -958,17 +958,14 @@ mod tests {
             Ok(evidence()),
         )
         .await;
-        assert_eq!(answer.unwrap().text, "sentry_list_issues({minutes:30})");
+        assert_eq!(answer.unwrap().text, "hoot_probe({minutes:30})");
         assert_eq!(*calls.reads.lock().unwrap(), [30]);
         let requests = calls.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         let (initial, next) = (&requests[0], &requests[1]);
         assert_eq!(initial["tools"].as_array().unwrap().len(), 1);
         assert!(!initial.to_string().contains("Provider notes"));
-        assert_eq!(
-            initial["tools"][0]["function"]["name"],
-            "sentry_list_issues"
-        );
+        assert_eq!(initial["tools"][0]["function"]["name"], "hoot_probe");
         let params = &initial["tools"][0]["function"]["parameters"];
         assert_eq!(params["required"], json!(["minutes"]));
         assert_eq!(params["properties"]["minutes"]["minimum"], 1);
@@ -1056,7 +1053,7 @@ mod tests {
 
     fn reads(start: usize, end: usize) -> Value {
         let mut reply = tool("{}");
-        let calls: Vec<_> = (start..=end).map(|id| json!({"id":format!("r{id}"),"type":"function","function":{"name":"sentry_list_issues","arguments":json!({"minutes":id}).to_string()}})).collect();
+        let calls: Vec<_> = (start..=end).map(|id| json!({"id":format!("r{id}"),"type":"function","function":{"name":"hoot_probe","arguments":json!({"minutes":id}).to_string()}})).collect();
         reply["choices"][0]["message"]["tool_calls"] = json!(calls);
         reply
     }

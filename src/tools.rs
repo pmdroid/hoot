@@ -90,18 +90,6 @@ args!(Status {
     status: String
 });
 args!(Issue { identifier: String });
-args!(SentryProjects {query:Option<String>,after:Option<String>});
-args!(SentryEnvironments { project: String });
-args!(ProjectIssues {
-    project: String,
-    environment: String,
-    minutes: u32
-});
-args!(Window {
-    project:Option<String>,environment:Option<String>,
-    minutes: u32,
-    query: String
-});
 args!(MonitorSearch {query:Option<String>});
 args!(Telemetry {minutes:u32,query:String,service:Option<String>,environment:Option<String>});
 args!(Metric {
@@ -110,14 +98,6 @@ args!(Metric {
     metric: String,
     aggregation: String
 });
-args!(Detail { issue_id: String,project:Option<String>,environment:Option<String> });
-args!(Stack {
-    project:Option<String>,environment:Option<String>,
-    issue_id: String,
-    event_id: String
-});
-args!(Period { minutes: u32,project:Option<String> });
-
 /// Version of [`Invocation`]. `packages/sdk/index.ts` exports the same value.
 pub const INVOCATION_VERSION: u32 = 1;
 
@@ -202,13 +182,6 @@ pub enum Action {
     Logs(Telemetry),
     Metrics(Metric),
     Traces(Telemetry),
-    SentryProjects(SentryProjects),
-    SentryEnvironments(SentryEnvironments),
-    ProjectIssues(ProjectIssues),
-    Details(Detail),
-    Stack(Stack),
-    Events(Window),
-    Releases(Period),
     /// A manifest tool dispatched without a provider binding.
     Plugin(Invocation),
 }
@@ -237,13 +210,6 @@ impl Action {
             | Self::GhIssues(_)
             | Self::GhIssue(_) => "github",
             Self::Monitors(_) | Self::Logs(_) | Self::Metrics(_) | Self::Traces(_) => "datadog",
-            Self::SentryProjects(_)
-            | Self::SentryEnvironments(_)
-            | Self::ProjectIssues(_)
-            | Self::Details(_)
-            | Self::Stack(_)
-            | Self::Events(_)
-            | Self::Releases(_) => "sentry",
             Self::SlackSearch(_)
             | Self::SlackThread(_)
             | Self::SlackHistory(_)
@@ -272,7 +238,6 @@ impl Action {
                 && !v.chars().any(|c| c.is_control() && c != '\n')
         };
         let key = |s: &str| crate::tools::issue_key(s).is_ok();
-        let id = |s: &str| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s);
         match self {
             Self::Repos(a) => (1..=10).contains(&a.page.unwrap_or(1)),
             Self::Pulls(a) | Self::GhIssues(a) => {
@@ -331,13 +296,6 @@ impl Action {
                     && tag(&a.service)
                     && tag(&a.environment)
             }
-            Self::Events(a) => {
-                (1..=1440).contains(&a.minutes)
-                    && a.query.len() <= 100
-                    && a.query
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b" ._-".contains(&c))
-            }
             Self::Metrics(a) => {
                 (1..=1440).contains(&a.minutes)
                     && tag(&a.service)
@@ -348,21 +306,6 @@ impl Action {
                         .all(|c| c.is_ascii_alphanumeric() || b"._".contains(&c))
                     && matches!(a.aggregation.as_str(), "avg" | "sum" | "max" | "min")
             }
-            Self::SentryProjects(a) => {
-                a.query.as_deref().is_none_or(|s| text(s, 130))
-                    && a.after.as_deref().is_none_or(|s| text(s, 32))
-            }
-            Self::SentryEnvironments(a) => text(&a.project, 130),
-            Self::ProjectIssues(a) => {
-                text(&a.project, 130) && text(&a.environment, 64) && (1..=60).contains(&a.minutes)
-            }
-            Self::Details(a) => id(&a.issue_id),
-            Self::Stack(a) => {
-                id(&a.issue_id)
-                    && a.event_id.len() == 32
-                    && a.event_id.bytes().all(|c| c.is_ascii_hexdigit())
-            }
-            Self::Releases(a) => (1..=43200).contains(&a.minutes),
             Self::Plugin(i) => i.valid(),
             Self::OpenIssues(d) => {
                 d.team.as_ref().is_none_or(|team| key(&format!("{team}-1")))

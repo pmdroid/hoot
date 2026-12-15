@@ -13,9 +13,6 @@ pub(crate) mod github;
 pub(crate) mod openrouter;
 pub(crate) mod rest;
 pub(crate) mod retry;
-pub(crate) mod sentry;
-pub use sentry::sentry_url;
-
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -24,7 +21,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use crate::{
-    Evidence, Model, Providers, Source,
+    Model, Providers,
     diag::{Class, Fault},
 };
 
@@ -38,8 +35,7 @@ pub struct Client {
     pub(crate) github_endpoint: Option<String>,
     #[cfg(test)]
     datadog_endpoint: Option<String>,
-    #[cfg(test)]
-    sentry_endpoint: Option<String>,
+
     http: reqwest::Client,
     slots: std::sync::Arc<Semaphore>,
 }
@@ -54,8 +50,7 @@ pub fn new(http: reqwest::Client) -> Client {
         github_endpoint: None,
         #[cfg(test)]
         datadog_endpoint: None,
-        #[cfg(test)]
-        sentry_endpoint: None,
+
         http,
         slots: Semaphore::new(8).into(),
     }
@@ -78,7 +73,7 @@ impl Providers for Client {
                 connection::query(self, key, &w.linear_scope, action, commit).await
             }
             "datadog" => datadog::query(self, key, &w.datadog_site, action).await,
-            _ => sentry::query(self, key, w, action).await,
+            _ => anyhow::bail!("unsupported provider"),
         }
     }
     async fn model_limits(&self, key: &str, model: &str) -> Result<(Option<usize>, Option<u64>)> {
@@ -90,23 +85,6 @@ impl Providers for Client {
 
     async fn test_model(&self, key: &str, model: &Model) -> Result<()> {
         self.probe(key, model).await
-    }
-
-    async fn sentry_choices(
-        &self,
-        key: &str,
-        org: Option<&str>,
-        project: Option<&str>,
-    ) -> Result<Vec<String>> {
-        self.discover_sentry(key, org, project).await
-    }
-
-    async fn verify_sentry(&self, key: &str, source: &Source) -> Result<String> {
-        self.verify_project(key, source).await
-    }
-
-    async fn issues(&self, key: &str, source: &Source, minutes: u32) -> Result<Evidence> {
-        self.read_issues(key, source, minutes).await
     }
 
     async fn github_installation(&self, jwt: &str, login: &str) -> Result<u64> {

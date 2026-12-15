@@ -153,7 +153,17 @@ pub(crate) async fn load(app: &App, job: Option<&crate::Job>) -> Result<Arc<Snap
     if let Some(found) = cache.as_ref().filter(|s| s.key == key) {
         return Ok(found.clone());
     }
-    let snapshot = Arc::new(build(&mut db, team, key).await?);
+    let snapshot = build(&mut db, team, key).await?;
+    #[cfg(test)]
+    let snapshot = {
+        let mut snapshot = snapshot;
+        Arc::get_mut(&mut snapshot.tools)
+            .unwrap()
+            .endpoint
+            .clone_from(&app.tools.endpoint);
+        snapshot
+    };
+    let snapshot = Arc::new(snapshot);
     *cache = Some(snapshot.clone());
     Ok(snapshot)
 }

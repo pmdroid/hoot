@@ -326,6 +326,7 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
          WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3 AND r.token=$4
             AND r.stage=$5 AND r.channel=$6 AND r.scope_revision=$7
             AND r.actor=$8 AND r.root=$9 AND r.grants=$10
+            AND (r.org,r.project,r.project_id,r.environment)=($11,$12,$13,$14)
             AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
     )
     .bind(&app.config.team_id)
@@ -338,6 +339,12 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
     .bind(&job.actor)
     .bind(&job.root)
     .bind(&job.grants)
+    // Reject a modified queue snapshot, including the columns still consumed
+    // by older workers during rolling upgrades. Only grants authorize reads.
+    .bind(&job.org)
+    .bind(&job.project)
+    .bind(&job.project_id)
+    .bind(&job.environment)
     .fetch_one(&app.db)
     .await?;
     let active: Vec<String> = sqlx::query_scalar(
@@ -801,11 +808,12 @@ mod tests {
         let app = crate::fixtures::app(pool).await;
         sqlx::query(
             "UPDATE workspace SET active=true, reply_mode='threads', channel='C1', org='northstar',
-                project='checkout', project_id='42', environment='production',
+                project='checkout', project_id='42', environment='production',sentry_key_revision=1,
                 model='google/flash', tools=true WHERE team_id='T1'",
         )
         .execute(&app.db)
         .await?;
+        crate::settings::fixture_connection(&app, "sentry").await?;
         crate::fixtures::activate_channel(&app).await;
         Ok(app)
     }

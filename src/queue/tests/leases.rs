@@ -260,7 +260,7 @@ async fn deep_dive_finishes_under_the_original_renewed_lease(pool: PgPool) -> Re
                     }
                     let choice = if n <= 50 {
                         json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
-                            "type":"function","id":format!("r{n}"),"function":{"name":"sentry_list_issues","arguments":json!({"minutes":n}).to_string()}
+                            "type":"function","id":format!("r{n}"),"function":{"name":"hoot_probe","arguments":json!({"minutes":n}).to_string()}
                         }]}})
                     } else {
                         assert_eq!(n, 51);

@@ -42,6 +42,10 @@ pub(crate) async fn current(app: &App, grant: &Grant) -> Result<()> {
     if !app.tools.has_generic_tools(&grant.plugin) {
         return Ok(());
     }
+    if let Some(scope) = broker::scoped::scope(&grant.plugin) {
+        ensure!(scope.supports(grant), "unsupported grant");
+        return crate::settings::check_revision(app, grant).await;
+    }
     let oauth = matches!(
         declaration.credential,
         broker::manifest::Credential::Oauth2 { .. }
@@ -108,7 +112,38 @@ pub(super) async fn run(
         Some(url) => broker.with_rewrite(url),
         None => broker,
     };
-    let failed = Failure::App("plugin");
+    let failed = if call
+        .capabilities
+        .iter()
+        .any(|c| broker::scoped::scope(&call.plugin).is_some_and(|s| s.fixed == *c))
+    {
+        Failure::Unavailable
+    } else {
+        Failure::App("plugin")
+    };
+    if broker::scoped::scope(&call.plugin).is_some() {
+        if commit.is_some() || call.writes || principal.connection() != broker::SHARED {
+            return Err(Failure::Revoked);
+        }
+        let key = zeroize::Zeroizing::new(
+            crate::settings::run_secret(app, &call.plugin, job.scope_revision)
+                .await
+                .map_err(|_| Failure::Revoked)?,
+        );
+        let summary = broker
+            .scoped_read(
+                &call.plugin,
+                &call.operation,
+                call.args.clone(),
+                Some(grant),
+                &key,
+            )
+            .await
+            .map_err(|e| e.downcast_ref::<Failure>().copied().unwrap_or(failed))?;
+        let live = super::plugin_scope(app, job, call).await?;
+        app.tools.verify_http(call, &live, Some(&summary.data))?;
+        return Ok(summary);
+    }
     let plan = broker
         .plan(&call.plugin, &call.operation, call.args.clone())
         .await

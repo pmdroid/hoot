@@ -162,6 +162,14 @@ struct Bundle {
     ciphertext: Vec<u8>,
 }
 
+#[cfg(test)]
+pub(crate) async fn fixture_connection(app: &App, provider: &str) -> anyhow::Result<()> {
+    let b = Bundle::seal(&app.config, provider, 1, "active", "fixture-key")?;
+    sqlx::query("INSERT INTO connection_credentials(team_id,provider,revision,key_id,nonce,ciphertext) VALUES ($1,$2,1,$3,$4,$5)")
+        .bind(&app.config.team_id).bind(provider).bind(b.key_id).bind(b.nonce).bind(b.ciphertext).execute(&app.db).await?;
+    Ok(())
+}
+
 impl Bundle {
     // One connection per provider. JSON tuple boundaries prevent ambiguities
     // even when IDs contain punctuation or look like another field.
@@ -286,6 +294,14 @@ pub(crate) async fn load_secret(
             .await;
     }
     Ok(key)
+}
+
+pub(crate) async fn check_revision(app: &App, grant: &crate::Grant) -> anyhow::Result<()> {
+    ensure!(
+        stored_bundle(app, &grant.plugin, None).await?.revision == grant.revision,
+        "connection changed"
+    );
+    Ok(())
 }
 
 async fn stored_bundle(app: &App, provider: &str, scope: Option<i64>) -> anyhow::Result<Bundle> {
@@ -499,32 +515,37 @@ async fn verify_model(app: &App, key: &str, model_id: &str) -> Result<bool, ApiE
     Ok(model.tools)
 }
 
+// Compatibility bridge for the old Apps form until generated setup is active.
+async fn candidate_read(
+    app: &App,
+    provider: &str,
+    key: &str,
+    operation: &str,
+    args: Value,
+) -> anyhow::Result<Value> {
+    let broker = crate::broker::Broker::new(
+        app.tools.registry.clone(),
+        std::sync::Arc::new(grants::PgStore(app.clone())),
+        app.http.clone(),
+    );
+    #[cfg(test)]
+    let broker = match &app.tools.endpoint {
+        Some(url) => broker.with_rewrite(url),
+        None => broker,
+    };
+    Ok(broker
+        .scoped_read(provider, operation, args, None, key)
+        .await?
+        .data)
+}
+
 async fn verify_source(app: &App, key: &str, source: &Source) -> Result<String, ApiError> {
-    if source.project_id == Source::ALL {
-        let orgs = app
-            .providers
-            .sentry_choices(key, None, None)
-            .await
-            .map_err(|_| ApiError::bad("Cannot discover Sentry organizations. Check org:read."))?;
-        for org in orgs.iter().take(20) {
-            let projects = app
-                .providers
-                .sentry_choices(key, Some(org), None)
-                .await
-                .map_err(|_| {
-                    ApiError::bad("Cannot list Sentry projects. Check organization access.")
-                })?;
-            if !projects.is_empty() {
-                return Ok(Source::ALL.into());
-            }
-        }
-        return Err(ApiError::bad(
-            "No accessible Sentry projects in the first 20 organizations.",
-        ));
-    }
-    app.providers.verify_sentry(key, source).await
-        .ok().filter(|id| !id.is_empty())
-        .ok_or_else(|| ApiError::bad("Cannot verify Sentry issue access. Check the token, organization, project and environment."))
+    let result = candidate_read(app, Provider::Sentry.name(), key, "verify", json!(source))
+        .await
+        .map_err(|_| {
+            ApiError::bad("Cannot verify issue access. Check the saved connection and scope.")
+        })?;
+    field(result["project_id"].as_str().map(str::to_owned))
 }
 
 const TEST_TTL: Duration = Duration::from_secs(300);
@@ -633,75 +654,17 @@ async fn test_connection(app: &App, session: auth::Session, req: TestRequest) ->
             let tools = verify_model(&app, &key, &id).await?;
             Selection::Model { id, tools }
         }
-        Provider::Sentry if req.target.as_deref() == Some("all") => {
-            if req.org.is_some() || req.project.is_some() || req.environment.is_some() {
-                return Err(ApiError::bad(
-                    "Choose either all projects or one Sentry target.",
-                ));
-            }
-            let source = Source::all_projects();
-            verify_source(&app, &key, &source).await?;
-            Selection::Source(source)
-        }
         Provider::Sentry => {
-            if req.target.is_some() {
-                return Err(ApiError::bad("Unknown Sentry scope."));
+            let args = json!({"target":req.target,"org":req.org,"project":req.project,"environment":req.environment});
+            let result=candidate_read(&app,req.provider.name(),&key,"configure",args).await
+                .map_err(|_|ApiError::bad("Cannot verify Sentry access. Check the token, organization, project and environment."))?;
+            if result.get("choose").is_some() {
+                return Ok(Json(result));
             }
-            // Resolve one level at a time. Only a complete, verified source
-            // creates a test proof. Never silently choose among multiple matches.
-            let mut scope = HashMap::<&str, String>::new();
-            for (name, supplied, failure, empty) in [
-                (
-                    "org",
-                    req.org,
-                    "Cannot list Sentry organizations. Check the token and org:read.",
-                    "No supported Sentry organizations are visible to this token.",
-                ),
-                (
-                    "project",
-                    req.project,
-                    "Cannot list Sentry projects. Check organization access and org:read.",
-                    "No supported Sentry projects are visible in this organization.",
-                ),
-                (
-                    "environment",
-                    req.environment,
-                    "Cannot list Sentry environments. Check project access and project:read.",
-                    "No supported Sentry environments found. Check that the project has received events.",
-                ),
-            ] {
-                let value = if supplied.is_some() {
-                    field(supplied)?
-                } else {
-                    let mut options = app
-                        .providers
-                        .sentry_choices(
-                            &key,
-                            scope.get("org").map(String::as_str),
-                            scope.get("project").map(String::as_str),
-                        )
-                        .await
-                        .map_err(|_| ApiError::bad(failure))?;
-                    match options.len() {
-                        0 => return Err(ApiError::bad(empty)),
-                        1 => options.remove(0),
-                        _ => {
-                            return Ok(Json(
-                                json!({"choose":name,"options":options,"scope":scope}),
-                            ));
-                        }
-                    }
-                };
-                scope.insert(name, value);
-            }
-            let mut source = Source {
-                org: field(scope.remove("org"))?,
-                project: field(scope.remove("project"))?,
-                environment: field(scope.remove("environment"))?,
-                project_id: String::new(),
-            };
-            source.project_id = verify_source(&app, &key, &source).await?;
-            Selection::Source(source)
+            Selection::Source(
+                serde_json::from_value(result)
+                    .map_err(|_| ApiError::bad("Invalid connection scope."))?,
+            )
         }
     };
     let id = Uuid::new_v4();
