@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { expect, test as base, type Page } from "@playwright/test";
-import type { Model, LoginSession, Settings } from "../src/types";
+import type { Model, LoginSession, Settings, CredentialForm } from "../src/types";
 
 const flash = { id: "google/gemini-2.5-flash", name: "Gemini Flash", chat: true, tools: true };
 const chat = { id: "deepseek/deepseek-r1", name: "DeepSeek R1", chat: true, tools: false };
@@ -537,7 +537,7 @@ test("Sentry requests only ambiguous choices and clears them on token changes", 
 });
 
 test("GitHub App uses the installation without user OAuth credentials", async ({ page, api }) => {
-  api.settings = { ...live, github_app_owner: "acme" };
+  api.settings = { ...live, github_app_available: true };
   api.expectPost(
     "github/authorize",
     { revision: 4 },
@@ -601,4 +601,129 @@ test("a setup link survives Slack login and still waits for activation", async (
   await button(page, /Claim ownership/).click();
   await expect(page.getByText("#engineering · C123")).toBeVisible();
   await expect(button(page, /Activate Hoot →/)).toBeEnabled();
+});
+
+const linearClient: CredentialForm = {
+  provider: "linear",
+  id: "linear",
+  label: "Linear OAuth",
+  source: "none",
+  callback: "https://hoot.local/auth/linear/callback",
+  fields: [
+    { name: "client_id", label: "Client ID", kind: "text", max_bytes: 256 },
+    { name: "client_secret", label: "Client secret", kind: "secret", max_bytes: 4096 },
+  ],
+};
+const githubApp: CredentialForm = {
+  provider: "github",
+  id: "github_app",
+  label: "GitHub App",
+  source: "none",
+  callback: "https://hoot.local/auth/github/callback",
+  fields: [
+    { name: "app_id", label: "App ID", kind: "text", max_bytes: 20 },
+    { name: "slug", label: "App slug", kind: "text", max_bytes: 100 },
+    { name: "owner", label: "Installation owner", kind: "text", max_bytes: 39 },
+    { name: "private_key", label: "Private key", kind: "file", accept: ".pem", max_bytes: 8192 },
+  ],
+};
+async function openApp(page: Page, name: string) {
+  await page.goto("/");
+  await button(page, /^Apps$/).click();
+  const card = page
+    .locator("section.panel")
+    .filter({ has: page.getByRole("heading", { name, exact: true }) });
+  await card.getByRole("button", { name: "Connect" }).click();
+}
+
+test("OAuth credentials are write-only and saving enables login immediately", async ({
+  page,
+  api,
+}) => {
+  api.settings = { ...live, credential_forms: [linearClient, githubApp] };
+  api.expectPost(
+    "settings/credentials",
+    {
+      revision: 4,
+      id: linearClient.id,
+      fields: { client_id: "client", client_secret: "test-only" },
+    },
+    {
+      ...live,
+      revision: 5,
+      linear_oauth_available: true,
+      credential_forms: [{ ...linearClient, source: "database" }],
+    },
+  );
+  api.expectPost(
+    "settings/credentials",
+    { revision: 5, id: linearClient.id, fields: {} },
+    { ...api.settings, revision: 6 },
+  );
+  await openApp(page, "Linear");
+  await expect(button(page, /GitHub App credentials/)).toHaveCount(0);
+  const toggle = button(page, /Linear OAuth credentials/);
+  await toggle.click();
+  await expect(page.getByText(linearClient.callback)).toBeVisible();
+  const secret = page.getByLabel("Client secret");
+  await expect(secret).toHaveAttribute("type", "password");
+  await secret.fill("discarded");
+  await toggle.click();
+  await toggle.click();
+  await expect(secret).toHaveValue("");
+  await page.getByLabel("Client ID").fill("client");
+  await secret.fill("test-only");
+  await button(page, /^Save credentials$/).click();
+  await expect(button(page, /^Connect with Linear$/)).toBeVisible();
+  await expect(toggle).toContainText("Saved in Hoot");
+  await toggle.click();
+  await expect(secret).toHaveValue("");
+  page.once("dialog", (dialog) => dialog.accept());
+  await button(page, /^Delete saved credentials$/).click();
+  await expect(toggle).toContainText("Set up");
+  await expect(button(page, /^Connect with Linear$/)).toHaveCount(0);
+});
+
+test("GitHub upload enforces the size limit and sends base64 bytes to Hoot", async ({
+  page,
+  api,
+}) => {
+  api.settings = { ...live, credential_forms: [githubApp] };
+  const pem = Buffer.from("synthetic + / =\r\n");
+  api.expectPost(
+    "settings/credentials",
+    {
+      revision: 4,
+      id: githubApp.id,
+      fields: {
+        app_id: "123",
+        slug: "hoot-team",
+        owner: "acme",
+        private_key: pem.toString("base64"),
+      },
+    },
+    {
+      ...live,
+      revision: 5,
+      github_app_available: true,
+      credential_forms: [{ ...githubApp, source: "database" }],
+    },
+  );
+  await openApp(page, "GitHub");
+  await button(page, /GitHub App credentials/).click();
+  const file = page.getByLabel(/Private key/);
+  await expect(file).toHaveAttribute("accept", ".pem");
+  for (const buffer of [Buffer.alloc(8193), pem]) {
+    await page.getByLabel("App ID").fill("123");
+    await page.getByLabel("App slug").fill("hoot-team");
+    await page.getByLabel("Installation owner").fill("acme");
+    await file.setInputFiles({ name: "fixture.pem", mimeType: "application/x-pem-file", buffer });
+    await button(page, /^Save credentials$/).click();
+    if (buffer !== pem) {
+      await expect(page.getByRole("alert")).toContainText("8192 bytes");
+      await expect(file).toHaveValue("");
+    }
+  }
+  await expect(button(page, /Log in with GitHub/)).toBeVisible();
+  await expect(file).toHaveCount(0);
 });

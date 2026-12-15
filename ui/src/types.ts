@@ -11,14 +11,29 @@ export type Session = Member & {
 };
 export type LoginSession = Session | { role: "anonymous"; team_id: string };
 export type Source = { org: string; project: string; environment: string };
+export type CredentialForm = {
+  id: string;
+  provider: string;
+  label: string;
+  source: "database" | "environment" | "none";
+  callback: string;
+  fields: {
+    name: string;
+    label: string;
+    kind: "text" | "secret" | "file";
+    accept?: string;
+    max_bytes: number;
+  }[];
+};
 export type Settings = {
+  credential_forms?: CredentialForm[];
   channels?: (Channel & { active: boolean; reply_mode: string; pending_sources: Provider[] })[];
   pending_sources?: Provider[];
   active: boolean;
   revision: number;
   channel: string | null;
   github?: string | null;
-  github_app_owner?: string | null;
+  github_app_available?: boolean;
   github_oauth_available?: boolean;
   linear_oauth_available?: boolean;
   linear_oauth?: boolean;
