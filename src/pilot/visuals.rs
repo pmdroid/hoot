@@ -332,36 +332,30 @@ async fn requested_diagram_posts_one_threaded_png_with_working_buttons(db: PgPoo
         .choices
         .lock()
         .unwrap()
-        .extend(draw("Here it is."));
+        .extend(draw("Rulecheck checks files against rules."));
     p.mention(2, "U1", ASK).await?;
     p.slack.missing_files_scope.store(false, Ordering::Relaxed);
     assert_eq!(p.posted().len(), 2);
-    assert!(
-        p.slack
-            .sent
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .3
-            .contains("files:write")
-    );
+    let missing = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert!(missing.contains("files:write"));
+    assert!(missing.contains("Rulecheck checks files against rules."));
+    assert!(missing.contains("```\n[Load rules]"));
+    assert!(!crate::artifacts::has_markup(&missing));
 
     // 7. Renderer failure: a short explanation and no markup.
     p.renderer.fail.store(true, Ordering::Relaxed);
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[
-            ("artifact_create_html", json!({"html":RULECHECK})),
-            ("artifact_render_png", json!({})),
-        ]),
-        smart_reply(RULECHECK),
-    ]);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend(draw("Rulecheck reports violations in CI."));
     p.mention(3, "U1", ASK).await?;
     p.renderer.fail.store(false, Ordering::Relaxed);
-    assert_eq!(
-        p.slack.sent.lock().unwrap().last().unwrap().3,
-        crate::visuals::RENDER_FAILED
-    );
+    let failed = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert!(failed.contains(crate::visuals::RENDER_FAILED));
+    assert!(failed.contains("Rulecheck reports violations in CI."));
+    assert!(failed.contains("[Load rules]\n  ↓\n[Scan repository]"));
+    assert!(!crate::artifacts::has_markup(&failed));
     assert_eq!(p.posted().len(), 2);
 
     // 8. External mutations keep their approval.
@@ -447,6 +441,50 @@ async fn ambient_posts_and_tool_data_never_render(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn explain_rulecheck_inline_then_render_one_corrected_png(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.renderer.fail.store(true, Ordering::Relaxed);
+    p.slack.missing_files_scope.store(true, Ordering::Relaxed);
+    let flow = "Rulecheck checks repository conventions.\n\n```\n[Rules] → [Scan] → [Report]\n```";
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply(flow));
+    p.mention(1, "U1", "explain how Rulecheck works with a diagram")
+        .await?;
+    assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 0);
+    assert!(p.slack.files.lock().unwrap().is_empty());
+    assert!(p.slack.sent.lock().unwrap()[0].3.contains(flow));
+
+    p.renderer.fail.store(false, Ordering::Relaxed);
+    p.slack.missing_files_scope.store(false, Ordering::Relaxed);
+    assert!(!crate::agent::valid_arguments(
+        "artifact_create_html",
+        r#"{"html":"<svg>private</svg>"}"#
+    ));
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend(draw("Rulecheck checks repository conventions."));
+    p.mention(2, "U1", "Render the Rulecheck diagram as a PNG")
+        .await?;
+    assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(p.slack.files.lock().unwrap().len(), 1);
+    assert_eq!(p.posted().len(), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue_runs WHERE proposal IS NOT NULL")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn corrected_html_renders_only_the_valid_batch(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     let mut bad = batch(&[
@@ -461,7 +499,8 @@ async fn corrected_html_renders_only_the_valid_batch(db: PgPool) -> Result<()> {
         .lock()
         .unwrap()
         .extend([bad, corrected, caption]);
-    p.mention(1, "U1", ASK).await?;
+    p.mention(1, "U1", "Render the Rulecheck diagram as a PNG")
+        .await?;
     assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
     assert_eq!(p.posted().len(), 1);
     let prompts = p.providers.prompts.lock().unwrap();

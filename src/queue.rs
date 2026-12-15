@@ -649,7 +649,9 @@ pub async fn cleanup(app: &App) -> Result<()> {
     ] {
         sqlx::query(stmt).bind(&app.config.team_id).execute(&app.db).await?;
     }
-    Ok(())
+    crate::notes::cleanup(&app.db)
+        .await
+        .map_err(|_| anyhow::anyhow!("note cleanup failed"))
 }
 
 #[cfg(test)]
@@ -696,6 +698,24 @@ mod tests {
         assert_eq!(out.id, job.id);
         assert!(mark_sending(app, &out).await?);
         confirm(app, &out, ts).await
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn note_cleanup_failure_does_not_retain_expired_chat(pool: PgPool) -> Result<()> {
+        let app = active(pool).await?;
+        assert!(admit(&app, &event("U1", "1.0", "1.0")).await?);
+        sqlx::raw_sql(
+            "UPDATE queue_runs SET expires_at=now()-interval '1 second'; DROP TABLE note_files",
+        )
+        .execute(&app.db)
+        .await?;
+        assert!(cleanup(&app).await.is_err());
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_runs")
+            .fetch_one(&app.db)
+            .await?;
+        assert_eq!(remaining, 0);
+        Ok(())
     }
 
     #[sqlx::test(migrations = "./migrations")]

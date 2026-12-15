@@ -11,6 +11,7 @@ pub mod auth;
 pub(crate) mod broker;
 pub mod config;
 pub(crate) mod diag;
+mod notes;
 mod plugins;
 pub mod policy;
 pub mod providers;

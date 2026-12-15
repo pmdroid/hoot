@@ -13,6 +13,11 @@ use crate::{
     queue, settings, telemetry,
 };
 
+/// Only the maintenance worker can construct the capability for note writes.
+pub(crate) struct NoteMaintenance(());
+#[cfg(test)]
+pub(crate) const TEST_MAINTENANCE: NoteMaintenance = NoteMaintenance(());
+
 pub(crate) async fn query(
     app: &App,
     job: &Job,
@@ -375,7 +380,11 @@ async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Re
         Ok(answer) => {
             let notes = answer.notes;
             if notes.render_failed {
-                return Ok(crate::visuals::RENDER_FAILED.into());
+                return Ok(crate::visuals::fallback(
+                    notes.html.as_deref().unwrap_or_default(),
+                    &answer.text,
+                    crate::visuals::RENDER_FAILED,
+                ));
             }
             if let Some(question) = notes.clarification {
                 return Ok(question);

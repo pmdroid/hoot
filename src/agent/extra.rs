@@ -138,8 +138,8 @@ tools! {
     "slack_set_response_mode",Behavior,Mode,always,"","Change ongoing participation only on the current speaker’s request. For past messages use slack_read_channel. Hoot verifies permissions and handles confirmation.",{"mode":"smart"};
     "hoot_list_connections",Connections,Empty,always,"","Inspect installed apps, current model and channel response mode. For a live test or setup use hoot_manage_connection.",{};
     "hoot_manage_connection",Manage,Manage,always,"","Admin only. Test or set up one connection, or propose disconnection and pause Hoot. To see the current configuration use hoot_list_connections.",{"provider":"openrouter","operation":"test"};
-    "artifact_create_html",Mockup,Html,always,"","Stage a diagram, mockup or other visual only when explicitly requested. Use headings for the title and sections. Then call artifact_render_png once. This cannot create arbitrary files or attachments.",{"html":"<main><h1>Flow</h1><p>Queue → Worker</p></main>"};
-    "artifact_render_png",Render,Empty,always,"","Render the staged artifact_create_html fragment once to a 1200x900 PNG. Hoot posts the image in this thread with Download HTML and Regenerate buttons. No approval or upload step is needed. Reply with one short caption. Never repeat the HTML.",{};
+    "artifact_create_html",Mockup,Html,always,"","Stage a requested diagram (steps or relationships) or mockup (screen layout). Use static boxes and text arrows. Then call artifact_render_png once.",{"html":"<div style='display:flex;gap:8px'><div style='border:1px solid'>Input</div>→<div style='border:1px solid'>Check</div></div>"};
+    "artifact_render_png",Render,Empty,always,"","Render the staged artifact_create_html fragment once to a 1200x900 PNG. Hoot posts the image in this thread with Download HTML and Regenerate buttons. No approval or upload step is needed. Explain the visual in one short caption. Never repeat the HTML.",{};
     // Linear: descriptions, schemas and guidance live in plugins/linear/tools.ts.
     "linear_list_projects",Projects,Directory,linear,"linear/Projects";
     "linear_list_teams",Teams,Directory,linear,"linear/Teams";

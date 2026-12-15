@@ -150,11 +150,7 @@ pub(crate) fn argument_hint(code: &str) -> &'static str {
         "schema" => {
             "Use only declared fields, required keys, exact types, enum values and ranges from the offered schema."
         }
-        "oversize" => "Shorten the HTML fragment to at most 2400 UTF-8 bytes.",
-        "unbalanced" | "unclosed_tag" => "Close each element in order.",
-        "too_deep" => "Limit nesting to 20 elements.",
-        "unsafe_style" | "unsupported_attribute" => "Use only simple inline styles without URLs.",
-        _ => "Use a static HTML fragment with div boxes and plain text labels.",
+        _ => crate::artifacts::hint(code),
     }
 }
 

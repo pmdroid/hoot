@@ -46,7 +46,7 @@ args!(Manage {
     operation: String
 });
 args!(Html {
-    /// Static fragment, 1–2400 UTF-8 bytes, no NUL. Balance up to 20 nested div, span, p, section, main, h1, h2, h3, button, strong, ul or li tags. Only double-quoted style with ASCII letters, digits, spaces and .-:#%,;() is allowed. No url, scripts or images.
+    /// Static fragment, 1–2400 UTF-8 bytes before and after normalization, depth up to 20. Balance div, span, p, section, main, h1-h4, button, strong, em, ul, ol, li, pre and code. Only br is void. Use quoted inline styles for simple colors, spacing, borders and typography. Classes are stripped. No functions, URLs, scripts or images.
     #[schemars(length(min = 1, max = 2400), extend("x-maxUtf8Bytes" = 2400))]
     html: String
 });
