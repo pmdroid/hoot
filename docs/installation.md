@@ -179,6 +179,8 @@ Reapply the database grants above, which now include the three tables, before se
 
 Migration 0025 records opaque note IDs and revisions with queued answers so another worker can recheck them before posting. Existing queue grants apply. Drain pending deliveries and stop all replicas before running the rollback script in `migrations/rollback/0025_recall.sql`.
 
+Note publication locks the mutable installation row. The documented `SELECT, INSERT` privileges on `plugin_pins` are sufficient. After upgrading all workers, if you granted a column-level workaround solely for this issue, run `REVOKE UPDATE (run_id) ON plugin_pins FROM hoot_app;` as the grantor. Check `notes.save` and `notes.learn` for the error variant when troubleshooting. See [Slack notes setup](slack.md) for optional DM access.
+
 Migration 0023 adds encrypted Markdown files, privacy purge markers and work receipts. Reapply the grants above before restarting Hoot. Keep the installation key and key ID with your backups. Changing the key without migrating the notes makes them inaccessible. The migration leaves chat retention unchanged.
 
 To roll back, stop every newer replica and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0023_notes.sql) with `psql -1` as the migration role. This deletes all notes, revisions and work receipts.

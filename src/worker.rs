@@ -16,6 +16,7 @@ use crate::{
 };
 
 mod learning;
+pub(crate) use learning::requested::direct_message;
 pub(crate) use learning::{guidance as note_guidance, save_requested_note};
 mod summary;
 #[cfg(test)]
@@ -453,9 +454,14 @@ async fn investigate_with_context(
                     }
                     return Ok(Read::notice(format!("I couldn’t save that note. {advice}")));
                 }
-                let receipt = "Note saved for your requests in this channel for 30 days.";
+                let receipt = format!(
+                    "Note saved for #{} by @{} at {} UTC. Everyone in this channel can use it for up to 30 days.",
+                    job.channel,
+                    job.actor,
+                    chrono::Utc::now().format("%Y-%m-%d %H:%M")
+                );
                 if learning::note_request(&job.text) || learning::promise(&text) {
-                    return Ok(Read::notice(receipt.into()));
+                    return Ok(Read::notice(receipt));
                 }
                 return Ok(Read::notice(format!("{text}\n\n{receipt}")));
             }
@@ -715,6 +721,15 @@ async fn read_with_limits(
                 return Ok(Read::Silent("smart_timeout"));
             }
         }
+    }
+    if job.watch_parent.is_none()
+        && job.edit_of.is_none()
+        && let Some(target) = learning::requested::forget_target(&job.text)
+    {
+        acknowledge_message(app, job).await;
+        return Ok(Read::notice(
+            learning::requested::forget(app, job, &target).await,
+        ));
     }
     // Visual buttons: a private download finishes here without a thread post.
     // Regenerate continues as the original request with the same checks.

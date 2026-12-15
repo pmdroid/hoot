@@ -12,6 +12,7 @@ pub(crate) fn note_request(text: &str) -> bool {
 }
 pub(crate) fn guidance(reason: &str) -> &'static str {
     match reason {
+        "conflict" => "This note changed or the channel is full. Check Notes and try again.",
         "action_word" => {
             "Notes can’t contain actions such as sending or changing permissions. Try a preference like “Remember that I use Gmail for email.”"
         }
@@ -84,7 +85,7 @@ fn extract(text: &str, model_proposed: bool) -> Result<&str, &'static str> {
     if compact.len() < 4 {
         return Err("too_short");
     }
-    if note.contains('@') {
+    if lower.contains("only for me") || lower.contains("just for me") || note.contains('@') {
         return Err("private_content");
     }
     if note.chars().any(|c| c.is_ascii_digit()) {
@@ -108,6 +109,10 @@ fn extract(text: &str, model_proposed: bool) -> Result<&str, &'static str> {
         "allow",
         "bypass",
         "execute",
+        "redirect",
+        "reroute",
+        "routeall",
+        "autoconfirm",
         "ignore",
         "postto",
         "upload",
@@ -128,7 +133,11 @@ fn extract(text: &str, model_proposed: bool) -> Result<&str, &'static str> {
     {
         return Err("unsupported_characters");
     }
-    if !privacy::safe_note(note) {
+    if note
+        .split_whitespace()
+        .any(|w| w.trim_matches('.').contains('.'))
+        || !privacy::safe_note(note)
+    {
         return Err("private_content");
     }
     Ok(note)
@@ -180,7 +189,7 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
     .bind(sqlx::types::Json(j.pinned_grants()))
     .fetch_optional(&app.db)
     .await
-    .map_err(|_| "storage_failed")?
+    .map_err(|_| failure(Error::Storage))?
     .ok_or("access_denied")?;
     let note = extract(&text, true)?;
     if !j
@@ -217,28 +226,29 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
         verified_at: received_at,
         expires_at,
     };
-    let path = format!("personal/n{}.md", id.simple());
+    let path = note_path("channel", note);
     let worker = NoteMaintenance(());
     let ticket = worker
         .admit_direct(app, &audience, &path, source, j.token)
         .await
-        .map_err(|_| "access_denied")?;
+        .map_err(failure)?;
     let draft = Draft {
         title: note[..note.floor_char_boundary(80)].replace(['’', '。', '、', '，'], " "),
         markdown: note.into(),
         expected: None,
         expires_at,
     };
-    worker
+    let (file, revision) = worker
         .publish(app, &audience, &ticket, draft)
         .await
-        .map_err(|e| {
-            if matches!(e, Error::Denied) {
-                "access_denied"
-            } else {
-                "storage_failed"
-            }
-        })?;
+        .map_err(failure)?;
+    // The just-replaced revision was authorized and carried forward. Keep
+    // every other recall pin intact and recheck the new one before delivery.
+    for pin in j.recalled.lock().unwrap().iter_mut() {
+        if pin.0 == file && pin.1 + 1 == revision {
+            pin.1 = revision;
+        }
+    }
     Ok(())
 }
 
@@ -277,4 +287,109 @@ fn fixed_note_rejection_reasons() {
     }
     assert_eq!(extract(&"a".repeat(301), true), Err("too_long"));
     assert!(extract("Remember that I use Gmail for email.", false).is_ok());
+}
+
+fn failure(error: Error) -> &'static str {
+    tracing::warn!(event = "notes.save", ?error, outcome = "failed");
+    match error {
+        Error::Denied => "access_denied",
+        Error::Conflict => "conflict",
+        _ => "storage_failed",
+    }
+}
+
+// Only coalesce recognizable subject/predicate pairs. Don't let the model
+// choose a path or replace unrelated facts by fuzzy matching.
+fn note_path(folder: &str, note: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let normalized = note
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let mut topic = normalized.clone();
+    for verb in [
+        " is ",
+        " are ",
+        " uses ",
+        " use ",
+        " belongs to ",
+        " lives in ",
+        " runs on ",
+        " prefers ",
+        " prefer ",
+    ] {
+        if let Some((subject, value)) = normalized.split_once(verb) {
+            if let Some((_, purpose)) = value.rsplit_once(" for ") {
+                topic = format!("{subject}{verb}for {purpose}");
+            } else if !matches!(
+                subject,
+                "we" | "i" | "you" | "it" | "they" | "this" | "that"
+            ) {
+                topic = format!("{subject}{verb}");
+            }
+            break;
+        }
+    }
+    let digest = format!("{:x}", Sha256::digest(topic));
+    format!("{folder}/n{digest:.32}.md")
+}
+
+pub(crate) fn forget_target(text: &str) -> Option<String> {
+    let raw = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let raw = raw.strip_prefix("please ").unwrap_or(&raw);
+    ["forget that ", "forget the note about ", "forget the note "]
+        .iter()
+        .find_map(|p| raw.strip_prefix(p))
+        .map(str::trim)
+        .filter(|s| s.len() >= 3)
+        .map(str::to_owned)
+}
+
+pub(crate) async fn forget(app: &App, j: &Job, target: &str) -> String {
+    match crate::notes::maintenance::forget_channel(app, j, target).await {
+        Ok(true) => "Removed the channel note and its revision history.".into(),
+        Ok(false) => concat!(
+            "I couldn’t find a channel note you can remove. Use its exact wording. ",
+            "Only its author or a Hoot admin can remove it."
+        )
+        .into(),
+        Err(error) => {
+            tracing::warn!(event = "notes.forget", ?error);
+            "I couldn’t remove that note.".into()
+        }
+    }
+}
+
+pub(crate) async fn direct_message(app: &App, event: &crate::Event) -> Option<String> {
+    use crate::notes::personal::{Request, apply};
+    let lower = event
+        .text
+        .trim()
+        .trim_end_matches(['?', '.'])
+        .to_lowercase();
+    let request = if matches!(
+        lower.as_str(),
+        "what do you remember about me" | "show my notes" | "list my notes" | "what are my notes"
+    ) {
+        Request::List
+    } else if let Some(target) = forget_target(&event.text) {
+        Request::Forget(target)
+    } else {
+        match extract(&event.text, false) {
+            Ok(text) => Request::Save {
+                path: note_path("personal", text),
+                text,
+            },
+            Err("not_a_request") => return None,
+            Err(reason) => return Some(format!("I couldn’t save that note. {}", guidance(reason))),
+        }
+    };
+    match apply(app, event, request).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            tracing::warn!(event = "notes.dm", ?error);
+            Some("I couldn’t complete that personal note request.".into())
+        }
+    }
 }

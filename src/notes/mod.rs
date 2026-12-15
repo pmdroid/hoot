@@ -5,6 +5,7 @@
 mod crypto;
 pub(crate) mod dashboard;
 pub(crate) mod maintenance;
+pub(crate) mod personal;
 #[cfg(test)]
 mod tests;
 

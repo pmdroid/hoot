@@ -271,3 +271,9 @@ test("projects require confirmation and clear stale content on lost membership",
   expect(changes).toEqual([{ version: "revision", change: "forget" }]);
   await expect(page.getByText(/Run canary/)).toHaveCount(0);
 });
+
+test("a channel note shows the author, time and how to forget it", async ({ page, api }) => {
+  api.note = { ...fixture.document, saved_by: "U42", path: "channel/nexample.md" };
+  await page.goto("/?memory=" + api.note.id);
+  await expect(page.getByText(/Saved by @U42 on/)).toContainText("forget that");
+});

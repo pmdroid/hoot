@@ -32,6 +32,7 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 | `chat:write` | Show progress and post replies in the original thread. |
 | `reactions:write` | Mark each accepted message with 🦉. |
 | `files:write` | Optional. Post requested mockups and diagrams as images. |
+| `im:history` | Optional. Receive `message.im` events for personal notes. |
 | `im:write` | Optional. Send **Download HTML** files to the requester's direct messages. |
 
 Hoot adds 🦉 to each message it starts reading, including follow-ups in active threads. The owl stays on that message after the reply. Existing installations should add `reactions:write` under **OAuth & Permissions → Bot Token Scopes** and reinstall the app. If Slack denies the reaction, Hoot still answers.
@@ -39,6 +40,14 @@ Hoot adds 🦉 to each message it starts reading, including follow-ups in active
 For requests taking longer than half a second, Hoot shows **Hoot is working…** in the original thread using [Slack’s native status indicator](https://docs.slack.dev/reference/methods/assistant.threads.setStatus/). While work continues, Hoot updates that same indicator at most once every five seconds when the stage changes. Labels reflect model requests, running checks or final synthesis. Hoot clears the indicator when work ends, including timeout and loss of access. Slack also clears it on reply or after two minutes. If the workspace rejects status updates, replies still work. No extra scopes are needed.
 
 Short answers stay in one reply. Long answers continue in the same thread, with up to four 3,000-character sections per post. Only the first post mentions the requester. Hoot waits for confirmation before scheduling the next part and rechecks access each time. A rate limit retries that part. An uncertain write waits for a verified Slack echo. Earlier posts remain visible if access changes, but only a fully confirmed answer enters shared history.
+
+### Remembering and forgetting notes
+
+In an active channel, “@Hoot remember that checkout uses Redis” saves a shared note. Everyone with access to that channel and its approved sources can recall it. The receipt shows the author and time. In **Memory**, select the channel and the **Channel** topic to see explicit notes and revisions. The author of the current revision or a Hoot admin in the channel can say “@Hoot forget that checkout uses Redis” with the exact current wording to remove the file and its history. This leaves Slack messages and earlier conversation history intact.
+
+To enable personal notes, enable the Messages tab and user messages in **App Home**, add `im:history`, subscribe to the bot event `message.im` and reinstall the app. With an active workspace, try “Remember that I use Gmail for email”, “What do you remember about me?” or “Forget that I use Gmail for email” in a one-to-one DM with Hoot. This DM path handles notes only. It keeps personal notes out of shared conversations, the dashboard and model requests. It ignores unrelated messages.
+
+Both kinds of notes use the same content screen, encrypted storage, up to five prior revisions and a maximum lifetime of 30 days from the first statement. Repeating a recognizable subject and relation with a new value, such as “checkout uses Postgres”, updates the note. Different phrasing can produce a separate note. Notes never change permissions, destinations or approvals. Existing requester-only notes retain their original visibility.
 
 ### Approving a change
 

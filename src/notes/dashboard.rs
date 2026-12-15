@@ -42,9 +42,18 @@ struct Summary {
     id: Uuid,
     channel: String,
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_by: Option<String>,
     title: String,
     updated_at: DateTime<Utc>,
     snippet: String,
+}
+
+fn author(path: &str, version: &Version) -> Option<String> {
+    if !path.starts_with("channel/") {
+        return None;
+    }
+    version.sources.first()?.actor.clone()
 }
 
 struct Visible {
@@ -198,6 +207,7 @@ async fn list(
         items.push(Summary {
             id: file.id,
             channel,
+            saved_by: author(&file.path, &current),
             path: file.path,
             title: current.title,
             updated_at: current.updated_at,
@@ -229,6 +239,8 @@ struct Document {
     id: Uuid,
     channel: String,
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_by: Option<String>,
     title: String,
     markdown: String,
     learned_at: DateTime<Utc>,
@@ -291,6 +303,7 @@ async fn read(
     Ok(Json(Document {
         id: file.id,
         channel,
+        saved_by: author(&file.path, version),
         path: file.path,
         title: version.title.clone(),
         markdown: display(&version.markdown),

@@ -7,7 +7,14 @@ export const description =
   "Hoot learns from Slack conversations and updates these notes in the background.";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const limit = 10;
-type FileInfo = { id: string; title: string; path: string; channel: string; updated_at: string };
+type FileInfo = {
+  saved_by?: string;
+  id: string;
+  title: string;
+  path: string;
+  channel: string;
+  updated_at: string;
+};
 type Results = {
   items: (FileInfo & { snippet: string })[];
   total: number;
@@ -280,7 +287,10 @@ function Index({
                   {file.path} · {file.channel}
                 </code>
               </span>
-              <small>{date(file.updated_at)}</small>
+              <small>
+                {file.saved_by && `Saved by @${file.saved_by} · `}
+                {date(file.updated_at)}
+              </small>
               <span aria-hidden="true">→</span>
             </button>
           ))}
@@ -333,7 +343,14 @@ function Reader({
         <div className="tight">
           <h3>Channels with access</h3>
           <p>{note.channel}</p>
-          <p>Learned {date(note.learned_at)}</p>
+          {note.saved_by ? (
+            <p>
+              Saved by @{note.saved_by} on {date(note.updated_at)}. The author or a Hoot admin can
+              ask Hoot in this channel to “forget that” followed by the exact note.
+            </p>
+          ) : (
+            <p>Learned {date(note.learned_at)}</p>
+          )}
         </div>
         <div className="tight divider">
           <h3>Source conversations</h3>

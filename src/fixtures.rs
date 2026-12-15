@@ -151,6 +151,9 @@ impl Slack for FakeSlack {
             Delivery::Sent(format!("200.{:06}", sent.len()))
         }
     }
+    async fn personal_reply(&self, channel: &str, text: &str) -> Result<()> {
+        self.ephemeral(channel, "", None, text).await
+    }
     async fn ephemeral(
         &self,
         channel: &str,

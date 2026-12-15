@@ -279,6 +279,11 @@ fn reply(
         }
     } else {
         for part in markdown::sections(text, Some((source, dashboard))) {
+            // Only the verified destination and requester can become Slack markup.
+            let part = part.replace(
+                &format!("Note saved for #{channel} by @{actor} at "),
+                &format!("Note saved for <#{channel}> by <@{actor}> at "),
+            );
             blocks.push(json!({"type":"section","expand":true,"text":{"type":"mrkdwn","verbatim":true,"text":part}}));
         }
     }
@@ -674,6 +679,23 @@ impl Slack for Client {
     async fn expanded_thread(&self, job: &Job) -> Option<Thread> {
         self.read_thread(job, true).await
     }
+    async fn personal_reply(&self, channel: &str, text: &str) -> Result<()> {
+        ensure!(valid_id(channel, "D"), "invalid direct message");
+        let body = json!({"channel":channel,"text":text,"mrkdwn":false,"parse":"none","unfurl_links":false,"unfurl_media":false});
+        let (_, data) = request(
+            self.http
+                .post(format!("{}/chat.postMessage", self.api()))
+                .bearer_auth(&self.config.bot_token)
+                .json(&body),
+        )
+        .await?;
+        ensure!(
+            data["ok"] == true && data["channel"] == channel,
+            "direct message failed"
+        );
+        Ok(())
+    }
+
     async fn invite(&self, channel: &str, url: &str) -> Result<()> {
         let body = json!({"channel":channel,"text":format!("Thanks for inviting Hoot! A Hoot admin can <{url}|set up this channel>. I’ll wait for approval before answering questions."),"unfurl_links":false,"unfurl_media":false});
         let req = self

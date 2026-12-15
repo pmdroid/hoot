@@ -1113,3 +1113,22 @@ async fn approval_and_no_hook_receipt_are_requester_only() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+#[test]
+fn only_local_human_ims_can_enter_personal_notes() {
+    let mut payload = human();
+    payload["event"] = json!({"type":"message","channel":"D1","channel_type":"im","ts":TS,"user":"U2","text":"Remember that I use Gmail"});
+    assert!(matches!(incoming(&payload), Some(Incoming::Personal(_))));
+    for (field, bad) in [
+        ("channel", "C1"),
+        ("channel_type", "mpim"),
+        ("team", "T2"),
+        ("user", "UHOOT"),
+        ("subtype", "message_changed"),
+        ("bot_id", "B2"),
+    ] {
+        let mut invalid = payload.clone();
+        invalid["event"][field] = json!(bad);
+        assert!(incoming(&invalid).is_none());
+    }
+}

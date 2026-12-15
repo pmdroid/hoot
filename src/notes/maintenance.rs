@@ -64,7 +64,7 @@ impl Draft {
     }
 }
 
-async fn lock(db: &mut PgConnection, key: &[u8]) -> Result<()> {
+pub(super) async fn lock(db: &mut PgConnection, key: &[u8]) -> Result<()> {
     sqlx::query("INSERT INTO note_scopes(scope) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(key)
         .execute(&mut *db)
@@ -81,9 +81,11 @@ async fn check_installations(
     audience: &Audience<'_>,
     source: &Source,
 ) -> Result<()> {
+    // Pins are immutable for the lifetime of the run. Only installations
+    // can change epoch/state, and the runtime role cannot UPDATE pins.
     let enabled: Vec<String> = sqlx::query_scalar(
         "SELECT p.plugin_id FROM plugin_pins p JOIN plugin_installations i USING(team_id,plugin_id,epoch)
-         WHERE p.run_id=$1 AND p.team_id=$2 AND i.state='enabled' FOR SHARE OF p,i",
+         WHERE p.run_id=$1 AND p.team_id=$2 AND i.state='enabled' FOR SHARE OF i",
     ).bind(source.run).bind(&source.team_id).fetch_all(db).await?;
     if !audience
         .pinned
@@ -378,14 +380,15 @@ async fn write(
     {
         return Err(Error::Denied);
     }
-    if old.as_ref().map(|f| (f.id, f.current.revision)) != draft.expected || (old.is_none() && full)
+    if ticket.direct.is_none() && old.as_ref().map(|f| (f.id, f.current.revision)) != draft.expected
+        || (old.is_none() && full)
     {
         return Err(Error::Conflict);
     }
     let mut sources = vec![ticket.source.clone()];
-    let mut history = Vec::new();
+
     let mut expires_at = draft.expires_at.min(ticket.source.expires_at);
-    let (id, revision, learned_at) = if let Some(f) = old {
+    if let Some(f) = &old {
         // Carry every restriction forward even when its revision ages out.
         for s in &f.current.sources {
             if !sources.contains(s) {
@@ -393,29 +396,61 @@ async fn write(
             }
         }
         expires_at = expires_at.min(f.current.expires_at);
-        let revision = f.current.revision + 1;
-        history.push(f.current);
-        history.extend(f.history.into_iter().take(MAX_HISTORY - 1));
-        (f.id, revision, f.learned_at)
-    } else {
-        (Uuid::new_v4(), 1, now)
-    };
+    }
     if sources.len() > 64 || expires_at <= now || !audience.permits(app, w, &sources, now) {
         return Err(Error::Denied);
     }
-    let file = File {
-        id,
-        path: ticket.path.clone(),
-        learned_at,
-        history,
-        current: Version {
-            revision,
+    store(
+        app,
+        db,
+        key,
+        &ticket.path,
+        old,
+        Version {
+            revision: 1,
             title: draft.title,
             markdown: draft.markdown,
             sources,
             updated_at: now,
             expires_at,
         },
+    )
+    .await
+}
+
+pub(super) async fn store(
+    app: &App,
+    db: &mut PgConnection,
+    key: &[u8],
+    path: &str,
+    old: Option<File>,
+    mut current: Version,
+) -> Result<(Uuid, i64)> {
+    let mut history = Vec::new();
+    let (id, learned_at) = if let Some(f) = old {
+        if let (Some(new), Some(last)) = (
+            current.sources[0].event_micros,
+            f.current.sources[0].event_micros,
+        ) && last >= new
+            && (path.starts_with("channel/") || path.starts_with("personal/"))
+        {
+            return Err(Error::Conflict);
+        }
+        current.revision = f.current.revision + 1;
+        history.push(f.current);
+        history.extend(f.history.into_iter().take(MAX_HISTORY - 1));
+        (f.id, f.learned_at)
+    } else {
+        (Uuid::new_v4(), current.updated_at)
+    };
+    let revision = current.revision;
+    let expires_at = current.expires_at;
+    let file = File {
+        id,
+        path: path.into(),
+        learned_at,
+        history,
+        current,
     };
     let row = crypto::Row::seal(&app.config, key, &file)?;
     let written = sqlx::query(
@@ -449,4 +484,94 @@ pub(crate) async fn purge(app: &App, scope: &Scope) -> Result<()> {
     }
     tx.commit().await?;
     Ok(())
+}
+
+pub(super) fn matching<'a>(files: &'a [File], folder: &str, target: &str) -> Option<&'a File> {
+    let mut matches = files.iter().filter(|f| {
+        f.path.starts_with(folder) && f.current.markdown.trim().to_lowercase() == target
+    });
+    let file = matches.next()?;
+    matches.next().is_none().then_some(file)
+}
+
+pub(crate) async fn forget_channel(app: &App, j: &crate::Job, target: &str) -> Result<bool> {
+    let scope = Scope::Channel {
+        channel: j.channel.clone(),
+        revision: j.scope_revision,
+    };
+    let audience = Audience {
+        scope: &scope,
+        actor: &j.actor,
+        pinned: Some(j.pinned_grants()),
+    };
+    audience.verify(app).await?;
+    let key = scope.key(&app.config)?;
+    let mut tx = app.db.begin().await?;
+    lock(&mut tx, &key).await?;
+    let w = audience.live(app, &mut tx).await?;
+    let files = load(app, &mut tx, &key).await?;
+    let Some(file) = matching(&files, "channel/", target) else {
+        return Ok(false);
+    };
+    if !audience.permits(app, &w, &file.current.sources, clock(&mut tx).await?) {
+        return Err(Error::Denied);
+    }
+    if file.current.sources[0].actor.as_deref() != Some(&j.actor) {
+        let admin=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM dashboard_owner WHERE team_id=$1 AND actor=$2 FOR SHARE) OR EXISTS(SELECT 1 FROM dashboard_admin WHERE team_id=$1 AND actor=$2 FOR SHARE)")
+            .bind(&j.team_id).bind(&j.actor).fetch_one(&mut *tx).await?;
+        if !admin {
+            return Ok(false);
+        }
+    }
+    let deleted=sqlx::query("DELETE FROM note_files WHERE scope=$1 AND id=$2 AND EXISTS
+        (SELECT 1 FROM queue_runs r JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
+        WHERE r.id=$3 AND r.token=$4 AND r.actor=$5 AND r.text=$6 AND r.stage='read' AND r.admitted
+        AND r.channel=$7 AND r.team_id=$8 AND r.generation=$9 AND r.scope_revision=$10
+        AND r.watch_parent IS NULL AND r.edit_of IS NULL AND r.lease_until>clock_timestamp()
+        AND r.expires_at>clock_timestamp() AND r.cutoff>t.forgotten_through AND NOT t.muted FOR UPDATE OF r,t)")
+        .bind(&key).bind(file.id).bind(j.id).bind(j.token).bind(&j.actor).bind(&j.text).bind(&j.channel)
+        .bind(&j.team_id).bind(j.generation).bind(j.scope_revision).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(deleted.rows_affected() == 1)
+}
+
+#[cfg(test)]
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn installation_lock_with_documented_pin_grants(db: PgPool) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    let role = format!("notes_test_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {role} NOLOGIN;
+        GRANT SELECT, INSERT ON plugin_pins TO {role};
+        GRANT SELECT, INSERT, UPDATE ON plugin_installations TO {role};
+        SET LOCAL ROLE {role}"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    let scope = Scope::Channel {
+        channel: "C1".into(),
+        revision: 1,
+    };
+    let audience = Audience {
+        scope: &scope,
+        actor: "U1",
+        pinned: Some(&[]),
+    };
+    let source = Source {
+        scope: scope.clone(),
+        actor: Some("U1".into()),
+        run: Uuid::new_v4(),
+        grants: vec![],
+        team_id: "T1".into(),
+        app_id: "A1".into(),
+        generation: 1,
+        event_micros: None,
+        verified_at: Utc::now(),
+        expires_at: Utc::now() + Duration::days(1),
+    };
+    check_installations(&mut tx, &audience, &source)
+        .await
+        .unwrap();
+    tx.rollback().await
 }
