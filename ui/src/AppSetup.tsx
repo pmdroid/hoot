@@ -8,6 +8,7 @@ import {
   MANIFEST_VERSION,
   action,
   appPath,
+  connectionOf,
   dependents,
   encode,
   initialValues,
@@ -18,6 +19,7 @@ import {
   validate,
   visible,
   type AppsResponse,
+  type AppState,
   type AuthChoice,
   type Connection,
   type ConnectResponse,
@@ -26,9 +28,8 @@ import {
   type OptionsResponse,
   type Pending,
   type PluginEntry,
+  type PrivateChange,
   type SaveRequest,
-  type SaveResponse,
-  type SecretChange,
   type SetupField,
   type TestResponse,
 } from "./setup";
@@ -42,9 +43,9 @@ export function useApps() {
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
-    request<AppsResponse>("apps", undefined, controller.signal)
+    request<AppsResponse>("apps/setup", undefined, controller.signal)
       .then((data) => {
-        if (data.manifest?.version !== MANIFEST_VERSION)
+        if (data.version !== MANIFEST_VERSION || !Array.isArray(data.plugins))
           throw new ApiError(
             500,
             "Hoot sent Apps metadata in a version this dashboard cannot read. Update Hoot, then reload.",
@@ -65,12 +66,22 @@ export function useApps() {
 
 function status(connection?: Connection): [string, boolean] {
   if (!connection) return ["Set up", false];
-  return connection.status === "connected" ? ["Connected", true] : ["Needs attention", false];
+  return connection.needs_review ? ["Needs attention", false] : ["Connected", true];
 }
 
-/** One card per reviewed plugin in the manifest. */
-export function AppCards({ apps }: { apps: ReturnType<typeof useApps> }) {
-  const { navigate, busy, settings } = useDashboard();
+/**
+ * One card per reviewed plugin in the manifest. An inactive entry, which this
+ * server cannot configure yet, is skipped when `hide` says the dashboard
+ * still has another way to set that app up.
+ */
+export function AppCards({
+  apps,
+  hide = new Set(),
+}: {
+  apps: ReturnType<typeof useApps>;
+  hide?: ReadonlySet<string>;
+}) {
+  const { navigate, busy } = useDashboard();
   if (apps.error)
     return (
       <div className="stack">
@@ -81,12 +92,12 @@ export function AppCards({ apps }: { apps: ReturnType<typeof useApps> }) {
       </div>
     );
   if (!apps.data) return <p role="status">Loading apps…</p>;
-  const { manifest, connections } = apps.data;
-  return manifest.plugins.map((entry) => {
-    const problem = unsupported(entry);
-    const connection = connections[entry.id];
+  return apps.data.plugins.map((state) => {
+    const entry = state.setup;
+    if (!state.active && hide.has(entry.id)) return null;
+    const problem = state.active ? unsupported(entry) : "not available on this Hoot server yet";
+    const connection = connectionOf(state);
     const [label, on] = status(connection);
-    const pending = connection?.channels.filter((c) => c.access === "pending") ?? [];
     return (
       <section key={entry.id} className="panel pad" aria-label={entry.display_name}>
         <div className="between">
@@ -95,14 +106,13 @@ export function AppCards({ apps }: { apps: ReturnType<typeof useApps> }) {
         </div>
         <h2>{entry.display_name}</h2>
         <p>
-          {problem
-            ? "This app needs a newer Hoot dashboard (" + problem + ")."
-            : connection?.account || entry.summary}
+          {!state.active
+            ? entry.summary + " This Hoot server cannot connect it yet."
+            : problem
+              ? "This app needs a newer Hoot dashboard (" + problem + ")."
+              : entry.summary}
         </p>
         <small>{CATEGORY_LABELS[entry.category] ?? CATEGORY_LABELS.other}</small>
-        {!problem && settings.active && pending.length > 0 && (
-          <small>Connected · Waiting for channel approval</small>
-        )}
         {!problem && (
           <button
             className="button"
@@ -136,8 +146,13 @@ export function AppSetup({ id }: { id: string }) {
         </div>
       </div>
     );
-  const entry = apps.data!.manifest.plugins.find((p) => p.id === id);
-  const problem = entry ? unsupported(entry) : "not installed";
+  const state = apps.data!.plugins.find((p) => p.setup.id === id);
+  const entry = state?.setup;
+  const problem = !state
+    ? "not installed"
+    : state.active
+      ? unsupported(state.setup)
+      : "not available on this Hoot server yet";
   if (!entry || problem)
     return (
       <div className="stack">
@@ -145,9 +160,11 @@ export function AppSetup({ id }: { id: string }) {
           error={
             new ApiError(
               404,
-              entry
-                ? entry.display_name + " needs a newer Hoot dashboard (" + problem + ")."
-                : "This app is not available in this Hoot workspace.",
+              !entry
+                ? "This app is not available in this Hoot workspace."
+                : !state.active
+                  ? entry.display_name + " is " + problem + "."
+                  : entry.display_name + " needs a newer Hoot dashboard (" + problem + ").",
             )
           }
         />
@@ -156,18 +173,19 @@ export function AppSetup({ id }: { id: string }) {
         </button>
       </div>
     );
-  return <SetupForm entry={entry} connection={apps.data!.connections[id]} />;
+  return <SetupForm entry={entry} connection={connectionOf(state!)} />;
 }
 
 const domId = (field: string) => "app-field-" + field;
 
 function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Connection }) {
   const { request, write, busy, navigate, signal, settings } = useDashboard();
+  // Display labels of options picked in this view. Saved values show as stored.
   const [auth, setAuth] = useState<AuthChoice | undefined>(
     () => entry.auth.find((a) => a.id === connection?.auth) ?? entry.auth[0],
   );
   const [values, setValues] = useState<Draft>(() => initialValues(entry, connection));
-  const [labels, setLabels] = useState(() => connection?.labels ?? {});
+  const [labels, setLabels] = useState<Record<string, Record<string, string>>>({});
   // Write-only input lives only in this component. Navigation remounts the
   // page, so an unsaved secret never survives leaving it.
   const [pending, setPending] = useState<Pending>(() => ({
@@ -181,7 +199,7 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
   const stored = connection?.stored ?? [];
   const editing = !!pending.credentials;
   const revision = entry.revision;
-  const outdated = connection && connection.setup_revision !== revision;
+  const outdated = connection?.needs_review;
 
   // Editing a field retires its error, and the summary once none remain.
   function forget(id: string) {
@@ -269,14 +287,20 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
     try {
       const result = await write(async () =>
         request<TestResponse>(appPath(entry.id, "test"), {
-          revision,
+          schema_revision: revision,
           auth: auth.id,
-          credentials: await encodedCredentials(),
+          fields: await encodedCredentials(),
         }),
       );
       if (signal.aborted) return;
-      setDraft(result.draft);
-      setNotice({ message: result.message });
+      setDraft(result.candidate);
+      setNotice({
+        message: result.candidate
+          ? "Connection works. Save within " +
+            Math.max(1, Math.floor((result.expires_in ?? 300) / 60)) +
+            " minutes to keep these credentials."
+          : "Connection works.",
+      });
     } catch (error) {
       fail(error);
     }
@@ -285,8 +309,8 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
   async function connect(settingsRevision: number) {
     if (!auth) return;
     const result = await request<ConnectResponse>(appPath(entry.id, "connect"), {
-      revision,
-      settings_revision: settingsRevision,
+      revision: settingsRevision,
+      schema_revision: revision,
       auth: auth.id,
     });
     const location = safeLocation(result.location);
@@ -301,20 +325,27 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
     const redirect = !connection && auth.kind !== "apiKey" && !!action(entry, "connect");
     try {
       await write(async () => {
-        const secrets: Record<string, SecretChange> = {};
-        for (const name of pending.cleared) secrets[name] = { clear: true };
+        const changes: Record<string, PrivateChange> = {};
+        for (const name of pending.cleared) changes[name] = { action: "clear" };
         for (const [name, value] of Object.entries(pending.secrets))
-          secrets[name] = { replace: await encode(value) };
+          changes[name] = {
+            action: "replace",
+            value: await encode(value),
+            ...(typeof value === "string" ? {} : { name: value.name }),
+          };
         const body: SaveRequest = {
-          revision,
-          settings_revision: connection?.settings_revision ?? null,
+          revision: connection?.revision ?? 0,
+          schema_revision: revision,
           auth: auth.id,
           values: serialize(entry, values, auth.id),
-          credentials: await encodedCredentials(),
-          secrets,
         };
-        const result = await request<SaveResponse>(appPath(entry.id, "save"), body);
-        if (redirect) await connect(result.connection.settings_revision);
+        if (Object.keys(changes).length) body.private = changes;
+        // A passed test already holds the credentials; send them only once.
+        if (draft) body.candidate = draft;
+        else if (pending.credentials)
+          body.credentials = { action: "replace", fields: (await encodedCredentials())! };
+        const result = await request<AppState>(appPath(entry.id, "save"), body);
+        if (redirect) await connect(result.settings.revision);
         return result;
       });
       if (redirect || signal.aborted) return;
@@ -332,7 +363,7 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
     if (busy || !connection) return;
     setNotice({});
     try {
-      await write(() => connect(connection.settings_revision));
+      await write(() => connect(connection.revision));
     } catch (error) {
       fail(error);
     }
@@ -345,10 +376,7 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
     setNotice({});
     try {
       await write(() =>
-        request(appPath(entry.id, "disconnect"), {
-          revision,
-          settings_revision: connection.settings_revision,
-        }),
+        request(appPath(entry.id, "disconnect"), { revision: connection.revision }),
       );
       if (!signal.aborted)
         navigate(
@@ -391,12 +419,11 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
               <Monogram name={entry.display_name} />
               <div className="tight">
                 <h2 id="app-connection">{entry.display_name}</h2>
-                <small>{connection?.account || entry.summary}</small>
+                <small>{entry.summary}</small>
               </div>
             </div>
             <Badge on={on}>{badge}</Badge>
           </div>
-          {connection?.problem && <Notice error={new ApiError(0, connection.problem)} />}
           {outdated && (
             <Notice message="This app's settings changed since they were saved. Review them and save again." />
           )}
@@ -569,7 +596,6 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
             Saving never shares {entry.display_name} with a channel. Everyone in an approved channel
             can ask about what this connection can read, so approve each channel in Activation.
           </p>
-          <ChannelList connection={connection} />
           <button
             type="button"
             className="button"
@@ -581,22 +607,6 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
         </section>
       </aside>
     </div>
-  );
-}
-
-function ChannelList({ connection }: { connection?: Connection }) {
-  if (!connection?.channels.length) return <small>No channel can use this app yet.</small>;
-  return (
-    <ul className="tight plain">
-      {connection.channels.map((channel) => (
-        <li key={channel.id} className="between">
-          <span>#{channel.name}</span>
-          <Badge on={channel.access === "approved"}>
-            {channel.access === "approved" ? "Approved" : "Waiting for review"}
-          </Badge>
-        </li>
-      ))}
-    </ul>
   );
 }
 
@@ -800,11 +810,12 @@ function Help(props: { id?: string; text?: string; error?: string; errorId?: str
 function Dynamic(props: FieldProps & { field: DynamicField; id: string; describedBy?: string }) {
   const { entry, field, values, draft, canLoad } = props;
   const { request } = useDashboard();
+  // The host takes source inputs keyed by the id of the field that supplies them.
   const inputs: Record<string, string> = {};
   let missing: string | undefined;
-  for (const [name, from] of Object.entries(field.inputs)) {
+  for (const from of Object.values(field.inputs)) {
     const value = values[from];
-    if (typeof value === "string" && value) inputs[name] = value;
+    if (typeof value === "string" && value) inputs[from] = value;
     else missing ??= from;
   }
   const missingLabel =
@@ -821,12 +832,12 @@ function Dynamic(props: FieldProps & { field: DynamicField; id: string; describe
       request<OptionsResponse>(
         appPath(entry.id, "options"),
         {
-          revision: entry.revision,
+          schema_revision: entry.revision,
           field: field.id,
-          inputs,
+          inputs: Object.keys(inputs).length ? inputs : undefined,
           query: query || undefined,
           cursor,
-          draft,
+          candidate: draft,
         },
         signal,
       ),

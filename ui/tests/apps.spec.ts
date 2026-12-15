@@ -1,26 +1,31 @@
-// Generated Apps screens against the PAS-3915 setup fixtures and the host API
-// exchanges in packages/sdk/fixtures/setup/apps-api.json. No plugin used here is
-// registered anywhere in ui/src: every card and control comes from metadata.
+// Generated Apps screens against the PAS-3915 setup fixtures and the settings
+// host API in packages/sdk/SETTINGS_API.md. The requests and responses below
+// come from packages/sdk/fixtures/setup/api.json, which the Rust tests replay
+// against the real host, so the renderer and host cannot drift apart. No
+// plugin used here is registered anywhere in ui/src: every card and control
+// comes from metadata.
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, test as base, type Page } from "@playwright/test";
-import type { AppsResponse, Connection, PluginEntry, SetupManifest } from "../src/setup";
+import type { AppState, AppsResponse, PluginEntry, SetupManifest } from "../src/setup";
 
 const fixtures = resolve(process.cwd(), "../packages/sdk/fixtures/setup");
 const manifest: SetupManifest = JSON.parse(readFileSync(fixtures + "/manifest.json", "utf8"));
-const contract = JSON.parse(readFileSync(fixtures + "/apps-api.json", "utf8")) as {
-  connections: Record<string, Connection>;
-  exchanges: {
-    method: string;
-    path: string;
-    status?: number;
-    request?: object;
-    response?: unknown;
-  }[];
-};
 const entry = (id: string) => structuredClone(manifest.plugins.find((p) => p.id === id)!);
 const sample = entry("sample_agent");
 const github = entry("github");
+const REV = sample.revision;
+const contract = JSON.parse(
+  readFileSync(fixtures + "/api.json", "utf8").replaceAll("<setup.revision>", REV),
+) as {
+  exchanges: {
+    method: string;
+    path: string;
+    status: number;
+    request?: Record<string, any>;
+    response?: Record<string, any>;
+  }[];
+};
 // A plugin id the dashboard has never seen, with a supported schema.
 const beacon: PluginEntry = {
   ...entry("sample_agent"),
@@ -29,27 +34,52 @@ const beacon: PluginEntry = {
   summary: "Page the on-call rotation from an approved channel.",
   category: "observability",
   guide: ["Create a Beacon Ops token.", "Upload the signing certificate."],
+  sources: [],
+  sections: [
+    {
+      id: "signing",
+      title: "Signing",
+      fields: [
+        {
+          id: "certificate",
+          kind: "file",
+          label: "Signing certificate",
+          accept: [".pem", ".crt"],
+          max_bytes: 64,
+          required: true,
+        },
+      ],
+    },
+  ],
 };
-beacon.sections = [
-  {
-    id: "signing",
-    title: "Signing",
-    fields: [
-      {
-        id: "certificate",
-        kind: "file",
-        label: "Signing certificate",
-        accept: [".pem", ".crt"],
-        max_bytes: 64,
-        required: true,
-      },
-    ],
-  },
-];
-beacon.sources = [];
-const exchange = (index: number) => contract.exchanges[index]!;
-const saved = contract.connections.sample_agent!;
-const REV = sample.revision;
+
+const api_ = (path: string) => path.replace(/^\/api\//, "");
+/** One api.json exchange, with the sample entry in place of the `setup` placeholder. */
+function exchange(index: number) {
+  const ex = structuredClone(contract.exchanges[index]!);
+  if (ex.response?.setup) ex.response.setup = sample;
+  return { ...ex, path: api_(ex.path) };
+}
+const CANDIDATE = "6f1c2b9e-1d2a-4f60-9a51-2f0b8d3c7e10";
+
+function state(setup: PluginEntry, saved?: Partial<AppState["settings"]>, active = true): AppState {
+  return {
+    setup,
+    active,
+    needs_review: false,
+    settings: {
+      revision: 0,
+      schema_revision: null,
+      auth: null,
+      values: {},
+      stored: {},
+      credentials: {},
+      ...saved,
+    },
+  };
+}
+/** The sample plugin as api.json's first save leaves it. */
+const saved = () => structuredClone(exchange(4).response as AppState);
 
 type Post = {
   path: string;
@@ -61,6 +91,7 @@ type Post = {
 };
 type Api = {
   apps: AppsResponse;
+  set: (state: AppState) => void;
   /** Queue an expected POST. Every queued POST must arrive, in order, with this body. */
   expect: (post: Partial<Post> & { path: string; body: object | null }) => void;
 };
@@ -71,9 +102,16 @@ const test = base.extend<{ api: Api }>({
     const failures: string[] = [];
     const posts: Post[] = [];
     const api: Api = {
-      apps: { manifest: { version: 1, plugins: [sample, github, beacon] }, connections: {} },
+      apps: {
+        version: 1,
+        connection: "shared",
+        plugins: [state(sample), state(github, {}, false), state(beacon)],
+      },
+      set(next) {
+        api.apps.plugins = api.apps.plugins.map((p) => (p.setup.id === next.setup.id ? next : p));
+      },
       expect(post) {
-        posts.push({ response: null, status: post.response === undefined ? 204 : 200, ...post });
+        posts.push({ response: null, status: 200, ...post });
       },
     };
     page.on("pageerror", (error) => failures.push(error.message));
@@ -95,9 +133,8 @@ const test = base.extend<{ api: Api }>({
               : ".." + path;
         return route.fulfill({ path: resolve(process.cwd(), file) });
       }
-      // The host's generic OAuth/App start route, after the provider, returns
-      // to the deep link. Playwright does not route the target of a fulfilled
-      // 3xx, so the stand-in callback navigates with a refresh instead.
+      // Playwright does not route the target of a fulfilled 3xx, so the
+      // stand-in OAuth return navigates with a refresh instead.
       if (path === "/auth/apps/github/start")
         return route.fulfill({
           contentType: "text/html",
@@ -136,7 +173,7 @@ const test = base.extend<{ api: Api }>({
         return route.fulfill({
           json: { revision: 1, active: true, openrouter: null, sentry: null, channel: "C123" },
         });
-      if (path === "/api/apps") return route.fulfill({ json: api.apps });
+      if (path === "/api/apps/setup") return route.fulfill({ json: api.apps });
       return reject();
     });
     await use(api);
@@ -163,9 +200,8 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
 }) => {
   await page.goto("/");
   await button(page, "Apps").click();
-  // Cards for every manifest entry, including an id the dashboard never saw.
-  for (const name of ["Sample Agent", "GitHub", "Beacon Ops"])
-    await expect(card(page, name)).toHaveCount(1);
+  // Cards for every active manifest entry, including an id the dashboard never saw.
+  for (const name of ["Sample Agent", "Beacon Ops"]) await expect(card(page, name)).toHaveCount(1);
   await expect(card(page, "Beacon Ops")).toContainText("Observability");
   await card(page, "Sample Agent").getByRole("button", { name: "Connect" }).click();
   await expect(page).toHaveURL(/\/\?app=sample_agent$/);
@@ -181,15 +217,18 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
   await expect(page.getByText("Channel is required.")).toBeVisible();
   await expect(page.getByRole("textbox", { name: /^API key/ })).toBeFocused();
 
-  const test1 = exchange(1);
-  api.expect({ path: "apps/sample_agent/test", body: test1.request!, response: test1.response });
-  await page.getByRole("textbox", { name: /^API key/ }).fill("sk-fixture-unsaved");
+  const tested = exchange(1);
+  api.expect({ path: tested.path, body: tested.request!, response: tested.response });
+  await page.getByRole("textbox", { name: /^API key/ }).fill("sk-example");
   await button(page, "Test connection").click();
-  await expect(page.getByText("Connected to Acme Inc.")).toBeVisible();
+  await expect(page.getByText(/^Connection works\. Save within 5 minutes/)).toBeVisible();
 
-  // Keyboard only: open, move and choose.
-  const orgs = exchange(3);
-  api.expect({ path: "apps/sample_agent/options", body: orgs.request!, response: orgs.response });
+  // Keyboard only: open, move and choose. A source without inputs sends none.
+  api.expect({
+    path: "apps/setup/sample_agent/options",
+    body: { schema_revision: REV, field: "organization", candidate: CANDIDATE },
+    response: { options: [{ value: "acme", label: "Acme Inc" }], cursor: null },
+  });
   await picker(page, "Organization").focus();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("option", { name: "Acme Inc" })).toBeVisible();
@@ -198,75 +237,80 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
   await expect(picker(page, "Organization")).toContainText("Acme Inc");
   await expect(picker(page, "Organization")).toBeFocused();
 
-  // A slow response for an older query never replaces the newer one.
-  const repoBody = { revision: REV, field: "repository", inputs: { organization: "acme" } };
+  // A slow response for an older query never replaces the newer one. Inputs
+  // are keyed by the id of the field that supplies them.
+  const repos = { schema_revision: REV, field: "repository", inputs: { organization: "acme" } };
   api.expect({
-    path: "apps/sample_agent/options",
-    body: { ...repoBody, draft: "draft-7f3a" },
-    response: { options: [{ value: "acme/stale", label: "acme/stale" }] },
+    path: "apps/setup/sample_agent/options",
+    body: { ...repos, candidate: CANDIDATE },
+    response: { options: [{ value: "acme/stale", label: "acme/stale" }], cursor: null },
     delay: 700,
   });
-  const first = exchange(4);
-  const next = exchange(5);
-  api.expect({ path: "apps/sample_agent/options", body: first.request!, response: first.response });
+  const search = exchange(2);
+  api.expect({ path: search.path, body: search.request!, response: search.response });
   await picker(page, "Repository").click();
   await expect(page.getByText("Loading options…")).toBeVisible();
   await page.getByRole("combobox", { name: "Search repository" }).fill("api");
   await expect(page.getByRole("option", { name: /acme\/api-docs/ })).toBeVisible();
   await page.waitForTimeout(900);
   await expect(page.getByRole("option", { name: /acme\/stale/ })).toHaveCount(0);
-  api.expect({ path: "apps/sample_agent/options", body: next.request!, response: next.response });
+  api.expect({
+    path: search.path,
+    body: { ...search.request!, cursor: "2" },
+    response: { options: [{ value: "acme/api-gateway", label: "acme/api-gateway" }], cursor: null },
+  });
   await button(page, "Load more").click();
-  await page.getByRole("option", { name: /acme\/api-gateway/ }).click();
-  await expect(picker(page, "Repository")).toContainText("acme/api-gateway");
+  await expect(page.getByRole("option", { name: /acme\/api-gateway/ })).toBeVisible();
+  await page.getByRole("option", { name: /^acme\/api(?!-)/ }).click();
+  await expect(picker(page, "Repository")).toContainText("acme/api");
 
   // Conditional controls follow the toggle.
   await expect(page.getByLabel("Pull request title prefix")).toHaveCount(0);
   await page.getByRole("switch", { name: /Open a pull request/ }).check();
   await page.getByLabel("Pull request title prefix (optional)").fill("[hoot]");
+  await page.getByLabel(/^Model/).selectOption("fast");
   await page.getByLabel(/Time limit in minutes/).fill("500");
+  await page.getByLabel(/Webhook signing secret/).fill("whsec-example");
 
-  const channels = exchange(6);
+  const channels = exchange(3);
   api.expect({
-    path: "apps/sample_agent/options",
-    body: channels.request!,
+    path: channels.path,
+    body: { ...channels.request!, candidate: CANDIDATE },
     response: channels.response,
   });
   await picker(page, "Channel").click();
-  await page.getByRole("option", { name: "#engineering" }).click();
+  await page.getByRole("option", { name: "#incidents" }).click();
 
   await button(page, "Connect").click();
   await expect(page.getByText("Time limit in minutes must be between 5 and 120.")).toBeVisible();
   await page.getByLabel(/Time limit in minutes/).fill("45");
   await shot(page, "setup-desktop");
 
-  const save = exchange(8);
-  const connection = { ...saved, settings_revision: 1, values: (save.request as never)["values"] };
+  const save = exchange(4);
   api.expect({
-    path: "apps/sample_agent/save",
+    path: save.path,
     body: save.request!,
-    response: { connection },
-    after: () => (api.apps.connections = { sample_agent: connection }),
+    response: save.response,
+    after: () => api.set(save.response as AppState),
   });
   await button(page, "Connect").click();
   await expect(
     page.getByText(/Sample Agent settings saved\. Channel access is unchanged/),
   ).toBeVisible();
   await expect(page.getByText("Stored ••••", { exact: true })).toBeVisible();
-  await expect(page.getByText("Waiting for review")).toBeVisible();
   const storage = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
-  expect(storage).not.toContain("sk-fixture");
+  expect(storage).not.toContain("sk-example");
 });
 
 test("stored secrets stay masked, unsaved input is dropped on navigation, and rotation recovers from errors", async ({
   page,
   api,
 }) => {
-  api.apps.connections = { sample_agent: saved };
+  const current = saved();
+  api.set(current);
   await page.goto("/?app=sample_agent");
   await expect(page.getByRole("heading", { name: "Sample Agent", exact: true })).toBeVisible();
-  await expect(page.getByText("Acme Inc").first()).toBeVisible();
-  await expect(picker(page, "Organization")).toContainText("Acme Inc");
+  await expect(picker(page, "Organization")).toContainText("acme");
   await expect(page.getByText("Stored ••••. Leave empty to keep it.")).toBeVisible();
   // No input carries a stored value.
   for (const input of await page.locator("input[type=password]").all())
@@ -279,52 +323,79 @@ test("stored secrets stay masked, unsaved input is dropped on navigation, and ro
 
   page.on("dialog", (dialog) => dialog.accept());
   await button(page, "Rotate credentials").click();
-  await page.getByRole("textbox", { name: /^API key/ }).fill("sk-fixture-rotated");
+  await page.getByRole("textbox", { name: /^API key/ }).fill("sk-rotated");
   await button(page, "Delete stored value").click();
   await expect(page.getByText("The stored value will be deleted when you save.")).toBeVisible();
 
-  const rotate = exchange(9);
-  const rejected = exchange(10);
+  // Every shown value goes back; the key and the cleared secret are explicit.
+  const rotate = {
+    revision: 1,
+    schema_revision: REV,
+    auth: "sample_agent_key",
+    values: current.settings.values,
+    private: { webhookSecret: { action: "clear" } },
+    credentials: { action: "replace", fields: { api_key: "sk-rotated" } },
+  };
+  const stale = exchange(6);
   api.expect({
-    path: "apps/sample_agent/save",
-    body: rotate.request!,
-    status: 400,
-    response: rejected.response,
+    path: stale.path,
+    body: rotate,
+    status: stale.status,
+    response: stale.response,
   });
   await button(page, "Save changes").click();
-  await expect(
-    page.getByText("acme/api is no longer reachable with this key.").first(),
-  ).toBeVisible();
-  await expect(picker(page, "Repository")).toHaveAttribute("aria-invalid", "true");
+  await expect(page.getByText(stale.response!.error).first()).toBeVisible();
 
   // Recovery: the typed key is still in this view, so saving again works.
+  const rotated = structuredClone(current);
+  rotated.settings.revision = 2;
+  rotated.settings.stored = { webhookSecret: false };
   api.expect({
-    path: "apps/sample_agent/save",
-    body: rotate.request!,
-    response: { connection: { ...saved, settings_revision: 8, stored: ["api_key"] } },
-    after: () =>
-      (api.apps.connections = {
-        sample_agent: { ...saved, settings_revision: 8, stored: ["api_key"] },
-      }),
+    path: stale.path,
+    body: rotate,
+    response: rotated,
+    after: () => api.set(rotated),
   });
   await button(page, "Save changes").click();
   await expect(page.getByText(/settings saved/)).toBeVisible();
   await expect(page.getByText("Not stored.")).toBeVisible();
 
+  const disconnect = exchange(7);
   api.expect({
-    path: "apps/sample_agent/disconnect",
-    body: { revision: REV, settings_revision: 8 },
-    after: () => (api.apps.connections = {}),
+    path: disconnect.path,
+    body: disconnect.request!,
+    response: state(sample),
+    after: () => api.set(state(sample)),
   });
   await button(page, "Disconnect").click();
   await expect(page.getByText(/Sample Agent disconnected/)).toBeVisible();
   await expect(page.getByRole("textbox", { name: /^API key/ })).toBeVisible();
 });
 
-test("OAuth and GitHub App connections use generic host actions and file fields", async ({
+test("entries the host cannot serve yet keep the built-in card or show as unavailable", async ({
   page,
   api,
 }) => {
+  await page.goto("/");
+  await button(page, "Apps").click();
+  // GitHub's entry is inactive, so the built-in GitHub card stays and is the only one.
+  await expect(card(page, "GitHub")).toHaveCount(1);
+  await expect(card(page, "GitHub")).toContainText("Explore repositories");
+  // An inactive entry with no built-in card is listed without an action.
+  api.set(state(beacon, {}, false));
+  await page.goto("/");
+  await button(page, "Apps").click();
+  await expect(card(page, "Beacon Ops")).toContainText("cannot connect it yet");
+  await expect(card(page, "Beacon Ops").getByRole("button")).toHaveCount(0);
+  await page.goto("/?app=beacon_ops");
+  await expect(page.getByText(/not available on this Hoot server yet/)).toBeVisible();
+});
+
+test("OAuth and GitHub App choices drive fields, file checks and the connect redirect", async ({
+  page,
+  api,
+}) => {
+  api.set(state(github));
   await page.goto("/?app=github");
   await expect(page.getByRole("heading", { name: "GitHub", exact: true })).toBeVisible();
   // The auth choice decides which fields show.
@@ -352,58 +423,55 @@ test("OAuth and GitHub App connections use generic host actions and file fields"
   await page.getByLabel(/Default repository/).fill("acme/api");
   await shot(page, "github-app-desktop");
 
-  const connection: Connection = {
-    status: "connected",
-    setup_revision: github.revision,
-    settings_revision: 1,
+  const connected = state(github, {
+    revision: 1,
+    schema_revision: github.revision,
     auth: "github_app",
     values: { defaultRepository: "acme/api" },
-    stored: ["app_id", "slug", "owner", "private_key"],
-    channels: [],
-  };
+  });
   api.expect({
-    path: "apps/github/save",
+    path: "apps/setup/github/save",
     body: {
-      revision: github.revision,
-      settings_revision: null,
+      revision: 0,
+      schema_revision: github.revision,
       auth: "github_app",
       values: { defaultRepository: "acme/api" },
       credentials: {
-        app_id: "12345",
-        slug: "hoot-reader",
-        owner: "acme",
-        private_key: Buffer.from(pem).toString("base64"),
+        action: "replace",
+        fields: {
+          app_id: "12345",
+          slug: "hoot-reader",
+          owner: "acme",
+          private_key: Buffer.from(pem).toString("base64"),
+        },
       },
-      secrets: {},
     },
-    response: { connection },
-    after: () => (api.apps.connections = { github: { ...connection, account: "acme" } }),
+    response: connected,
+    after: () => api.set(connected),
   });
-  const install = exchange(12);
-  api.expect({ path: "apps/github/connect", body: install.request!, response: install.response });
+  api.expect({
+    path: "apps/setup/github/connect",
+    body: { revision: 1, schema_revision: github.revision, auth: "github_app" },
+    response: { location: "/auth/apps/github/start" },
+  });
   await button(page, "Save and connect").click();
   // The host redirect lands back on the deep link with the result.
   await expect(page.getByText(/^Connected\. Saving did not share this app/)).toBeVisible();
   await expect(page).toHaveURL(/\/\?app=github$/);
-  await expect(page.getByText("No channel can use this app yet.")).toBeVisible();
   await expect(button(page, "Install or update App")).toBeVisible();
 });
 
 test("a connect action never leaves the dashboard origin", async ({ page, api }) => {
-  api.apps.connections = {
-    github: {
-      status: "connected",
-      setup_revision: github.revision,
-      settings_revision: 4,
+  api.set(
+    state(github, {
+      revision: 4,
+      schema_revision: github.revision,
       auth: "github_oauth",
-      values: {},
-      stored: ["client_id", "client_secret"],
-      channels: [],
-    },
-  };
+    }),
+  );
   api.expect({
-    path: "apps/github/connect",
-    body: { revision: github.revision, settings_revision: 4, auth: "github_oauth" },
+    path: "apps/setup/github/connect",
+    body: { revision: 4, schema_revision: github.revision, auth: "github_oauth" },
     response: { location: "//evil.example/steal" },
   });
   await page.goto("/?app=github");
@@ -413,27 +481,27 @@ test("a connect action never leaves the dashboard origin", async ({ page, api })
 });
 
 test("dropdowns show inaccessible, failure, retry and empty states", async ({ page, api }) => {
-  api.apps.connections = { sample_agent: saved };
-  const denied = exchange(7);
-  const org = { revision: REV, field: "organization", inputs: {} };
+  api.set(saved());
+  const org = { schema_revision: REV, field: "organization" };
+  const path = "apps/setup/sample_agent/options";
   api.expect({
-    path: "apps/sample_agent/options",
-    body: denied.request!,
+    path,
+    body: org,
     status: 403,
-    response: denied.response,
+    response: { error: "You can't do that." },
   });
   api.expect({
-    path: "apps/sample_agent/options",
+    path,
     body: org,
     status: 502,
-    response: { error: "Sample Agent did not respond. Try again." },
+    response: { error: "The service could not be reached or returned an unexpected result." },
   });
-  api.expect({ path: "apps/sample_agent/options", body: org, response: { options: [] } });
+  api.expect({ path, body: org, response: { options: [], cursor: null } });
   await page.goto("/?app=sample_agent");
   await picker(page, "Organization").click();
   await expect(page.getByText(/cannot read these options/)).toBeVisible();
   await button(page, "Retry").click();
-  await expect(page.getByText("Sample Agent did not respond. Try again.")).toBeVisible();
+  await expect(page.getByText(/could not be reached/)).toBeVisible();
   await button(page, "Retry").click();
   await expect(page.getByText("No options available.")).toBeVisible();
   await page.keyboard.press("Escape");
@@ -443,12 +511,12 @@ test("dropdowns show inaccessible, failure, retry and empty states", async ({ pa
   await expect(picker(page, "Repository")).toContainText("Choose organization first");
 });
 
-test("unknown manifest versions and unsupported entries fail closed", async ({ page, api }) => {
+test("unknown versions and unsupported entries fail closed", async ({ page, api }) => {
   const future = structuredClone(beacon);
   future.id = "future_app";
   future.display_name = "Future App";
   (future.sections[0]!.fields[0] as { kind: string }).kind = "colorPicker";
-  api.apps.manifest.plugins.push(future);
+  api.apps.plugins.push(state(future));
   await page.goto("/?app=future_app");
   await expect(
     page.getByText(/Future App needs a newer Hoot dashboard \(field kind colorPicker\)/),
@@ -457,7 +525,7 @@ test("unknown manifest versions and unsupported entries fail closed", async ({ p
   await expect(card(page, "Future App")).toContainText("Unavailable");
   await expect(card(page, "Future App").getByRole("button")).toHaveCount(0);
 
-  api.apps = { manifest: { version: 2, plugins: [] }, connections: {} };
+  api.apps = { version: 2, connection: "shared", plugins: [] };
   await page.goto("/?app=sample_agent");
   await expect(page.getByText(/version this dashboard cannot read/)).toBeVisible();
 });
@@ -465,12 +533,12 @@ test("unknown manifest versions and unsupported entries fail closed", async ({ p
 test.describe("mobile", () => {
   test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   test("the generated setup screen fits a phone", async ({ page, api }) => {
-    api.apps.connections = { sample_agent: saved };
+    api.set(saved());
     await page.goto("/");
     await button(page, "Apps").click();
     await shot(page, "apps-mobile");
     await card(page, "Sample Agent").getByRole("button", { name: "Manage" }).click();
-    await expect(picker(page, "Organization")).toContainText("Acme Inc");
+    await expect(picker(page, "Organization")).toContainText("acme");
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
     );

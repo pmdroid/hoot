@@ -99,77 +99,102 @@ export type PluginEntry = {
 export type SetupManifest = { version: number; plugins: PluginEntry[] };
 
 // ---------------------------------------------------------------------------
-// Host API (contract shared with the Rust settings host, PAS-3916).
-// Fixtures: packages/sdk/fixtures/setup/apps-api.json.
+// Host API: the Rust settings host's generic routes (packages/sdk/SETTINGS_API.md).
+// Fixtures: packages/sdk/fixtures/setup/api.json, which the Rust tests also replay.
 
 /** A saved, non-secret value. Numbers stay numbers and multiple selects are arrays. */
 export type SavedValue = string | number | boolean | string[];
-export type ChannelAccess = { id: string; name: string; access: "approved" | "pending" };
-export type Connection = {
-  status: "connected" | "attention";
-  /** The setup revision the saved values were validated against. */
-  setup_revision: string;
-  /** Optimistic concurrency token for this plugin's settings. */
-  settings_revision: number;
-  /** The auth choice id the stored credentials belong to. */
-  auth?: string;
-  /** Plain-text account the credentials reach, such as an organization name. */
-  account?: string;
-  /** Plain-text reason when status is "attention". */
-  problem?: string;
+/** One plugin's saved settings, redacted. */
+export type SavedSettings = {
+  /** Optimistic concurrency token; 0 when nothing is saved. */
+  revision: number;
+  /** The setup revision the values were validated against. */
+  schema_revision: string | null;
+  /** The active auth choice. */
+  auth: string | null;
   values: Record<string, SavedValue>;
-  /** Display labels for saved dynamic option values: field id → value → label. */
-  labels?: Record<string, Record<string, string>>;
-  /** Credential and secret/file field names that have a stored value. Never the value. */
-  stored: string[];
-  /** Channels that can use this app. Saving never adds or approves one. */
-  channels: ChannelAccess[];
+  /** Secret and file fields: stored or not, never the value. */
+  stored: Record<string, boolean>;
+  /** API key auth choices: stored or not. */
+  credentials: Record<string, boolean>;
 };
-export type AppsResponse = {
-  manifest: SetupManifest;
-  connections: Record<string, Connection>;
+export type AppState = {
+  setup: PluginEntry;
+  /** False: listed, but this Hoot server cannot configure it yet. */
+  active: boolean;
+  /** Saved against an older setup revision; save again. */
+  needs_review: boolean;
+  settings: SavedSettings;
 };
+export type AppsResponse = { version: number; connection: string; plugins: AppState[] };
 export type Option = { value: string; label: string; detail?: string };
 export type OptionsRequest = {
-  revision: string;
+  schema_revision: string;
   field: string;
-  inputs: Record<string, string>;
+  /** Values of the fields bound as source inputs, keyed by field id. */
+  inputs?: Record<string, string>;
   query?: string;
   cursor?: string;
-  draft?: string;
+  candidate?: string;
 };
-export type OptionsResponse = { options: Option[]; cursor?: string };
+export type OptionsResponse = { options: Option[]; cursor?: string | null };
 export type TestRequest = {
-  revision: string;
+  schema_revision: string;
   auth: string;
-  /** Unsaved credential fields. Omit to test the stored credentials. */
-  credentials?: Record<string, string>;
+  /** Unsaved API key fields. Omit to test the stored credentials. */
+  fields?: Record<string, string>;
 };
-/** `draft` is an opaque, short-lived handle to tested but unsaved credentials. */
-export type TestResponse = { message: string; draft?: string };
-export type SecretChange = { replace: string } | { clear: true };
+/** `candidate` is a short-lived handle to tested but unsaved credentials. */
+export type TestResponse = { ok: true; candidate?: string; expires_in?: number };
+export type PrivateChange =
+  | { action: "replace"; value: string; name?: string }
+  | { action: "clear" };
 export type SaveRequest = {
-  revision: string;
-  /** null for initial setup. */
-  settings_revision: number | null;
-  auth: string;
+  revision: number;
+  schema_revision: string;
+  auth?: string;
   values: Record<string, SavedValue>;
-  /** Replaces every field of the auth choice. Omit to keep stored credentials. */
-  credentials?: Record<string, string>;
   /** Section secret and file fields. An omitted field keeps its stored value. */
-  secrets: Record<string, SecretChange>;
+  private?: Record<string, PrivateChange>;
+  /** Replace the API key of the chosen auth choice. Omit to keep it. */
+  credentials?: { action: "replace"; fields: Record<string, string> };
+  /** Or save the credentials of a passed test. */
+  candidate?: string;
 };
-export type SaveResponse = { connection: Connection };
-export type ConnectRequest = { revision: string; settings_revision: number; auth: string };
+export type ConnectRequest = { revision: number; schema_revision: string; auth: string };
 /** A same-origin path that starts the OAuth redirect or App installation. */
 export type ConnectResponse = { location: string };
-export type DisconnectRequest = { revision: string; settings_revision: number };
 
 export function appPath(
   id: string,
   action: "options" | "test" | "save" | "connect" | "disconnect",
 ) {
-  return "apps/" + id + "/" + action;
+  return "apps/setup/" + id + "/" + action;
+}
+
+/** What the renderer needs from saved settings, or undefined before the first save. */
+export type Connection = {
+  revision: number;
+  auth?: string;
+  values: Record<string, SavedValue>;
+  /** Credential and secret/file field names that have a stored value. */
+  stored: string[];
+  needs_review: boolean;
+};
+
+export function connectionOf(state: AppState): Connection | undefined {
+  const saved = state.settings;
+  if (!saved.revision) return undefined;
+  const stored = Object.keys(saved.stored).filter((id) => saved.stored[id]);
+  for (const choice of state.setup.auth ?? [])
+    if (saved.credentials[choice.id]) stored.push(...choice.fields.map((f) => f.name));
+  return {
+    revision: saved.revision,
+    auth: saved.auth ?? undefined,
+    values: saved.values,
+    stored,
+    needs_review: state.needs_review,
+  };
 }
 
 // ---------------------------------------------------------------------------

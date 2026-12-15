@@ -106,9 +106,39 @@ const test = base.extend<{ api: Api }>({
       }
       if (api.role !== "owner" && api.role !== "admin") return reject();
       if (path === "/api/settings") return route.fulfill({ json: api.settings });
-      // No plugin declares Apps setup metadata yet, so only built-in cards show.
-      if (path === "/api/apps")
-        return route.fulfill({ json: { manifest: { version: 1, plugins: [] }, connections: {} } });
+      // The bundled providers declare Apps setup, but until the host can read
+      // for them their entries are inactive and the built-in cards stay.
+      if (path === "/api/apps/setup")
+        return route.fulfill({
+          json: {
+            version: 1,
+            connection: "shared",
+            plugins: ["datadog", "github", "linear", "sentry"].map((id) => ({
+              setup: {
+                id,
+                revision: "0".repeat(64),
+                display_name: "Generated " + id,
+                summary: "Inactive entry.",
+                category: "other",
+                guide: ["Step."],
+                auth: [],
+                sections: [],
+                sources: [],
+                actions: [],
+              },
+              active: false,
+              needs_review: false,
+              settings: {
+                revision: 0,
+                schema_revision: null,
+                auth: null,
+                values: {},
+                stored: {},
+                credentials: {},
+              },
+            })),
+          },
+        });
       if (path === "/api/channels") return route.fulfill({ json: { channels: [channel] } });
       return reject();
     });

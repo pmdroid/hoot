@@ -108,9 +108,9 @@ export function Overview() {
 export function Apps() {
   const { settings, navigate, busy } = useDashboard();
   const apps = useApps();
-  // A plugin with an Apps manifest entry replaces the built-in card of the
-  // same id. Its migration PR removes the built-in screen.
-  const generated = new Set(apps.data?.manifest.plugins.map((p) => p.id));
+  // An active Apps manifest entry replaces the built-in card of the same id.
+  // An inactive one (the host cannot serve it yet) leaves the built-in card.
+  const generated = new Set(apps.data?.plugins.filter((p) => p.active).map((p) => p.setup.id));
   const builtIn: ConnectionInfo[] = [
     ...useConnections(),
     {
@@ -136,6 +136,7 @@ export function Apps() {
     },
   ];
   const providers = builtIn.filter((item) => !generated.has(item.id));
+  const legacy = new Set<string>(providers.map((item) => item.id));
   return (
     <div className="stack">
       <div className="cards">
@@ -170,7 +171,7 @@ export function Apps() {
             </button>
           </section>
         ))}
-        <AppCards apps={apps} />
+        <AppCards apps={apps} hide={legacy} />
       </div>
       <div className="between divider">
         <p>{settings.active ? "Hoot is active." : "Saving credentials leaves Hoot paused."}</p>

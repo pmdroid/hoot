@@ -65,7 +65,7 @@ export function OptionPicker(props: Props) {
         const added = page.options.filter((o) => !seen.has(o.value) && seen.add(o.value));
         return {
           options: cursor ? [...previous.options, ...added] : added,
-          cursor: page.cursor,
+          cursor: page.cursor ?? undefined,
           loading: false,
         };
       });
