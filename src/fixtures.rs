@@ -53,6 +53,9 @@ pub struct FakeSlack {
     pub invitations: Mutex<Vec<(String, String)>>,
     pub acknowledgements: Mutex<Vec<(String, String)>>,
     pub reject_reaction: AtomicBool,
+    pub rate_limit: AtomicBool,
+    pub label_changed: tokio::sync::Notify,
+    pub labels: Mutex<Vec<String>>,
     pub statuses: Mutex<Vec<(String, String, bool)>>,
     pub reject_status: AtomicBool,
     /// Private uploads: name, title and bytes.
@@ -211,17 +214,31 @@ impl Slack for FakeSlack {
         );
         Ok(())
     }
-    async fn working(&self, j: &Job, busy: bool) -> Result<()> {
+    async fn working(&self, j: &Job, status: &str) -> Result<()> {
+        self.labels.lock().unwrap().push(status.into());
+        self.label_changed.notify_one();
         self.statuses
             .lock()
             .unwrap()
-            .push((j.channel.clone(), j.root.clone(), busy));
+            .push((j.channel.clone(), j.root.clone(), !status.is_empty()));
         ensure!(!self.reject_status.load(Ordering::Relaxed), "unsupported");
         Ok(())
     }
     async fn post(&self, j: &Job, text: &str) -> Delivery {
+        if self.rate_limit.swap(false, Ordering::Relaxed) {
+            return Delivery::Retry;
+        }
+        let text = j
+            .slack_parts
+            .as_ref()
+            .map_or_else(|| text.to_owned(), |parts| parts[0].join("\n"));
         let mut sent = self.sent.lock().unwrap();
-        sent.push((j.id, j.actor.clone(), j.root.clone(), text.to_owned()));
+        sent.push((
+            j.part_id.unwrap_or(j.id),
+            j.actor.clone(),
+            j.root.clone(),
+            text,
+        ));
         if self.lost.swap(false, Ordering::Relaxed) {
             Delivery::Uncertain
         } else {
@@ -234,7 +251,7 @@ impl Slack for FakeSlack {
             .lock()
             .unwrap()
             .iter()
-            .position(|s| s.0 == j.id)
+            .position(|s| s.0 == j.part_id.unwrap_or(j.id))
             .map(|i| format!("200.{:06}", i + 1)))
     }
 }
@@ -260,6 +277,7 @@ impl crate::artifacts::Renderer for FakeRenderer {
 #[derive(Default)]
 pub struct FakeProviders {
     pub slow_chat: AtomicBool,
+    pub chat_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub next_cost: Mutex<Option<f64>>,
     pub deny_chat: AtomicBool,
     pub grants: Mutex<Vec<String>>,
@@ -352,6 +370,7 @@ impl Providers for FakeProviders {
             .into_iter()
             .map(|id| Model {
                 context_length: None,
+                max_completion: None,
                 id: id.into(),
                 name: id.into(),
                 tools: id == "google/flash",
@@ -494,6 +513,10 @@ impl Providers for FakeProviders {
                 crate::diag::Fault::new(crate::diag::Class::Unauthorized, "PLANTED-ERROR").into(),
             );
         }
+        let gate = self.chat_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         if self.slow_chat.load(Ordering::Relaxed) {
             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
         }
@@ -591,6 +614,8 @@ pub fn job(root: &str) -> Job {
         deadline: chrono::Utc::now() + chrono::Duration::seconds(90),
         watch_parent: None,
         proposal: None,
+        part_id: None,
+        slack_parts: None,
         recalled: Default::default(),
         id: uuid::Uuid::new_v4(),
         token: uuid::Uuid::new_v4(),

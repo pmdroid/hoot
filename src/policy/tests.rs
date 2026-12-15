@@ -37,6 +37,8 @@ fn run(w: &Workspace) -> Job {
         deadline: chrono::Utc::now() + chrono::Duration::seconds(90),
         watch_parent: None,
         proposal: None,
+        part_id: None,
+        slack_parts: None,
         recalled: Default::default(),
         id: Uuid::nil(),
         token: Uuid::nil(),

@@ -81,7 +81,7 @@ impl Providers for Client {
             _ => sentry::query(self, key, w, action).await,
         }
     }
-    async fn context_length(&self, key: &str, model: &str) -> Result<Option<usize>> {
+    async fn model_limits(&self, key: &str, model: &str) -> Result<(Option<usize>, Option<u64>)> {
         self.window(key, model).await
     }
     async fn models(&self, key: &str) -> Result<Vec<Model>> {

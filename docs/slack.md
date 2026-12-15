@@ -36,7 +36,9 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 
 Hoot adds 🦉 to each message it starts reading, including follow-ups in active threads. The owl stays on that message after the reply. Existing installations should add `reactions:write` under **OAuth & Permissions → Bot Token Scopes** and reinstall the app. If Slack denies the reaction, Hoot still answers.
 
-For requests taking longer than half a second, Hoot shows **Hoot is working…** in the original thread using [Slack’s native status indicator](https://docs.slack.dev/reference/methods/assistant.threads.setStatus/). Hoot clears it when the investigation ends. Slack also clears it on reply or after two minutes. If the workspace rejects status updates, replies still work. No extra scopes are needed.
+For requests taking longer than half a second, Hoot shows **Hoot is working…** in the original thread using [Slack’s native status indicator](https://docs.slack.dev/reference/methods/assistant.threads.setStatus/). While work continues, Hoot updates that same indicator at most once every five seconds when the stage changes. Labels reflect model requests, running checks or final synthesis. Hoot clears the indicator when work ends, including timeout and loss of access. Slack also clears it on reply or after two minutes. If the workspace rejects status updates, replies still work. No extra scopes are needed.
+
+Short answers stay in one reply. Long answers continue in the same thread, with up to four 3,000-character sections per post. Only the first post mentions the requester. Hoot waits for confirmation before scheduling the next part and rechecks access each time. A rate limit retries that part. An uncertain write waits for a verified Slack echo. Earlier posts remain visible if access changes, but only a fully confirmed answer enters shared history.
 
 ## 3. Pin the installation
 

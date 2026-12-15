@@ -23,6 +23,9 @@ impl Limits {
             .min(MAX_OUTPUT as usize + MAX_INPUT.min(self.cap() + 256))
     }
     pub(super) fn usage(self, data: &Value) -> Result<usize, Rejection> {
+        self.check_usage(data, MAX_OUTPUT)
+    }
+    fn check_usage(self, data: &Value, output: u64) -> Result<usize, Rejection> {
         let input = data["usage"]["prompt_tokens"]
             .as_u64()
             .ok_or_else(|| refuse("missing_usage"))?;
@@ -35,12 +38,12 @@ impl Limits {
                 self.debit() as u64,
             ));
         }
-        if input.saturating_add(MAX_OUTPUT) > self.debit() as u64 {
+        if input.saturating_add(output) > self.debit() as u64 {
             return Err(limit(
                 "token_budget",
                 "input_tokens",
                 input,
-                self.debit().saturating_sub(MAX_OUTPUT as usize) as u64,
+                self.debit().saturating_sub(output as usize) as u64,
             ));
         }
         Ok(total as usize)
@@ -193,6 +196,21 @@ impl Budget {
         if body.to_string().len() > cap {
             return Err("context_limit");
         }
+        let mut output = MAX_OUTPUT;
+        if (final_round || !self.tools) && time >= FINAL_TIME {
+            // Keep the existing per-request reservation. Charge one token per
+            // serialized byte plus framing before allocating extra output.
+            let input = body.to_string().len() as u64 + 256;
+            let affordable =
+                PER_REQUEST.saturating_sub(input * PROMPT_USD_PER_MILLION) / OUTPUT_USD_PER_MILLION;
+            output = self
+                .limits
+                .final_tokens
+                .min(affordable)
+                .min((self.limits.debit() as u64).saturating_sub(input))
+                .max(MAX_OUTPUT);
+        }
+        body["max_tokens"] = json!(output.min(self.limits.model_output));
         state.tokens += self.limits.debit();
         state.requests += 1;
         state.spent_micros += PER_REQUEST;
@@ -264,6 +282,13 @@ impl Budget {
             };
             let start = std::time::Instant::now();
             stats.request();
+            let output = request["max_tokens"].as_u64().unwrap();
+            body["max_tokens"] = json!(output);
+            crate::worker::progress(if final_round || !self.tools {
+                "is writing the answer…"
+            } else {
+                "is reviewing the question and evidence…"
+            });
             let reply = send(request).await;
             // Even an error or malformed reply can report a larger bill.
             if let Ok(data) = &reply {
@@ -292,7 +317,7 @@ impl Budget {
                 }
                 Ok(mut data) => match validate_reply(&data, &body).and_then(|cost| {
                     let mut state = self.state.lock().unwrap();
-                    let used = self.limits.usage(&data)?;
+                    let used = self.limits.check_usage(&data, output)?;
                     state.tokens -= self.limits.debit() - used;
                     state.spent_micros -= PER_REQUEST.saturating_sub(cost);
                     let Some(batch) = data["choices"][0]["message"]["tool_calls"]
@@ -480,7 +505,7 @@ impl Budget {
         };
         let body = synthesis(input, question, &results, gap, &failed_reads);
         let final_call = self.exchange(body, input.model.into(), send, &|_, _| None, true);
-        match timeout_at(self.deadline, final_call).await {
+        let incomplete = match timeout_at(self.deadline, final_call).await {
             Ok(Err(Failure::Revoked)) => return Err(Failure::Revoked),
             Ok(Ok(reply)) => {
                 return Ok(reply["choices"][0]["message"]["content"]
@@ -488,8 +513,11 @@ impl Budget {
                     .unwrap()
                     .to_owned());
             }
-            _ => {}
-        }
+            Ok(Err(Failure::Stopped(Gap::Incomplete))) if Gap::stopped(gap) != Gap::Incomplete => {
+                " The final response was incomplete."
+            }
+            _ => "",
+        };
         self.stats.partial(gap);
         let reason = Gap::stopped(gap).description().1;
         let detail = if results.is_empty() {
@@ -519,7 +547,9 @@ impl Budget {
                 failed_reads.join(", ")
             )
         };
-        Ok(format!("Partial answer. {reason} {detail}{missing}"))
+        Ok(format!(
+            "Partial answer. {reason}{incomplete} {detail}{missing}"
+        ))
     }
 }
 
@@ -540,6 +570,7 @@ fn synthesis(
         json!([{"role":"system","content":system},{"role":"user","content":question}]);
     // Share space across all completed results. Never include a rejected
     // assistant turn, tool arguments, or an unmatched tool message.
+    // Preserve evidence first. reserve() grants extra output from actual unused room.
     let cap = input.limits.cap().min(FINAL_BYTES);
     let room = cap.saturating_sub(body.to_string().len() + 512);
     let history_room = if input.history.is_empty() {
@@ -589,4 +620,65 @@ fn serialized_ceiling_and_model_window_are_independent() {
     let data = json!({"usage":{"prompt_tokens":7000,"completion_tokens":1}});
     assert!(limits.usage(&data).is_ok());
     assert!(small.usage(&data).is_err());
+}
+
+#[test]
+fn only_final_requests_can_spend_the_deep_output_allowance() {
+    let deep = crate::limits::Policy::default().resolve("deep dive");
+    let output = |limits: Limits, tools, final_round, seconds| {
+        let budget = Budget::new(
+            limits,
+            Instant::now() + Duration::from_secs(seconds),
+            tools,
+            Arc::default(),
+        );
+        let mut body = json!({"messages":[{"role":"system","content":"test"}],"max_tokens":1800});
+        budget.reserve(&mut body, final_round).unwrap();
+        body["max_tokens"].as_u64().unwrap()
+    };
+    assert_eq!(output(deep, true, false, 90), 1800);
+    assert_eq!(output(deep, true, true, 90), 5000);
+    assert_eq!(output(deep, false, false, 90), 5000);
+    assert_eq!(output(deep, true, true, 8), 1800);
+    assert_eq!(
+        output(
+            Limits {
+                model_output: 2500,
+                ..deep
+            },
+            true,
+            true,
+            90
+        ),
+        2500
+    );
+    assert!(
+        output(
+            Limits {
+                context: 4096,
+                ..deep
+            },
+            true,
+            true,
+            90
+        ) < 4096
+    );
+    assert_eq!(
+        output(
+            crate::limits::Policy::default().resolve("hello"),
+            true,
+            true,
+            90
+        ),
+        1800
+    );
+    let mut reply = json!({"usage":{"prompt_tokens":100,"completion_tokens":5000},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"🦉".repeat(5000)}}]});
+    let request = json!({"max_tokens":5000});
+    assert!(validate_reply(&reply, &request).is_ok());
+    assert!(validate_reply(&reply, &json!({"max_tokens":1800})).is_err());
+    reply["choices"][0]["finish_reason"] = json!("length");
+    assert_eq!(
+        validate_reply(&reply, &request).unwrap_err().reason,
+        "truncated_reply"
+    );
 }

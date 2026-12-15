@@ -906,3 +906,46 @@ async fn web_api_uploads_privately_posts_inline_and_downloads_by_direct_message(
     }
     Ok(())
 }
+
+#[test]
+fn multipart_keeps_links_whole_and_balances_unicode_code() {
+    let mut job = crate::fixtures::job(ROOT);
+    let dashboard = "https://hoot.example";
+    assert!(multipart(&job, "Short answer", dashboard).is_none());
+    let link = "https://linear.app/acme/issue/PAS-42";
+    let text = format!(
+        "{}<{link}>\n\n```rs\n{}\n```\n\nConclusion",
+        "a".repeat(2978),
+        "🦉 & <x>\n".repeat(2300)
+    );
+    let parts = multipart(&job, &text, dashboard).unwrap();
+    assert!(parts.len() > 1);
+    let mut owls = 0;
+    let mut links = 0;
+    for (i, sections) in parts.iter().enumerate() {
+        let body = part_message(&job, sections).unwrap();
+        assert_eq!(body["thread_ts"], ROOT);
+        assert_eq!(
+            body["blocks"][0]["block_id"],
+            format!("hoot:{}", job.part_id.unwrap_or(job.id))
+        );
+        assert_eq!(body["blocks"][0]["text"]["text"] == "<@U2>", i == 0);
+        assert!(body["blocks"].as_array().unwrap().len() <= 5);
+        for section in sections {
+            assert!(section.chars().count() <= 3000);
+            assert_eq!(section.matches("```").count() % 2, 0);
+            owls += section.matches('🦉').count();
+            links += section.matches(&format!("<{link}|Linear PAS-42>")).count();
+        }
+        job.part_id = Some(Uuid::new_v4());
+    }
+    assert_eq!((owls, links), (2300, 1));
+    assert!(
+        parts
+            .last()
+            .unwrap()
+            .last()
+            .unwrap()
+            .ends_with("Conclusion")
+    );
+}

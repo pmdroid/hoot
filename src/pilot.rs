@@ -2234,3 +2234,139 @@ pub(crate) async fn handoff_app(pool: PgPool) -> Result<(App, Arc<FakeSlack>, Ar
     .await?;
     Ok((p.app, p.slack, p.providers))
 }
+
+async fn ready_part(p: &Pilot, id: uuid::Uuid) -> Result<()> {
+    sqlx::query("UPDATE queue_runs SET ready_at=now() WHERE id=$1")
+        .bind(id)
+        .execute(&p.app.db)
+        .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn multipart_followup_retries_only_the_unconfirmed_part(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.ask(1, "U1", "Initial").await?;
+    let answer = format!(
+        "Start\n\n```\n{}\n```\n\nEnd",
+        "🦉 abcdefghij\n".repeat(2000)
+    );
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply(&answer));
+    let mut follow = question(2, "U2", "Deep dive");
+    follow.ts = "300.000002".into();
+    assert!(queue::admit(&p.app, &follow).await?);
+    p.step(Stage::Read).await?;
+    let first = p.take(Stage::Send).await?;
+    assert_eq!(first.slack_parts.as_ref().unwrap().len(), 3);
+    worker::process(&p.app, &first).await?;
+    let id = first.id;
+    ready_part(&p, id).await?;
+    p.slack.rate_limit.store(true, Ordering::Relaxed);
+    let second = p.take(Stage::Send).await?;
+    worker::process(&p.app, &second).await?;
+    ready_part(&p, id).await?;
+    let retry = p.take(Stage::Send).await?;
+    assert_eq!(retry.part_id, second.part_id);
+    p.slack.lost.store(true, Ordering::Relaxed);
+    worker::process(&p.app, &retry).await?;
+    assert!(!queue::confirm_echo(&p.app.db, "T1", 1, "C1", &first.root, id, "200.000002").await?);
+    assert!(
+        queue::confirm_echo(
+            &p.app.db,
+            "T1",
+            1,
+            "C1",
+            &first.root,
+            retry.part_id.unwrap(),
+            "200.000003"
+        )
+        .await?
+    );
+    queue::confirm(&p.app, &retry, "200.000003").await?;
+    ready_part(&p, id).await?;
+    p.step(Stage::Send).await?;
+    {
+        let sent = p.slack.sent.lock().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert!(sent[1].3.starts_with("Start") && sent[3].3.ends_with("End"));
+        assert!(sent.iter().all(|s| s.2 == first.root));
+        assert_eq!(
+            sent.iter()
+                .map(|s| s.3.matches('🦉').count())
+                .sum::<usize>(),
+            2000
+        );
+    }
+    follow.event_id = "Ev3".into();
+    follow.ts = "300.000003".into();
+    assert!(queue::admit(&p.app, &follow).await?);
+    let history = queue::history(&p.app, &p.take(Stage::Read).await?).await?;
+    assert_eq!(history.len(), 2);
+    assert!(history[1].answer == answer);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn multipart_revocation_stops_before_next_post(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    assert!(queue::admit(&p.app, &question(1, "U2", "Initial")).await?);
+    let job = p.take(Stage::Read).await?;
+    queue::complete(&p.app, &job, &"🦉".repeat(14000)).await?;
+    p.step(Stage::Send).await?;
+    ready_part(&p, job.id).await?;
+    p.app.policy = Arc::new(Deny(Operation::Deliver));
+    p.step(Stage::Send).await?;
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    assert!(p.slack.files.lock().unwrap().is_empty());
+    assert!(sqlx::query_scalar::<_,bool>("SELECT stage='cancelled' AND answer IS NULL AND slack_parts IS NULL FROM queue_runs WHERE id=$1").bind(job.id).fetch_one(&p.app.db).await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn progress_tracks_real_work_and_clears_after_access_loss(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *p.providers.chat_gate.lock().unwrap() = Some(gate.clone());
+    assert!(queue::admit(&p.app, &question(1, "U2", "Initial")).await?);
+    let revoke = async {
+        for _ in 0..2 {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                p.slack.label_changed.notified(),
+            )
+            .await
+            .unwrap();
+        }
+        p.slack.removed.store(true, Ordering::Relaxed);
+        gate.notify_one();
+    };
+    let (result, ()) = tokio::join!(p.step(Stage::Read), revoke);
+    result?;
+    assert_eq!(
+        *p.slack.labels.lock().unwrap(),
+        ["is working…", "is reviewing the question and evidence…", ""]
+    );
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn progress_clears_when_synthesis_times_out(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    *p.providers.chat_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+    assert!(queue::admit(&p.app, &question(1, "U2", "Initial")).await?);
+    let mut job = p.take(Stage::Read).await?;
+    job.deadline = chrono::Utc::now() + chrono::Duration::seconds(6);
+    worker::process(&p.app, &job).await?;
+    assert_eq!(*p.slack.labels.lock().unwrap(), ["is working…", ""]);
+    assert_eq!(p.slack.acknowledgements.lock().unwrap().len(), 1);
+    Ok(())
+}
