@@ -65,6 +65,23 @@ Together these form an `OperationRef`, `{ plugin, revision, operation }`. `opera
 - Fail closed. Refuse a manifest with an unknown `version`, refuse a plugin entry with an unknown field `kind`, condition shape, auth `kind`, action `id` or host source, and report the error instead of skipping it.
 - Validate every saved value on the server against the same constraints, including `visible_when`, choices, patterns and dynamic options checked again through the source.
 
+## Host API for the Apps renderer
+
+The dashboard draws every Apps card and setup screen from this manifest with one generic renderer ([ui/src/AppSetup.tsx](https://github.com/pmdroid/hoot/blob/main/ui/src/AppSetup.tsx)). It has no per-plugin code, so a plugin with supported fields appears without a dashboard change. The renderer and the Rust settings host (PAS-3916) share the contract below. [apps-api.json](fixtures/setup/apps-api.json) holds example exchanges, and the browser tests in `ui/tests/apps.spec.ts` replay them against this directory's manifest. Every route requires a Hoot owner or admin, and every POST needs the dashboard CSRF header. Errors are `{ error, field? }` in plain text, where `field` names the setup or credential field to mark.
+
+| Route                            | Request                                                                | Response                                                                                                                                                   |
+| -------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/apps`                  | none                                                                   | `{ manifest, connections: { <id>: Connection } }`. A plugin with no entry is not set up.                                                                   |
+| `POST /api/apps/<id>/test`       | `{ revision, auth, credentials? }`                                     | `{ message, draft? }`. Omit `credentials` to test the stored ones. `draft` is a short-lived handle to tested, unsaved credentials.                         |
+| `POST /api/apps/<id>/options`    | `{ revision, field, inputs, query?, cursor?, draft? }`                 | `{ options: [{ value, label, detail? }], cursor? }`. 403 means the connection cannot read the source. Host sources use the same route.                     |
+| `POST /api/apps/<id>/save`       | `{ revision, settings_revision, auth, values, credentials?, secrets }` | `{ connection }`. `settings_revision` is null for initial setup. 409 means another save or a new revision came first.                                      |
+| `POST /api/apps/<id>/connect`    | `{ revision, settings_revision, auth }`                                | `{ location }`, a same-origin path that starts the OAuth redirect or App installation. The callback returns to `/?app=<id>&connect=connected` or `failed`. |
+| `POST /api/apps/<id>/disconnect` | `{ revision, settings_revision }`                                      | 204                                                                                                                                                        |
+
+**Connection:** `{ status: "connected" | "attention", setup_revision, settings_revision, auth?, account?, problem?, values, labels?, stored, channels }`. `values` holds only non-secret fields: numbers stay numbers, and multiple selects are arrays. `labels` maps a field id and a saved dynamic value to its display label. `stored` lists credential and secret or file field names that have a value, never the value itself. `channels` is `[{ id, name, access: "approved" | "pending" }]`. Saving never adds or approves a channel.
+
+**Saving write-only fields:** `credentials` replaces every field of the chosen auth choice, and leaving it out keeps the stored credentials. `secrets` maps a section secret or file field to `{ replace: value }` or `{ clear: true }`, and leaving a field out keeps its value. Files are base64. The renderer leaves hidden fields out of `values`.
+
 ## Compatibility and installed bundles (PAS-3897)
 
 Version 1 serves reviewed plugins built into the Hoot binary. Installed bundles from PAS-3897 will carry the same entry, one plugin per bundle, beside their `tools.json` entry and planner. They need no new format.

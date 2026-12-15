@@ -104,23 +104,7 @@ function Editor({ config, provider }: { config: CredentialForm; provider: Provid
           )}
           <fieldset className="stack" disabled={busy}>
             {config.fields.map((field) => (
-              <label className="tight" key={field.name}>
-                {field.label}
-                <input
-                  type={field.kind === "secret" ? "password" : field.kind}
-                  name={field.name}
-                  required
-                  spellCheck={false}
-                  autoComplete={field.kind === "secret" ? "new-password" : "off"}
-                  accept={field.kind === "file" ? field.accept : undefined}
-                  maxLength={field.kind === "file" ? undefined : field.max_bytes}
-                />
-                {field.kind === "file" && (
-                  <small>
-                    {field.accept} · up to {field.max_bytes} bytes
-                  </small>
-                )}
-              </label>
+              <CredentialInput key={field.name} field={field} />
             ))}
             <button type="submit" className="button primary">
               Save credentials
@@ -135,6 +119,61 @@ function Editor({ config, provider }: { config: CredentialForm; provider: Provid
         </form>
       )}
     </div>
+  );
+}
+
+type Field = CredentialForm["fields"][number];
+
+// One write-only credential control, shared by the legacy editors and the
+// generated Apps setup screens. A value never comes back from the server, so
+// the input always starts empty.
+export function CredentialInput({
+  field,
+  id,
+  error,
+  hint,
+  onChange,
+}: {
+  field: Field;
+  id?: string;
+  error?: string;
+  hint?: string;
+  onChange?: (value: string | File | undefined) => void;
+}) {
+  const errorId = id && error ? id + "-error" : undefined;
+  return (
+    <label className="tight" htmlFor={id}>
+      {field.label}
+      <input
+        id={id}
+        type={field.kind === "secret" ? "password" : field.kind}
+        name={field.name}
+        required
+        spellCheck={false}
+        autoComplete={field.kind === "secret" ? "new-password" : "off"}
+        accept={field.kind === "file" ? field.accept : undefined}
+        maxLength={field.kind === "file" ? undefined : field.max_bytes}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={errorId}
+        onChange={
+          onChange &&
+          ((e) =>
+            onChange(
+              field.kind === "file"
+                ? (e.currentTarget.files?.[0] ?? undefined)
+                : e.currentTarget.value,
+            ))
+        }
+      />
+      {(hint || field.kind === "file") && (
+        <small>{hint ?? field.accept + " · up to " + field.max_bytes + " bytes"}</small>
+      )}
+      {error && (
+        <small className="field-error" id={errorId}>
+          {error}
+        </small>
+      )}
+    </label>
   );
 }
 

@@ -106,6 +106,9 @@ const test = base.extend<{ api: Api }>({
       }
       if (api.role !== "owner" && api.role !== "admin") return reject();
       if (path === "/api/settings") return route.fulfill({ json: api.settings });
+      // No plugin declares Apps setup metadata yet, so only built-in cards show.
+      if (path === "/api/apps")
+        return route.fulfill({ json: { manifest: { version: 1, plugins: [] }, connections: {} } });
       if (path === "/api/channels") return route.fulfill({ json: { channels: [channel] } });
       return reject();
     });

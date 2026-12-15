@@ -4,6 +4,8 @@ export class ApiError extends Error {
   constructor(
     public readonly status: number,
     message: string,
+    /** The setup field a validation error belongs to, when the host names one. */
+    public readonly field?: string,
   ) {
     super(message);
   }
@@ -39,7 +41,8 @@ export function client(page: AbortSignal, csrf?: string): Request {
         typeof data?.error === "string"
           ? data.error
           : "Hoot could not confirm the result. Reload to check the latest settings.";
-      throw new ApiError(response.status, message);
+      const field = typeof data?.field === "string" ? data.field : undefined;
+      throw new ApiError(response.status, message, field);
     }
     return data as T;
   };

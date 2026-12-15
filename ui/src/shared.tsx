@@ -71,6 +71,19 @@ export function Mark({ name, size = 32 }: { name: string; size?: number }) {
     );
   return <img src={"/assets/" + name + ".png"} alt="" width={size} height={size} />;
 }
+/** A neutral tile for plugins from the Apps manifest, drawn from the display name only. */
+export function Monogram({ name, size = 32 }: { name: string; size?: number }) {
+  const letter = [...name.trim()][0]?.toUpperCase() ?? "?";
+  return (
+    <span
+      className="monogram"
+      aria-hidden="true"
+      style={{ width: size, height: size, fontSize: Math.round(size * 0.45) }}
+    >
+      {letter}
+    </span>
+  );
+}
 export function Brand() {
   return (
     <div className="row brand">

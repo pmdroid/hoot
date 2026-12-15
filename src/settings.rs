@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::{ApiError, App, Config, Source, Workspace, audit, auth, policy, workspace};
 
+mod apps;
 pub(crate) mod credentials;
 mod oauth;
 pub mod setup;
@@ -36,6 +37,7 @@ pub fn routes() -> Router<App> {
         .route("/api/linear/authorize", post(oauth::start))
         .route("/auth/linear/callback", get(oauth::callback))
         .route("/api/settings", get(settings))
+        .route("/api/apps", get(apps::list))
         .route("/api/channel", post(preview))
         .route("/api/channels", get(channels))
         .route("/api/models", post(models))
