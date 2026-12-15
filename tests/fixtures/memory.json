@@ -1,0 +1,70 @@
+{
+  "page": {
+    "items": [
+      {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "channel": "C1",
+        "path": "services/goembed.md",
+        "title": "Checkout ownership",
+        "updated_at": "2025-01-02T00:00:00Z",
+        "snippet": "**Checkout** belongs to the synthetic team. [redacted]"
+      }
+    ],
+    "total": 1,
+    "last_updated": "2025-01-02T00:00:00Z",
+    "channels": {
+      "C1": 1
+    },
+    "topics": {
+      "services": 1
+    }
+  },
+  "document": {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "channel": "C1",
+    "path": "services/goembed.md",
+    "title": "Checkout ownership",
+    "updated_at": "2025-01-02T00:00:00Z",
+    "markdown": "**Checkout** belongs to the synthetic team. [redacted]",
+    "learned_at": "2025-01-01T00:00:00Z",
+    "last_verified_at": "2025-01-01T00:00:00Z",
+    "source_message_ts": [
+      "100.000001"
+    ],
+    "revisions": [
+      {
+        "id": "246cb420-f9b4-fc31-0fe2-b95e5d5d9f67",
+        "updated_at": "2025-01-01T00:00:00Z"
+      }
+    ]
+  },
+  "revision": {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "channel": "C1",
+    "path": "services/goembed.md",
+    "title": "Checkout ownership",
+    "updated_at": "2025-01-01T00:00:00Z",
+    "markdown": "Earlier summary.",
+    "learned_at": "2025-01-01T00:00:00Z",
+    "last_verified_at": "2025-01-01T00:00:00Z",
+    "source_message_ts": [
+      "100.000001"
+    ],
+    "revisions": [
+      {
+        "id": "246cb420-f9b4-fc31-0fe2-b95e5d5d9f67",
+        "updated_at": "2025-01-01T00:00:00Z"
+      }
+    ]
+  },
+  "empty": {
+    "items": [],
+    "total": 0,
+    "last_updated": null,
+    "channels": {},
+    "topics": {}
+  },
+  "missing": {
+    "error": "Memory unavailable."
+  }
+}
