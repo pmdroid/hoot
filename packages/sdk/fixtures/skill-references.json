@@ -1,19 +1,113 @@
 {
   "datadog": [
-    { "name": "datadog", "instructions": "./SKILL.md", "tools": ["datadog_list_monitors"] },
-    { "name": "investigate_alert", "instructions": "./skills/investigate_alert.md", "tools": ["datadog_list_alerting_monitors", "datadog_search_logs"] },
-    { "name": "analyze_latency", "instructions": "./skills/analyze_latency.md", "tools": ["datadog_search_traces", "datadog_query_metrics"] }
+    {
+      "name": "datadog",
+      "instructions": "./SKILL.md",
+      "tools": [
+        "datadog_list_monitors",
+        "datadog_list_alerting_monitors",
+        "datadog_query_metrics",
+        "datadog_search_logs",
+        "datadog_search_traces"
+      ]
+    },
+    {
+      "name": "investigate_alert",
+      "instructions": "./skills/investigate-alert.md",
+      "tools": [
+        "datadog_list_alerting_monitors",
+        "datadog_search_logs"
+      ]
+    },
+    {
+      "name": "analyze_latency",
+      "instructions": "./skills/analyze-latency.md",
+      "tools": [
+        "datadog_query_metrics",
+        "datadog_search_traces"
+      ]
+    }
   ],
   "github": [
-    { "name": "github", "instructions": "./SKILL.md", "tools": ["github_list_repositories", "github_search_code"] }
+    {
+      "name": "github",
+      "instructions": "./SKILL.md",
+      "tools": [
+        "github_list_repositories",
+        "github_search_code",
+        "github_read_file",
+        "github_list_pull_requests",
+        "github_get_pull_request",
+        "github_list_pull_request_files",
+        "github_list_checks",
+        "github_list_issues",
+        "github_get_issue"
+      ]
+    }
   ],
   "linear": [
-    { "name": "linear", "instructions": "./SKILL.md", "tools": ["linear_get_issue", "linear_search_issue_titles"] },
-    { "name": "comment", "instructions": "./skills/comment.md", "tools": ["linear_get_issue", "linear_add_comment"] }
+    {
+      "name": "linear",
+      "instructions": "./SKILL.md",
+      "tools": [
+        "linear_list_teams",
+        "linear_list_projects",
+        "linear_get_project",
+        "linear_list_open_issues",
+        "linear_search_issue_titles",
+        "linear_get_issue"
+      ]
+    },
+    {
+      "name": "draft_change",
+      "instructions": "./skills/draft-change.md",
+      "tools": [
+        "linear_list_teams",
+        "linear_list_projects",
+        "linear_search_issue_titles",
+        "linear_get_issue",
+        "linear_create_issue",
+        "linear_add_comment",
+        "linear_update_status"
+      ]
+    },
+    {
+      "name": "follow",
+      "instructions": "./skills/follow.md",
+      "tools": [
+        "linear_get_issue",
+        "linear_follow_issue"
+      ]
+    }
   ],
   "sentry": [
-    { "name": "sentry", "instructions": "./SKILL.md", "tools": ["sentry_get_issue"] },
-    { "name": "fixed", "instructions": "./skills/fixed.md", "tools": ["sentry_list_issues"] },
-    { "name": "by_project", "instructions": "./skills/by_project.md", "tools": ["sentry_list_project_issues"] }
+    {
+      "name": "sentry",
+      "instructions": "./SKILL.md",
+      "tools": [
+        "sentry_list_projects",
+        "sentry_list_environments",
+        "sentry_get_issue",
+        "sentry_search_events",
+        "sentry_get_stack_trace",
+        "sentry_list_releases"
+      ]
+    },
+    {
+      "name": "fixed",
+      "instructions": "./skills/fixed.md",
+      "tools": [
+        "sentry_list_issues"
+      ]
+    },
+    {
+      "name": "by_project",
+      "instructions": "./skills/by-project.md",
+      "tools": [
+        "sentry_list_projects",
+        "sentry_list_environments",
+        "sentry_list_project_issues"
+      ]
+    }
   ]
 }
