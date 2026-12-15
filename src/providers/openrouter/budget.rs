@@ -14,6 +14,7 @@ const FINAL_BYTES: usize =
 
 #[derive(Default)]
 struct State {
+    ledger: repair::Ledger,
     requests: usize,
     batches: usize,
     calls: usize,
@@ -124,10 +125,10 @@ impl Budget {
 
     pub(super) async fn exchange<F, M>(
         &self,
-        body: Value,
+        mut body: Value,
         model: Arc<str>,
         send: &F,
-        check: &(dyn Fn(&str, &str) -> bool + Sync),
+        check: &(dyn Fn(&str, &str) -> Option<agent::Effect> + Sync),
         final_round: bool,
     ) -> Result<Value, Failure>
     where
@@ -135,7 +136,8 @@ impl Budget {
         M: Future<Output = Result<Value, Failure>>,
     {
         // Registered tool names from Rig's request, never model text.
-        let offered: Vec<&str> = body["tools"]
+        let tools = body["tools"].clone();
+        let offered: Vec<&str> = tools
             .as_array()
             .into_iter()
             .flatten()
@@ -174,22 +176,57 @@ impl Budget {
                     );
                     Failure::Temporary(retry::Temporary(std::time::Duration::ZERO))
                 }
-                Ok(data) => match validate_reply(&data, &body, check) {
-                    Ok(cost) => {
+                Ok(mut data) => match validate_reply(&data, &body).and_then(|cost| {
+                    let mut state = self.state.lock().unwrap();
+                    state.spent_micros -= PER_REQUEST.saturating_sub(cost);
+                    let Some(batch) = data["choices"][0]["message"]["tool_calls"]
+                        .as_array_mut()
+                        .filter(|b| !b.is_empty())
+                    else {
+                        return Ok(repair::Decision::Dispatch);
+                    };
+                    let count = batch.len();
+                    let decision =
+                        state
+                            .ledger
+                            .prepare(batch, &offered, check, &mut body["messages"])?;
+                    state.calls += count;
+                    state.batches += 1;
+                    Ok(decision)
+                }) {
+                    Ok(repair::Decision::Dispatch) => {
                         call.log(attempt, start, "ok", None, Some(&data), (None, None));
                         if !final_round {
                             stats.accepted(call.turn);
                         }
-                        let mut state = self.state.lock().unwrap();
-                        state.spent_micros -= PER_REQUEST.saturating_sub(cost);
-                        if let Some(batch) = data["choices"][0]["message"]["tool_calls"]
-                            .as_array()
-                            .filter(|b| !b.is_empty())
-                        {
-                            state.calls += batch.len();
-                            state.batches += 1;
-                        }
                         return Ok(data);
+                    }
+                    Ok(repair::Decision::Reuse) => {
+                        call.log(
+                            attempt,
+                            start,
+                            "skipped",
+                            Some("repeated_read"),
+                            Some(&data),
+                            (None, None),
+                        );
+                        turn = None;
+                        attempt = 1;
+                        continue;
+                    }
+                    Ok(repair::Decision::Retry(r)) => {
+                        call.log(
+                            attempt,
+                            start,
+                            "rejected",
+                            Some(r.reason),
+                            Some(&data),
+                            (r.tool.as_deref(), r.cause),
+                        );
+                        stats.invalid();
+                        turn = None;
+                        attempt = 1;
+                        continue;
                     }
                     Err(r) => {
                         let tool = r.tool.and_then(|t| offered.iter().find(|o| **o == t));
@@ -222,6 +259,15 @@ impl Budget {
                                     "synthesizing"
                                 },
                             );
+                        }
+                        if r.reason == "invalid_arguments" {
+                            stats.exhausted(
+                                "repairs",
+                                repair::MAX_REPAIRS as u64,
+                                repair::MAX_REPAIRS as u64,
+                                "synthesizing",
+                            );
+                            self.stop("repair_limit");
                         }
                         stats.rejected(r.reason);
                         if !final_round
@@ -310,7 +356,7 @@ impl Budget {
             (gap, std::mem::take(&mut state.results))
         };
         let body = synthesis(input, question, &results, gap);
-        let final_call = self.exchange(body, input.model.into(), send, &|_, _| false, true);
+        let final_call = self.exchange(body, input.model.into(), send, &|_, _| None, true);
         match timeout_at(self.deadline, final_call).await {
             Ok(Err(Failure::Revoked)) => return Err(Failure::Revoked),
             Ok(Ok(reply)) => {
@@ -325,6 +371,7 @@ impl Budget {
         let reason = match gap {
             "upstream_failure" => "A request failed.",
             "truncated_reply" | "incomplete_reply" => "The model returned an incomplete answer.",
+            "repair_limit" => "I could not validate the requested tool inputs.",
             "repeated_call" => "I skipped a repeated lookup.",
             _ => "I reached the investigation limit.",
         };

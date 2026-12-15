@@ -103,11 +103,11 @@ async fn linear_projects_rejected_for_invalid_arguments() {
         "linear_list_projects",
         json!({"query": 42, "after": "PLANTED-ARG"}),
     )]);
-    let (log, result, requests) = ask(vec![Ok(call)]).await;
-    assert_eq!(result.err(), Some(Failure::Model));
-    assert_eq!(requests, 1);
+    let (log, result, requests) = ask(vec![Ok(call), Ok(text())]).await;
+    assert!(result.is_ok());
+    assert_eq!(requests, 2);
     has(
-        &one(&log, "model.call"),
+        &log.lines("model.call")[0],
         &[
             "outcome=rejected",
             "reason=invalid_arguments",
@@ -119,15 +119,16 @@ async fn linear_projects_rejected_for_invalid_arguments() {
         ],
     );
     assert!(log.lines("tool.call").is_empty());
-    // The run names the refused call, not a model or setup problem.
+    has(
+        &one(&log, "tool.correction"),
+        &["span.run_id=", "outcome=corrected"],
+    );
     has(
         &one(&log, "agent.run"),
         &[
-            "outcome=failed",
-            "reason=invalid_call",
-            "cause=invalid_arguments",
+            "outcome=answered",
             "invalid_calls=1",
-            "corrections=0",
+            "corrections=1",
             "tool_calls=0",
         ],
     );
@@ -203,16 +204,16 @@ async fn html_refusals_separate_unsupported_tags_from_oversize() {
         ),
     ] {
         let call = batch(&[("artifact_create_html", json!({ "html": html }))]);
-        let (log, _, _) = ask(vec![Ok(call)]).await;
+        let (log, _, _) = ask(vec![Ok(call), Ok(text())]).await;
         has(
-            &one(&log, "model.call"),
+            &log.lines("model.call")[0],
             &[
                 "reason=invalid_arguments",
                 cause,
                 "tool=artifact_create_html",
             ],
         );
-        has(&one(&log, "agent.run"), &["reason=invalid_call"]);
+        has(&one(&log, "agent.run"), &["corrections=1"]);
     }
 }
 
@@ -334,7 +335,7 @@ async fn linear_projects_called_and_returned_zero_projects() {
         },
         failure.clone(),
         "",
-        Arc::new(|_: &str, _: &str| true),
+        Arc::new(|_: &str, _: &str| Some(crate::agent::Effect::Read)),
     )
     .unwrap()
     .tool(NoProjects)

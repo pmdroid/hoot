@@ -16,6 +16,7 @@ use crate::{
     agent::{self, Failure},
 };
 mod budget;
+mod repair;
 pub(crate) use budget::Budget;
 
 const MODELS: &str = "https://openrouter.ai/api/v1/models/user?output_modalities=all";
@@ -230,7 +231,7 @@ pub(crate) async fn should_engage(app: &crate::App, job: &crate::Job) -> Result<
         }
         break result?;
     };
-    validate_reply(&data, &body, &agent::valid_arguments)?;
+    validate_reply(&data, &body)?;
     let msg = &data["choices"][0]["message"];
     Ok(msg["refusal"].is_null()
         && msg["content"]
@@ -241,7 +242,7 @@ pub(crate) async fn should_engage(app: &crate::App, job: &crate::Job) -> Result<
 // Rig owns OpenRouter chat encoding, decoding, call IDs and tool-result replay.
 // Only unary chat requests cross Hoot's fixed-host, authenticated transport.
 /// Validates one tool call's raw arguments by advertised name for this run.
-pub(crate) type ArgumentCheck = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+pub(crate) type ArgumentCheck = Arc<dyn Fn(&str, &str) -> Option<agent::Effect> + Send + Sync>;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn builder<F, M>(
@@ -500,11 +501,7 @@ fn unfinished(choice: &Value) -> Rejection {
     })
 }
 
-fn validate_reply(
-    data: &Value,
-    request: &Value,
-    check: &dyn Fn(&str, &str) -> bool,
-) -> Result<u64, Rejection> {
+fn validate_reply(data: &Value, request: &Value) -> Result<u64, Rejection> {
     let ensure = |ok: bool, reason| if ok { Ok(()) } else { Err(refuse(reason)) };
     ensure(
         data["error"].is_null() && data["choices"].as_array().is_some_and(|a| a.len() == 1),
@@ -579,20 +576,8 @@ fn validate_reply(
         // A string never authorizes an operation, even if it contains JSON.
         return Ok(micros);
     }
-    // Check the entire batch before Rig executes any of it. Count prior
-    // calls from this run only. Shared history contains plain text.
-    let batch = calls.as_array().ok_or_else(|| refuse("malformed_call"))?;
-    let messages = request["messages"]
-        .as_array()
-        .ok_or_else(|| refuse("malformed_call"))?;
-    let offered = request["tools"]
-        .as_array()
-        .ok_or_else(|| refuse("tools_not_offered"))?;
-    let previous: Vec<_> = messages
-        .iter()
-        .filter_map(|m| m["tool_calls"].as_array())
-        .flatten()
-        .collect();
+    ensure(calls.is_array(), "malformed_call")?;
+    ensure(request["tools"].is_array(), "tools_not_offered")?;
     if choice["finish_reason"] != "tool_calls" {
         return Err(unfinished(choice));
     }
@@ -600,51 +585,6 @@ fn validate_reply(
         message["content"].is_null() || message["content"].is_string(),
         "malformed_call",
     )?;
-    let used = previous.len() + batch.len();
-    if used > agent::MAX_CALLS {
-        return Err(limit(
-            "tool_budget",
-            "tool_calls",
-            used as u64,
-            agent::MAX_CALLS as u64,
-        ));
-    }
-    let mut ids = std::collections::HashSet::new();
-    let mut inputs = std::collections::HashSet::new();
-    for call in previous.into_iter().chain(batch) {
-        let field = |v: &'_ Value| v.as_str().map(str::to_owned);
-        let (Some(id), Some(name), Some(raw)) = (
-            field(&call["id"]),
-            field(&call["function"]["name"]),
-            field(&call["function"]["arguments"]),
-        ) else {
-            return Err(refuse("malformed_call"));
-        };
-        ensure(
-            !id.is_empty() && id.len() <= 256 && call["type"] == "function",
-            "malformed_call",
-        )?;
-        ensure(ids.insert(id), "repeated_call")?;
-        ensure(
-            offered.iter().any(|t| t["function"]["name"] == *name),
-            "unknown_tool",
-        )?;
-        let named = |reason| Rejection {
-            tool: Some(name.clone()),
-            ..refuse(reason)
-        };
-        let invalid = || Rejection {
-            cause: Some(agent::invalid_cause(&name, &raw)),
-            ..named("invalid_arguments")
-        };
-        if !check(&name, &raw) {
-            return Err(invalid());
-        }
-        let args = serde_json::from_str::<Value>(&raw).map_err(|_| invalid())?;
-        if !inputs.insert((name.clone(), args)) {
-            return Err(named("repeated_call"));
-        }
-    }
     Ok(micros)
 }
 
@@ -685,18 +625,33 @@ mod tests {
 
     #[test]
     fn offered_fragment_returns_a_fixed_hint_before_dispatch() {
-        let request = json!({"messages":[],"tools":[{"function":{"name":"artifact_create_html"}}]});
-        let mut reply = tool(r#"{"html":"<script>private</script>"}"#);
-        reply["choices"][0]["message"]["tool_calls"][0]["function"]["name"] =
-            json!("artifact_create_html");
-        let error = validate_reply(&reply, &request, &agent::valid_arguments).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            crate::artifacts::normalize("<svg>").unwrap_err()
-        );
-        reply["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
+        let mut ledger = repair::Ledger::default();
+        let name = "artifact_create_html";
+        let mut history = json!([]);
+        let mut calls = vec![
+            json!({"id":"first","type":"function","function":{"name":name,
+            "arguments":r#"{"html":"<script>private</script>"}"#}}),
+        ];
+        let check = |name: &str, raw: &str| {
+            agent::valid_arguments(name, raw).then_some(agent::Effect::Stage)
+        };
+        let repair::Decision::Retry(error) = ledger
+            .prepare(&mut calls, &[name], &check, &mut history)
+            .unwrap()
+        else {
+            panic!("expected correction")
+        };
+        let expected = crate::artifacts::normalize("<svg>").unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert!(history[1]["content"].as_str().unwrap().contains(expected));
+        assert!(!history.to_string().contains("private"));
+        calls[0]["id"] = json!("second");
+        calls[0]["function"]["arguments"] =
             json!(r#"{"html":"<div class='box'>Input → Check<br/>Done</div>"}"#);
-        assert!(validate_reply(&reply, &request, &agent::valid_arguments).is_ok());
+        assert!(matches!(
+            ledger.prepare(&mut calls, &[name], &check, &mut history),
+            Ok(repair::Decision::Dispatch)
+        ));
     }
 
     #[test]
@@ -879,9 +834,12 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({}));
+        for wire in [unknown, repeated] {
+            let (calls, result) = exercise(input(true), vec![wire], Ok(evidence())).await;
+            assert!(matches!(result, Err(Failure::Model)));
+            assert!(calls.reads.lock().unwrap().is_empty());
+        }
         for wire in [
-            unknown,
-            repeated,
             tool(r#"{"minutes":0}"#),
             tool(r#"{"minutes":61}"#),
             tool(r#"{"minutes":5,"project":"other"}"#),
@@ -892,9 +850,9 @@ mod tests {
         ] {
             let (calls, result) =
                 exercise(input(true), vec![wire.clone(), text()], Ok(evidence())).await;
-            assert!(matches!(result, Err(Failure::Model)), "{wire}");
+            assert!(result.is_ok());
             assert!(calls.reads.lock().unwrap().is_empty(), "{wire}");
-            assert_eq!(calls.requests.lock().unwrap().len(), 1, "{wire}");
+            assert_eq!(calls.requests.lock().unwrap().len(), 2);
         }
     }
 
@@ -903,6 +861,113 @@ mod tests {
         let calls: Vec<_> = (start..=end).map(|id| json!({"id":format!("r{id}"),"type":"function","function":{"name":"sentry_list_issues","arguments":json!({"minutes":id}).to_string()}})).collect();
         reply["choices"][0]["message"]["tool_calls"] = json!(calls);
         reply
+    }
+
+    #[tokio::test]
+    async fn malformed_call_is_replaced_and_later_batches_still_run() {
+        let mut bad = tool("{PLANTED");
+        let message = &mut bad["choices"][0]["message"];
+        message["content"] = json!("PLANTED");
+        message["tool_calls"][0]["extra_content"] = json!({"private":"PLANTED"});
+        let (calls, result) = exercise(
+            input(true),
+            vec![bad, reads(2, 2), reads(3, 3), text()],
+            Ok(evidence()),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(*calls.reads.lock().unwrap(), [2, 3]);
+        let requests = calls.requests.lock().unwrap();
+        assert!(!requests.iter().any(|r| r.to_string().contains("PLANTED")));
+        let messages = requests[1]["messages"].as_array().unwrap();
+        let pair = &messages[messages.len() - 2..];
+        assert_eq!(pair[0]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(pair[0]["tool_calls"][0]["function"]["arguments"], "{}");
+        assert_eq!(pair[1]["tool_call_id"], "call-1");
+        let hint: Value = serde_json::from_str(pair[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(hint["reason"], "malformed_json");
+    }
+
+    #[tokio::test]
+    async fn two_repairs_per_run_even_across_successful_reads() {
+        let bad = |id| {
+            let mut reply = tool("null");
+            reply["choices"][0]["message"]["tool_calls"][0]["id"] = json!(id);
+            reply
+        };
+        let (calls, result) = exercise(
+            input(true),
+            vec![bad("a"), reads(1, 1), bad("b"), bad("c"), text()],
+            Ok(evidence()),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(*calls.reads.lock().unwrap(), [1]);
+        let requests = calls.requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[4].get("tools").is_none());
+        assert!(requests[4].to_string().contains("repair_limit"));
+    }
+
+    #[tokio::test]
+    async fn rejected_ids_cannot_be_reused_and_duplicates_do_not_repeat_reads() {
+        let (calls, _) = exercise(
+            input(true),
+            vec![tool("{"), tool(r#"{"minutes":5}"#), text()],
+            Ok(evidence()),
+        )
+        .await;
+        assert!(calls.reads.lock().unwrap().is_empty());
+        assert!(calls.requests.lock().unwrap()[2].get("tools").is_none());
+        let mut batch = reads(2, 4);
+        for i in 0..2 {
+            batch["choices"][0]["message"]["tool_calls"][i]["function"]["arguments"] =
+                json!(r#"{"minutes": 1}"#);
+        }
+        let (calls, result) = exercise(
+            input(true),
+            vec![reads(1, 1), batch, text()],
+            Ok(evidence()),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(*calls.reads.lock().unwrap(), [1, 4]);
+    }
+
+    #[tokio::test]
+    async fn duplicate_read_with_a_fresh_id_can_be_followed_by_a_new_lookup() {
+        let duplicate = tool(r#"{"minutes":1}"#);
+        let (calls, result) = exercise(
+            input(true),
+            vec![reads(1, 1), duplicate, reads(2, 2), text()],
+            Ok(evidence()),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(*calls.reads.lock().unwrap(), [1, 2]);
+        let requests = calls.requests.lock().unwrap();
+        assert!(requests[2].to_string().contains("already_read"));
+        assert_eq!(requests[2].to_string().matches("Timeout").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_read_cannot_use_evidence_after_revocation() {
+        let result = agent::run(
+            input(true),
+            None,
+            |request| async move {
+                if request.to_string().contains("already_read") {
+                    Err(Failure::Revoked)
+                } else if request.to_string().contains("Timeout") {
+                    Ok(tool(r#"{"minutes":1}"#))
+                } else {
+                    Ok(reads(1, 1))
+                }
+            },
+            |_| async { Ok(evidence()) },
+        )
+        .await;
+        assert!(matches!(result, Err(Failure::Revoked)));
     }
 
     #[tokio::test]
@@ -1076,16 +1141,16 @@ mod tests {
     fn missing_or_null_cost_uses_price_caps_but_token_counts_are_required() {
         let mut data = text();
         data["usage"].as_object_mut().unwrap().remove("cost");
-        assert!(validate_reply(&data, &Value::Null, &agent::valid_arguments).is_ok());
+        assert!(validate_reply(&data, &Value::Null).is_ok());
         data["usage"]["cost"] = Value::Null;
-        assert!(validate_reply(&data, &Value::Null, &agent::valid_arguments).is_ok());
+        assert!(validate_reply(&data, &Value::Null).is_ok());
         for key in ["prompt_tokens", "completion_tokens"] {
             let mut missing = data.clone();
             missing["usage"].as_object_mut().unwrap().remove(key);
-            assert!(validate_reply(&missing, &Value::Null, &agent::valid_arguments).is_err());
+            assert!(validate_reply(&missing, &Value::Null).is_err());
         }
         data["usage"]["cost"] = json!("malformed");
-        assert!(validate_reply(&data, &Value::Null, &agent::valid_arguments).is_err());
+        assert!(validate_reply(&data, &Value::Null).is_err());
     }
 
     #[tokio::test]
@@ -1101,32 +1166,18 @@ mod tests {
         for field in ["cost", "prompt_tokens", "completion_tokens"] {
             let mut high = text();
             high["usage"][field] = json!(100000);
-            assert!(validate_reply(&high, &Value::Null, &agent::valid_arguments).is_err());
+            assert!(validate_reply(&high, &Value::Null).is_err());
         }
         let mut partial = text();
         partial["choices"][0]["finish_reason"] = json!("length");
-        assert!(validate_reply(&partial, &Value::Null, &agent::valid_arguments).is_err());
+        assert!(validate_reply(&partial, &Value::Null).is_err());
         assert!(
-            validate_reply(
-                &json!({"error":{"message":"unsafe text"}}),
-                &Value::Null,
-                &agent::valid_arguments
-            )
-            .is_err()
+            validate_reply(&json!({"error":{"message":"unsafe text"}}), &Value::Null,).is_err()
         );
     }
 
     #[test]
-    fn counts_distinct_calls_across_rounds_and_rejects_unsafe_arguments() {
-        // Declared plugin tools, such as Sentry, are checked by their offer in
-        // src/agent/plugin/tests.rs. This covers a host-owned tool.
-        let calls:Vec<_>=(1..=7).map(|n|json!({"id":format!("c{n}"),"type":"function","function":{"name":"slack_search_messages","arguments":json!({"query":format!("deploy {n}")}).to_string()}})).collect();
-        let request = json!({"tools":[{"function":{"name":"slack_search_messages"}}],"messages":[{"role":"assistant","tool_calls":&calls[..5]}]});
-        let mut reply = tool("{}");
-        reply["choices"][0]["message"]["tool_calls"] = json!([calls[5]]);
-        assert!(validate_reply(&reply, &request, &agent::valid_arguments).is_ok());
-        reply["choices"][0]["message"]["tool_calls"] = json!(&calls[5..]);
-        assert!(validate_reply(&reply, &request, &agent::valid_arguments).is_err());
+    fn rejects_unsafe_arguments() {
         for (name, args) in [
             ("artifact_render_png", json!({"path":"/tmp/x"})),
             (

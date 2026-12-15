@@ -188,32 +188,31 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
         "linear_add_comment",
         json!({"identifier":"ENG-42","body":"Please review"}),
     );
-    p.providers.choices.lock().unwrap().push_back(batch(&[
+    let mut invalid = batch(&[
         read.clone(),
         draft.clone(),
         ("sentry_list_issues", json!({"minutes":0})),
-    ]));
-    p.ask(1, "U1", "Check and comment").await?;
-    assert!(p.providers.calls.lock().unwrap().is_empty());
-    assert!(p.providers.reads.lock().unwrap().is_empty());
-    assert!(
-        !p.slack
-            .sent
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .3
-            .contains("Please review")
-    );
-
-    // Main rejects the whole batch. A corrected turn may run each call once.
+    ]);
+    for (i, call) in invalid["message"]["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        call["id"] = json!(format!("bad-{i}"));
+    }
     p.providers
         .choices
         .lock()
         .unwrap()
-        .push_back(batch(&[read, draft]));
-    p.ask(2, "U1", "Retry with valid arguments").await?;
+        .extend([invalid, batch(&[read, draft])]);
+    p.ask(1, "U1", "Check and comment").await?;
+    assert!(p.providers.reads.lock().unwrap().is_empty());
+    let prompts = p.providers.prompts.lock().unwrap();
+    let replay = prompts[1]["messages"].to_string();
+    assert!(replay.contains("batch_skipped"));
+    assert!(!replay.contains("Please review"));
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     let calls = p.providers.calls.lock().unwrap();
     assert_eq!(
         *calls,
@@ -245,7 +244,8 @@ async fn six_reads_and_a_refused_seventh_produce_one_slack_answer(db: PgPool) ->
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     let answer = &posts[0].3;
-    assert!(answer.contains("Partial answer") && answer.contains("Sentry #17"));
+    assert!(answer.contains("Partial answer") && answer.contains("sentry_list_issues"));
+    assert!(!answer.contains("Sentry #17"));
     assert!(!answer.contains("OpenRouter") && !answer.contains("admin"));
     Ok(())
 }

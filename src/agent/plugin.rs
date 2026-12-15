@@ -47,6 +47,34 @@ pub(super) enum Call {
     Recent(u32),
 }
 
+// SDK inputs are flat objects with scalar fields. Generic operations have
+// no typed Rust struct to catch duplicate keys before Value normalizes them.
+struct Arguments(Value);
+impl<'de> Deserialize<'de> for Arguments {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = Arguments;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a tool argument object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Arguments, M::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some((key, value)) = map.next_entry()? {
+                    if fields.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate argument"));
+                    }
+                }
+                Ok(Arguments(Value::Object(fields)))
+            }
+        }
+        d.deserialize_map(Object)
+    }
+}
+
 impl Call {
     /// Whether a person must confirm the result before anything changes.
     fn confirms(&self) -> bool {
@@ -214,7 +242,7 @@ impl Declared {
         if !raw.trim_start().starts_with('{') {
             return None;
         }
-        let value: Value = serde_json::from_str(raw).ok()?;
+        let value = serde_json::from_str::<Arguments>(raw).ok()?.0;
         if !self.schema.check(&value) {
             return None;
         }
@@ -650,11 +678,29 @@ impl Offer {
     /// Batch validation before Rig runs any call. Offered plugin tools use
     /// their schema and binding. A declared tool this channel was not offered
     /// is never valid. Only host tools can bypass manifest lookup.
-    pub(crate) fn valid(&self, name: &str, raw: &str) -> bool {
-        match self.get(name) {
-            Some(tool) => tool.accept(raw).is_some(),
-            None => super::extra::host_owned(name) && valid_arguments(name, raw),
+    pub(super) fn validate(&self, name: &str, raw: &str) -> Option<Effect> {
+        if let Some(tool) = self.get(name) {
+            let call = tool.accept(raw)?;
+            return Some(if call.confirms() {
+                Effect::Draft
+            } else {
+                Effect::Read
+            });
         }
+        if !extra::host_owned(name) || !raw.trim_start().starts_with('{') {
+            return None;
+        }
+        Some(match extra::parse(name, raw)? {
+            Action::Mockup(_) => Effect::Stage,
+            Action::Render(_) => Effect::Render,
+            action if action.preview() => Effect::Draft,
+            _ => Effect::Read,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn valid(&self, name: &str, raw: &str) -> bool {
+        self.validate(name, raw).is_some()
     }
 
     /// The advertised names, in registration order.
