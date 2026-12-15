@@ -37,7 +37,7 @@ export default defineRestPlugin("sample", {
 
 With no results, the plugin returns `{ read: { operation, options } }`. `plan` is optional and may return only named strings (up to 256 characters), booleans and safe integers. After the host performs the read, it reruns the plugin with one result. `project` must return a plain object with only the fields that may be shared. The plugin returns `{ done: { data, link: "" } }`. Unknown operations, a second result and non-object summaries throw. See the [fixture](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/rest/index.ts) and its [tests](https://github.com/pmdroid/hoot/blob/main/packages/sdk/rest.test.ts).
 
-The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/providers/rest.rs) enforces the same contract. Each provider lists its approved operations, option names and largest `limit`. The host rejects other operations before running the plugin. It also rejects mismatched or extra steps, unapproved options, nested values, out-of-range limits and malformed summaries. The provider module chooses the endpoint from the validated options and adds credentials. It sends a GET with the shared retry policy and a response ceiling of at most 1 MiB. It also builds the evidence link. A plugin cannot pick a URL, read a credential, add a second request or supply a link. GraphQL plugins such as Linear keep using `request` steps.
+The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/providers/rest.rs) enforces the same contract. Each provider lists its approved operations, option names and largest `limit`. The host rejects other operations before running the plugin. It also rejects mismatched or extra steps, unapproved options, nested values, out-of-range limits and malformed summaries. The provider module chooses the endpoint from the validated options and adds credentials. It sends a GET with the shared retry policy and a response ceiling of at most 1 MiB. Some APIs accept a read-only search only as a POST with a JSON body. For these, the provider calls `rest::search`, which accepts only POST requests to paths ending in `/search` and applies the same retries and ceiling. [Datadog](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/index.ts) uses it for log and span searches. It also builds the evidence link. A plugin cannot pick a URL, read a credential, add a second request or supply a link. GraphQL plugins such as Linear keep using `request` steps.
 
 ## Adding a bundled plugin
 
@@ -45,7 +45,7 @@ The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/provide
 
 1. Append `"<id>"` to `PLUGINS` in `build.rs`.
 2. Load the bundle in the provider's Rust module with `include_str!(concat!(env!("OUT_DIR"), "/<id>.js"))`.
-3. Declare the provider's `rest::Spec` list and call `rest::Read::plan`, `rest::fetch` and `Read::finish`. Remove the `dead_code` allowance at the top of `rest.rs` once the first provider uses it.
+3. Declare the provider's `rest::Spec` list and call `rest::Read::plan`, `rest::fetch` and `Read::finish`.
 4. Add Bun tests beside the plugin and Rust tests that run the built bundle.
 
 Each pull request then builds without waiting for other providers. Test-only bundles go in `FIXTURES` with an explicit entry path.

@@ -188,3 +188,39 @@ async fn fetch_reads_with_get_and_bounds_the_response() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn searches_post_only_to_search_endpoints() -> Result<()> {
+    use axum::routing::post;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let app = Router::new()
+        .route(
+            "/v2/logs/events/search",
+            post(|Json(body): Json<Value>| async move { Json(json!({"echo":body})) }),
+        )
+        .route("/v2/logs/delete", post(|| async { Json(json!({})) }))
+        .route(
+            "/v2/large/search",
+            post(|| async { Json(json!({"blob":"x".repeat(4096)})) }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let search_url = format!("{url}/v2/logs/events/search");
+    let body = json!({"filter":{"query":"*"}});
+    assert_eq!(
+        search("rest", http.post(&search_url).json(&body), 1024).await?,
+        json!({"echo":body})
+    );
+    // Writes, GETs, oversized responses and oversized ceilings are refused.
+    let delete = http.post(format!("{url}/v2/logs/delete"));
+    assert!(search("rest", delete, 1024).await.is_err());
+    assert!(search("rest", http.get(&search_url), 1024).await.is_err());
+    assert!(search("rest", http.put(&search_url), 1024).await.is_err());
+    let large = http.post(format!("{url}/v2/large/search"));
+    assert!(search("rest", large, 1024).await.is_err());
+    let big = http.post(&search_url);
+    assert!(search("rest", big, MAX_RESPONSE + 1).await.is_err());
+    server.abort();
+    Ok(())
+}
