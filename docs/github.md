@@ -2,6 +2,8 @@
 
 Use a dedicated GitHub App for one account or organization. Hoot signs requests on the server and uses short-lived read-only installation tokens. Slack remains the dashboard login.
 
+`github_get_commit` and `github_compare_commits` use the existing read-only Contents permission to check which changes reached a deployed revision. No additional permission is needed.
+
 ## Configure the GitHub App
 
 1. In [GitHub developer settings](https://github.com/settings/apps), open your GitHub App. Set **Setup URL** under **Post installation** to `https://hoot.example.com/auth/github/callback` using your public Hoot origin. Enable redirect on update. Leave **Request user authorization (OAuth) during installation** off. No webhook is needed.

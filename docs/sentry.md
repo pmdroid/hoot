@@ -4,6 +4,8 @@ Hoot can discover all Sentry Cloud projects and environments visible to a shared
 
 Before connecting, complete [installation](installation.md) and [Slack setup](slack.md). Sign in as a Hoot owner or admin. You can test Sentry while Hoot is paused.
 
+`sentry_get_release` and `sentry_list_deploys` use the same token scope as `sentry_list_releases` and require no additional permission.
+
 ## Bundled plugin
 
 Sentry discovery and investigation reads run in a bundled TypeScript plugin built into the binary from `plugins/sentry`. Keep the same tokens, connection mode, channel approvals and tool names. No reconnection is needed. Single-project connections stay restricted to their saved project and environment, and all-project connections keep live discovery.

@@ -1,7 +1,7 @@
 import { coverage, iso, resolveWindow } from "../window";
 import { definePlugin, defineRestPlugin, type Invocation, type Step } from "../../packages/sdk";
 const text = (value: unknown) => (typeof value === "string" ? value : null);
-export const VERSION = /^(?!\.\.?$)[^/\\\x00-\x1f\x7f-\x9f]{1,200}$/u;
+export const VERSION = new RegExp(String.raw`^(?!\.\.?$)[^/\\\x00-\x1f\x7f-\x9f]{1,200}$`, "u");
 const versionOf = (value: unknown) =>
   typeof value === "string" && VERSION.test(value) ? value : null;
 const ID = /^[1-9][0-9]{0,19}$/;
