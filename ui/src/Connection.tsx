@@ -77,6 +77,7 @@ function ConnectionForm({ provider }: Props) {
       setValidation("This test expired. Test again before saving.");
     }, proof.expires_in * 1000);
     return () => window.clearTimeout(timer);
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- Expire a test only when the proof, pending action or signal changes.
   }, [proof, pending, signal]);
 
   function clearNotices() {

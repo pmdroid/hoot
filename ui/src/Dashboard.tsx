@@ -45,6 +45,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
   const writing = useRef(false);
   const { settings, page, message } = view;
   const { active } = settings;
+  // oxlint-disable-next-line react-hooks/exhaustive-deps -- Each new view aborts requests from the previous one.
   const controller = useMemo(() => new AbortController(), [view]);
   useEffect(() => () => controller.abort(), [controller]);
   const signal = controller.signal;

@@ -64,7 +64,7 @@ export function category(issue: any): string {
 // Symbols, file names, types and releases pass only as short ASCII identifiers.
 export function symbol(value: unknown): string {
   const s = text(value) ?? "";
-  return s.length <= 120 && !/[^a-zA-Z0-9._$:\/ -]/.test(s) ? s : "[redacted]";
+  return s.length <= 120 && !/[^a-zA-Z0-9._$:/ -]/.test(s) ? s : "[redacted]";
 }
 
 const line = (value: unknown) =>

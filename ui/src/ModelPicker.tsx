@@ -58,8 +58,10 @@ export function useModelPicker(savedId?: string) {
   }
 
   useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect -- Loading the catalog is the external sync.
     if (savedId) void load();
     return () => active.current?.abort();
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- Reload the catalog only when the saved model changes.
   }, [savedId]);
 
   function toggle(open: boolean) {
@@ -88,6 +90,7 @@ export function ModelPicker({ picker, reload }: Props) {
 
   useEffect(() => {
     if (open) search.current?.focus();
+    // oxlint-disable-next-line react/set-state-in-effect -- Clear the search when the menu closes.
     else setQuery("");
   }, [open]);
 

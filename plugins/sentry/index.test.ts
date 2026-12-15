@@ -78,6 +78,7 @@ test("issue summaries keep 64-bit strings and replace titles with categories", (
   clean(data);
   // Numbers, signs and leading zeros are not canonical IDs or counts.
   const odd = run("issues", [
+    // oxlint-disable-next-line no-loss-of-precision -- Checks that unsafe JSON numbers are rejected.
     { id: 9007199254740995, count: 7, title: "x" },
     { id: "012", count: "+7" },
   ]);
@@ -191,6 +192,7 @@ test("events keep host-normalized identity and redact free text", () => {
   }));
   rows[1] = {
     id: "not-an-event",
+    // oxlint-disable-next-line no-loss-of-precision -- Checks that unsafe JSON numbers are rejected.
     "issue.id": 9007199254740995 as any,
     timestamp: "soon",
     "error.type": ["TypeError"] as any,

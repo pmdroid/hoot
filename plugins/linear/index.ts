@@ -45,6 +45,7 @@ function check(ok) {
  * @param {unknown} value
  */
 function label(value) {
+  // oxlint-disable-next-line no-control-regex -- Rejects control characters in labels.
   check(typeof value === "string" && value.trim() && !/[\x00-\x1f\x7f-\x9f]/.test(value));
   let bytes = 0;
   for (const ch of value) {

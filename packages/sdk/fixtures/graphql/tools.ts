@@ -7,6 +7,7 @@ const text = (max: number, what: string) =>
   z
     .string()
     .max(max)
+    // oxlint-disable-next-line no-control-regex -- Rejects control characters in names.
     .regex(/^(?=[\s\S]*\S)[^\u0000-\u0009\u000B-\u001F\u007F-\u009F]*$/)
     .describe(`${what}, up to ${max} characters. Not blank and no control characters.`);
 
