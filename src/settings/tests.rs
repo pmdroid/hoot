@@ -20,6 +20,7 @@ fn config() -> Config {
         client_id: String::new(),
         linear_client: None,
         github_app: None,
+        mcp_status: None,
         github_client: None,
         client_secret: String::new(),
         public_url: "https://example.org".into(),

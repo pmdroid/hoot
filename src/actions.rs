@@ -453,7 +453,7 @@ pub(crate) async fn decide(
     }))
 }
 
-async fn apply(app: &App, j: &Job, id: Uuid, p: &Value) -> Result<Outcome> {
+pub(crate) async fn apply(app: &App, j: &Job, id: Uuid, p: &Value) -> Result<Outcome> {
     let a = replay(app, &p["action"]).await?;
     ensure!(a.valid() && a.preview(), "invalid proposal");
     let target = &p["target"];

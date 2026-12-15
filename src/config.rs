@@ -82,6 +82,7 @@ impl Threads {
 }
 
 pub struct Config {
+    pub(crate) mcp_status: Option<crate::worker::resume::Status>,
     pub threads: Threads,
     pub limits: crate::limits::Policy,
     pub team_id: String,
@@ -167,6 +168,7 @@ impl Config {
                 )),
             },
             github_app: GithubApp::from_env()?,
+            mcp_status: crate::worker::resume::Status::from_env()?,
             github_client: match (
                 env::var_os("GITHUB_CLIENT_ID"),
                 env::var_os("GITHUB_CLIENT_SECRET"),

@@ -161,7 +161,7 @@ pub(crate) async fn sweep(app: &App) -> Result<()> {
     sqlx::query(
         "WITH stale AS (
            SELECT r.id FROM queue_runs r WHERE r.team_id=$1 AND r.generation=$2
-             AND r.stage='read' AND r.edit_version=1 AND r.expires_at>now()
+             AND r.stage='read' AND r.edit_version=1 AND r.mcp_ticket IS NULL AND r.expires_at>now()
              AND (r.lease_until IS NULL OR r.lease_until<=now())
            ORDER BY r.lease_until LIMIT 16 FOR UPDATE SKIP LOCKED
          )

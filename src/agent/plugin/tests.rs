@@ -481,6 +481,8 @@ fn scope(tools: Arc<Catalog>, live: &Workspace) -> Arc<(App, Job)> {
         edit_of: None,
         part_id: None,
         slack_parts: None,
+        mcp_ticket: None,
+        paused: Default::default(),
         recalled: Default::default(),
         id: uuid::Uuid::new_v4(),
         token: uuid::Uuid::new_v4(),

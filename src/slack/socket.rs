@@ -147,6 +147,9 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
 // Only the socket authenticated for this app supplies the clicker's identity.
 // Recover the thread and destination from our sent receipt, never button text.
 async fn button(app: &App, p: &Value) -> Result<()> {
+    if crate::worker::resume::click(app, p).await? {
+        return Ok(());
+    }
     super::handoff::click(app, p).await?;
     super::handoff::selection(app, p).await?;
     let cfg = &app.config;

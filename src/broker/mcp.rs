@@ -101,7 +101,14 @@ fn dynamic_mcp_calls_require_write_access() {
 
 /// Keep external URLs out of errors, tracing, planner results and Rig context.
 #[derive(PartialEq, Eq)]
-pub(crate) struct Login(pub(crate) Vec<url::Url>);
+pub(crate) struct Login(pub(crate) Vec<url::Url>, pub(crate) Option<Continuation>);
+
+#[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Continuation {
+    pub ids: Vec<String>,
+    pub state: Option<String>,
+    pub pollable: bool,
+}
 
 impl std::fmt::Display for Login {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -139,8 +146,15 @@ fn login_url(params: &Value, d: &super::Declaration) -> Option<url::Url> {
 
 fn login(value: &Value, d: &super::Declaration) -> Option<Login> {
     let mut urls = Vec::new();
+    let mut ids = Vec::new();
+    let mut pollable = true;
     if value["result"]["resultType"] == "input_required" {
-        for request in value["result"]["inputRequests"].as_object()?.values() {
+        for (id, request) in value["result"]["inputRequests"].as_object()? {
+            if id.is_empty() || id.len() > 256 {
+                return None;
+            }
+            ids.push(id.clone());
+            pollable &= request["params"]["elicitationId"] == *id;
             if request["method"] != "elicitation/create" || urls.len() >= 4 {
                 return None;
             }
@@ -154,7 +168,20 @@ fn login(value: &Value, d: &super::Declaration) -> Option<Login> {
             urls.push(login_url(params, d)?);
         }
     }
-    (!urls.is_empty()).then_some(Login(urls))
+    let state = value["result"].get("requestState").map(|s| {
+        s.as_str()
+            .filter(|v| !v.is_empty() && v.len() <= 32768)
+            .map(str::to_owned)
+    });
+    if matches!(state, Some(None)) {
+        return None;
+    }
+    let continuation = (!ids.is_empty()).then_some(Continuation {
+        ids,
+        state: state.flatten(),
+        pollable,
+    });
+    (!urls.is_empty()).then_some(Login(urls, continuation))
 }
 
 pub(super) fn check_reply(

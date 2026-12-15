@@ -912,6 +912,9 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     let base = format!("http://{}", listener.local_addr()?);
     let challenge = Arc::new(std::sync::Mutex::new(params["code_challenge"].clone()));
     let expected = challenge.clone();
+    let next_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let need_login = next_auth.clone();
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let first_list = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mock=axum::Router::new()
         .route("/oauth2/token",axum::routing::post(move |body:axum::body::Bytes| { let challenge=expected.lock().unwrap().clone(); async move {
@@ -921,15 +924,35 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())),challenge);
             axum::Json(json!({"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600}))
         }}))
+        .route("/v1/auth/status",axum::routing::get(move |headers:HeaderMap, uri:axum::http::Uri| {
+            let attempt=checks.fetch_add(1,Ordering::Relaxed);
+            async move {
+                assert_eq!(headers["authorization"],"Bearer status-secret");
+                assert_eq!(uri.query(),Some("id=extra&include_token=false"));
+                if attempt==0 {axum::Json(json!({"status":"pending","id":"extra"}))}
+                else {axum::Json(json!({"status":"completed","id":"connection-id"}))}
+            }
+        }))
         .route("/mcp/support",axum::routing::post(move |headers:HeaderMap,axum::Json(r):axum::Json<Value>| {
             let first_list=first_list.clone();
+            let need_login=need_login.clone();
             async move {
             assert_eq!(headers["authorization"],"Bearer access-1");
             assert_eq!(headers["mcp-protocol-version"],"2026-07-28");
             assert_eq!(headers["mcp-method"],r["method"].as_str().unwrap());
             assert_eq!(r["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"],json!({"elicitation":{"url":{}}}));
-            if r["params"]["name"]=="login" || (r["method"]=="tools/list" && first_list.swap(false,std::sync::atomic::Ordering::SeqCst)) {
-                return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required","inputRequests":{"extra":{"method":"elicitation/create","params":{"mode":"url","message":"sensitive-marker","url":"https://api.example.example/authorize?token=login-secret"}}},"requestState":"sensitive-marker"}}));
+            if r["params"]["name"]=="login" && !r["params"]["requestState"].is_null() {
+                assert_eq!(r["params"]["requestState"],"sensitive-marker");
+                assert_eq!(r["params"]["inputResponses"],json!({"extra":{"action":"accept"}}));
+                return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}}));
+            }
+            if r["method"]=="tools/list" && !r["params"]["requestState"].is_null(){
+                assert_eq!(r["params"]["requestState"],"sensitive-marker");
+                assert_eq!(r["params"]["inputResponses"],json!({"extra":{"action":"accept"}}));
+                return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"resumed_tool"}]}}));
+            }
+            if need_login.swap(false,Ordering::SeqCst) || r["params"]["name"]=="login" || (r["method"]=="tools/list" && first_list.swap(false,std::sync::atomic::Ordering::SeqCst)) {
+                return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required","inputRequests":{"extra":{"method":"elicitation/create","params":{"mode":"url","elicitationId":"extra","message":"sensitive-marker","url":"https://api.example.example/authorize?token=login-secret"}}},"requestState":"sensitive-marker"}}));
             }
             if r["method"]=="tools/call" {
                 assert_eq!(headers["mcp-name"],r["params"]["name"].as_str().unwrap());
@@ -1068,12 +1091,28 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         .await
         .unwrap()
         .data;
-    let id = uuid::Uuid::new_v4();
-    assert!(
-        worker::plugin(&worker, &job, &login_call, Some((&draft, id)))
-            .await
-            .is_err()
-    );
+    let proposal = crate::actions::stage(
+        &worker,
+        &job,
+        crate::tools::Action::Plugin(login_call),
+        draft,
+    )
+    .await?;
+    queue::complete(&worker, &job, &proposal).await?;
+    let send = queue::claim(&worker).await?.unwrap();
+    assert!(queue::mark_sending(&worker, &send).await?);
+    queue::confirm(&worker, &send, "100.000002").await?;
+    let mut event = question(3, "U1", &format!("confirm {}", job.id));
+    event.mention = true;
+    assert!(queue::admit(&worker, &event).await?);
+    let confirm = queue::claim(&worker).await?.unwrap();
+    worker::process(&worker, &confirm).await?;
+    let (ticket, sealed): (uuid::Uuid, Vec<u8>) =
+        sqlx::query_as("SELECT mcp_ticket,mcp_sealed FROM queue_runs WHERE id=$1")
+            .bind(confirm.id)
+            .fetch_one(&db)
+            .await?;
+    assert!(!String::from_utf8_lossy(&sealed).contains("sensitive-marker"));
     {
         let notices = p.slack.ephemerals.lock().unwrap();
         assert_eq!(notices.len(), 1);
@@ -1081,6 +1120,133 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         assert_eq!((channel, user), (&job.channel, &job.actor));
         assert!(text.contains("https://api.example.example/authorize?token=login-secret"));
         assert!(!text.contains("sensitive-marker"));
+    }
+    let mut click = json!({"type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U2"},
+        "container":{"type":"message","is_ephemeral":true,"channel_id":"C1","thread_ts":job.root},
+        "actions":[{"type":"button","action_id":"hoot_mcp_resume","block_id":format!("mcp:{ticket}"),"value":ticket}]});
+    crate::worker::resume::click(&worker, &click).await?;
+    assert!(queue::claim(&worker).await?.is_none());
+    click["user"]["id"] = json!("U1");
+    crate::worker::resume::click(&worker, &click).await?;
+    let resumed = queue::claim(&worker).await?.unwrap();
+    assert_eq!(resumed.id, confirm.id);
+    worker::process(&worker, &resumed).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT status FROM plugin_write_receipts WHERE receipt_id=$1"
+        )
+        .bind(ticket.to_string())
+        .fetch_one(&db)
+        .await?,
+        "succeeded"
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT mcp_sealed IS NULL AND edit_version=2 FROM queue_runs WHERE id=$1"
+        )
+        .bind(confirm.id)
+        .fetch_one(&db)
+        .await?
+    );
+    crate::worker::resume::click(&worker, &click).await?;
+    let delivery = queue::claim(&worker).await?.unwrap();
+    assert_eq!(delivery.stage, Stage::Send);
+    worker::process(&worker, &delivery).await?;
+    assert!(queue::claim(&worker).await?.is_none());
+    worker.config = Arc::new(Config {
+        mcp_status: Some(crate::worker::resume::Status {
+            plugin: "example".into(),
+            endpoint: "https://api.example.example/v1/auth/status".parse()?,
+            test_url: Some(format!("{base}/v1/auth/status").parse()?),
+            token: zeroize::Zeroizing::new("status-secret".into()),
+        }),
+        ..fixtures::config()
+    });
+    let mut ask = question(5, "U1", "which tools did the gateway return?");
+    ask.mention = true;
+    assert!(queue::admit(&worker, &ask).await?);
+    let list_job = queue::claim(&worker).await?.unwrap();
+    let list = Invocation {
+        tool: "example_list".into(),
+        operation: "list".into(),
+        writes: false,
+        capabilities: vec!["example".into()],
+        args: json!({}),
+        ..call.clone()
+    };
+    next_auth.store(true, Ordering::SeqCst);
+    assert!(
+        worker::plugin(&worker, &list_job, &list, None)
+            .await
+            .is_err()
+    );
+    assert!(list_job.paused.load(Ordering::Acquire));
+    for attempt in 0..2 {
+        sqlx::query("UPDATE queue_runs SET ready_at=now() WHERE id=$1")
+            .bind(list_job.id)
+            .execute(&db)
+            .await?;
+        let poll = queue::claim(&worker).await?.unwrap();
+        assert_eq!(poll.id, list_job.id);
+        worker::process(&worker, &poll).await?;
+        if attempt == 0 {
+            assert!(poll.paused.load(Ordering::Acquire));
+        }
+    }
+    let prompt = p
+        .providers
+        .prompts
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap()
+        .to_string();
+    assert!(
+        prompt.contains("resumed_tool") && prompt.contains("which tools did the gateway return?")
+    );
+    assert!(!prompt.contains("sensitive-marker") && !prompt.contains("login-secret"));
+    let send = queue::claim(&worker).await?.unwrap();
+    assert_eq!(send.stage, Stage::Send);
+    worker::process(&worker, &send).await?;
+    for (n, cancel) in [(7, true), (9, false)] {
+        let mut event = question(n, "U1", "inspect the gateway");
+        event.mention = true;
+        assert!(queue::admit(&worker, &event).await?);
+        let request = queue::claim(&worker).await?.unwrap();
+        next_auth.store(true, Ordering::SeqCst);
+        assert!(
+            worker::plugin(&worker, &request, &list, None)
+                .await
+                .is_err()
+        );
+        let id: uuid::Uuid = sqlx::query_scalar("SELECT mcp_ticket FROM queue_runs WHERE id=$1")
+            .bind(request.id)
+            .fetch_one(&db)
+            .await?;
+        click["actions"][0]["block_id"] = json!(format!("mcp:{id}"));
+        click["actions"][0]["value"] = json!(id);
+        if cancel {
+            click["actions"][0]["action_id"] = json!("hoot_mcp_cancel");
+            crate::worker::resume::click(&worker, &click).await?;
+        } else {
+            sqlx::query("UPDATE queue_runs SET ready_at=now(),mcp_until=now() WHERE id=$1")
+                .bind(request.id)
+                .execute(&db)
+                .await?;
+        }
+        click["actions"][0]["action_id"] = json!("hoot_mcp_resume");
+        crate::worker::resume::click(&worker, &click).await?;
+        let stopped = queue::claim(&worker).await?.unwrap();
+        worker::process(&worker, &stopped).await?;
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT mcp_sealed IS NULL AND stage='cancelled' FROM queue_runs WHERE id=$1"
+            )
+            .bind(request.id)
+            .fetch_one(&db)
+            .await?
+        );
     }
     for mode in ["read", "disabled", "read"] {
         change["revision"] = json!(workspace(&p.app).await?.revision);

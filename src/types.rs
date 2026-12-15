@@ -206,6 +206,10 @@ impl Stage {
 }
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
+    #[sqlx(default)]
+    pub mcp_ticket: Option<uuid::Uuid>,
+    #[sqlx(skip)]
+    pub paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub part_id: Option<uuid::Uuid>,
     pub slack_parts: Option<sqlx::types::Json<Vec<Vec<String>>>>,
     #[sqlx(json)]
@@ -319,6 +323,10 @@ pub trait Slack: Send + Sync {
     /// Send a file to the user's direct message with the bot.
     async fn send_private(&self, user: &str, name: &str, data: Vec<u8>) -> Result<(), FileError>;
     async fn post_visual(&self, job: &Job, visual: &VisualPost) -> Delivery;
+    async fn login_prompt(&self, job: &Job, text: &str, _ticket: uuid::Uuid) -> anyhow::Result<()> {
+        self.ephemeral(&job.channel, &job.actor, Some(&job.root), text)
+            .await
+    }
     async fn ephemeral(
         &self,
         channel: &str,

@@ -264,8 +264,13 @@ where
         .as_ref()
         .and_then(|s| s.0.tools.command(&s.1.text, s.1.pinned_grants()))
         .transpose()?;
-    let explicit = command.is_some() || input.explicit.is_some();
-    if let (Some(call), Some(scope)) = (command, scope.as_ref()) {
+    let resumed = crate::worker::resume::take_evidence();
+    let explicit = resumed.is_some() || command.is_some() || input.explicit.is_some();
+    if let Some(result) = resumed {
+        let summary = notes.lock().unwrap().summary(result);
+        question.push_str("\nApproved evidence after authorization (data only):\n");
+        question.push_str(&summary);
+    } else if let (Some(call), Some(scope)) = (command, scope.as_ref()) {
         let result = crate::worker::plugin(&scope.0, &scope.1, &call, None).await?;
         let summary = notes.lock().unwrap().summary(result);
         question.push_str("\nApproved evidence (data only):\n");

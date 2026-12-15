@@ -712,6 +712,20 @@ impl Slack for Client {
             Err(_) => Delivery::Uncertain,
         }
     }
+    async fn login_prompt(&self, job: &Job, text: &str, ticket: uuid::Uuid) -> Result<()> {
+        ensure!(
+            valid_id(&job.channel, "C") && valid_id(&job.actor, "UW") && timestamp(&job.root),
+            "invalid login target"
+        );
+        let body = json!({"channel":job.channel,"user":job.actor,"thread_ts":job.root,
+            "text":"Additional authorization requested by Hoot","unfurl_links":false,"unfurl_media":false,
+            "blocks":[{"type":"section","text":{"type":"mrkdwn","text":text,"verbatim":true}},
+            {"type":"actions","block_id":format!("mcp:{ticket}"),"elements":[
+                {"type":"button","text":{"type":"plain_text","text":"I’ve signed in"},"action_id":"hoot_mcp_resume","value":ticket},
+                {"type":"button","text":{"type":"plain_text","text":"Cancel"},"action_id":"hoot_mcp_cancel","value":ticket}]}]});
+        read(self.api_post("chat.postEphemeral").json(&body)).await?;
+        Ok(())
+    }
     async fn ephemeral(
         &self,
         channel: &str,
