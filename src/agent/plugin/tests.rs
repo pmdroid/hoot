@@ -458,6 +458,7 @@ fn scope(tools: Arc<Catalog>) -> Arc<(App, Job)> {
     app.tools = tools;
     let job = Job {
         mention: true,
+        deadline: chrono::Utc::now() + chrono::Duration::seconds(90),
         watch_parent: None,
         proposal: None,
         id: uuid::Uuid::new_v4(),

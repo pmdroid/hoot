@@ -34,6 +34,7 @@ fn channel(channel: &str, scope_revision: i64) -> Workspace {
 fn run(w: &Workspace) -> Job {
     Job {
         mention: true,
+        deadline: chrono::Utc::now() + chrono::Duration::seconds(90),
         watch_parent: None,
         proposal: None,
         id: Uuid::nil(),

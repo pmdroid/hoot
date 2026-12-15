@@ -1,5 +1,8 @@
 //! The PostgreSQL inbox, worker leases and Slack outbox share one timeline.
 //! None of these functions holds a database lock across a provider call.
+mod lease;
+pub(crate) use lease::guard;
+
 use anyhow::{Result, ensure};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -236,11 +239,12 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
               ))
             ORDER BY r.ready_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
          )
-         UPDATE queue_runs r SET token=$3, lease_until=clock_timestamp() + interval '2 minutes',
+         UPDATE queue_runs r SET token=$3, lease_until=least(r.expires_at,clock_timestamp() + interval '30 seconds'),
              proposal=CASE WHEN r.stage='read' THEN NULL ELSE r.proposal END,
              proposal_until=CASE WHEN r.stage='read' THEN NULL ELSE r.proposal_until END,
              attempts=r.attempts+1
-         FROM candidate WHERE r.id=candidate.id RETURNING r.*",
+         FROM candidate WHERE r.id=candidate.id RETURNING r.*,
+             least(r.expires_at,clock_timestamp() + interval '8 minutes') AS deadline",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -309,12 +313,16 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
         "SELECT w.* FROM channel_workspace w
          JOIN queue_runs r USING (team_id, generation, channel, scope_revision)
          WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3 AND r.token=$4
+            AND r.stage=$5 AND r.channel=$6 AND r.scope_revision=$7
             AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .bind(job.id)
     .bind(job.token)
+    .bind(job.stage.as_str())
+    .bind(&job.channel)
+    .bind(job.scope_revision)
     .fetch_one(&app.db)
     .await?
     .for_channel())
@@ -349,13 +357,48 @@ pub async fn history(app: &App, job: &Job) -> Result<Vec<Turn>> {
         .collect())
 }
 
+/// Consume the original receipt only for a live confirmation in the same
+/// thread. Reclaiming the confirmation must never reopen that receipt.
+pub(crate) async fn consume_proposal(
+    app: &App,
+    job: &Job,
+    proposal: Uuid,
+) -> Result<Option<serde_json::Value>> {
+    Ok(sqlx::query_scalar(
+        "WITH owner AS MATERIALIZED (
+            SELECT r.* FROM queue_runs r
+            JOIN channel_workspace w USING (team_id,generation,channel,scope_revision)
+            WHERE r.id=$1 AND r.token=$2 AND r.stage='read' AND w.active
+              AND r.team_id=$3 AND r.generation=$4
+            FOR UPDATE OF r
+         )
+         UPDATE queue_runs p SET consumed_at=clock_timestamp()
+         FROM owner o WHERE p.id=$5 AND p.stage='sent' AND p.consumed_at IS NULL
+           AND p.proposal IS NOT NULL AND p.proposal_until>clock_timestamp()
+           AND o.lease_until>clock_timestamp() AND o.expires_at>clock_timestamp()
+           AND (p.actor,p.team_id,p.generation,p.channel,p.root,p.scope_revision)
+             = (o.actor,o.team_id,o.generation,o.channel,o.root,o.scope_revision)
+         RETURNING p.proposal",
+    )
+    .bind(job.id)
+    .bind(job.token)
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(proposal)
+    .fetch_optional(&app.db)
+    .await?)
+}
+
 /// Save the answer and enqueue exactly one delivery in the same update.
 pub async fn complete(app: &App, job: &Job, answer: &str) -> Result<()> {
     let updated = sqlx::query(
-        "UPDATE queue_runs r SET stage='send', answer=$3, token=NULL, lease_until=NULL,
+        "WITH owned AS MATERIALIZED (
+            SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
+         )
+         UPDATE queue_runs r SET stage='send', answer=$3, token=NULL, lease_until=NULL,
             attempts=0, ready_at=now()
-         FROM channel_workspace w WHERE r.id=$1 AND r.token=$2 AND r.stage='read'
-            AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
+         FROM owned, channel_workspace w WHERE r.id=owned.id AND r.token=$2 AND r.stage='read'
+            AND owned.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
             AND w.active AND w.team_id=r.team_id AND w.generation=r.generation
             AND w.channel=r.channel AND w.scope_revision=r.scope_revision",
     )
@@ -372,9 +415,12 @@ pub async fn complete(app: &App, job: &Job, answer: &str) -> Result<()> {
 /// lease can now only be reconciled, never blindly sent a second time.
 pub async fn mark_sending(app: &App, job: &Job) -> Result<bool> {
     let updated = sqlx::query(
-        "UPDATE queue_runs r SET stage='reconcile'
-         FROM channel_workspace w WHERE r.id=$1 AND r.token=$2 AND r.stage='send'
-            AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
+        "WITH owned AS MATERIALIZED (
+            SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
+         )
+         UPDATE queue_runs r SET stage='reconcile'
+         FROM owned, channel_workspace w WHERE r.id=owned.id AND r.token=$2 AND r.stage='send'
+            AND owned.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
             AND w.active AND w.team_id=r.team_id AND w.generation=r.generation
             AND w.channel=r.channel AND w.scope_revision=r.scope_revision",
     )
@@ -383,6 +429,22 @@ pub async fn mark_sending(app: &App, job: &Job) -> Result<bool> {
     .execute(&app.db)
     .await?;
     Ok(updated.rows_affected() == 1)
+}
+
+// Once marked, this token owns reconciliation. Check that stage again
+// before polling the HTTP future, including after a delayed marker response.
+pub(crate) async fn dispatch(
+    app: &App,
+    job: &Job,
+    post: impl Future<Output = crate::Delivery>,
+) -> Result<crate::Delivery> {
+    ensure!(
+        job.stage == Stage::Send && mark_sending(app, job).await?,
+        "send lease lost"
+    );
+    let mut marked = job.clone();
+    marked.stage = Stage::Reconcile;
+    guard(app, &marked, post).await
 }
 
 pub async fn confirm(app: &App, job: &Job, reply_ts: &str) -> Result<()> {
@@ -593,6 +655,8 @@ pub async fn cleanup(app: &App) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod leases;
 
     async fn active(pool: PgPool) -> Result<App> {
         let app = crate::fixtures::app(pool).await;

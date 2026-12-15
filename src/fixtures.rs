@@ -477,6 +477,7 @@ pub fn offline_app() -> App {
 pub fn job(root: &str) -> Job {
     Job {
         mention: true,
+        deadline: chrono::Utc::now() + chrono::Duration::seconds(90),
         watch_parent: None,
         proposal: None,
         id: uuid::Uuid::new_v4(),
