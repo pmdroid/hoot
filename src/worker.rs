@@ -779,12 +779,14 @@ async fn job_catalog(app: &App, job: &Job) -> Result<Arc<agent::Catalog>> {
 }
 
 pub async fn process(app: &App, job: &Job) -> Result<()> {
+    let mut scoped = app.clone();
+    if job.edit_of.is_none() || job.grants.is_some() {
+        scoped.tools = job_catalog(app, job).await?;
+    }
+    let app = &scoped;
     if job.stage == Stage::Send && job.edit_of.is_some() {
         return queue::edits::deliver(app, job).await;
     }
-    let mut scoped = app.clone();
-    scoped.tools = job_catalog(app, job).await?;
-    let app = &scoped;
     let started = std::time::Instant::now();
     match job.stage {
         Stage::Read => {

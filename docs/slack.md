@@ -46,6 +46,14 @@ Review the destination and exact change in Hoot’s thread reply. Only the reque
 
 The same reply shows the result and approver. A verified issue creation includes the approved title and issue link. A start receipt means the task has started. If access or the proposal changed, review a fresh proposal. If Hoot could not verify the outcome, check the service before requesting another change. Hoot can retry the Slack edit without repeating the operation.
 
+### Expiry and interrupted approvals
+
+After ten minutes, a worker replaces an untouched proposal with **Approval expired** on the original message. No click is needed. The database deadline applies to both buttons and text decisions. A decision accepted before the deadline can finish later. Extra clicks have no effect.
+
+After a restart, workers recover interrupted approvals from saved receipts. Without a definitive receipt, Hoot reports an unverified outcome. Check the service before starting another request. Restarting a worker never repeats the write. If the requester or service loses access, the replacement can show just the status, without a name, title or link.
+
+Operators can look for `slack.edit` events in the service log. Workers retry uncertain edits and rate limits up to five attempts in total, respecting Slack’s Retry-After delay. A missing message (`target_missing`), inaccessible channel (`channel_inaccessible`) or invalid installation (`installation_invalid` or `installation_unverified`) stops delivery. Check the bot installation and channel membership if necessary. A stale card can remain visible, but Hoot never posts a replacement and expired controls cannot authorize a write. Queue data still expires on the normal 24-hour schedule.
+
 ## 3. Pin the installation
 
 Hoot reads these eight environment variables at startup. Inject them into the process through your deployment's secret manager. The example environment file is a template. Keep tokens and the client secret out of Git, shell history and logs.

@@ -995,3 +995,41 @@ async fn proposal_edits_replace_controls_only_on_the_bound_reply() -> Result<()>
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn edit_errors_have_safe_causes_and_honor_retry_after() -> Result<()> {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(format!("http://{}", listener.local_addr()?));
+    let router = Router::new().route(
+        "/chat.update",
+        post(|Json(body): Json<Value>| async move {
+            if body["error"] == "limited" {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "75")],
+                    "sensitive",
+                )
+                    .into_response();
+            }
+            Json(json!({"ok":false,"error":body["error"],"detail":"sensitive"})).into_response()
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    use EditDelivery::*;
+    for (error, expected) in [
+        ("limited", RetryAfter(75)),
+        ("message_not_found", Rejected("target_missing")),
+        ("not_in_channel", Rejected("channel_inaccessible")),
+        ("token_revoked", Rejected("installation_invalid")),
+        ("sensitive", Rejected("slack_rejected")),
+    ] {
+        assert_eq!(client.update(&json!({"error":error})).await, expected);
+    }
+    server.abort();
+    Ok(())
+}
