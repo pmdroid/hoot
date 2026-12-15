@@ -120,15 +120,17 @@ pub(super) fn enabled(w: &Workspace, plugin: &str, gate: &str) -> bool {
     gate == "always" || (!plugin.is_empty() && w.capable(plugin, gate))
 }
 tools! {
-    "github_list_repositories",Repos,GhRepos,github,"github/repositories","Discover accessible GitHub repositories and default branches. Page starts at 1. Use the returned repo name in GitHub tools.";
-    "github_search_code",Code,GhSearch,github,"github/search","Find matching file paths in one repo on its default branch. Use plain keywords or symbols without search qualifiers.";
-    "github_read_file",ReadFile,GhFile,github,"github/contents","Read a bounded text excerpt in a repo. Optional git_ref (branch or SHA) and start_line (1-based). Never request secrets.";
-    "github_list_pull_requests",Pulls,GhList,github,"github/pulls","List recent GitHub pull requests in a repo. Optional state open (default), closed or all.";
-    "github_get_pull_request",Pull,GhNumber,github,"github/pull","Read PR details, merge state and head SHA in a repo by number.";
-    "github_pull_request_files",PullFiles,GhNumber,github,"github/files","See changed file names and change counts for a pull request.";
-    "github_checks",Checks,GhChecks,github,"github/checks","Check CI runs in a repo using the PR head SHA as git_ref.";
-    "github_list_issues",GhIssues,GhList,github,"github/issues","List recent GitHub issues in a repo. Optional state open (default), closed or all.";
-    "github_get_issue",GhIssue,GhNumber,github,"github/issue","Read a GitHub issue by repo and issue number.";
+    // GitHub names, descriptions and schemas come from plugins/github/tools.ts.
+    // These rows keep only the existing host bindings until PAS-3923 moves them.
+    "github_list_repositories",Repos,GhRepos,github,"github/repositories";
+    "github_search_code",Code,GhSearch,github,"github/search";
+    "github_read_file",ReadFile,GhFile,github,"github/contents";
+    "github_list_pull_requests",Pulls,GhList,github,"github/pulls";
+    "github_get_pull_request",Pull,GhNumber,github,"github/pull";
+    "github_pull_request_files",PullFiles,GhNumber,github,"github/files";
+    "github_checks",Checks,GhChecks,github,"github/checks";
+    "github_list_issues",GhIssues,GhList,github,"github/issues";
+    "github_get_issue",GhIssue,GhNumber,github,"github/issue";
     "slack_search_messages",SlackSearch,Search,always,"","Find a substring in the last page of up to 100 top-level messages of this channel. Returns up to 10 human posts.";
     "slack_read_channel",SlackHistory,Empty,always,"","One-time lookup of up to ten recent human posts for history questions. For ongoing reading use response_behavior.";
     "response_behavior",Behavior,Mode,always,"","Change participation on the current speaker’s request. Channel modes: smart = read all new messages and help when useful, mentions = stop following and wait for tags, all = reply to every message, threads = 30-minute follow-ups. Thread only: quiet = mute, resume = unmute. Hoot verifies permissions and handles confirmation.";
