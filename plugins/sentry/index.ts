@@ -64,7 +64,7 @@ export function category(issue: any): string {
 // Symbols, file names, types and releases pass only as short ASCII identifiers.
 export function symbol(value: unknown): string {
   const s = text(value) ?? "";
-  return s.length <= 120 && !/[^a-zA-Z0-9._$:\/ -]/.test(s) ? s : "[redacted]";
+  return s.length <= 120 && !/[^a-zA-Z0-9._$:/ -]/.test(s) ? s : "[redacted]";
 }
 
 const line = (value: unknown) =>
@@ -133,7 +133,11 @@ export default defineRestPlugin("sentry", {
     project: (rows) => ({
       issues: list(rows, "issues")
         .slice(0, 5)
-        .map((issue: any) => ({ id: id(issue?.id), category: category(issue), count: count(issue?.count) })),
+        .map((issue: any) => ({
+          id: id(issue?.id),
+          category: category(issue),
+          count: count(issue?.count),
+        })),
     }),
   },
   details: {
@@ -176,7 +180,9 @@ export default defineRestPlugin("sentry", {
         .map((release: any) => ({
           version:
             typeof release?.version === "string"
-              ? Array.from(release.version as string).slice(0, 100).join("")
+              ? Array.from(release.version as string)
+                  .slice(0, 100)
+                  .join("")
               : null,
           created: time(release?.dateCreated),
         })),

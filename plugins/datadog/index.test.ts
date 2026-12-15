@@ -10,7 +10,8 @@ const scope = { service: "checkout", environment: "prod", minutes: 30, now: 1765
 function run(operation: string, args: Record<string, any>, results: any[] = []): any {
   return plugin.run({ operation, args, results });
 }
-const plan = (operation: string, args: Record<string, any> = {}) => run(operation, args).read.options;
+const plan = (operation: string, args: Record<string, any> = {}) =>
+  run(operation, args).read.options;
 const done = (operation: string, args: Record<string, any>, response: unknown) =>
   run(operation, args, [response]).done;
 
@@ -18,7 +19,9 @@ const done = (operation: string, args: Record<string, any>, response: unknown) =
 const PRIVATE = /private|secret|4111|@example\.org|Bearer/;
 
 test("alert default and monitor searches plan bounded queries", () => {
-  expect(run("alerts", {})).toEqual({ read: { operation: "alerts", options: { query: "status:alert", limit: 10 } } });
+  expect(run("alerts", {})).toEqual({
+    read: { operation: "alerts", options: { query: "status:alert", limit: 10 } },
+  });
   expect(plan("alerts", { query: "ignored" }).query).toBe("status:alert");
   expect(plan("monitors", { query: "checkout" })).toEqual({ query: "checkout", limit: 10 });
   expect(plan("monitors", { query: null })).toEqual({ query: "", limit: 10 });
@@ -44,7 +47,8 @@ test("monitor summaries keep only id, label and state", () => {
 });
 
 test("monitor labels must be present, bounded and free of control characters", () => {
-  const one = (m: object) => () => done("monitors", {}, { monitors: [{ id: 1, name: "a", status: "OK", ...m }] });
+  const one = (m: object) => () =>
+    done("monitors", {}, { monitors: [{ id: 1, name: "a", status: "OK", ...m }] });
   for (const bad of [
     { name: "" },
     { name: "  " },
@@ -123,7 +127,10 @@ test("trace summaries keep span identity and timing only", () => {
 });
 
 test("event rows are capped and long or odd values are bounded", () => {
-  const item = { id: "x".repeat(500), attributes: { status: 5, attributes: { http: { status_code: -1 } } } };
+  const item = {
+    id: "x".repeat(500),
+    attributes: { status: 5, attributes: { http: { status_code: -1 } } },
+  };
   const rows = done("logs", scope, { data: Array(25).fill(item) }).data.rows;
   expect(rows).toHaveLength(10);
   expect(rows[0].id).toHaveLength(100);
@@ -135,7 +142,11 @@ test("metric summaries aggregate valid samples per series", () => {
   expect(plan("metrics", { ...scope, aggregation: "avg", metric: "system.cpu.user" })).toEqual({
     query: "avg:system.cpu.user",
   });
-  const data = done("metrics", { ...scope, aggregation: "avg", metric: "system.cpu.user" }, metrics).data;
+  const data = done(
+    "metrics",
+    { ...scope, aggregation: "avg", metric: "system.cpu.user" },
+    metrics,
+  ).data;
   expect(data.type).toBe("metrics");
   expect(data.rows).toEqual([
     { samples: 3, latest_ms_value: [1765760580000, 8.25], min: 8.25, max: 40 },
@@ -169,5 +180,6 @@ test("errors, timeouts and malformed responses fail instead of summarising", () 
 });
 
 test("unknown operations never plan a read", () => {
-  for (const operation of ["validate", "events", "Monitors"]) expect(() => run(operation, {})).toThrow();
+  for (const operation of ["validate", "events", "Monitors"])
+    expect(() => run(operation, {})).toThrow();
 });

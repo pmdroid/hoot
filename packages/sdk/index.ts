@@ -50,7 +50,10 @@ export function definePlugin<const Operation extends string = string>(
     throw new Error("Invalid plugin registration");
   }
   if (plugin.operations === undefined) return Object.freeze({ ...plugin });
-  return Object.freeze({ ...plugin, operations: operationList(plugin.operations) as readonly Operation[] });
+  return Object.freeze({
+    ...plugin,
+    operations: operationList(plugin.operations) as readonly Operation[],
+  });
 }
 
 export function register(plugin: Plugin, expectedId: string) {

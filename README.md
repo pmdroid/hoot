@@ -27,9 +27,16 @@ cargo build --release --locked
 ./target/release/hoot --help
 ```
 
-`make bootstrap` installs locked dependencies with `npm ci` in `ui/` and runs Cargo. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Bun bundles each plugin listed in `PLUGINS` in [build.rs](build.rs), currently the [Linear](plugins/linear/index.ts), [Datadog](plugins/datadog/index.ts), [Sentry](plugins/sentry/index.ts) and [GitHub](plugins/github/index.ts) plugins, into the executable during the Cargo build. Bun and Node.js are needed only for builds and tests. See the [plugin SDK](packages/sdk/README.md) for the host contract.
+`make bootstrap` installs locked dependencies with `npm ci` in the repository root, `ui/` and `packages/sdk/`, then runs Cargo. The root install provides the pinned Oxfmt and Oxlint, so no global tools are needed. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Bun bundles each plugin listed in `PLUGINS` in [build.rs](build.rs), currently the [Linear](plugins/linear/index.ts), [Datadog](plugins/datadog/index.ts), [Sentry](plugins/sentry/index.ts) and [GitHub](plugins/github/index.ts) plugins, into the executable during the Cargo build. Bun and Node.js are needed only for builds and tests. See the [plugin SDK](packages/sdk/README.md) for the host contract.
 
-`make check` runs Prettier, TypeScript, rustfmt, Clippy with warnings denied and the offline Rust test suite. Use `make format` to apply formatting.
+`make check` runs Oxfmt, Oxlint, the UI type check, rustfmt, Clippy with warnings denied, the Bun tests and the offline Rust test suite. Oxfmt and Oxlint cover TypeScript and JavaScript in `ui/`, `packages/sdk/` and `plugins/`, including tests, configuration, build scripts and new plugins. They use the shared [.oxfmtrc.json](.oxfmtrc.json) and [.oxlintrc.json](.oxlintrc.json). Dependencies, build output, test reports and ignored files are skipped.
+
+To fix a failed check locally:
+
+* Formatting: run `make format`. It rewrites TypeScript with Oxfmt and Rust with rustfmt. `make format-check` changes nothing and prints a diff for each file Oxfmt would change.
+* Lint: `make lint` prints `path:line:column` with the Oxlint rule and a hint. Run `node_modules/.bin/oxlint --fix ui packages/sdk plugins` for the safe automatic fixes and fix the rest by hand. When a finding is deliberate, add `// oxlint-disable-next-line <rule> -- <reason>` above the reported line, or above the dependency array for `react-hooks/exhaustive-deps`.
+
+The [CI workflow](.github/workflows/ci.yml) runs `make format-check-ts` and `make lint-ts` for every pull request and every push to `main`. Paws closeout runs `make format-check` and `make lint` before it opens a pull request.
 
 Paws requests the native toolchain from [vm.packages](.agents/paws.yaml) on `main`. Runner installation is asynchronous. Closeout waits up to three minutes for the tools before running `make bootstrap`. For a paused run, verify `command -v make cc ld ar pkg-config` on the assigned runner before retrying.
 

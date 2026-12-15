@@ -1,0 +1,37 @@
+name: CI
+# Runs the same non-mutating TypeScript checks as make format-check and make
+# lint for every pull request and every push to main, including UI-only,
+# SDK-only, plugin-only and tooling changes. npm publishing stays in
+# publish-sdk.yml with its own environment and permissions.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  typescript:
+    name: Oxfmt and Oxlint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check formatting (make format to fix)
+        run: make format-check-ts
+      - name: Lint
+        # Report lint diagnostics even when the format check fails.
+        if: success() || failure()
+        run: make lint-ts

@@ -43,30 +43,19 @@ function endpoint(raw: string) {
     url.password ||
     raw !== url.origin + url.pathname
   ) {
-    throw new Error(
-      "Expected an absolute HTTPS endpoint without credentials, query or fragment",
-    );
+    throw new Error("Expected an absolute HTTPS endpoint without credentials, query or fragment");
   }
   return raw;
 }
 
 function oauth2(options: OAuthOptions) {
-  const {
-    scopes,
-    writeScopes = [],
-    pkce = true,
-    params = {},
-    separator = " ",
-  } = options;
+  const { scopes, writeScopes = [], pkce = true, params = {}, separator = " " } = options;
   const all = [...scopes, ...writeScopes];
   if (
     !Array.isArray(scopes) ||
     !Array.isArray(writeScopes) ||
     all.some(
-      (scope) =>
-        typeof scope !== "string" ||
-        !/^[\x21-\x7e]+$/.test(scope) ||
-        /[,"\\]/.test(scope),
+      (scope) => typeof scope !== "string" || !/^[\x21-\x7e]+$/.test(scope) || /[,"\\]/.test(scope),
     ) ||
     new Set(all).size !== all.length ||
     ![" ", ","].includes(separator) ||

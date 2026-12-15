@@ -58,6 +58,7 @@ function App() {
     load().catch((error) => {
       if (!signal.aborted) setStatus({ error });
     });
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- Run once with the initial OAuth return parameters.
   }, [destination, controller, failedLogin]);
 
   function reload(message?: string, page: Page = "home") {

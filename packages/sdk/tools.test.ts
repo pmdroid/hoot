@@ -21,7 +21,9 @@ const items = (overrides: Record<string, unknown> = {}) =>
     access: "read",
     capabilities: ["sample"],
     description: "List open items. Use sample_account for the connected account.",
-    input: z.strictObject({ limit: z.number().int().min(1).max(10).optional().describe("Items to return, 1 to 10.") }),
+    input: z.strictObject({
+      limit: z.number().int().min(1).max(10).optional().describe("Items to return, 1 to 10."),
+    }),
     example: { limit: 3 },
     ...overrides,
   } as any);
@@ -50,7 +52,9 @@ test("REST and GraphQL fixtures produce prefixed tools bound to planner operatio
   const gql = m.providers[1];
   expect(gql.display_name).toBe("GraphQL fixture");
   expect(gql.instructions).toContain("Search before commenting");
-  expect(gql.legacy).toEqual([{ name: "graphql_fixture_find_issues", tool: "graphql_fixture_search_issues" }]);
+  expect(gql.legacy).toEqual([
+    { name: "graphql_fixture_find_issues", tool: "graphql_fixture_search_issues" },
+  ]);
 });
 
 test("every example is in the description Rig sends and validates against the generated schema", () => {
@@ -99,7 +103,15 @@ test("the manifest carries only metadata", () => {
   };
   const m = JSON.parse(text);
   walk(m.providers.map(({ tools, ...p }: any) => p));
-  expect([...keys].sort()).toEqual(["description", "display_name", "id", "instructions", "legacy", "name", "tool"]);
+  expect([...keys].sort()).toEqual([
+    "description",
+    "display_name",
+    "id",
+    "instructions",
+    "legacy",
+    "name",
+    "tool",
+  ]);
   const toolKeys = new Set(advertised().flatMap((t: any) => Object.keys(t)));
   expect([...toolKeys].sort()).toEqual([
     "access",
@@ -120,7 +132,9 @@ test("the stable operation binding survives a rename through legacy names", () =
     legacy: { sample_list_items: "open_items" },
   });
   const m = JSON.parse(toolManifest([renamed]));
-  expect(m.providers[0].tools.map((t: any) => [t.name, t.operation])).toEqual([["sample_open_items", "items"]]);
+  expect(m.providers[0].tools.map((t: any) => [t.name, t.operation])).toEqual([
+    ["sample_open_items", "items"],
+  ]);
   expect(m.providers[0].legacy).toEqual([{ name: "sample_list_items", tool: "sample_open_items" }]);
 });
 
@@ -136,21 +150,80 @@ test("invalid declarations are rejected", () => {
     ["unknown operation", () => provider({ tools: [items({ operation: "delete" })] })],
     ["duplicate tool", () => provider({ tools: [items(), items()] })],
     ["reserved provider", () => provider({ plugin: { id: "slack", operations: ["items"] } })],
-    ["reserved tool", () => provider({ plugin: { id: "datadog", operations: ["items"] }, tools: [items({ name: "monitors" })] })],
-    ["planner without operations", () => provider({ plugin: definePlugin({ id: "gql", run: () => ({ done: { data: 1, link: "" } }) }) })],
+    [
+      "reserved tool",
+      () =>
+        provider({
+          plugin: { id: "datadog", operations: ["items"] },
+          tools: [items({ name: "monitors" })],
+        }),
+    ],
+    [
+      "planner without operations",
+      () =>
+        provider({
+          plugin: definePlugin({ id: "gql", run: () => ({ done: { data: 1, link: "" } }) }),
+        }),
+    ],
     ["missing provider description", () => provider({ description: "" })],
     ["multi-line display name", () => provider({ displayName: "A\nB" })],
-    ["oversized instructions", () => provider({ instructions: "x".repeat(LIMITS.instructions + 1) })],
+    [
+      "oversized instructions",
+      () => provider({ instructions: "x".repeat(LIMITS.instructions + 1) }),
+    ],
     ["control characters", () => provider({ instructions: "use \u0007 this" })],
     ["empty tool list", () => provider({ tools: [] })],
     ["hand-built tool", () => provider({ tools: [{ ...items() }] })],
-    ["non-strict input", () => provider({ tools: [items({ input: z.object({ a: z.string().describe("A") }), example: { a: "x" } })] })],
-    ["undescribed field", () => provider({ tools: [items({ input: z.strictObject({ a: z.string() }), example: { a: "x" } })] })],
-    ["unrepresentable schema", () => provider({ tools: [items({ input: z.strictObject({ a: z.date().describe("A") }), example: {} })] })],
-    ["transformed input", () => provider({ tools: [items({ input: z.strictObject({ a: z.string().transform(Number).describe("A") }), example: { a: "1" } })] })],
+    [
+      "non-strict input",
+      () =>
+        provider({
+          tools: [items({ input: z.object({ a: z.string().describe("A") }), example: { a: "x" } })],
+        }),
+    ],
+    [
+      "undescribed field",
+      () =>
+        provider({
+          tools: [items({ input: z.strictObject({ a: z.string() }), example: { a: "x" } })],
+        }),
+    ],
+    [
+      "unrepresentable schema",
+      () =>
+        provider({
+          tools: [items({ input: z.strictObject({ a: z.date().describe("A") }), example: {} })],
+        }),
+    ],
+    [
+      "transformed input",
+      () =>
+        provider({
+          tools: [
+            items({
+              input: z.strictObject({ a: z.string().transform(Number).describe("A") }),
+              example: { a: "1" },
+            }),
+          ],
+        }),
+    ],
     ["example fails schema", () => provider({ tools: [items({ example: { limit: 11 } })] })],
-    ["oversized example", () => provider({ tools: [items({ input: z.strictObject({ a: z.string().describe("A") }), example: { a: "x".repeat(LIMITS.example) } })] })],
-    ["example with undefined", () => provider({ tools: [items({ example: { limit: undefined } })] })],
+    [
+      "oversized example",
+      () =>
+        provider({
+          tools: [
+            items({
+              input: z.strictObject({ a: z.string().describe("A") }),
+              example: { a: "x".repeat(LIMITS.example) },
+            }),
+          ],
+        }),
+    ],
+    [
+      "example with undefined",
+      () => provider({ tools: [items({ example: { limit: undefined } })] }),
+    ],
     ["legacy still advertised", () => provider({ legacy: { sample_list_items: "list_items" } })],
     ["legacy to unknown tool", () => provider({ legacy: { sample_old: "missing" } })],
     ["legacy reserved", () => provider({ legacy: { linear_issue: "list_items" } })],
@@ -162,17 +235,29 @@ test("invalid declarations are rejected", () => {
 
 test("plugins list operations without changing existing GraphQL plugins", () => {
   expect(planner.operations).toEqual(["items", "account"]);
-  const gql = definePlugin({ id: "gql", operations: ["Search"], run: () => ({ done: { data: 1, link: "" } }) });
+  const gql = definePlugin({
+    id: "gql",
+    operations: ["Search"],
+    run: () => ({ done: { data: 1, link: "" } }),
+  });
   expect(gql.operations).toEqual(["Search"]);
   expect(Object.isFrozen(gql.operations)).toBe(true);
-  expect(definePlugin({ id: "legacy", run: () => ({ done: { data: 1, link: "" } }) }).operations).toBeUndefined();
+  expect(
+    definePlugin({ id: "legacy", run: () => ({ done: { data: 1, link: "" } }) }).operations,
+  ).toBeUndefined();
   for (const operations of [["a", "a"], ["bad-op"], "Search"])
-    expect(() => definePlugin({ id: "gql", operations, run: () => ({ done: { data: 1, link: "" } }) } as any)).toThrow();
+    expect(() =>
+      definePlugin({ id: "gql", operations, run: () => ({ done: { data: 1, link: "" } }) } as any),
+    ).toThrow();
 });
 
 test("the GraphQL fixture planner runs the operation a tool binds", () => {
   const search = graphql.tools.find((t) => t.name === "search_issues")!;
-  const step: any = graphqlPlanner.run({ operation: search.operation, args: search.example, results: [] });
+  const step: any = graphqlPlanner.run({
+    operation: search.operation,
+    args: search.example,
+    results: [],
+  });
   expect(step.request.operation).toBe("Search");
   expect(step.request.variables).toEqual({ title: "checkout timeout" });
   expect(graphqlPlanner.run({ operation: "Search", args: {}, results: [{ ok: 1 }] })).toEqual({

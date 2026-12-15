@@ -35,12 +35,17 @@ test("each operation plans one read with a bounded page size", () => {
   };
   for (const [operation, options] of Object.entries(plans))
     expect(run(operation)).toEqual({ read: { operation, options } });
-  for (const operation of ["patch", "contents_raw", "__proto__"]) expect(() => run(operation)).toThrow();
+  for (const operation of ["patch", "contents_raw", "__proto__"])
+    expect(() => run(operation)).toThrow();
 });
 
 test("repository pages report a possible next page", () => {
   const page = (n: number) => ({
-    repositories: Array.from({ length: n }, (_, i) => ({ repo: `r${i}`, default_branch: "main", id: 9 })),
+    repositories: Array.from({ length: n }, (_, i) => ({
+      repo: `r${i}`,
+      default_branch: "main",
+      id: 9,
+    })),
   });
   const full = done("repositories", page(30), { owner: "acme", page: 2 });
   expect(full.link).toBe("");
@@ -77,7 +82,12 @@ test("details clip text and omit private fields", () => {
   expect(data).toMatchObject({ draft: false, head_sha: "abcdef", base: "main", changed_files: 3 });
   expect(JSON.stringify(data)).not.toMatch(/omit|private/);
   // Nested values never pass through scalar fields.
-  const odd = done("issue", { ...row, state: { secret: 1 }, user: { login: ["x"] }, body: null }).data;
+  const odd = done("issue", {
+    ...row,
+    state: { secret: 1 },
+    user: { login: ["x"] },
+    body: null,
+  }).data;
   expect(odd.summary).toMatchObject({ state: null, author: null });
   expect(odd).toMatchObject({ body: "", draft: false, head_sha: "abcdef" });
 });
@@ -97,7 +107,10 @@ test("changed files and checks never include patches or output", () => {
     total_count: 1,
     check_runs: [{ name: "test", status: "completed", conclusion: null, output: { text: "omit" } }],
   }).data;
-  expect(checks).toEqual({ total: 1, checks: [{ name: "test", status: "completed", conclusion: null }] });
+  expect(checks).toEqual({
+    total: 1,
+    checks: [{ name: "test", status: "completed", conclusion: null }],
+  });
   expect(() => done("checks", { check_runs: "omit" })).toThrow();
 });
 
