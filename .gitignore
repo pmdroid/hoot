@@ -7,3 +7,7 @@
 /ui/dist/
 /ui/playwright-report/
 /ui/test-results/
+
+/packages/sdk/node_modules/
+/packages/sdk/dist/
+/packages/sdk/*.tgz
