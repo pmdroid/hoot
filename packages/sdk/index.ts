@@ -54,6 +54,8 @@ export type Step =
   | { read: { operation: string; options: Record<string, ReadOption> } }
   | { call: Call }
   | { done: { data: unknown; link: string } }
+  /** A reviewed, billable cloud agent launch. Only the host sends it, after confirmation. */
+  | { launch: { body: Record<string, unknown> } }
   | { propose: { summary: string; data: Record<string, unknown> } };
 
 export interface Plugin<Operation extends string = string> {
