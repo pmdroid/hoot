@@ -37,13 +37,24 @@ GRANT USAGE ON SCHEMA public TO hoot_app;
 GRANT SELECT ON _sqlx_migrations TO hoot_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
-    queue_threads, queue_inbox, queue_runs, channel_settings, channel_invitations, plugin_credentials TO hoot_app;
+    queue_threads, queue_inbox, queue_runs, channel_settings, channel_invitations, plugin_credentials, channel_grants TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT INSERT ON audit_log TO hoot_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
 ```
 
 Migration 0015 adds the plugin_credentials table. Reapply the grants above before serving traffic. Existing grants stay in connection_credentials.
+
+### Upgrading to channel grants
+
+Migration 0016 adds the channel_grants table. Each row grants one channel read or write access to one plugin connection, limited to a resource such as a Sentry project or Datadog site. Access checks, tool offers, credential loads and audit entries use these rows. Hoot no longer checks provider columns or pending-source lists.
+
+- The migration backfills grants from the existing provider settings of every channel. Approved sources stay approved, pending sources stay pending, and no channel gains access. OAuth grants, refresh tokens, GitHub installations, environment fallbacks and active channels are unchanged. Nobody needs to reconnect.
+- Settings still save to the existing columns. Database triggers rebuild the matching grants in the same transaction, so a replica on the previous build and one on the new build always see the same access.
+- Each queued run keeps the grants it was admitted with. A revoked, changed or newly approved grant stops a run that is already queued rather than widening it. Runs that were queued during the upgrade adopt their channel's current approved grants.
+- A grant for a new plugin starts unapproved and needs no migration.
+
+Reapply the database grants above, which now include channel_grants, before serving traffic. The service role runs the triggers, so it needs write access to the table. To roll back, stop every replica of the newer build. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0016_connection_grants.sql) with `psql -1` as the migration role before you start the older binary. Settings stayed in the existing columns, so no access is lost.
 
 ### Upgrading app credentials
 

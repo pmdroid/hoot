@@ -283,7 +283,7 @@ async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize)
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn native_tool_request_rechecks_access_before_sentry_fetch(db: PgPool) -> Result<()> {
-    check_native_revocation(db, Operation::SentryRead, 0).await
+    check_native_revocation(db, Operation::PluginRead, 0).await
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -422,7 +422,7 @@ async fn rechecks_actor_source_and_delivery(db: PgPool) -> Result<()> {
         mention: true,
         ..question(i, "U2", "sentry 30m")
     };
-    p.app.policy = Arc::new(Deny(Operation::SentryRead));
+    p.app.policy = Arc::new(Deny(Operation::PluginRead));
     assert!(queue::admit(&p.app, &ask(1)).await?);
     p.step(Stage::Read).await?;
     assert!(p.providers.reads.lock().unwrap().is_empty());
@@ -528,7 +528,7 @@ impl AccessPolicy for DenyActivation {
     fn decide(&self, w: &Workspace, req: &AccessRequest<'_>) -> Decision {
         assert_eq!(req.operation, Operation::Activate);
         assert_eq!(req.channel, "C1");
-        assert_eq!(req.project, "checkout");
+        assert!(req.pinned.is_none() && req.plugin.is_empty());
         Decision {
             allowed: false,
             reason: "channel_denied",
@@ -654,13 +654,13 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             "linear",
             "workspace",
             "Linear status",
-            Operation::LinearRead,
+            Operation::PluginRead,
         ),
         (
             "datadog",
             "datadoghq.eu",
             "Datadog status",
-            Operation::DatadogRead,
+            Operation::PluginRead,
         ),
     ];
     for (provider, target, _, _) in apps {
@@ -1942,3 +1942,5 @@ async fn journal_traces_success_denial_retry_and_silence_without_content(db: PgP
     assert_eq!(finish(&silent), ("silent".into(), "smart_declined".into()));
     Ok(())
 }
+
+mod grants;

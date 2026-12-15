@@ -417,5 +417,60 @@ pub fn job(root: &str) -> Job {
         stage: Stage::Send,
         answer: Some("private-answer".into()),
         attempts: 1,
+        grants: None,
     }
+}
+
+/// The grants the `legacy_v1` migration mapping derives from a workspace's
+/// provider columns and pending sources, for offline tests that describe a
+/// channel with those columns. `src/pilot/grants.rs` checks this against
+/// the SQL mapping.
+pub fn granted(mut w: Workspace) -> Workspace {
+    let grant = |plugin: &str, operation, resource: Value, caps: &[&str], revision| Grant {
+        plugin: plugin.into(),
+        connection: "shared".into(),
+        operation,
+        resource,
+        capabilities: caps.iter().map(|c| (*c).to_owned()).collect(),
+        revision,
+        approved: !w.pending_sources.iter().any(|p| p == plugin),
+    };
+    let mut grants = Vec::new();
+    if !w.project_id.is_empty() {
+        let caps: &[&str] = if w.project_id == Source::ALL {
+            &["sentry", "sentry_all"]
+        } else {
+            &["sentry"]
+        };
+        grants.push(grant(
+            "sentry",
+            Access::Read,
+            json!({"org":w.org,"project":w.project,"project_id":w.project_id,"environment":w.environment}),
+            caps,
+            1,
+        ));
+    }
+    if !w.linear_scope.is_empty() {
+        let scope = json!({ "scope": w.linear_scope });
+        grants.push(grant("linear", Access::Read, scope.clone(), &["linear"], 1));
+        if w.linear_writes {
+            grants.push(grant(
+                "linear",
+                Access::Write,
+                scope,
+                &["linear", "writer"],
+                1,
+            ));
+        }
+    }
+    if !w.github_owner.is_empty() {
+        let owner = json!({ "owner": w.github_owner });
+        grants.push(grant("github", Access::Read, owner, &["github"], 1));
+    }
+    if !w.datadog_site.is_empty() {
+        let site = json!({ "site": w.datadog_site });
+        grants.push(grant("datadog", Access::Read, site, &["datadog"], 1));
+    }
+    w.grants = sqlx::types::Json(grants);
+    w
 }

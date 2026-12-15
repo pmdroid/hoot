@@ -48,7 +48,15 @@ pub(crate) async fn local(
                 .map_err(|_| Failure::App("Slack"))?
         }
         Connections(_) => {
-            json!({"model":w.model,"reply_mode":w.reply_mode,"github":!w.github_owner.is_empty(),"linear":!w.linear_scope.is_empty(),"linear_writes":w.linear_writes,"datadog":!w.datadog_site.is_empty(),"sentry":!w.project_id.is_empty()})
+            // Each approved plugin connection and the operations granted here.
+            let mut apps = serde_json::Map::new();
+            for g in w.approved() {
+                let ops = apps.entry(g.plugin.clone()).or_insert_with(|| json!([]));
+                if let Some(ops) = ops.as_array_mut() {
+                    ops.push(json!(g.operation));
+                }
+            }
+            json!({"model":w.model,"reply_mode":w.reply_mode,"apps":apps})
         }
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => json!({}),
         Behavior(m) if m.mode == w.reply_mode => {
@@ -203,7 +211,8 @@ async fn mute(app: &App, j: &Job, quiet: bool) -> Result<String> {
 // verbatim so the model cannot silently skip or invent project names.
 async fn directory(app: &App, j: &Job, field: &str, filter: Option<String>) -> Result<String> {
     use crate::tools::Directory;
-    if queue::live_workspace(app, j).await?.linear_scope.is_empty() {
+    let live = queue::live_workspace(app, j).await?;
+    if live.grant("linear", crate::Access::Read).is_none() {
         return Ok("Ask an admin to connect Linear in Apps.".into());
     }
     let d = Directory {

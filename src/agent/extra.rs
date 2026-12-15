@@ -90,7 +90,7 @@ macro_rules! tools{
         /// Host-owned tools always. A provider's rows only while the manifest
         /// has no metadata for that provider.
         pub(super) fn register(mut builder:rig::AgentBuilder,w:&Workspace,ctx:&Context,migrated:&dyn Fn(&str)->bool)->rig::AgentBuilder{
-            $($(if enabled(w,stringify!($gate))&&($bind.is_empty()||!migrated($bind.split('/').next().unwrap_or_default())){
+            $($(if enabled(w,$bind.split('/').next().unwrap_or_default(),stringify!($gate))&&($bind.is_empty()||!migrated($bind.split('/').next().unwrap_or_default())){
                 struct Handler(Context);
                 impl Tool for Handler{
                     const NAME:&'static str=$name;
@@ -112,26 +112,12 @@ macro_rules! tools{
         }
     }
 }
-/// Host gates a binding or a declared capability may name.
-pub(super) const GATES: [&str; 6] = [
-    "github",
-    "linear",
-    "writer",
-    "datadog",
-    "sentry",
-    "sentry_all",
-];
-pub(super) fn enabled(w: &Workspace, gate: &str) -> bool {
-    match gate {
-        "always" => true,
-        "github" => !w.github_owner.is_empty(),
-        "linear" => !w.linear_scope.is_empty(),
-        "writer" => w.linear_writes && !w.linear_scope.is_empty(),
-        "datadog" => !w.datadog_site.is_empty(),
-        "sentry" => !w.project_id.is_empty(),
-        "sentry_all" => w.project_id == crate::Source::ALL,
-        _ => false,
-    }
+/// Whether a live grant of `plugin` enables `gate`. Gates and declared
+/// capabilities are capability names on approved channel grants, so the
+/// offered tools follow the grants with no list of providers or gates here.
+/// Host-owned rows use `always`.
+pub(super) fn enabled(w: &Workspace, plugin: &str, gate: &str) -> bool {
+    gate == "always" || (!plugin.is_empty() && w.capable(plugin, gate))
 }
 tools! {
     "github_list_repositories",Repos,GhRepos,github,"github/repositories","Discover accessible GitHub repositories and default branches. Page starts at 1. Use the returned repo name in GitHub tools.";

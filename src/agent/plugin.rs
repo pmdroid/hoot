@@ -2,8 +2,9 @@
 //! manifest into the binary, so every replica of a build offers tools from the
 //! same immutable revision. Each declaration binds to a reviewed host operation
 //! in `extra.rs`, `apps.rs` or `datadog.rs`. The manifest supplies names, prose and schemas
-//! only. Gates, write confirmation, credentials, endpoints and policy stay in
-//! Rust and are checked again at every invocation.
+//! only. Tools are offered only through approved channel grants. Write
+//! confirmation, credentials, endpoints and policy stay in Rust and are
+//! checked again at every invocation.
 use std::collections::HashSet;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -18,8 +19,6 @@ use crate::{Workspace, queue, tools::Action};
 
 pub(crate) const BUNDLED: &str = include_str!(concat!(env!("OUT_DIR"), "/tools.json"));
 const VERSION: u64 = 1;
-/// Providers whose operations have host bindings. Others are unsupported.
-const PROVIDERS: [&str; 4] = ["datadog", "github", "linear", "sentry"];
 const MAX_DESCRIPTION: usize = 1200;
 const MAX_INSTRUCTIONS: usize = 1500;
 
@@ -112,14 +111,12 @@ struct Declared {
 }
 
 impl Declared {
-    /// The host gate of the binding and every declared capability must hold.
-    /// A plugin can narrow access with capabilities but never widen it.
+    /// The host gate of the binding and every declared capability must be
+    /// named by an approved live grant of this tool's own plugin. A plugin can
+    /// narrow access with capabilities but never widen it.
     fn enabled(&self, w: &Workspace) -> bool {
-        super::extra::enabled(w, self.binding.gate)
-            && self
-                .capabilities
-                .iter()
-                .all(|c| super::extra::enabled(w, c))
+        let enabled = |gate| super::extra::enabled(w, &self.provider, gate);
+        enabled(self.binding.gate) && self.capabilities.iter().all(|c| enabled(c))
     }
 
     /// Check raw model arguments against the declared schema, then the host
@@ -181,11 +178,8 @@ impl Catalog {
         let mut legacy = HashSet::new();
         let mut providers = Vec::new();
         for p in raw.providers {
-            ensure!(
-                PROVIDERS.contains(&p.id.as_str()),
-                "unsupported provider {}",
-                p.id
-            );
+            // Unknown providers fail below: none of their operations bind.
+            ensure!(tool_name(&p.id), "invalid provider {}", p.id);
             ensure!(ids.insert(p.id.clone()), "duplicate provider {}", p.id);
             ensure!(
                 prose(&p.display_name, 80) && !p.display_name.contains('\n'),
@@ -307,9 +301,7 @@ fn declare(provider: &str, t: RawTool, names: &mut HashSet<String>) -> Result<De
     ensure!(
         !t.capabilities.is_empty()
             && t.capabilities.len() <= 8
-            && t.capabilities
-                .iter()
-                .all(|c| super::extra::GATES.contains(&c.as_str())),
+            && t.capabilities.iter().all(|c| tool_name(c) && c != "always"),
         "{name} names an unknown capability"
     );
     ensure!(prose(&t.description, MAX_DESCRIPTION), "{name} description");
