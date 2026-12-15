@@ -38,6 +38,11 @@ pub(crate) struct Approval {
     pub routes: BTreeMap<String, String>,
     pub mcp: BTreeMap<String, String>,
     pub mcp_tools: BTreeMap<String, String>,
+    /// Reviewed shared GraphQL documents by operation. Reviewers must check
+    /// that each document reads the connection resource variable; the host
+    /// validates that variable at runtime but does not parse the document.
+    #[serde(default)]
+    pub graphql: BTreeMap<String, String>,
     #[serde(default)]
     pub text: BTreeMap<String, TextRead>,
     #[serde(rename = "routeFields")]
@@ -123,6 +128,12 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
             op.text.as_ref() == approval.text.get(name),
             "unapproved text read"
         );
+        if declaration.connection.is_some() {
+            ensure!(
+                op.graphql.as_ref() == approval.graphql.get(name),
+                "unapproved GraphQL document"
+            );
+        }
         if !approval.routes.is_empty() || op.mcp.is_some() || !declaration.route_fields.is_empty() {
             ensure!(
                 approval.routes.get(name) == Some(&format!("{} {}", op.method, op.route)),

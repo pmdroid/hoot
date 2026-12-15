@@ -158,6 +158,14 @@ fn approval(m: &Value) -> Result<Value> {
         .iter()
         .filter_map(|(k, v)| v.get("mcp").map(|version| (k, version)))
         .collect::<BTreeMap<_, _>>();
+    let graphql = ops
+        .iter()
+        .filter_map(|(k, v)| {
+            v.get("graphql")
+                .filter(|value| !value.is_null())
+                .map(|value| (k, value))
+        })
+        .collect::<BTreeMap<_, _>>();
     let text = ops
         .iter()
         .filter_map(|(k, v)| {
@@ -175,7 +183,7 @@ fn approval(m: &Value) -> Result<Value> {
         .map(|(k, v)| (k, &v["access"]))
         .collect::<BTreeMap<_, _>>();
     Ok(
-        json!({"version":1,"plugins":{(m["id"].as_str().context("id")?):{"origins":access["origins"],"operations":operations,"credential":credential,"mcp":mcp,"mcp_tools":mcp_tools,"text":text,"routes":routes,"routeFields":route_fields}}}),
+        json!({"version":1,"plugins":{(m["id"].as_str().context("id")?):{"origins":access["origins"],"operations":operations,"credential":credential,"mcp":mcp,"mcp_tools":mcp_tools,"graphql":graphql,"text":text,"routes":routes,"routeFields":route_fields}}}),
     )
 }
 

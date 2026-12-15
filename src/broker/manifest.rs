@@ -590,10 +590,21 @@ impl Declaration {
                             ..
                         }
                     )
+                    && self.operations.values().all(|op| {
+                        (op.method == "GET" && op.access == Access::Read)
+                            || (op.method == "POST"
+                                && op.access == Access::Read
+                                && op.graphql.is_some())
+                    })
+                    && c.prerequisites.iter().all(|k| {
+                        self.operations
+                            .get(k)
+                            .is_some_and(|op| op.method == "GET" && op.access == Access::Read)
+                    })
                     && self
                         .operations
-                        .values()
-                        .all(|op| op.method == "GET" && op.access == Access::Read)
+                        .get(&c.discovery)
+                        .is_some_and(|op| op.method == "GET" && op.access == Access::Read)
                     && c.prerequisites
                         .iter()
                         .chain(c.paths.keys())

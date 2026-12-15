@@ -228,6 +228,7 @@ pub(crate) struct Planned {
     max_bytes: usize,
     timeout: Duration,
     text: Option<manifest::TextRead>,
+    graphql: bool,
     digest: String,
     params: Value,
     input: Value,
@@ -563,7 +564,17 @@ impl Broker {
         );
         let mut body = match (&op.graphql, body) {
             (Some(document), variables) => {
-                Some(json!({"query": document, "variables": variables.unwrap_or_default()}))
+                let variables = variables.unwrap_or_default();
+                if let Some(connection) = &declaration.connection {
+                    let actual = variables.get(&connection.resource).and_then(scalar);
+                    let expected = resource.get(&connection.resource).and_then(scalar);
+                    ensure!(actual.is_some() && actual == expected, "changed resource");
+                    for (name, value) in &variables {
+                        let text = scalar(value).context("invalid variable")?;
+                        ensure!(connection.matches(name, &text), "invalid variable");
+                    }
+                }
+                Some(json!({"query": document, "variables": variables}))
             }
             (None, Some(body)) => {
                 ensure!(op.body, "operation takes no body");
@@ -625,6 +636,7 @@ impl Broker {
             max_bytes: op.max_bytes,
             timeout: Duration::from_millis(op.timeout_ms),
             text: op.text.clone(),
+            graphql: op.graphql.is_some(),
             digest,
             link: region.map(|r| r.link.clone()),
             params: if region.is_some() {
@@ -901,7 +913,7 @@ impl Broker {
                 .receive_text(req, text, planned.timeout, exhausted)
                 .await;
         }
-        receive_page(
+        let (value, links) = receive_page(
             req,
             planned.max_bytes,
             planned.timeout,
@@ -916,7 +928,11 @@ impl Broker {
             },
             exhausted,
         )
-        .await
+        .await?;
+        if planned.graphql && value.get("errors").is_some_and(|errors| !errors.is_null()) {
+            return Err(Failure::Rejected(anyhow!("GraphQL request rejected")));
+        }
+        Ok((value, links))
     }
 
     async fn receive_text(

@@ -54,6 +54,12 @@ test("fixture declarations produce a versioned, deterministic manifest", () => {
     algorithm: "RS256",
     exchange: { route: "/app/installations/{installation}/access_tokens" },
   });
+  expect(signed.operations.graph).toMatchObject({
+    access: "read",
+    method: "POST",
+    body: true,
+    graphql: expect.stringContaining("query Shared"),
+  });
   expect(accessManifest(fixtures)).toBe(accessManifest(fixtures));
   expect(() => accessManifest([oauth, oauth])).toThrow("Duplicate");
 });
@@ -283,6 +289,67 @@ test("text reads require GET, bounded redirect hosts and a bounded tail", () => 
     redirect_hosts: ["*.githubusercontent.com"],
     tail_bytes: 65536,
   });
+});
+
+test("shared connections allow a reviewed GraphQL query read and refuse mutations", () => {
+  const base = {
+    plugin: "sample",
+    origins: [API],
+    credential: credential.privateKey({
+      issuerLabel: "App ID",
+      extraFields: [{ name: "installation", label: "Installation", kind: "text", max_bytes: 20 }],
+      exchange: {
+        origin: API,
+        route: "/app/installations/{installation}/access_tokens",
+        tokenField: "token",
+      },
+    }),
+    operations: {
+      setup: http.get(API, "/app/installations"),
+      members: http.get(API, "/members/{owner}"),
+      graph: http.graphql(API, "/graphql", "query Shared($owner: String!) { items { id } }"),
+    },
+    connection: {
+      resource: "owner",
+      oauth: "sample",
+      discovery: "setup",
+      prerequisites: ["members"],
+      headers: {},
+      exchange_body: {},
+      omit: [],
+      paths: {},
+      citations: {},
+      labels: {},
+      patterns: { owner: "[a-z0-9-]+" },
+    },
+  };
+  expect(defineAccess(base).operations.graph).toMatchObject({
+    access: "read",
+    method: "POST",
+    graphql: "query Shared($owner: String!) { items { id } }",
+  });
+  const mutation = http.graphql(API, "/graphql", "mutation M { add { ok } }");
+  expect(() =>
+    defineAccess({ ...base, operations: { ...base.operations, graph: mutation } }),
+  ).toThrow("shared connection");
+  expect(() =>
+    defineAccess({
+      ...base,
+      operations: { ...base.operations, graph: http.post("read", API, "/graphql") },
+    }),
+  ).toThrow("shared connection");
+  expect(() =>
+    defineAccess({
+      ...base,
+      connection: { ...base.connection, discovery: "graph" },
+    }),
+  ).toThrow("shared connection");
+  expect(() =>
+    defineAccess({
+      ...base,
+      connection: { ...base.connection, prerequisites: ["members", "graph"] },
+    }),
+  ).toThrow("shared connection");
 });
 
 test("credentials are placed only into declared, non-reserved headers", () => {

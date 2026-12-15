@@ -540,6 +540,9 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
     }
     if (!origins.includes(op.origin)) fail(`operation origin ${op.origin} is not listed`);
   }
+  const getRead = (op?: Operation) => op?.method === "GET" && op?.access === "read";
+  const sharedRead = (op: Operation) =>
+    getRead(op) || (op.method === "POST" && op.access === "read" && op.graphql !== null);
   const c = declaration.connection;
   if (
     c &&
@@ -554,7 +557,9 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
         ...Object.keys(c.paths),
         ...Object.keys(c.citations),
       ].every((id) => names.includes(id)) ||
-      Object.values(operations).some((op) => op.method !== "GET") ||
+      Object.values(operations).some((op) => !sharedRead(op)) ||
+      c.prerequisites.some((id) => !getRead(operations[id])) ||
+      !getRead(operations[c.discovery]) ||
       (c.exhausted_header !== undefined &&
         (typeof c.exhausted_header !== "string" ||
           c.exhausted_header.length > 128 ||
