@@ -674,7 +674,10 @@ fn validate_tool(
         "tool name {name}"
     );
     ensure!(
-        name != skills::NAME && !super::extra::host_owned(&name) && !name.starts_with("memory_"),
+        name != skills::NAME
+            && name != skills::DISCOVER
+            && !super::extra::host_owned(&name)
+            && !name.starts_with("memory_"),
         "{name} is a host-owned tool"
     );
     ensure!(names.insert(name.clone()), "duplicate tool {name}");
@@ -870,6 +873,9 @@ impl Offer {
     /// their schema and binding. A declared tool this channel was not offered
     /// is never valid. Only host tools can bypass manifest lookup.
     pub(super) fn validate(&self, name: &str, raw: &str) -> Option<Effect> {
+        if name == skills::DISCOVER {
+            return self.valid_lookup(raw).then_some(Effect::Read);
+        }
         if name == skills::NAME {
             return self.skills.valid(raw).then_some(Effect::Read);
         }
@@ -951,6 +957,7 @@ impl Offer {
                 )
             })
             .chain(loader)
+            .chain(self.discovery(dispatch.clone()))
             .collect()
     }
 
@@ -987,7 +994,7 @@ impl Offer {
             denied("scope_changed");
             fail(e)
         })?;
-        if live.as_ref().is_some_and(|w| !tool.enabled(w)) {
+        if live.as_ref().is_some_and(|w| !self.still_granted(tool, w)) {
             denied("gate_revoked");
             return Err(fail(Failure::Revoked));
         }

@@ -131,7 +131,7 @@ impl Budget {
                 .is_some_and(|tools| tools.iter().any(is_load))
         {
             format!(
-                "{} separate skill loads, ",
+                "{} separate discovery or skill loads, ",
                 agent::MAX_LOADS - state.ledger.loads
             )
         } else {
@@ -168,6 +168,16 @@ impl Budget {
         F: Fn(Value) -> M,
         M: Future<Output = Result<Value, Failure>>,
     {
+        if !final_round
+            && !self
+                .state
+                .lock()
+                .unwrap()
+                .ledger
+                .matches_history(&body["messages"])
+        {
+            return Err(Failure::Model);
+        }
         if !final_round && let Some(scope) = &self.recall {
             let cap = REQUEST_CAP - HEADROOM * usize::from(self.tools) - 256;
             if body.to_string().len() > cap
