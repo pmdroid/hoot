@@ -147,12 +147,10 @@ pub(super) async fn read_page(
         let request = req
             .try_clone()
             .ok_or_else(|| anyhow!("cannot repeat read"))?;
-        let result = super::receive_page(request.send(), limit, deadline())
+        let result = super::receive_page(request.send(), limit, deadline(), false)
             .await
             .and_then(|(data, link)| {
-                let class = if operation == "linear" && graphql_error(&data) {
-                    Some(graphql_class(&data))
-                } else if operation == "slack" {
+                let class = if operation == "slack" {
                     match data["error"].as_str() {
                         Some("ratelimited") => Some(Class::RateLimited),
                         Some("internal_error" | "service_unavailable" | "request_timeout") => {
@@ -208,10 +206,7 @@ mod tests {
                 async move {
                     let (status, body) = match i {
                         0 => (429, serde_json::json!({})),
-                        1 => (
-                            200,
-                            serde_json::json!({"errors":[{"extensions":{"code":"RATELIMITED"}}]}),
-                        ),
+                        1 => (503, serde_json::json!({})),
                         2 => (200, serde_json::json!({"ok":true})),
                         3 => (403, serde_json::json!({})),
                         _ => (503, serde_json::json!({})),
@@ -222,10 +217,10 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder().no_proxy().build()?;
-        let call = |op| super::super::apps::logged("linear", op, client.post(&url), Ok);
+        let call = |op| super::super::apps::logged("github", op, client.post(&url), Ok);
         assert_eq!(call("projects").await?["ok"], true);
         assert!(call("projects").await.is_err());
-        assert!(call("issueCreate").await.is_err());
+        assert!(call("oauth").await.is_err());
         assert_eq!(count.load(Ordering::Relaxed), 5);
         assert!(
             !wait(

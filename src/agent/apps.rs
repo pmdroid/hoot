@@ -5,36 +5,8 @@ use crate::{
     queue, settings,
 };
 
-use super::{
-    extra::Context,
-    linear::{self, IssueArgs},
-    plugin::{Binding, Call},
-};
-/// Standalone lookups a manifest may bind to. They run through [`Read`].
-pub(super) fn binding(key: &str) -> Option<Binding> {
-    match key {
-        "linear/issue" => Some(Binding {
-            gate: "linear",
-            parse: |raw| {
-                serde_json::from_str::<IssueArgs>(raw)
-                    .ok()
-                    .filter(|a| issue_key(&a.identifier).is_ok())
-                    .map(|a| Call::Lookup(Some(a.identifier)))
-            },
-        }),
-        _ => None,
-    }
-}
-
-/// The advertised name of the standalone lookup and the only binding a
-/// manifest tool with that name may use, so the name never changes meaning.
-/// Datadog's alert summary is declared in `plugins/datadog/tools.ts` and bound
-/// in `datadog.rs`, Linear's lookup in `plugins/linear/tools.ts` and the
-/// fixed-channel Sentry lookup in `plugins/sentry/tools.ts` and `sentry.rs`.
-pub(super) const STANDALONE: [(&str, &str); 2] = [
-    (linear::NAME, "linear/issue"),
-    (super::sentry::SENTRY_TOOL, "sentry/issues"),
-];
+use super::extra::Context;
+pub(super) const STANDALONE: [(&str, &str); 1] = [(super::sentry::SENTRY_TOOL, "sentry/issues")];
 
 /// A standalone lookup against the live connection of `provider`. Plugin
 /// tools bound to `datadog/alerts` run here too.
@@ -50,15 +22,6 @@ pub(super) fn lookup(ctx: &Context, provider: &str, w: &crate::Workspace) -> Opt
         citation: ctx.notes.clone(),
         failure: ctx.failure.clone(),
     })
-}
-
-#[cfg(test)]
-pub(super) fn valid(name: &str, raw: &str) -> bool {
-    match name {
-        linear::NAME => serde_json::from_str::<IssueArgs>(raw)
-            .is_ok_and(|args| issue_key(&args.identifier).is_ok()),
-        _ => false,
-    }
 }
 
 pub(super) struct Read {

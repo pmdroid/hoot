@@ -48,18 +48,6 @@ pub(super) async fn logged(
 ) -> Result<Value> {
     let start = std::time::Instant::now();
     let safe = match provider {
-        "linear" => matches!(
-            operation,
-            "access"
-                | "issue"
-                | "projects"
-                | "teams"
-                | "project"
-                | "team"
-                | "open_issues"
-                | "search"
-                | "target"
-        ),
         // Investigation reads use the REST plugin host. Only key validation remains.
         "datadog" => operation == "validate",
         "github" => !matches!(operation, "oauth" | "installation_token"),

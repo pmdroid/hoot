@@ -120,20 +120,6 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
         }
     }
     let detail = match &a {
-        Action::Create(c) if c.project.is_none() => format!(
-            "Create a Linear issue for team {} without a project\n{}\n{}",
-            target["team"].as_str().context("team")?,
-            c.title,
-            c.description.as_deref().unwrap_or_default()
-        ),
-        Action::Create(c) => format!(
-            "Create a Linear issue in {} ({}) for team {}\n{}\n{}",
-            target["project_name"].as_str().context("project")?,
-            target["project"].as_str().context("project ID")?,
-            target["team"].as_str().context("team")?,
-            c.title,
-            c.description.as_deref().unwrap_or_default()
-        ),
         Action::Manage(m) => format!(
             "Disconnect {}, delete the stored credentials and pause Hoot. Reactivate in the dashboard. This stops Slack replies immediately.",
             m.provider
@@ -160,11 +146,7 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
             .as_str()
             .context("plugin proposal summary")?
             .to_owned(),
-        Action::Follow(f) => format!(
-            "Follow {} in this thread for up to 24 hours, checking state and linked pull requests every five minutes.",
-            f.identifier
-        ),
-        _ => format!("Linear\n{}", serde_json::to_string_pretty(&a)?),
+        _ => presentation(&a, &target, None).await?.text,
     };
     let result=sqlx::query("UPDATE queue_runs SET proposal=$3,proposal_until=now()+interval '10 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
  .bind(j.id).bind(j.token).bind(json!({"action":a,"target":target})).execute(&app.db).await?;
@@ -495,33 +477,45 @@ async fn apply(
         }
     }
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Presentation {
+    text: String,
+    stop: Option<bool>,
+}
+
+async fn presentation(
+    action: &Action,
+    current: &Value,
+    previous: Option<&Value>,
+) -> Result<Presentation> {
+    let source = crate::broker::bundled_source(action.provider()).context("missing planner")?;
+    let input = json!({"operation":"presentation","args":{"action":action,"current":current,"previous":previous},"results":[]});
+    let step = crate::plugins::run(&source, input).await?;
+    let result: Presentation = serde_json::from_value(step["done"]["data"].clone())?;
+    ensure!(
+        !result.text.trim().is_empty()
+            && result.text.len() <= 8192
+            && result.stop.is_some() == previous.is_some(),
+        "invalid presentation"
+    );
+    Ok(result)
+}
+
 async fn poll(app: &App, j: &Job, parent: Uuid) -> Result<String> {
     let watch:Value=sqlx::query_scalar("SELECT watch FROM queue_runs WHERE id=$1 AND watch IS NOT NULL AND next_poll IS NOT NULL AND expires_at>now() AND scope_revision=$2 AND actor=$3 AND root=$4 AND channel=$5 AND team_id=$6 AND generation=$7").bind(parent).bind(j.scope_revision).bind(&j.actor).bind(&j.root).bind(&j.channel).bind(&j.team_id).bind(j.generation).fetch_one(&app.db).await?;
     let a: Action = serde_json::from_value(watch["action"].clone())?;
-    let Action::Follow(f) = &a else {
+    let Action::Follow(_) = &a else {
         anyhow::bail!("not a follow")
     };
     let row = worker::query(app, j, &a, None).await?;
-    ensure!(
-        row.data["issue_id"] == watch["last"]["issue_id"] && row.data != watch["last"],
-        "no change"
-    );
-    let done = matches!(row.data["type"].as_str(), Some("completed" | "canceled"));
+    ensure!(row.data != watch["last"], "no change");
+    let update = presentation(&a, &row.data, Some(&watch["last"])).await?;
+    let done = update.stop.context("missing watch disposition")?;
     let changed=sqlx::query("UPDATE queue_runs SET watch=jsonb_set(watch,'{last}',$3),next_poll=CASE WHEN $4 THEN NULL ELSE next_poll END WHERE id=$1 AND watch=$2 AND expires_at>now()")
  .bind(parent).bind(watch).bind(&row.data).bind(done).execute(&app.db).await?;
     ensure!(changed.rows_affected() == 1, "stale watch");
-    Ok(format!(
-        "{} changed to {}. Linked pull requests {}. {}{}",
-        f.identifier,
-        row.data["state"],
-        row.data["prs"],
-        if done {
-            "Follow-up complete."
-        } else {
-            "Check review and merge status on GitHub."
-        },
-        action_link(&row.link)
-    ))
+    Ok(format!("{}{}", update.text, action_link(&row.link)))
 }
 
 #[test]

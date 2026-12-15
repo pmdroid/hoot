@@ -22,6 +22,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 mod credential;
+pub(crate) mod graphql;
 pub(crate) mod manifest;
 pub(crate) mod oauth;
 pub(crate) mod policy;
@@ -320,11 +321,10 @@ impl Broker {
         let source = (self.sources)(plugin).context("plugin bundle unavailable")?;
         let input = json!({"operation": operation, "args": args, "results": []});
         let step = crate::plugins::run(&source, input.clone()).await?;
-        self.validate(declaration, operation, op, step, input, source)
+        Self::validate(declaration, operation, op, step, input, source)
     }
 
     fn validate(
-        &self,
         declaration: &Declaration,
         operation: &str,
         op: &Operation,
@@ -447,7 +447,7 @@ impl Broker {
                 planned.access == Access::Read && count < 5,
                 "unexpected continuation"
             );
-            let next = self.validate(
+            let next = Self::validate(
                 declaration,
                 &planned.operation,
                 op,

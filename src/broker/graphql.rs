@@ -1,0 +1,200 @@
+//! Bounded GraphQL workflows for connections whose existing host loader
+//! supplies an Authorization value. A confirmed call gets one mutation only.
+use super::{
+    Broker, Planned, Registry,
+    manifest::{Access, Credential, Declaration},
+};
+use crate::{
+    diag::{Class, Fault},
+    plugins::{self, Bundle},
+    providers::{self, apps::Summary, retry},
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+fn plan(
+    d: &Declaration,
+    source: Bundle,
+    operation: &str,
+    access: Access,
+    index: usize,
+    step: Value,
+) -> Result<Planned> {
+    ensure!(
+        matches!(d.credential, Credential::HostAuthorization { .. }) && d.plugin == source.id,
+        "wrong connection"
+    );
+    let name = step["call"]["operation"]
+        .as_str()
+        .context("missing call")?
+        .to_owned();
+    let op = d.operations.get(&name).context("undeclared document")?;
+    ensure!(
+        op.access == access
+            && op
+                .steps
+                .get(operation)
+                .is_some_and(|positions| positions.contains(&index)),
+        "unexpected workflow step"
+    );
+    Broker::validate(d, &name, op, step, Value::Null, source)
+}
+
+fn data(mut response: Value) -> Result<Value> {
+    if !response["errors"].is_null() || !response["data"].is_object() {
+        let class = if response["data"].is_object() {
+            Class::GraphqlPartial
+        } else {
+            Class::GraphqlErrors
+        };
+        return Err(Fault::new(class, "GraphQL request rejected").into());
+    }
+    Ok(response["data"].take())
+}
+
+async fn send(
+    http: &reqwest::Client,
+    key: &str,
+    plan: Planned,
+    success_field: Option<&str>,
+    #[cfg(test)] endpoint: Option<&str>,
+) -> Result<Value> {
+    let url = plan.url.as_str();
+    #[cfg(test)]
+    let url = endpoint.unwrap_or(url);
+    let mut value = reqwest::header::HeaderValue::from_str(key)?;
+    value.set_sensitive(true);
+    let req = http
+        .post(url)
+        .header("Authorization", value)
+        .json(&plan.body);
+    let start = Instant::now();
+    let read = plan.access == Access::Read;
+    let mut attempt = 1;
+    let result = loop {
+        let request = req.try_clone().context("invalid GraphQL request")?;
+        let response = providers::receive_page(
+            request.send(),
+            plan.max_bytes,
+            plan.timeout.min(Duration::from_secs(12)),
+            true,
+        )
+        .await
+        .and_then(|(body, _)| {
+            let result = data(body)?;
+            if let Some(field) = success_field {
+                ensure!(
+                    result[&plan.operation][field] == true,
+                    Fault::new(Class::WriteRejected, "mutation rejected")
+                );
+            }
+            Ok(result)
+        });
+        if read
+            && let Err(e) = &response
+            && let Some(delay) = e.downcast_ref::<retry::Temporary>()
+            && retry::wait(
+                plan.source.id,
+                attempt,
+                *delay,
+                crate::diag::classify(e).0.label(),
+            )
+            .await
+        {
+            attempt += 1;
+        } else {
+            break response;
+        }
+    };
+    crate::diag::provider(plan.source.id, &plan.operation, start, &result, true, read);
+    result
+}
+
+pub(crate) async fn invoke(
+    http: &reqwest::Client,
+    plugin: &str,
+    key: &str,
+    operation: &str,
+    args: Value,
+    access: Access,
+    #[cfg(test)] endpoint: Option<&str>,
+) -> Result<Summary> {
+    let registry = Registry::bundled();
+    let d = registry.get(plugin)?;
+    let source = super::bundled_source(plugin).context("missing plugin")?;
+    let mut results = Vec::<Value>::new();
+    loop {
+        let input = json!({"operation":operation,"args":args,"results":results});
+        let start = Instant::now();
+        let step = plugins::run(&source, input).await?;
+        if let Some(done) = step.get("done") {
+            let checked = (|| {
+                ensure!(
+                    step.as_object().is_some_and(|o| o.len() == 1)
+                        && (access == Access::Read || results.len() == 1),
+                    "unexpected workflow result"
+                );
+                Ok(Summary {
+                    data: done.get("data").context("missing result")?.clone(),
+                    link: done["link"].as_str().context("missing link")?.into(),
+                })
+            })();
+            return providers::rest::contract(&source, start, checked);
+        }
+        let request = providers::rest::contract(
+            &source,
+            start,
+            plan(d, source, operation, access, results.len(), step),
+        )?;
+        let success_field = d.operations[&request.operation].success_field.as_deref();
+        results.push(
+            send(
+                http,
+                key,
+                request,
+                success_field,
+                #[cfg(test)]
+                endpoint,
+            )
+            .await?,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_approved_steps_can_use_a_host_credential() -> Result<()> {
+        let d: Declaration = serde_json::from_value(json!({
+          "version":1,"plugin":"workflow_fixture","origins":["https://fixture.example"],
+          "credential":{"kind":"host_authorization","fields":[],"resource":{"area":"all"}},
+          "operations":{
+            "find":{"access":"read","method":"POST","origin":"https://fixture.example","route":"/graphql","body":true,"graphql":"query Find { items { id } }","steps":{"Add":[0]},"query":[],"max_bytes":1024,"timeout_ms":500},
+            "add":{"access":"write","method":"POST","origin":"https://fixture.example","route":"/graphql","body":true,"graphql":"mutation Add { add { ok } }","steps":{"Add":[0]},"success_field":"ok","query":[],"max_bytes":1024,"timeout_ms":500}
+          }
+        }))?;
+        d.check()?;
+        let source = Bundle {
+            id: "workflow_fixture",
+            source: "",
+        };
+        let call = |name: &str| json!({"call":{"operation":name,"params":{},"query":{},"body":{"id":"a"}}});
+        let run = |operation, access, index, step| plan(&d, source, operation, access, index, step);
+        assert!(run("Add", Access::Read, 0, call("find")).is_ok());
+        assert!(run("Add", Access::Read, 0, call("add")).is_err());
+        assert!(run("Add", Access::Write, 0, call("find")).is_err());
+        assert!(run("Follow", Access::Write, 0, call("add")).is_err());
+        assert!(run("Add", Access::Write, 1, call("add")).is_err());
+        let mut injected = call("find");
+        injected["call"]["url"] = json!("https://other.example");
+        assert!(run("Add", Access::Read, 0, injected).is_err());
+        let write = run("Add", Access::Write, 0, call("add"))?;
+        assert_eq!(
+            write.preview()["body"]["query"],
+            "mutation Add { add { ok } }"
+        );
+        Ok(())
+    }
+}

@@ -56,9 +56,20 @@ pub(crate) struct Operation {
     pub route: String,
     pub body: bool,
     pub graphql: Option<String>,
+    #[serde(default)]
+    pub steps: BTreeMap<String, Vec<usize>>,
+    pub success_field: Option<String>,
+    pub lookup: Option<Lookup>,
     pub query: Vec<String>,
     pub max_bytes: usize,
     pub timeout_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Lookup {
+    pub tool: String,
+    pub argument: String,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +103,10 @@ pub(crate) struct Exchange {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Credential {
+    HostAuthorization {
+        resource: serde_json::Value,
+        fields: Vec<Field>,
+    },
     ApiKey {
         fields: Vec<Field>,
         headers: Vec<Header>,
@@ -116,7 +131,8 @@ pub(crate) enum Credential {
 impl Credential {
     pub fn fields(&self) -> &[Field] {
         match self {
-            Self::ApiKey { fields, .. }
+            Self::HostAuthorization { fields, .. }
+            | Self::ApiKey { fields, .. }
             | Self::Oauth2 { fields, .. }
             | Self::PrivateKey { fields, .. } => fields,
         }
@@ -294,6 +310,30 @@ impl Declaration {
             op.check(&self.origins)?;
         }
         let fields = self.credential.fields();
+        if matches!(self.credential, Credential::HostAuthorization { .. }) {
+            ensure!(fields.is_empty(), "unexpected credential fields");
+            for op in self.operations.values() {
+                ensure!(
+                    op.graphql.is_some()
+                        && !op.steps.is_empty()
+                        && op.lookup.as_ref().is_none_or(|l| op.access == Access::Read
+                            && name(&l.argument)
+                            && name(&l.tool))
+                        && match op.access {
+                            Access::Read => op.success_field.is_none(),
+                            Access::Write =>
+                                op.success_field.as_deref().is_some_and(operation_name),
+                        }
+                        && op.steps.iter().all(|(name, positions)| operation_name(name)
+                            && !positions.is_empty()
+                            && positions
+                                .iter()
+                                .all(|n| *n < 5 && (*n == 0 || op.access == Access::Read))),
+                    "invalid GraphQL workflow"
+                );
+            }
+            return Ok(());
+        }
         ensure!(!fields.is_empty(), "no credential fields");
         for (i, f) in fields.iter().enumerate() {
             f.check()?;
@@ -304,6 +344,7 @@ impl Declaration {
         }
         let text_field = |n: &str| fields.iter().any(|f| f.name == n && f.kind != "file");
         match &self.credential {
+            Credential::HostAuthorization { .. } => unreachable!(),
             Credential::ApiKey { headers, .. } => {
                 ensure!((1..=4).contains(&headers.len()), "invalid headers");
                 for (i, h) in headers.iter().enumerate() {

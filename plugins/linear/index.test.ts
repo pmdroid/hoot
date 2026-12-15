@@ -35,7 +35,7 @@ test("connection probe and paginated directory reads", () => {
   const response = { organization: { id }, teams, projects };
   expect(run("access", {}, [response]).done.data).toBe(id);
   expect(() => run("access", {}, [{ ...response, projects: {} }])).toThrow();
-  expect(run("Projects", { after: "next" }).request.variables.after).toBe("next");
+  expect(run("Projects", { after: "next" }).call.body.after).toBe("next");
   expect(run("Projects", {}, [response]).done.data.projects[0].teams).toEqual(["ENG"]);
   expect(run("Teams", {}, [response]).done.data.next_cursor).toBe("more");
   expect(run("GetProject", { project: project.id }, [response]).done.data.name).toBe("Checkout");
@@ -55,10 +55,8 @@ test("only approved fields and canonical URLs appear in issue summaries", () => 
 
 test("a scoped search resolves exactly one project before executing", () => {
   const input = { project: "Checkout", query: "timeout" };
-  expect(run("Search", input).request.operation).toBe("project");
-  expect(run("Search", input, [{ projects }]).request.variables.filter.project.id.eq).toBe(
-    project.id,
-  );
+  expect(run("Search", input).call.operation).toBe("project");
+  expect(run("Search", input, [{ projects }]).call.body.filter.project.id.eq).toBe(project.id);
   const lookup = (row) => run("Search", input, [{ projects }, { issues: page([row]) }]);
   expect(lookup(issue).done.data.issues[0].identifier).toBe("ENG-42");
   expect(() => lookup({ ...issue, project: null })).toThrow();
@@ -82,7 +80,7 @@ test("creation uses verified destinations with or without a project", () => {
   const input = { project: project.name, title: "New issue", description: "Fix" };
   const target = run("Create", input, [{ projects }]).done.data;
   const write = (results) => run("Create", input, results, target);
-  expect(write([]).request.variables.input).toEqual({
+  expect(write([]).call.body.input).toEqual({
     title: "New issue",
     description: "Fix",
     teamId: team.id,
@@ -97,7 +95,7 @@ test("creation uses verified destinations with or without a project", () => {
   ).toThrow();
   const standalone = { team: team.key, title: "Another issue" };
   const teamOnly = run("Create", standalone, [{ teams: page([team]) }]).done.data;
-  expect(run("Create", standalone, [], teamOnly).request.variables.input).toEqual({
+  expect(run("Create", standalone, [], teamOnly).call.body.input).toEqual({
     title: standalone.title,
     teamId: team.id,
   });
@@ -113,8 +111,73 @@ test("write previews resolve server IDs and follow only exposes canonical PR lin
   const input = { identifier: issue.identifier, body: "Note", status: "done" };
   const preview = (operation) => run(operation, input, [{ issue: row }]).done.data;
   expect(preview("Follow").prs).toEqual([url]);
-  const write = (operation) => run(operation, input, [], preview(operation)).request;
-  expect(write("Status").variables).toEqual({ id, input: { stateId: team.id } });
-  expect(write("Comment").variables.input).toEqual({ issueId: id, body: "Note" });
+  const write = (operation) => run(operation, input, [], preview(operation)).call;
+  expect(write("Status").body).toEqual({ id, input: { stateId: team.id } });
+  expect(write("Comment").body.input).toEqual({ issueId: id, body: "Note" });
   expect(() => run("Follow", input, [], preview("Follow"))).toThrow();
+});
+
+test("missing projects and moves never become a valid unassigned receipt", () => {
+  const { project: omitted, ...missing } = issue;
+  const input = { identifier: issue.identifier, body: "Update" };
+  expect(() => run("issue", input, [{ issue: missing }])).toThrow();
+  expect(() => run("Comment", input, [{ issue: missing }])).toThrow();
+  const target = run("Comment", input, [{ issue }]).done.data;
+  const receipt = (row) =>
+    run("Comment", input, [{ commentCreate: { success: true, comment: { issue: row } } }], target);
+  expect(receipt(issue).done.data.identifier).toBe(input.identifier);
+  for (const row of [
+    missing,
+    { ...issue, project: null },
+    { ...issue, project: { ...omitted, id: team.id } },
+  ])
+    expect(() => receipt(row)).toThrow();
+  const unassigned = { ...target, project: null };
+  expect(() =>
+    run("Status", input, [{ issueUpdate: { success: true, issue: missing } }], {
+      ...unassigned,
+      state_id: team.id,
+    }),
+  ).toThrow();
+  expect(() =>
+    run("Create", { team: "ENG", title: "test", project: omitted.id }, [], {
+      team: "ENG",
+      team_id: team.id,
+      project: null,
+    }),
+  ).toThrow();
+  expect(() =>
+    run("GetProject", { project: omitted.id }, [
+      { projects: page([{ ...omitted, id: team.id, name: omitted.id }]) },
+    ]),
+  ).toThrow();
+});
+
+test("saved watches pin issue and project and stop only on terminal states", () => {
+  const action = { Follow: { identifier: issue.identifier } };
+  const previous = {
+    identifier: issue.identifier,
+    issue_id: id,
+    project: project.id,
+    type: "started",
+    state: "Active",
+    prs: [],
+  };
+  const link = "https://github.com/team/repo/pull/42";
+  const update = (patch) =>
+    plugin.run({
+      operation: "presentation",
+      args: { action, previous, current: { ...previous, prs: [link], ...patch } },
+      results: [],
+    }).done.data;
+  expect(update({}).text).toContain(link);
+  expect(update({}).stop).toBe(false);
+  for (const type of ["completed", "canceled"]) expect(update({ type }).stop).toBe(true);
+  for (const patch of [
+    { issue_id: team.id },
+    { project: null },
+    { project: team.id },
+    { prs: [link + "?private"] },
+  ])
+    expect(() => update(patch)).toThrow();
 });

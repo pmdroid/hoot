@@ -309,9 +309,10 @@ impl Providers for FakeProviders {
                 link: String::new(),
             });
         }
-        if matches!(a, crate::tools::Action::Follow(_)) && self.completed.load(Ordering::Relaxed) {
+        if let Action::Follow(f) = a {
+            let done = self.completed.load(Ordering::Relaxed);
             return Ok(crate::providers::apps::Summary {
-                data: json!({"type":"completed","state":"Done","prs":["https://github.com/team/repo/pull/2"]}),
+                data: json!({"issue_id":"11111111-2222-4333-8444-555555555555","identifier":f.identifier,"project":null,"type":if done{"completed"}else{"started"},"state":if done{"Done"}else{"Active"},"prs":["https://github.com/team/repo/pull/2"]}),
                 link: String::new(),
             });
         }

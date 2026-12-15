@@ -154,10 +154,20 @@ export const http = {
     base: string,
     path: string,
     query: string,
-    options: Omit<OperationOptions, "query"> = {},
+    options: Omit<OperationOptions, "query"> & {
+      /** Planner operations and zero-based request positions allowed to use this document. */
+      steps?: Record<string, number[]>;
+      /** Boolean receipt field on the named mutation result. */
+      successField?: string;
+      /** Standalone read through an existing connection. */
+      lookup?: { tool: string; argument: string };
+    } = {},
   ) => ({
     ...rest("POST", document(query), base, path, { ...options, query: [] }),
     graphql: query.trim(),
+    ...(options.lookup ? { lookup: options.lookup } : {}),
+    ...(options.steps ? { steps: options.steps } : {}),
+    ...(options.successField ? { success_field: options.successField } : {}),
   }),
 };
 
@@ -221,6 +231,12 @@ const SCOPE = /^[\x21-\x7e]+$/;
 
 /** Credential kinds the host knows how to broker. */
 export const credential = {
+  /** Existing connection loader supplies the complete Authorization header. */
+  hostAuthorization: (resource: Record<string, string>) => ({
+    kind: "host_authorization" as const,
+    fields: [],
+    resource,
+  }),
   /** One or more static secrets placed into request headers. */
   apiKey(options: { fields: CredentialField[]; headers: HeaderPlacement[] }) {
     const fields = options.fields.map(field);

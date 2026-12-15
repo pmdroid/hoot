@@ -11,7 +11,7 @@ pub(crate) mod datadog;
 pub(crate) mod github;
 pub(crate) mod linear;
 pub(crate) mod openrouter;
-mod rest;
+pub(crate) mod rest;
 pub(crate) mod retry;
 pub(crate) mod sentry;
 pub use sentry::sentry_url;
@@ -195,13 +195,14 @@ async fn receive(
     limit: usize,
     deadline: Duration,
 ) -> Result<Value> {
-    Ok(receive_page(pending, limit, deadline).await?.0)
+    Ok(receive_page(pending, limit, deadline, false).await?.0)
 }
 
-async fn receive_page(
+pub(crate) async fn receive_page(
     pending: impl Future<Output = reqwest::Result<Response>>,
     limit: usize,
     deadline: Duration,
+    graphql: bool,
 ) -> Result<(Value, Option<reqwest::header::HeaderValue>)> {
     tokio::time::timeout(deadline, async {
         let response = pending.await.map_err(|e| {
@@ -214,13 +215,13 @@ async fn receive_page(
             }
         })?;
         let link = response.headers().get(reqwest::header::LINK).cloned();
-        Ok((read_json(response, limit).await?, link))
+        Ok((read_json(response, limit, graphql).await?, link))
     })
     .await
     .map_err(|_| retry::temporary().context(Fault::new(Class::Timeout, "provider timeout")))?
 }
 
-async fn read_json(mut response: Response, limit: usize) -> Result<Value> {
+async fn read_json(mut response: Response, limit: usize, graphql: bool) -> Result<Value> {
     let status = response.status();
     let code = status.as_u16();
     let delay = retry::after(&response);
@@ -233,9 +234,9 @@ async fn read_json(mut response: Response, limit: usize) -> Result<Value> {
         return Err(anyhow::Error::from(retry::Temporary(delay))
             .context(Fault::new(class, "temporary provider failure").status(code)));
     }
-    // Linear also reports rate limits as a GraphQL error with HTTP 400.
-    let linear_400 = code == 400 && response.url().host_str() == Some("api.linear.app");
-    if !status.is_success() && !linear_400 {
+    // Some GraphQL endpoints report rate limits as a GraphQL error with HTTP 400.
+    let graphql_400 = code == 400 && graphql;
+    if !status.is_success() && !graphql_400 {
         let class = if matches!(code, 401 | 403) {
             Class::Unauthorized
         } else {
@@ -267,17 +268,15 @@ async fn read_json(mut response: Response, limit: usize) -> Result<Value> {
                 .into()
         }
     })?;
-    if retry::graphql_error(&data) && response.url().host_str() == Some("api.linear.app") {
+    if retry::graphql_error(&data) && graphql {
         return Err(anyhow::Error::from(retry::Temporary(delay)).context(
             Fault::new(retry::graphql_class(&data), "temporary provider failure").status(code),
         ));
     }
-    if linear_400 {
-        return Err(
-            Fault::new(Class::GraphqlErrors, "provider rejected request")
-                .status(code)
-                .into(),
-        );
+    if graphql_400 {
+        return Err(Fault::new(Class::Rejected, "provider rejected request")
+            .status(code)
+            .into());
     }
     Ok(data)
 }
@@ -304,7 +303,7 @@ mod tests {
                 .status(status)
                 .body("secret vendor text")
                 .unwrap();
-            let error = read_json(response.into(), 10).await.unwrap_err();
+            let error = read_json(response.into(), 10, false).await.unwrap_err();
             assert!(!error.to_string().contains("secret"));
         }
     }

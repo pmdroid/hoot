@@ -299,3 +299,49 @@ async fn natural_language_workflows_dispatch_through_the_live_scope_check() {
         );
     }
 }
+
+#[test]
+fn workflows_reject_unreviewed_scopes_and_keep_saved_proposals() {
+    let catalog = bundled();
+    for resource in [
+        json!({}),
+        json!({"scope":"project"}),
+        json!({"scope":"workspace","project":"other"}),
+    ] {
+        let mut w = workspace();
+        for grant in &mut w.grants.0 {
+            if grant.plugin == "linear" {
+                grant.resource = resource.clone();
+            }
+        }
+        assert!(linear(&catalog.offer(&w)).is_empty());
+    }
+    for (name, old) in [
+        (
+            "linear_add_comment",
+            json!({"Comment":{"identifier":"ENG-42","body":"Please review"}}),
+        ),
+        (
+            "linear_update_status",
+            json!({"Status":{"identifier":"ENG-42","status":"Done"}}),
+        ),
+        (
+            "linear_follow_issue",
+            json!({"Follow":{"identifier":"ENG-42"}}),
+        ),
+        (
+            "linear_create_issue",
+            json!({"Create":{"team":"ENG","project":null,"description":null,"title":"Fix"}}),
+        ),
+    ] {
+        let action: Action = serde_json::from_value(old.clone()).unwrap();
+        assert!(action.preview() && action.valid());
+        let mut args = old.as_object().unwrap().values().next().unwrap().clone();
+        args.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        let offer = catalog.offer(&workspace());
+        let Some(Call::Action(new)) = offer.get(name).unwrap().accept(&args.to_string()) else {
+            panic!("missing workflow")
+        };
+        assert_eq!(serde_json::to_value(new).unwrap(), old);
+    }
+}
