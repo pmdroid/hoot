@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod learning;
+pub(crate) use learning::safe_preference;
 mod summary;
 #[cfg(test)]
 pub(crate) use learning::learn_one;
@@ -108,9 +109,19 @@ pub(crate) async fn plugin(
     call: &crate::tools::Invocation,
     commit: Option<(&serde_json::Value, uuid::Uuid)>,
 ) -> Result<crate::providers::apps::Summary, Failure> {
+    observed_plugin(app, job, call, commit, None).await
+}
+
+pub(crate) async fn observed_plugin(
+    app: &App,
+    job: &Job,
+    call: &crate::tools::Invocation,
+    commit: Option<(&serde_json::Value, uuid::Uuid)>,
+    reads: Option<&crate::broker::mcp::reads::Reads>,
+) -> Result<crate::providers::apps::Summary, Failure> {
     let live = plugin_scope(app, job, call).await?;
     if app.tools.registry.get(&call.plugin).is_ok() {
-        Box::pin(http::run(app, job, &live, call, commit)).await
+        Box::pin(http::run(app, job, &live, call, commit, reads)).await
     } else {
         app.tools
             .execute(call, &live, commit.map(|(target, _)| target))
@@ -191,7 +202,7 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
     crate::recall::recheck(app, job).await
 }
 
-fn response(
+pub(crate) fn response(
     registry: &crate::broker::Registry,
     text: &str,
     links: &std::collections::BTreeMap<String, String>,
@@ -395,7 +406,7 @@ async fn investigate_with_context(
                 return Ok(explain(job, Gap::Context, Some(question)));
             }
             if let Some((action, target)) = notes.draft {
-                return crate::actions::stage(app, job, action, target)
+                return crate::actions::stage_run(app, job, action, target, notes.checkpoint)
                     .await
                     .map(Read::notice);
             }
@@ -418,6 +429,16 @@ async fn investigate_with_context(
             ) else {
                 return Ok(explain(job, Gap::Incomplete, None));
             };
+            if job.watch_parent.is_none()
+                && let Some(pref) = crate::settings::preferences::fallback(&job.text)
+            {
+                return crate::settings::preferences::stage(app, job, &pref)
+                    .await
+                    .map(Read::notice);
+            }
+            if crate::settings::preferences::promise(&text) {
+                text="I didn’t save a preference. This applies only to this thread. Ask me to save a supported default and confirm it privately.".into();
+            }
             if notes.setup {
                 text.push_str(&format!(
                     " Open <{}> to manage connections.",
@@ -480,14 +501,24 @@ impl Read {
 
 // Keep the status inside the read lease. A detached update could arrive
 // after delivery or clear another participant's next turn.
+async fn after_action(app: &App, job: &Job) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT coalesce((SELECT p.actor=r.actor AND p.grants=r.grants AND p.stage='sent' AND (p.proposal IS NOT NULL OR p.edit_of IS NOT NULL OR EXISTS(SELECT FROM channel_action_runs a WHERE a.run_id=p.id)) AND p.expires_at>now()
+    FROM queue_runs r JOIN queue_runs p USING(team_id,generation,channel,root,scope_revision)
+    JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
+    WHERE r.id=$1 AND p.cutoff<r.cutoff AND p.cutoff>t.forgotten_through
+    ORDER BY p.cutoff DESC LIMIT 1),false)").bind(job.id).fetch_one(&app.db).await?)
+}
+
 async fn read_turn(app: &App, job: &Job) -> Result<Read> {
-    let mut limits = app.config.limits.resolve(&job.text);
+    let mut limits = app.config.limits.resolve("quick");
     let remaining = (job.deadline - chrono::Utc::now())
         .to_std()
         .unwrap_or_default();
     let deadline = tokio::time::Instant::now()
-        + limits
-            .duration
+        + app
+            .config
+            .limits
+            .longest()
             .min(remaining.saturating_sub(Duration::from_secs(2)));
     tokio::time::timeout_at(deadline, read_with_limits(app, job, deadline, &mut limits)).await?
 }
@@ -524,12 +555,17 @@ async fn read_with_limits(
         let (_, result) = tokio::join!(acknowledge, decide);
         return result;
     }
+    let started = tokio::time::Instant::now();
     let initial = tokio::time::timeout_at(deadline, initial(app, job)).await??;
     if !job.mention
         && job.watch_parent.is_none()
         && !crate::actions::stop_reading(&job.text)
         && let Some(workspace) =
             Some(queue::live_workspace(app, job).await?).filter(|w| w.reply_mode == "smart")
+        && !(follow_up(job)
+            && initial.active()
+            && crate::settings::preferences::requested(&job.text))
+        && !after_action(app, job).await?
     {
         let started = std::time::Instant::now();
         let decision = timeout(
@@ -620,10 +656,18 @@ async fn read_with_limits(
     if job.watch_parent.is_none() {
         progress("is working…");
     }
-    let (_, answer) = tokio::join!(
-        acknowledge,
-        investigate_with_context(app, job, deadline, &initial, *limits)
-    );
+    let investigate = async {
+        if job.watch_parent.is_none() && !job.ts.starts_with("button:") {
+            crate::providers::openrouter::effort(app, job, limits).await?;
+        }
+        let end = deadline.min(started + limits.duration);
+        tokio::time::timeout_at(
+            end,
+            investigate_with_context(app, job, end, &initial, *limits),
+        )
+        .await?
+    };
+    let (_, answer) = tokio::join!(acknowledge, investigate);
     answer
 }
 
@@ -851,6 +895,8 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
             if let Some(visual) = crate::visuals::stored(app, job).await? {
                 return crate::visuals::deliver(app, job, visual, started).await;
             }
+            let private = crate::settings::preferences::preview(app, job)?;
+            let answer = private.as_deref().unwrap_or(answer);
             let delivery = queue::dispatch(app, job, app.slack.post(job, answer)).await?;
             settle(app, job, delivery, started).await
         }

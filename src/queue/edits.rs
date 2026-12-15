@@ -34,10 +34,11 @@ pub(crate) async fn update(app: &App, job: &Job) -> Result<EditDelivery> {
         edit_outcome: Option<Json<Outcome>>,
         private: bool,
         hook: Option<String>,
+        continuation_reply: Option<Vec<u8>>,
         edit_of: Uuid,
     }
     let target: Option<Target> = sqlx::query_as(
-        "SELECT r.edit_ts,r.edit_outcome,r.edit_of,coalesce(p.proposal->>'ephemeral','false')='true' AS private,
+        "SELECT r.edit_ts,r.edit_outcome,r.continuation_reply,r.edit_of,coalesce(p.proposal->>'ephemeral','false')='true' AS private,
          p.proposal->>'response_hook' AS hook FROM queue_runs r
          JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
          JOIN queue_runs p ON p.id=r.edit_of AND p.reply_ts=r.edit_ts
@@ -58,6 +59,7 @@ pub(crate) async fn update(app: &App, job: &Job) -> Result<EditDelivery> {
         edit_outcome: outcome,
         private,
         hook,
+        continuation_reply,
         edit_of,
     }) = target
     else {
@@ -84,6 +86,19 @@ pub(crate) async fn update(app: &App, job: &Job) -> Result<EditDelivery> {
             })
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .map(zeroize::Zeroizing::new);
+        if authorized
+            && let Some(sealed) = continuation_reply
+            && let Ok(raw) = crate::visuals::open(
+                &app.config,
+                &app.config.key_id,
+                job.id,
+                "approved_reply",
+                &sealed,
+            )
+            && let Ok(text) = String::from_utf8(raw)
+        {
+            crate::slack::append_result(&mut body, &text, job);
+        }
         body["user"] = serde_json::json!(job.actor);
         body["thread_ts"] = serde_json::json!(job.root);
         app.slack

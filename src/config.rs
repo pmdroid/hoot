@@ -82,6 +82,8 @@ impl Threads {
 }
 
 pub struct Config {
+    pub(crate) preference_days: i32,
+    pub(crate) mcp_reads: crate::broker::mcp::reads::Policy,
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
     pub threads: Threads,
     pub limits: crate::limits::Policy,
@@ -168,6 +170,15 @@ impl Config {
                 )),
             },
             github_app: GithubApp::from_env()?,
+            preference_days: env::var("HOOT_PREFERENCE_DAYS")
+                .unwrap_or_else(|_| "0".into())
+                .parse::<i32>()
+                .ok()
+                .filter(|d| (0..=36500).contains(d))
+                .context("invalid HOOT_PREFERENCE_DAYS")?,
+            mcp_reads: crate::broker::mcp::reads::policy(
+                &env::var("HOOT_MCP_READS").unwrap_or_else(|_| "{}".into()),
+            )?,
             mcp_status: crate::worker::resume::Status::from_env()?,
             github_client: match (
                 env::var_os("GITHUB_CLIENT_ID"),

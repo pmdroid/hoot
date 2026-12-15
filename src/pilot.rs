@@ -432,14 +432,29 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn failed_native_read_never_reaches_a_result_prompt(db: PgPool) -> Result<()> {
+async fn failed_plugin_read_returns_only_a_fixed_gap_to_the_model(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.providers.fail_issues.store(true, Ordering::Relaxed);
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("sentry_list_issues", json!({"minutes":30}))]),
+        smart_reply("I couldn't verify the results. Read access was denied."),
+    ]);
     assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    let prompts = p.providers.prompts.lock().unwrap();
+    let last = prompts.last().unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(last["role"], "tool");
+    let data: Value = serde_json::from_str(last["content"].as_str().unwrap())?;
+    assert_eq!(
+        data,
+        json!({"provider":"plugin","operation_failed":true,"reason":"denied","scope":"The connection lacks permission for this read."})
+    );
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     assert!(posts[0].3.contains("couldn't verify the results"));
@@ -1024,7 +1039,7 @@ async fn a_failed_logs_read_preserves_the_monitor_finding_and_relevant_gap(
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 5);
     let final_input = prompts[4]["messages"].to_string();
-    assert!(final_input.contains("Checkout") && final_input.contains("provider_failed"));
+    assert!(final_input.contains("Checkout") && final_input.contains("denied"));
     assert!(!final_input.contains("synthetic read failure"));
     Ok(())
 }

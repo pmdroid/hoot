@@ -18,7 +18,7 @@
   "src/tools.rs": 2,
   "src/types.rs": 13,
   "src/web.rs": 2,
-  "ui/src/Activation.tsx": 41,
+  "ui/src/Activation.tsx": 38,
   "ui/src/AppSetup.tsx": 1,
   "ui/src/Dashboard.tsx": 12,
   "ui/src/ModelPicker.tsx": 1,

@@ -3,6 +3,7 @@
 mod extract;
 mod facts;
 mod privacy;
+pub(crate) use privacy::safe_preference;
 mod thread;
 use super::NoteMaintenance;
 use crate::{

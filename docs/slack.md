@@ -174,3 +174,19 @@ Eligible channel members can ask “What did we decide?”, “Summarize the pro
 Active projects accept eligible replies after 30 minutes. Mention Hoot if Slack does not deliver untagged replies through `message.channels`. Smart still chooses when to answer. Other threads keep the channel setting, which defaults to Mentions. “Pause the project” returns to channel rules. Mention Hoot to resume the project. “Quiet” mutes unmentioned replies separately, until you mention Hoot and say “resume”.
 
 “End the project” stops project participation and keeps the record until expiry. “Forget the project” deletes Hoot’s project and thread history, including pending work. Slack keeps its messages. The Projects dashboard also offers End and Forget. Notes remain separate and read-only.
+
+## Channel write approvals
+
+Each requester approves or cancels a plugin change privately within ten minutes. A dashboard admin who requested the action can also choose **Always allow in this channel**. This saves a channel rule for the previewed tool, including the remote and nested tool names for MCP where present. The rule covers other arguments and every participant in the channel.
+
+In an active channel's settings, open **Review write approvals**. Select individual tools or **Allow all current write tools without approval**, then save. Selecting a whole MCP dispatcher covers every remote operation it can reach. This includes requests Hoot engages with in Smart mode. Review the channel membership and grants first. Clear selections and save to restore prompts for future requests. A narrower rule has no effect while its parent dispatcher is selected.
+
+Exceptions apply only to existing plugin write grants. Channel access changes and installed plugin revision changes require a fresh review. Hoot still checks authorization, ownership of each private approval and the action target. Watches and Hoot's own administrative controls retain their separate checks.
+
+Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The follow-up stays private. If the checkpoint exceeds 2 MiB, the model changes, or the remaining budget runs out, the action receipt can still appear without a model follow-up.
+
+## Personal preferences
+
+Ask “When I ask for email, always use Gmail” and select **Save** on the private preview. Only your future requests use that default across the workspace. A specific request takes priority and every channel's grants still apply. Hoot can use an available Gmail tool through MCP. Saving a preference does not connect an account.
+
+Supported defaults cover email, calendar, issue tracker, answer length and language. Only a predefined choice is stored for each topic. Hoot cannot save arbitrary instructions, credentials, destinations or auto-approval rules. To inspect or remove a choice, ask “What do you remember about me?” or “Forget my email preference”, or open **Memory → Preferences**. Admins see their own choices and an aggregate count. Removing a default does not delete messages already posted in Slack.

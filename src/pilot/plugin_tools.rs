@@ -246,7 +246,16 @@ async fn discovery_and_forty_nine_reads_and_a_refused_extra_call_produce_one_sla
     let p = Pilot::new(db).await?;
     {
         let mut choices = p.providers.choices.lock().unwrap();
-        for n in 1..=49 {
+        *p.providers.effort.lock().unwrap() = Some("DEEP".into());
+        // Classification now uses one request. Batch two reads so all
+        // 49 still fit alongside discovery and the reserved answer.
+        let mut first = batch(&[
+            ("sentry_list_issues", json!({"minutes":1})),
+            ("sentry_list_issues", json!({"minutes":2})),
+        ]);
+        first["message"]["tool_calls"][1]["id"] = json!("lookup-2");
+        choices.push_back(first);
+        for n in 3..=49 {
             let mut read = batch(&[("sentry_list_issues", json!({"minutes":n}))]);
             read["message"]["tool_calls"][0]["id"] = json!(format!("lookup-{n}"));
             choices.push_back(read);
@@ -257,9 +266,9 @@ async fn discovery_and_forty_nine_reads_and_a_refused_extra_call_produce_one_sla
     assert_eq!(p.providers.reads.lock().unwrap().len(), 49);
     assert!(p.providers.calls.lock().unwrap().is_empty());
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 51);
-    assert!(offered(&prompts[50]).is_empty());
-    assert!(prompts[50].to_string().contains("Timeout"));
+    assert_eq!(prompts.len(), 50);
+    assert!(offered(&prompts[49]).is_empty());
+    assert!(prompts[49].to_string().contains("Timeout"));
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     let answer = &posts[0].3;
@@ -294,8 +303,8 @@ async fn repeated_draft_is_previewed_once_and_never_committed(db: PgPool) -> Res
     assert_eq!(posts.len(), 1);
     assert!(posts[0].3.contains("Please review"));
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 4);
-    assert!(offered(&prompts[3]).is_empty());
-    assert!(!prompts[3].to_string().contains("Please review"));
+    // Discovery and the draft. No synthesis or duplicate before approval.
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts[1].to_string().contains("Please review"));
     Ok(())
 }

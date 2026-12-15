@@ -271,3 +271,26 @@ test("projects require confirmation and clear stale content on lost membership",
   expect(changes).toEqual([{ version: "revision", change: "forget" }]);
   await expect(page.getByText(/Run canary/)).toHaveCount(0);
 });
+
+test("members inspect and remove only their own preferences", async ({ page, api }) => {
+  api.role = "denied";
+  await page.route("**/api/preferences", async (route) => {
+    const req = route.request();
+    expect(req.method()).toBe("POST");
+    expect(req.headers()["x-csrf-token"]).toBe("test");
+    const body = req.postDataJSON();
+    if (body.remove) expect(body).toEqual({ remove: "first" });
+    await route.fulfill({
+      json: {
+        preferences: body.remove ? [] : [{ id: "first", text: "email → Gmail" }],
+        workspace_count: null,
+      },
+    });
+  });
+  await page.goto("/?memory");
+  await page.getByRole("button", { name: "View my preferences" }).click();
+  await expect(page.getByText("email → Gmail")).toBeVisible();
+  await expect(page.getByText(/Active preferences across/)).toHaveCount(0);
+  await page.getByRole("button", { name: "Forget", exact: true }).click();
+  await expect(page.getByText("You have no saved preferences.")).toBeVisible();
+});

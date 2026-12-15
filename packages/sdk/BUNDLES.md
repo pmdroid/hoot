@@ -177,7 +177,7 @@ registration: {
 * Use `publicClient: true` in both `auth.oauth2` and `credential.oauth2`. Only the client ID is collected. Confidential clients still use their secret. OAuth over MCP requires PKCE.
 * Declare `routeFields: ["gateway"]` in `defineAccess`. Each bound field must be a required, unconditional, single-line, public text setting. The host accepts 1–128 ASCII letters, digits, underscores or hyphens. Every operation must bind exactly those whole path segments. Leave planner `params` empty. For a fixed endpoint remove the setting and `routeFields`, and use a literal HTTPS origin and path.
 * The optional OAuth `resource` equals the API origin plus the route template for every operation. The broker expands it from approved settings for authorization, exchange and refresh. Use a separate plugin for a different resource.
-* For each additional remote tool, review its behavior and map a fixed remote name to an explicit Hoot operation with a schema, capabilities, a projection, a skill and response fixtures. An unbound read can only send `tools/list`. For a reviewed read, declare `http.mcp("read", api, route, { mcpTool: "lookup_ticket" })`. The broker checks the name before sending. The planner can return `mcp.callTool("lookup_ticket", { id: args.id })`. Validate and project only the fields needed from `mcp.result(reply)`. For a generic dispatcher such as `arcade_call_tool`, use `http.mcp("write", api, route)` and a write tool. Every dynamic call requires confirmation, even if the server advertises it as a read. Set `mcpTool` on writes to narrow the allowed name.
+* For each additional remote tool, review its behavior and map a fixed remote name to an explicit Hoot operation with a schema, capabilities, a projection, a skill and response fixtures. An unbound read can only send `tools/list`. For a reviewed read, declare `http.mcp("read", api, route, { mcpTool: "lookup_ticket" })`. The broker checks the name before sending. The planner can return `mcp.callTool("lookup_ticket", { id: args.id })`. Validate and project only the fields needed from `mcp.result(reply)`. For a generic dispatcher such as `arcade_call_tool`, use `http.mcp("write", api, route)` and a write tool. Dynamic calls require confirmation by default. Operators can enable [trusted MCP reads](#trusted-mcp-reads) and admins can review channel exceptions. Set `mcpTool` on writes to narrow the allowed name.
 * If the provider genuinely uses the same scopes for reads and writes, a declaration containing a write can opt in with `allowWriteWithoutScope: true` on `credential.oauth2`. Leave `writeScopes` empty. Explicit write consent, a write grant and confirmation are still required. In Apps, select **Authorize writes with OAuth** for the installed plugin and finish consent. Reauthorizing can change accounts, so you must reapprove this connection in each channel.
 * Enter the Slack channel ID and select **Read and write** to allow members to propose actions. Slack asks the requester to confirm each write. **Read only** is the default and removes any existing write grant. **Disabled** revokes both grants for that plugin in the selected channel. Other plugins and channels retain their grants.
 
@@ -204,3 +204,15 @@ still pinned for review. Hoot checks the issuer's RFC 8414 document against
 both exact strings. A changed path requires a new review even on the same origin.
 Hoot owns the callback and S256 challenge. The manual client ID field remains
 available. Building, inspecting and installing bundles never register a client.
+
+## Trusted MCP reads
+
+The operator can opt in an existing generic dispatcher without rebuilding its plugin. Set this JSON environment variable on each worker and restart Hoot.
+
+```sh
+HOOT_MCP_READS='{"arcade":{"endpoint":"https://api.arcade.dev/mcp/arcade","selectors":{"Arcade_UseTool":"Arcade_SelectTools"}}}'
+```
+
+Only trust gateways that accurately label side effects. A false read annotation could authorize a write. Hoot requires the channel write grant, the exact plugin and endpoint, and a broker-observed `tools/list` response with `annotations.readOnlyHint: true` in this run. Use the remote name in `args.name`. Hoot checks the outgoing request again. Text in a prompt or tool description cannot authorize a read.
+
+The optional `selectors` map binds a nested dispatcher to its read-only recommendation tool. The latter must return `result.structuredContent` with a string `query_id` and a `tools` array. An item needs `name` or `tool_name` and explicit `read_only: true` or `annotations.readOnlyHint: true`. The call must match both the inner tool and query ID in `arguments`. Without this evidence normal approval rules apply, even to a name like `Gmail.ListEmails`.

@@ -970,13 +970,13 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             }
             if r["method"]=="tools/call" {
                 assert_eq!(headers["mcp-name"],r["params"]["name"].as_str().unwrap());
-                assert_eq!(r["params"]["name"],"create");
+                assert!(matches!(r["params"]["name"].as_str(),Some("create"|"lookup"|"search")));
                 return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}}));
             }
             assert_eq!(r["method"],"tools/list");
             assert!(!headers.contains_key("mcp-name"));
             assert_eq!(r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"2026-07-28");
-            axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup"}]}}))
+            axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup","annotations":{"readOnlyHint":true}},{"name":"search","annotations":{"readOnlyHint":true}}]}}))
         }}));
     let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     p.app.http = crate::broker::tests::client();
@@ -1262,6 +1262,44 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .await?
         );
     }
+    worker.config = Arc::new(Config {
+        mcp_reads: crate::broker::mcp::reads::policy(
+            r#"{"example":{"endpoint":"https://api.example.example/mcp/support"}}"#,
+        )?,
+        ..fixtures::config()
+    });
+    let mut event = question(50, "U1", "Check two remote lookups");
+    event.mention = true;
+    assert!(queue::admit(&worker, &event).await?);
+    let job = queue::claim(&worker).await?.unwrap();
+    let mut second = batch(&[("example_call", json!({"name":"search"}))]);
+    second["message"]["tool_calls"][0]["id"] = json!("second");
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("example_list", json!({}))]),
+        batch(&[("example_call", json!({"name":"lookup"}))]),
+        second,
+        smart_reply("Both reads completed."),
+    ]);
+    worker::process(&worker, &job).await?;
+    let send = queue::claim(&worker).await?.unwrap();
+    assert!(send.proposal.is_none());
+    assert!(
+        send.answer
+            .as_deref()
+            .unwrap()
+            .contains("Both reads completed")
+    );
+    let prompt = p.providers.prompts.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        prompt["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool" && m.to_string().contains("executed"))
+            .count(),
+        2
+    );
+    worker::process(&worker, &send).await?;
     for mode in ["read", "disabled", "read"] {
         change["revision"] = json!(workspace(&p.app).await?.revision);
         change["plugin"]["access"] = json!(mode);

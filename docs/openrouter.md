@@ -47,7 +47,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 ## Investigation limits
 
-Hoot chooses an effort level once per worker attempt. A simple question can finish after one request. Asking to investigate, compare two services or explain a root cause selects investigation. Asking for a deep dive or naming at least three services selects deep dive. These ceilings cover the whole attempt, including any Smart decision, retry, correction and final answer.
+For tool-enabled questions Hoot asks the selected model to choose Quick, Investigation or Deep dive. This tools-disabled classification has a five-second timeout and falls back to Quick. Smart mode decides whether to engage first. Classification, Smart decisions, retries, corrections and synthesis share the request allowance. Approving a plugin action resumes with the remaining budget. Waiting for a person does not consume active model time.
 
 | Effort | Calls | Seconds | Model requests | Serialized request |
 | --- | ---: | ---: | ---: | ---: |
@@ -55,7 +55,16 @@ Hoot chooses an effort level once per worker attempt. A simple question can fini
 | Investigation | 25 | 180 | 26 | 256 KiB |
 | Deep dive | 50 | 480 | 51 | 512 KiB |
 
-Set optional decimal integer environment variables before starting Hoot. Each ceiling can reduce the profile limits. Invalid settings prevent startup.
+Override any profile at startup with four comma-separated integers in order of tool calls (1–50), seconds (20–480), request bytes (8192–524288) and final answer tokens (1800–16000). For example, to allow longer answers and more exploration on short questions, use these settings.
+
+```sh
+HOOT_EFFORT_QUICK=25,180,262144,8000
+HOOT_EFFORT_INVESTIGATION=50,480,524288,8000
+HOOT_EFFORT_DEEP=50,480,524288,8000
+HOOT_REQUEST_MICRO_USD=1500000
+```
+
+Global limits below still apply. The run cost limit must cover at least two request reservations. Invalid settings prevent startup.
 
 | Variable | Default | Allowed |
 | --- | ---: | --- |
@@ -66,15 +75,16 @@ Set optional decimal integer environment variables before starting Hoot. Each ce
 | `HOOT_MAX_REQUEST_BYTES` | 524288 | 8192–524288 |
 | `HOOT_CONTEXT_TOKENS` | 1048576 | 4096–1048576 |
 | `HOOT_RUN_TOKENS` | 1000000 | 8192–10000000 |
+| `HOOT_REQUEST_MICRO_USD` | 720000 | 720000–3600000 |
 | `HOOT_RUN_MICRO_USD` | 5040000 | 1440000–36720000 |
 
 A batch costs one request and one slot per proposed call, including skipped corrections. Reads and local operations such as skill loads, memory lookups, connection inspection and drafts have separate counters. Skill loads also retain their own six-load ceiling. An over-limit batch runs nothing. Repeated reads reuse existing evidence. Provider retries stay within the same logical read. Hoot runs tools serially and reserves one request and 13 seconds for a tools-disabled answer before lease expiry. Shorter queue lifetimes win.
 
 Hoot checks the selected account model's context length when available and caches the context and completion limits for five minutes. Set the context override to the smallest supported window if the catalog omits it. Hoot allows one serialized byte per context token after reserving 256 tokens for framing and 1,800 for output. It verifies reported input separately against a 65,536-token ceiling. Small models may only fit synthesis or a local partial answer. Older results and history may be shortened with a truncation marker. The HTTP response cap is 512 KiB. Slack answer text stays within 64 KiB before and after reference expansion.
 
-Tool turns and quick answers allow up to 1,800 output tokens. A deep dive can use up to 5,000 on a tools-disabled request when at least 13 seconds remain. Hoot first fits the evidence, then uses spare context, token and cost allowance for output, subject to the model’s advertised completion limit. A length stop discards the incomplete generation. Hoot uses the reserved synthesis when available or reports a partial result.
+Tool turns allow up to 1,800 output tokens. A tools-disabled answer uses the profile ceiling (defaults of 1,800 for Quick and Investigation, 5,000 for Deep dive) when at least 13 seconds remain. Hoot first fits the evidence, then uses spare context, token and cost allowance for output, subject to the model’s advertised completion limit. A length stop discards the incomplete generation. Hoot uses the reserved synthesis when available or reports a partial result.
 
-Each dispatch reserves USD 0.72 and up to 67,336 tokens. Configure enough tokens for two reservations, each the smallest of the context ceiling, 67,336 and the byte ceiling plus 2,056. Only validated usage releases unused reservations. Absent costs use the maximum token prices. Missing token counts, timeouts and failed requests retain the full reservation. Provider tokenization and billing can differ from estimates. A provider can report excess usage after dispatch. Hoot rejects that completion and charges the excess locally. Set a dedicated OpenRouter key limit for aggregate spend across workers, reclaimed attempts, probes and replicas. Local counters restart on a new worker attempt.
+Each dispatch reserves the configured per-request cost (USD 0.72 by default). Configure enough tokens for two reservations, each the smallest of the context ceiling, 67,336 and the byte ceiling plus 2,056. Only validated usage releases unused reservations. Absent costs use the maximum token prices. Missing token counts, timeouts and failed requests retain the full reservation. Provider tokenization and billing can differ from estimates. A provider can report excess usage after dispatch. Hoot rejects that completion and charges the excess locally. Set a dedicated OpenRouter key limit for aggregate spend across workers, reclaimed attempts, probes and replicas. Local counters restart on a new worker attempt.
 
 Check `model.synthesis` for the reason and remaining requests and calls. Compare `model.call` and `agent.run` to distinguish a skipped batch from an upstream failure. Reaching a local limit alone requires no model setup change.
 

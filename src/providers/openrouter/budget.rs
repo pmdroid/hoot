@@ -58,7 +58,7 @@ pub(super) const PER_REQUEST: u64 = 720_000;
 const FINAL_BYTES: usize =
     ((PER_REQUEST - MAX_OUTPUT * OUTPUT_USD_PER_MILLION) / PROMPT_USD_PER_MILLION) as usize;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct State {
     ledger: repair::Ledger,
     requests: usize,
@@ -68,6 +68,7 @@ struct State {
     results: Vec<(String, String)>,
     failed_reads: Vec<String>,
     empty: bool,
+    #[serde(skip)]
     gap: Option<&'static str>,
 }
 
@@ -94,6 +95,13 @@ impl Budget {
         }
     }
 
+    pub(crate) fn snapshot(&self) -> Option<Value> {
+        serde_json::to_value(&*self.state.lock().ok()?).ok()
+    }
+    pub(crate) fn restore(&mut self, state: Value) -> Option<()> {
+        self.state = Mutex::new(serde_json::from_value(state).ok()?);
+        Some(())
+    }
     pub fn cutoff(&self) -> Instant {
         if self.tools {
             self.deadline - FINAL_TIME
@@ -161,7 +169,7 @@ impl Budget {
             );
             return Err("request_limit");
         }
-        if micros < PER_REQUEST * (1 + reserve as u64) {
+        if micros < self.limits.per_request * (1 + reserve as u64) {
             return Err("cost_limit");
         }
 
@@ -203,8 +211,11 @@ impl Budget {
             // Keep the existing per-request reservation. Charge one token per
             // serialized byte plus framing before allocating extra output.
             let input = body.to_string().len() as u64 + 256;
-            let affordable =
-                PER_REQUEST.saturating_sub(input * PROMPT_USD_PER_MILLION) / OUTPUT_USD_PER_MILLION;
+            let affordable = self
+                .limits
+                .per_request
+                .saturating_sub(input * PROMPT_USD_PER_MILLION)
+                / OUTPUT_USD_PER_MILLION;
             output = self
                 .limits
                 .final_tokens
@@ -215,7 +226,7 @@ impl Budget {
         body["max_tokens"] = json!(output.min(self.limits.model_output));
         state.tokens += self.limits.debit();
         state.requests += 1;
-        state.spent_micros += PER_REQUEST;
+        state.spent_micros += self.limits.per_request;
         Ok(left - 1)
     }
 
@@ -310,7 +321,7 @@ impl Budget {
                     .saturating_add((tokens as usize).saturating_sub(self.limits.debit()));
                 state.spent_micros = state
                     .spent_micros
-                    .saturating_add(cost.saturating_sub(PER_REQUEST));
+                    .saturating_add(cost.saturating_sub(self.limits.per_request));
             }
             let err = match reply {
                 Ok(data) if transient_reply(&data) => {
@@ -324,27 +335,28 @@ impl Budget {
                     );
                     Failure::Temporary(retry::Temporary(std::time::Duration::ZERO))
                 }
-                Ok(mut data) => match validate_reply(&data, &body).and_then(|cost| {
-                    let mut state = self.state.lock().unwrap();
-                    let used = self.limits.check_usage(&data, output)?;
-                    state.tokens -= self.limits.debit() - used;
-                    state.spent_micros -= PER_REQUEST.saturating_sub(cost);
-                    let Some(batch) = data["choices"][0]["message"]["tool_calls"]
-                        .as_array_mut()
-                        .filter(|b| !b.is_empty())
-                    else {
-                        return Ok(repair::Decision::Dispatch);
-                    };
-                    let decision = state.ledger.prepare(
-                        batch,
-                        &offered,
-                        check,
-                        &mut body["messages"],
-                        self.limits,
-                    )?;
-                    state.batches += 1;
-                    Ok(decision)
-                }) {
+                Ok(mut data) => match validate_capped(&data, &body, self.limits.per_request)
+                    .and_then(|cost| {
+                        let mut state = self.state.lock().unwrap();
+                        let used = self.limits.check_usage(&data, output)?;
+                        state.tokens -= self.limits.debit() - used;
+                        state.spent_micros -= self.limits.per_request.saturating_sub(cost);
+                        let Some(batch) = data["choices"][0]["message"]["tool_calls"]
+                            .as_array_mut()
+                            .filter(|b| !b.is_empty())
+                        else {
+                            return Ok(repair::Decision::Dispatch);
+                        };
+                        let decision = state.ledger.prepare(
+                            batch,
+                            &offered,
+                            check,
+                            &mut body["messages"],
+                            self.limits,
+                        )?;
+                        state.batches += 1;
+                        Ok(decision)
+                    }) {
                     Ok(repair::Decision::Dispatch) => {
                         call.log(attempt, start, "ok", None, Some(&data), (None, None));
                         if !final_round {
@@ -574,7 +586,7 @@ fn synthesis(
     body["model"] = json!(input.model);
     body["max_tokens"] = json!(MAX_OUTPUT);
     let system = format!(
-        "{INSTRUCTIONS}\nAnswer now. No tools are available. Investigation stopped ({gap}). Failed operations: {failed_reads:?}. Explain material gaps alongside the affected finding. Never infer an outage. Use only supplied evidence. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied."
+        "{INSTRUCTIONS}\nAnswer now. No tools are available. Remaining gap ({gap}). Supplied results came from executed tools. Answer from their data even if further calls stopped. Never say a completed lookup did not run. Failed operations: {failed_reads:?}. Explain material gaps alongside the affected finding. Never infer an outage. Use only supplied evidence. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied."
     );
     body["messages"] =
         json!([{"role":"system","content":system},{"role":"user","content":question}]);

@@ -1,5 +1,6 @@
 //! Stateless MCP only. Routing headers come from the validated request.
 //! The caller applies the original HTTP deadline and byte limit to the entire frame.
+pub(crate) mod reads;
 use reqwest::RequestBuilder;
 use serde_json::Value;
 
@@ -56,7 +57,7 @@ pub(super) fn single_event(body: &[u8]) -> Option<Value> {
         .filter(Value::is_object)
 }
 
-pub(super) fn tool_name(name: &str) -> bool {
+pub(crate) fn tool_name(name: &str) -> bool {
     (1..=128).contains(&name.len())
         && name
             .bytes()

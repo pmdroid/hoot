@@ -76,6 +76,15 @@ impl Project {
             })
     }
 }
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(crate = "rig::schemars")]
+pub struct Preference {
+    /// email, calendar, issues, answers, language or list.
+    pub topic: String,
+    /// Use an empty string for list, forget to remove, or a supported default.
+    pub value: String,
+}
 const MODES: [&str; 6] = ["smart", "mentions", "all", "threads", "quiet", "resume"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -176,6 +185,7 @@ pub enum Action {
     SlackThread(Empty),
     Project(Project),
     Behavior(Mode),
+    Preference(Preference),
     Connections(Empty),
     Manage(Manage),
     Mockup(Html),
@@ -190,6 +200,7 @@ impl Action {
             | Self::SlackThread(_)
             | Self::SlackHistory(_)
             | Self::Project(_)
+            | Self::Preference(_)
             | Self::Behavior(_)
             | Self::Connections(_)
             | Self::Manage(_)
@@ -202,7 +213,7 @@ impl Action {
         matches!(self, Self::Plugin(i) if i.writes)
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
-            || matches!(self, Self::Behavior(_))
+            || matches!(self, Self::Behavior(_) | Self::Preference(_))
     }
     pub fn valid(&self) -> bool {
         let text = |v: &str, max: usize| {
@@ -217,6 +228,7 @@ impl Action {
             | Self::SlackHistory(_) => true,
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
             Self::Project(p) => p.valid(),
+            Self::Preference(p) => p.valid(),
             Self::Behavior(m) => MODES.contains(&m.mode.as_str()),
             Self::Manage(m) => {
                 connections().contains(&m.provider.as_str())

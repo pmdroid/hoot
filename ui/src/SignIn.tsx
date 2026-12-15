@@ -1,3 +1,4 @@
+import { Preferences } from "./Preferences";
 import { Projects, projectDescription } from "./Projects";
 import { useState } from "react";
 import { Memory, description } from "./Memory";
@@ -61,7 +62,14 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
           </div>
           <div className="content stack">
             {notice}
-            {projects ? <Projects request={request} /> : <Memory request={request} />}
+            {projects ? (
+              <Projects request={request} />
+            ) : (
+              <>
+                <Preferences request={request} />
+                <Memory request={request} />
+              </>
+            )}
           </div>
         </main>
       </>

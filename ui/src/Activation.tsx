@@ -1,3 +1,4 @@
+import { ChannelActions } from "./ChannelActions";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   names,
@@ -420,8 +421,8 @@ function ChannelEditor({ channel }: { channel: string }) {
             })}
           </fieldset>
         )}
-        {settings.linear_writes && !(active ? pending : excluded).includes("linear") && (
-          <strong>Any eligible participant can confirm Linear writes in this channel.</strong>
+        {active && verified && (
+          <ChannelActions key={verified.id + ":" + revision} channel={verified} />
         )}
         {sentry && !pending.includes("sentry") && (
           <ConnectionSummary provider="sentry" value={sourceName(sentry)} />

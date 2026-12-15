@@ -477,3 +477,38 @@ test("change installed plugin grants on an active channel", async ({ page, api }
   await expect(page.getByText(/Arcade access updated for #engineering/)).toBeVisible();
   await expect(page.getByLabel("Arcade access")).toHaveValue("read");
 });
+
+test("review and revoke channel write exceptions", async ({ page, api }) => {
+  api.settings = live;
+  const available = ["tracker/create", "tracker/comment"];
+  const read = { channel: channel.id };
+  api.expectPost("channel", read, channel);
+  api.expectPost("channel/actions", read, { available, version: "a", tools: [] });
+  api.expectPost(
+    "channel/actions",
+    { ...read, version: "a", tools: [available[0]] },
+    { available, version: "b", tools: [available[0]] },
+  );
+  api.expectPost(
+    "channel/actions",
+    { ...read, version: "b", tools: available },
+    { available, version: "c", tools: available },
+  );
+  api.expectPost(
+    "channel/actions",
+    { ...read, version: "c", tools: [] },
+    { available, version: "d", tools: [] },
+  );
+  await page.goto("/?setup_channel=C123");
+  await button(page, /^Review write approvals$/).click();
+  const save = button(page, /Save write approvals/);
+  const all = page.getByRole("checkbox", { name: /Allow all current/ });
+  await page.getByRole("checkbox", { name: "tracker/create" }).check();
+  await save.click();
+  await expect(save).toBeDisabled();
+  await all.check();
+  await save.click();
+  await all.uncheck();
+  await save.click();
+  await expect(page.getByText("Write approvals saved.")).toBeVisible();
+});

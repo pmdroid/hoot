@@ -1,7 +1,18 @@
 // Screen each complete evidence excerpt. Punctuation is deliberately limited to short prose.
 pub(super) fn eligible(text: &str) -> bool {
+    screened(text).is_some_and(|prose| {
+        prose
+            .trim_end_matches(['.', '。'])
+            .split(['.', '。'])
+            .all(statement)
+    })
+}
+pub(crate) fn safe_preference(text: &str) -> bool {
+    screened(text).is_some()
+}
+fn screened(text: &str) -> Option<String> {
     if text.len() > 384 {
-        return false;
+        return None;
     }
     if text.split_whitespace().any(|word| {
         word.split('/').any(|part| {
@@ -10,7 +21,7 @@ pub(super) fn eligible(text: &str) -> bool {
                 && part.chars().any(|c| c.is_ascii_lowercase())
         })
     }) {
-        return false;
+        return None;
     }
     let lower = text.to_lowercase();
     let prose = lower.trim_start_matches(' ');
@@ -26,14 +37,14 @@ pub(super) fn eligible(text: &str) -> bool {
         || prose.contains("--")
         || prose.contains("//")
     {
-        return false;
+        return None;
     }
     let compact: String = prose.chars().filter(|c| c.is_alphanumeric()).collect();
     if MARKERS
         .split_whitespace()
         .any(|marker| compact.contains(marker))
     {
-        return false;
+        return None;
     }
     let mut chars = prose.chars().peekable();
     let mut previous = None;
@@ -42,14 +53,11 @@ pub(super) fn eligible(text: &str) -> bool {
             && !(previous.is_some_and(char::is_alphabetic)
                 && chars.peek().is_some_and(|next| next.is_alphabetic()))
         {
-            return false;
+            return None;
         }
         previous = Some(c);
     }
-    prose
-        .trim_end_matches(['.', '。'])
-        .split(['.', '。'])
-        .all(statement)
+    Some(prose.into())
 }
 
 // Match even when punctuation or spaces separate the components.
