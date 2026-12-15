@@ -13,7 +13,7 @@ The four provider migrations expose 32 public names for 31 planner operations. A
 
 ## Changes since the 40-tool baseline
 
-- PR #45 removed `artifact_upload`. Slack now posts the rendered image. Seven host tools remain, giving 39 distinct names across configurations and at most 38 in one request.
+- PR #45 removed `artifact_upload`. Slack now posts the rendered image. PAS-3951 adds the read-only host tools `memory_search` and `memory_read` for authorized channel notes. Nine host tools give 41 distinct names across configurations and at most 40 in one request.
 - [The inventory](fixtures/tool-parity.json) maps the 17 active names from PR #17 under `renamed`. Only the new names are callable. Keep the same planner operation and serialized Action variant when renaming a tool. Bundled proposals store typed actions, so queued confirmations and retries do not need a name rewrite. Manifest aliases are for stored references only. They never bypass revision or grant checks.
 - Keep the reviewed argument distinctions when editing descriptions. For example, GitHub uses a repository name without the owner, Datadog separates tags from search text, Linear takes an issue key for a direct lookup, and Sentry requires a numeric group ID and a 32-digit hexadecimal event ID for a stack trace. Use the plugin's current input schema and case files for exact limits.
 

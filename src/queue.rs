@@ -343,6 +343,7 @@ pub async fn history(app: &App, job: &Job) -> Result<Vec<Turn>> {
          WHERE w.active AND current_run.id=$1 AND current_run.token=$2
             AND current_run.lease_until > now() AND current_run.expires_at > now()
             AND prior.stage='sent' AND prior.reply_seq < current_run.cutoff
+            AND prior.recalled='[]'
             AND prior.expires_at > now()
          ORDER BY prior.reply_seq DESC LIMIT 12",
     )
@@ -406,11 +407,12 @@ pub(crate) async fn complete_turn(
     answer: &str,
     eligible: bool,
 ) -> Result<()> {
+    let recalled = job.recalled.lock().unwrap().clone();
     let updated = sqlx::query(
         "WITH owned AS MATERIALIZED (
             SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
          )
-         UPDATE queue_runs r SET stage='send', answer=$3, learn_pending=$4, token=NULL, lease_until=NULL,
+         UPDATE queue_runs r SET stage='send', answer=$3, learn_pending=$4, recalled=$5, token=NULL, lease_until=NULL,
             attempts=0, ready_at=now()
          FROM owned, channel_workspace w WHERE r.id=owned.id AND r.token=$2 AND r.stage='read'
             AND owned.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
@@ -421,6 +423,7 @@ pub(crate) async fn complete_turn(
     .bind(job.token)
     .bind(answer)
     .bind(eligible)
+    .bind(sqlx::types::Json(recalled))
     .execute(&app.db)
     .await?;
     ensure!(updated.rows_affected() == 1, "read lease or scope lost");

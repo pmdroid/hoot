@@ -84,7 +84,7 @@ pub(crate) struct File {
     pub history: Vec<Version>,
 }
 
-fn valid_path(path: &str) -> bool {
+pub(crate) fn valid_path(path: &str) -> bool {
     fn slug(s: &str) -> bool {
         (1..=48).contains(&s.len())
             && s.as_bytes()[0].is_ascii_lowercase()

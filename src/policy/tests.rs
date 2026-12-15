@@ -37,6 +37,7 @@ fn run(w: &Workspace) -> Job {
         deadline: chrono::Utc::now() + chrono::Duration::seconds(90),
         watch_parent: None,
         proposal: None,
+        recalled: Default::default(),
         id: Uuid::nil(),
         token: Uuid::nil(),
         team_id: w.team_id.clone(),

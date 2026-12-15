@@ -5,6 +5,8 @@
     "slack_set_response_mode",
     "hoot_list_connections",
     "hoot_manage_connection",
+    "memory_search",
+    "memory_read",
     "artifact_create_html",
     "artifact_render_png"
   ],

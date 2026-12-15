@@ -189,7 +189,7 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
             anyhow::bail!("access denied")
         }
     }
-    Ok(())
+    crate::recall::recheck(app, job).await
 }
 
 /// The fixed lookup reads through the same live grant as a plugin tool.

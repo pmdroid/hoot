@@ -196,6 +196,8 @@ impl Stage {
 }
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
+    #[sqlx(json)]
+    pub recalled: std::sync::Arc<std::sync::Mutex<Vec<(uuid::Uuid, i64)>>>,
     pub deadline: chrono::DateTime<chrono::Utc>,
     pub mention: bool,
     pub watch_parent: Option<uuid::Uuid>,

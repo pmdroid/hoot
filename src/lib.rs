@@ -13,6 +13,7 @@ pub mod config;
 pub(crate) mod diag;
 mod notes;
 mod plugins;
+mod recall;
 pub use agent::plugin::archive;
 pub mod policy;
 pub mod providers;
