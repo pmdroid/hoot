@@ -515,7 +515,7 @@ pub fn granted(mut w: Workspace) -> Workspace {
         let caps: &[&str] = if w.project_id == Source::ALL {
             &["sentry", "sentry_all"]
         } else {
-            &["sentry"]
+            &["sentry", "sentry_fixed"]
         };
         grants.push(grant(
             "sentry",

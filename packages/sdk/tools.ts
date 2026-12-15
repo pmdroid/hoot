@@ -43,13 +43,14 @@ export const RESERVED_PROVIDERS: readonly string[] = Object.freeze([
   "slack",
 ]);
 /** Host tools whose names a plugin may not take, and legacy names never reused. */
-export const RESERVED_TOOLS: readonly string[] = Object.freeze(["sentry_issues"]);
+export const RESERVED_TOOLS: readonly string[] = Object.freeze([]);
 /**
  * Standalone lookups a provider may declare under their original name, but
  * only bound to the same planner operation, so the name keeps its meaning.
  */
 export const STANDALONE_TOOLS: Readonly<Record<string, string>> = Object.freeze({
   linear_issue: "linear/issue",
+  sentry_issues: "sentry/issues",
 });
 
 /** A host-approved planner. REST plugins list operations automatically. */

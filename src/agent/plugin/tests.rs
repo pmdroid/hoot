@@ -662,6 +662,8 @@ async fn a_rejected_batch_runs_no_tool_and_a_valid_call_rechecks_live_scope() {
     assert_eq!(result.err(), Some(Failure::Revoked));
 }
 
+mod sentry;
+
 // The bundled Datadog declarations from plugins/datadog/tools.ts, as the
 // production catalog compiles them into the binary.
 fn bundled() -> Arc<Catalog> {

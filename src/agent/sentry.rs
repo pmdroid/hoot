@@ -1,27 +1,61 @@
+//! The fixed-channel Sentry issue lookup. Its name, description, schema and
+//! guidance come from `plugins/sentry/tools.ts`. The host keeps the read: the
+//! worker resolves the channel's approved project and environment, runs the
+//! plugin's `issues` handler and verifies every ID and link.
+use std::pin::Pin;
+
+use super::plugin::{Binding, Call};
 use super::*;
+
+/// The advertised name. Results and the explicit `sentry 30m` command use it.
 pub(super) const SENTRY_TOOL: &str = "sentry_issues";
 
-#[derive(Deserialize, rig::schemars::JsonSchema)]
-#[schemars(crate = "rig::schemars")]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Lookup {
-    #[schemars(range(min = 1, max = 60))]
+struct Lookup {
     minutes: u32,
 }
 
-pub(super) struct SentryIssues<F> {
-    pub(super) lookup: F,
+/// `sentry/issues` for a channel fixed to one project and environment. The
+/// all-project lookup binds the same operation behind the `sentry_all` gate.
+pub(super) fn binding(key: &str) -> Option<Binding> {
+    (key == "sentry/issues").then_some(Binding {
+        gate: "sentry_fixed",
+        parse: |raw| {
+            serde_json::from_str::<Lookup>(raw)
+                .ok()
+                .filter(|a| (1..=60).contains(&a.minutes))
+                .map(|a| Call::Recent(a.minutes))
+        },
+    })
+}
+
+type Fetch =
+    dyn Fn(u32) -> Pin<Box<dyn Future<Output = Result<Evidence, Failure>> + Send>> + Send + Sync;
+
+/// Runs the scoped lookup and keeps the verified evidence for Slack citations.
+pub(super) struct Recent {
+    lookup: Box<Fetch>,
     pub(super) notes: Shared,
     pub(super) failure: Arc<OnceLock<Failure>>,
 }
 
-impl<F, T> SentryIssues<F>
-where
-    F: Fn(u32) -> T,
-    T: Future<Output = Result<Evidence, Failure>>,
-{
+impl Recent {
+    pub(super) fn new<F, T>(lookup: F, notes: Shared, failure: Arc<OnceLock<Failure>>) -> Self
+    where
+        F: Fn(u32) -> T + Send + Sync + 'static,
+        T: Future<Output = Result<Evidence, Failure>> + Send + 'static,
+    {
+        Self {
+            lookup: Box::new(move |minutes| Box::pin(lookup(minutes))),
+            notes,
+            failure,
+        }
+    }
+
     pub(super) async fn read(&self, minutes: u32) -> Result<String, Failure> {
         if !(1..=60).contains(&minutes) {
+            let _ = self.failure.set(Failure::Model);
             return Err(Failure::Model);
         }
         let data = (self.lookup)(minutes).await.inspect_err(|e| {
@@ -39,38 +73,5 @@ where
         });
         self.notes.lock().unwrap().evidence.push(data);
         Ok(summary.to_string())
-    }
-}
-
-impl<F, T> Tool for SentryIssues<F>
-where
-    F: Fn(u32) -> T + Send + Sync,
-    T: Future<Output = Result<Evidence, Failure>> + Send,
-{
-    const NAME: &'static str = SENTRY_TOOL;
-    type Args = Lookup;
-    type Output = ToolOutput;
-    type Error = Failure;
-
-    fn description(&self) -> String {
-        "Read up to five Sentry issue summaries from this channel's approved project and environment, over the last 1 to 60 minutes.".into()
-    }
-
-    fn parameters(&self) -> Value {
-        let mut schema = rig::schemars::schema_for!(Lookup);
-        schema.remove("$schema");
-        schema.remove("title");
-        schema.to_value()
-    }
-
-    fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations {
-            read_only_hint: Some(true),
-            ..Default::default()
-        }
-    }
-
-    async fn call(&self, _: &mut ToolContext, args: Lookup) -> Result<ToolOutput, Failure> {
-        self.read(args.minutes).await.map(ToolOutput::text)
     }
 }

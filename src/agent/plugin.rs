@@ -41,6 +41,8 @@ pub(super) enum Call {
     Action(Action),
     Lookup(Option<String>),
     Plugin(Invocation),
+    /// The fixed-channel Sentry issue lookup over the last `minutes`.
+    Recent(u32),
 }
 
 impl Call {
@@ -49,7 +51,7 @@ impl Call {
         match self {
             Self::Action(a) => a.preview(),
             Self::Plugin(i) => i.writes,
-            Self::Lookup(_) => false,
+            Self::Lookup(_) | Self::Recent(_) => false,
         }
     }
 }
@@ -75,19 +77,39 @@ pub(super) struct Binding {
     pub parse: fn(&str) -> Option<Call>,
 }
 
-fn binding(provider: &str, operation: &str) -> Option<Binding> {
+/// The reviewed host operation behind `<provider>/<operation>`, or `None`
+/// when the plugin's own bundle runs it. When one operation has several host
+/// bindings, such as Sentry issues for a fixed channel and for all projects,
+/// the declaration must name exactly one of their gates.
+fn binding(provider: &str, operation: &str, capabilities: &[String]) -> Result<Option<Binding>> {
     let key = format!("{provider}/{operation}");
-    super::extra::binding(&key)
-        .or_else(|| super::apps::binding(&key))
-        .or_else(|| super::datadog::binding(&key))
+    let mut found: Vec<Binding> = [
+        super::extra::binding(&key),
+        super::apps::binding(&key),
+        super::datadog::binding(&key),
+        super::sentry::binding(&key),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if found.len() > 1 {
+        found.retain(|b| capabilities.iter().any(|c| c == b.gate));
+        ensure!(found.len() == 1, "{key} needs exactly one host gate");
+    }
+    Ok(found.pop())
 }
 
 /// Whether the host operation behind `provider/operation` accepts `raw`.
+/// `capabilities` picks between bindings that share an operation.
 #[cfg(test)]
-pub(super) fn host_accepts(key: &str, raw: &str) -> bool {
+pub(super) fn host_accepts_as(key: &str, capabilities: &[&str], raw: &str) -> bool {
     let (provider, operation) = key.split_once('/').unwrap_or_default();
+    let capabilities: Vec<String> = capabilities.iter().map(|c| (*c).to_owned()).collect();
     raw.trim_start().starts_with('{')
-        && binding(provider, operation).is_some_and(|b| (b.parse)(raw).is_some())
+        && binding(provider, operation, &capabilities)
+            .ok()
+            .flatten()
+            .is_some_and(|b| (b.parse)(raw).is_some())
 }
 
 #[derive(Deserialize)]
@@ -155,6 +177,8 @@ struct Declared {
     schema: schema::Object,
     host: Host,
     writes: bool,
+    /// Runs the fixed-channel Sentry lookup, the only tool a model probe offers.
+    recent: bool,
     capabilities: Vec<String>,
 }
 
@@ -248,6 +272,15 @@ impl Catalog {
     /// The manifest compiled into this binary.
     pub(crate) fn bundled() -> Result<Self> {
         Self::parse(BUNDLED)
+    }
+
+    /// The bundled manifest for runs without an app, such as the model check.
+    /// `App::new` refuses to start when it does not parse.
+    pub(super) fn shared() -> Option<Arc<Self>> {
+        static SHARED: OnceLock<Option<Arc<Catalog>>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| Self::bundled().ok().map(Arc::new))
+            .clone()
     }
 
     /// Parse and verify a manifest. Any unknown binding, duplicate or
@@ -417,12 +450,29 @@ impl Catalog {
         self.providers.iter().any(|p| p.id == provider)
     }
 
+    /// Whether any provider declares `name`, offered to this channel or not.
+    fn declares(&self, name: &str) -> bool {
+        self.providers
+            .iter()
+            .any(|p| p.tools.iter().any(|t| t.name == name))
+    }
+
     /// The tools and guidance for one run, from the channel's live workspace.
     pub(super) fn offer(self: &Arc<Self>, w: &Workspace) -> Offer {
+        self.select(|t| t.enabled(w))
+    }
+
+    /// The OpenRouter model check: only the fixed-channel Sentry lookup,
+    /// answered with synthetic evidence and no channel, credential or policy.
+    pub(super) fn probe(self: &Arc<Self>) -> Offer {
+        self.select(|t| t.recent)
+    }
+
+    fn select(self: &Arc<Self>, keep: impl Fn(&Declared) -> bool) -> Offer {
         let mut tools = Vec::new();
         let mut lines = Vec::new();
         for p in &self.providers {
-            let enabled: Vec<_> = p.tools.iter().filter(|t| t.enabled(w)).cloned().collect();
+            let enabled: Vec<_> = p.tools.iter().filter(|t| keep(t)).cloned().collect();
             if enabled.is_empty() {
                 continue;
             }
@@ -485,7 +535,7 @@ fn declare(
         "tool name {name}"
     );
     ensure!(
-        !super::extra::host_owned(&name) && name != super::sentry::SENTRY_TOOL,
+        !super::extra::host_owned(&name),
         "{name} is a host-owned tool"
     );
     ensure!(names.insert(name.clone()), "duplicate tool {name}");
@@ -518,7 +568,10 @@ fn declare(
         "write" => true,
         _ => bail!("{name} access mode"),
     };
-    let (host, writes) = match binding(provider, &t.operation) {
+    let mut recent = false;
+    let (host, writes) = match binding(provider, &t.operation, &capabilities)
+        .with_context(|| format!("{name} binds operation {}", t.operation))?
+    {
         // A provider operation reviewed in Rust. The host decides whether it
         // writes, and a declaration that disagrees in either direction is a
         // conflict.
@@ -533,6 +586,7 @@ fn declare(
                 t.output.is_none(),
                 "{name} output belongs to its host operation"
             );
+            recent = matches!(call, Call::Recent(_));
             (Host::Bound(binding), declared)
         }
         // No provider-specific Rust: the plugin's reviewed bundle runs it.
@@ -560,6 +614,7 @@ fn declare(
         schema,
         host,
         writes,
+        recent,
         capabilities,
     })
 }
@@ -587,10 +642,12 @@ impl Offer {
     }
 
     /// Batch validation before Rig runs any call. Offered plugin tools use
-    /// their schema and binding. Every other name keeps the legacy check.
+    /// their schema and binding. A declared tool this channel was not offered
+    /// is never valid. Every other name keeps the legacy check.
     pub(crate) fn valid(&self, name: &str, raw: &str) -> bool {
         match self.get(name) {
             Some(tool) => tool.accept(raw).is_some(),
+            None if self.catalog.as_ref().is_some_and(|c| c.declares(name)) => false,
             None => valid_arguments(name, raw),
         }
     }
@@ -667,14 +724,19 @@ impl Offer {
             .accept(&args.to_string())
             .ok_or_else(|| fail(Failure::Model))?;
         let live = dispatch.live().await.map_err(fail)?;
-        if !tool.enabled(&live) {
+        if live.as_ref().is_some_and(|w| !tool.enabled(w)) {
             return Err(fail(Failure::Revoked));
         }
         let mut call = call;
         if let Call::Plugin(invocation) = &mut call {
-            invocation.connection = tool.grant(&live).map(|g| g.connection.clone());
+            invocation.connection = live
+                .as_ref()
+                .and_then(|w| tool.grant(w))
+                .map(|g| g.connection.clone());
         }
-        dispatch.run(self, &tool.provider, call, &live).await
+        dispatch
+            .run(self, &tool.provider, call, live.as_ref())
+            .await
     }
 }
 
@@ -683,6 +745,8 @@ impl Offer {
 #[derive(Clone)]
 pub(super) enum Dispatch {
     Host(Context),
+    /// A model check without a channel. Only the synthetic lookup runs.
+    Probe(Arc<super::sentry::Recent>),
     #[cfg(test)]
     Fake(Arc<fake::Host>),
 }
@@ -691,21 +755,25 @@ impl Dispatch {
     fn failure(&self) -> &OnceLock<Failure> {
         match self {
             Self::Host(ctx) => &ctx.failure,
+            Self::Probe(recent) => &recent.failure,
             #[cfg(test)]
             Self::Fake(host) => &host.failure,
         }
     }
 
-    async fn live(&self) -> Result<Workspace, Failure> {
+    /// The channel's current scope. A probe has no channel.
+    async fn live(&self) -> Result<Option<Workspace>, Failure> {
         match self {
             Self::Host(ctx) => {
                 let (app, job) = &*ctx.scope;
                 queue::live_workspace(app, job)
                     .await
+                    .map(Some)
                     .map_err(|_| Failure::Revoked)
             }
+            Self::Probe(_) => Ok(None),
             #[cfg(test)]
-            Self::Fake(host) => Ok(host.workspace.lock().unwrap().clone()),
+            Self::Fake(host) => Ok(Some(host.workspace.lock().unwrap().clone())),
         }
     }
 
@@ -714,7 +782,7 @@ impl Dispatch {
         offer: &Offer,
         provider: &str,
         call: Call,
-        live: &Workspace,
+        live: Option<&Workspace>,
     ) -> Result<ToolOutput, Failure> {
         let _ = offer;
         match self {
@@ -723,13 +791,23 @@ impl Dispatch {
                 // The worker verifies the invocation again against the
                 // build's catalog and the live scope before it runs.
                 Call::Plugin(invocation) => ctx.invoke(Action::Plugin(invocation)).await,
-                Call::Lookup(id) => match super::apps::lookup(ctx, provider, live) {
-                    Some(read) => read.execute(id.as_deref()).await,
-                    None => {
-                        let _ = ctx.failure.set(Failure::Model);
-                        Err(Failure::Model)
+                Call::Recent(minutes) => ctx.recent.read(minutes).await.map(ToolOutput::text),
+                Call::Lookup(id) => {
+                    match live.and_then(|w| super::apps::lookup(ctx, provider, w)) {
+                        Some(read) => read.execute(id.as_deref()).await,
+                        None => {
+                            let _ = ctx.failure.set(Failure::Model);
+                            Err(Failure::Model)
+                        }
                     }
-                },
+                }
+            },
+            Self::Probe(recent) => match call {
+                Call::Recent(minutes) => recent.read(minutes).await.map(ToolOutput::text),
+                _ => {
+                    let _ = recent.failure.set(Failure::Model);
+                    Err(Failure::Model)
+                }
             },
             #[cfg(test)]
             Self::Fake(host) => {
@@ -737,10 +815,12 @@ impl Dispatch {
                     Call::Action(a) => serde_json::to_string(a).unwrap(),
                     Call::Lookup(id) => format!("{provider}:{id:?}"),
                     Call::Plugin(i) => serde_json::to_string(i).unwrap(),
+                    Call::Recent(minutes) => format!("{provider}:recent:{minutes}"),
                 };
                 host.calls.lock().unwrap().push(label);
                 // Generic calls really run the fixture bundle in QuickJS.
                 if let (Call::Plugin(i), Some(catalog)) = (call, &offer.catalog) {
+                    let live = live.ok_or(Failure::Revoked)?;
                     let summary = catalog.execute(&i, live, None).await?;
                     return Ok(ToolOutput::text(summary.data.to_string()));
                 }

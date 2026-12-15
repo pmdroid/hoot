@@ -5,6 +5,15 @@ use super::*;
 use crate::{Access, Grant, MIGRATIONS, fixtures::granted, policy};
 
 const ROLLBACK: &str = include_str!("../../migrations/rollback/0016_connection_grants.sql");
+const ROLLBACK_SENTRY_FIXED: &str =
+    include_str!("../../migrations/rollback/0019_sentry_fixed_capability.sql");
+
+/// The grant mapping: 0016 creates it and 0019 adds the fixed-channel Sentry
+/// capability. 0017 is unrelated to grants.
+async fn grant_mapping(db: &PgPool) -> Result<()> {
+    apply(db, 16..=16).await?;
+    apply(db, 19..=19).await
+}
 
 async fn apply(db: &PgPool, versions: std::ops::RangeInclusive<i64>) -> Result<()> {
     for m in MIGRATIONS.iter().filter(|m| versions.contains(&m.version)) {
@@ -41,6 +50,10 @@ fn expected(w: &Workspace, revision: i64) -> Vec<Grant> {
 #[ignore = "requires disposable PostgreSQL"]
 async fn upgrade_backfills_grants_keeps_runs_and_rolls_back(db: PgPool) -> Result<()> {
     apply(&db, 1..=15).await?;
+    // The manual rollbacks remove their own sqlx bookkeeping row.
+    sqlx::raw_sql("CREATE TABLE _sqlx_migrations (version bigint PRIMARY KEY)")
+        .execute(&db)
+        .await?;
     // An installation from the previous release: two channels, Datadog saved
     // but still pending in C1, Linear writes on, and a run in flight in C1.
     sqlx::raw_sql(
@@ -60,7 +73,7 @@ async fn upgrade_backfills_grants_keeps_runs_and_rolls_back(db: PgPool) -> Resul
     )
     .execute(&db)
     .await?;
-    apply(&db, 16..=16).await?;
+    grant_mapping(&db).await?;
 
     for channel in ["C1", "C2"] {
         let w = channel_grants(&db, channel).await?;
@@ -97,6 +110,24 @@ async fn upgrade_backfills_grants_keeps_runs_and_rolls_back(db: PgPool) -> Resul
     assert_eq!(count, 1);
 
     // Rollback restores the previous schema with the legacy data intact.
+    // Roll back the newer mapping first.
+    sqlx::raw_sql(ROLLBACK_SENTRY_FIXED).execute(&db).await?;
+    let fixed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM channel_grants WHERE 'sentry_fixed' = ANY (capabilities)",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(fixed, 0);
+    // Unfinished runs follow the restored mapping, so the old build still
+    // accepts them.
+    let c1_old = channel_grants(&db, "C1").await?;
+    let pinned: Vec<sqlx::types::Json<Vec<Grant>>> =
+        sqlx::query_scalar("SELECT grants FROM queue_runs")
+            .fetch_all(&db)
+            .await?;
+    for run in pinned {
+        assert_eq!(run.0, c1_old.approved().cloned().collect::<Vec<_>>());
+    }
     sqlx::raw_sql(ROLLBACK).execute(&db).await?;
     let tables: i64 =
         sqlx::query_scalar("SELECT count(*) FROM pg_tables WHERE tablename='channel_grants'")
@@ -109,7 +140,7 @@ async fn upgrade_backfills_grants_keeps_runs_and_rolls_back(db: PgPool) -> Resul
             .await?;
     assert_eq!(pending, ["linear", "datadog"]);
     // Upgrading again yields the same grants.
-    apply(&db, 16..=16).await?;
+    grant_mapping(&db).await?;
     assert_eq!(channel_grants(&db, "C1").await?.grants.0, c1.grants.0);
     Ok(())
 }
