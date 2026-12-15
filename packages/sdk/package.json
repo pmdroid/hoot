@@ -35,6 +35,10 @@
       "types": "./dist/access.d.ts",
       "import": "./dist/access.js"
     },
+    "./agents": {
+      "types": "./dist/agents.d.ts",
+      "import": "./dist/agents.js"
+    },
     "./setup": {
       "types": "./dist/setup.d.ts",
       "import": "./dist/setup.js"
@@ -56,7 +60,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build",
-    "test": "bun test index.test.ts rest.test.ts auth.test.ts tools.test.ts setup.test.ts identity.test.ts access.test.ts skills.test.ts"
+    "test": "bun test index.test.ts rest.test.ts auth.test.ts tools.test.ts setup.test.ts identity.test.ts access.test.ts skills.test.ts agents.test.ts"
   },
   "devDependencies": {
     "@types/node": "22.20.8",

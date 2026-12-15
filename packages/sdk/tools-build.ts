@@ -1,4 +1,4 @@
-// bun packages/sdk/tools-build.ts <output.json> [--fixtures]
+// bun packages/sdk/tools-build.ts <output.json> [--fixtures|--agent-fixture]
 //
 // Writes the model-facing tool manifest for the Rust host. It loads each
 // reviewed `plugins/<id>/tools.ts` in the repository, so adding tools needs no
@@ -12,8 +12,10 @@ import { dirname, resolve } from "node:path";
 import { toolManifest, type ProviderTools } from "./tools";
 
 const [, , output, flag] = Bun.argv;
-if (!output || (flag !== undefined && flag !== "--fixtures"))
-  throw new Error("Usage: bun packages/sdk/tools-build.ts <output.json> [--fixtures]");
+if (!output || (flag !== undefined && flag !== "--fixtures" && flag !== "--agent-fixture"))
+  throw new Error(
+    "Usage: bun packages/sdk/tools-build.ts <output.json> [--fixtures|--agent-fixture]",
+  );
 
 const root = resolve(import.meta.dir, "../..");
 const FIXTURES = [
@@ -24,6 +26,8 @@ const FIXTURES = [
 ];
 
 async function declarations(): Promise<[string, string | undefined][]> {
+  // Agent launches use a separate host contract from generic tools.
+  if (flag === "--agent-fixture") return [["packages/sdk/fixtures/agent/tools.ts", undefined]];
   if (flag) return FIXTURES.map((path) => [path, undefined]);
   const found: [string, string | undefined][] = [];
   for (const dir of (await readdir(resolve(root, "plugins"), { withFileTypes: true })).sort(
