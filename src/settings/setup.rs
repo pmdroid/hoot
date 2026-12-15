@@ -122,6 +122,9 @@ impl From<Error> for ApiError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many requests. Wait a minute and try again.",
             ),
+            Error::Login(_) => {
+                ApiError::bad("Run Test connection in Apps to complete external authorization.")
+            }
             Error::Unavailable => ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "The service could not be reached or returned an unexpected result.",
@@ -252,11 +255,15 @@ async fn test(
     let req = parse(body)?;
     let app = active(app, &connection).await?;
     let store = store::Pg(app.clone());
-    Ok(Json(
-        host(&app, &store)
-            .test(&who(&session), &plugin, &connection, req)
-            .await?,
-    ))
+    match host(&app, &store)
+        .test(&who(&session), &plugin, &connection, req)
+        .await
+    {
+        Err(Error::Login(login)) => Ok(Json(
+            serde_json::json!({"ok":false,"authorization_urls":login.0.iter().map(|u|u.as_str()).collect::<Vec<_>>()}),
+        )),
+        result => Ok(Json(result?)),
+    }
 }
 
 async fn save(

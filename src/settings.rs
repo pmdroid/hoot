@@ -93,6 +93,18 @@ async fn response(app: &App, w: &Workspace) -> Response {
     let channels:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',channel,'name',name,'active',active,'reply_mode',reply_mode,'pending_sources',pending_sources)
         FROM channel_settings WHERE team_id=$1 AND generation=$2 ORDER BY name,channel")
         .bind(&w.team_id).bind(w.generation).fetch_all(&app.db).await?;
+    let plugins: Vec<_> = crate::registry::dashboard::installed_apps(app)
+        .await?
+        .into_iter()
+        .filter(|p| p["state"] == "enabled")
+        .map(|p| {
+            json!({
+                "plugin": p["plugin"], "name": p["name"], "revision": p["revision"],
+                "connection": p["connection"], "channels": p["channels"],
+                "write_channels": p["write_channels"], "writes": p["writes"], "oauth": p["oauth"]
+            })
+        })
+        .collect();
     let forms = credentials::forms(app).await?;
     let configured = |id: &str| {
         forms
@@ -101,6 +113,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
     };
     Ok(Json(json!({
         "credential_forms":forms,
+        "plugins":plugins,
         "channels":channels,
         "revision": w.revision,
         "active": w.active,
@@ -946,6 +959,8 @@ async fn preview(
 #[serde(deny_unknown_fields)]
 struct Activation {
     plugin: Option<installed::Selection>,
+    #[serde(default)]
+    plugins: Vec<installed::Selection>,
     sources: Option<Vec<Provider>>,
     revision: i64,
     add_source: Option<Provider>,
@@ -992,14 +1007,20 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     .fetch_optional(&app.db)
     .await?;
     let active = channel_state.as_ref().is_some_and(|c| c.0);
+    // Apps can edit a single grant. Activation can opt into multiple
+    // installed plugins alongside an explicit list of bundled sources.
+    let plugins = match req.plugin {
+        Some(plugin) if req.plugins.is_empty() && req.sources.is_none() => vec![plugin],
+        None if req.plugins.is_empty() || (!active && req.sources.is_some()) => req.plugins,
+        _ => return Err(stale()),
+    };
+    let mut ids = std::collections::HashSet::new();
     if req.revision != w.revision
-        || (!active
-            && req
-                .plugin
-                .as_ref()
-                .is_some_and(installed::Selection::disabled))
-        || (req.plugin.is_none() && active != add.is_some())
-        || (req.plugin.is_some() && (add.is_some() || req.sources.is_some()))
+        || plugins
+            .iter()
+            .any(|p| (!active && p.disabled()) || !ids.insert(&p.id))
+        || (plugins.is_empty() && active != add.is_some())
+        || (!plugins.is_empty() && add.is_some())
     {
         return Err(stale());
     }
@@ -1015,7 +1036,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         w = without_pending(w);
     } else if !active {
         w.pending_sources.clear();
-        if let Some(selected) = req.sources.or_else(|| req.plugin.as_ref().map(|_| vec![])) {
+        if let Some(selected) = req.sources.or_else(|| (!plugins.is_empty()).then(Vec::new)) {
             for (provider, connected) in [
                 (Provider::Sentry, !w.project_id.is_empty()),
                 (Provider::Shared, !w.linear_scope.is_empty()),
@@ -1030,7 +1051,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         }
     }
     if w.model.is_empty()
-        || (req.plugin.is_none()
+        || (plugins.is_empty()
             && w.project_id.is_empty()
             && w.linear_scope.is_empty()
             && w.datadog_site.is_empty()
@@ -1056,7 +1077,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     if !policy::allow(&app, &w, &request, &app.db).await? {
         return Err(ApiError::forbidden());
     }
-    if let Some(plugin) = &req.plugin {
+    for plugin in &plugins {
         plugin.check(&app).await?;
     }
     let model = Selection::Model {
@@ -1082,7 +1103,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         connections.push(Selection::Regional(w.datadog_site));
     }
     for connection in connections {
-        if req.plugin.is_some() && (active || !matches!(connection, Selection::Model { .. })) {
+        if active && !plugins.is_empty() {
             continue;
         }
         if add.is_some_and(|name| name != connection.provider().name()) {
@@ -1120,17 +1141,22 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         sqlx::query("UPDATE channel_grants SET scope_revision=$4 WHERE team_id=$1 AND generation=$2 AND channel=$3 AND origin='plugin' AND scope_revision=$5")
             .bind(&saved.team_id).bind(saved.generation).bind(&saved.channel).bind(saved.scope_revision).bind(old_scope).execute(&mut *tx).await?;
     }
-    if let Some(plugin) = &req.plugin {
+    for plugin in &plugins {
         plugin.grant(&app, &mut tx, &saved).await?;
+        audit(
+            &mut tx,
+            &w.team_id,
+            &session.actor,
+            &format!("settings.share.{}", plugin.id),
+        )
+        .await?;
     }
-    let action = req
-        .plugin
-        .as_ref()
-        .map(|p| p.id.as_str())
-        .or(add)
-        .map(|p| format!("settings.share.{p}"))
-        .unwrap_or_else(|| "settings.activate".to_owned());
-    audit(&mut tx, &w.team_id, &session.actor, &action).await?;
+    if plugins.is_empty() || !active {
+        let action = add
+            .map(|p| format!("settings.share.{p}"))
+            .unwrap_or_else(|| "settings.activate".to_owned());
+        audit(&mut tx, &w.team_id, &session.actor, &action).await?;
+    }
     tx.commit().await?;
     response(&app, &saved).await
 }

@@ -412,3 +412,68 @@ test("a setup link survives Slack login and still waits for activation", async (
   await expect(page.getByText("#engineering · C123")).toBeVisible();
   await expect(button(page, /Activate Hoot →/)).toBeEnabled();
 });
+
+const installed = {
+  name: "Arcade",
+  plugin: "arcade",
+  revision: 2,
+  connection: 3,
+  channels: [],
+  write_channels: [],
+  writes: true,
+  oauth: true,
+};
+
+test("activate a channel with just installed plugins and explicit access", async ({
+  page,
+  api,
+}) => {
+  const second = { ...installed, plugin: "queue", name: "Queue", writes: false, oauth: false };
+  api.settings = { ...configured, sentry: null, plugins: [installed, second] };
+  api.expectPost("channel", { channel: channel.id }, channel);
+  api.expectPost(
+    "settings/activate",
+    {
+      channel: channel.id,
+      revision: 3,
+      sources: [],
+      plugins: [
+        { id: "arcade", revision: 2, connection: 3, access: "write" },
+        { id: "queue", revision: 2, connection: 3, access: "read" },
+      ],
+    },
+    { ...api.settings, active: true, channel: channel.id, revision: 4 },
+  );
+  await page.goto("/?setup_channel=C123");
+  const share = page.getByRole("group", { name: "Share with this channel" });
+  await expect(share.getByLabel("Arcade access")).toHaveValue("disabled");
+  await expect(button(page, /Activate Hoot →/)).toBeDisabled();
+  await share.getByLabel("Arcade access").selectOption("write");
+  await expect(share.getByText(/Authorize writes in Apps/)).toBeVisible();
+  await expect(share.getByLabel("Queue access").locator("option")).toHaveCount(2);
+  await share.getByLabel("Queue access").selectOption("read");
+  await button(page, /Activate Hoot →/).click();
+  await expect(page.getByText("Hoot is live")).toBeVisible();
+});
+
+test("change installed plugin grants on an active channel", async ({ page, api }) => {
+  const shared = { ...installed, channels: [channel.id], write_channels: [channel.id] };
+  api.settings = { ...live, plugins: [shared] };
+  api.expectPost("channel", { channel: channel.id }, channel);
+  api.expectPost(
+    "settings/activate",
+    {
+      revision: 4,
+      channel: channel.id,
+      plugin: { id: "arcade", revision: 2, connection: 3, access: "read" },
+    },
+    { ...api.settings, plugins: [{ ...shared, write_channels: [] }], revision: 5 },
+  );
+  api.expectPost("channel", { channel: channel.id }, channel);
+  await page.goto("/?setup_channel=C123");
+  await expect(page.getByLabel("Arcade access")).toHaveValue("write");
+  await page.getByLabel("Arcade access").selectOption("read");
+  await button(page, /Save Arcade access/).click();
+  await expect(page.getByText(/Arcade access updated for #engineering/)).toBeVisible();
+  await expect(page.getByLabel("Arcade access")).toHaveValue("read");
+});

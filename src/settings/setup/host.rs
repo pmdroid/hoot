@@ -92,6 +92,7 @@ pub(crate) enum Error {
     Stale,
     Forbidden,
     Limited,
+    Login(crate::broker::mcp::Login),
     /// The read failed, timed out or returned an invalid result.
     Unavailable,
     Failed,
@@ -351,6 +352,9 @@ impl Host<'_> {
         };
         match tokio::time::timeout(READ_TIMEOUT, work).await {
             Ok(Ok(data)) => Ok(data),
+            Ok(Err(e)) => Err(e
+                .downcast::<crate::broker::mcp::Login>()
+                .map_or(Error::Unavailable, Error::Login)),
             _ => Err(Error::Unavailable),
         }
     }

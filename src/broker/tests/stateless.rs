@@ -162,6 +162,25 @@ async fn public_oauth_binds_consent_refresh_and_mcp_to_the_approved_gateway() {
             .await
             .is_err()
     );
+    let (log, _guard) = crate::telemetry::capture::Capture::start();
+    for query in ["error", "legacy", "untrusted", "form", "http", "userinfo"] {
+        let err = b
+            .read_operation(&read(), "mcpSearch", json!({"query":query}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.is::<mcp::Login>(),
+            query == "legacy",
+            "{query}: {err:?}"
+        );
+        assert!(!format!("{err:?}").contains("leak-marker"));
+    }
+    assert!(
+        log.named("plugin.mcp")
+            .iter()
+            .any(|e| e["reason"] == "mcp_error" && e["code"] == "-32020")
+    );
+    assert!(!format!("{:?}", log.events()).contains("leak-marker"));
     expire(&store).await;
     let result = b
         .read_operation(&read(), "mcpSearch", json!({"query":"json"}))
@@ -233,7 +252,21 @@ async fn mcp_reply(headers: HeaderMap, Json(req): Json<Value>) -> Response {
         "2026-07-28"
     );
     assert_eq!(req["method"], "tools/call");
+    assert_eq!(headers["mcp-method"], "tools/call");
+    assert_eq!(headers["mcp-name"], "lookup");
     match req["params"]["arguments"]["query"].as_str().unwrap() {
+        "error" => (StatusCode::BAD_REQUEST,Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32020,"message":"leak-marker"}}))).into_response(),
+        "legacy" => (StatusCode::BAD_REQUEST,Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32042,"message":"leak-marker","data":{"elicitations":[{"mode":"url","url":"https://api.fixture.example/login?code=leak-marker"}]}}}))).into_response(),
+        q @ ("untrusted"|"form"|"http"|"userinfo") => {
+            let url=match q {
+                "untrusted"=>"https://api.fixture.example.evil.example/login",
+                "http"=>"http://api.fixture.example/login",
+                "userinfo"=>"https://other.example@api.fixture.example/login",
+                _=>"https://api.fixture.example/login"
+            };
+            let mode=if q=="form" {"form"} else {"url"};
+            Json(json!({"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required","inputRequests":{"auth":{"method":"elicitation/create","params":{"mode":mode,"url":url}}}}})).into_response()
+        }
         "stream" => {
             assert_eq!(headers["authorization"], "Bearer authorization_code");
             let stream = concat!(

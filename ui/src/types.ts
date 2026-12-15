@@ -35,7 +35,18 @@ export type CredentialForm = {
     max_bytes: number;
   }[];
 };
+export type ChannelPlugin = {
+  plugin: string;
+  name: string;
+  revision: number;
+  connection: number | null;
+  writes: boolean;
+  oauth: boolean;
+  channels: string[];
+  write_channels: string[];
+};
 export type Settings = {
+  plugins?: ChannelPlugin[];
   credential_forms?: CredentialForm[];
   channels?: (Channel & { active: boolean; reply_mode: string; pending_sources: Provider[] })[];
   pending_sources?: Provider[];

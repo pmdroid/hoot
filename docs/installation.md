@@ -255,8 +255,15 @@ If a reverse proxy terminates HTTPS, forward requests to the loopback address, p
 1. Follow [Set up Slack](slack.md) for the app, scopes, redirect URL and all eight `SLACK_` variables. The bot token, app-level token and sign-in client secret serve different purposes.
 2. Run `hoot check`. It checks database migrations, the Slack bot and saved credentials. A fresh installation also checks the Socket Mode handshake. A passed check still requires a browser login to verify the redirect and sign-in credentials.
 3. Start one instance with `hoot serve`. Open `HOOT_PUBLIC_URL`. Choose **Sign in with Slack** as an active Slack workspace owner or admin and confirm **Claim ownership**. Hoot starts paused.
-4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one of [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
+4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one data source. Choose an installed plugin or a bundled app such as [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
 5. Invite Hoot to each channel. Open the setup link or **Activation → Add channel**, verify the channel and select its sources. Select **Activate Hoot**. OpenRouter can charge for setup probes and answers.
+
+Under **Share with this channel**, installed plugins start at **Not shared**.
+Choose **Read only** or, for plugins with write tools, **Read and write**.
+Authorize OAuth writes in Apps first. You can activate a channel with installed
+plugins alone. For an active channel, select **Review**, change the plugin
+access and save. This starts fresh thread context and expires pending replies
+and proposals in that channel.
 
 ## 5. Verify and operate
 

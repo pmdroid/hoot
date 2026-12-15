@@ -481,7 +481,23 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
     Arc::get_mut(&mut p.app.setup).unwrap().endpoint = Some(base);
     let test=p.post("/api/apps/setup/queue/test",json!({"schema_revision":schema,"auth":"queue","fields":{"api_key":"fixture-secret-queue"}})).await?;
     dashboard(&other,&p.headers,"/api/apps/setup/queue/save",Some(json!({"revision":0,"schema_revision":schema,"auth":"queue","candidate":test["candidate"]})),StatusCode::OK).await?;
-    let activation = json!({"revision":workspace(&p.app).await?.revision,"channel":"C1","plugin":{"id":"queue","revision":1,"connection":1}});
+    let paused = p.post("/api/settings/pause", json!({})).await?;
+    let plugin = &paused["plugins"][0];
+    assert_eq!(plugin["plugin"], "queue");
+    assert_eq!(plugin["connection"], 1);
+    let selection = json!({"id":plugin["plugin"],"revision":plugin["revision"],"connection":plugin["connection"],"access":"read"});
+    let activation =
+        json!({"revision":paused["revision"],"channel":"C1","sources":[],"plugins":[selection]});
+    let mut duplicate = activation.clone();
+    duplicate["plugins"] = json!([selection, selection]);
+    dashboard(
+        &p.app,
+        &p.headers,
+        "/api/settings/activate",
+        Some(duplicate),
+        StatusCode::CONFLICT,
+    )
+    .await?;
     let mut refused = activation.clone();
     refused["channel"] = json!("C2");
     dashboard(
@@ -492,7 +508,9 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
         StatusCode::BAD_REQUEST,
     )
     .await?;
-    p.post("/api/settings/activate", activation.clone()).await?;
+    let shared = p.post("/api/settings/activate", activation.clone()).await?;
+    assert_eq!(shared["plugins"][0]["channels"], json!(["C1"]));
+    assert_eq!(shared["pending_sources"], json!(["sentry"]));
     dashboard(
         &other,
         &p.headers,
@@ -894,6 +912,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     let base = format!("http://{}", listener.local_addr()?);
     let challenge = Arc::new(std::sync::Mutex::new(params["code_challenge"].clone()));
     let expected = challenge.clone();
+    let first_list = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mock=axum::Router::new()
         .route("/oauth2/token",axum::routing::post(move |body:axum::body::Bytes| { let challenge=expected.lock().unwrap().clone(); async move {
             let form:std::collections::HashMap<_,_>=url::form_urlencoded::parse(&body).into_owned().collect();
@@ -902,17 +921,26 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())),challenge);
             axum::Json(json!({"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600}))
         }}))
-        .route("/mcp/support",axum::routing::post(|headers:HeaderMap,axum::Json(r):axum::Json<Value>| async move {
+        .route("/mcp/support",axum::routing::post(move |headers:HeaderMap,axum::Json(r):axum::Json<Value>| {
+            let first_list=first_list.clone();
+            async move {
             assert_eq!(headers["authorization"],"Bearer access-1");
             assert_eq!(headers["mcp-protocol-version"],"2026-07-28");
+            assert_eq!(headers["mcp-method"],r["method"].as_str().unwrap());
+            assert_eq!(r["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"],json!({"elicitation":{"url":{}}}));
+            if r["params"]["name"]=="login" || (r["method"]=="tools/list" && first_list.swap(false,std::sync::atomic::Ordering::SeqCst)) {
+                return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required","inputRequests":{"extra":{"method":"elicitation/create","params":{"mode":"url","message":"sensitive-marker","url":"https://api.example.example/authorize?token=login-secret"}}},"requestState":"sensitive-marker"}}));
+            }
             if r["method"]=="tools/call" {
+                assert_eq!(headers["mcp-name"],r["params"]["name"].as_str().unwrap());
                 assert_eq!(r["params"]["name"],"create");
                 return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}}));
             }
             assert_eq!(r["method"],"tools/list");
+            assert!(!headers.contains_key("mcp-name"));
             assert_eq!(r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"2026-07-28");
             axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup"}]}}))
-        }));
+        }}));
     let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     p.app.http = crate::broker::tests::client();
     let broker = view.installed["example"]
@@ -930,6 +958,16 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     .await?;
     drop(broker);
     Arc::get_mut(&mut p.app.setup).unwrap().endpoint = Some(base.clone());
+    let test = json!({"schema_revision":schema,"auth":"example"});
+    let reply = p.post("/api/apps/setup/example/test", test.clone()).await?;
+    assert_eq!(
+        reply,
+        json!({"ok":false,"authorization_urls":["https://api.example.example/authorize?token=login-secret"]})
+    );
+    assert_eq!(
+        p.post("/api/apps/setup/example/test", test).await?["ok"],
+        true
+    );
     let activation = json!({"revision":workspace(&p.app).await?.revision,"channel":"C1","plugin":{"id":"example","revision":1,"connection":1}});
     p.post("/api/settings/activate", activation.clone()).await?;
     let saved:Value=sqlx::query_scalar("SELECT resource FROM channel_grants WHERE plugin_id='example' AND channel='C1' AND approved").fetch_one(&db).await?;
@@ -1024,6 +1062,26 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .await
             .is_err()
     );
+    let mut login_call = call.clone();
+    login_call.args = json!({"name":"login"});
+    let draft = worker::plugin(&worker, &job, &login_call, None)
+        .await
+        .unwrap()
+        .data;
+    let id = uuid::Uuid::new_v4();
+    assert!(
+        worker::plugin(&worker, &job, &login_call, Some((&draft, id)))
+            .await
+            .is_err()
+    );
+    {
+        let notices = p.slack.ephemerals.lock().unwrap();
+        assert_eq!(notices.len(), 1);
+        let (channel, user, text) = &notices[0];
+        assert_eq!((channel, user), (&job.channel, &job.actor));
+        assert!(text.contains("https://api.example.example/authorize?token=login-secret"));
+        assert!(!text.contains("sensitive-marker"));
+    }
     for mode in ["read", "disabled", "read"] {
         change["revision"] = json!(workspace(&p.app).await?.revision);
         change["plugin"]["access"] = json!(mode);

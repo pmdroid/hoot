@@ -341,10 +341,35 @@ pub(super) async fn run(
         None
     };
     let link = plan.source_link();
-    let data = broker
-        .execute(plan, &principal, approval.as_ref())
-        .await
-        .map_err(|e| e.downcast_ref::<Failure>().copied().unwrap_or(failed))?;
+    let data = match broker.execute(plan, &principal, approval.as_ref()).await {
+        Ok(data) => data,
+        Err(e) => {
+            let Some(login) = e.downcast_ref::<broker::mcp::Login>() else {
+                return Err(e.downcast_ref::<Failure>().copied().unwrap_or(failed));
+            };
+            for url in &login.0 {
+                let live = super::plugin_scope(app, job, call).await?;
+                app.tools.verify_http(call, &live, None)?;
+                let text = format!(
+                    "*{}* requested authorization for a shared connection. Check the destination before opening the link. Only continue if you intend to share access.\n*{}*\n<{}>\nAfter signing in, ask Hoot again. Hoot won’t retry automatically.",
+                    call.plugin,
+                    url.origin().ascii_serialization(),
+                    url.as_str().replace('&', "&amp;")
+                );
+                app.slack
+                    .ephemeral(&job.channel, &job.actor, Some(&job.root), &text)
+                    .await
+                    .map_err(|_| Failure::App("Slack"))?;
+            }
+            if call.writes {
+                return Err(failed);
+            }
+            return Ok(Summary {
+                data: json!({"clarification":"Additional authorization is required. Check your private Slack prompt, then ask again."}),
+                link: String::new(),
+            });
+        }
+    };
     let live = super::plugin_scope(app, job, call).await?;
     app.tools.verify_http(call, &live, Some(&data))?;
     Ok(Summary { data, link })

@@ -162,7 +162,9 @@ export type TestRequest = {
   fields?: Record<string, string>;
 };
 /** `candidate` is a short-lived handle to tested but unsaved credentials. */
-export type TestResponse = { ok: true; candidate?: string; expires_in?: number };
+export type TestResponse =
+  | { ok: true; candidate?: string; expires_in?: number }
+  | { ok: false; authorization_urls: string[] };
 export type PrivateChange =
   | { action: "replace"; value: string; name?: string }
   | { action: "clear" };

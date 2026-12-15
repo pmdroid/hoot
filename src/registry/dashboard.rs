@@ -28,16 +28,11 @@ fn stale() -> ApiError {
     )
 }
 
-async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
-    auth::require(&app, &headers, false).await?;
-    let team = &app.config.team_id;
-    let pending:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'plugin',r.plugin_id,'source',r.source)
-    FROM plugin_reviews r LEFT JOIN plugin_installations i USING(team_id,plugin_id)
-    WHERE team_id=$1 AND generation=$2 AND expires_at>now() AND expected=coalesce(i.revision,0) ORDER BY expires_at DESC")
-    .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
-    let installed:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('plugin',plugin_id,'revision',i.revision,'state',i.state,
+pub(crate) async fn installed_apps(app: &App) -> Result<Vec<Value>, sqlx::Error> {
+    sqlx::query_scalar("SELECT jsonb_build_object('plugin',plugin_id,'revision',i.revision,'state',i.state,
     'update',(SELECT jsonb_build_object('failed',failures>0,'version',evidence->'version','notes',evidence->'notes','digest',encode(sha256(candidate),'hex'))
       FROM plugin_checks c WHERE c.team_id=i.team_id AND c.plugin_id=i.plugin_id AND c.publisher=v.publisher AND c.generation=$2 AND c.revision=i.revision),
+    'name',convert_from(v.payload,'UTF8')::json #>> '{manifest.json,setup,plugins,0,display_name}',
     'source',publisher,'version',release,'digest',digest,'connection',(SELECT revision FROM plugin_settings s WHERE s.team_id=i.team_id AND s.plugin_id=i.plugin_id AND s.connection_id='shared'),
     'oauth',convert_from(v.payload,'UTF8')::jsonb #>> '{manifest.json,access,plugins,0,credential,kind}'='oauth2',
     'writes',convert_from(v.payload,'UTF8')::jsonb #> '{manifest.json,tools,providers,0,tools}' @> '[{\"access\":\"write\"}]'::jsonb,
@@ -48,7 +43,17 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
     'previous',(SELECT h.digest FROM plugin_history h WHERE h.team_id=i.team_id AND h.plugin_id=i.plugin_id AND h.digest<>i.digest AND h.reviewed ORDER BY revision DESC LIMIT 1))
     FROM plugin_installations i JOIN plugin_versions v USING(team_id,plugin_id,digest)
     WHERE team_id=$1 AND source='archive' AND state<>'removed' ORDER BY plugin_id")
+    .bind(&app.config.team_id).bind(app.config.generation).fetch_all(&app.db).await
+}
+
+async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
+    auth::require(&app, &headers, false).await?;
+    let team = &app.config.team_id;
+    let pending:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'plugin',r.plugin_id,'source',r.source)
+    FROM plugin_reviews r LEFT JOIN plugin_installations i USING(team_id,plugin_id)
+    WHERE team_id=$1 AND generation=$2 AND expires_at>now() AND expected=coalesce(i.revision,0) ORDER BY expires_at DESC")
     .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
+    let installed = installed_apps(&app).await?;
     let discovery:Vec<Value>=sqlx::query_scalar(
         "WITH cards AS (
             SELECT plugin_id,publisher,release,digest,state,payload,evidence FROM plugin_installations

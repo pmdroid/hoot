@@ -33,6 +33,8 @@ const RESERVED = new Set([
   "accept-encoding",
   "accept",
   "mcp-protocol-version",
+  "mcp-method",
+  "mcp-name",
 ]);
 /** Largest response the host hands to a plugin, and largest request body. */
 export const MAX_RESPONSE = 1024 * 1024;

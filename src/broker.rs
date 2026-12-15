@@ -25,7 +25,7 @@ pub(crate) mod connection;
 mod credential;
 pub(crate) mod graphql;
 pub(crate) mod manifest;
-mod mcp;
+pub(crate) mod mcp;
 pub(crate) mod oauth;
 pub(crate) mod policy;
 pub(crate) mod principal;
@@ -531,7 +531,7 @@ impl Broker {
             url.origin().ascii_serialization() == *origin && declaration.origins.contains(origin),
             "unapproved destination"
         );
-        let body = match (&op.graphql, body) {
+        let mut body = match (&op.graphql, body) {
             (Some(document), variables) => {
                 Some(json!({"query": document, "variables": variables.unwrap_or_default()}))
             }
@@ -542,7 +542,7 @@ impl Broker {
             (None, None) => None,
         };
         if let Some(version) = &op.mcp {
-            let request = body.as_ref().context("MCP requires a JSON body")?;
+            let request = body.as_mut().context("MCP requires a JSON body")?;
             ensure!(
                 mcp::permitted(request, op.access, op.mcp_tool.as_deref()),
                 "unapproved MCP request"
@@ -550,6 +550,14 @@ impl Broker {
             ensure!(
                 request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == *version,
                 "MCP version mismatch"
+            );
+            // Override planner-supplied capabilities, including older SDK bundles.
+            request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+                json!({"elicitation":{"url":{}}});
+            ensure!(
+                request["params"].get("inputResponses").is_none()
+                    && request["params"].get("requestState").is_none(),
+                "unapproved MCP continuation"
             );
         } else if let Some(request) = &body {
             ensure!(
@@ -799,6 +807,7 @@ impl Broker {
             self.http
                 .request(planned.method.clone(), self.wire(&planned.url)),
             planned.mcp.as_deref(),
+            planned.body.as_ref(),
         );
         for (name, value) in headers {
             let mut value = reqwest::header::HeaderValue::from_str(value)
@@ -816,7 +825,15 @@ impl Broker {
             req,
             planned.max_bytes,
             planned.timeout,
-            ResponseKind::operation(planned.mcp.is_some()),
+            if planned.mcp.is_some() {
+                ResponseKind::Mcp(
+                    self.registry
+                        .get(&planned.plugin)
+                        .map_err(Failure::Rejected)?,
+                )
+            } else {
+                ResponseKind::Json
+            },
         )
         .await
     }
@@ -854,6 +871,7 @@ impl Broker {
         let mut req = mcp::negotiate(
             self.http.request(plan.method, self.wire(&plan.url)),
             plan.mcp.as_deref(),
+            plan.body.as_ref(),
         )
         .header("User-Agent", "Hoot");
         for h in headers {
@@ -870,7 +888,11 @@ impl Broker {
             req,
             plan.max_bytes,
             plan.timeout,
-            ResponseKind::operation(plan.mcp.is_some()),
+            if plan.mcp.is_some() {
+                ResponseKind::Mcp(d)
+            } else {
+                ResponseKind::Json
+            },
         )
         .await
         .map_err(Into::into)
@@ -943,23 +965,47 @@ async fn receive(
         .map(|(body, _)| body)
 }
 
-enum ResponseKind {
+enum ResponseKind<'a> {
     Json,
-    Mcp,
+    Mcp(&'a Declaration),
     Registration,
 }
 
-impl ResponseKind {
-    fn operation(mcp: bool) -> Self {
-        if mcp { Self::Mcp } else { Self::Json }
+async fn response_body(
+    response: &mut reqwest::Response,
+    limit: usize,
+    mcp: bool,
+) -> Result<Value, Failure> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| Failure::Unknown(anyhow!("provider response interrupted")))?
+    {
+        if chunk.len() > limit - body.len() {
+            return Err(Failure::Unknown(anyhow!("provider body too large")));
+        }
+        body.extend_from_slice(&chunk);
     }
+    let event_stream = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
+    let value = if event_stream {
+        mcp.then(|| mcp::single_event(&body)).flatten()
+    } else {
+        serde_json::from_slice(&body).ok()
+    };
+    value.ok_or_else(|| Failure::Unknown(anyhow!("invalid provider response")))
 }
 
 async fn receive_page(
     req: reqwest::RequestBuilder,
     limit: usize,
     deadline: Duration,
-    kind: ResponseKind,
+    kind: ResponseKind<'_>,
 ) -> Result<(Value, String), Failure> {
     tokio::time::timeout(deadline, async {
         let mut response = req.send().await.map_err(|e| {
@@ -975,12 +1021,27 @@ async fn receive_page(
         if status.is_redirection() {
             return Err(Failure::Unknown(anyhow!("unauthorized redirect")));
         }
-        if retry::status(status.as_u16().into()) {
-            return Err(Failure::Temporary(retry::Temporary(retry::after(
-                &response,
-            ))));
-        }
         if !status.is_success() {
+            let temporary = retry::status(status.as_u16().into());
+            if let ResponseKind::Mcp(declaration) = kind
+                && let Ok(Ok(value)) = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    response_body(&mut response, limit.min(64 * 1024), true),
+                )
+                .await
+            {
+                let result = mcp::check_reply(&value, declaration, status);
+                if let Err(Failure::Rejected(err)) = result
+                    && (!temporary || err.is::<mcp::Login>())
+                {
+                    return Err(Failure::Rejected(err));
+                }
+            }
+            if temporary {
+                return Err(Failure::Temporary(retry::Temporary(retry::after(
+                    &response,
+                ))));
+            }
             return Err(Failure::Rejected(anyhow!("provider rejected request")));
         }
         if matches!(kind, ResponseKind::Registration)
@@ -1007,33 +1068,12 @@ async fn receive_page(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| Failure::Unknown(anyhow!("invalid pagination")))?
             .join(",");
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| Failure::Unknown(anyhow!("provider response interrupted")))?
-        {
-            if chunk.len() > limit - body.len() {
-                return Err(Failure::Unknown(anyhow!("provider body too large")));
-            }
-            body.extend_from_slice(&chunk);
+        let value =
+            response_body(&mut response, limit, matches!(kind, ResponseKind::Mcp(_))).await?;
+        if let ResponseKind::Mcp(declaration) = kind {
+            mcp::check_reply(&value, declaration, status)?;
         }
-        let event_stream = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
-        let value = if event_stream {
-            matches!(kind, ResponseKind::Mcp)
-                .then(|| mcp::single_event(&body))
-                .flatten()
-        } else {
-            serde_json::from_slice(&body).ok()
-        };
-        value
-            .map(|v| (v, links))
-            .ok_or_else(|| Failure::Unknown(anyhow!("invalid provider response")))
+        Ok((value, links))
     })
     .await
     .map_err(|_| Failure::Unknown(anyhow!("provider timeout")))?
