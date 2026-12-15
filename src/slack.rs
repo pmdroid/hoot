@@ -7,7 +7,7 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{Channel, Config, Delivery, FileError, Job, Member, Slack, VisualPost};
+use crate::{Channel, Config, Delivery, EditDelivery, FileError, Job, Member, Slack, VisualPost};
 
 pub mod handoff;
 mod markdown;
@@ -71,11 +71,15 @@ pub(crate) fn timestamp(ts: &str) -> bool {
 
 async fn request(builder: RequestBuilder) -> Result<(StatusCode, Value)> {
     // Never carry a Slack error body, request URL, or bearer token into an error.
-    let mut response = builder
+    let response = builder
         .timeout(Duration::from_secs(8))
         .send()
         .await
         .map_err(|_| anyhow!("Slack unavailable"))?;
+    response_data(response).await
+}
+
+async fn response_data(mut response: reqwest::Response) -> Result<(StatusCode, Value)> {
     let status = response.status();
     if !status.is_success() {
         return Ok((status, Value::Null));
@@ -288,6 +292,7 @@ pub(crate) fn proposal_update(
     job: &Job,
     ts: &str,
     outcome: Option<&crate::actions::Outcome>,
+    authorized: bool,
 ) -> Result<Value> {
     use crate::actions::Outcome::*;
     ensure!(
@@ -302,12 +307,14 @@ pub(crate) fn proposal_update(
     let mut headline = match outcome {
         None => "⏳ Applying change…".into(),
         Some(Expired) => "Approval expired".into(),
+        Some(Cancelled) if !authorized => "Cancelled".into(),
         Some(Cancelled) => format!("Cancelled by {actor}"),
         Some(Changed) => "Access or the proposal changed. Request a fresh proposal.".into(),
         Some(Failed) => "Could not apply this change.".into(),
         Some(Unknown) => "The outcome could not be verified. I won’t retry this change.".into(),
         Some(Configured) => "✅ Settings updated".into(),
         Some(Started) => "✅ Started".into(),
+        Some(Succeeded { .. }) if !authorized => "✅ Change applied".into(),
         Some(Succeeded {
             label,
             title: approved,
@@ -340,7 +347,7 @@ pub(crate) fn proposal_update(
             result
         }
     };
-    if !matches!(outcome, None | Some(Cancelled | Expired)) {
+    if authorized && !matches!(outcome, None | Some(Cancelled | Expired)) {
         headline.push_str(&format!("\nApproved by {actor}"));
     }
     let mut blocks =
@@ -839,13 +846,49 @@ impl Slack for Client {
         Ok(())
     }
 
-    async fn update(&self, body: &Value) -> Delivery {
-        let Ok((status, data)) = request(self.api_post("chat.update").json(body)).await else {
-            return Delivery::Uncertain;
+    async fn update(&self, body: &Value) -> EditDelivery {
+        use EditDelivery::*;
+        let Ok(response) = self
+            .api_post("chat.update")
+            .json(body)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        else {
+            return Uncertain;
         };
+        let delay = crate::providers::retry::after(&response)
+            .as_secs()
+            .clamp(1, 86400) as u32;
+        let Ok((status, data)) = response_data(response).await else {
+            return Uncertain;
+        };
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return RetryAfter(delay);
+        }
+        if status.is_client_error() {
+            return Rejected("slack_rejected");
+        }
+        if data["ok"] == false {
+            return match data["error"].as_str() {
+                Some("ratelimited" | "rate_limited") => RetryAfter(delay),
+                Some("message_not_found" | "cant_update_message") => Rejected("target_missing"),
+                Some("invalid_auth" | "token_revoked" | "account_inactive" | "token_expired") => {
+                    Rejected("installation_invalid")
+                }
+                Some(
+                    "channel_not_found" | "is_archived" | "not_in_channel" | "no_permission"
+                    | "missing_scope",
+                ) => Rejected("channel_inaccessible"),
+                Some(
+                    "internal_error" | "fatal_error" | "service_unavailable" | "request_timeout",
+                ) => Uncertain,
+                _ => Rejected("slack_rejected"),
+            };
+        }
         match delivery(status, &data, body["channel"].as_str().unwrap_or_default()) {
-            Delivery::Sent(ts) if body["ts"] != ts => Delivery::Uncertain,
-            result => result,
+            Delivery::Sent(ts) if body["ts"] == ts => Applied(ts),
+            _ => Uncertain,
         }
     }
 

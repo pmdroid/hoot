@@ -698,9 +698,10 @@ pub async fn uncertain(app: &App, job: &Job) -> Result<()> {
 
 async fn release(app: &App, job: &Job, next: &str) -> Result<()> {
     let updated = sqlx::query(
-        "UPDATE queue_runs SET stage=$3, token=NULL, lease_until=NULL,
-            ready_at=clock_timestamp() + (interval '1 second' * (1 << attempts)),
-            text=CASE WHEN $3='cancelled' THEN '' ELSE text END,
+        "UPDATE queue_runs SET stage=CASE WHEN edit_version=1 THEN 'read' ELSE $3 END,
+            token=NULL, lease_until=NULL,
+            ready_at=greatest(ready_at,clock_timestamp() + (interval '1 second' * (1 << attempts))),
+            text=CASE WHEN $3='cancelled' AND edit_version IS DISTINCT FROM 1 THEN '' ELSE text END,
             slack_parts=CASE WHEN $3='cancelled' THEN NULL ELSE slack_parts END,
             answer=CASE WHEN $3='cancelled' THEN NULL ELSE answer END
          WHERE id=$1 AND token=$2 AND lease_until > clock_timestamp()

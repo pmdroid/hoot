@@ -989,9 +989,9 @@ async fn proposal_edits_replace_controls_only_on_the_bound_reply() -> Result<()>
         identifier: Some("M-1".into()),
         link: Some("https://evil.example/issue/M-1".into()),
     };
-    assert!(proposal_update(&job, ROOT, None).is_err());
-    let body = proposal_update(&job, TS, Some(&outcome))?;
-    assert!(matches!(client.update(&body).await,Delivery::Sent(ts) if ts==TS));
+    assert!(proposal_update(&job, ROOT, None, true).is_err());
+    let body = proposal_update(&job, TS, Some(&outcome), true)?;
+    assert_eq!(client.update(&body).await, EditDelivery::Applied(TS.into()));
     server.abort();
     Ok(())
 }

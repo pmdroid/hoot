@@ -779,6 +779,9 @@ async fn job_catalog(app: &App, job: &Job) -> Result<Arc<agent::Catalog>> {
 }
 
 pub async fn process(app: &App, job: &Job) -> Result<()> {
+    if job.stage == Stage::Send && job.edit_of.is_some() {
+        return queue::edits::deliver(app, job).await;
+    }
     let mut scoped = app.clone();
     scoped.tools = job_catalog(app, job).await?;
     let app = &scoped;
@@ -865,20 +868,6 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 queue::cancel(app, job).await?;
                 finish("cancelled", "delivery_denied", started);
                 return Ok(());
-            }
-            if job.edit_of.is_some() {
-                let delivery = queue::guard(app, job, queue::edits::update(app, job)).await??;
-                // Replacing the same blocks is idempotent even after a lost response.
-                return settle(
-                    app,
-                    job,
-                    match delivery {
-                        Delivery::Uncertain => Delivery::Retry,
-                        other => other,
-                    },
-                    started,
-                )
-                .await;
             }
             if let Some(visual) = crate::visuals::stored(app, job).await? {
                 return crate::visuals::deliver(app, job, visual, started).await;

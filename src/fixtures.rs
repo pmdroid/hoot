@@ -229,12 +229,14 @@ impl Slack for FakeSlack {
         ensure!(!self.reject_status.load(Ordering::Relaxed), "unsupported");
         Ok(())
     }
-    async fn update(&self, body: &Value) -> Delivery {
+    async fn update(&self, body: &Value) -> EditDelivery {
         self.updates.lock().unwrap().push(body.clone());
-        if self.lost.swap(false, Ordering::Relaxed) {
-            Delivery::Uncertain
+        if self.rate_limit.swap(false, Ordering::Relaxed) {
+            EditDelivery::RetryAfter(90)
+        } else if self.lost.swap(false, Ordering::Relaxed) {
+            EditDelivery::Uncertain
         } else {
-            Delivery::Sent(body["ts"].as_str().unwrap().into())
+            EditDelivery::Applied(body["ts"].as_str().unwrap().into())
         }
     }
     async fn post(&self, j: &Job, text: &str) -> Delivery {

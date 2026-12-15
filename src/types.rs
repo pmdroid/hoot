@@ -128,6 +128,13 @@ pub enum Delivery {
     Rejected,
     Uncertain,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditDelivery {
+    Applied(String),
+    RetryAfter(u32),
+    Uncertain,
+    Rejected(&'static str),
+}
 /// One inline visual. Every field is plain text or an opaque Slack or Hoot ID.
 /// The HTML source never travels with a post.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,7 +331,7 @@ pub trait Slack: Send + Sync {
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
     async fn acknowledge(&self, job: &Job) -> anyhow::Result<()>;
     async fn working(&self, job: &Job, status: &str) -> anyhow::Result<()>;
-    async fn update(&self, body: &serde_json::Value) -> Delivery;
+    async fn update(&self, body: &serde_json::Value) -> EditDelivery;
     async fn post(&self, job: &Job, text: &str) -> Delivery;
     async fn reconcile(&self, job: &Job) -> anyhow::Result<Option<String>>; // Some(reply_ts) or leave uncertain
 }
