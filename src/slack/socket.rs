@@ -148,6 +148,9 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
 // Recover the thread and destination from our sent receipt, never button text.
 async fn button(app: &App, p: &Value) -> Result<()> {
     let cfg = &app.config;
+    if let Some(click) = crate::visuals::click(p, &cfg.team_id, &cfg.app_id) {
+        return crate::visuals::admit(app, click).await;
+    }
     if p["type"] != "block_actions"
         || p["team"]["id"] != cfg.team_id
         || p["api_app_id"] != cfg.app_id

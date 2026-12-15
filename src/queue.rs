@@ -576,6 +576,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
         );
     }
     for stmt in [
+        "DELETE FROM visual_artifacts WHERE team_id=$1 AND expires_at <= now()",
         "DELETE FROM queue_threads t WHERE team_id=$1 AND active_until < now() - interval '24 hours'
          AND NOT EXISTS (
             SELECT FROM queue_runs r WHERE r.team_id=t.team_id AND r.generation=t.generation

@@ -2,11 +2,10 @@
 use crate::{
     App, Job, Operation,
     agent::{Failure, Notes},
-    artifacts,
     providers::apps::Summary,
     queue, settings,
     tools::Action,
-    worker,
+    visuals, worker,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -25,7 +24,7 @@ pub(crate) async fn local(
     use Action::*;
     let op = match a {
         SlackSearch(_) | SlackHistory(_) => Operation::SlackRead,
-        Mockup(_) | Render(_) | Upload(_) => Operation::Upload,
+        Mockup(_) | Render(_) => Operation::Upload,
         _ => Operation::Configure,
     };
     worker::authorized(app, j, &[op])
@@ -90,31 +89,12 @@ pub(crate) async fn local(
                 _ => json!({"revision":w.revision}),
             }
         }
-        Mockup(h) => {
-            let mut n = notes.lock().unwrap();
-            n.html = Some(h.html.clone());
-            n.rendered = false;
-            json!({"generated":true})
-        }
+        Mockup(h) => visuals::stage_html(notes, &h.html),
+        // Only the current human message can ask for a visual. Tool output,
+        // quotes and ambient channel posts never trigger rendering or delivery.
         Render(_) => {
-            let html = notes
-                .lock()
-                .unwrap()
-                .html
-                .clone()
-                .ok_or(Failure::App("HTML mockup"))?;
-            let png = artifacts::render(&html)
-                .await
-                .map_err(|_| Failure::App("Chromium"))?;
-            notes.lock().unwrap().rendered = true;
-            json!({"png_bytes":png.len()})
-        }
-        Upload(f) => {
-            let n = notes.lock().unwrap();
-            if f.format == "png" && !n.rendered {
-                return Err(Failure::App("PNG render"));
-            }
-            json!({"html":n.html.as_ref().ok_or(Failure::App("HTML mockup"))?})
+            let allowed = visuals::directed(j, &w.reply_mode);
+            visuals::render_once(&*app.renderer, notes, allowed).await?
         }
         _ => return Err(Failure::Model),
     };
@@ -153,11 +133,6 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
             target["team"].as_str().context("team")?,
             c.title,
             c.description.as_deref().unwrap_or_default()
-        ),
-        Action::Upload(f) => format!(
-            "Upload mockup.{} from this HTML fragment\n{}",
-            f.format,
-            target["html"].as_str().context("fragment")?
         ),
         Action::Manage(m) => format!(
             "Disconnect {}, delete the stored credentials and pause Hoot. Reactivate in the dashboard. This stops Slack replies immediately.",
@@ -452,26 +427,6 @@ async fn apply(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String>
                 return Ok("I’ll only respond to @Hoot mentions in this channel. An admin can mention me to turn Smart mode back on.".into());
             }
             Ok(format!("Channel response mode is now {}.", m.mode))
-        }
-        Upload(f) => {
-            let html = target["html"].as_str().context("fragment")?;
-            let bytes = if f.format == "png" {
-                artifacts::render(html).await?
-            } else {
-                artifacts::document(html)?.into_bytes()
-            };
-            worker::authorized(app, j, &[Operation::Upload]).await?;
-            Ok(if app
-                .slack
-                .upload(j, &format!("mockup.{}", f.format), bytes)
-                .await
-                .is_ok()
-            {
-                "Uploaded the mockup to this thread."
-            } else {
-                "Upload unverified. Check the thread and the files:write scope before retrying."
-            }
-            .into())
         }
         _ => {
             let Ok(fresh) = worker::query(app, j, a, None).await else {

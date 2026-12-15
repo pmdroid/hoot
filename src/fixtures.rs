@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 pub fn config() -> Config {
@@ -32,6 +32,7 @@ pub async fn app(db: PgPool) -> App {
     let mut app = App::new(db, config()).unwrap();
     app.slack = Arc::new(FakeSlack::default());
     app.providers = Arc::new(FakeProviders::default());
+    app.renderer = Arc::new(FakeRenderer::default());
     initialize(&app).await.unwrap();
     app
 }
@@ -49,7 +50,16 @@ pub struct FakeSlack {
     pub reject_reaction: AtomicBool,
     pub statuses: Mutex<Vec<(String, String, bool)>>,
     pub reject_status: AtomicBool,
-    pub uploads: Mutex<Vec<(String, String, Vec<u8>)>>,
+    /// Private uploads: name, title and bytes.
+    pub files: Mutex<Vec<(String, String, Vec<u8>)>>,
+    /// Inline visual posts: run, root and the exact chat.postMessage body.
+    pub visuals: Mutex<Vec<(uuid::Uuid, String, Value)>>,
+    /// Direct-message files: user, name and bytes.
+    pub direct: Mutex<Vec<(String, String, Vec<u8>)>>,
+    /// Ephemeral notices: channel, user and text.
+    pub ephemerals: Mutex<Vec<(String, String, String)>>,
+    /// Slack answers missing_scope for files:write.
+    pub missing_files_scope: AtomicBool,
     pub external: AtomicBool,
     pub removed: AtomicBool,
     pub offline: AtomicBool,
@@ -70,11 +80,58 @@ impl Slack for FakeSlack {
     async fn recent(&self, _: &str, _: &str) -> Result<Value> {
         Ok(serde_json::json!([]))
     }
-    async fn upload(&self, j: &Job, name: &str, data: Vec<u8>) -> Result<()> {
-        self.uploads
+    async fn upload_private(
+        &self,
+        name: &str,
+        title: &str,
+        data: Vec<u8>,
+    ) -> Result<String, FileError> {
+        if self.missing_files_scope.load(Ordering::Relaxed) {
+            return Err(FileError::MissingScope);
+        }
+        let mut files = self.files.lock().unwrap();
+        files.push((name.into(), title.into(), data));
+        Ok(format!("F{:08}", files.len()))
+    }
+    async fn send_private(&self, user: &str, name: &str, data: Vec<u8>) -> Result<(), FileError> {
+        if self.missing_files_scope.load(Ordering::Relaxed) {
+            return Err(FileError::MissingScope);
+        }
+        self.direct
             .lock()
             .unwrap()
-            .push((j.root.clone(), name.into(), data));
+            .push((user.into(), name.into(), data));
+        Ok(())
+    }
+    async fn post_visual(&self, j: &Job, v: &VisualPost) -> Delivery {
+        // The real body builder, so tests see the exact Slack payload.
+        let Some(body) = crate::slack::visual_message(j.id, &j.actor, &j.channel, &j.root, v)
+        else {
+            return Delivery::Rejected;
+        };
+        self.visuals
+            .lock()
+            .unwrap()
+            .push((j.id, j.root.clone(), body));
+        let mut sent = self.sent.lock().unwrap();
+        sent.push((j.id, j.actor.clone(), j.root.clone(), v.caption.clone()));
+        if self.lost.swap(false, Ordering::Relaxed) {
+            Delivery::Uncertain
+        } else {
+            Delivery::Sent(format!("200.{:06}", sent.len()))
+        }
+    }
+    async fn ephemeral(
+        &self,
+        channel: &str,
+        user: &str,
+        _: Option<&str>,
+        text: &str,
+    ) -> Result<()> {
+        self.ephemerals
+            .lock()
+            .unwrap()
+            .push((channel.into(), user.into(), text.into()));
         Ok(())
     }
     async fn verify(&self) -> Result<()> {
@@ -151,6 +208,24 @@ impl Slack for FakeSlack {
             .iter()
             .position(|s| s.0 == j.id)
             .map(|i| format!("200.{:06}", i + 1)))
+    }
+}
+
+/// Counts renders and returns a small valid PNG unless told to fail.
+#[derive(Default)]
+pub struct FakeRenderer {
+    pub calls: AtomicUsize,
+    pub fail: AtomicBool,
+}
+#[async_trait]
+impl crate::artifacts::Renderer for FakeRenderer {
+    async fn render(&self, html: &str) -> Result<Vec<u8>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        ensure!(!self.fail.load(Ordering::Relaxed), "renderer crashed");
+        crate::artifacts::document(html)?;
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&(html.len() as u32).to_be_bytes());
+        Ok(png)
     }
 }
 
