@@ -20,11 +20,14 @@ test("the public GitHub tools keep their names and bind to the execution handler
     ["github_get_commit", "commit"],
     ["github_get_issue", "issue"],
     ["github_get_pull_request", "pull"],
+    ["github_get_workflow_run", "run"],
     ["github_list_checks", "checks"],
     ["github_list_issues", "issues"],
     ["github_list_pull_request_files", "files"],
     ["github_list_pull_requests", "pulls"],
     ["github_list_repositories", "repositories"],
+    ["github_list_workflow_runs", "runs"],
+    ["github_list_workflows", "workflows"],
     ["github_read_file", "contents"],
     ["github_search_code", "search"],
   ]);
@@ -71,18 +74,14 @@ test("checks description and SKILL.md state the one-commit rule", () => {
   const description = byName().get("github_list_checks").description;
   const skill = readFileSync(join(import.meta.dir, "SKILL.md"), "utf8");
   for (const text of [description, skill]) {
-    for (const phrase of [
-      "at read time",
-      "never a time interval",
-      "yesterday",
-      "last 24 hours",
-      "workflow history tools",
-      "which SHA was checked",
-    ])
+    for (const phrase of ["at read time", "never a time interval", "yesterday", "last 24 hours"])
       expect(text).toContain(phrase);
   }
   expect(description).toContain("one commit, branch or tag at read time");
+  expect(description).toContain("workflow history tools");
+  expect(description).toContain("which SHA was checked");
   expect(skill).toContain("one commit at read time");
+  expect(skill).toContain("a latest success does not rule out a failed earlier attempt");
 });
 
 test("provider instructions cover discovery, refs, paging, excerpts and PRs versus issues and checks", () => {

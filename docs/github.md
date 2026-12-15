@@ -7,7 +7,7 @@ Use a dedicated GitHub App for one account or organization. Hoot signs requests 
 ## Configure the GitHub App
 
 1. In [GitHub developer settings](https://github.com/settings/apps), open your GitHub App. Set **Setup URL** under **Post installation** to `https://hoot.example.com/auth/github/callback` using your public Hoot origin. Enable redirect on update. Leave **Request user authorization (OAuth) during installation** off. No webhook is needed.
-2. Give **Contents**, **Issues**, **Pull requests** and **Checks** read-only repository permissions. Metadata comes with the app.
+2. Give **Contents**, **Issues**, **Pull requests** and **Checks** read-only repository permissions. Metadata comes with the app. Optionally grant **Actions** read-only for workflow history (`github_list_workflows`, `github_list_workflow_runs`, `github_get_workflow_run`), which works on user OAuth connections today; GitHub App tokens do not request **Actions** yet, so those three tools fail closed on GitHub App connections while the remaining tools keep working.
 3. Generate an RSA private key. As an admin over HTTPS, open **Apps → GitHub → GitHub App credentials**. Enter the numeric App ID, slug and owner login. Choose the PEM file (up to 8192 bytes) and save. Hoot encrypts it in PostgreSQL. Never paste the key into Slack or commit it.
 4. Alternatively, mount the PEM read-only and configure all four environment variables before starting Hoot. Use the numeric App ID from General, the slug from `github.com/apps/<slug>` and the login of the intended installation account.
 
@@ -40,6 +40,8 @@ The GitHub tools run through the bundled [GitHub plugin](https://github.com/pmdr
 
 `github_list_checks` inspects one commit at read time, never a time interval. Each call fetches one page of 50 check runs (`page` 1–10, defaulting to 1; pages above 1 require a 40-character commit SHA as `git_ref`) with optional `filter` (`latest` default, or `all` to include superseded runs), pins the single `sha` across the page, counts all rows on the page by status/conclusion, and returns up to 20 rows ordered non-success first then newest first alongside `partial` and `coverage` (`scope`, `pages`, `seen`, `total`, `reason` such as `more_pages`, `row_cap`, or `unknown_total`). An empty or partial result is never treated as a pass.
 
+`github_list_workflows`, `github_list_workflow_runs`, and `github_get_workflow_run` inspect GitHub Actions workflows and run history (requiring **Actions** read-only permission, available on user OAuth connections today). `github_list_workflow_runs` filters `created` over an explicit `start`..`end` window of at most 24 hours in UTC, reads up to 6 pages of 50 runs within the 12-request budget, deduplicates runs by ID across pages, echoes `counts` and up to 30 runs (non-success first, then newest first), and flags `search_cap` (above 1,000 matches), `more_pages`, `request_budget`, or `row_cap`; runs created before the window and re-run inside it are not included, and `branch` matches `head_branch` rather than PR target `pr_base`.
+
 Tool names, descriptions, input schemas, examples and the GitHub agent instructions are declared in [`plugins/github/tools.ts`](https://github.com/pmdroid/hoot/blob/main/plugins/github/tools.ts) with the `@pmdroid/hoot` SDK and built into the bundled tool manifest. Hoot no longer has built-in definitions or core prompt text for these tools. Every tool is read-only. The instructions tell the model to discover repositories first, pass a branch, tag or SHA as `git_ref`, page excerpts with `start_line`, report partial lists, and use a pull request's `head_sha` for checks. Models only see the tools and instructions in channels where GitHub is connected and approved. Before each call Hoot still validates the arguments against its own limits, rechecks the live channel scope and installation membership, and refuses secret files. No earlier result, including one from another server, authorizes a later call. Each tool calls one plugin handler with a stable ID:
 
 | Tool | Handler |
@@ -53,6 +55,9 @@ Tool names, descriptions, input schemas, examples and the GitHub agent instructi
 | `github_get_issue` | `issue` |
 | `github_list_pull_request_files` | `files` |
 | `github_list_checks` | `checks` |
+| `github_list_workflows` | `workflows` |
+| `github_list_workflow_runs` | `runs` |
+| `github_get_workflow_run` | `run` |
 
 ## Generated Apps screen
 

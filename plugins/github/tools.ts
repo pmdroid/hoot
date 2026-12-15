@@ -1,7 +1,9 @@
-import { defineTools, tool, utf8, z } from "../../packages/sdk/tools";
+import { decimalPattern, defineTools, tool, utf8, z } from "../../packages/sdk/tools";
 import { definePlugin, defineSkill } from "../../packages/sdk/index";
+import { timestampPattern } from "../window";
 import { coverageFields } from "./coverage";
 import plugin from "./index";
+import { RUN_STATUSES } from "./projection";
 
 const SEGMENT = String.raw`(?!\.\.?(?:/|$))[A-Za-z0-9._-]{1,100}`;
 const U32 = 4294967295;
@@ -35,6 +37,8 @@ const state = z
   .enum(["open", "closed", "all"])
   .optional()
   .describe("open (default), closed or all. Choose all to include both.");
+const decimal = z.string().regex(new RegExp(`^${decimalPattern("18446744073709551615")}$`));
+const timestamp = z.string().regex(timestampPattern);
 const read = ["github"] as const;
 
 const string = z.string().nullable(),
@@ -86,6 +90,22 @@ const check = z.strictObject({
   started: string,
   completed: string,
 });
+const workflowRun = z.strictObject({
+  id: z.string().min(1).max(20),
+  workflow_id: z.string().min(1).max(20),
+  name: string,
+  number: int,
+  attempt: int,
+  event: string,
+  branch: string,
+  sha: z.string().min(40).max(40).nullable(),
+  pr_base: string,
+  status: string,
+  conclusion: string,
+  created: string,
+  started: string,
+  updated: string,
+});
 const output = {
   repositories: z.strictObject({
     owner: z.string(),
@@ -118,6 +138,30 @@ const output = {
     counts: checkCounts,
     checks: z.array(check).max(20),
   }),
+  workflows: z.strictObject({
+    page: z.number().int().min(1).max(10),
+    ...coverageFields(z),
+    workflows: z
+      .array(
+        z.strictObject({
+          id: z.string().min(1).max(20),
+          name: string,
+          path: string,
+          state: string,
+        }),
+      )
+      .max(30),
+  }),
+  runs: z.strictObject({
+    start: z.string().max(32),
+    end: z.string().max(32),
+    time_field: z.enum(["created"]),
+    page: z.number().int().min(1).max(20),
+    ...coverageFields(z),
+    counts: checkCounts,
+    runs: z.array(workflowRun).max(30),
+  }),
+  run: workflowRun,
 };
 
 const tools = defineTools({
@@ -298,6 +342,76 @@ const tools = defineTools({
       example: { repo: "api", git_ref: "main" },
     }),
     tool({
+      name: "list_workflows",
+      operation: "workflows",
+      output: output.workflows,
+      access: "read",
+      capabilities: read,
+      description:
+        "List GitHub Actions workflows in a repository with numeric ID, name, path and state (up to 30 per page). Pass workflow_id to github_list_workflow_runs to filter to one workflow.",
+      input: z.strictObject({
+        repo,
+        page: z.number().int().min(1).max(10).optional().describe("Page of 30 workflows, 1 to 10."),
+      }),
+      example: { repo: "api" },
+    }),
+    tool({
+      name: "list_workflow_runs",
+      operation: "runs",
+      output: output.runs,
+      access: "read",
+      capabilities: read,
+      description:
+        "List GitHub Actions runs in an explicit UTC window (at most 24 hours on created). Returns counts across read pages and up to 30 runs (non-success first). branch filters head_branch; for PR runs targeting main use event pull_request and check pr_base. Runs created before the window and re-run inside it are excluded. Continue with page on more_pages or narrow start and end on search_cap.",
+      input: z.strictObject({
+        repo,
+        start: timestamp.describe(
+          "Inclusive start with timezone on created, at most 24h before end.",
+        ),
+        end: timestamp.describe("Exclusive end with timezone on created, after start and <=24h."),
+        branch: gitRef
+          .optional()
+          .describe("Head branch filter (PR head_branch, not base), <=200 chars."),
+        event: z
+          .string()
+          .regex(/^[a-z][a-z0-9_]{0,49}$/)
+          .optional()
+          .describe("Trigger event (e.g. push, pull_request, schedule)."),
+        status: z
+          .enum(RUN_STATUSES)
+          .optional()
+          .describe("Status or conclusion (e.g. completed, failure, success, in_progress)."),
+        head_sha: z
+          .string()
+          .regex(/^[0-9a-f]{40}$/)
+          .optional()
+          .describe("40-character lowercase commit SHA filter."),
+        workflow_id: decimal.optional().describe("Decimal workflow_id from github_list_workflows."),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(20)
+          .optional()
+          .describe("Starting page of 50 runs, 1 to 20."),
+      }),
+      example: { repo: "api", start: "2026-12-10T00:00:00Z", end: "2026-12-10T23:59:59Z" },
+    }),
+    tool({
+      name: "get_workflow_run",
+      operation: "run",
+      output: output.run,
+      access: "read",
+      capabilities: read,
+      description:
+        "Read one GitHub Actions workflow run by numeric run_id: workflow_id, attempt, event, branch, sha, pr_base, status, conclusion and timestamps. Never pass a URL.",
+      input: z.strictObject({
+        repo,
+        run_id: decimal.describe("Decimal GitHub Actions run ID, 1–20 digits. Never a URL."),
+      }),
+      example: { repo: "api", run_id: "49616421435" },
+    }),
+    tool({
       name: "list_issues",
       operation: "issues",
       output: output.issues,
@@ -342,6 +456,9 @@ export default definePlugin({
         "github_get_pull_request",
         "github_list_pull_request_files",
         "github_list_checks",
+        "github_list_workflows",
+        "github_list_workflow_runs",
+        "github_get_workflow_run",
         "github_list_issues",
         "github_get_issue",
       ],

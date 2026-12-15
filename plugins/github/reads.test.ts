@@ -331,3 +331,116 @@ test("OAuth checks still fit in 12 requests when membership is on page 10", () =
     headSha,
   );
 });
+
+const schema = (n: string) => githubTools.tools.find((t) => t.name === n)!.output!;
+function runTool(op: "workflows" | "runs" | "run", t: string, a: any, res: unknown[]) {
+  const step = run(op, a, [membership, ...res]);
+  if (!("done" in step)) throw new Error(`expected ${op}`);
+  expect(schema(t).safeParse(step.done.data).success).toBe(true);
+  return step.done.data as any;
+}
+const runs = (a: any, res: unknown[]) => runTool("runs", "list_workflow_runs", a, res);
+const act = (id: number, over: Record<string, unknown> = {}) => {
+  const ts = `2026-12-15T18:3${Math.min(9, id % 10)}`;
+  return {
+    id,
+    workflow_id: 454547110,
+    name: "CI",
+    run_number: 100 + id,
+    run_attempt: 1,
+    event: "push",
+    head_branch: "main",
+    head_sha: headSha,
+    pull_requests: [],
+    status: "completed",
+    conclusion: "success",
+    created_at: `${ts}:00Z`,
+    run_started_at: `${ts}:00Z`,
+    updated_at: `${ts}:30Z`,
+    html_url: `https://github.com/ACME/hoot/actions/runs/${id}`,
+    ...over,
+  };
+};
+const win = { start: "2026-12-15T18:00:00Z", end: "2026-12-15T19:00:00Z" };
+
+test("runs sort failures first across pages, dedupe, keep pr_base, and enforce caps", () => {
+  const pr2 = act(2, {
+    event: "pull_request",
+    head_branch: "feat/x",
+    pull_requests: [{ base: { ref: "main" } }],
+  });
+  const new1 = { created_at: "2026-12-15T18:59:00Z", updated_at: "2026-12-15T18:59:30Z" };
+  const fail = act(3, { conclusion: "failure", created_at: "2026-12-15T18:20:00Z" });
+  const r = runs({ repo, ...win }, [
+    { total_count: 4, workflow_runs: [act(1, new1), pr2] },
+    { total_count: 4, workflow_runs: [pr2, fail] },
+  ]);
+  expect([r.partial, r.runs.map((x: any) => x.id)]).toEqual([false, ["3", "1", "2"]]);
+  expect(r.coverage).toMatchObject({ pages: 2, seen: 3, total: 4, reason: null });
+  expect(r.counts).toMatchObject({ failure: 1, success: 2, pending: 0, other: 0 });
+  expect(r.runs[2]).toMatchObject({ id: "2", branch: "feat/x", pr_base: "main" });
+  const brCall = run("runs", { repo, ...win, branch: "release/v1.2" }, [membership]) as any;
+  expect(brCall.call.query.branch).toBe("release/v1.2");
+
+  const p50 = (base: number, total_count = 1500) => ({
+    total_count,
+    workflow_runs: Array.from({ length: 50 }, (_, i) => act(base + i)),
+  });
+  const six = Array.from({ length: 6 }, (_, i) => p50(i * 100 + 1));
+  expect(runs({ repo, ...win }, six).coverage).toMatchObject({ pages: 6, reason: "search_cap" });
+  expect(runs({ repo, ...win }, six).partial).toBe(true);
+  const other = { repositories: Array(30).fill({ owner: { login: "acme" }, name: "other" }) };
+  const reqs = [...Array(8).fill(other), membership, ...[1, 101, 201].map((b) => p50(b, 200))];
+  const budget = run("runs", { repo, ...win }, reqs) as any;
+  expect("done" in budget && schema("list_workflow_runs").safeParse(budget.done.data).success).toBe(
+    true,
+  );
+  expect(budget.done.data.coverage).toMatchObject({ pages: 3, reason: "request_budget" });
+  expect(budget.done.data.partial).toBe(true);
+});
+
+test("runs handle empty windows, workflow_id filter, and invalid ranges", () => {
+  const tz = { start: "2026-12-15T20:00:00+02:00", end: "2026-12-15T21:00:00+02:00" };
+  const empty = runs({ repo, ...tz }, [{ total_count: 0, workflow_runs: [] }]);
+  expect(empty).toMatchObject({ ...win, time_field: "created", partial: false });
+  expect(empty.coverage.seen).toBe(0);
+  expect(empty.coverage.scope).toMatch(/runs created before the window and re-run inside it/);
+
+  const wf = runs({ repo, ...win, workflow_id: "454547110" }, [
+    { total_count: 2, workflow_runs: [act(1), act(2, { workflow_id: 99 })] },
+  ]);
+  expect([wf.runs.map((x: any) => x.id), wf.counts.success, wf.coverage.seen]).toEqual([
+    ["1"],
+    1,
+    2,
+  ]);
+  for (const [start, end] of [
+    ["2026-12-15T00:00:00Z", "2026-12-16T00:01:00Z"],
+    ["2026-12-15T19:00:00Z", "2026-12-15T18:00:00Z"],
+    ["2026-12-15T18:00:00", "2026-12-15T19:00:00Z"],
+  ])
+    expect(() => run("runs", { repo, start, end }, [])).toThrow();
+});
+
+test("workflows, single run lookup, and unknown repo validation", () => {
+  const row = (i: number) => ({
+    id: 454547100 + i,
+    name: `wf-${i}`,
+    path: `${i}.yml`,
+    state: "active",
+  });
+  const wfs = runTool("workflows", "list_workflows", { repo }, [
+    { total_count: 35, workflows: Array.from({ length: 35 }, (_, i) => row(i)) },
+  ]);
+  expect(wfs.workflows).toHaveLength(30);
+  expect(wfs.coverage).toMatchObject({ pages: 1, seen: 35, total: 35, reason: "row_cap" });
+  const keys =
+    "attempt,branch,conclusion,created,event,id,name,number,pr_base,sha,started,status,updated,workflow_id";
+  const one = runTool("run", "get_workflow_run", { repo, run_id: "49616421435" }, [
+    act(49616421435),
+  ]);
+  expect(Object.keys(one).sort().join(",")).toBe(keys);
+  const bad = () => runTool("run", "get_workflow_run", { repo, run_id: "49616421435" }, [act(999)]);
+  expect(bad).toThrow();
+  expect(() => run("runs", { repo: "missing", ...win }, [membership])).toThrow();
+});

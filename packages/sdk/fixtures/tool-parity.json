@@ -57,7 +57,10 @@
       "github_list_repositories": "repositories",
       "github_list_pull_request_files": "files",
       "github_read_file": "contents",
-      "github_search_code": "search"
+      "github_search_code": "search",
+      "github_list_workflows": "workflows",
+      "github_list_workflow_runs": "runs",
+      "github_get_workflow_run": "run"
     },
     "linear": {
       "linear_add_comment": "Comment",
