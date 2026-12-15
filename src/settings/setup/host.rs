@@ -47,6 +47,14 @@ pub trait Reads: Send + Sync {
         options: &Map<String, Value>,
         credentials: Option<&Fields>,
     ) -> Result<Value>;
+
+    /// Whether this reader can perform `plugin`'s approved reads and owns
+    /// its credential flows. An entry it cannot serve is listed as inactive,
+    /// so the dashboard keeps whatever setup screen the plugin had before
+    /// instead of offering a form that could never test or save.
+    fn serves(&self, _plugin: &str) -> bool {
+        true
+    }
 }
 
 /// The reader until the plugin broker lands: option reads and tests report
@@ -63,6 +71,10 @@ impl Reads for Unavailable {
         _: Option<&Fields>,
     ) -> Result<Value> {
         Err(anyhow!("no approved reader"))
+    }
+
+    fn serves(&self, _: &str) -> bool {
+        false
     }
 }
 
@@ -276,7 +288,11 @@ pub(crate) fn options(
 impl Host<'_> {
     fn entry(&self, plugin: &str) -> Outcome<(&Entry, &'static str)> {
         let entry = self.registry.entry(plugin).ok_or(Error::NotFound)?;
-        let planner = self.registry.planner(plugin).ok_or(Error::Inactive)?;
+        let planner = self
+            .registry
+            .planner(plugin)
+            .filter(|_| self.reads.serves(plugin))
+            .ok_or(Error::Inactive)?;
         Ok((entry, planner))
     }
 
@@ -407,7 +423,7 @@ impl Host<'_> {
         let saved = self.store.load(entry, connection).await?;
         Ok(json!({
             "setup": entry.raw,
-            "active": self.registry.planner(&entry.id).is_some(),
+            "active": self.registry.planner(&entry.id).is_some() && self.reads.serves(&entry.id),
             "settings": values::redacted(entry, &saved),
             // Values saved against an older entry must be validated again.
             "needs_review": saved.revision > 0 && saved.schema_revision != entry.revision,
