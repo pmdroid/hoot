@@ -1,6 +1,8 @@
 //! The receipt transaction queues a bit, never a copy of a conversation.
 //! The sent stage has no delivery owner, so its lease belongs to maintenance.
+mod extract;
 mod facts;
+mod privacy;
 use super::NoteMaintenance;
 use crate::{
     Access, App, Grant, broker,
@@ -79,11 +81,11 @@ impl Turn {
     async fn learn(
         &self,
         app: &App,
-        extract: impl AsyncFnOnce(&Fact) -> Result<bool, Error>,
+        extract: impl AsyncFnOnce(&str) -> Result<extract::Batch, Error>,
     ) -> Result<&'static str, Error> {
-        let Some(fact) = Fact::parse(&self.text) else {
+        if !privacy::eligible(&self.text) {
             return Ok("skipped");
-        };
+        }
         let source = self.source(app)?;
         let audience = Audience {
             scope: &source.scope,
@@ -91,14 +93,17 @@ impl Turn {
             pinned: Some(&self.grants),
         };
         let worker = NoteMaintenance(());
-        let path = fact.path();
-        let mut ticket = worker.admit(app, &audience, &path, source.clone()).await?;
         worker
-            .reserve_call(app, &audience, &mut ticket, self.token, &self.root)
+            .reserve_call(app, &audience, &source, self.token, &self.root)
             .await?;
-        if !extract(&fact).await? {
+        let batch = extract(&self.text).await?;
+        let Some(fact) = Fact::validate(&self.text, batch) else {
             return Ok("skipped");
-        }
+        };
+        let path = fact.path();
+        let ticket = worker
+            .admit_claim(app, &audience, &path, source.clone(), self.token)
+            .await?;
         for _ in 0..3 {
             let old = audience.read(app, &path).await?;
             let Some(markdown) = fact.merge(&source, old.as_ref().map(|f| &f.current)) else {
@@ -121,16 +126,19 @@ impl Turn {
 }
 
 async fn process(app: &App, turn: &Turn) -> Result<&'static str, Error> {
-    turn.learn(app, async |fact| {
+    turn.learn(app, async |text| {
         let key = settings::run_secret(app, "openrouter", turn.scope_revision)
             .await
             .map_err(|_| Error::Denied)?;
-        let body = facts::request(&turn.text);
-        let reply = timeout(Duration::from_secs(6), app.providers.chat(&key, &body))
-            .await
-            .map_err(|_| Error::Storage)?
-            .map_err(|_| Error::Storage)?;
-        Ok(fact.accepts(&reply))
+        let providers = app.providers.clone();
+        timeout(
+            Duration::from_secs(6),
+            extract::run(text, move |body| async move {
+                providers.chat(&key, &body).await.ok()
+            }),
+        )
+        .await
+        .map_err(|_| Error::Storage)?
     })
     .await
 }

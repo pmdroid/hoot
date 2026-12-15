@@ -124,18 +124,24 @@ impl NoteMaintenance {
         &self,
         app: &App,
         audience: &Audience<'_>,
-        ticket: &mut Ticket,
+        source: &Source,
         token: Uuid,
         root: &str,
     ) -> Result<()> {
+        audience.verify(app).await?;
         let mut tx = app.db.begin().await?;
-        lock(&mut tx, &ticket.key).await?;
+        let key = audience.scope.key(&app.config)?;
+        lock(&mut tx, &key).await?;
         let w = audience.live(app, &mut tx).await?;
+        let now = clock(&mut tx).await?;
+        if !audience.permits(app, &w, std::slice::from_ref(source), now) {
+            return Err(Error::Denied);
+        }
         let request = policy::Request {
             operation: Operation::ModelInput,
             root,
             pinned: audience.pinned,
-            run_id: Some(ticket.source.run),
+            run_id: Some(source.run),
             ..policy::Request::activation(&w, audience.actor, &w.channel)
         };
         let decision = app.policy.decide(&w, &request);
@@ -148,21 +154,34 @@ impl NoteMaintenance {
             "UPDATE queue_runs SET learn_pending=false
             WHERE id=$1 AND token=$2 AND stage='sent' AND learn_pending
               AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()
-              AND EXISTS (SELECT 1 FROM note_operations WHERE scope=$3 AND operation=$4
-                  AND NOT consumed AND expires_at>clock_timestamp())",
+              AND received_at + interval '24 hours' > clock_timestamp()
+              AND EXISTS (SELECT 1 FROM note_scopes WHERE scope=$3 AND purged_at<$4)",
         )
-        .bind(ticket.source.run)
+        .bind(source.run)
         .bind(token)
-        .bind(&ticket.key)
-        .bind(&ticket.operation)
+        .bind(&key)
+        .bind(source.verified_at)
         .execute(&mut *tx)
         .await?;
         if reserved.rows_affected() != 1 {
             return Err(Error::Denied);
         }
         tx.commit().await?;
-        ticket.lease = Some(token);
+
         Ok(())
+    }
+
+    pub(crate) async fn admit_claim(
+        &self,
+        app: &App,
+        audience: &Audience<'_>,
+        path: &str,
+        source: Source,
+        token: Uuid,
+    ) -> Result<Ticket> {
+        let mut ticket = self.admit(app, audience, path, source).await?;
+        ticket.lease = Some(token);
+        Ok(ticket)
     }
 
     pub(crate) async fn publish(
