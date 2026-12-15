@@ -46,7 +46,8 @@ fn credentials_and_identifiers_are_checked_before_invocation() {
 
 #[test]
 fn plugin_cannot_elevate_a_read_or_repeat_a_write() {
-    let mutation = json!({"operation":"target","query":"mutation($id:String!){issueUpdate(id:$id){success}}"});
+    let mutation =
+        json!({"operation":"target","query":"mutation($id:String!){issueUpdate(id:$id){success}}"});
     assert!(authorize(&mutation, "target", false).is_err());
     assert!(authorize(&mutation, "issueUpdate", true).is_err());
     let args = json!({"input":{},"target":{"issue_id":TWO}});
@@ -58,9 +59,7 @@ fn plugin_cannot_elevate_a_read_or_repeat_a_write() {
 
 #[tokio::test]
 async fn bundled_plugin_checks_issue_scope_and_redacts_private_fields() -> Result<()> {
-    let input = |id: &str, i: Value| {
-        json!({"operation":"issue","args":{"identifier":id},"results":[{"issue":i}]})
-    };
+    let input = |id: &str, i: Value| json!({"operation":"issue","args":{"identifier":id},"results":[{"issue":i}]});
     let row = crate::plugins::run(PLUGIN, input("ENG-42", issue())).await?;
     assert_eq!(row["done"]["link"], "https://linear.app/hoot/issue/ENG-42");
     assert_eq!(row["done"]["data"]["project"], "Checkout");
