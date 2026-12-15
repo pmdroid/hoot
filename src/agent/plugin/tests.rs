@@ -62,6 +62,13 @@ pub(crate) fn manifest() -> Value {
         } else {
             ("draft_comment", json!(["linear", "writer"]))
         };
+        let original = linear::declared()
+            .into_iter()
+            .find(|d| d["operation"] == t["operation"])
+            .unwrap();
+        for key in ["parameters", "output", "preview"] {
+            t[key] = original[key].clone();
+        }
         t["name"] = json!(format!("linear_{local}"));
         t["local_name"] = json!(local);
         t["capabilities"] = caps;
@@ -165,10 +172,8 @@ async fn a_fixture_adds_tools_for_approved_operations_without_rust_tools() {
         log["args"],
         json!({"minutes":30,"query":"timeout","service":"api"})
     );
-    assert_eq!(
-        calls[1],
-        r#"{"Comment":{"identifier":"ENG-7","body":"Seen again"}}"#
-    );
+    let saved: Invocation = serde_json::from_str(&calls[1]).unwrap();
+    assert_eq!(saved.operation, "Comment");
     // The write keeps the host's confirmation path: Comment is a preview.
     let comment = tools
         .iter()
@@ -219,7 +224,7 @@ async fn invalid_arguments_never_reach_the_host() {
     ));
     assert!(offer.valid("datadog_search_traces", r#"{"query":"x","minutes":5}"#));
 
-    // A schema looser than the host never widens what the host accepts.
+    // A looser character limit still enforces the declared byte limit.
     let mut m = manifest();
     tool(&mut m, "linear_draft_comment")["parameters"]["properties"]["body"]["maxLength"] =
         json!(5000);
@@ -267,7 +272,7 @@ fn disabled_providers_and_write_guidance_are_left_out() {
 fn conflicting_or_unsupported_declarations_reject_the_manifest() {
     catalog(&manifest());
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit); 24] = [
+    let cases: [(&str, Edit); 23] = [
         ("unsupported version", |m| m["version"] = json!(1)),
         ("provider without bindings or a bundle", |m| {
             m["providers"][1]["id"] = json!("unknown_plugin");
@@ -290,10 +295,6 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
                 .as_object_mut()
                 .unwrap()
                 .remove("operations");
-        }),
-        ("output for a host-bound operation", |m| {
-            tool(m, "linear_find_issues")["output"] =
-                json!({"type":"object","properties":{},"additionalProperties":false})
         }),
         ("unknown manifest field", |m| m["code"] = json!("x")),
         ("provider id that does not match its tools", |m| {

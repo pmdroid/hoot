@@ -101,6 +101,7 @@ export interface ToolOptions<Input extends z.ZodObject, Operation extends string
    * sees it. Objects, arrays, strings, numbers, booleans and nullable values.
    */
   minutesCommand?: boolean;
+  preview?: z.ZodObject;
   output?: z.ZodObject;
 }
 
@@ -113,6 +114,7 @@ export interface ToolDeclaration<Operation extends string = string> {
   readonly operation: Operation;
   readonly example: Record<string, unknown>;
   readonly minutesCommand?: boolean;
+  readonly preview?: z.ZodObject;
   readonly output?: z.ZodObject;
 }
 
@@ -202,6 +204,7 @@ export function tool<
     operation,
     example: example as Record<string, unknown>,
     ...(options.minutesCommand ? { minutesCommand: true } : {}),
+    ...(options.preview && { preview: options.preview }),
     ...(output === undefined ? {} : { output }),
   });
 }
@@ -397,6 +400,7 @@ function entry(provider: string, t: ToolDeclaration) {
     example: t.example,
     parameters: parameters(name, t),
     ...(t.minutesCommand ? { minutes_command: true } : {}),
+    ...(t.preview && { preview: outputSchema(name, { ...t, output: t.preview }) }),
     ...(t.output === undefined ? {} : { output: outputSchema(name, t) }),
   };
 }

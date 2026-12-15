@@ -198,11 +198,14 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
                 "channel"
             }
         ),
+        Action::Plugin(call) if app.tools.workflow(call).is_some() => {
+            presentation(call, &target, None).await?.text
+        }
         Action::Plugin(_) => target["summary"]
             .as_str()
             .context("plugin proposal summary")?
             .to_owned(),
-        _ => presentation(&a, &target, None).await?.text,
+        _ => anyhow::bail!("invalid proposal"),
     };
     let result=sqlx::query("UPDATE queue_runs SET proposal=$3,proposal_until=now()+interval '10 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
  .bind(j.id).bind(j.token).bind(json!({"action":a,"target":target})).execute(&app.db).await?;
@@ -224,61 +227,18 @@ async fn mute(app: &App, j: &Job, quiet: bool) -> Result<String> {
     .into())
 }
 
-// Fixed discovery commands also work with text-only models. Return one page
-// verbatim so the model cannot silently skip or invent project names.
-async fn directory(app: &App, j: &Job, field: &str, filter: Option<String>) -> Result<String> {
-    use crate::tools::Directory;
-    let live = queue::live_workspace(app, j).await?;
-    if live.grant("linear", crate::Access::Read).is_none() {
-        return Ok("Ask an admin to connect Linear in Apps.".into());
+async fn replay(app: &App, action: &Value) -> Result<Action> {
+    if let Ok(a) = serde_json::from_value(action.clone()) {
+        return Ok(a);
     }
-    let d = Directory {
-        query: filter,
-        after: None,
-    };
-    let a = if field == "teams" {
-        Action::Teams(d)
-    } else {
-        Action::Projects(d)
-    };
-    if !a.valid() {
-        return Ok("Use a name filter of up to 100 characters.".into());
-    }
-    let data = match worker::query(app, j, &a, None).await {
-        Ok(row) => row.data,
-        Err(Failure::App(_)) => {
-            return Ok(
-                "I couldn’t verify Linear access. Ask an admin to check the connection.".into(),
-            );
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let mut lines = vec![];
-    for item in data[field].as_array().context("missing directory")? {
-        let name = item["name"].as_str().context("missing name")?;
-        let detail = if field == "teams" {
-            item["key"].as_str().context("key")?
-        } else {
-            item["status"].as_str().context("status")?
-        };
-        lines.push(format!(
-            "• {} · {}",
-            name.chars().take(220).collect::<String>(),
-            detail.chars().take(80).collect::<String>()
-        ));
-    }
-    if lines.is_empty() {
-        return Ok(format!("No matching Linear {field} visible to Hoot."));
-    }
-    let mut reply = format!("Linear {field} visible to Hoot\n{}", lines.join("\n"));
-    if !data["next_cursor"].is_null() {
-        reply.push_str(&format!(
-            "\nShowing the first {} matches. Narrow the list with linear {field} <name>.",
-            lines.len()
-        ));
-    }
-    Ok(reply)
+    let call = app
+        .tools
+        .decode("replay", json!({"action":action}))
+        .await?
+        .context("unknown action")?;
+    Ok(Action::Plugin(call))
 }
+
 // Only match standalone human requests. A quote, code snippet or model
 // suggestion must never bypass the normal proposal and confirmation path.
 fn channel_request(text: &str) -> String {
@@ -373,29 +333,41 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
     }
     let words: Vec<_> = text.split_whitespace().collect();
     if !j.tools
-        && let [cmd, kind, rest @ ..] = words.as_slice()
-        && cmd.eq_ignore_ascii_case("linear")
-        && matches!(kind.to_ascii_lowercase().as_str(), "teams" | "projects")
+        && let Some(call) = app
+            .tools
+            .decode("command", json!({"mode":"directory","text":text}))
+            .await?
     {
-        return directory(
-            app,
-            j,
-            &kind.to_ascii_lowercase(),
-            (!rest.is_empty()).then(|| rest.join(" ")),
-        )
-        .await
-        .map(Some);
+        ensure!(!call.writes, "invalid command");
+        let row = worker::plugin(app, j, &call, None).await?;
+        return Ok(Some(presentation(&call, &row.data, None).await?.text));
     }
     let [verb, arg] = words.as_slice() else {
         return Ok(None);
     };
-    if *verb == "unfollow" && crate::tools::issue_key(arg).is_ok() {
-        let stopped=sqlx::query("UPDATE queue_runs SET watch=NULL,next_poll=NULL WHERE actor=$1 AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5 AND scope_revision=$6 AND watch->'action'->'Follow'->>'identifier'=$7")
- .bind(&j.actor).bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(&j.root).bind(j.scope_revision).bind(arg).execute(&app.db).await?;
-        return Ok(Some(format!(
-            "Stopped {} follow-ups for {arg}.",
-            stopped.rows_affected()
-        )));
+    if let Some(call) = app
+        .tools
+        .decode("command", json!({"mode":"stop","text":text}))
+        .await?
+    {
+        ensure!(app.tools.watch(&call), "invalid subscription");
+        let rows: Vec<(Uuid,Value)>=sqlx::query_as("SELECT id,watch FROM queue_runs WHERE actor=$1 AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5 AND scope_revision=$6 AND watch IS NOT NULL")
+        .bind(&j.actor).bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(&j.root).bind(j.scope_revision).fetch_all(&app.db).await?;
+        let mut count = 0;
+        for (id, watch) in rows {
+            if matches!(replay(app,&watch["action"]).await,Ok(Action::Plugin(a)) if a.plugin==call.plugin && a.operation==call.operation && a.args==call.args)
+            {
+                count += sqlx::query(
+                    "UPDATE queue_runs SET watch=NULL,next_poll=NULL WHERE id=$1 AND watch=$2",
+                )
+                .bind(id)
+                .bind(watch)
+                .execute(&app.db)
+                .await?
+                .rows_affected();
+            }
+        }
+        return Ok(Some(format!("Stopped {count} follow-ups for {arg}.")));
     }
     if !matches!(*verb, "confirm" | "cancel") {
         return Ok(None);
@@ -414,7 +386,12 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         return Ok(Some("Proposal cancelled.".into()));
     }
     tracing::info!(event = "run.confirm", outcome = "confirmed", run_id = %id, "proposal confirmed, applying");
-    let a: Action = serde_json::from_value(p["action"].clone())?;
+    if p == json!({}) {
+        return Ok(Some(
+            "The proposal changed. Request a fresh proposal.".into(),
+        ));
+    }
+    let a = replay(app, &p["action"]).await?;
     ensure!(a.preview() && a.valid(), "invalid proposal");
     apply(app, j, &a, &p["target"], Some(id)).await.map(Some)
 }
@@ -495,6 +472,12 @@ async fn apply(
             if fresh.data != *target {
                 return Ok("The proposal changed. Request a fresh proposal.".into());
             }
+            if app.tools.watch(call) {
+                let detail = presentation(call, target, None).await?.text;
+                let saved=sqlx::query("UPDATE queue_runs SET watch=$3,next_poll=now()+interval '5 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()").bind(j.id).bind(j.token).bind(json!({"action":a,"last":target})).execute(&app.db).await?;
+                ensure!(saved.rows_affected() == 1, "expired");
+                return Ok(format!("Confirmed. {detail}{}", action_link(&fresh.link)));
+            }
             Ok(
                 match worker::plugin(
                     app,
@@ -504,33 +487,12 @@ async fn apply(
                 )
                 .await
                 {
-                    Ok(_) => "Change confirmed.".into(),
+                    Ok(row) => format!("Change confirmed.{}", action_link(&row.link)),
                     Err(_) => "Could not confirm the outcome. I won’t retry this change.".into(),
                 },
             )
         }
-        _ => {
-            let Ok(fresh) = worker::query(app, j, a, None).await else {
-                return Ok("Could not verify the Linear target. No change made.".into());
-            };
-            if fresh.data != *target {
-                return Ok("Linear changed. Request a fresh proposal.".into());
-            }
-            if let Follow(f) = a {
-                sqlx::query("UPDATE queue_runs SET watch=$3,next_poll=now()+interval '5 minutes' WHERE id=$1 AND token=$2").bind(j.id).bind(j.token).bind(json!({"action":a,"last":target})).execute(&app.db).await?;
-                return Ok(format!(
-                    "Following {}. Use unfollow {} to stop.\n{}{}",
-                    f.identifier,
-                    f.identifier,
-                    target,
-                    action_link(&fresh.link)
-                ));
-            }
-            Ok(match worker::query(app,j,a,Some(target)).await{
- Ok(summary)=>format!("Linear change confirmed. {}",action_link(&summary.link)),
- Err(_)=>"Could not confirm the outcome. Check Linear before trying again. I won’t retry this write.".into()
- })
-        }
+        _ => anyhow::bail!("invalid action"),
     }
 }
 #[derive(serde::Deserialize)]
@@ -541,12 +503,12 @@ struct Presentation {
 }
 
 async fn presentation(
-    action: &Action,
+    call: &crate::tools::Invocation,
     current: &Value,
     previous: Option<&Value>,
 ) -> Result<Presentation> {
-    let source = crate::broker::bundled_source(action.provider()).context("missing planner")?;
-    let input = json!({"operation":"presentation","args":{"action":action,"current":current,"previous":previous},"results":[]});
+    let source = crate::broker::bundled_source(&call.plugin).context("missing planner")?;
+    let input = json!({"operation":"presentation","args":{"action":{(call.operation.clone()):call.args},"current":current,"previous":previous},"results":[]});
     let step = crate::plugins::run(&source, input).await?;
     let result: Presentation = serde_json::from_value(step["done"]["data"].clone())?;
     ensure!(
@@ -560,13 +522,13 @@ async fn presentation(
 
 async fn poll(app: &App, j: &Job, parent: Uuid) -> Result<String> {
     let watch:Value=sqlx::query_scalar("SELECT watch FROM queue_runs WHERE id=$1 AND watch IS NOT NULL AND next_poll IS NOT NULL AND expires_at>now() AND scope_revision=$2 AND actor=$3 AND root=$4 AND channel=$5 AND team_id=$6 AND generation=$7").bind(parent).bind(j.scope_revision).bind(&j.actor).bind(&j.root).bind(&j.channel).bind(&j.team_id).bind(j.generation).fetch_one(&app.db).await?;
-    let a: Action = serde_json::from_value(watch["action"].clone())?;
-    let Action::Follow(_) = &a else {
-        anyhow::bail!("not a follow")
+    let Action::Plugin(call) = replay(app, &watch["action"]).await? else {
+        anyhow::bail!("invalid watch")
     };
-    let row = worker::query(app, j, &a, None).await?;
+    ensure!(app.tools.watch(&call), "invalid watch");
+    let row = worker::plugin(app, j, &call, None).await?;
     ensure!(row.data != watch["last"], "no change");
-    let update = presentation(&a, &row.data, Some(&watch["last"])).await?;
+    let update = presentation(&call, &row.data, Some(&watch["last"])).await?;
     let done = update.stop.context("missing watch disposition")?;
     let changed=sqlx::query("UPDATE queue_runs SET watch=jsonb_set(watch,'{last}',$3),next_poll=CASE WHEN $4 THEN NULL ELSE next_poll END WHERE id=$1 AND watch=$2 AND expires_at>now()")
  .bind(parent).bind(watch).bind(&row.data).bind(done).execute(&app.db).await?;

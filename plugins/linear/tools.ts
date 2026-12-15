@@ -1,7 +1,4 @@
-// Model-facing Linear tools. Each binds to an operation the planner in
-// index.ts already runs, and every constraint mirrors the host's own check in
-// src/tools.rs (Action::valid) and src/providers/linear.rs (issue_key). The
-// host revalidates every call, gates it on the channel's live connection and
+// The host revalidates every call, gates it on the channel's live connection and
 // writer access, and turns writes and follows into confirmed proposals.
 // `access` and the intermediate GraphQL steps stay internal: no tool binds them.
 import { decimalPattern, defineTools, tool, utf8, z } from "../../packages/sdk/tools";
@@ -48,6 +45,24 @@ const directory = (what: string) =>
 const project = (what: string) =>
   text(256, `${what} Exact project name or project ID from linear_list_projects.`);
 
+const value = z.string().min(1).max(512);
+const page = { next_cursor: value.nullable() };
+const projectRow = z.strictObject({
+  id: value,
+  name: value,
+  status: value,
+  teams: z.array(value).max(100),
+  more_teams: z.boolean(),
+});
+const issue = z.strictObject({
+  source: value,
+  project: value.nullable(),
+  identifier: value,
+  title: value,
+  state: value,
+});
+const issues = z.array(issue).max(10);
+const target = z.strictObject({ project: value.nullable(), issue_id: value, identifier: value });
 const READ = ["linear"];
 const WRITE = ["linear", "writer"];
 
@@ -72,6 +87,7 @@ const tools = defineTools({
     tool({
       name: "get_issue",
       operation: "issue",
+      output: issue,
       access: "read",
       capabilities: READ,
       description:
@@ -82,6 +98,7 @@ const tools = defineTools({
     tool({
       name: "list_projects",
       operation: "Projects",
+      output: z.strictObject({ projects: z.array(projectRow).max(20), ...page }),
       access: "read",
       capabilities: READ,
       description:
@@ -92,6 +109,10 @@ const tools = defineTools({
     tool({
       name: "list_teams",
       operation: "Teams",
+      output: z.strictObject({
+        teams: z.array(z.strictObject({ id: value, name: value, key: value })).max(30),
+        ...page,
+      }),
       access: "read",
       capabilities: READ,
       description:
@@ -102,6 +123,7 @@ const tools = defineTools({
     tool({
       name: "get_project",
       operation: "GetProject",
+      output: projectRow.extend({ start_date: value.nullable(), target_date: value.nullable() }),
       access: "read",
       capabilities: READ,
       description:
@@ -112,6 +134,7 @@ const tools = defineTools({
     tool({
       name: "list_open_issues",
       operation: "OpenIssues",
+      output: z.strictObject({ issues, ...page }),
       access: "read",
       capabilities: READ,
       description:
@@ -125,6 +148,7 @@ const tools = defineTools({
     tool({
       name: "search_issue_titles",
       operation: "Search",
+      output: z.strictObject({ issues, more: z.boolean() }),
       access: "read",
       capabilities: READ,
       description:
@@ -138,6 +162,13 @@ const tools = defineTools({
     tool({
       name: "create_issue",
       operation: "Create",
+      output: issue,
+      preview: z.strictObject({
+        project: value.nullable(),
+        project_name: value.optional(),
+        team: value,
+        team_id: value,
+      }),
       access: "write",
       capabilities: WRITE,
       description:
@@ -155,6 +186,8 @@ const tools = defineTools({
     tool({
       name: "add_comment",
       operation: "Comment",
+      output: issue,
+      preview: target,
       access: "write",
       capabilities: WRITE,
       description:
@@ -165,6 +198,8 @@ const tools = defineTools({
     tool({
       name: "update_status",
       operation: "Status",
+      output: issue,
+      preview: target.extend({ state_id: value }),
       access: "write",
       capabilities: WRITE,
       description:
@@ -175,6 +210,7 @@ const tools = defineTools({
     tool({
       name: "follow_issue",
       operation: "Follow",
+      output: target.extend({ state: value, type: value, prs: z.array(value).max(100) }),
       access: "write",
       capabilities: READ,
       description:

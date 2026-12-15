@@ -55,19 +55,14 @@ pub fn new(http: reqwest::Client) -> Client {
 impl Providers for Client {
     async fn query(
         &self,
-        key: &str,
-        w: &crate::Workspace,
+        _key: &str,
+        _w: &crate::Workspace,
         action: &crate::tools::Action,
-        commit: Option<&Value>,
+        _commit: Option<&Value>,
     ) -> Result<apps::Summary> {
         ensure!(action.valid(), "invalid request");
         let _slot = self.slots.try_acquire()?;
-        match action.provider() {
-            p if p == connection::id() => {
-                connection::query(self, key, &w.linear_scope, action, commit).await
-            }
-            _ => anyhow::bail!("unsupported provider"),
-        }
+        anyhow::bail!("unsupported provider")
     }
     async fn model_limits(&self, key: &str, model: &str) -> Result<(Option<usize>, Option<u64>)> {
         self.window(key, model).await

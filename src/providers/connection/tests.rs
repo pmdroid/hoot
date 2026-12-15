@@ -1,7 +1,6 @@
 use super::*;
 use crate::tools::issue_key;
 const WORKSPACE: &str = "workspace";
-use crate::tools::{Create, Directory, IssueSearch, Project};
 use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use std::sync::{Arc, Mutex};
 const ONE: &str = "11111111-2222-4333-8444-555555555555";
@@ -14,13 +13,20 @@ fn project(id: &str, name: &str) -> Value {
 fn issue() -> Value {
     json!({"id":TWO,"identifier":"ENG-42","title":"Fix timeout","state":{"name":"Done"},"project":project(ONE,"Checkout"),"team":{"key":"ENG","id":TEAM},"url":"https://linear.app/hoot/issue/ENG-42/title","description":"private"})
 }
-fn create() -> Create {
-    Create {
-        project: Some("Checkout".into()),
-        team: None,
-        title: "Timeout".into(),
-        description: Some("Fix".into()),
-    }
+async fn query(
+    client: &crate::providers::Client,
+    key: &str,
+    op: &str,
+    input: Value,
+    target: Option<&Value>,
+) -> Result<Summary> {
+    let (reader, writer) = credentials(key)?;
+    let key = if target.is_some() {
+        writer.context("writer")?
+    } else {
+        reader
+    };
+    invoke(client, key, op, json!({"input":input,"target":target})).await
 }
 fn projects(nodes: Vec<Value>) -> Value {
     json!({"projects":{"nodes":nodes,"pageInfo":{"hasNextPage":false}}})
@@ -138,63 +144,39 @@ async fn live_directory_search_and_confirmed_creation_use_server_ids() -> Result
     );
     assert!(read(&client, key, "project", None).await.is_err());
     read(&client, key, WORKSPACE, None).await?;
-    read(&client, "Bearer example", WORKSPACE, Some("ENG-42")).await?;
-    let mut d = Directory {
-        query: None,
-        after: None,
-    };
-    let page = query(&client, key, WORKSPACE, &Action::Projects(d.clone()), None).await?;
+    let id = json!({"identifier":"ENG-42"});
+    query(&client, "Bearer example", "issue", id, None).await?;
+    let page = query(&client, key, "Projects", json!({}), None).await?;
     assert_eq!(page.data["next_cursor"], "next");
-    d.after = Some("next".into());
-    let page = query(&client, key, WORKSPACE, &Action::Projects(d.clone()), None).await?;
+    let page = query(&client, key, "Projects", json!({"after":"next"}), None).await?;
     assert_eq!(page.data["projects"][0]["name"], "Backend");
-    d.after = None;
-    let teams = query(&client, key, WORKSPACE, &Action::Teams(d), None).await?;
+    let teams = query(&client, key, "Teams", json!({}), None).await?;
     assert_eq!(teams.data["teams"][0]["key"], "ENG");
-    let details = query(
-        &client,
-        key,
-        WORKSPACE,
-        &Action::GetProject(Project {
-            project: ONE.into(),
-        }),
-        None,
-    )
-    .await?;
+    let details = query(&client, key, "GetProject", json!({"project":ONE}), None).await?;
     assert_eq!(details.data["name"], "Checkout");
-    for (project, count) in [(None, 2), (Some("Checkout".into()), 1)] {
-        let action = Action::Search(IssueSearch {
-            project,
-            query: "timeout".into(),
-        });
-        let rows = query(&client, key, WORKSPACE, &action, None).await?;
+    for (project, count) in [(None, 2), (Some("Checkout"), 1)] {
+        let args = json!({"project":project,"query":"timeout"});
+        let rows = query(&client, key, "Search", args, None).await?;
         assert_eq!(rows.data["issues"].as_array().unwrap().len(), count);
     }
-    let open = |team: &str| {
-        Action::OpenIssues(crate::tools::OpenIssues {
-            team: Some(team.into()),
-            after: Some("cursor".into()),
-        })
-    };
-    let page = query(&client, key, WORKSPACE, &open("ENG"), None)
+    let open = |team: &str| json!({"team":team,"after":"cursor"});
+    let page = query(&client, key, "OpenIssues", open("ENG"), None)
         .await?
         .data;
     assert_eq!(page["issues"][0]["identifier"], "ENG-42");
     assert!(page["issues"][0]["project"].is_null());
     assert_eq!(page["next_cursor"], "next");
     assert!(
-        query(&client, key, WORKSPACE, &open("QA"), None)
+        query(&client, key, "OpenIssues", open("QA"), None)
             .await
             .is_err()
     );
-    let team_only = Action::Create(Create {
-        project: None,
-        team: Some("ENG".into()),
-        ..create()
-    });
-    let destination = query(&client, key, WORKSPACE, &team_only, None).await?.data;
+    let team = json!({"team":"ENG","title":"Timeout"});
+    let destination = query(&client, key, "Create", team.clone(), None)
+        .await?
+        .data;
     assert_eq!(destination["team_id"], TEAM);
-    query(&client, key, WORKSPACE, &team_only, Some(&destination)).await?;
+    query(&client, key, "Create", team, Some(&destination)).await?;
     {
         let log = calls.lock().unwrap();
         let input = &log.last().unwrap().1["variables"]["input"];
@@ -205,14 +187,14 @@ async fn live_directory_search_and_confirmed_creation_use_server_ids() -> Result
             && b["variables"]["filter"]["state"]["type"]["in"]
                 == json!(["triage", "backlog", "unstarted", "started"])));
     }
-    let a = Action::Create(create());
-    let target = query(&client, key, WORKSPACE, &a, None).await?.data;
+    let a = json!({"project":"Checkout","title":"Timeout","description":"Fix"});
+    let target = query(&client, key, "Create", a.clone(), None).await?.data;
     assert!(
-        query(&client, "reader", WORKSPACE, &a, Some(&target))
+        query(&client, "reader", "Create", a.clone(), Some(&target))
             .await
             .is_err()
     );
-    query(&client, key, WORKSPACE, &a, Some(&target)).await?;
+    query(&client, key, "Create", a.clone(), Some(&target)).await?;
     let log = calls.lock().unwrap();
     let (writer, body) = log.last().unwrap();
     assert_eq!(writer, "writer");
@@ -266,13 +248,11 @@ async fn logs_distinguish_empty_and_partial_without_request_or_response_content(
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let ask = Action::Projects(Directory {
-        query: Some("private-filter".into()),
-        after: None,
-    });
+    let ask = json!({"query":"private-filter"});
     let mut ok = Vec::new();
     for _ in 0..5 {
-        let r = query(&client, "Bearer private-secret", WORKSPACE, &ask, None).await;
+        let key = "Bearer private-secret";
+        let r = query(&client, key, "Projects", ask.clone(), None).await;
         ok.push(r.is_ok());
     }
     server.abort();
@@ -334,24 +314,14 @@ async fn temporary_graphql_errors_retry_reads_but_never_confirmed_writes() -> Re
     client.graphql_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let key = "reader:writer";
-    query(
-        &client,
-        key,
-        WORKSPACE,
-        &Action::Projects(Directory {
-            query: None,
-            after: None,
-        }),
-        None,
-    )
-    .await?;
+    query(&client, key, "Projects", json!({}), None).await?;
     let target = json!({"team":"ENG","team_id":TEAM,"project":ONE});
     assert!(
         query(
             &client,
             key,
-            WORKSPACE,
-            &Action::Create(create()),
+            "Create",
+            json!({"title":"Timeout","project":"Checkout"}),
             Some(&target)
         )
         .await

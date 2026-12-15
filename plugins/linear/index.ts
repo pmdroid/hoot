@@ -206,6 +206,19 @@ function mutate(operation, input, target, response) {
 }
 
 function presentation({ action, current, previous }) {
+  if (action.Teams || action.Projects) {
+    const field = action.Teams ? "teams" : "projects";
+    const lines = current[field].map(
+      (row) => "• " + row.name.slice(0, 220) + " · " + (row.key ?? row.status).slice(0, 80),
+    );
+    const title = `Linear ${field} visible to Hoot`;
+    const more = current.next_cursor
+      ? `\nShowing the first ${lines.length} matches. Narrow the list with linear ${field} <name>.`
+      : "";
+    return done({
+      text: lines.length ? [title, ...lines].join("\n") + more : `No matching ${title}.`,
+    });
+  }
   if (action.Create) {
     const { title, description, project } = action.Create;
     const destination =
@@ -229,7 +242,9 @@ function presentation({ action, current, previous }) {
       text:
         "Follow " +
         id +
-        " in this thread for up to 24 hours, checking state and linked pull requests every five minutes.",
+        " in this thread for up to 24 hours, checking state and linked pull requests every five minutes. Use unfollow " +
+        id +
+        " to stop.",
     });
   check(
     current.identifier === id &&
@@ -258,6 +273,34 @@ function presentation({ action, current, previous }) {
 
 export default definePlugin({
   id: "linear",
+  workflow: {
+    command(text, mode) {
+      const [cmd, arg, ...rest] = text.trim().split(/\s+/);
+      if (mode === "stop")
+        return cmd === "unfollow" && arg && !rest.length
+          ? { operation: "Follow", input: { identifier: issueKey(arg) } }
+          : null;
+      if (cmd.toLowerCase() !== "linear" || !arg) return null;
+      if (mode === "lookup" && !rest.length && arg.includes("-"))
+        return { operation: "issue", input: { identifier: issueKey(arg.toUpperCase()) } };
+      if (mode !== "directory" || !/^(teams|projects)$/i.test(arg)) return null;
+      return {
+        operation: arg.toLowerCase() === "teams" ? "Teams" : "Projects",
+        input: rest.length ? { query: rest.join(" ") } : {},
+      };
+    },
+    replay(action) {
+      const [operation, ...extra] = Object.keys(action);
+      if (extra.length || !["Follow", "Comment", "Status", "Create"].includes(operation))
+        return null;
+      const input = action[operation] as Record<string, unknown>;
+      if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+      if (operation === "Create")
+        for (const key of ["project", "team", "description"])
+          if (input[key] === null) delete input[key];
+      return { operation, input };
+    },
+  },
   // Operations tools.ts may bind. The run() below also handles the `access`
   // connection probe, which the host calls directly and no tool may bind.
   operations: [
@@ -302,7 +345,7 @@ export default definePlugin({
         return done(uuid(first.organization.id));
       }
       case "issue": {
-        const id = issueKey(args.identifier);
+        const id = issueKey(q ? q.identifier : args.identifier);
         if (!first) return request("issue", { id });
         return { done: issue(first.issue, id) };
       }

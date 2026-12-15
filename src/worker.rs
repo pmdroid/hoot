@@ -47,7 +47,7 @@ pub(crate) async fn query(
         );
         Failure::Revoked
     };
-    if !action.valid() || (commit.is_some() && !action.writes()) {
+    if !action.valid() || commit.is_some() {
         return Err(denied("invalid_action", "report the run_id"));
     }
     queue::live_workspace(app, job)
@@ -56,9 +56,8 @@ pub(crate) async fn query(
         .approved()
         .find(|g| g.plugin == provider)
         .ok_or(Failure::Revoked)?;
-    let key = settings::load_secret(app, provider, Some(job.scope_revision), action.writes())
+    let key = settings::run_secret(app, provider, job.scope_revision)
         .await
-        .map(zeroize::Zeroizing::new)
         .map_err(|_| {
             denied(
                 "credential",
@@ -74,11 +73,7 @@ pub(crate) async fn query(
     let w = queue::live_workspace(app, job)
         .await
         .map_err(|_| denied("scope_changed", "channel scope changed, ask again"))?;
-    let access = if action.writes() {
-        Access::Write
-    } else {
-        Access::Read
-    };
+    let access = Access::Read;
     let request = policy::Request::plugin(job, provider, access);
     if !policy::allow(app, &w, &request, &app.db)
         .await
@@ -123,7 +118,7 @@ async fn plugin_scope(
     job: &Job,
     call: &crate::tools::Invocation,
 ) -> Result<crate::Workspace, Failure> {
-    let access = if call.writes {
+    let access = if call.writes && !app.tools.watch(call) {
         Access::Write
     } else {
         Access::Read

@@ -204,8 +204,8 @@ async fn renderer_failure_and_pending_proposals_stop_safely() {
     let drafted = Mutex::new(Notes::default());
     stage_html(&drafted, RULECHECK);
     drafted.lock().unwrap().draft = Some((
-        crate::tools::Action::Follow(crate::tools::Issue {
-            identifier: "ENG-1".into(),
+        crate::tools::Action::Behavior(crate::tools::Mode {
+            mode: "smart".into(),
         }),
         json!({}),
     ));

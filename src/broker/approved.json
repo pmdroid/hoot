@@ -146,7 +146,7 @@
         ]
       },
       "embedded_upgrades": {
-        "3f93f699a515eb3165469ce7c422415e1d7702ba69b89735bb9425362f80d2fe": "ee02c338ccee7775e7f7a9b559bf5bd913ca9f7e16274216939a3ecd4ce7a306"
+        "3f93f699a515eb3165469ce7c422415e1d7702ba69b89735bb9425362f80d2fe": "ce0652e18fbd21ecdb2a1ffc8dec944ddd67ca0f93768a5f99ec1ee759bb6cdb"
       },
       "legacy_fields": [
         "api_key",

@@ -127,6 +127,61 @@ pub(super) async fn run(
     commit: Option<(&Value, uuid::Uuid)>,
 ) -> Result<Summary, Failure> {
     let grant = app.tools.verify_http(call, live, None)?;
+    if app.tools.workflow(call).is_some() {
+        use broker::{graphql, manifest::Access};
+        let scope = Scope {
+            app: app.clone(),
+            job: job.clone(),
+            call: call.clone(),
+        };
+        let key = settings::load_secret(
+            app,
+            &call.plugin,
+            Some(job.scope_revision),
+            grant.operation == crate::Access::Write,
+        )
+        .await
+        .map(zeroize::Zeroizing::new)
+        .map_err(|_| Failure::Revoked)?;
+        let (reader, writer) =
+            crate::providers::connection::credentials(&key).map_err(|_| Failure::Revoked)?;
+        let (key, access) = match commit {
+            Some(_) if call.writes && !app.tools.watch(call) => {
+                (writer.ok_or(Failure::Revoked)?, Access::Write)
+            }
+            Some(_) => return Err(Failure::Revoked),
+            None => (reader, Access::Read),
+        };
+        let target = commit.map(|c| c.0);
+        let request = graphql::invoke(
+            &app.http,
+            &call.plugin,
+            key,
+            &call.operation,
+            json!({"input":call.args,"target":target}),
+            access,
+            Some(&scope),
+            #[cfg(test)]
+            app.setup.endpoint.as_deref(),
+        );
+        #[cfg(test)]
+        let request = async {
+            if app.setup.endpoint.is_none() {
+                let action = crate::tools::Action::Plugin(call.clone());
+                return app.providers.query(key, live, &action, target).await;
+            }
+            request.await
+        };
+        let row = request.await.map_err(|e| {
+            e.downcast_ref::<Failure>()
+                .copied()
+                .unwrap_or(Failure::App("plugin"))
+        })?;
+        let live = super::plugin_scope(app, job, call).await?;
+        app.tools
+            .check_workflow(call, &live, &row.data, commit.is_some())?;
+        return Ok(row);
+    }
     let access = if call.writes {
         broker::manifest::Access::Write
     } else {

@@ -68,7 +68,16 @@ export interface Plugin<Operation extends string = string> {
    * migration. Tool declarations can bind only to listed operations.
    */
   operations?: readonly Operation[];
+  workflow?: {
+    command(text: string, mode: string): WorkflowCall | null;
+    replay(action: Record<string, unknown>): WorkflowCall | null;
+  };
   run(input: Invocation): Step;
+}
+
+interface WorkflowCall {
+  operation: string;
+  input: unknown;
 }
 
 const has = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key);
@@ -112,7 +121,12 @@ export function definePlugin<Operation extends string>(
 export function register(plugin: Plugin, expectedId: string) {
   if (plugin.id !== expectedId) throw new Error("Wrong plugin");
   Object.defineProperty(globalThis, "hootRun", {
-    value: (input: Invocation) => plugin.run(input),
+    value: (input: Invocation & { workflow?: string }) => {
+      if (input.workflow === "command")
+        return plugin.workflow?.command(input.args.text, input.args.mode) ?? {};
+      if (input.workflow === "replay") return plugin.workflow?.replay(input.args.action) ?? {};
+      return plugin.run(input);
+    },
     configurable: false,
     writable: false,
   });

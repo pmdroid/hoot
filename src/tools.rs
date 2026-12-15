@@ -67,25 +67,6 @@ args!(Search {
     #[schemars(length(min = 1, max = 100), extend("x-maxUtf8Bytes" = 100))]
     query: String
 });
-args!(Directory {query:Option<String>,after:Option<String>});
-args!(Project { project: String });
-args!(OpenIssues { team:Option<String>,after:Option<String> });
-args!(IssueSearch {query:String,project:Option<String>});
-args!(Create {
-    project:Option<String>,
-    team: Option<String>,
-    title: String,
-    description: Option<String>
-});
-args!(Comment {
-    identifier: String,
-    body: String
-});
-args!(Status {
-    identifier: String,
-    status: String
-});
-args!(Issue { identifier: String });
 /// Version of [`Invocation`]. `packages/sdk/index.ts` exports the same value.
 pub const INVOCATION_VERSION: u32 = 1;
 
@@ -148,15 +129,6 @@ pub enum Action {
     Manage(Manage),
     Mockup(Html),
     Render(Empty),
-    Projects(Directory),
-    Teams(Directory),
-    GetProject(Project),
-    OpenIssues(OpenIssues),
-    Search(IssueSearch),
-    Create(Create),
-    Comment(Comment),
-    Status(Status),
-    Follow(Issue),
     /// A manifest tool dispatched without a provider binding.
     Plugin(Invocation),
 }
@@ -172,17 +144,12 @@ impl Action {
             | Self::Mockup(_)
             | Self::Render(_) => "local",
             Self::Plugin(_) => "plugin",
-            _ => "linear",
         }
-    }
-    pub fn writes(&self) -> bool {
-        matches!(self, Self::Create(_) | Self::Comment(_) | Self::Status(_))
     }
     pub fn preview(&self) -> bool {
         matches!(self, Self::Plugin(i) if i.writes)
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
-            || self.writes()
-            || matches!(self, Self::Follow(_) | Self::Behavior(_))
+            || matches!(self, Self::Behavior(_))
     }
     pub fn valid(&self) -> bool {
         let text = |v: &str, max: usize| {
@@ -190,17 +157,7 @@ impl Action {
                 && v.len() <= max
                 && !v.chars().any(|c| c.is_control() && c != '\n')
         };
-        let key = |s: &str| crate::tools::issue_key(s).is_ok();
         match self {
-            Self::Create(a) => {
-                a.team.as_ref().is_none_or(|team| key(&format!("{team}-1")))
-                    && a.project.as_deref().is_none_or(|p| text(p, 256))
-                    && text(&a.title, 180)
-                    && a.description.as_deref().is_none_or(|d| text(d, 1500))
-            }
-            Self::Comment(a) => key(&a.identifier) && text(&a.body, 1500),
-            Self::Status(a) => key(&a.identifier) && text(&a.status, 80),
-            Self::Follow(a) => key(&a.identifier),
             Self::Connections(_)
             | Self::Render(_)
             | Self::SlackThread(_)
@@ -213,19 +170,7 @@ impl Action {
                     && !(m.operation == "disconnect" && m.provider == "openrouter")
             }
             Self::SlackSearch(a) => text(&a.query, 100),
-            Self::Search(a) => {
-                text(&a.query, 100) && a.project.as_deref().is_none_or(|p| text(p, 256))
-            }
-            Self::GetProject(a) => text(&a.project, 256),
             Self::Plugin(i) => i.valid(),
-            Self::OpenIssues(d) => {
-                d.team.as_ref().is_none_or(|team| key(&format!("{team}-1")))
-                    && d.after.as_deref().is_none_or(|s| text(s, 512))
-            }
-            Self::Projects(d) | Self::Teams(d) => {
-                d.query.as_deref().is_none_or(|q| text(q, 100))
-                    && d.after.as_deref().is_none_or(|s| text(s, 512))
-            }
         }
     }
 }
