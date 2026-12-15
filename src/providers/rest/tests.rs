@@ -27,6 +27,8 @@ async fn bundled_plugin_plans_one_read_and_projects_safe_fields() -> Result<()> 
     assert_eq!(read.operation(), "items");
     assert_eq!(read.limit(), Some(5));
     assert_eq!(read.text("state"), Some("open"));
+    assert_eq!(read.integer("limit"), Some(5));
+    assert_eq!(read.flag("state"), None);
     let response = json!({"items":[{"id":"a1","title":"Checkout","secret":"private"}]});
     let link = "https://example.org/items?state=open".to_string();
     let summary = read.finish(response, link.clone()).await?;
@@ -87,7 +89,8 @@ async fn rejects_malformed_responses_inside_the_plugin() {
     let error = read
         .finish(json!({"items":"private"}), String::new())
         .await
-        .unwrap_err();
+        .err()
+        .expect("malformed response should fail");
     assert!(!error.to_string().contains("private"));
 }
 
