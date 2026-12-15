@@ -7,10 +7,13 @@ mod memory;
 pub(crate) use gap::Gap;
 pub(crate) mod plugin;
 mod trace;
-pub(crate) use plugin::Catalog;
 /// SDK fixture declarations bound to host operations, for database tests.
 #[cfg(test)]
 pub(crate) use plugin::tests::manifest as fixture_manifest;
+pub(crate) use plugin::{
+    Catalog, Offer,
+    skills::{MAX_LOADS, NAME as LOAD_SKILL},
+};
 use std::sync::Mutex;
 pub(crate) use trace::Stats;
 #[derive(Default)]
@@ -180,7 +183,7 @@ impl AgentHook for StopOnToolFailure {
             let Some(result) = event.tool_result().filter(|r| r.is_success()) else {
                 return OutcomeAction::stop("Tool unavailable");
             };
-            if !memory::owned(name) {
+            if !memory::owned(name) && name != LOAD_SKILL {
                 self.0.record(name, result.output().render());
             }
         }
@@ -286,17 +289,29 @@ where
     let recall_scope = scope.clone().filter(|_| snapshot.is_none());
     let live = match (scope.as_ref().filter(|_| tools), snapshot) {
         (Some(_), Some(w)) => Some(w),
-        (Some(scope), None) => Some(
-            crate::queue::live_workspace(&scope.0, &scope.1)
+        (Some(scope), None) => {
+            let (app, job) = &**scope;
+            let mut w = crate::queue::live_workspace(app, job)
                 .await
-                .map_err(|_| Failure::Revoked)?,
-        ),
+                .map_err(|_| Failure::Revoked)?;
+            // A grant added after admission cannot expose even a description.
+            let pinned = job.grants.as_ref().ok_or(Failure::Revoked)?;
+            w.grants.0.retain(|g| pinned.contains(g));
+            Some(w)
+        }
         (None, _) => None,
     };
     // Without a scope this is the OpenRouter model check. It offers only the
     // fixed-channel Sentry lookup, answered with synthetic evidence.
     let offer = Arc::new(match (&scope, &live) {
-        (Some(scope), Some(w)) => scope.0.tools.offer(w),
+        (Some(scope), Some(w)) => {
+            let (app, job) = &**scope;
+            app.tools.scoped_offer(w, |plugin, access| {
+                let request = crate::policy::Request::plugin(job, plugin, access);
+                let decision = app.policy.decide(w, &request);
+                decision.allowed && decision.revision == job.scope_revision
+            })
+        }
         (None, _) if tools => Catalog::shared().map(|c| c.probe()).unwrap_or_default(),
         _ => plugin::Offer::default(),
     });
@@ -331,10 +346,9 @@ where
     let mut builder = openrouter::builder(
         input.model,
         budget.clone(),
-        tools && scope.is_some(),
+        scope.as_ref().filter(|_| tools).map(|_| offer.as_ref()),
         move |body| send(body),
         failure.clone(),
-        offer.guidance(),
         check,
     )?;
 

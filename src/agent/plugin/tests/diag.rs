@@ -26,7 +26,7 @@ async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, F
         history: &[],
         explicit: None,
     };
-    let scope = scope(bundled());
+    let scope = scope(bundled(), &workspace());
     let span = crate::diag::agent_span(Some(&scope.1));
     let run = crate::agent::execute(
         input,
@@ -329,7 +329,7 @@ async fn linear_projects_called_and_returned_zero_projects() {
             true,
             stats.clone(),
         )),
-        true,
+        None,
         move |_| {
             let mut n = count.lock().unwrap();
             let reply = replies[*n].clone();
@@ -337,7 +337,6 @@ async fn linear_projects_called_and_returned_zero_projects() {
             async move { Ok(reply) }
         },
         failure.clone(),
-        "",
         Arc::new(|_: &str, _: &str| Some(crate::agent::Effect::Read)),
     )
     .unwrap()

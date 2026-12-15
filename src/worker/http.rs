@@ -25,7 +25,7 @@ impl broker::Guard for Scope {
 
 /// The encrypted field set and the channel approval must refer to the same
 /// connection generation. Token refresh rotates the token, not the field set.
-pub(super) async fn current(app: &App, grant: &Grant) -> Result<()> {
+pub(crate) async fn current(app: &App, grant: &Grant) -> Result<()> {
     let Ok(declaration) = app.tools.registry.get(&grant.plugin) else {
         return Ok(());
     };

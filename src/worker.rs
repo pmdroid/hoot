@@ -2,6 +2,7 @@
 //! audience and scope at provider and delivery boundaries without holding locks.
 mod http;
 use anyhow::{Context as _, Result, ensure};
+pub(crate) use http::current as current_connection;
 use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 use tracing::Instrument;

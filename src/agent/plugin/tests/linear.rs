@@ -174,11 +174,10 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
     let offer = catalog.offer(&workspace());
     assert_eq!(linear(&offer), all);
     let guidance = offer.guidance();
-    assert_eq!(guidance.matches("- Linear: ").count(), 1);
-    assert!(guidance.contains("only draft a proposal"));
+    assert_eq!(guidance.matches("- linear/linear: ").count(), 1);
+    assert!(guidance.contains("linear/draft_change"));
 
-    // Read access only: no writer drafts. Follow stays a confirmed proposal,
-    // so its confirmation guidance stays too.
+    // The local follow proposal remains available without provider writes.
     let mut read_only = workspace();
     read_only.linear_writes = false;
     let offer = catalog.offer(&granted(read_only));
@@ -188,8 +187,8 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
         .filter(|n| !WRITER.contains(n))
         .collect();
     assert_eq!(linear(&offer), expected);
-    assert_eq!(offer.guidance().matches("- Linear: ").count(), 1);
-    assert!(offer.guidance().contains("the connection is read-only"));
+    assert_eq!(offer.guidance().matches("- linear/linear: ").count(), 1);
+    assert!(!offer.guidance().contains("linear/draft_change"));
     assert!(!offer.guidance().contains("a team key alone is enough"));
 
     // Disconnected, or connected but not yet approved for this channel.
@@ -200,7 +199,7 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
     for w in [granted(disconnected), granted(pending)] {
         let offer = catalog.offer(&w);
         assert!(linear(&offer).is_empty());
-        assert!(!offer.guidance().contains("Linear"));
+        assert!(!offer.guidance().contains("linear/"));
     }
 
     // Writer access revoked after the offer: the confirmed draft is terminal.
@@ -218,23 +217,20 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
     assert!(host.calls.lock().unwrap().is_empty());
 }
 
-#[test]
-fn the_guidance_covers_teams_projects_keys_paging_and_ambiguity() {
-    let offer = bundled().offer(&workspace());
-    let g = offer.guidance();
-    for phrase in [
-        "Teams own issues",
-        "an issue can have no project",
-        "read it with linear_get_issue",
-        "call linear_list_open_issues directly",
-        "an empty project or project list does not mean a team has no open work",
-        "only for words in titles",
-        "pass next_cursor as after",
-        "ask the user one focused question",
-        "applies it only after the requester confirms in this thread",
-    ] {
-        assert!(g.contains(phrase), "{phrase}");
-    }
+#[tokio::test]
+async fn the_linear_guide_is_returned_only_on_request() {
+    let offer = Arc::new(bundled().offer(&workspace()));
+    let guide = include_str!("../../../../plugins/linear/SKILL.md");
+    assert!(!offer.guidance().contains(guide));
+    let host = Host::new(workspace());
+    let result = call(
+        &offer.tools(&host),
+        "load_skill",
+        json!({"id":"linear/linear"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.as_text(), Some(guide));
 }
 
 #[tokio::test]
@@ -257,7 +253,7 @@ async fn the_model_request_carries_the_sdk_tools_and_one_copy_of_the_guidance() 
     let system = requests[0]["messages"][0]["content"][0]["text"]
         .as_str()
         .unwrap();
-    assert_eq!(system.matches("- Linear: ").count(), 1);
+    assert_eq!(system.matches("- linear/linear: ").count(), 1);
     // The old hardcoded paragraph is gone from the core prompt.
     assert!(!system.contains("Use linear_list_open_issues for open work"));
 }

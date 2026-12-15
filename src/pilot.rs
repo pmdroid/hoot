@@ -927,7 +927,15 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
         assert_eq!(injected.len(), 1);
         assert_eq!(injected[0]["role"], "tool");
     }
-    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 31);
+    let tools = prompts[0]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 32);
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|t| t["function"]["name"] == "load_skill")
+            .count(),
+        1
+    );
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
     let calls = p.providers.calls.lock().unwrap();
     assert_eq!(

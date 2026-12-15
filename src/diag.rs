@@ -359,10 +359,6 @@ pub(crate) fn trusted_id(id: &str) -> bool {
 /// trusted plugin and skill IDs, the pinned revision digest prefix and the
 /// size of the loaded Markdown are logged, never its text. IDs that are not
 /// host identifiers are replaced with `untrusted`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the PAS-3936 skill loader")
-)]
 pub(crate) fn skill(
     plugin: &str,
     skill: &str,
