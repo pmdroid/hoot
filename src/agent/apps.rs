@@ -6,7 +6,6 @@ use crate::{
 };
 
 use super::{
-    datadog::{Datadog, MonitorArgs},
     extra::Context,
     linear::{IssueArgs, Linear},
     plugin::{Binding, Call},
@@ -23,22 +22,17 @@ pub(super) fn binding(key: &str) -> Option<Binding> {
                     .map(|a| Call::Lookup(Some(a.identifier)))
             },
         }),
-        "datadog/alerts" => Some(Binding {
-            gate: "datadog",
-            parse: |raw| {
-                serde_json::from_str::<MonitorArgs>(raw)
-                    .ok()
-                    .map(|_| Call::Lookup(None))
-            },
-        }),
         _ => None,
     }
 }
 
 /// The legacy advertised names of the standalone lookups. Plugins may not take them.
-pub(super) const STANDALONE: [&str; 2] = [Linear::NAME, Datadog::NAME];
+/// Datadog's alert summary is declared in `plugins/datadog/tools.ts` and bound
+/// in `datadog.rs`, so only Linear keeps a built-in standalone tool.
+pub(super) const STANDALONE: [&str; 1] = [Linear::NAME];
 
-/// A standalone lookup against the live connection of `provider`.
+/// A standalone lookup against the live connection of `provider`. Plugin
+/// tools bound to `datadog/alerts` run here too.
 pub(super) fn lookup(ctx: &Context, provider: &str, w: &crate::Workspace) -> Option<Read> {
     let target = match provider {
         "linear" => Target::Linear(w.linear_scope.clone()),
@@ -57,7 +51,6 @@ pub(super) fn valid(name: &str, raw: &str) -> bool {
     match name {
         Linear::NAME => serde_json::from_str::<IssueArgs>(raw)
             .is_ok_and(|args| issue_key(&args.identifier).is_ok()),
-        Datadog::NAME => serde_json::from_str::<MonitorArgs>(raw).is_ok(),
         _ => false,
     }
 }
@@ -120,17 +113,11 @@ pub(super) fn register(
     migrated: &dyn Fn(&str) -> bool,
 ) -> rig::AgentBuilder {
     builder = super::extra::register(builder, w, ctx, migrated);
-    for provider in ["linear", "datadog"] {
-        if migrated(provider) || !super::extra::enabled(w, provider) {
-            continue;
-        }
-        let Some(read) = lookup(ctx, provider, w) else {
-            continue;
-        };
-        builder = match provider {
-            "linear" => builder.tool(Linear(read)),
-            _ => builder.tool(Datadog(read)),
-        };
+    if !migrated("linear")
+        && super::extra::enabled(w, "linear")
+        && let Some(read) = lookup(ctx, "linear", w)
+    {
+        builder = builder.tool(Linear(read));
     }
     builder
 }
