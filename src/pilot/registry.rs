@@ -892,18 +892,23 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
-    let challenge = params["code_challenge"].clone();
+    let challenge = Arc::new(std::sync::Mutex::new(params["code_challenge"].clone()));
+    let expected = challenge.clone();
     let mock=axum::Router::new()
-        .route("/oauth2/token",axum::routing::post(move |body:axum::body::Bytes| async move {
+        .route("/oauth2/token",axum::routing::post(move |body:axum::body::Bytes| { let challenge=expected.lock().unwrap().clone(); async move {
             let form:std::collections::HashMap<_,_>=url::form_urlencoded::parse(&body).into_owned().collect();
             assert!(!form.contains_key("client_secret"));
             assert_eq!(form["resource"],"https://api.example.example/mcp/support");
             assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())),challenge);
             axum::Json(json!({"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600}))
-        }))
+        }}))
         .route("/mcp/support",axum::routing::post(|headers:HeaderMap,axum::Json(r):axum::Json<Value>| async move {
             assert_eq!(headers["authorization"],"Bearer access-1");
             assert_eq!(headers["mcp-protocol-version"],"2026-07-28");
+            if r["method"]=="tools/call" {
+                assert_eq!(r["params"]["name"],"create");
+                return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}}));
+            }
             assert_eq!(r["method"],"tools/list");
             assert_eq!(r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"2026-07-28");
             axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup"}]}}))
@@ -924,11 +929,119 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     )
     .await?;
     drop(broker);
-    Arc::get_mut(&mut p.app.setup).unwrap().endpoint = Some(base);
+    Arc::get_mut(&mut p.app.setup).unwrap().endpoint = Some(base.clone());
     let activation = json!({"revision":workspace(&p.app).await?.revision,"channel":"C1","plugin":{"id":"example","revision":1,"connection":1}});
-    p.post("/api/settings/activate", activation).await?;
+    p.post("/api/settings/activate", activation.clone()).await?;
     let saved:Value=sqlx::query_scalar("SELECT resource FROM channel_grants WHERE plugin_id='example' AND channel='C1' AND approved").fetch_one(&db).await?;
     assert_eq!(saved, json!({"gateway":"support"}));
+    let grants = "SELECT operation,capabilities FROM channel_grants WHERE plugin_id='example' AND channel='C1' AND approved ORDER BY operation";
+    let read = vec![("read".to_string(), vec!["example".to_string()])];
+    assert_eq!(
+        sqlx::query_as::<_, (String, Vec<String>)>(grants)
+            .fetch_all(&db)
+            .await?,
+        read
+    );
+    let mut change = activation;
+    change["revision"] = json!(workspace(&p.app).await?.revision);
+    change["plugin"]["access"] = json!("write");
+    dashboard(
+        &p.app,
+        &p.headers,
+        "/api/settings/activate",
+        Some(change.clone()),
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+    let start = p
+        .post(
+            "/api/plugins/example/authorize",
+            json!({"writes":true,"redirect":true}),
+        )
+        .await?;
+    let mut request = Request::get(start["location"].as_str().unwrap()).body(Body::empty())?;
+    request.headers_mut().extend(p.headers.clone());
+    let response = web::router(p.app.clone()).oneshot(request).await?;
+    let params: std::collections::HashMap<_, _> =
+        url::Url::parse(response.headers()[header::LOCATION].to_str()?)?
+            .query_pairs()
+            .into_owned()
+            .collect();
+    *challenge.lock().unwrap() = params["code_challenge"].clone();
+    let broker = view.installed["example"]
+        .broker(&p.app, "example", None)
+        .with_rewrite(&base);
+    oauth::finish(
+        &broker,
+        "example",
+        &session,
+        &params["state"],
+        "code",
+        &p.app.config.public_url,
+    )
+    .await?;
+    change["revision"] = json!(workspace(&p.app).await?.revision);
+    assert!(
+        sqlx::query_as::<_, (String, Vec<String>)>(grants)
+            .fetch_all(&db)
+            .await?
+            .is_empty()
+    );
+    p.post("/api/settings/activate", change.clone()).await?;
+    let active = sqlx::query_as::<_, (String, Vec<String>)>(grants)
+        .fetch_all(&db)
+        .await?;
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0], read[0]);
+    assert_eq!(active[1], ("write".into(), vec!["execute".into()]));
+    assert!(queue::admit(&p.app, &question(1, "U1", "create")).await?);
+    let job = queue::claim(&p.app).await?.unwrap();
+    let mut worker = p.app.clone();
+    worker.tools = load(&worker, Some(&job)).await?.tools.clone();
+    let call = Invocation {
+        plugin: "example".into(),
+        tool: "example_call".into(),
+        operation: "call".into(),
+        revision: digest(bytes),
+        version: INVOCATION_VERSION,
+        connection: Some("shared".into()),
+        args: json!({"name":"create"}),
+        capabilities: vec!["execute".into()],
+        writes: true,
+    };
+    let preview = worker::plugin(&worker, &job, &call, None)
+        .await
+        .unwrap()
+        .data;
+    assert!(preview["summary"].as_str().unwrap().contains("create"));
+    let receipt = uuid::Uuid::new_v4();
+    let result = worker::plugin(&worker, &job, &call, Some((&preview, receipt)))
+        .await
+        .unwrap();
+    assert_eq!(result.data, json!({"ok":true}));
+    assert!(
+        worker::plugin(&worker, &job, &call, Some((&preview, receipt)))
+            .await
+            .is_err()
+    );
+    for mode in ["read", "disabled", "read"] {
+        change["revision"] = json!(workspace(&p.app).await?.revision);
+        change["plugin"]["access"] = json!(mode);
+        p.post("/api/settings/activate", change.clone()).await?;
+        let active = sqlx::query_as::<_, (String, Vec<String>)>(grants)
+            .fetch_all(&db)
+            .await?;
+        if mode == "disabled" {
+            assert!(active.is_empty());
+        } else {
+            assert_eq!(active, read);
+        }
+    }
+    assert!(
+        worker::plugin(&worker, &job, &call, Some((&preview, uuid::Uuid::new_v4())))
+            .await
+            .is_err()
+    );
     let mut next = connect;
     next["revision"] = json!(1);
     next["values"]["gateway"] = json!("sales");

@@ -228,6 +228,9 @@ test("the MCP SDK always emits the supported version and rejects failed replies"
   const { mcp } = await import("./index");
   const op = http.mcp("read", API, "/mcp");
   expect(op.mcp).toBe("2026-07-28");
+  expect(http.mcp("read", API, "/mcp", { mcpTool: "lookup" }).mcp_tool).toBe("lookup");
+  expect(() => http.post("read", API, "/", { mcpTool: "lookup" })).toThrow();
+  expect(() => http.mcp("read", API, "/mcp", { mcpTool: "*" })).toThrow();
   for (const request of [mcp.listTools(), mcp.callTool("lookup", { key: "one" })]) {
     expect(request.body.params._meta["io.modelcontextprotocol/protocolVersion"]).toBe(op.mcp);
     expect(request.body.params._meta["io.modelcontextprotocol/clientCapabilities"]).toEqual({});

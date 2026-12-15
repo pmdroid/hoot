@@ -40,6 +40,7 @@ pub(crate) struct Approval {
     /// Pin reviewed HTTP methods and paths for sensitive read operations.
     pub routes: BTreeMap<String, String>,
     pub mcp: BTreeMap<String, String>,
+    pub mcp_tools: BTreeMap<String, String>,
     #[serde(rename = "routeFields")]
     pub route_fields: Vec<String>,
     /// Every operation by name with its reviewed read/write class.
@@ -113,6 +114,10 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
         ensure!(
             op.mcp.as_ref() == approval.mcp.get(name),
             "unapproved MCP version"
+        );
+        ensure!(
+            op.mcp_tool.as_ref() == approval.mcp_tools.get(name),
+            "unapproved MCP tool"
         );
         if !approval.routes.is_empty() || op.mcp.is_some() || !declaration.route_fields.is_empty() {
             ensure!(

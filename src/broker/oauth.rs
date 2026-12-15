@@ -49,6 +49,10 @@ impl Drop for Token {
     }
 }
 
+pub(crate) fn write_consent(raw: &str) -> bool {
+    Token::decode(raw).is_ok_and(|token| token.writes)
+}
+
 impl Token {
     fn parse(
         data: &Value,

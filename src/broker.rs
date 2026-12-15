@@ -544,8 +544,17 @@ impl Broker {
         if let Some(version) = &op.mcp {
             let request = body.as_ref().context("MCP requires a JSON body")?;
             ensure!(
+                mcp::permitted(request, op.access, op.mcp_tool.as_deref()),
+                "unapproved MCP request"
+            );
+            ensure!(
                 request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == *version,
                 "MCP version mismatch"
+            );
+        } else if let Some(request) = &body {
+            ensure!(
+                request["method"] != "tools/call" && request["method"] != "tools/list",
+                "MCP requests require an MCP operation"
             );
         }
         if let Some(body) = &body {

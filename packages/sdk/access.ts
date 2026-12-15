@@ -39,6 +39,8 @@ export type Access = "read" | "write";
 export interface OperationOptions {
   /** Opt in to stateless MCP negotiation on a JSON POST. */
   mcp?: typeof mcp.version;
+  /** Bind tools/call to one reviewed remote tool. Unbound reads only list tools. */
+  mcpTool?: string;
   /** Exact regional destinations selected by the approved site grant. */
   regions?: Record<string, { origin: string; link: string }>;
   /** Allow the bare plugin name to select this no-argument read in text-only mode. */
@@ -115,11 +117,17 @@ function rest(
   path: string,
   options: OperationOptions,
 ) {
+  if (
+    options.mcpTool !== undefined &&
+    (!options.mcp || !/^[a-zA-Z0-9_.-]{1,128}$/.test(options.mcpTool))
+  )
+    fail("Invalid MCP tool");
   if (options.mcp !== undefined && (options.mcp !== mcp.version || method !== "POST"))
     fail("MCP requires a supported version and POST");
   return {
     access,
     method,
+    ...(options.mcpTool && { mcp_tool: options.mcpTool }),
     ...(options.mcp && { mcp: options.mcp }),
     origin: origin(base),
     route: route(path),

@@ -86,6 +86,7 @@ pub(crate) struct Operation {
     pub access: Access,
     pub method: String,
     pub mcp: Option<String>,
+    pub mcp_tool: Option<String>,
     pub origin: String,
     pub route: String,
     pub body: bool,
@@ -335,6 +336,12 @@ impl Operation {
             "GET" => ensure!(self.access == Access::Read, "GET must be a read"),
             "POST" => {}
             _ => ensure!(self.access == Access::Write, "method must be a write"),
+        }
+        if let Some(name) = &self.mcp_tool {
+            ensure!(
+                self.mcp.is_some() && super::mcp::tool_name(name),
+                "invalid MCP tool"
+            );
         }
         if let Some(version) = &self.mcp {
             ensure!(

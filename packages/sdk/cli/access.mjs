@@ -45,6 +45,7 @@ export function permissions(input, setup) {
       "access",
       "method",
       "mcp",
+      "mcp_tool",
       "origin",
       "route",
       "body",

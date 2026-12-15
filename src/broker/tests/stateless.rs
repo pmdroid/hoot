@@ -16,6 +16,8 @@ fn mcp_declarations() -> (Value, Value) {
     search["mcp"] = json!("2026-07-28");
     search["route"] = json!("/mcp/{gateway}");
     let mut create = search.clone();
+    search["mcp_tool"] = json!("lookup");
+    a["mcp_tools"] = json!({"mcpSearch":"lookup"});
     create["access"] = json!("write");
     d["operations"] = json!({"mcpSearch":search,"create":create});
     a["operations"] = json!({"mcpSearch":"read","create":"write"});
@@ -51,7 +53,7 @@ fn mcp_options_must_match_review_and_public_clients_require_pkce() {
     for slug in ["", ".", "..", "a/b", "a%2fb", "x?other=1", "two words"] {
         assert!(d.route_params(&json!({"gateway":slug})).is_err());
     }
-    for key in ["mcp", "routes", "routeFields"] {
+    for key in ["mcp", "mcp_tools", "routes", "routeFields"] {
         let mut changed = approval.clone();
         changed["plugins"][plugin]
             .as_object_mut()

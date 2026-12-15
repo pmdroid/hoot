@@ -57,7 +57,7 @@ impl PgStore {
         Ok(())
     }
 
-    async fn locked(
+    pub(super) async fn locked(
         &self,
         tx: &mut Transaction<'static, Postgres>,
         plugin: &str,
@@ -343,6 +343,8 @@ pub(super) struct Start {
     #[serde(default)]
     connection: Option<String>,
     writes: bool,
+    #[serde(default)]
+    redirect: bool,
 }
 
 fn plugin_id(raw: &str) -> Result<&str, ApiError> {
@@ -377,7 +379,37 @@ pub(super) async fn start(
     )
     .await
     .map_err(|_| ApiError::bad("Configure this plugin's OAuth client in Apps first."))?;
+    if req.redirect {
+        return login(&app, plugin, &session.id, url).await;
+    }
     Ok(Json(json!({"url": url.as_str()})))
+}
+
+pub(super) async fn login(
+    app: &App,
+    plugin: &str,
+    session_id: &str,
+    mut url: url::Url,
+) -> Response {
+    let mut state = None;
+    let pairs: Vec<_> = url
+        .query_pairs()
+        .filter_map(|(k, v)| {
+            if k == "state" {
+                state = Some(v.into_owned());
+                None
+            } else {
+                Some((k.into_owned(), v.into_owned()))
+            }
+        })
+        .collect();
+    let state = state.ok_or_else(stale)?;
+    url.query_pairs_mut().clear().extend_pairs(pairs);
+    sqlx::query("UPDATE plugin_oauth_state SET login_url=$1 WHERE state_digest=$2 AND session_id=$3 AND plugin_id=$4 RETURNING 1")
+            .bind(url.as_str()).bind(crate::broker::state_digest(&state)).bind(session_id).bind(plugin).fetch_optional(&app.db).await?.ok_or_else(stale)?;
+    Ok(Json(
+        json!({"location":format!("/api/apps/setup/{plugin}/start/{state}")}),
+    ))
 }
 
 #[derive(Deserialize)]

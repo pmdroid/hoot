@@ -857,6 +857,9 @@ test("installed app shows worker lag, refused channel access and rollback change
     revision: 2,
     state: "enabled",
     channels: [],
+    writes: true,
+    oauth: true,
+    write_channels: [],
     previous: "first",
     connection: 1,
   };
@@ -873,14 +876,36 @@ test("installed app shows worker lag, refused channel access and rollback change
   await page.getByLabel("Slack channel ID").fill("C2");
   api.expect({
     path: "settings/activate",
-    body: { revision: 1, channel: "C2", plugin: { id: "queue", revision: 2, connection: 1 } },
+    body: {
+      revision: 1,
+      channel: "C2",
+      plugin: { id: "queue", revision: 2, connection: 1, access: "read" },
+    },
     status: 403,
     response: { error: "Channel denied" },
   });
   page.once("dialog", (dialog) => dialog.accept());
-  await button(page, "Approve read access").click();
+  await expect(page.getByLabel("Channel access", { exact: true })).toHaveValue("read");
+  await button(page, "Save channel access").click();
   await expect(page.getByText("Channel denied")).toBeVisible();
   await expect(page.getByText("No channel access")).toBeVisible();
+  await expect(button(page, "Authorize writes with OAuth")).toBeVisible();
+  for (const access of ["write", "disabled"]) {
+    await page.getByLabel("Channel access", { exact: true }).selectOption(access);
+    api.expect({
+      path: "settings/activate",
+      body: {
+        revision: 1,
+        channel: "C2",
+        plugin: { id: "queue", revision: 2, connection: 1, access },
+      },
+      status: 403,
+      response: { error: "Denied " + access },
+    });
+    page.once("dialog", (dialog) => dialog.accept());
+    await button(page, "Save channel access").click();
+    await expect(page.getByText("Denied " + access)).toBeVisible();
+  }
   api.expect({
     path: "apps/stage",
     body: { kind: "rollback", plugin: "queue", digest: "first", revision: 2 },
