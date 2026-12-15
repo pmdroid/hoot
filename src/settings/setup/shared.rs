@@ -284,6 +284,9 @@ pub(super) struct Connect {
     #[serde(default)]
     values: Map<String, Value>,
     fields: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    reviewed_client: bool,
+    callback: Option<String>,
 }
 
 pub(super) async fn connect(
@@ -318,7 +321,34 @@ pub(super) async fn connect(
         if choice.kind != manifest::AuthKind::Oauth2 {
             return Err(Error::Inactive.into());
         }
+        if choice.oauth.is_some()
+            && req.callback
+                != Some(crate::broker::oauth::redirect_uri(
+                    &app.config.public_url,
+                    &plugin,
+                ))
+        {
+            return Err(settings::stale());
+        }
+        let view = crate::registry::load(&app, None).await?;
+        let release = view
+            .installed
+            .get(&plugin)
+            .filter(|p| Some(&p.revision) == app.setup.registry.revisions.get(&plugin))
+            .ok_or_else(settings::stale)?;
+        let broker = release.broker(&app, &plugin, None);
+        #[cfg(test)]
+        let broker = match &app.broker_endpoint {
+            Some(url) => broker.with_rewrite(url),
+            None => broker,
+        };
+        host.revalidate(entry, planner, &checked, None).await?;
         let credential = match req.fields {
+            Some(_) if choice.oauth.is_some() && !req.reviewed_client => {
+                return Err(ApiError::bad("Review the manual client and callback before connecting."));
+            }
+            None if choice.oauth.is_some() => registration::prepare(&app,&broker,&plugin,"shared").await
+                .map_err(|_| ApiError::bad("Automatic registration unavailable. Check the issuer for an existing client before using manual setup."))?,
             Some(fields) => Credential::Replace(
                 plugin.clone(),
                 values::credential_fields(
@@ -332,7 +362,7 @@ pub(super) async fn connect(
             ),
             None => Credential::Keep,
         };
-        host.revalidate(entry, planner, &checked, None).await?;
+
         store
             .commit(
                 &who(&session),
@@ -350,14 +380,8 @@ pub(super) async fn connect(
             )
             .await
             .map_err(Error::from)?;
-        let view = crate::registry::load(&app, None).await?;
-        let release = view
-            .installed
-            .get(&plugin)
-            .filter(|p| Some(&p.revision) == app.setup.registry.revisions.get(&plugin))
-            .ok_or_else(settings::stale)?;
         let url = crate::broker::oauth::start(
-            &release.broker(&app, &plugin, None),
+            &broker,
             &plugin,
             "shared",
             &session.id,

@@ -39,7 +39,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
     queue_threads, queue_inbox, queue_runs, thread_turns, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
-    visual_artifacts, plugin_oauth_state, plugin_grants, plugin_write_receipts,
+    visual_artifacts, plugin_oauth_state, plugin_oauth_clients, plugin_grants, plugin_write_receipts,
     note_scopes, note_files, note_operations TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT SELECT,INSERT,UPDATE,DELETE ON plugin_workers TO hoot_app;
@@ -583,3 +583,11 @@ The shared goal, decisions and tasks occupy at most 8 KiB encrypted on the exist
 Cleanup clears expired projects and those without an active matching channel and plugin scope. Forget removes the history, cancels scoped queue work and keeps a content-free root marker to prevent automatic Slack rereads, plus delivery identifiers for the confirmation. It does not erase Slack, separate Notes or external service records. Audit events `project.change` and `project.dashboard` record operation and opaque identifiers without project text.
 
 To roll back, drain queued work and stop all replicas. Run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0036_projects.sql` as the migration role before rolling back 0035. This discards project records and retains ordinary thread history. Older versions do not suppress automatic Slack rereads.
+
+### OAuth client registration (0037)
+
+Grant the runtime role SELECT, INSERT, UPDATE and DELETE on `plugin_oauth_clients`. All replicas need the same encryption key and public URL. The table retains encrypted registration responses and unresolved attempts across disconnects. No existing credential or grant is converted.
+
+If a registration outcome is unknown, reconcile it with the issuer before retrying. Prefer entering the recovered public client ID in Apps. Only after confirming that no client was created, stop all replicas and have the database operator remove the specific unresolved row by team, plugin, connection and attempt UUID with `ciphertext IS NULL`. Restart and click Connect.
+
+To roll back, stop all replicas and back up the table securely. Run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0037_oauth_clients.sql` as the migration role. This removes registration history including unresolved attempts. Restore the history before re-enabling automatic registration.

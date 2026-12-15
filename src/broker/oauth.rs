@@ -20,6 +20,8 @@ use super::{
     store::Pending,
 };
 
+pub(crate) mod registration;
+
 const STATE_TTL: i64 = 600;
 /// Refresh when the access token has less than this many seconds left.
 const MARGIN: i64 = 120;
@@ -148,6 +150,7 @@ struct Credentials {
     id: String,
     secret: Option<Zeroizing<String>>,
     resource: Option<String>,
+    binding: Option<String>,
 }
 
 impl Credentials {
@@ -163,6 +166,16 @@ impl Credentials {
 
     // Bind the single-use state to the reviewed destination across replicas.
     fn state(&self, nonce: &str) -> String {
+        if let Some(binding) = &self.binding {
+            return format!(
+                "{nonce}.{}",
+                state_digest(&format!(
+                    "{nonce}\n{}\n{binding}\n{}",
+                    self.id,
+                    self.resource.as_deref().unwrap_or_default()
+                ))
+            );
+        }
         match &self.resource {
             Some(resource) => format!(
                 "{nonce}.{}",
@@ -185,6 +198,17 @@ async fn secrets(
         .fields(plugin, connection)
         .await?
         .context("configure the OAuth client first")?;
+    if fields.contains_key("registration_binding") {
+        let runtime = broker
+            .runtime
+            .as_ref()
+            .context("missing installed client")?;
+        let request = registration::Request::new(broker, plugin, runtime.public_url())?;
+        ensure!(
+            text(&fields, "registration_binding")? == request.binding,
+            "OAuth client requires review"
+        );
+    }
     let resource = if let Some(template) = spec.resource {
         let params = broker.route_params(declaration, connection).await?;
         let op = declaration
@@ -200,6 +224,10 @@ async fn secrets(
         None
     };
     Ok(Credentials {
+        binding: fields
+            .contains_key("registration_binding")
+            .then(|| text(&fields, "registration_binding").map(str::to_owned))
+            .transpose()?,
         id: text(&fields, "client_id")?.to_owned(),
         secret: if spec.public_client {
             None

@@ -17,6 +17,7 @@ use crate::{ApiError, App, auth};
 mod host;
 pub(crate) mod manifest;
 mod reader;
+mod registration;
 mod shared;
 pub(crate) mod store;
 #[cfg(test)]

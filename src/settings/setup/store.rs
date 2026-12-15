@@ -217,6 +217,19 @@ impl Store for Pg {
         .await?
         .unwrap_or(0);
         if current != expected {
+            // Concurrent Connect requests may share a registration. Preserve
+            // the first admin's state only for exactly the same settings.
+            if let Change::Save { schema_revision, choice, values, private, credential: Credential::Replace(id, fields), .. } = &change
+                && current.checked_sub(1) == Some(expected)
+                && fields.contains_key("registration_binding")
+                && private.is_empty()
+                && super::super::vault::load_in(app,&mut tx,id,connection).await?.is_some_and(|r| r.fields == *fields)
+                && sqlx::query("SELECT 1 FROM plugin_settings WHERE team_id=$1 AND plugin_id=$2 AND connection_id=$3 AND schema_revision=$4 AND auth_choice=$5 AND settings=$6")
+                    .bind(team).bind(id).bind(connection).bind(schema_revision).bind(choice).bind(Value::Object(values.clone()))
+                    .fetch_optional(&mut *tx).await?.is_some()
+            {
+                return Ok(current);
+            }
             return Err(Refused::Stale);
         }
         let replacing = matches!(
