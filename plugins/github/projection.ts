@@ -12,6 +12,10 @@ const CHECKS_PAGE = 50;
 const WORKFLOWS = 30,
   RUNS = 30,
   RUNS_PAGE = 50;
+const COMMITS = 30;
+const COMMIT_PULLS = 10;
+const same = (a: unknown, b: string) =>
+  typeof a === "string" && a.toLowerCase() === b.toLowerCase();
 const EXCERPT_LINES = 120;
 const EXCERPT_BYTES = 5000;
 const LINE = 500;
@@ -220,6 +224,111 @@ export const projections = defineRestPlugin("github", {
         commits: commits.slice(0, 20).map(commit),
         more_commits: commits.length > 20 || (int(row.total_commits) ?? 0) > 20,
         ...changes(row),
+      };
+    },
+  },
+  commits: {
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 20) throw new Error("Invalid page");
+      if (!fullSha(args.tip_sha)) throw new Error("Missing tip SHA");
+      const tip = args.tip_sha;
+      const since = text(args.since, 32);
+      const until = text(args.until, 32);
+      const path = typeof args.path === "string" ? text(args.path, 400) : null;
+      const all = rows(data, "commits");
+      const commits = all.slice(0, COMMITS).map((row) => {
+        if (!fullSha(row?.sha)) throw new Error("Missing commit SHA");
+        const parents = rows(row?.parents, "parents")
+          .slice(0, 4)
+          .map((parent: any) => {
+            if (!fullSha(parent?.sha)) throw new Error("Missing parent SHA");
+            return parent.sha;
+          });
+        const message = typeof row?.commit?.message === "string" ? row.commit.message : "";
+        return {
+          sha: row.sha,
+          parents,
+          title: clip(message.split(/\r?\n/, 1)[0], 200),
+          committed: text(row?.commit?.committer?.date),
+          authored: text(row?.commit?.author?.date),
+          author: text(row?.author?.login),
+        };
+      });
+      const reason: CoverageReason | null =
+        all.length > COMMITS ? "row_cap" : all.length === COMMITS ? "more_pages" : null;
+      const interval = since !== null && until !== null ? `${since}..${until}` : "no time window";
+      const pathPart = path !== null ? `, path ${clip(path, 100)}` : "";
+      const pagePart = page > 1 ? `, page ${page}` : "";
+      const scope = clip(
+        `commits at ${tip} in ${clip(args.repo, 60)}${pagePart}${pathPart}, ${interval} (committer time)`,
+        300,
+      );
+      return {
+        tip_sha: tip,
+        since,
+        until,
+        time_field: "commit",
+        path,
+        page,
+        ...coverage({ scope, pages: 1, seen: all.length, total: null, reason }),
+        commits,
+      };
+    },
+  },
+  commit_pulls: {
+    project: (data, args) => {
+      const raw = rows(data, "pull_requests");
+      const owner = text(args.owner, 100);
+      const repo = text(args.repo, 100);
+      if (owner === null || repo === null) throw new Error("Missing repository");
+      const full = `${owner}/${repo}`;
+      if (typeof args.sha !== "string" || !/^[0-9a-f]{7,40}$/.test(args.sha))
+        throw new Error("Invalid commit SHA");
+      const sha = args.sha;
+      const repoName = (value: any): string | null => {
+        if (typeof value?.full_name === "string") return value.full_name;
+        const login = value?.owner?.login;
+        return typeof login === "string" && typeof value?.name === "string"
+          ? `${login}/${value.name}`
+          : null;
+      };
+      let other_repository = 0;
+      const rowsOut: any[] = [];
+      for (const pr of raw) {
+        const baseRepo = repoName(pr?.base?.repo);
+        if (baseRepo === null || !same(baseRepo, full)) {
+          other_repository++;
+          continue;
+        }
+        const headRepo = repoName(pr?.head?.repo);
+        const merge = fullSha(pr?.merge_commit_sha) ? pr.merge_commit_sha : null;
+        rowsOut.push({
+          number: int(pr?.number),
+          title: clip(pr?.title, 200),
+          state: text(pr?.state),
+          merged: flag(pr?.merged),
+          merged_at: text(pr?.merged_at),
+          base: text(pr?.base?.ref),
+          merge_commit_sha: merge,
+          from_fork: headRepo !== null && !same(headRepo, full),
+          relation:
+            merge !== null && merge.startsWith(sha.toLowerCase()) ? "merge_commit" : "contained",
+        });
+      }
+      const reason: CoverageReason | null = rowsOut.length > COMMIT_PULLS ? "row_cap" : null;
+      const scope = clip(`pull requests for commit ${sha} in ${full}`, 300);
+      return {
+        sha,
+        other_repository,
+        ...coverage({
+          scope,
+          pages: 1,
+          seen: raw.length,
+          total: raw.length,
+          reason,
+        }),
+        pull_requests: rowsOut.slice(0, COMMIT_PULLS),
       };
     },
   },

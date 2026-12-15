@@ -66,6 +66,25 @@ const sha = z
   .regex(/^[0-9a-f]{7,40}$/)
   .describe("Commit SHA, 7–40 lowercase hexadecimal characters.");
 const commit = z.strictObject({ sha: string, title: z.string().max(200), committed_at: string });
+const commitRow = z.strictObject({
+  sha: z.string().min(40).max(40),
+  parents: z.array(z.string().min(40).max(40)).max(4),
+  title: z.string().max(200),
+  committed: string,
+  authored: string,
+  author: string,
+});
+const commitPull = z.strictObject({
+  number: int,
+  title: z.string().max(200),
+  state: string,
+  merged: bool,
+  merged_at: string,
+  base: string,
+  merge_commit_sha: string,
+  from_fork: z.boolean(),
+  relation: z.enum(["merge_commit", "contained"]),
+});
 const file = z.strictObject({ path: string, status: string, changes: int });
 const changes = { files: z.array(file).max(30), more_files: z.boolean() };
 const count = z.number().int().min(0);
@@ -205,6 +224,22 @@ const output = {
     ...coverageFields(z),
     steps: z.array(jobStep).max(40),
   }),
+  commits: z.strictObject({
+    tip_sha: z.string().min(40).max(40),
+    since: string,
+    until: string,
+    time_field: z.enum(["commit"]),
+    path: string,
+    page: z.number().int().min(1).max(20),
+    ...coverageFields(z),
+    commits: z.array(commitRow).max(30),
+  }),
+  commit_pulls: z.strictObject({
+    sha: z.string().min(7).max(40),
+    other_repository: z.number().int().min(0),
+    ...coverageFields(z),
+    pull_requests: z.array(commitPull).max(10),
+  }),
 };
 
 const tools = defineTools({
@@ -319,6 +354,73 @@ const tools = defineTools({
         ...changes,
       }),
       example: { repo: "api", base: "abc1234", head: "def5678" },
+    }),
+    tool({
+      name: "list_commits",
+      operation: "commits",
+      output: output.commits,
+      access: "read",
+      capabilities: read,
+      description:
+        "List up to 30 commits in history order from a branch, tag or full SHA, optionally filtered by path or by absolute commit time (GitHub since/until use the committer timestamp; committed and authored are commit times, not push, merge or deployment time). Page 2+ requires the 40-character tip_sha as git_ref. Returns tip_sha, coverage and partial; a commit is a candidate, not a cause.",
+      input: z.strictObject({
+        repo,
+        git_ref: gitRef.describe(
+          "Branch, tag or full 40-character commit SHA to start history from, up to 200 characters. Page 2+ requires a 40-character commit SHA.",
+        ),
+        since: timestamp
+          .optional()
+          .describe(
+            "Optional absolute commit-time lower bound with timezone, paired with until and at most 7 days apart.",
+          ),
+        until: timestamp
+          .optional()
+          .describe(
+            "Optional absolute commit-time upper bound with timezone, paired with since and at most 7 days apart.",
+          ),
+        path: utf8(
+          z
+            .string()
+            .min(1)
+            .regex(new RegExp(`^${PART}(?:/${PART})*$`)),
+          400,
+        )
+          .optional()
+          .describe(
+            "Optional relative file path filter such as src/main.rs, 1–400 UTF-8 bytes. Reject secret names such as .env, keys and credentials.",
+          ),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(20)
+          .optional()
+          .describe(
+            "Page of 30 commits, 1 to 20. Defaults to 1. Pages above 1 require a 40-character commit SHA as git_ref.",
+          ),
+      }),
+      example: {
+        repo: "api",
+        git_ref: "main",
+        since: "2026-12-10T00:00:00Z",
+        until: "2026-12-12T00:00:00Z",
+      },
+    }),
+    tool({
+      name: "list_commit_pull_requests",
+      operation: "commit_pulls",
+      output: output.commit_pulls,
+      access: "read",
+      capabilities: read,
+      description:
+        "Find up to ten pull requests associated with one commit SHA (7–40 lowercase hex), including merged and fork PRs into this repository. Returns merge_commit for the PR's merge commit or contained, drops other repositories and counts them, and never guesses for a direct push.",
+      input: z.strictObject({
+        repo,
+        sha: sha.describe(
+          "Commit SHA, 7–40 lowercase hexadecimal characters, such as a row's sha from github_list_commits.",
+        ),
+      }),
+      example: { repo: "api", sha: "2a7ab781b9522664a6bb128f790195b14409b44b" },
     }),
     tool({
       name: "list_pull_requests",
@@ -568,6 +670,20 @@ export default definePlugin({
         "github_get_workflow_run_attempt",
         "github_list_workflow_jobs",
         "github_get_workflow_job",
+      ],
+    }),
+    defineSkill({
+      name: "change_history",
+      description:
+        "Compare revisions and inspect commit history and associated pull requests as candidates, not causes.",
+      instructions: "./skills/change-history.md",
+      tools: [
+        "github_list_commits",
+        "github_list_commit_pull_requests",
+        "github_get_pull_request",
+        "github_read_file",
+        "github_get_commit",
+        "github_compare_commits",
       ],
     }),
   ],

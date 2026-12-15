@@ -68,6 +68,18 @@
         "github_list_workflow_jobs",
         "github_get_workflow_job"
       ]
+    },
+    {
+      "name": "change_history",
+      "instructions": "./skills/change-history.md",
+      "tools": [
+        "github_list_commits",
+        "github_list_commit_pull_requests",
+        "github_get_pull_request",
+        "github_read_file",
+        "github_get_commit",
+        "github_compare_commits"
+      ]
     }
   ],
   "linear": [
