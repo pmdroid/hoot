@@ -111,7 +111,8 @@ export function read({ operation: op, args, results, connection }: Invocation): 
   }
   const listing = op === "repositories" || op === "setup_repositories";
   const { repo, number, git_ref: ref } = args;
-  if (op === "commit" || op === "commit_pulls") requireValue(revision(args.sha));
+  if (op === "commit" || op === "commit_pulls" || op === "statuses")
+    requireValue(revision(args.sha));
   if (op === "compare") requireValue(revision(args.base) && revision(args.head));
   if (!listing) requireValue(segment(repo));
   if (op === "contents") requireValue(path(args.path));
@@ -162,6 +163,11 @@ export function read({ operation: op, args, results, connection }: Invocation): 
   let commitsSince: string | null = null,
     commitsUntil: string | null = null,
     commitsPage = 1;
+  let statusesPage = 1;
+  if (op === "statuses") {
+    statusesPage = args.page ?? 1;
+    requireValue(Number.isInteger(statusesPage) && statusesPage >= 1 && statusesPage <= 5);
+  }
   if (op === "commits") {
     requireValue((args.since === undefined) === (args.until === undefined));
     if (args.since !== undefined) {
@@ -336,6 +342,8 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           return call(op, { ...base, job_id: args.job_id });
         case "commit_pulls":
           return call(op, { ...base, sha: args.sha });
+        case "statuses":
+          return call(op, { ...base, sha: args.sha }, { per_page: 100, page: statusesPage });
         case "pulls":
         case "issues":
           return call(op, base, { state: args.state ?? "open", sort: "updated", per_page: 20 });
@@ -367,8 +375,13 @@ export function read({ operation: op, args, results, connection }: Invocation): 
       data = { ...data, files: data.files.filter((row: any) => path(row?.filename)) };
     }
     if (op === "contents") data = excerpt(data, args);
-    if (op === "commit_pulls") requireValue(Array.isArray(data));
-    return project(op, data, { ...args, owner, start: args.start_line ?? 1 });
+    if (op === "commit_pulls" || op === "statuses") requireValue(Array.isArray(data));
+    return project(op, data, {
+      ...args,
+      owner,
+      ...(op === "statuses" ? { page: statusesPage } : {}),
+      start: args.start_line ?? 1,
+    });
   }
   throw new Error("Repository unavailable");
 }

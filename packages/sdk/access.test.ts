@@ -113,13 +113,23 @@ test("connection exchange_extra adds per-operation token permissions only", () =
     expect(() => app(bad as any)).toThrow("exchange extra");
 });
 
-test("the GitHub declaration requests Actions only for workflow operations", () => {
+test("the GitHub declaration requests only the optional permissions each operation needs", () => {
   const operations = Object.keys(githubAccess.operations!);
   const extra = githubAccess.connection!.exchange_extra!;
-  expect(Object.keys(extra).sort()).toEqual(["attempt", "job", "jobs", "run", "runs", "workflows"]);
+  expect(Object.keys(extra).sort()).toEqual([
+    "attempt",
+    "job",
+    "jobs",
+    "run",
+    "runs",
+    "statuses",
+    "workflows",
+  ]);
   for (const name of Object.keys(extra)) {
     expect(operations).toContain(name);
-    expect(extra[name]).toEqual({ permissions: { actions: "read" } });
+    expect(extra[name]).toEqual({
+      permissions: name === "statuses" ? { statuses: "read" } : { actions: "read" },
+    });
   }
   expect(githubAccess.connection!.exchange_body).toEqual({
     permissions: { contents: "read", issues: "read", pull_requests: "read", checks: "read" },

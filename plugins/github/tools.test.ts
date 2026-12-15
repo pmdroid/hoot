@@ -25,6 +25,7 @@ test("the public GitHub tools keep their names and bind to the execution handler
     ["github_get_workflow_run_attempt", "attempt"],
     ["github_list_checks", "checks"],
     ["github_list_commit_pull_requests", "commit_pulls"],
+    ["github_list_commit_statuses", "statuses"],
     ["github_list_commits", "commits"],
     ["github_list_issues", "issues"],
     ["github_list_pull_request_files", "files"],
@@ -105,11 +106,13 @@ test("the CI specialist lists only its CI tools and keeps the history method", (
     "github_get_workflow_run_attempt",
     "github_list_workflow_jobs",
     "github_get_workflow_job",
+    "github_list_commits",
+    "github_list_commit_statuses",
   ]) {
     expect(ci.tools).toContain(name);
     expect(byName().has(name), name).toBe(true);
   }
-  expect(ci.tools).toHaveLength(8);
+  expect(ci.tools).toHaveLength(10);
   for (const name of [
     "github_list_workflows",
     "github_list_workflow_runs",

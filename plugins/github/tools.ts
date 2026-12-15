@@ -85,6 +85,13 @@ const commitPull = z.strictObject({
   from_fork: z.boolean(),
   relation: z.enum(["merge_commit", "contained"]),
 });
+const commitStatus = z.strictObject({
+  context: z.string().max(200),
+  state: string,
+  updated: string,
+  created: string,
+  earlier_states: z.array(z.string().max(40)).max(3),
+});
 const file = z.strictObject({ path: string, status: string, changes: int });
 const changes = { files: z.array(file).max(30), more_files: z.boolean() };
 const count = z.number().int().min(0);
@@ -239,6 +246,18 @@ const output = {
     other_repository: z.number().int().min(0),
     ...coverageFields(z),
     pull_requests: z.array(commitPull).max(10),
+  }),
+  statuses: z.strictObject({
+    sha: z.string().min(7).max(40),
+    page: z.number().int().min(1).max(5),
+    ...coverageFields(z),
+    counts: z.strictObject({
+      success: count,
+      failure: count,
+      error: count,
+      pending: count,
+    }),
+    contexts: z.array(commitStatus).max(30),
   }),
 };
 
@@ -419,6 +438,29 @@ const tools = defineTools({
         sha: sha.describe(
           "Commit SHA, 7–40 lowercase hexadecimal characters, such as a row's sha from github_list_commits.",
         ),
+      }),
+      example: { repo: "api", sha: "2a7ab781b9522664a6bb128f790195b14409b44b" },
+    }),
+    tool({
+      name: "list_commit_statuses",
+      operation: "statuses",
+      output: output.statuses,
+      access: "read",
+      capabilities: read,
+      description:
+        "List commit statuses for one commit SHA (7–40 lowercase hex, never a branch), grouped by context. Returns up to 30 contexts with newest state, updated, created, overwritten earlier_states, counts by newest state and coverage. Reads one page of 100 statuses (page 1–5); needs optional Commit statuses read permission.",
+      input: z.strictObject({
+        repo,
+        sha: sha.describe(
+          "Commit SHA, 7–40 lowercase hexadecimal characters from github_list_commits or a run row. Never a branch name.",
+        ),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(5)
+          .optional()
+          .describe("Page of 100 statuses, 1 to 5. Defaults to 1."),
       }),
       example: { repo: "api", sha: "2a7ab781b9522664a6bb128f790195b14409b44b" },
     }),
@@ -670,6 +712,8 @@ export default definePlugin({
         "github_get_workflow_run_attempt",
         "github_list_workflow_jobs",
         "github_get_workflow_job",
+        "github_list_commits",
+        "github_list_commit_statuses",
       ],
     }),
     defineSkill({
