@@ -44,7 +44,9 @@
         "search_issues": "read",
         "comments": "read",
         "labels": "read",
-        "milestones": "read"
+        "milestones": "read",
+        "reviews": "read",
+        "review_comments": "read"
       },
       "connection": {
         "resource": "owner",
@@ -155,7 +157,9 @@
           "search_issues": "https://github.com/{owner}/{repo}",
           "comments": "https://github.com/{owner}/{repo}/issues/{number}",
           "labels": "https://github.com/{owner}/{repo}",
-          "milestones": "https://github.com/{owner}/{repo}"
+          "milestones": "https://github.com/{owner}/{repo}",
+          "reviews": "https://github.com/{owner}/{repo}/pull/{number}",
+          "review_comments": "https://github.com/{owner}/{repo}/pull/{number}"
         },
         "exhausted_header": "x-ratelimit-remaining"
       }

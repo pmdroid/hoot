@@ -83,10 +83,12 @@ export default defineAccess({
         "comments",
         "labels",
         "milestones",
+        "reviews",
+        "review_comments",
       ].map((op) => [
         op,
         "https://github.com/{owner}/{repo}" +
-          (op === "pull"
+          (op === "pull" || op === "reviews" || op === "review_comments"
             ? "/pull/{number}"
             : op === "issue"
               ? "/issues/{number}"
@@ -137,5 +139,7 @@ export default defineAccess({
     comments: get(repo + "/issues/{number}/comments", "per_page", "page"),
     labels: pages(repo + "/labels"),
     milestones: get(repo + "/milestones", "state", "per_page"),
+    reviews: get(repo + "/pulls/{number}/reviews", "per_page", "page"),
+    review_comments: get(repo + "/pulls/{number}/comments", "per_page", "page"),
   },
 });

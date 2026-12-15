@@ -72,7 +72,10 @@
       "github_search_issues": "search_issues",
       "github_list_issue_comments": "comments",
       "github_list_labels": "labels",
-      "github_list_milestones": "milestones"
+      "github_list_milestones": "milestones",
+      "github_search_pull_requests": "search_issues",
+      "github_list_pull_request_reviews": "reviews",
+      "github_list_review_threads": "review_comments"
     },
     "linear": {
       "linear_add_comment": "Comment",

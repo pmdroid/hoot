@@ -13,6 +13,8 @@ export interface SearchFilters {
   end?: string;
   base?: string;
   head?: string;
+  review_requested?: string;
+  reviewed_by?: string;
 }
 
 const clean = (value: string) => value.replace(/["\\]/g, "");
@@ -41,6 +43,11 @@ export function searchQuery(
   }
   if (filters.author !== undefined) parts.push(`author:${filters.author}`);
   if (filters.assignee !== undefined) parts.push(`assignee:${filters.assignee}`);
+  if (filters.base !== undefined) parts.push(`base:${filters.base}`);
+  if (filters.head !== undefined) parts.push(`head:${filters.head}`);
+  if (filters.review_requested !== undefined)
+    parts.push(`review-requested:${filters.review_requested}`);
+  if (filters.reviewed_by !== undefined) parts.push(`reviewed-by:${filters.reviewed_by}`);
   if (filters.labels !== undefined)
     for (const label of filters.labels) {
       const value = clean(label);

@@ -3,7 +3,7 @@
 use super::*;
 
 const CASES: &str = include_str!("../../../../plugins/github/tool-cases.json");
-const NAMES: [&str; 25] = [
+const NAMES: [&str; 28] = [
     "github_compare_commits",
     "github_get_commit",
     "github_get_issue",
@@ -21,14 +21,17 @@ const NAMES: [&str; 25] = [
     "github_list_labels",
     "github_list_milestones",
     "github_list_pull_request_files",
+    "github_list_pull_request_reviews",
     "github_list_pull_requests",
     "github_list_repositories",
+    "github_list_review_threads",
     "github_list_workflow_jobs",
     "github_list_workflow_runs",
     "github_list_workflows",
     "github_read_file",
     "github_search_code",
     "github_search_issues",
+    "github_search_pull_requests",
 ];
 
 fn connected() -> Workspace {
@@ -278,10 +281,13 @@ async fn the_model_receives_manifest_tools_and_github_notes_once() {
         "github_list_issue_comments",
         "github_list_labels",
         "github_list_milestones",
+        "github_list_pull_request_reviews",
+        "github_list_review_threads",
         "github_list_workflow_jobs",
         "github_list_workflow_runs",
         "github_list_workflows",
         "github_search_issues",
+        "github_search_pull_requests",
     ];
     for name in NAMES {
         assert_eq!(unique.contains(name), !history.contains(&name), "{name}");
