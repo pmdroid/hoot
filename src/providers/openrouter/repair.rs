@@ -1,6 +1,19 @@
 use super::*;
 use agent::Effect;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+
+struct Turn {
+    offered: HashSet<String>,
+    calls: Vec<[u8; 32]>,
+}
+
+fn fingerprint(call: &Value) -> Option<[u8; 32]> {
+    let f = &call["function"];
+    let args: Value = serde_json::from_str(f["arguments"].as_str()?).ok()?;
+    let fields = (&call["id"], &call["type"], &f["name"], args);
+    Some(Sha256::digest(serde_json::to_vec(&fields).ok()?).into())
+}
 
 pub(super) const MAX_REPAIRS: usize = 2;
 
@@ -14,6 +27,7 @@ pub(super) struct Ledger {
     repairs: usize,
     pub provider_reads: usize,
     pub local_calls: usize,
+    turns: Vec<Turn>,
 }
 
 pub(super) enum Decision {
@@ -23,6 +37,32 @@ pub(super) enum Decision {
 }
 
 impl Ledger {
+    // Only dispatched batches enter Rig history. Repair feedback and reuse
+    // are local to one exchange and their IDs remain spent.
+    pub(super) fn matches_history(&self, messages: &Value) -> bool {
+        let mut turns = self.turns.iter();
+        for message in messages.as_array().into_iter().flatten() {
+            let Some(batch) = message["tool_calls"].as_array().filter(|b| !b.is_empty()) else {
+                continue;
+            };
+            let Some(turn) = turns.next() else {
+                return false;
+            };
+            if message["role"] != "assistant"
+                || batch.len() != turn.calls.len()
+                || !batch.iter().zip(&turn.calls).all(|(call, digest)| {
+                    call["function"]["name"]
+                        .as_str()
+                        .is_some_and(|n| turn.offered.contains(n))
+                        && fingerprint(call).as_ref() == Some(digest)
+                })
+            {
+                return false;
+            }
+        }
+        turns.next().is_none()
+    }
+
     // IDs and call slots are spent even when nothing runs. Only a wholly
     // valid batch can commit read keys or reserve side effects.
     pub fn prepare(
@@ -88,7 +128,12 @@ impl Ledger {
             causes.push(None);
             if let Effect::BoundedLocal(max) = effect {
                 // Repeated local operations must recheck authorization before cache access.
-                let count = bounded.entry(name).or_default();
+                let key = if name == agent::DISCOVER {
+                    agent::LOAD_SKILL.into()
+                } else {
+                    name
+                };
+                let count = bounded.entry(key).or_default();
                 *count += 1;
                 if *count > max {
                     return Err(limit(
@@ -139,6 +184,14 @@ impl Ledger {
         self.bounded = bounded;
         self.provider_reads = provider_reads;
         self.local_calls = local_calls;
+        self.turns.push(Turn {
+            offered: offered.iter().map(|n| (*n).to_owned()).collect(),
+            calls: fresh
+                .iter()
+                .map(fingerprint)
+                .collect::<Option<_>>()
+                .ok_or_else(|| refuse("malformed_call"))?,
+        });
         self.reads.extend(reads);
         self.effects.extend(effects);
         *batch = fresh;
@@ -185,6 +238,45 @@ fn feedback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_is_bound_to_the_original_batch_even_after_the_offer_changes() {
+        let mut ledger = Ledger::default();
+        let mut messages = json!([]);
+        let check = |_: &str, _: &str| Some(Effect::Read);
+        let limits = crate::limits::Policy::default().resolve("quick");
+        for (id, name) in [("a", agent::DISCOVER), ("b", "selected")] {
+            let mut batch =
+                vec![json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}})];
+            assert!(matches!(
+                ledger.prepare(&mut batch, &[name], &check, &mut messages, limits),
+                Ok(Decision::Dispatch)
+            ));
+            messages
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"assistant","tool_calls":batch}));
+            assert!(ledger.matches_history(&messages));
+        }
+        let mut stale = messages[0]["tool_calls"].as_array().unwrap().clone();
+        assert!(
+            ledger
+                .prepare(
+                    &mut stale,
+                    &[agent::DISCOVER],
+                    &check,
+                    &mut messages,
+                    limits
+                )
+                .is_err()
+        );
+        for (key, value) in [("name", "selected"), ("arguments", r#"{"changed":true}"#)] {
+            let mut altered = messages.clone();
+            altered[0]["tool_calls"][0]["function"][key] = json!(value);
+            assert!(!ledger.matches_history(&altered));
+        }
+        assert!(!ledger.matches_history(&json!([messages[1]])));
+    }
 
     #[test]
     fn repairs_and_repeats_charge_their_own_budget() {

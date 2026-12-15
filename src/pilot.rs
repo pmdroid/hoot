@@ -244,14 +244,17 @@ impl AccessPolicy for Deny {
 
 // Revoke access only once the provider has returned its native tool request.
 // Discovery and the first prompt must succeed for these tests to be meaningful.
-struct RevokeAfterFirstPrompt {
+struct RevokeAfterSelection {
+    after: usize,
     providers: Arc<FakeProviders>,
     operation: Operation,
 }
 
-impl AccessPolicy for RevokeAfterFirstPrompt {
+impl AccessPolicy for RevokeAfterSelection {
     fn decide(&self, w: &Workspace, req: &AccessRequest<'_>) -> Decision {
-        if req.operation == self.operation && self.providers.prompts.lock().unwrap().len() == 1 {
+        if req.operation == self.operation
+            && self.providers.prompts.lock().unwrap().len() == self.after
+        {
             return Deny(self.operation).decide(w, req);
         }
         TeamPolicy.decide(w, req)
@@ -260,7 +263,8 @@ impl AccessPolicy for RevokeAfterFirstPrompt {
 
 async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize) -> Result<()> {
     let mut p = Pilot::new(db).await?;
-    p.app.policy = Arc::new(RevokeAfterFirstPrompt {
+    p.app.policy = Arc::new(RevokeAfterSelection {
+        after: 2,
         providers: p.providers.clone(),
         operation,
     });
@@ -268,7 +272,7 @@ async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize)
     let run = p.take(Stage::Read).await?;
     worker::process(&p.app, &run).await?;
 
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     assert_eq!(p.providers.reads.lock().unwrap().len(), reads);
     let denied: String = sqlx::query_scalar(
         "SELECT operation FROM audit_log WHERE run_id=$1 AND action='access.deny'",
@@ -297,7 +301,7 @@ async fn native_tool_request_rechecks_access_before_sentry_fetch(db: PgPool) -> 
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn native_result_rechecks_access_before_second_prompt(db: PgPool) -> Result<()> {
+async fn native_result_rechecks_access_before_result_prompt(db: PgPool) -> Result<()> {
     check_native_revocation(db, Operation::ModelInput, 1).await
 }
 
@@ -309,7 +313,7 @@ async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) 
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
 
     p.configure(json!({"provider":"openrouter","model":"other/chat"}))
@@ -319,7 +323,7 @@ async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) 
     p.step(Stage::Send).await?;
     assert!(queue::claim(&p.app).await?.is_none());
     assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 4);
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 2);
     assert_eq!((posts[0].1.as_str(), posts[1].1.as_str()), ("U2", "U1"));
@@ -366,7 +370,7 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     run_pair(&p, &native, &explicit).await?;
     {
         let calls = p.providers.prompts.lock().unwrap();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         let content = |c: &Value| c["messages"][1]["content"].as_str().unwrap().to_owned();
         let mut native_calls = calls.iter().filter(|c| content(c) == native.text);
         assert_eq!(
@@ -401,7 +405,7 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
     assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
     let calls = p.providers.prompts.lock().unwrap();
-    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.len(), 6);
     for (followup, original) in [(&left, &native), (&right, &explicit)] {
         let input = calls
             .iter()
@@ -420,14 +424,14 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn failed_native_read_never_reaches_a_second_model_request(db: PgPool) -> Result<()> {
+async fn failed_native_read_never_reaches_a_result_prompt(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.providers.fail_issues.store(true, Ordering::Relaxed);
     assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     assert!(posts[0].3.contains("couldn't verify the Sentry results"));
@@ -718,7 +722,11 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             q.mention = true;
             q.root = q.ts.clone();
             p.app.policy = if denied {
-                Arc::new(Deny(op))
+                Arc::new(RevokeAfterSelection {
+                    after: p.providers.prompts.lock().unwrap().len() + 2,
+                    providers: p.providers.clone(),
+                    operation: op,
+                })
             } else {
                 Arc::new(TeamPolicy)
             };
@@ -738,7 +746,7 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
     assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     let prompts = p.providers.prompts.lock().unwrap();
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
-    assert_eq!(prompts.len(), 6);
+    assert_eq!(prompts.len(), 10);
     Ok(())
 }
 
@@ -821,21 +829,21 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
             p.step(Stage::Send).await?;
         }
         let prompts = p.providers.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 4);
-        let offered = prompts[0]["tools"].as_array().unwrap();
+        assert_eq!(prompts.len(), 5);
+        let offered = prompts[1]["tools"].as_array().unwrap();
         assert!(offered.iter().any(|t| t["function"]["name"] == tool));
         assert!(
             !offered
                 .iter()
                 .any(|t| t["function"]["name"] == "sentry_list_issues")
         );
-        assert!(prompts[2].get("tools").is_none());
+        assert!(prompts[3].get("tools").is_none());
         assert!(
-            prompts[2]["messages"]
+            prompts[3]["messages"]
                 .to_string()
                 .contains("Approved evidence")
         );
-        assert!(prompts[3]["messages"].to_string().contains(command));
+        assert!(prompts[4]["messages"].to_string().contains(command));
         assert_eq!(
             p.providers.external.lock().unwrap().as_slice(),
             [target, target]
@@ -921,17 +929,17 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
     ]);
     p.ask(1, "U1", "Investigate timeouts").await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3);
+    assert_eq!(prompts.len(), 5);
     assert_eq!(
-        prompts[2]["messages"]
+        prompts[4]["messages"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|m| m["role"] == "tool")
             .count(),
-        5
+        8
     );
-    for prompt in &prompts[1..] {
+    for prompt in &prompts[2..] {
         let messages = prompt["messages"].as_array().unwrap();
         let injected: Vec<_> = messages
             .iter()
@@ -941,7 +949,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
         assert_eq!(injected[0]["role"], "tool");
     }
     let tools = prompts[0]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 32);
+    assert_eq!(tools.len(), 11);
     assert_eq!(
         tools
             .iter()
@@ -989,8 +997,8 @@ async fn a_failed_logs_read_preserves_the_monitor_finding_and_relevant_gap(
     .await?;
     assert_eq!(p.providers.calls.lock().unwrap().len(), 2);
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3);
-    let final_input = prompts[2]["messages"].to_string();
+    assert_eq!(prompts.len(), 5);
+    let final_input = prompts[4]["messages"].to_string();
     assert!(final_input.contains("Checkout") && final_input.contains("provider_failed"));
     assert!(!final_input.contains("synthetic read failure"));
     Ok(())
@@ -1273,6 +1281,7 @@ async fn linear_team_issue_listing_and_draft_without_a_project(db: PgPool) -> Re
     let p = Pilot::new(db).await?;
     p.connected().await?;
     p.providers.choices.lock().unwrap().extend([
+        batch(&[("load_skill",json!({"id":"linear/linear"}))]),
         batch(&[("linear_list_teams",json!({}))]),
         batch(&[("linear_list_open_issues",json!({"team":"ENG"}))]),
         json!({"finish_reason":"stop","message":{"role":"assistant","content":"Engineering (ENG) has ENG-42 open."}}),
@@ -1280,9 +1289,9 @@ async fn linear_team_issue_listing_and_draft_without_a_project(db: PgPool) -> Re
     p.ask(1, "U2", "What’s still open for Engineering?").await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 3);
-        assert!(prompts[1]["messages"].to_string().contains("Engineering"));
-        assert!(prompts[2]["messages"].to_string().contains("ENG-42"));
+        assert_eq!(prompts.len(), 4);
+        assert!(prompts[2]["messages"].to_string().contains("Engineering"));
+        assert!(prompts[3]["messages"].to_string().contains("ENG-42"));
     }
     p.providers.choices.lock().unwrap().push_back(batch(&[(
         "linear_create_issue",
@@ -1292,7 +1301,7 @@ async fn linear_team_issue_listing_and_draft_without_a_project(db: PgPool) -> Re
         .ask(2, "U2", "Can you create a test issue for that team?")
         .await?;
     assert!(
-        p.providers.prompts.lock().unwrap()[3]["messages"]
+        p.providers.prompts.lock().unwrap()[4]["messages"]
             .to_string()
             .contains("Engineering (ENG)")
     );
@@ -1508,7 +1517,11 @@ async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPo
             .any(|(name, commit)| name == "github" && !commit)
     );
     let data = serde_json::to_string(&*p.providers.prompts.lock().unwrap())?;
-    assert!(data.contains("github_read_file") && !data.contains("Bearer original"));
+    assert!(
+        data.contains("github_list_repositories")
+            && !data.contains("github_read_file")
+            && !data.contains("Bearer original")
+    );
     assert!(!p.slack.sent.lock().unwrap()[1].3.contains("github.com"));
     let url = "https://github.com/acme/hoot/pull/42";
     p.providers.choices.lock().unwrap().extend([
@@ -1784,6 +1797,7 @@ async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
     assert!(!workspace(&p.app).await?.active);
     p.activate().await?;
     p.providers.choices.lock().unwrap().extend([
+        batch(&[("load_skill", json!({"id":"sentry/by_project"}))]),
         batch(&[("sentry_list_projects", json!({}))]),
         batch(&[(
             "sentry_list_environments",
@@ -1802,15 +1816,15 @@ async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
     )
     .await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 4);
-    let results = prompts[2]["messages"].to_string();
+    assert_eq!(prompts.len(), 5);
+    let results = prompts[3]["messages"].to_string();
     assert!(
         results.contains("northstar/billing")
             && results.contains("northstar/checkout")
             && results.contains("production")
     );
     assert!(
-        !prompts[0]["tools"]
+        !prompts[1]["tools"]
             .to_string()
             .contains("\"sentry_list_issues\"")
     );

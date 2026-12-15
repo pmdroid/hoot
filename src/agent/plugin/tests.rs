@@ -513,12 +513,30 @@ fn batch(calls: &[(&str, Value)]) -> Value {
     reply(json!({"role":"assistant","tool_calls":calls}), "tool_calls")
 }
 
+// Exercise validation and dispatch starting from a prior selection. Live
+// dispatch still uses the offline pool, so it must fail closed.
+async fn prepared(tools: &Arc<Catalog>, live: &Workspace, selections: &[&str]) -> Arc<Offer> {
+    let offer = Arc::new(tools.offer(live));
+    let defs = offer.tools(&Host::new(live.clone()));
+    for selection in selections {
+        let (name, args) = if selection.contains('/') {
+            (LOAD_SKILL, json!({"id":selection}))
+        } else {
+            (DISCOVER, json!({"query":selection}))
+        };
+        call(&defs, name, args).await.unwrap();
+    }
+    offer
+}
+
 async fn exchange(
+    selections: &[&str],
     tools: Arc<Catalog>,
     model_tools: bool,
     replies: Vec<Value>,
 ) -> (Vec<Value>, Result<Answer, Failure>) {
     exchange_in(
+        selections,
         workspace(),
         "Investigate timeouts",
         tools,
@@ -529,6 +547,7 @@ async fn exchange(
 }
 
 async fn exchange_in(
+    selections: &[&str],
     live: Workspace,
     question: &str,
     tools: Arc<Catalog>,
@@ -548,8 +567,8 @@ async fn exchange_in(
     };
     let result = crate::agent::execute(
         input,
-        Some(scope(tools, &live)),
-        Some(live),
+        Some(scope(tools.clone(), &live)),
+        Some((live.clone(), prepared(&tools, &live, selections).await)),
         move |request| {
             let mut seen = seen.lock().unwrap();
             let data = replies[seen.len()].clone();
@@ -586,7 +605,17 @@ fn mixed() -> Arc<Catalog> {
 
 #[tokio::test]
 async fn host_and_sdk_runs_offer_each_name_once() {
-    let (requests, result) = exchange(mixed(), true, vec![text()]).await;
+    let (requests, result) = exchange(
+        &[
+            "datadog_recent_errors",
+            "datadog_list_alerting_monitors",
+            "datadog_list_monitors",
+        ],
+        mixed(),
+        true,
+        vec![text()],
+    )
+    .await;
     assert_eq!(result.unwrap().text, "Done.");
     let names = offered(&requests[0]);
     let unique: BTreeSet<_> = names.iter().map(String::as_str).collect();
@@ -632,7 +661,7 @@ async fn host_and_sdk_runs_offer_each_name_once() {
 
 #[tokio::test]
 async fn text_only_models_get_neither_tools_nor_guidance() {
-    let (requests, result) = exchange(mixed(), false, vec![text()]).await;
+    let (requests, result) = exchange(&[], mixed(), false, vec![text()]).await;
     assert!(result.is_ok());
     assert!(requests[0].get("tools").is_none());
     assert!(!requests[0].to_string().contains("Provider notes"));
@@ -648,14 +677,26 @@ async fn a_rejected_batch_runs_no_tool_and_a_valid_call_rechecks_live_scope() {
         ),
         ("datadog_search_traces", json!({"query":"x","minutes":5000})),
     ]);
-    let (requests, result) = exchange(mixed(), true, vec![invalid, text()]).await;
+    let (requests, result) = exchange(
+        &["datadog_recent_errors", "datadog_search_traces"],
+        mixed(),
+        true,
+        vec![invalid, text()],
+    )
+    .await;
     assert_eq!(requests.len(), 2);
     assert!(result.is_ok());
     assert!(requests[1].to_string().contains("invalid_arguments"));
 
     // The alert lookup takes no arguments, so a monitor ID rejects the batch.
     let legacy = batch(&[("datadog_list_alerting_monitors", json!({"monitor_id":101}))]);
-    let (requests, result) = exchange(mixed(), true, vec![legacy, text()]).await;
+    let (requests, result) = exchange(
+        &["datadog_list_alerting_monitors"],
+        mixed(),
+        true,
+        vec![legacy, text()],
+    )
+    .await;
     assert_eq!(requests.len(), 2);
     assert!(result.is_ok());
     assert!(requests[1].to_string().contains("invalid_arguments"));
@@ -665,7 +706,13 @@ async fn a_rejected_batch_runs_no_tool_and_a_valid_call_rechecks_live_scope() {
         "datadog_recent_errors",
         json!({"query":"timeout","minutes":30}),
     )]);
-    let (requests, result) = exchange(mixed(), true, vec![valid, text()]).await;
+    let (requests, result) = exchange(
+        &["datadog_recent_errors"],
+        mixed(),
+        true,
+        vec![valid, text()],
+    )
+    .await;
     assert_eq!(requests.len(), 1);
     assert_eq!(result.err(), Some(Failure::Revoked));
 }
@@ -708,7 +755,7 @@ fn bundled_datadog_tools_and_instructions_are_what_the_model_receives() {
         .collect();
     for (name, def) in &defs {
         assert_eq!(def.annotations.read_only_hint, Some(true), "{name}");
-        if name == "load_skill" {
+        if name == "load_skill" || name == DISCOVER {
             continue;
         }
         assert_eq!(def.parameters["additionalProperties"], false, "{name}");
@@ -890,7 +937,7 @@ async fn disconnected_or_unapproved_datadog_is_neither_offered_nor_run() {
 
 /// The production catalog, offline, with the real Rig agent.
 async fn ask_bundled(replies: Vec<Value>) -> (Vec<Value>, Result<Answer, Failure>) {
-    exchange(bundled(), true, replies).await
+    exchange(&["datadog/datadog"], bundled(), true, replies).await
 }
 
 #[tokio::test]

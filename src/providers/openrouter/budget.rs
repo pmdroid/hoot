@@ -211,6 +211,16 @@ impl Budget {
         F: Fn(Value) -> M,
         M: Future<Output = Result<Value, Failure>>,
     {
+        if !final_round
+            && !self
+                .state
+                .lock()
+                .unwrap()
+                .ledger
+                .matches_history(&body["messages"])
+        {
+            return Err(Failure::Model);
+        }
         if !final_round && let Some(scope) = &self.recall {
             let cap = self.limits.cap().saturating_sub(256);
             if body.to_string().len() > cap

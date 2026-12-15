@@ -362,7 +362,7 @@ pub(crate) type ArgumentCheck = Arc<dyn Fn(&str, &str) -> Option<agent::Effect> 
 pub(crate) fn builder<F, M>(
     model: &str,
     budget: Arc<Budget>,
-    host: Option<&agent::Offer>,
+    host: Option<&Arc<agent::Offer>>,
     send: F,
     failure: Arc<OnceLock<Failure>>,
     check: ArgumentCheck,
@@ -377,6 +377,7 @@ where
     let tools = budget.tools;
     let transport = Transport {
         send: Arc::new(send),
+        host: host.cloned(),
         budget,
         failure,
         check,
@@ -392,7 +393,7 @@ where
     };
     // Reviewed provider notes follow the core instructions and only when
     // tools are offered. They never carry vendor, thread or credential data.
-    let guidance = host.map_or("", agent::Offer::guidance);
+    let guidance = host.map_or("", |o| o.guidance());
     let prompt = format!(
         "{INSTRUCTIONS}\n\nCurrent UTC time {}. {capabilities}{guidance}",
         chrono::Utc::now().format("%Y-%m-%d %H:%M")
@@ -408,6 +409,7 @@ where
 
 struct Transport<F> {
     budget: Arc<Budget>,
+    host: Option<Arc<agent::Offer>>,
     send: Arc<F>,
     failure: Arc<OnceLock<Failure>>,
     check: ArgumentCheck,
@@ -499,6 +501,7 @@ where
         request: Request<Bytes>,
     ) -> impl Future<Output = http::Result<Response<LazyBody>>> + Send + 'static {
         let send = self.send.clone();
+        let host = self.host.clone();
         let budget = self.budget.clone();
         let failure = self.failure.clone();
         let check = self.check.clone();
@@ -512,7 +515,10 @@ where
             {
                 return Err(reject());
             }
-            let body: Value = serde_json::from_slice(request.body()).map_err(|_| reject())?;
+            let mut body: Value = serde_json::from_slice(request.body()).map_err(|_| reject())?;
+            if let Some(host) = host {
+                host.filter_schemas(&mut body);
+            }
             let data = budget
                 .exchange(body, model, &*send, &*check, false)
                 .await
