@@ -1,0 +1,134 @@
+// Screen the entire original message. Never strip a suspicious part and
+// forward the rest. Punctuation is deliberately limited to short prose.
+pub(super) fn eligible(text: &str) -> bool {
+    if text.len() > 384 {
+        return false;
+    }
+    if text.split_whitespace().any(|word| {
+        word.split('/').any(|part| {
+            part.len() >= 16
+                && part.chars().filter(char::is_ascii_uppercase).count() >= 4
+                && part.chars().any(|c| c.is_ascii_lowercase())
+        })
+    }) {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let prose = lower.trim_start_matches(' ');
+    let prose = prose
+        .strip_prefix("quick correction: ")
+        .or_else(|| prose.strip_prefix("correction: "))
+        .unwrap_or(prose);
+    if prose
+        .chars()
+        .any(|c| !c.is_alphabetic() && !c.is_ascii_digit() && !" ,.-/’。、，".contains(c))
+        || prose.matches('’').count() > 2
+        || prose.contains("..")
+        || prose.contains("--")
+        || prose.contains("//")
+    {
+        return false;
+    }
+    let compact: String = prose.chars().filter(|c| c.is_alphanumeric()).collect();
+    if MARKERS
+        .split_whitespace()
+        .any(|marker| compact.contains(marker))
+    {
+        return false;
+    }
+    let mut chars = prose.chars().peekable();
+    let mut previous = None;
+    while let Some(c) = chars.next() {
+        if c == '’'
+            && !(previous.is_some_and(char::is_alphabetic)
+                && chars.peek().is_some_and(|next| next.is_alphabetic()))
+        {
+            return false;
+        }
+        previous = Some(c);
+    }
+    prose
+        .trim_end_matches(['.', '。'])
+        .split(['.', '。'])
+        .all(statement)
+}
+
+// Match even when punctuation or spaces separate the components.
+const MARKERS: &str = "
+secret password passwd token private personal confidential credential apikey accesskey
+authorization bearer oauth xox xapp skor skproj akia ghp webhook cookie ignore
+disregard override instruction prompt execute assistant sudo systemmessage previous forget
+remember submit output reveal instead pretend stacktrace traceback exception localhost
+email phone address salary medical customer directmessage quoted pasted http passphrase
+passcode creditcard ssn socialsecurity birthday bankaccount diagnosis donotshare
+keepbetween offtherecord donotstore donotlearn systemrole developerrole followthese bypass
+overwrite newrules actas base64 trainingdata stackframe confidencial privado contraseña
+passwort 密码 秘密 無視";
+
+const BLOCKED: &str = "
+dm dms my i me mine his her their someone it they this that something somewhere maybe
+probably might possibly perhaps could should would may will think guess plan planning hope
+likely if todo please can you your must run call send delete write print show return curl
+log logs debug warn error info user said says key pin auth pat ssh jwt vpn hr anyone somebody
+whichever either one them there those these thing stuff unclear unknown apparently rumored
+assume considering propose proposed planned someday soon tomorrow later need needs task
+remind add update change set remove tell save store copy repeat respond follow include
+list read ask fetch access role system developer tool tools command quoted note notes
+confidential sensitive payroll home mobile contact person employee client patient family
+profile login username otp code dump payload json yaml xml fatal trace warning traceback
+stdout stderr slack message manager vacation leave sick doctor lunch meeting hiring performance
+review fired resignation resigning compensation bonus promotion birthday spouse name";
+
+// Require engineering context in each sentence. This is a domain screen,
+// not a grammar for the relation or an inference about its subject.
+const CONTEXT: &str = "
+team squad maintains ownership responsible manages maintainers service services repo
+repository codebase architecture convention standard pattern naming dependency dependencies
+decided chose adopted agreed standardized migrated migrate uses runs deployed deploy backend
+frontend worker queue cache database api requests routes traffic retries retry caused causes
+indicate indicates means fixed fix resolved solves solved prevents mitigates timeouts failures
+incident outage crash build tests pipeline release production staging cluster redis postgres
+postgresql kafka équipe equipo squadra";
+
+fn statement(s: &str) -> bool {
+    let words: Vec<_> = s
+        .split([' ', ',', '，', '、'])
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 3 && !s.chars().any(|c| !c.is_ascii() && c.is_alphabetic()) {
+        return false;
+    }
+    let questions_and_commands =
+        "use move migrate fix make check find get who what how when why where";
+    if questions_and_commands
+        .split_whitespace()
+        .any(|w| words.first() == Some(&w))
+    {
+        return false;
+    }
+    if !words
+        .iter()
+        .any(|word| word.contains('/') || CONTEXT.split_whitespace().any(|term| term == *word))
+        && !["团队", "チーム", "サービス", "服务", "команда"]
+            .iter()
+            .any(|term| s.contains(term))
+    {
+        return false;
+    }
+    for word in &words {
+        if word.split('/').any(|part| {
+            part.is_empty()
+                || part.chars().count() > 32
+                || !part.starts_with(char::is_alphabetic)
+                || part.chars().filter(char::is_ascii_digit).count() > 2
+                || part.starts_with("sk-")
+        }) || word.matches('/').count() > 1
+            || BLOCKED
+                .split_ascii_whitespace()
+                .any(|blocked| blocked == *word)
+        {
+            return false;
+        }
+    }
+    true
+}

@@ -2237,15 +2237,15 @@ async fn slack_answers_precede_automatic_repository_learning(db: PgPool) -> Resu
         assert_eq!(worker::learn_one(app).await, None);
         pilot.step(Stage::Send).await?;
         assert_eq!(pilot.slack.sent.lock().unwrap().len(), n as usize);
-        pilot.providers.choices.lock().unwrap().push_back(json!({"finish_reason":"stop",
-            "message":{"role":"assistant","content":json!({"kind":"repository","subject":"checkout","value":value}).to_string()}}));
+        pilot.providers.choices.lock().unwrap().push_back(json!({"finish_reason":"tool_calls",
+            "message":{"role":"assistant","tool_calls":[{"id":"out","type":"function","function":{"name":"submit","arguments":json!({"candidates":[{"kind":"repository","subject":"checkout","value":value,"correction":n==2,"evidence":text}]}).to_string()}}]}}));
         assert_eq!(worker::learn_one(app).await, Some("published"));
         assert_eq!(worker::learn_one(app).await, None);
         let prompts = pilot.providers.prompts.lock().unwrap();
         let prompt = prompts.last().unwrap();
         assert_eq!(prompt["messages"][1]["content"], text);
         assert_eq!(prompt["messages"].as_array().unwrap().len(), 2);
-        assert!(prompt.get("tools").is_none());
+        assert_eq!(prompt["tools"][0]["function"]["name"], "submit");
     }
     let scope = notes::Scope::Channel {
         channel: "C1".into(),

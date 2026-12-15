@@ -568,7 +568,7 @@ impl Providers for FakeProviders {
                 );
             }
         }
-        let cost = if request["response_format"]["type"] == "json_object" {
+        let cost = if offered("submit") || request["response_format"]["type"] == "json_object" {
             0.00004
         } else {
             self.next_cost.lock().unwrap().take().unwrap_or(0.001)
