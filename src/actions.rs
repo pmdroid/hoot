@@ -156,6 +156,10 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
                 "channel"
             }
         ),
+        Action::Plugin(_) => target["summary"]
+            .as_str()
+            .context("plugin proposal summary")?
+            .to_owned(),
         Action::Follow(f) => format!(
             "Follow {} in this thread for up to 24 hours, checking state and linked pull requests every five minutes.",
             f.identifier
@@ -427,6 +431,23 @@ async fn apply(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String>
                 return Ok("I’ll only respond to @Hoot mentions in this channel. An admin can mention me to turn Smart mode back on.".into());
             }
             Ok(format!("Channel response mode is now {}.", m.mode))
+        }
+        // A generic plugin write: repeat the preview under the current
+        // manifest and scope, refuse if anything changed, then commit once.
+        Plugin(_) => {
+            let Ok(fresh) = worker::query(app, j, a, None).await else {
+                return Ok(
+                    "Could not verify this proposal under the current access. No change made."
+                        .into(),
+                );
+            };
+            if fresh.data != *target {
+                return Ok("The proposal changed. Request a fresh proposal.".into());
+            }
+            Ok(match worker::query(app, j, a, Some(target)).await {
+                Ok(_) => "Change confirmed.".into(),
+                Err(_) => "Could not confirm the outcome. I won’t retry this change.".into(),
+            })
         }
         _ => {
             let Ok(fresh) = worker::query(app, j, a, None).await else {

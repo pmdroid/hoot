@@ -6,7 +6,11 @@ import { OPERATION, PLUGIN_ID } from "./identity.js";
 
 export { z };
 
-export const MANIFEST_VERSION = 1;
+/**
+ * Version 2 adds each provider's planner `operations` and an optional
+ * `output` schema per tool. Tools without a Rust host binding need one.
+ */
+export const MANIFEST_VERSION = 2;
 
 /** Whether a tool only reads data or proposes a change that a person must confirm. */
 export type Access = "read" | "write";
@@ -68,6 +72,12 @@ export interface ToolOptions<Input extends z.ZodObject, Operation extends string
   operation: Operation;
   /** Valid arguments. Hoot appends them to the description the model receives. */
   example: z.input<Input>;
+  /**
+   * The result the plugin returns. Required for tools without a Rust host
+   * binding: Hoot rejects any result that does not match before the model
+   * sees it. Objects, arrays, strings, numbers, booleans and nullable values.
+   */
+  output?: z.ZodObject;
 }
 
 export interface ToolDeclaration<Operation extends string = string> {
@@ -78,6 +88,7 @@ export interface ToolDeclaration<Operation extends string = string> {
   readonly capabilities: readonly string[];
   readonly operation: Operation;
   readonly example: Record<string, unknown>;
+  readonly output?: z.ZodObject;
 }
 
 export interface ProviderOptions<Operation extends string> {
@@ -133,7 +144,7 @@ export function tool<Input extends z.ZodObject, const Operation extends string>(
   options: ToolOptions<Input, Operation>,
 ): ToolDeclaration<Operation> {
   if (!plain(options)) fail("expected an object");
-  const { name, description, input, access, capabilities, operation, example } = options;
+  const { name, description, input, access, capabilities, operation, example, output } = options;
   if (typeof name !== "string" || !NAME.test(name)) fail(`name ${JSON.stringify(name)}`);
   prose(description, LIMITS.toolDescription, `description for ${name}`);
   if (/\bexample arguments\b/i.test(description))
@@ -151,6 +162,8 @@ export function tool<Input extends z.ZodObject, const Operation extends string>(
     fail(`${name} capabilities`);
   if (typeof operation !== "string" || !OPERATION.test(operation)) fail(`${name} operation`);
   if (!plain(example)) fail(`${name} example must be an object`);
+  if (output !== undefined && !(output instanceof z.ZodObject))
+    fail(`${name} output must be a Zod object`);
   return Object.freeze({
     name,
     description,
@@ -159,6 +172,7 @@ export function tool<Input extends z.ZodObject, const Operation extends string>(
     capabilities: Object.freeze([...capabilities]),
     operation,
     example: example as Record<string, unknown>,
+    ...(output === undefined ? {} : { output }),
   });
 }
 
@@ -269,6 +283,54 @@ function parameters(advertised: string, t: ToolDeclaration): Record<string, any>
   return { ...schema, examples: [t.example] };
 }
 
+const OUTPUT_KEYS: Record<string, readonly string[]> = {
+  object: ["type", "properties", "required", "additionalProperties", "description"],
+  array: ["type", "items", "minItems", "maxItems", "description"],
+  string: ["type", "minLength", "maxLength", "enum", "description"],
+  integer: ["type", "minimum", "maximum", "description"],
+  number: ["type", "minimum", "maximum", "description"],
+  boolean: ["type", "description"],
+};
+
+/** Check one output schema node against the subset the Rust host enforces. */
+function outputNode(name: string, node: any, depth: number) {
+  if (!plain(node) || depth > 6) fail(`${name} output schema is too deep or invalid`);
+  const types = Array.isArray(node.type) ? node.type : [node.type];
+  const kinds = types.filter((t: unknown) => t !== "null");
+  if (kinds.length !== 1 || types.length > 2 || !(kinds[0] in OUTPUT_KEYS))
+    fail(`${name} output uses an unsupported type`);
+  const kind = kinds[0] as string;
+  for (const key of Object.keys(node))
+    if (!OUTPUT_KEYS[kind].includes(key)) fail(`${name} output uses unsupported keyword ${key}`);
+  if (kind === "object") {
+    if (node.additionalProperties !== false || !plain(node.properties))
+      fail(`${name} output objects must be strict`);
+    for (const child of Object.values(node.properties)) outputNode(name, child, depth + 1);
+  }
+  if (kind === "array") {
+    if (typeof node.maxItems !== "number") fail(`${name} output arrays need a maximum length`);
+    outputNode(name, node.items, depth + 1);
+  }
+}
+
+/** JSON Schema for a tool result, or undefined when the tool has none. */
+function outputSchema(advertised: string, t: ToolDeclaration) {
+  if (t.output === undefined) return undefined;
+  let schema: Record<string, any>;
+  try {
+    schema = z.toJSONSchema(t.output, { io: "output", unrepresentable: "throw" }) as Record<
+      string,
+      any
+    >;
+  } catch {
+    fail(`${advertised} output schema cannot be represented as JSON Schema`);
+  }
+  delete schema.$schema;
+  if (schema.type !== "object") fail(`${advertised} output must be an object`);
+  outputNode(advertised, schema, 0);
+  return schema;
+}
+
 /** Strings, finite numbers, booleans, null, arrays and plain objects only. */
 function json(value: unknown): boolean {
   if (value === null || typeof value === "string" || typeof value === "boolean") return true;
@@ -292,6 +354,7 @@ function entry(provider: string, t: ToolDeclaration) {
     description: `${t.description} Example arguments: ${example}`,
     example: t.example,
     parameters: parameters(name, t),
+    ...(t.output === undefined ? {} : { output: outputSchema(name, t) }),
   };
 }
 
@@ -333,6 +396,7 @@ export function toolManifest(providers: readonly ProviderTools[]): string {
       description: p.description,
       ...(p.instructions === undefined ? {} : { instructions: p.instructions }),
       ...(p.writeInstructions === undefined ? {} : { write_instructions: p.writeInstructions }),
+      operations: [...p.operations].sort(),
       tools,
       legacy,
     };

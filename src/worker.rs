@@ -19,6 +19,9 @@ pub(crate) async fn query(
     action: &crate::tools::Action,
     commit: Option<&serde_json::Value>,
 ) -> Result<crate::providers::apps::Summary, Failure> {
+    if let crate::tools::Action::Plugin(call) = action {
+        return plugin(app, job, call, commit).await;
+    }
     let provider = action.provider();
     if !action.valid() || (commit.is_some() && !action.writes()) {
         return Err(Failure::Revoked);
@@ -63,6 +66,39 @@ pub(crate) async fn query(
         .await
         .map_err(|_| Failure::App(provider))
 }
+/// A manifest tool without a provider binding. The same checks run for a Rig
+/// call, a replayed preview and a confirmed commit: the live audience and the
+/// plugin's read or write grant here, then the invocation against this
+/// build's manifest, its connection and capabilities on the live grants, and
+/// the plugin's result.
+async fn plugin(
+    app: &App,
+    job: &Job,
+    call: &crate::tools::Invocation,
+    commit: Option<&serde_json::Value>,
+) -> Result<crate::providers::apps::Summary, Failure> {
+    let access = if call.writes {
+        Access::Write
+    } else {
+        Access::Read
+    };
+    policy::verify_audience(app, job)
+        .await
+        .map_err(|_| Failure::Revoked)?;
+    let w = queue::live_workspace(app, job)
+        .await
+        .map_err(|_| Failure::Revoked)?;
+    let request = policy::Request::plugin(job, &call.plugin, access);
+    if !policy::allow(app, &w, &request, &app.db)
+        .await
+        .map_err(|_| Failure::Revoked)?
+    {
+        tracing::info!(event = "policy.deny", plugin = %call.plugin, reason = "policy", "plugin call denied");
+        return Err(Failure::Revoked);
+    }
+    app.tools.execute(call, &w, commit).await
+}
+
 fn source(job: &Job) -> Source {
     Source {
         org: job.org.clone(),
