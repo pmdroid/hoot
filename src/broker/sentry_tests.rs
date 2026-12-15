@@ -365,6 +365,7 @@ async fn rig_tools_project_only_shareable_fields() -> Result<()> {
     assert_eq!(
         summary.data,
         json!({"issue":ISSUE,"category":"Type error","level":"error","status":"unresolved",
+            "first_release":null,"last_release":null,
             "first_seen":"2026-12-01T15:00:00.123456Z","last_seen":"2026-12-01T15:29:59Z",
             "count":COUNT.to_string()})
     );

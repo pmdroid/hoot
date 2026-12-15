@@ -8,7 +8,9 @@ const manifest = JSON.parse(toolManifest([sentry])).providers[0];
 test("declares the public Sentry tools on the existing handlers", () => {
   expect(Object.keys(byName).sort()).toEqual([
     "sentry_get_issue",
+    "sentry_get_release",
     "sentry_get_stack_trace",
+    "sentry_list_deploys",
     "sentry_list_environments",
     "sentry_list_issues",
     "sentry_list_project_issues",
@@ -74,5 +76,13 @@ test("group IDs stay exact through the unsigned 64-bit boundary", () => {
     ["0", false],
   ] as const) {
     expect(input.safeParse({ issue_id }).success).toBe(valid);
+  }
+});
+
+test("release versions must be a single bounded segment", () => {
+  for (const tool of [byName.sentry_get_release!, byName.sentry_list_deploys!]) {
+    for (const version of ["", ".", "..", "a/b", "a\\b", "a\n", "a".repeat(201)])
+      expect(tool.input.safeParse({ version }).success).toBe(false);
+    expect(tool.input.safeParse({ version: "a".repeat(200) }).success).toBe(true);
   }
 });

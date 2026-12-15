@@ -79,6 +79,23 @@ const detail = {
   }),
 };
 
+function commit(row: any) {
+  return {
+    sha: text(row?.sha, 40),
+    committed_at: text(row?.commit?.committer?.date),
+    title: clip(row?.commit?.message?.split(/[\r\n]/, 1)[0], 200),
+  };
+}
+const file = (row: any) => ({
+  path: text(row?.filename, 400),
+  status: text(row?.status),
+  changes: int(row?.changes),
+});
+function changes(data: any) {
+  const files = rows(data.files, "files");
+  return { files: files.slice(0, 30).map(file), more_files: files.length > 30 };
+}
+
 export const projections = defineRestPlugin("github", {
   // Apps setup (plugins/github/setup.ts): one page of repositories the saved
   // installation or user grant reaches, in the option contract `{ items, cursor? }`.
@@ -155,18 +172,42 @@ export const projections = defineRestPlugin("github", {
   },
   pulls: list(true),
   issues: list(false),
-  pull: detail,
+  pull: {
+    project: (row) => ({
+      ...detail.project(row),
+      merge_commit_sha: text(row.merge_commit_sha),
+      merged_at: text(row.merged_at),
+    }),
+  },
+  commit: {
+    project: (row) => ({
+      ...commit(row),
+      parents: rows(row.parents, "parents")
+        .slice(0, 30)
+        .map((parent) => text(parent?.sha, 40)),
+      ...changes(row),
+    }),
+  },
+  compare: {
+    project: (row) => {
+      const commits = rows(row.commits, "commits");
+      const status = text(row.status);
+      return {
+        status,
+        ahead_by: int(row.ahead_by),
+        behind_by: int(row.behind_by),
+        base_in_head: status === "ahead" || status === "identical",
+        commits: commits.slice(0, 20).map(commit),
+        more_commits: commits.length > 20 || (int(row.total_commits) ?? 0) > 20,
+        ...changes(row),
+      };
+    },
+  },
   issue: detail,
   files: {
     plan: () => ({ limit: FILES }),
     project: (data) => ({
-      files: rows(data, "files")
-        .slice(0, FILES)
-        .map((row) => ({
-          path: text(row?.filename, 400),
-          status: text(row?.status),
-          changes: int(row?.changes),
-        })),
+      files: rows(data, "files").slice(0, FILES).map(file),
       limit: FILES,
     }),
   },

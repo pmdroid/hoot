@@ -101,3 +101,88 @@ test("the SDK rejects writes or credential headers in a shared read sequence", (
     }),
   ).toThrow();
 });
+
+const deployed = "d".repeat(40);
+const merge = "a".repeat(40);
+const repo = "hoot";
+const frame = { path: "src/cart.rs", start_line: 2 };
+const change = { filename: frame.path, status: "modified", changes: 3, patch: "hidden" };
+
+test("a frame resolves at the deployed revision after main moves", () => {
+  const listing = { repositories: [{ ...membership.repositories[0], default_branch: "main" }] };
+  const versions: Record<string, string> = { main: "updated", [deployed]: "fault()" };
+  const args = { repo, ...frame, git_ref: deployed };
+  const step = run("contents", args, [listing]);
+  if (!("call" in step)) throw new Error("expected file request");
+  const ref = String(step.call.query?.ref ?? "main");
+  expect(ref).toBe(deployed);
+  const file = {
+    path: frame.path,
+    type: "file",
+    encoding: "base64",
+    content: btoa("first\n" + versions[ref]),
+  };
+  expect(run("contents", args, [listing, file])).toMatchObject({
+    done: { data: { ...frame, text: "fault()\n" } },
+  });
+});
+
+test("merge containment distinguishes shipped and later PRs with bounded results", () => {
+  const pull = {
+    number: 42,
+    merged: true,
+    merge_commit_sha: merge,
+    merged_at: "2026-01-02T00:00:00Z",
+  };
+  expect(run("pull", { repo, number: 42 }, [membership, pull])).toMatchObject({
+    done: { data: { merge_commit_sha: merge, merged_at: pull.merged_at } },
+  });
+  const args = { repo, base: merge, head: deployed };
+  expect(run("compare", args, [membership])).toMatchObject({
+    call: { operation: "compare", params: { range: merge + "..." + deployed } },
+  });
+  const row = {
+    status: "ahead",
+    ahead_by: 21,
+    behind_by: 0,
+    commits: Array(21).fill({ sha: deployed }),
+    files: Array(31).fill(change),
+  };
+  const step = run("compare", args, [membership, row]);
+  if (!("done" in step)) throw new Error("expected comparison");
+  const data = step.done.data as any;
+  expect(data).toMatchObject({ base_in_head: true, more_commits: true, more_files: true });
+  expect(data.commits).toHaveLength(20);
+  expect(data.files).toHaveLength(30);
+  for (const status of ["behind", "diverged", "identical"])
+    expect(run("compare", args, [membership, { status, commits: [], files: [] }])).toMatchObject({
+      done: { data: { base_in_head: status === "identical" } },
+    });
+});
+
+test("commit evidence omits patches, blocked paths and message bodies", () => {
+  const args = { repo, sha: deployed };
+  expect(run("commit", args, [membership])).toMatchObject({
+    call: { operation: "commit", params: { sha: deployed } },
+  });
+  const row = {
+    sha: deployed,
+    parents: [{ sha: merge }],
+    commit: { message: "title\nbody", committer: { date: "today" } },
+    files: [change, { filename: ".env" }],
+  };
+  const step = run("commit", args, [membership, row]);
+  if (!("done" in step)) throw new Error("expected commit");
+  expect(step.done.data).toEqual({
+    sha: deployed,
+    parents: [merge],
+    title: "title",
+    committed_at: "today",
+    files: [{ path: frame.path, status: "modified", changes: 3 }],
+    more_files: false,
+  });
+  expect(() => run("commit", { ...args, repo: "other" }, [membership])).toThrow();
+  expect(() =>
+    run("compare", { repo: "other", base: merge, head: deployed }, [membership]),
+  ).toThrow();
+});

@@ -46,6 +46,8 @@
         "github_search_code",
         "github_read_file",
         "github_list_pull_requests",
+        "github_get_commit",
+        "github_compare_commits",
         "github_get_pull_request",
         "github_list_pull_request_files",
         "github_list_checks",
@@ -96,6 +98,8 @@
       "tools": [
         "sentry_list_projects",
         "sentry_list_environments",
+        "sentry_get_release",
+        "sentry_list_deploys",
         "sentry_get_issue",
         "sentry_search_events",
         "sentry_get_stack_trace",

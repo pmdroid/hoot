@@ -1,6 +1,9 @@
 import { coverage, iso, resolveWindow } from "../window";
 import { definePlugin, defineRestPlugin, type Invocation, type Step } from "../../packages/sdk";
 const text = (value: unknown) => (typeof value === "string" ? value : null);
+export const VERSION = new RegExp(String.raw`^(?!\.\.?$)[^/\\\x00-\x1f\x7f-\x9f]{1,200}$`, "u");
+const versionOf = (value: unknown) =>
+  typeof value === "string" && VERSION.test(value) ? value : null;
 const ID = /^[1-9][0-9]{0,19}$/;
 const COUNT = /^(0|[1-9][0-9]{0,19})$/;
 const EVENT = /^[0-9a-fA-F]{32}$/;
@@ -222,6 +225,8 @@ const projection = defineRestPlugin("sentry", {
       category: category(issue),
       level: word(issue?.level),
       status: word(issue?.status),
+      first_release: versionOf(issue?.firstRelease?.version),
+      last_release: versionOf(issue?.lastRelease?.version),
       first_seen: time(issue?.firstSeen),
       last_seen: time(issue?.lastSeen),
       count: count(issue?.count),
@@ -407,7 +412,7 @@ function scoped({ resource, operation, args, results, now, links = [] }: Invocat
       environments: all ? directory("environments", params) : [resource.environment],
     });
   const environment = all ? args.environment : resource.environment;
-  if (operation !== "releases")
+  if (!["releases", "release", "deploys"].includes(operation))
     check(
       segment(environment) &&
         environment !== "None" &&
@@ -537,6 +542,56 @@ function scoped({ resource, operation, args, results, now, links = [] }: Invocat
         base + "issues" + scopedSuffix,
       );
     }
+    case "release":
+    case "deploys": {
+      const version = versionOf(args.version);
+      check(version);
+      const release = read("release", { ...params, version });
+      check(release?.version === version);
+      const link = base + "releases" + suffix;
+      const visible = (row: any) =>
+        typeof row?.environment === "string" &&
+        ENVIRONMENT.test(row.environment) &&
+        (all || row.environment === environment);
+      if (operation === "deploys") {
+        const deploys = list(read("deploys", { org, version }), "deploys")
+          .filter(visible)
+          .slice(0, 10)
+          .map((row) => ({
+            environment: row.environment,
+            started: time(row.dateStarted),
+            finished: time(row.dateFinished),
+          }));
+        return done({ deploys, deployment_unknown: !deploys.some((row) => row.finished) }, link);
+      }
+      const commit = release.lastCommit;
+      const repository = text(commit?.repository?.name);
+      const sha = text(commit?.id);
+      const last_commit =
+        sha &&
+        /^[0-9a-f]{7,40}$/.test(sha) &&
+        repository &&
+        /^[A-Za-z0-9._-]{1,100}(?:\/[A-Za-z0-9._-]{1,100})?$/.test(repository)
+          ? { sha, repository }
+          : null;
+      const deploy = release.lastDeploy;
+      return done(
+        {
+          version,
+          created: time(release.dateCreated),
+          released: time(release.dateReleased),
+          last_commit,
+          revision_unknown: last_commit === null,
+          last_deploy: visible(deploy)
+            ? { environment: deploy.environment, finished: time(deploy.dateFinished) }
+            : null,
+          commit_count: line(release.commitCount),
+          first_event: time(release.firstEvent),
+          last_event: time(release.lastEvent),
+        },
+        link,
+      );
+    }
     case "releases": {
       // Project releases have no absolute filter. Follow bounded pages by
       // cursor only, never the URL supplied by the provider.
@@ -589,7 +644,7 @@ class RequestStep {
 
 export default definePlugin({
   id: "sentry",
-  operations: [...projection.operations!, "configure", "verify"],
+  operations: [...projection.operations!, "release", "deploys", "configure", "verify"],
   run(input) {
     if (input.operation === "citation") {
       const match =

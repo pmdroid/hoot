@@ -49,6 +49,8 @@
     "github": {
       "github_list_checks": "checks",
       "github_get_issue": "issue",
+      "github_get_commit": "commit",
+      "github_compare_commits": "compare",
       "github_get_pull_request": "pull",
       "github_list_issues": "issues",
       "github_list_pull_requests": "pulls",
@@ -70,6 +72,8 @@
       "linear_update_status": "Status"
     },
     "sentry": {
+      "sentry_get_release": "release",
+      "sentry_list_deploys": "deploys",
       "sentry_get_issue": "details",
       "sentry_list_issues": "issues",
       "sentry_list_environments": "environments",

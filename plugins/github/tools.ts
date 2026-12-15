@@ -56,6 +56,13 @@ const detail = z.strictObject({
   base: string,
   changed_files: int,
 });
+const sha = z
+  .string()
+  .regex(/^[0-9a-f]{7,40}$/)
+  .describe("Commit SHA, 7–40 lowercase hexadecimal characters.");
+const commit = z.strictObject({ sha: string, title: z.string().max(200), committed_at: string });
+const file = z.strictObject({ path: string, status: string, changes: int });
+const changes = { files: z.array(file).max(30), more_files: z.boolean() };
 const output = {
   repositories: z.strictObject({
     owner: z.string(),
@@ -74,10 +81,10 @@ const output = {
   }),
   pulls: listing,
   issues: listing,
-  pull: detail,
+  pull: detail.extend({ merge_commit_sha: string, merged_at: string }),
   issue: detail,
   files: z.strictObject({
-    files: z.array(z.strictObject({ path: string, status: string, changes: int })).max(20),
+    files: z.array(file).max(20),
     limit: z.number().int(),
   }),
   checks: z.strictObject({
@@ -170,6 +177,36 @@ const tools = defineTools({
       example: { repo: "api", path: "src/main.rs", start_line: 1 },
     }),
     tool({
+      name: "get_commit",
+      operation: "commit",
+      access: "read",
+      capabilities: read,
+      description:
+        "Read commit metadata, parent SHAs and up to 30 changed paths. Use github_read_file at parent and commit for excerpts.",
+      input: z.strictObject({ repo, sha }),
+      output: commit.extend({ parents: z.array(string).max(30), ...changes }),
+      example: { repo: "api", sha: "abc1234" },
+    }),
+    tool({
+      name: "compare_commits",
+      operation: "compare",
+      access: "read",
+      capabilities: read,
+      description:
+        "Check whether head contains base. Use the merged PR's merge_commit_sha as base and deployed SHA as head. Returns up to 20 commits and 30 paths.",
+      input: z.strictObject({ repo, base: sha, head: sha }),
+      output: z.strictObject({
+        status: string,
+        ahead_by: int,
+        behind_by: int,
+        base_in_head: z.boolean(),
+        commits: z.array(commit).max(20),
+        more_commits: z.boolean(),
+        ...changes,
+      }),
+      example: { repo: "api", base: "abc1234", head: "def5678" },
+    }),
+    tool({
       name: "list_pull_requests",
       operation: "pulls",
       output: output.pulls,
@@ -187,7 +224,7 @@ const tools = defineTools({
       access: "read",
       capabilities: read,
       description:
-        "Read one pull request by number: description, draft and merge state, base branch, changed file count and head_sha. Use head_sha with github_list_checks. For changed paths use github_list_pull_request_files.",
+        "Read one pull request by number: description, draft and merge state, base branch, changed file count, merge_commit_sha, merged_at and head_sha. Use head_sha with github_list_checks. For changed paths use github_list_pull_request_files.",
       input: z.strictObject({ repo, number: number("Pull request") }),
       example: { repo: "api", number: 42 },
     }),
@@ -258,6 +295,8 @@ export default definePlugin({
         "github_search_code",
         "github_read_file",
         "github_list_pull_requests",
+        "github_get_commit",
+        "github_compare_commits",
         "github_get_pull_request",
         "github_list_pull_request_files",
         "github_list_checks",

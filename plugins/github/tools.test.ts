@@ -7,13 +7,15 @@ import cases from "./tool-cases.json";
 const manifest = () => JSON.parse(toolManifest([github])).providers[0];
 const byName = () => new Map<string, any>(manifest().tools.map((t: any) => [t.name, t]));
 
-test("the nine public GitHub tools keep their names and bind to the execution handlers", () => {
+test("the public GitHub tools keep their names and bind to the execution handlers", () => {
   const m = manifest();
   expect(m.id).toBe("github");
   expect(m.display_name).toBe("GitHub");
   expect(m.legacy).toHaveLength(2);
   expect(m.write_instructions).toBeUndefined();
   expect(m.tools.map((t: any) => [t.name, t.operation])).toEqual([
+    ["github_compare_commits", "compare"],
+    ["github_get_commit", "commit"],
     ["github_get_issue", "issue"],
     ["github_get_pull_request", "pull"],
     ["github_list_checks", "checks"],
