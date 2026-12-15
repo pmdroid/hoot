@@ -55,7 +55,15 @@ pub(crate) async fn local(
                 .await
                 .map_err(|_| Failure::App("Slack"))?
         }
-        SaveNote(_) => json!({}),
+        SaveNote(_) => {
+            let prior = notes.lock().unwrap().note_saved;
+            let saved = match prior {
+                Some(ok) => ok,
+                None => worker::save_requested_note(app, j).await.is_ok(),
+            };
+            notes.lock().unwrap().note_saved = Some(saved);
+            json!({"saved":saved,"scope":"requester in this channel","days":30})
+        }
         Project(p) => queue::history::project::inspect(app, j, p)
             .await
             .map_err(|_| Failure::Revoked)?,
@@ -196,17 +204,6 @@ pub(crate) async fn stage_run(
         }
     }
     let detail = match &a {
-        Action::SaveNote(_) => {
-            let Some(note) = worker::proposed_note(&j.text) else {
-                return Ok(
-                    "I didn’t save anything. Ask me to remember a short, non-sensitive note."
-                        .into(),
-                );
-            };
-            format!(
-                "Save this note for your future requests in this channel?\n{note}\nUntil you save, it only applies to this thread."
-            )
-        }
         Action::Manage(m) => format!(
             "Disconnect {}, delete the stored credentials and pause Hoot. Reactivate in the dashboard. This stops Slack replies immediately.",
             m.provider
@@ -527,15 +524,6 @@ async fn apply_inner(
     let a = replay(app, &p["action"]).await?;
     ensure!(a.valid() && a.preview(), "invalid proposal");
     let target = &p["target"];
-    if matches!(a, Action::SaveNote(_)) {
-        worker::save_requested_note(app, j, id).await?;
-        return Ok(Outcome::Succeeded {
-            label: Some("Note saved".into()),
-            title: None,
-            identifier: None,
-            link: None,
-        });
-    }
     if let Action::Project(p) = &a {
         return Ok(
             if queue::history::project::confirm(app, j, p, target).await? {

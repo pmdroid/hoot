@@ -27,6 +27,7 @@ pub(crate) struct Notes {
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     pub setup: bool,
+    pub note_saved: Option<bool>,
     pub gap: Option<Gap>,
     pub clarification: Option<String>,
     pub draft: Option<(crate::tools::Action, Value)>,

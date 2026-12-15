@@ -11,6 +11,7 @@ pub(crate) struct Ticket {
     path: String,
     source: Source,
     lease: Option<Uuid>,
+    direct: Option<Uuid>,
 }
 
 /// The worker supplies distilled facts only. Never pass a conversation,
@@ -137,6 +138,7 @@ impl NoteMaintenance {
             path: path.into(),
             source,
             lease: None,
+            direct: None,
         })
     }
 
@@ -209,6 +211,19 @@ impl NoteMaintenance {
         Ok(())
     }
 
+    pub(crate) async fn admit_direct(
+        &self,
+        app: &App,
+        audience: &Audience<'_>,
+        path: &str,
+        source: Source,
+        token: Uuid,
+    ) -> Result<Ticket> {
+        let mut ticket = self.admit(app, audience, path, source).await?;
+        ticket.direct = Some(token);
+        Ok(ticket)
+    }
+
     pub(crate) async fn admit_claim(
         &self,
         app: &App,
@@ -265,6 +280,17 @@ impl NoteMaintenance {
                 return Err(Error::Denied);
             }
             result = Some(write(app, audience, &mut tx, &w, item, draft).await?);
+        }
+        if let Some(token) = ticket.direct {
+            check_installations(&mut tx, audience, &ticket.source).await?;
+            let owned=sqlx::query("SELECT 1 FROM queue_runs r JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
+                WHERE r.id=$1 AND r.token=$2 AND r.actor=$3 AND r.stage='read' AND r.admitted
+                AND r.lease_until>clock_timestamp() AND r.expires_at>clock_timestamp()
+                AND r.cutoff>t.forgotten_through AND NOT t.muted FOR UPDATE OF r,t")
+                .bind(ticket.source.run).bind(token).bind(audience.actor).fetch_optional(&mut *tx).await?;
+            if owned.is_none() {
+                return Err(Error::Denied);
+            }
         }
         if let Some(token) = ticket.lease {
             check_installations(&mut tx, audience, &ticket.source).await?;

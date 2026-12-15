@@ -187,6 +187,6 @@ Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQ
 
 ## Saving a note
 
-Ask Hoot to remember a short note, for example “Remember that I use Gmail for email”. Hoot previews the note privately. Choose **Save** within ten minutes. Hoot confirms only after the encrypted Markdown file and operation receipt have been committed. If the model misses a clear request to remember something, Hoot can still offer the preview.
+Ask Hoot to remember a short note, for example “Remember that I use Gmail for email”. Hoot saves eligible notes directly, without a button. Rig can also save durable facts from the current speaker's message. Hoot acknowledges a save only after the encrypted Markdown file and operation receipt have been committed. A clear request to remember something also triggers a save if the model misses the tool.
 
 The note appears in **Memory**. Only the requester can recall it in other threads in that channel, subject to the original access checks and the 30-day Notes lifetime. A note can help Hoot choose an available tool. It cannot authorize an action, connect an account or override a newer request. Other members still share automatically learned engineering notes.

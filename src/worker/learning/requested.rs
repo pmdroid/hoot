@@ -11,10 +11,27 @@ pub(crate) fn proposed_note(text: &str) -> Option<&str> {
     extract(text, true)
 }
 // Rig may recognize a request in any language. Only explicit phrases trigger
-// the fallback when the model missed the tool. Both paths require Save.
+// the fallback when the model missed the tool.
 fn extract(text: &str, model_proposed: bool) -> Option<&str> {
     let text = text.trim().trim_end_matches(['.', '!']);
-    let lower = text.to_lowercase();
+    let lower = text.to_lowercase().replace('’', "'");
+    if [
+        "don't remember",
+        "do not remember",
+        "don't save",
+        "do not save",
+        "don't store",
+        "do not store",
+        "forget ",
+        "don't memorize",
+        "do not memorize",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+    {
+        return None;
+    }
+
     let note = [
         "remember that ",
         "remember ",
@@ -100,17 +117,23 @@ pub(crate) fn promise(text: &str) -> bool {
     .any(|s| text.contains(s))
 }
 
-pub(crate) async fn save_requested_note(app: &App, j: &Job, id: Uuid) -> anyhow::Result<()> {
+pub(crate) async fn save_requested_note(app: &App, j: &Job) -> anyhow::Result<()> {
+    let id = j.id;
     let (text, received_at, micros): (String, DateTime<Utc>, i64) = sqlx::query_as(
-        "SELECT p.text,p.received_at,(p.ts::numeric*1000000)::bigint
-        FROM queue_runs p JOIN queue_runs r ON r.edit_of=p.id
-        WHERE p.id=$1 AND r.id=$2 AND r.token=$3 AND r.lease_until>now() AND r.stage='read'
-        AND p.actor=r.actor AND p.admitted AND p.watch_parent IS NULL AND p.consumed_at IS NOT NULL
-        AND p.proposal_until>now() AND p.grants=r.grants AND p.proposal->'action' ? 'SaveNote'",
+        "SELECT text,received_at,(ts::numeric*1000000)::bigint FROM queue_runs
+        WHERE id=$1 AND token=$2 AND lease_until>now() AND stage='read' AND admitted
+        AND watch_parent IS NULL AND edit_of IS NULL AND actor=$3 AND channel=$4
+        AND team_id=$5 AND generation=$6 AND scope_revision=$7 AND grants=$8
+        AND ts ~ '^[0-9]{1,12}[.][0-9]{1,6}$' AND expires_at>now()",
     )
     .bind(id)
-    .bind(j.id)
     .bind(j.token)
+    .bind(&j.actor)
+    .bind(&j.channel)
+    .bind(&j.team_id)
+    .bind(j.generation)
+    .bind(j.scope_revision)
+    .bind(sqlx::types::Json(j.pinned_grants()))
     .fetch_one(&app.db)
     .await?;
     let note = proposed_note(&text).context("invalid note")?;
@@ -150,7 +173,7 @@ pub(crate) async fn save_requested_note(app: &App, j: &Job, id: Uuid) -> anyhow:
     let path = format!("personal/n{}.md", id.simple());
     let worker = NoteMaintenance(());
     let ticket = worker
-        .admit(app, &audience, &path, source)
+        .admit_direct(app, &audience, &path, source, j.token)
         .await
         .map_err(|_| anyhow::anyhow!("note denied"))?;
     let draft = Draft {
