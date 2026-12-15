@@ -1,6 +1,7 @@
 .PHONY: bootstrap format format-check lint test check test-db test-ui
 
 bootstrap:
+	bun --version
 	npm --prefix ui ci --ignore-scripts --no-audit --no-fund
 	cargo fmt --version
 	cargo clippy --version
@@ -19,6 +20,7 @@ lint:
 	cargo clippy --locked --all-targets --all-features -- -D warnings
 
 test:
+	bun test packages/sdk plugins/linear
 	cargo test --locked --all-features
 
 check: format-check lint test

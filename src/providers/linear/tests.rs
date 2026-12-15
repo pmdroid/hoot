@@ -1,5 +1,5 @@
 use super::*;
-use crate::tools::{Comment, Create, Directory, IssueSearch, Project, Status};
+use crate::tools::{Create, Directory, IssueSearch, Project};
 use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use std::sync::{Arc, Mutex};
 const ONE: &str = "11111111-2222-4333-8444-555555555555";
@@ -25,94 +25,55 @@ fn projects(nodes: Vec<Value>) -> Value {
 }
 
 #[test]
-fn issue_lookup_checks_team_key_url_and_omits_private_fields() {
-    let mut i = issue();
-    let row = issue_summary(&i, "ENG-42").unwrap();
-    assert_eq!(row.link, "https://linear.app/hoot/issue/ENG-42");
-    assert_eq!(row.data["project"], "Checkout");
-    assert!(!row.data.to_string().contains("private"));
-    i["project"] = Value::Null;
-    assert!(issue_summary(&i, "ENG-42").unwrap().data["project"].is_null());
-    assert!(issue_summary(&i, "ENG-43").is_err());
-    i["team"]["key"] = json!("QA");
-    assert!(issue_summary(&i, "ENG-42").is_err());
-    i["team"]["key"] = json!("ENG");
-    i["url"] = json!("https://example.org/hoot/issue/ENG-42");
-    assert!(issue_summary(&i, "ENG-42").is_err());
-    for malformed in [
+fn credentials_and_identifiers_are_checked_before_invocation() {
+    assert_eq!(
+        credentials("reader:writer").unwrap(),
+        ("reader", Some("writer"))
+    );
+    for bad in [":writer", "reader:reader", "reader:", "a:b:c"] {
+        assert!(credentials(bad).is_err());
+    }
+    for bad in [
         "ENG-1/2",
         "ENG-0",
         "ENG--1",
         "ENG-42 OR true",
         "ENG-999999999999",
     ] {
-        assert!(issue_key(malformed).is_err())
+        assert!(issue_key(bad).is_err());
     }
 }
+
 #[test]
-fn destination_must_be_unique_even_on_a_partial_page() {
-    let mut c = create();
-    let mut result = projects(vec![project(ONE, "Checkout"), project(TWO, "Checkout")]);
-    let resolve =
-        |v: &Value, c: &Create| discovery::resolve(v, c.project.as_deref(), Some(c)).unwrap();
-    assert!(resolve(&result, &c)["clarification"].is_string());
-    result = projects(vec![project(ONE, "Checkout")]);
-    result["projects"]["pageInfo"]["hasNextPage"] = json!(true);
-    assert!(resolve(&result, &c)["clarification"].is_string());
-    result["projects"]["pageInfo"]["hasNextPage"] = json!(false);
-    assert_eq!(resolve(&result, &c)["team_id"], TEAM);
-    result["projects"]["nodes"][0]["teams"]["nodes"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"key":"OPS","id":TWO}));
-    assert!(resolve(&result, &c)["clarification"].is_string());
-    c.team = Some("OPS".into());
-    assert_eq!(resolve(&result, &c)["team_id"], TWO);
-    c.team = Some("OTHER".into());
-    assert!(resolve(&result, &c)["clarification"].is_string());
-    assert!(resolve(&projects(vec![]), &c)["clarification"].is_string());
+fn plugin_cannot_elevate_a_read_or_repeat_a_write() {
+    let mutation =
+        json!({"operation":"target","query":"mutation($id:String!){issueUpdate(id:$id){success}}"});
+    assert!(authorize(&mutation, "target", false).is_err());
+    assert!(authorize(&mutation, "issueUpdate", true).is_err());
+    let args = json!({"input":{},"target":{"issue_id":TWO}});
+    assert_eq!(allowed("Status", &args, 0), Some(("issueUpdate", true)));
+    assert_eq!(allowed("Status", &args, 1), None);
+    assert_eq!(allowed("Follow", &args, 0), None);
+    assert_eq!(allowed("Status", &json!({}), 0), Some(("target", false)));
 }
-#[test]
-fn credentials_and_mutations_stay_separate() {
-    assert_eq!(
-        credentials("reader:writer").unwrap(),
-        ("reader", Some("writer"))
+
+#[tokio::test]
+async fn bundled_plugin_checks_issue_scope_and_redacts_private_fields() -> Result<()> {
+    let input = |id: &str, i: Value| json!({"operation":"issue","args":{"identifier":id},"results":[{"issue":i}]});
+    let row = crate::plugins::run(PLUGIN, input("ENG-42", issue())).await?;
+    assert_eq!(row["done"]["link"], "https://linear.app/hoot/issue/ENG-42");
+    assert_eq!(row["done"]["data"]["project"], "Checkout");
+    assert!(!row.to_string().contains("private"));
+    let mut bad = issue();
+    bad["team"]["key"] = json!("QA");
+    assert!(
+        crate::plugins::run(PLUGIN, input("ENG-42", bad))
+            .await
+            .is_err()
     );
-    for bad in [":writer", "reader:reader", "reader:", "a:b:c"] {
-        assert!(credentials(bad).is_err())
-    }
-    let target = json!({"project":ONE,"team_id":TEAM,"issue_id":"i","state_id":"s"});
-    for (action, key, expected) in [
-        (
-            Action::Comment(Comment {
-                identifier: "ENG-1".into(),
-                body: "new body".into(),
-            }),
-            "commentCreate",
-            json!({"input":{"issueId":"i","body":"new body"}}),
-        ),
-        (
-            Action::Create(create()),
-            "issueCreate",
-            json!({"input":{"teamId":TEAM,"projectId":ONE,"title":"Timeout","description":"Fix"}}),
-        ),
-        (
-            Action::Status(Status {
-                identifier: "ENG-1".into(),
-                status: "Done".into(),
-            }),
-            "issueUpdate",
-            json!({"id":"i","input":{"stateId":"s"}}),
-        ),
-    ] {
-        let (op, req) = mutation(&action, &target).unwrap();
-        assert_eq!(op, key);
-        assert_eq!(req["variables"], expected);
-    }
-    assert!(pull("https://github.com/owner/repo/pull/42"));
-    assert!(!pull("https://github.com/owner/repo/pull/42?private"));
-    assert!(!pull("https://example.org/owner/repo/pull/42"));
+    Ok(())
 }
+
 type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 async fn stub(
     State(calls): State<Calls>,

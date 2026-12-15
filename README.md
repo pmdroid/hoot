@@ -18,7 +18,7 @@ Start with installation, then connect Slack, OpenRouter and at least one of GitH
 
 ## Build and test
 
-Install stable Rust via rustup, Make, a C toolchain, system CA certificates and Node.js 22.12 or newer with npm. The repository pins Node 24 in `mise.toml`. On Debian, install `build-essential` and `ca-certificates`. Rustup reads [rust-toolchain.toml](rust-toolchain.toml).
+Install stable Rust via rustup, Make, a C toolchain, system CA certificates Bun 1.3 and Node.js 22.12 or newer with npm. The repository pins Node 24 in `mise.toml`. On Debian, install `build-essential` and `ca-certificates`. Rustup reads [rust-toolchain.toml](rust-toolchain.toml).
 
 ```sh
 make bootstrap
@@ -27,7 +27,7 @@ cargo build --release --locked
 ./target/release/hoot --help
 ```
 
-`make bootstrap` installs locked dependencies with `npm ci` in `ui/` and runs Cargo. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Node.js is only needed at build and test time.
+`make bootstrap` installs locked dependencies with `npm ci` in `ui/` and runs Cargo. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Bun bundles the [Linear plugin](plugins/linear/index.ts) into the executable during the Cargo build. Bun and Node.js are needed only for builds and tests. See the [plugin SDK](packages/sdk/README.md) for the host contract.
 
 `make check` runs Prettier, TypeScript, rustfmt, Clippy with warnings denied and the offline Rust test suite. Use `make format` to apply formatting. The PostgreSQL suite needs a **disposable** server and a role with permission to create test databases. It creates and drops isolated databases through SQLx. Never point it at a production instance.
 
