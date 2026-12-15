@@ -37,7 +37,7 @@ GRANT USAGE ON SCHEMA public TO hoot_app;
 GRANT SELECT ON _sqlx_migrations TO hoot_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
-    queue_threads, queue_inbox, queue_runs, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
+    queue_threads, queue_inbox, queue_runs, thread_turns, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, plugin_oauth_state, plugin_grants, plugin_write_receipts,
     note_scopes, note_files, note_operations TO hoot_app;
@@ -545,3 +545,24 @@ Before reverting migration 0030 or 0026, stop the schedulers and upgraded
 replicas and run migrations/rollback/0031_plugin_updates.sql with psql -1.
 This discards update notices, cached downloads and source evidence.
 Installed archives, digests and approval history remain.
+
+## Shared Slack thread history
+
+Set the same environment on every replica and restart them together. Omitted values use the defaults below. Empty, signed, nonnumeric or out-of-range values fail startup.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `HOOT_THREAD_RETENTION_DAYS` | `1` | Store confirmed turns for 1–3650 periods of 24 hours from receipt of each question. Only an explicit `0` opts into indefinite retention. |
+| `HOOT_THREAD_TURNS` | `12` | Consider the newest 1–50 confirmed question and answer pairs for initial context. All parts of one reply count once. |
+
+For a month of storage with a short prompt, use `HOOT_THREAD_RETENTION_DAYS=30` and `HOOT_THREAD_TURNS=6`. The current question, live Slack discussion and tool results have separate limits. Hoot clips retained text and limits the serialized history window to 16 KiB. Request byte limits, model context and run token budgets still apply, including to Smart decisions. Moving out of the window leaves a turn in storage and does not trigger a Notes write. Authorized thread reads can request older retained turns.
+
+On restart a shorter finite policy caps existing deadlines from the original question time, including turns previously kept indefinitely. A longer policy or zero applies to new confirmations and cannot extend an existing deadline. Pre-upgrade turns retain their original deadlines. Expired evidence becomes unreadable immediately and cleanup normally runs every minute. A checkpoint expires at the earliest evidence boundary and is discarded on purge. Loss of channel access, changed grants, a paused channel or a replaced installation can remove history sooner, even under indefinite retention. Muting and the follow-up window still control participation.
+
+Raw jobs, watches and delivery payloads remain on the 24-hour queue clock. Approval buttons still expire after ten minutes. Hoot excludes recalled content, proposal and button flows, watch notifications and unconfirmed sends from shared history. The queue and Slack can hold their own copies. Forgetting stored history does not delete Slack messages, independent Notes or backups. The database retains routing, grant, timestamp and sequence metadata alongside authenticated ciphertext. Protect snapshots and WAL archives, keep the installation key and key ID separately, and apply your deletion policy to restored backups before serving traffic. Monitor disk usage when opting into indefinite storage.
+
+### Upgrade and rollback
+
+Stop all workers, back up PostgreSQL, apply migration 0034 with `hoot migrate` and repeat the service grants above. The first `hoot serve` imports eligible unexpired replies under the installation key before starting workers. Migration caps locally extended job deadlines at 24 hours without restarting expired work.
+
+For rollback, stop replicas and run `psql -v ON_ERROR_STOP=1 -1 -f migrations/rollback/0034_thread_history.sql` as the migration role before starting the previous release. The script refuses to lose longer-lived turns or checkpoints or expose forgotten queue rows. If blocked, let the newer release drain and purge the affected data first. To retire indefinite storage, restart with a finite policy. The rollback leaves repaired job deadlines in place.
