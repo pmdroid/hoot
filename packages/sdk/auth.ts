@@ -1,0 +1,148 @@
+// Build-time declarations only. No client values, token access or callbacks in QuickJS.
+interface Identity {
+  id: string;
+  provider: string;
+  label: string;
+}
+
+interface OAuthOptions extends Identity {
+  authorizationUrl: string;
+  tokenUrl: string;
+  scopes: string[];
+  writeScopes?: string[];
+  pkce?: boolean;
+  params?: Record<string, string>;
+  separator?: "," | " ";
+}
+
+export type CredentialField = {
+  name: string;
+  label: string;
+  max_bytes: number;
+} & ({ kind: "text" | "secret" } | { kind: "file"; accept: string });
+
+function identity({ id, provider, label }: Identity) {
+  const name = /^[a-z][a-z0-9_]{0,47}$/;
+  if (
+    ![id, provider].every((v) => typeof v === "string" && name.test(v)) ||
+    typeof label !== "string" ||
+    !label.trim() ||
+    label.length > 80 ||
+    /\p{Cc}/u.test(label)
+  ) {
+    throw new Error("Invalid credential registration");
+  }
+  return { id, provider, label };
+}
+
+function endpoint(raw: string) {
+  const url = new URL(raw);
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    raw !== url.origin + url.pathname
+  ) {
+    throw new Error(
+      "Expected an absolute HTTPS endpoint without credentials, query or fragment",
+    );
+  }
+  return raw;
+}
+
+function oauth2(options: OAuthOptions) {
+  const {
+    scopes,
+    writeScopes = [],
+    pkce = true,
+    params = {},
+    separator = " ",
+  } = options;
+  const all = [...scopes, ...writeScopes];
+  if (
+    !Array.isArray(scopes) ||
+    !Array.isArray(writeScopes) ||
+    all.some(
+      (scope) =>
+        typeof scope !== "string" ||
+        !/^[\x21-\x7e]+$/.test(scope) ||
+        /[,"\\]/.test(scope),
+    ) ||
+    new Set(all).size !== all.length ||
+    ![" ", ","].includes(separator) ||
+    typeof pkce !== "boolean"
+  ) {
+    throw new Error("Invalid OAuth scope or PKCE options");
+  }
+  // Protect state, redirect URI, PKCE and other host-controlled parameters.
+  const extra: Record<string, string> = {};
+  for (const [key, value] of Object.entries(params)) {
+    if (
+      !["actor", "prompt", "access_type", "audience"].includes(key) ||
+      typeof value !== "string" ||
+      !value ||
+      value.length > 256 ||
+      /\p{Cc}/u.test(value)
+    ) {
+      throw new Error("Unsupported OAuth parameter");
+    }
+    extra[key] = value;
+  }
+  return {
+    ...identity(options),
+    fields: [
+      { name: "client_id", label: "Client ID", kind: "text", max_bytes: 256 },
+      {
+        name: "client_secret",
+        label: "Client secret",
+        kind: "secret",
+        max_bytes: 4096,
+      },
+    ] satisfies CredentialField[],
+    auth: {
+      kind: "oauth2" as const,
+      authorization_url: endpoint(options.authorizationUrl),
+      token_url: endpoint(options.tokenUrl),
+      scopes: [...scopes],
+      write_scopes: [...writeScopes],
+      pkce,
+      params: extra,
+      separator,
+    },
+  };
+}
+
+function githubApp(options: Identity) {
+  return {
+    ...identity(options),
+    fields: [
+      { name: "app_id", label: "App ID", kind: "text", max_bytes: 20 },
+      { name: "slug", label: "App slug", kind: "text", max_bytes: 100 },
+      {
+        name: "owner",
+        label: "Installation owner",
+        kind: "text",
+        max_bytes: 39,
+      },
+      {
+        name: "private_key",
+        label: "Private key",
+        kind: "file",
+        accept: ".pem",
+        max_bytes: 8192,
+      },
+    ] satisfies CredentialField[],
+    auth: { kind: "githubApp" as const },
+  };
+}
+
+export const auth = { oauth2, githubApp };
+
+export type CredentialForm = ReturnType<typeof oauth2 | typeof githubApp>;
+
+export function authManifest(forms: CredentialForm[]) {
+  if (new Set(forms.map((form) => form.id)).size !== forms.length) {
+    throw new Error("Duplicate credential registration");
+  }
+  return JSON.stringify(forms, null, 2) + "\n";
+}
