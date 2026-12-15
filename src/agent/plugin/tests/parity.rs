@@ -105,7 +105,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
             let inventory = &matrix.providers[id];
             let declarations = provider["tools"].as_array().unwrap();
             assert_eq!(declarations.len(), inventory.len(), "{id}");
-            let mut active = false;
+
             for t in declarations {
                 let name = t["name"].as_str().unwrap();
                 assert_eq!(t["operation"], inventory[name], "{name}");
@@ -123,7 +123,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
                     assert!(!wire.contains(name), "disabled reference to {name}");
                     continue;
                 }
-                active = true;
+
                 assert!(
                     call(&dynamic, name, t["example"].clone()).await.is_ok(),
                     "{name}"
@@ -187,13 +187,23 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
             let system = request["messages"][0]["content"][0]["text"]
                 .as_str()
                 .unwrap();
-            assert_eq!(
-                system
-                    .matches(provider["instructions"].as_str().unwrap())
-                    .count(),
-                usize::from(active),
-                "{id}"
-            );
+            assert!(!system.contains(provider["instructions"].as_str().unwrap()));
+            for skill in references[id].as_array().unwrap() {
+                let name = skill["name"].as_str().unwrap();
+                let eligible = tools
+                    && skill["tools"].as_array().unwrap().iter().all(|n| {
+                        let tool = offer.get(n.as_str().unwrap());
+                        tool.is_some_and(|t| t.grant(&w).is_some())
+                    });
+                assert_eq!(
+                    system.matches(&format!("- {id}/{name}: ")).count(),
+                    usize::from(eligible),
+                    "{id}/{name}"
+                );
+                if eligible {
+                    expected.insert("load_skill".to_owned());
+                }
+            }
         }
         assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
         seen.extend(actual.iter().cloned());

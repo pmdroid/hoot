@@ -457,7 +457,7 @@ async fn two_instances_offer_the_same_tools_and_honor_revocation_between_them() 
 // Offline runs through the real Rig agent and OpenRouter transport. The pool
 // never connects, so any dispatch that reaches the live scope check fails as
 // revoked. Only the model replies are synthetic.
-fn scope(tools: Arc<Catalog>) -> Arc<(App, Job)> {
+fn scope(tools: Arc<Catalog>, live: &Workspace) -> Arc<(App, Job)> {
     let db = sqlx::postgres::PgPoolOptions::new()
         .acquire_timeout(std::time::Duration::from_millis(200))
         .connect_lazy("postgres://hoot@127.0.0.1:1/offline")
@@ -490,7 +490,7 @@ fn scope(tools: Arc<Catalog>) -> Arc<(App, Job)> {
         stage: Stage::Read,
         answer: None,
         attempts: 0,
-        grants: Some(workspace().grants),
+        grants: Some(sqlx::types::Json(live.approved().cloned().collect())),
     };
     Arc::new((app, job))
 }
@@ -547,7 +547,7 @@ async fn exchange_in(
     };
     let result = crate::agent::execute(
         input,
-        Some(scope(tools)),
+        Some(scope(tools, &live)),
         Some(live),
         move |request| {
             let mut seen = seen.lock().unwrap();
@@ -707,6 +707,9 @@ fn bundled_datadog_tools_and_instructions_are_what_the_model_receives() {
         .collect();
     for (name, def) in &defs {
         assert_eq!(def.annotations.read_only_hint, Some(true), "{name}");
+        if name == "load_skill" {
+            continue;
+        }
         assert_eq!(def.parameters["additionalProperties"], false, "{name}");
         assert!(def.description.contains(" Example arguments: {"), "{name}");
         // No tool needs a configured monitor ID.
@@ -755,16 +758,10 @@ fn bundled_datadog_tools_and_instructions_are_what_the_model_receives() {
     }
 
     let guidance = offer.guidance();
-    assert_eq!(guidance.matches("- Datadog: ").count(), 1);
-    for phrase in [
-        "datadog_list_alerting_monitors",
-        "minutes ending now, 1 to 1440",
-        "service and environment as separate tags",
-        "trace ID belongs in datadog_search_traces",
-        "aggregation combines every matching series",
-    ] {
-        assert!(guidance.contains(phrase), "{phrase}");
-    }
+    assert_eq!(guidance.matches("- datadog/datadog: ").count(), 1);
+    assert!(guidance.contains("datadog/investigate_alert"));
+    assert!(guidance.contains("datadog/analyze_latency"));
+    assert!(!guidance.contains("minutes ending now, 1 to 1440"));
     assert!(!guidance.contains("datadoghq.eu"));
 }
 
@@ -919,7 +916,7 @@ async fn natural_language_datadog_requests_reach_the_bound_tools() {
         let system = requests[0]["messages"][0]["content"][0]["text"]
             .as_str()
             .unwrap();
-        assert_eq!(system.matches("- Datadog: ").count(), 1);
+        assert_eq!(system.matches("- datadog/datadog: ").count(), 1);
         // Valid calls pass batch validation and reach the dispatcher, whose
         // live scope check fails offline: the run ends as revoked.
         assert_eq!(requests.len(), 1);
@@ -931,6 +928,7 @@ mod diag;
 mod linear;
 
 mod github;
+mod guides;
 
 #[tokio::test]
 async fn corrected_sdk_enum_still_requires_live_access() {

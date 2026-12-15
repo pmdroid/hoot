@@ -11,6 +11,7 @@
 //! through approved channel grants. Read and write access, capabilities and
 //! confirmation are enforced by the host, never the plugin, and are checked
 //! again at every call, replay and confirmation.
+pub(crate) mod skills;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -292,6 +293,7 @@ impl Declared {
 }
 
 struct Provider {
+    guides: Vec<Arc<skills::Guide>>,
     id: String,
     display_name: String,
     instructions: Option<String>,
@@ -327,7 +329,10 @@ fn tool_name(name: &str) -> bool {
 impl Catalog {
     /// The manifest compiled into this binary.
     pub(crate) fn bundled() -> Result<Self> {
-        Self::parse(BUNDLED)
+        Self::parse(BUNDLED)?.with_skills(
+            BUNDLED,
+            include_str!(concat!(env!("OUT_DIR"), "/skills.json")),
+        )
     }
 
     /// The bundled manifest for runs without an app, such as the model check.
@@ -422,6 +427,7 @@ impl Catalog {
                 legacy.insert(l.name, l.tool);
             }
             providers.push(Provider {
+                guides: Vec::new(),
                 id: p.id,
                 display_name: p.display_name,
                 instructions: p.instructions,
@@ -554,13 +560,30 @@ impl Catalog {
     }
 
     /// The tools and guidance for one run, from the channel's live workspace.
+    #[cfg(test)]
     pub(super) fn offer(self: &Arc<Self>, w: &Workspace) -> Offer {
-        self.select(|tool| match &tool.host {
+        self.scoped_offer(w, |_, _| true)
+    }
+
+    pub(super) fn scoped_offer(
+        self: &Arc<Self>,
+        w: &Workspace,
+        allowed: impl Fn(&str, crate::Access) -> bool,
+    ) -> Offer {
+        let mut offer = self.select(|tool| match &tool.host {
             Host::Generic { .. } if self.registry.get(&tool.provider).is_ok() => {
                 self.http_grant(tool, w).is_some()
             }
             _ => tool.enabled(w),
-        })
+        });
+        offer.skills.discover(
+            &self.providers,
+            w,
+            &offer.tools,
+            &mut offer.guidance,
+            allowed,
+        );
+        offer
     }
 
     /// The OpenRouter model check: only the fixed-channel Sentry lookup,
@@ -600,6 +623,7 @@ impl Catalog {
             )
         };
         Offer {
+            skills: Default::default(),
             #[cfg(test)]
             catalog: Some(self.clone()),
             tools,
@@ -638,7 +662,7 @@ fn validate_tool(
         "tool name {name}"
     );
     ensure!(
-        !super::extra::host_owned(&name) && !name.starts_with("memory_"),
+        name != skills::NAME && !super::extra::host_owned(&name) && !name.starts_with("memory_"),
         "{name} is a host-owned tool"
     );
     ensure!(names.insert(name.clone()), "duplicate tool {name}");
@@ -813,6 +837,7 @@ fn declare(
 /// The plugin tools offered in one run, and the guidance that goes with them.
 #[derive(Default)]
 pub(crate) struct Offer {
+    skills: skills::Run,
     #[cfg(test)]
     catalog: Option<Arc<Catalog>>,
     tools: Vec<Declared>,
@@ -825,7 +850,7 @@ impl Offer {
     }
 
     /// Provider notes for the system prompt. Empty when no plugin tool is offered.
-    pub(super) fn guidance(&self) -> &str {
+    pub(crate) fn guidance(&self) -> &str {
         &self.guidance
     }
 
@@ -833,6 +858,9 @@ impl Offer {
     /// their schema and binding. A declared tool this channel was not offered
     /// is never valid. Only host tools can bypass manifest lookup.
     pub(super) fn validate(&self, name: &str, raw: &str) -> Option<Effect> {
+        if name == skills::NAME {
+            return self.skills.valid(raw).then_some(Effect::Read);
+        }
         if let Some(tool) = self.get(name) {
             let call = tool.accept(raw)?;
             return Some(if call.confirms() {
@@ -879,6 +907,7 @@ impl Offer {
     }
 
     fn definitions(self: &Arc<Self>, dispatch: Dispatch) -> Vec<DynamicTool> {
+        let loader = (self.load_limit() > 0).then(|| self.loader(dispatch.clone()));
         self.tools
             .iter()
             .filter_map(|t| {
@@ -909,6 +938,7 @@ impl Offer {
                     }),
                 )
             })
+            .chain(loader)
             .collect()
     }
 

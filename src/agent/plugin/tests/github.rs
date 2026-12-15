@@ -75,16 +75,9 @@ fn the_manifest_replaces_the_built_in_github_definitions() {
     assert!(description("github_list_pull_request_files").contains("No patches or contents"));
 
     let guidance = offer.guidance();
-    assert_eq!(guidance.matches("- GitHub: ").count(), 1);
-    for part in [
-        "call github_list_repositories first",
-        "pass it as git_ref to github_read_file",
-        "continue with start_line",
-        "Pull requests and issues share numbers",
-        "pass that SHA to github_list_checks",
-    ] {
-        assert!(guidance.contains(part), "{part}");
-    }
+    assert_eq!(guidance.matches("- github/github: ").count(), 1);
+    assert!(guidance.contains("Map a frame to source"));
+    assert!(!guidance.contains("pass that SHA to github_list_checks"));
     // Only reviewed prose: never the owner or other workspace data.
     assert!(!guidance.contains("acme"));
 }
@@ -94,11 +87,11 @@ fn disconnected_or_unapproved_channels_get_no_github_tools_or_notes() {
     let catalog = bundled();
     let offer = catalog.offer(&workspace());
     assert!(github(&offer).is_empty());
-    assert!(!offer.guidance().contains("GitHub"));
+    assert!(!offer.guidance().contains("github/"));
 
     let offer = catalog.offer(&unapproved().for_channel());
     assert!(github(&offer).is_empty());
-    assert!(!offer.guidance().contains("GitHub"));
+    assert!(!offer.guidance().contains("github/"));
 }
 
 #[test]
@@ -258,8 +251,8 @@ async fn the_model_receives_manifest_tools_and_github_notes_once() {
         .as_str()
         .unwrap();
     let core = system.find("Only call tools in this request").unwrap();
-    assert!(system.find("- GitHub: ").unwrap() > core);
-    assert_eq!(system.matches("- GitHub: ").count(), 1);
+    assert!(system.find("- github/github: ").unwrap() > core);
+    assert_eq!(system.matches("- github/github: ").count(), 1);
     // The removed core-prompt duplicate stays out.
     assert!(!system.contains("Check the PR head SHA before attributing"));
     assert!(!system.contains("acme"));
