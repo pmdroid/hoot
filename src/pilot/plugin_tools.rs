@@ -117,6 +117,26 @@ async fn sdk_tools_keep_host_policy_confirmation_and_revocation_across_instances
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn bundled_guides_load_without_provider_reads(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("load_skill", json!({"id":"linear/linear"}))]),
+        smart_reply("Done."),
+    ]);
+    p.ask(1, "U1", "Check the incident").await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    let guide = json!(include_str!("../../plugins/linear/SKILL.md")).to_string();
+    assert!(!prompts[0].to_string().contains(&guide));
+    assert!(prompts[1].to_string().contains(&guide));
+    assert!(p.providers.reads.lock().unwrap().is_empty());
+    assert!(p.providers.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Result<()> {
     let mut p = Pilot::new(db).await?;
     p.connected().await?;
@@ -159,19 +179,19 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
     // The host inserts the current minute before the instructions.
     let instructions = |i| system(i).split_once("Only call tools").unwrap().1;
     assert_eq!(instructions(0), instructions(1));
-    assert!(instructions(1).contains("- Linear: "));
+    assert!(instructions(1).contains("- linear/linear: "));
     assert!(
         offered(&prompts[1])
             .iter()
             .any(|n| n == "linear_add_comment")
     );
-    assert!(!instructions(2).contains("- Linear: "));
+    assert!(!instructions(2).contains("- linear/linear: "));
     assert!(
         !offered(&prompts[2])
             .iter()
             .any(|n| n.starts_with("linear_"))
     );
-    assert!(instructions(2).contains("- Datadog: "));
+    assert!(instructions(2).contains("- datadog/datadog: "));
     Ok(())
 }
 

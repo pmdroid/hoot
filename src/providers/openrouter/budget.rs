@@ -18,7 +18,6 @@ struct State {
     ledger: repair::Ledger,
     requests: usize,
     batches: usize,
-    calls: usize,
     spent_micros: u64,
     results: Vec<(String, String)>,
     failed_reads: Vec<String>,
@@ -87,7 +86,7 @@ impl Budget {
     fn reserve(&self, body: &mut Value, final_round: bool) -> Result<usize, &'static str> {
         let mut state = self.state.lock().unwrap();
         let left = REQUESTS - state.requests;
-        let calls = agent::MAX_CALLS - state.calls;
+        let calls = agent::MAX_CALLS - state.ledger.calls;
         let micros = RUN_MICROS.saturating_sub(state.spent_micros);
         let reserve = usize::from(self.tools && !final_round);
         let time = self.deadline.saturating_duration_since(Instant::now());
@@ -97,7 +96,7 @@ impl Budget {
         if reserve > 0 && calls == 0 {
             self.stats.exhausted(
                 "tool_calls",
-                state.calls as u64,
+                state.ledger.calls as u64,
                 agent::MAX_CALLS as u64,
                 "synthesizing",
             );
@@ -126,9 +125,21 @@ impl Budget {
             return Err("context_limit");
         }
         let available = if reserve > 0 { calls } else { 0 };
+        let load_report = if reserve > 0
+            && body["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(is_load))
+        {
+            format!(
+                "{} separate skill loads, ",
+                agent::MAX_LOADS - state.ledger.loads
+            )
+        } else {
+            String::new()
+        };
         let prompt = &mut body["messages"][0]["content"];
         let report = format!(
-            "Remaining budget including this request: {available} tool calls, {left} model requests, {} s, {} request bytes free, {micros} micro-USD. Never repeat identical calls.",
+            "Remaining budget including this request: {available} tool calls, {load_report}{left} model requests, {} s, {} request bytes free, {micros} micro-USD. Never repeat identical calls.",
             time.as_secs(),
             cap - size - 256
         );
@@ -194,7 +205,7 @@ impl Budget {
                 model: model.clone(),
                 turn: *turn.get_or_insert_with(|| stats.round(&offered)),
                 offered: offered.len(),
-                previous: self.state.lock().unwrap().calls,
+                previous: self.state.lock().unwrap().ledger.calls,
                 requests_left,
             };
             let start = std::time::Instant::now();
@@ -220,12 +231,10 @@ impl Budget {
                     else {
                         return Ok(repair::Decision::Dispatch);
                     };
-                    let count = batch.len();
                     let decision =
                         state
                             .ledger
                             .prepare(batch, &offered, check, &mut body["messages"])?;
-                    state.calls += count;
                     state.batches += 1;
                     Ok(decision)
                 }) {
@@ -392,7 +401,7 @@ impl Budget {
                 event = "model.synthesis",
                 reason = gap,
                 requests_left = REQUESTS - state.requests,
-                calls_left = agent::MAX_CALLS - state.calls,
+                calls_left = agent::MAX_CALLS - state.ledger.calls,
                 turn = state.batches,
                 "ending investigation"
             );

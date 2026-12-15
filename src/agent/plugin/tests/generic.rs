@@ -64,7 +64,7 @@ fn with_tally() -> Workspace {
 }
 
 /// Only the memo read grant.
-fn read_only() -> Workspace {
+pub(super) fn read_only() -> Workspace {
     let mut w = workspace();
     w.grants.0.push(memo_grant(crate::Access::Read, &["memo"]));
     w

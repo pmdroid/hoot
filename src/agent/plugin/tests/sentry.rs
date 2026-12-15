@@ -104,17 +104,9 @@ fn the_model_gets_declared_descriptions_schemas_and_one_guidance_block() {
     );
 
     let guidance = offer.guidance();
-    assert_eq!(guidance.matches("- Sentry: ").count(), 1);
-    for part in [
-        "sentry_list_projects",
-        "sentry_list_environments",
-        "org/project",
-        "32 hex",
-        "1 to 60 minutes",
-        "Releases apply to the whole project",
-    ] {
-        assert!(guidance.contains(part), "{part}");
-    }
+    assert_eq!(guidance.matches("- sentry/sentry: ").count(), 1);
+    assert!(guidance.contains("sentry/by_project"));
+    assert!(!guidance.contains("sentry/fixed"));
     // Approved scope stays in the host, never in prompt prose.
     assert!(!guidance.contains("acme") && !guidance.contains("production"));
 
