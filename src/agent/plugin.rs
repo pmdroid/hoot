@@ -290,12 +290,18 @@ fn declare(provider: &str, t: RawTool, names: &mut HashSet<String>) -> Result<De
         "tool name {name}"
     );
     ensure!(
-        !super::extra::host_owned(&name)
-            && name != super::sentry::SENTRY_TOOL
-            && !super::apps::STANDALONE.contains(&name.as_str()),
+        !super::extra::host_owned(&name) && name != super::sentry::SENTRY_TOOL,
         "{name} is a host-owned tool"
     );
     ensure!(names.insert(name.clone()), "duplicate tool {name}");
+    let key = format!("{provider}/{}", t.operation);
+    // A standalone lookup name keeps its meaning: only its own lookup may use it.
+    ensure!(
+        super::apps::STANDALONE
+            .iter()
+            .all(|(n, bound)| *n != name || *bound == key),
+        "{name} is reserved for its standalone lookup"
+    );
     let binding = binding(provider, &t.operation)
         .with_context(|| format!("{name} binds unknown operation {}", t.operation))?;
     ensure!(
