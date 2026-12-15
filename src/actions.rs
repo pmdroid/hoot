@@ -381,11 +381,14 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
     let proposal:Option<Value>=sqlx::query_scalar("UPDATE queue_runs SET consumed_at=now() WHERE id=$1 AND actor=$2 AND team_id=$3 AND generation=$4 AND channel=$5 AND root=$6 AND scope_revision=$7 AND stage='sent' AND consumed_at IS NULL AND proposal_until>now() AND proposal IS NOT NULL RETURNING proposal")
  .bind(id).bind(&j.actor).bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(&j.root).bind(j.scope_revision).fetch_optional(&app.db).await?;
     let Some(p) = proposal else {
+        tracing::info!(event = "run.confirm", outcome = "ignored", reason = "no_pending_proposal", run_id = %id, "confirmation does not match a pending proposal");
         return Ok(Some("No pending proposal for you in this thread. Check for an earlier confirmation before trying again.".into()));
     };
     if *verb == "cancel" {
+        tracing::info!(event = "run.confirm", outcome = "cancelled", run_id = %id, "proposal cancelled");
         return Ok(Some("Proposal cancelled.".into()));
     }
+    tracing::info!(event = "run.confirm", outcome = "confirmed", run_id = %id, "proposal confirmed, applying");
     let a: Action = serde_json::from_value(p["action"].clone())?;
     ensure!(a.preview() && a.valid(), "invalid proposal");
     apply(app, j, &a, &p["target"]).await.map(Some)

@@ -1,9 +1,14 @@
 use anyhow::{Context, Result, ensure};
 use axum_server::tls_rustls::RustlsConfig;
-use hoot::{App, Config, MIGRATIONS, config, initialize, settings, slack, web, worker, workspace};
+use hoot::{
+    App, Config, MIGRATIONS, config, initialize, settings, slack, telemetry, web, worker, workspace,
+};
 use sqlx::postgres::PgPoolOptions;
 use std::{env, process::ExitCode, time::Duration};
 use tokio::{task::JoinSet, time::sleep};
+use tracing::Instrument;
+
+const WORKERS: usize = 4;
 
 const HELP: &str = concat!(
     "Hoot — ",
@@ -35,7 +40,27 @@ async fn tls(cfg: &Config) -> Result<Option<RustlsConfig>> {
 
 async fn socket(app: App) {
     loop {
-        if workspace(&app).await.is_ok() {
+        let installed = workspace(&app).await;
+        if let Err(e) = &installed
+            && let Some(suppressed) = telemetry::NOISE.allow("slack.listener")
+        {
+            let c = telemetry::cause(e);
+            let reason = if c.reason == "database_row_missing" {
+                "workspace_not_claimed"
+            } else {
+                c.reason
+            };
+            tracing::info!(
+                event = "slack.socket",
+                outcome = "waiting",
+                reason,
+                code = c.code.as_deref(),
+                suppressed,
+                "Slack listener waits for a claimed workspace at this generation"
+            );
+        }
+        if installed.is_ok() {
+            telemetry::NOISE.reset("slack.listener");
             let stream = slack::run(app.clone());
             tokio::pin!(stream);
             loop {
@@ -67,19 +92,37 @@ async fn serve(app: App, tls: Option<RustlsConfig>) -> Result<()> {
     let service = web::router(app.clone()).into_make_service();
     let handle = axum_server::Handle::new();
     let mut tasks = JoinSet::new();
-    tasks.spawn(socket(app.clone()));
-    tasks.spawn(slack::invitations(app.clone()));
+    // Spawned tasks keep the process span, so every line names this instance.
+    tasks.spawn(socket(app.clone()).in_current_span());
+    tasks.spawn(slack::invitations(app.clone()).in_current_span());
     let cleanup = app.clone();
-    tasks.spawn(async move {
-        loop {
-            if hoot::queue::cleanup(&cleanup).await.is_err() {
-                tracing::warn!("queue cleanup failed");
+    tasks.spawn(
+        async move {
+            loop {
+                match hoot::queue::cleanup(&cleanup).await {
+                    Ok(()) => telemetry::NOISE.reset("queue.cleanup"),
+                    Err(e) => {
+                        if let Some(suppressed) = telemetry::NOISE.allow("queue.cleanup") {
+                            let c = telemetry::cause(&e);
+                            tracing::warn!(
+                                event = "queue.cleanup",
+                                outcome = "failed",
+                                reason = c.reason,
+                                cause = c.detail,
+                                code = c.code.as_deref(),
+                                suppressed,
+                                "queue cleanup failed"
+                            );
+                        }
+                    }
+                }
+                sleep(Duration::from_secs(60)).await;
             }
-            sleep(Duration::from_secs(60)).await;
         }
-    });
-    for _ in 0..4 {
-        tasks.spawn(worker::run(app.clone()));
+        .in_current_span(),
+    );
+    for _ in 0..WORKERS {
+        tasks.spawn(worker::run(app.clone()).in_current_span());
     }
     let server_handle = handle.clone();
     let server = async move {
@@ -96,11 +139,18 @@ async fn serve(app: App, tls: Option<RustlsConfig>) -> Result<()> {
         }
     };
     tokio::pin!(server);
-    tracing::info!(%address,"starting Hoot dashboard");
+    tracing::info!(
+        event = "startup",
+        outcome = "listening",
+        %address,
+        workers = WORKERS,
+        "starting Hoot dashboard, Slack listener and workers"
+    );
     tokio::select! {
         result=&mut server=>result.context("Dashboard server stopped")?,
         _=tasks.join_next()=>anyhow::bail!("A background worker stopped"),
         _=stop()=>{
+            tracing::info!(event = "shutdown", outcome = "draining", "stopping on signal");
             handle.graceful_shutdown(Some(Duration::from_secs(8)));
             tasks.shutdown().await;
             server.await?;
@@ -110,12 +160,6 @@ async fn serve(app: App, tls: Option<RustlsConfig>) -> Result<()> {
 }
 
 async fn run(command: &str) -> Result<()> {
-    use tracing_subscriber::prelude::*;
-    // Framework diagnostics can contain model-supplied call IDs and tool errors.
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::filter::Targets::new().with_target("hoot", tracing::Level::INFO))
-        .with(tracing_subscriber::fmt::layer().with_target(false))
-        .init();
     let pool = PgPoolOptions::new()
         .max_connections(12)
         .acquire_timeout(Duration::from_secs(5));
@@ -126,6 +170,12 @@ async fn run(command: &str) -> Result<()> {
             .await
             .map_err(|_| anyhow::anyhow!("Cannot connect with MIGRATION_DATABASE_URL"))?;
         MIGRATIONS.run(&db).await.context("Migration failed")?;
+        tracing::info!(
+            event = "startup.migrate",
+            outcome = "current",
+            count = MIGRATIONS.iter().count(),
+            "migrations applied"
+        );
         println!("PostgreSQL migrations are current.");
         return Ok(());
     }
@@ -199,8 +249,38 @@ async fn main() -> ExitCode {
             println!("hoot {}", env!("CARGO_PKG_VERSION"))
         }
         [arg] if arg == "migrate" || arg == "serve" || arg == "check" => {
-            if let Err(error) = run(arg.to_str().unwrap()).await {
-                eprintln!("hoot: {error}");
+            // Framework diagnostics can contain model-supplied call IDs and tool
+            // errors, so only Hoot targets are enabled. See docs/operations.md.
+            let log_filter = telemetry::init();
+            let command = arg.to_str().unwrap();
+            let span = telemetry::root();
+            span.in_scope(|| {
+                tracing::info!(
+                    event = "startup",
+                    outcome = "starting",
+                    command,
+                    version = env!("CARGO_PKG_VERSION"),
+                    %log_filter,
+                    "Hoot starting"
+                )
+            });
+            let started = std::time::Instant::now();
+            if let Err(error) = run(command).instrument(span.clone()).await {
+                let c = telemetry::cause(&error);
+                let summary = telemetry::summary(&error);
+                span.in_scope(|| {
+                    tracing::error!(
+                        event = "startup",
+                        outcome = "failed",
+                        command,
+                        reason = c.reason,
+                        cause = %summary,
+                        code = c.code.as_deref(),
+                        elapsed_ms = telemetry::ms(started.elapsed()),
+                        "Hoot stopped with an error"
+                    )
+                });
+                eprintln!("hoot: {summary}");
                 return ExitCode::FAILURE;
             }
         }
