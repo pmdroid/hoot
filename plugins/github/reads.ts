@@ -1,31 +1,12 @@
 import type { Call, Invocation, Step } from "../../packages/sdk";
 import { absoluteRange, iso } from "../window";
-import { decimalId, fullSha, project, RUN_STATUSES } from "./projection";
+import { decimalId, fullSha, path, project, RUN_STATUSES } from "./projection";
 
 const RUN_STATUS_SET = new Set<string>(RUN_STATUSES);
 
 const segment = (s: unknown): s is string =>
   typeof s === "string" && /^[a-zA-Z0-9._-]{1,100}$/.test(s) && s !== "." && s !== "..";
 const revision = (value: unknown) => typeof value === "string" && /^[0-9a-f]{7,40}$/.test(value);
-function path(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length <= 400 &&
-    encodeURIComponent(value).replace(/%../g, "x").length <= 400 &&
-    value
-      .split("/")
-      .every(
-        (p) =>
-          p &&
-          p !== "." &&
-          p !== ".." &&
-          !/[\\\p{Cc}]/u.test(p) &&
-          !/^(?:\.git|\.npmrc|\.netrc|id_rsa|id_ed25519|credentials)$|^\.env|\.(?:key|pem)$/i.test(
-            p,
-          ),
-      )
-  );
-}
 function requireValue(ok: unknown): asserts ok {
   if (!ok) throw new Error("Invalid or unavailable resource");
 }
@@ -163,6 +144,12 @@ export function read({ operation: op, args, results, connection }: Invocation): 
   let commitsSince: string | null = null,
     commitsUntil: string | null = null,
     commitsPage = 1;
+  let annotationsPage = 1;
+  if (op === "annotations") {
+    requireValue(typeof args.check_run_id === "string" && decimalId(args.check_run_id));
+    annotationsPage = args.page ?? 1;
+    requireValue(Number.isInteger(annotationsPage) && annotationsPage >= 1 && annotationsPage <= 5);
+  }
   let statusesPage = 1;
   if (op === "statuses") {
     statusesPage = args.page ?? 1;
@@ -344,6 +331,12 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           return call(op, { ...base, sha: args.sha });
         case "statuses":
           return call(op, { ...base, sha: args.sha }, { per_page: 100, page: statusesPage });
+        case "annotations":
+          return call(
+            op,
+            { ...base, check_run_id: args.check_run_id },
+            { per_page: 50, page: annotationsPage },
+          );
         case "pulls":
         case "issues":
           return call(op, base, { state: args.state ?? "open", sort: "updated", per_page: 20 });
@@ -375,11 +368,13 @@ export function read({ operation: op, args, results, connection }: Invocation): 
       data = { ...data, files: data.files.filter((row: any) => path(row?.filename)) };
     }
     if (op === "contents") data = excerpt(data, args);
-    if (op === "commit_pulls" || op === "statuses") requireValue(Array.isArray(data));
+    if (op === "commit_pulls" || op === "statuses" || op === "annotations")
+      requireValue(Array.isArray(data));
     return project(op, data, {
       ...args,
       owner,
       ...(op === "statuses" ? { page: statusesPage } : {}),
+      ...(op === "annotations" ? { page: annotationsPage } : {}),
       start: args.start_line ?? 1,
     });
   }

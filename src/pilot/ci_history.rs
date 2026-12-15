@@ -24,6 +24,7 @@ enum Case {
     Clean,
     Empty,
     ThirdParty,
+    Annotations,
 }
 
 fn run_row(id: u64, sha: &str, attempt: u64, conclusion: &str, at: &str, number: u64) -> Value {
@@ -258,6 +259,13 @@ fn recorded(case: Case, uri: &Uri, day: NaiveDate) -> (StatusCode, Value) {
                     "workflow_runs": [run_row(5100, EARLY, 1, "failure", &format!("{day}T08:00:00Z"), 300)]
                 }),
             ),
+            Case::Annotations => get(
+                uri.path(),
+                json!({
+                    "total_count": 1,
+                    "workflow_runs": [run_row(5200, HEAD, 1, "failure", &format!("{day}T12:00:00Z"), 400)]
+                }),
+            ),
         },
         "/repos/acme/monorepo/actions/runs/5001/attempts/1" => get(
             uri.path(),
@@ -306,6 +314,51 @@ fn recorded(case: Case, uri: &Uri, day: NaiveDate) -> (StatusCode, Value) {
                     }
                 ]
             }),
+        ),
+        "/repos/acme/monorepo/actions/runs/5200/attempts/1/jobs" => get(
+            uri.path(),
+            json!({
+                "total_count": 1,
+                "jobs": [{
+                    "id": 7001u64,
+                    "run_id": 5200u64,
+                    "run_attempt": 1,
+                    "head_sha": HEAD,
+                    "name": "integration",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "started_at": format!("{day}T12:00:00Z"),
+                    "completed_at": format!("{day}T12:05:00Z"),
+                    "html_url": "https://github.com/acme/monorepo/actions/runs/5200/job/7001",
+                    "steps": [
+                        {"number":2,"name":"Checkout","status":"completed","conclusion":"success"},
+                        {"number":3,"name":"Integration tests","status":"completed","conclusion":"failure"}
+                    ]
+                }]
+            }),
+        ),
+        "/repos/acme/monorepo/check-runs/7001/annotations" => get(
+            uri.path(),
+            json!([
+                {
+                    "path": "src/lib.rs",
+                    "start_line": 10,
+                    "end_line": 10,
+                    "annotation_level": "failure",
+                    "title": "Integration test failed",
+                    "message": "Assertion failed with token ghp_PLANTEDSECRETMARKER1234567890abcdef and https://example.com/cb?token=PLANTEDSECRETMARKER2 contact PLANTEDSECRETMARKER3@example.com",
+                    "raw_details": "PLANTEDSECRETMARKER4 raw details"
+                },
+                {
+                    "path": "deploy/.env.production",
+                    "start_line": 1,
+                    "end_line": 1,
+                    "annotation_level": "warning",
+                    "title": "Secret file warning",
+                    "message": "No details",
+                    "raw_details": "PLANTED"
+                }
+            ]),
         ),
         "/repos/acme/monorepo/actions/runs/5100/attempts/1/jobs" => get(
             uri.path(),
@@ -814,5 +867,44 @@ async fn ci_history_reconciles_third_party_checks_and_actions_jobs_when_statuses
     assert_eq!(reply.matches("build").count(), 1);
     assert!(reply.contains("counted once"));
     assert!(reply.contains("Commit statuses were not checked"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn ci_history_redacts_annotation_secrets_from_prompts_replies_and_telemetry(
+    db: PgPool,
+) -> Result<()> {
+    let marker = "PLANTEDSECRETMARKER";
+    let (capture, _guard) = telemetry::capture::Capture::start();
+    let (day, start, end) = window();
+    let (p, _log) = fixture(db, Case::Annotations, day).await?;
+    p.providers.choices.lock().unwrap().extend([
+        guide(),
+        batch(&[("github_list_workflow_runs", run_args(&start, &end, "main"))]),
+        batch(&[(
+            "github_list_workflow_jobs",
+            json!({"repo":REPO,"run_id":"5200","attempt":1}),
+        )]),
+        batch(&[(
+            "github_list_check_annotations",
+            json!({"repo":REPO,"check_run_id":"7001"}),
+        )]),
+        smart_reply(
+            "The integration job failed in step Integration tests. The annotation records an observed error in src/lib.rs:10; secret values were masked.",
+        ),
+    ]);
+    p.ask(1, "U2", "Why did the integration job fail in monorepo?")
+        .await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    let data = evidence(prompts.last().unwrap());
+    assert!(data.contains("Integration test failed") && data.contains("src/lib.rs"));
+    assert!(data.contains("\"path\":null") && data.contains("\"redactions\":3"));
+    assert!(!data.contains(marker), "prompt leaked marker");
+    let reply = posted(&p);
+    assert!(reply.contains("src/lib.rs") && reply.contains("masked"));
+    assert!(!reply.contains(marker), "reply leaked marker");
+    assert!(!capture.events().is_empty());
+    capture.assert_safe(&[marker]);
     Ok(())
 }

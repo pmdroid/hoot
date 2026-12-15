@@ -1,6 +1,7 @@
 import { defineRestPlugin } from "../../packages/sdk";
 import { absoluteRange, iso } from "../window";
 import { coverage, type CoverageReason } from "./coverage";
+import { redact } from "./redact";
 
 const REPOSITORIES = 30;
 const SEARCH = 10;
@@ -16,6 +17,8 @@ const COMMITS = 30;
 const COMMIT_PULLS = 10;
 const STATUS_PAGE = 100;
 const STATUS_CONTEXTS = 30;
+const ANNOTATION_PAGE = 50;
+const ANNOTATIONS = 20;
 const same = (a: unknown, b: string) =>
   typeof a === "string" && a.toLowerCase() === b.toLowerCase();
 const EXCERPT_LINES = 120;
@@ -24,6 +27,26 @@ const LINE = 500;
 
 export const fullSha = (value: unknown): value is string =>
   typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+
+export function path(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 400 &&
+    encodeURIComponent(value).replace(/%../g, "x").length <= 400 &&
+    value
+      .split("/")
+      .every(
+        (p) =>
+          p &&
+          p !== "." &&
+          p !== ".." &&
+          !/[\\\p{Cc}]/u.test(p) &&
+          !/^(?:\.git|\.npmrc|\.netrc|id_rsa|id_ed25519|credentials)$|^\.env|\.(?:key|pem)$/i.test(
+            p,
+          ),
+      )
+  );
+}
 
 export function decimalId(value: unknown): string {
   if (
@@ -331,6 +354,51 @@ export const projections = defineRestPlugin("github", {
           reason,
         }),
         pull_requests: rowsOut.slice(0, COMMIT_PULLS),
+      };
+    },
+  },
+  annotations: {
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 5) throw new Error("Invalid page");
+      if (typeof args.check_run_id !== "string" || !/^[1-9][0-9]{0,19}$/.test(args.check_run_id))
+        throw new Error("Invalid check run ID");
+      const all = rows(data, "annotations");
+      const rank = (level: string) => (level === "failure" ? 0 : level === "warning" ? 1 : 2);
+      const mapped = all.map((row, index) => {
+        const level = text(row?.annotation_level, 20);
+        if (level !== "failure" && level !== "warning" && level !== "notice")
+          throw new Error("Invalid annotation level");
+        const title = redact(typeof row?.title === "string" ? row.title : "");
+        const message = redact(typeof row?.message === "string" ? row.message : "");
+        return {
+          rank: rank(level),
+          index,
+          redactions: title.redactions + message.redactions,
+          row: {
+            level,
+            path: path(row?.path) ? row.path : null,
+            start_line: int(row?.start_line),
+            end_line: int(row?.end_line),
+            title: clip(title.text, 200),
+            message: clip(message.text, 500),
+          },
+        };
+      });
+      mapped.sort((a, b) => a.rank - b.rank || a.index - b.index);
+      const shown = mapped.slice(0, ANNOTATIONS);
+      const reason: CoverageReason | null =
+        all.length >= ANNOTATION_PAGE ? "more_pages" : all.length > ANNOTATIONS ? "row_cap" : null;
+      const scope = clip(
+        `annotations for check run ${args.check_run_id} in ${clip(args.repo, 80) || "repo"}${page > 1 ? `, page ${page}` : ""}`,
+        300,
+      );
+      return {
+        check_run_id: args.check_run_id,
+        page,
+        ...coverage({ scope, pages: 1, seen: all.length, total: null, reason }),
+        redactions: shown.reduce((sum, item) => sum + item.redactions, 0),
+        annotations: shown.map((item) => item.row),
       };
     },
   },

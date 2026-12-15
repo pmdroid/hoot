@@ -44,6 +44,7 @@ export default defineAccess({
       run_id: "[1-9][0-9]{0,19}",
       attempt: "(?:[1-9]|[1-4][0-9]|50)",
       job_id: "[1-9][0-9]{0,19}",
+      check_run_id: "[1-9][0-9]{0,19}",
       sha: "[0-9a-f]{7,40}",
     },
     labels: {
@@ -76,6 +77,7 @@ export default defineAccess({
         "commits",
         "commit_pulls",
         "statuses",
+        "annotations",
       ].map((op) => [
         op,
         "https://github.com/{owner}/{repo}" +
@@ -123,5 +125,6 @@ export default defineAccess({
     commits: get(repo + "/commits", "sha", "since", "until", "path", "per_page", "page"),
     commit_pulls: get(repo + "/commits/{sha}/pulls"),
     statuses: get(repo + "/commits/{sha}/statuses", "per_page", "page"),
+    annotations: get(repo + "/check-runs/{check_run_id}/annotations", "per_page", "page"),
   },
 });

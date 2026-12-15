@@ -92,6 +92,14 @@ const commitStatus = z.strictObject({
   created: string,
   earlier_states: z.array(z.string().max(40)).max(3),
 });
+const annotation = z.strictObject({
+  level: z.enum(["failure", "warning", "notice"]),
+  path: string,
+  start_line: int,
+  end_line: int,
+  title: z.string().max(200),
+  message: z.string().max(500),
+});
 const file = z.strictObject({ path: string, status: string, changes: int });
 const changes = { files: z.array(file).max(30), more_files: z.boolean() };
 const count = z.number().int().min(0);
@@ -258,6 +266,13 @@ const output = {
       pending: count,
     }),
     contexts: z.array(commitStatus).max(30),
+  }),
+  annotations: z.strictObject({
+    check_run_id: z.string().min(1).max(20),
+    page: z.number().int().min(1).max(5),
+    ...coverageFields(z),
+    redactions: count,
+    annotations: z.array(annotation).max(20),
   }),
 };
 
@@ -440,6 +455,29 @@ const tools = defineTools({
         ),
       }),
       example: { repo: "api", sha: "2a7ab781b9522664a6bb128f790195b14409b44b" },
+    }),
+    tool({
+      name: "list_check_annotations",
+      operation: "annotations",
+      output: output.annotations,
+      access: "read",
+      capabilities: read,
+      description:
+        "List up to 20 check annotations for one numeric check_run_id: level, path (null when secret), start_line, end_line, redacted title and message, failures first, plus redaction count and coverage. Reads one page of 50 (page 1–5). Never returns raw_details, output summaries or logs.",
+      input: z.strictObject({
+        repo,
+        check_run_id: decimal.describe(
+          "Numeric check run or GitHub Actions job ID, 1–20 digits from github_list_checks or github_list_workflow_jobs. Never a URL.",
+        ),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(5)
+          .optional()
+          .describe("Page of 50 annotations, 1 to 5. Defaults to 1."),
+      }),
+      example: { repo: "api", check_run_id: "151260277575" },
     }),
     tool({
       name: "list_commit_statuses",
@@ -714,6 +752,7 @@ export default definePlugin({
         "github_get_workflow_job",
         "github_list_commits",
         "github_list_commit_statuses",
+        "github_list_check_annotations",
       ],
     }),
     defineSkill({

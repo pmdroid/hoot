@@ -3,7 +3,7 @@
 use super::*;
 
 const CASES: &str = include_str!("../../../../plugins/github/tool-cases.json");
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 21] = [
     "github_compare_commits",
     "github_get_commit",
     "github_get_issue",
@@ -11,6 +11,7 @@ const NAMES: [&str; 20] = [
     "github_get_workflow_job",
     "github_get_workflow_run",
     "github_get_workflow_run_attempt",
+    "github_list_check_annotations",
     "github_list_checks",
     "github_list_commit_pull_requests",
     "github_list_commit_statuses",
@@ -266,6 +267,7 @@ async fn the_model_receives_manifest_tools_and_github_notes_once() {
         "github_get_workflow_job",
         "github_get_workflow_run",
         "github_get_workflow_run_attempt",
+        "github_list_check_annotations",
         "github_list_commit_pull_requests",
         "github_list_commit_statuses",
         "github_list_commits",
