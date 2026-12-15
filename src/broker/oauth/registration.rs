@@ -68,6 +68,7 @@ impl<'a> Request<'a> {
             crate::broker::MAX_TOKEN_RESPONSE,
             Duration::from_secs(8),
             crate::broker::ResponseKind::Registration,
+            None,
         )
         .await?;
         validate(&data, &self.callback)?;

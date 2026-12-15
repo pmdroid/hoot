@@ -6,6 +6,13 @@ use crate::{
     settings::grants::PgStore,
     tools::Invocation,
 };
+
+fn plugin_failure(e: &anyhow::Error, fallback: Failure) -> Failure {
+    e.downcast_ref::<broker::ReadFailure>()
+        .map(|reason| Failure::Read(*reason))
+        .or_else(|| e.downcast_ref::<Failure>().copied())
+        .unwrap_or(fallback)
+}
 use serde_json::{Value, json};
 
 struct Scope {
@@ -185,11 +192,9 @@ pub(super) async fn run(
             }
             request.await
         };
-        let row = request.await.map_err(|e| {
-            e.downcast_ref::<Failure>()
-                .copied()
-                .unwrap_or(Failure::App("plugin"))
-        })?;
+        let row = request
+            .await
+            .map_err(|e| plugin_failure(&e, Failure::App("plugin")))?;
         let live = super::plugin_scope(app, job, call).await?;
         app.tools
             .check_workflow(call, &live, &row.data, commit.is_some())?;
@@ -277,7 +282,7 @@ pub(super) async fn run(
                 &key,
             )
             .await
-            .map_err(|e| e.downcast_ref::<Failure>().copied().unwrap_or(failed))?;
+            .map_err(|e| plugin_failure(&e, failed))?;
         let live = super::plugin_scope(app, job, call).await?;
         app.tools.verify_http(call, &live, Some(&summary.data))?;
         return Ok(summary);
@@ -300,7 +305,7 @@ pub(super) async fn run(
                 &key,
             )
             .await
-            .map_err(|e| e.downcast_ref::<Failure>().copied().unwrap_or(failed))?;
+            .map_err(|e| plugin_failure(&e, failed))?;
         let live = super::plugin_scope(app, job, call).await?;
         app.tools.verify_http(call, &live, Some(&summary.data))?;
         return Ok(summary);
@@ -361,7 +366,11 @@ pub(super) async fn run(
         Ok(data) => data,
         Err(e) => {
             let Some(login) = e.downcast_ref::<broker::mcp::Login>() else {
-                return Err(e.downcast_ref::<Failure>().copied().unwrap_or(failed));
+                return Err(if call.writes {
+                    e.downcast_ref::<Failure>().copied().unwrap_or(failed)
+                } else {
+                    plugin_failure(&e, failed)
+                });
             };
             if login.1.is_some()
                 && (!call.writes || login.1.as_ref().is_some_and(|c| c.state.is_some()))

@@ -411,6 +411,7 @@ export interface AccessDeclaration<
     headers: Record<string, string>;
     exchange_body: Record<string, unknown>;
     exchange_extra?: Record<string, Record<string, unknown>>;
+    exhausted_header?: string;
     omit: string[];
     paths: Record<string, string>;
     citations: Record<string, string>;
@@ -511,6 +512,11 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
         ...Object.keys(c.citations),
       ].every((id) => names.includes(id)) ||
       Object.values(operations).some((op) => op.method !== "GET") ||
+      (c.exhausted_header !== undefined &&
+        (typeof c.exhausted_header !== "string" ||
+          c.exhausted_header.length > 128 ||
+          c.exhausted_header.length <= 2 ||
+          !/^x-[a-z0-9-]+$/i.test(c.exhausted_header))) ||
       Object.keys(c.headers).some((key) => !/^x-[a-z0-9-]+$/i.test(key)))
   )
     fail("shared connection");

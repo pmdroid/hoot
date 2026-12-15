@@ -80,6 +80,7 @@ export const signed = defineAccess({
       repo: { permissions: { actions: "read" } },
       extra: { permissions: { deployments: "read" } },
     },
+    exhausted_header: "x-fixture-remaining",
     omit: [],
     paths: {},
     citations: {},

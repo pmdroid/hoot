@@ -103,6 +103,7 @@ pub(crate) enum Failure {
     Unavailable,
     Missing(&'static str),
     App(&'static str),
+    Read(crate::broker::ReadFailure),
     Temporary(crate::providers::retry::Temporary),
     Model,
 }

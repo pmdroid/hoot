@@ -455,6 +455,7 @@ async fn investigate_with_context(
             "provider_failed",
             format!("I couldn't verify the {provider} result in this channel's approved scope."),
         ),
+        Err(Failure::Read(_)) => failed("provider_failed", NO_DATA.into()),
         Err(Failure::Temporary(_)) => Ok(explain(job, Gap::Upstream, None)),
         Err(Failure::Model) => Ok(explain(job, Gap::Unknown, None)),
         Err(Failure::Unavailable) => failed("provider_failed", NO_DATA.into()),

@@ -134,6 +134,7 @@ impl Failure {
             Self::Unavailable => ("unavailable", None),
             Self::Missing(p) => ("missing_connection", Some(p)),
             Self::App(p) => ("provider_failed", Some(p)),
+            Self::Read(reason) => (reason.reason(), Some("plugin")),
             Self::Temporary(_) => ("model_temporary", None),
             Self::Model => ("model_error", None),
         }
@@ -160,7 +161,13 @@ fn result(text: Option<&str>) -> (&'static str, Option<&'static str>, Shape) {
     };
     if value["operation_failed"] == true {
         // A provider failure the model may explain. Never an empty result.
-        return ("unavailable", Some("provider_failed"), Shape::default());
+        let reason = match value["reason"].as_str() {
+            Some("denied") => "denied",
+            Some("not_found") => "not_found",
+            Some("rate_limited") => "rate_limited",
+            _ => "provider_failed",
+        };
+        return ("unavailable", Some(reason), Shape::default());
     }
     let shape = Shape::of(&value);
     (shape.outcome(), None, shape)

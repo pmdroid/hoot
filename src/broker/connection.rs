@@ -151,7 +151,7 @@ impl Broker {
         self.check().await?;
         let data = receive(req, MAX_TOKEN_RESPONSE, Duration::from_secs(15))
             .await
-            .map_err(|_| anyhow!("token request failed"))?;
+            .map_err(|_| anyhow::Error::from(super::ReadFailure::Denied))?;
         let token = data[&x.token_field]
             .as_str()
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))

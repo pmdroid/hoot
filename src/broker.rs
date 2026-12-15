@@ -777,12 +777,12 @@ impl Broker {
             self.check().await?;
             match self.send(planned, headers).await {
                 Ok(value) => return Ok(value),
-                Err(Failure::Temporary(t))
+                Err(Failure::Temporary { delay, reason: _ })
                     if retry::wait(
                         "plugin",
                         attempt,
-                        t,
-                        crate::diag::classify(&t.into()).0.label(),
+                        delay,
+                        crate::diag::classify(&delay.into()).0.label(),
                     )
                     .await =>
                 {
@@ -865,6 +865,12 @@ impl Broker {
         if let Some(r) = &self.runtime {
             r.check().await.map_err(Failure::Rejected)?;
         }
+        let exhausted = self
+            .registry
+            .get(&planned.plugin)
+            .ok()
+            .and_then(|d| d.connection.as_ref())
+            .and_then(|c| c.exhausted_header.as_deref());
         receive_page(
             req,
             planned.max_bytes,
@@ -878,6 +884,7 @@ impl Broker {
             } else {
                 ResponseKind::Json
             },
+            exhausted,
         )
         .await
     }
@@ -928,6 +935,10 @@ impl Broker {
         if let Some(body) = plan.body {
             req = req.json(&body);
         }
+        let exhausted = d
+            .connection
+            .as_ref()
+            .and_then(|c| c.exhausted_header.as_deref());
         receive_page(
             req,
             plan.max_bytes,
@@ -937,6 +948,7 @@ impl Broker {
             } else {
                 ResponseKind::Json
             },
+            exhausted,
         )
         .await
         .map_err(Into::into)
@@ -969,7 +981,7 @@ impl Broker {
         }
         receive(req, MAX_TOKEN_RESPONSE, Duration::from_secs(15))
             .await
-            .map_err(|_| anyhow!("token request failed"))
+            .map_err(|_| anyhow::Error::from(ReadFailure::Denied))
     }
 
     #[cfg(test)]
@@ -979,9 +991,63 @@ impl Broker {
     }
 }
 
+/// Safe classification for a failed plugin read. Never carries provider text,
+/// header values or a status number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadFailure {
+    Denied,
+    NotFound,
+    RateLimited,
+    ProviderFailed,
+}
+
+impl ReadFailure {
+    fn from_status(code: u16, retry_after: bool, exhausted: bool) -> Self {
+        match code {
+            401 => Self::Denied,
+            403 if retry_after || exhausted => Self::RateLimited,
+            403 => Self::Denied,
+            404 | 410 => Self::NotFound,
+            429 => Self::RateLimited,
+            _ => Self::ProviderFailed,
+        }
+    }
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Denied => "denied",
+            Self::NotFound => "not_found",
+            Self::RateLimited => "rate_limited",
+            Self::ProviderFailed => "provider_failed",
+        }
+    }
+    pub(crate) fn scope(self) -> &'static str {
+        match self {
+            Self::Denied => "The connection lacks permission for this read.",
+            Self::NotFound => {
+                "The provider reported not found, which can also mean the connection has no access."
+            }
+            Self::RateLimited => "The provider is limiting requests, try again later.",
+            Self::ProviderFailed => {
+                "Only this operation failed. Keep verified findings and explain any material gap inline."
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for ReadFailure {}
+
 enum Failure {
     /// Retryable for reads. For writes the outcome is unknown.
-    Temporary(retry::Temporary),
+    Temporary {
+        delay: retry::Temporary,
+        reason: Option<ReadFailure>,
+    },
     /// The service definitely refused the request.
     Rejected(anyhow::Error),
     /// The request may or may not have reached the service.
@@ -991,7 +1057,10 @@ enum Failure {
 impl From<Failure> for anyhow::Error {
     fn from(f: Failure) -> Self {
         match f {
-            Failure::Temporary(t) => t.into(),
+            Failure::Temporary { delay, reason } => match reason {
+                Some(reason) => reason.into(),
+                None => delay.into(),
+            },
             Failure::Rejected(e) | Failure::Unknown(e) => e,
         }
     }
@@ -1004,7 +1073,7 @@ async fn receive(
     limit: usize,
     deadline: Duration,
 ) -> Result<Value, Failure> {
-    receive_page(req, limit, deadline, ResponseKind::Json)
+    receive_page(req, limit, deadline, ResponseKind::Json, None)
         .await
         .map(|(body, _)| body)
 }
@@ -1050,13 +1119,17 @@ async fn receive_page(
     limit: usize,
     deadline: Duration,
     kind: ResponseKind<'_>,
+    exhausted: Option<&str>,
 ) -> Result<(Value, String), Failure> {
     tokio::time::timeout(deadline, async {
         let mut response = req.send().await.map_err(|e| {
             if e.is_builder() {
                 Failure::Rejected(anyhow!("invalid request"))
             } else if e.is_connect() {
-                Failure::Temporary(retry::Temporary(Duration::ZERO))
+                Failure::Temporary {
+                    delay: retry::Temporary(Duration::ZERO),
+                    reason: None,
+                }
             } else {
                 Failure::Unknown(anyhow!("provider request failed"))
             }
@@ -1066,7 +1139,17 @@ async fn receive_page(
             return Err(Failure::Unknown(anyhow!("unauthorized redirect")));
         }
         if !status.is_success() {
-            let temporary = retry::status(status.as_u16().into());
+            let code = status.as_u16();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .is_some();
+            let exhausted_zero = exhausted
+                .and_then(|name| reqwest::header::HeaderName::from_bytes(name.as_bytes()).ok())
+                .and_then(|name| response.headers().get(name))
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.trim() == "0");
+            let temporary = retry::status(code.into());
             if let ResponseKind::Mcp(declaration) = kind
                 && let Ok(Ok(value)) = tokio::time::timeout(
                     Duration::from_secs(1),
@@ -1082,11 +1165,14 @@ async fn receive_page(
                 }
             }
             if temporary {
-                return Err(Failure::Temporary(retry::Temporary(retry::after(
-                    &response,
-                ))));
+                return Err(Failure::Temporary {
+                    delay: retry::Temporary(retry::after(&response)),
+                    reason: Some(ReadFailure::from_status(code, false, false)),
+                });
             }
-            return Err(Failure::Rejected(anyhow!("provider rejected request")));
+            return Err(Failure::Rejected(
+                ReadFailure::from_status(code, retry_after, exhausted_zero).into(),
+            ));
         }
         if matches!(kind, ResponseKind::Registration)
             && (status != reqwest::StatusCode::CREATED
