@@ -631,7 +631,7 @@ async fn off_scope_requests_and_redirects_are_rejected() {
     let op = &declaration.operations["items"];
     let source = bundled_source("http_fixture").unwrap();
     let call = |call: Value| {
-        b.validate(
+        Broker::validate(
             declaration,
             "items",
             op,
@@ -686,8 +686,7 @@ fn direct(b: &Broker, plugin: &str, operation: &str, params: Value) -> Planned {
         id: "test",
         source: "",
     };
-    b.validate(declaration, operation, op, step, json!({}), source)
-        .unwrap()
+    Broker::validate(declaration, operation, op, step, json!({}), source).unwrap()
 }
 
 #[tokio::test]

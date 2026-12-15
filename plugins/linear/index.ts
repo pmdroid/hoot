@@ -2,37 +2,7 @@ import { definePlugin } from "../../packages/sdk/index";
 
 // Host owns credentials, HTTP, retries, and authorizing each operation.
 // Replaying results makes each step deterministic, including scoped searches.
-const documents = {
-  access: `query HootAccess { organization { id } projects(first:1) { nodes { id } } teams(first:1) { nodes { id } } }`,
-  issue: `query HootIssue($id:String!){issue(id:$id){id identifier title url state{name} team{key} project{id name}}}`,
-  issueCreate: `mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{id identifier url title project{id name} team{id key} state{name}}}}`,
-  commentCreate: `mutation($input:CommentCreateInput!){commentCreate(input:$input){success comment{issue{id identifier url title project{id name} team{key} state{name}}}}}`,
-  issueUpdate: `mutation($id:String!,$input:IssueUpdateInput!){issueUpdate(id:$id,input:$input){success issue{id identifier url title project{id name} team{key} state{name}}}}`,
-  team: `query HootTeam($key:String!){teams(first:2,filter:{key:{eq:$key}}){nodes{id key}}}`,
-  open_issues: `query HootOpen($filter:IssueFilter!,$after:String){issues(first:10,after:$after,filter:$filter){nodes{id identifier url title project{id name} team{key} state{name type}} pageInfo{hasNextPage endCursor}}}`,
-  search: `query HootSearch($filter:IssueFilter!){issues(first:10,filter:$filter){nodes{id identifier url title project{id name} team{key} state{name}} pageInfo{hasNextPage}}}`,
-  target: `query HootTarget($id:String!){issue(id:$id){id identifier title url project{id name} team{key states(first:50){nodes{id name}}} state{name type} attachments(first:20){nodes{url}}}}`,
-  projects: `query HootProjects($filter:ProjectFilter,$after:String) {
-  projects(first:20,after:$after,filter:$filter) {
-    nodes { id name status { name } teams(first:10) { nodes { key } pageInfo { hasNextPage } } }
-    pageInfo { hasNextPage endCursor }
-  }
-}`,
-  teams: `query HootTeams($filter:TeamFilter,$after:String) {
-  teams(first:30,after:$after,filter:$filter) {
-    nodes { id name key }
-    pageInfo { hasNextPage endCursor }
-  }
-}`,
-  project: `query HootProject($filter:ProjectFilter) {
-  projects(first:6,filter:$filter) {
-    nodes { id name status { name } startDate targetDate
-      teams(first:50) { nodes { id key } pageInfo { hasNextPage } }
-    }
-    pageInfo { hasNextPage endCursor }
-  }
-}`,
-};
+import type { documents } from "./documents";
 
 /**
  * @param {unknown} ok
@@ -140,7 +110,8 @@ function issueKey(value) {
 function issue(i, id) {
   check(i.identifier === issueKey(id) && i.team.key === id.split("-")[0]);
   uuid(i.id);
-  if (i.project != null) uuid(i.project.id);
+  check(Object.prototype.hasOwnProperty.call(i, "project"));
+  if (i.project !== null) uuid(i.project.id);
   const url = /^https:\/\/linear\.app\/([A-Za-z0-9-]+)\/issue\/([^/?#]+)(?:[/?#]|$)/.exec(
     label(i.url),
   );
@@ -173,8 +144,8 @@ function pull(url) {
  * @param {keyof typeof documents} operation
  * @param {Record<string, any>} [variables]
  */
-function request(operation, variables = undefined) {
-  return { request: { operation, query: documents[operation], variables } };
+function request(operation: keyof typeof documents, variables?: Record<string, unknown>) {
+  return { call: { operation, params: {}, query: {}, body: variables ?? {} } };
 }
 
 /**
@@ -199,6 +170,7 @@ function clarify(clarification) {
  * @param {Record<string, any>} [response]
  */
 function mutate(operation, input, target, response) {
+  check(Object.prototype.hasOwnProperty.call(target, "project"));
   let step;
   if (operation === "Create") {
     check(input.team == null || input.team === target.team);
@@ -221,7 +193,7 @@ function mutate(operation, input, target, response) {
     }
   }
   if (!response) return step;
-  const result = response[step.request.operation];
+  const result = response[step.call.operation];
   check(result.success === true);
   const i = operation === "Comment" ? result.comment.issue : result.issue;
   check((i.project?.id ?? null) === target.project);
@@ -231,6 +203,57 @@ function mutate(operation, input, target, response) {
     check(i.id === target.issue_id && i.identifier === target.identifier);
   }
   return { done: issue(i, i.identifier) };
+}
+
+function presentation({ action, current, previous }) {
+  if (action.Create) {
+    const { title, description, project } = action.Create;
+    const destination =
+      project == null
+        ? "for team " + label(current.team) + " without a project"
+        : "in " +
+          label(current.project_name) +
+          " (" +
+          label(current.project) +
+          ") for team " +
+          label(current.team);
+    return done({
+      text: "Create a Linear issue " + destination + "\n" + title + "\n" + (description ?? ""),
+    });
+  }
+  if (action.Comment || action.Status)
+    return done({ text: "Linear\n" + JSON.stringify(action, null, 2) });
+  const id = issueKey(action.Follow.identifier);
+  if (!previous)
+    return done({
+      text:
+        "Follow " +
+        id +
+        " in this thread for up to 24 hours, checking state and linked pull requests every five minutes.",
+    });
+  check(
+    current.identifier === id &&
+      previous.identifier === id &&
+      uuid(current.issue_id) === previous.issue_id,
+  );
+  check(
+    Object.prototype.hasOwnProperty.call(current, "project") &&
+      current.project === previous.project,
+  );
+  check(Array.isArray(current.prs) && current.prs.every(pull));
+  const stop = ["completed", "canceled"].includes(label(current.type));
+  const next = stop ? "Follow-up complete." : "Check review and merge status on GitHub.";
+  return done({
+    stop,
+    text:
+      id +
+      " changed to " +
+      label(current.state) +
+      ". Linked pull requests " +
+      JSON.stringify(current.prs) +
+      ". " +
+      next,
+  });
 }
 
 export default definePlugin({
@@ -251,6 +274,7 @@ export default definePlugin({
     "setup_teams",
   ],
   run({ operation, args, results }) {
+    if (operation === "presentation") return presentation(args);
     const first = results[0];
     const q = args.input;
     if (args.target != null) return mutate(operation, q, args.target, first);
@@ -348,7 +372,11 @@ export default definePlugin({
           }
           const p = choices[0];
           const details = project(p);
-          check(details.id === selector || details.name.toLowerCase() === selector.toLowerCase());
+          check(
+            valid(selector)
+              ? details.id === selector
+              : details.name.toLowerCase() === selector.toLowerCase(),
+          );
           selected = details.id;
           if (operation === "GetProject") {
             return done({

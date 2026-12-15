@@ -44,32 +44,26 @@ fn credentials_and_identifiers_are_checked_before_invocation() {
     }
 }
 
-#[test]
-fn plugin_cannot_elevate_a_read_or_repeat_a_write() {
-    let mutation =
-        json!({"operation":"target","query":"mutation($id:String!){issueUpdate(id:$id){success}}"});
-    assert!(authorize(&mutation, "target", false).is_err());
-    assert!(authorize(&mutation, "issueUpdate", true).is_err());
-    let args = json!({"input":{},"target":{"issue_id":TWO}});
-    assert_eq!(allowed("Status", &args, 0), Some(("issueUpdate", true)));
-    assert_eq!(allowed("Status", &args, 1), None);
-    assert_eq!(allowed("Follow", &args, 0), None);
-    assert_eq!(allowed("Status", &json!({}), 0), Some(("target", false)));
-}
-
 #[tokio::test]
 async fn bundled_plugin_checks_issue_scope_and_redacts_private_fields() -> Result<()> {
     let input = |id: &str, i: Value| json!({"operation":"issue","args":{"identifier":id},"results":[{"issue":i}]});
-    let row = crate::plugins::run(&PLUGIN, input("ENG-42", issue())).await?;
+    let row = crate::plugins::run(
+        &crate::broker::bundled_source("linear").unwrap(),
+        input("ENG-42", issue()),
+    )
+    .await?;
     assert_eq!(row["done"]["link"], "https://linear.app/hoot/issue/ENG-42");
     assert_eq!(row["done"]["data"]["project"], "Checkout");
     assert!(!row.to_string().contains("private"));
     let mut bad = issue();
     bad["team"]["key"] = json!("QA");
     assert!(
-        crate::plugins::run(&PLUGIN, input("ENG-42", bad))
-            .await
-            .is_err()
+        crate::plugins::run(
+            &crate::broker::bundled_source("linear").unwrap(),
+            input("ENG-42", bad)
+        )
+        .await
+        .is_err()
     );
     Ok(())
 }
@@ -310,5 +304,57 @@ async fn logs_distinguish_empty_and_partial_without_request_or_response_content(
             .all(|l| !l.contains("empty=") && !l.contains("count="))
     );
     log.assert_safe(&["private-", "Bearer"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn temporary_graphql_errors_retry_reads_but_never_confirmed_writes() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _guard = crate::providers::apps::LOG_TEST.lock().await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let router = Router::new().route(
+        "/",
+        post(move || {
+            let n = calls.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if n == 1 {
+                    Json(json!({"data":projects(vec![])}))
+                } else {
+                    Json(json!({"errors":[{"extensions":{"code":"RATELIMITED"}}]}))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
+    client.linear_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let key = "reader:writer";
+    query(
+        &client,
+        key,
+        WORKSPACE,
+        &Action::Projects(Directory {
+            query: None,
+            after: None,
+        }),
+        None,
+    )
+    .await?;
+    let target = json!({"team":"ENG","team_id":TEAM,"project":ONE});
+    assert!(
+        query(
+            &client,
+            key,
+            WORKSPACE,
+            &Action::Create(create()),
+            Some(&target)
+        )
+        .await
+        .is_err()
+    );
+    server.abort();
+    assert_eq!(count.load(Ordering::Relaxed), 3);
     Ok(())
 }

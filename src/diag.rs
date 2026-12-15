@@ -218,7 +218,7 @@ impl Shape {
 /// repeats; a successful write is then a confirmed write.
 pub(crate) fn provider(
     provider: &'static str,
-    operation: &'static str,
+    operation: &str,
     start: Instant,
     result: &Result<Value>,
     count: bool,
@@ -233,7 +233,7 @@ pub(crate) fn provider(
 /// The successful form of [`provider`].
 pub(crate) fn provider_ok(
     provider: &'static str,
-    operation: &'static str,
+    operation: &str,
     start: Instant,
     data: &Value,
     count: bool,
@@ -261,7 +261,7 @@ pub(crate) fn provider_ok(
 /// The failed form of [`provider`]. Never reports a count.
 pub(crate) fn provider_error(
     provider: &'static str,
-    operation: &'static str,
+    operation: &str,
     start: Instant,
     e: &anyhow::Error,
     replayable: bool,

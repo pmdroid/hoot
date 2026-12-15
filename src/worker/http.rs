@@ -29,6 +29,16 @@ pub(super) async fn current(app: &App, grant: &Grant) -> Result<()> {
     let Ok(declaration) = app.tools.registry.get(&grant.plugin) else {
         return Ok(());
     };
+    // Existing connections are fenced by run_secret and the live grant snapshot.
+    if let broker::manifest::Credential::HostAuthorization { resource, .. } =
+        &declaration.credential
+    {
+        ensure!(
+            grant.connection == broker::SHARED && &grant.resource == resource,
+            "unsupported connection or grant"
+        );
+        return Ok(());
+    }
     let oauth = matches!(
         declaration.credential,
         broker::manifest::Credential::Oauth2 { .. }

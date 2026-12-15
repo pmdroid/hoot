@@ -52,7 +52,7 @@ type Shared = Arc<Mutex<Notes>>;
 pub const MAX_CALLS: usize = 6;
 
 mod datadog;
-mod linear;
+
 mod sentry;
 use sentry::Recent;
 use std::sync::{Arc, OnceLock};
@@ -125,7 +125,9 @@ pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
     // Serde also accepts positional arrays for structs, but tools require objects.
     // Migrated providers such as Sentry are checked by their declarations.
     raw.trim_start().starts_with('{')
-        && (memory::valid(name, raw) || apps::valid(name, raw) || extra::parse(name, raw).is_some())
+        && (memory::valid(name, raw)
+            || plugin::stored_valid(name, raw)
+            || extra::parse(name, raw).is_some())
 }
 
 /// A fixed sub-class for arguments the host refused, for logs and

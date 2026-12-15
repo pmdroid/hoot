@@ -103,7 +103,6 @@ fn binding(provider: &str, operation: &str, capabilities: &[String]) -> Result<O
     let key = format!("{provider}/{operation}");
     let mut found: Vec<Binding> = [
         super::extra::binding(&key),
-        super::apps::binding(&key),
         super::datadog::binding(&key),
         super::sentry::binding(&key),
     ]
@@ -176,6 +175,12 @@ struct RawLegacy {
 enum Host {
     /// A reviewed provider operation. Removed by each provider's migration.
     Bound(Binding),
+    /// Preserve the externally tagged action format used by pending approvals.
+    Workflow {
+        access: crate::Access,
+        resource: Value,
+        lookup: Option<String>,
+    },
     /// The plugin's own bundle, with its result checked against `output`.
     Generic {
         source: crate::plugins::Bundle,
@@ -213,6 +218,16 @@ impl Declared {
                         .iter()
                         .all(|c| w.capable(&self.provider, c))
             }
+            Host::Workflow {
+                access, resource, ..
+            } => w.grant(&self.provider, *access).is_some_and(|grant| {
+                grant.connection == broker::SHARED
+                    && &grant.resource == resource
+                    && self
+                        .capabilities
+                        .iter()
+                        .all(|cap| grant.capabilities.contains(cap))
+            }),
             Host::Generic { .. } => self.grant(w).is_some(),
         }
     }
@@ -249,6 +264,13 @@ impl Declared {
         }
         match &self.host {
             Host::Bound(b) => (b.parse)(raw).filter(|call| call.confirms() == self.writes),
+            Host::Workflow {
+                lookup: Some(field),
+                ..
+            } => Some(Call::Lookup(Some(value.get(field)?.as_str()?.to_owned()))),
+            Host::Workflow { lookup: None, .. } => {
+                stored_action(&self.provider, &self.operation, value, self.writes).map(Call::Action)
+            }
             Host::Generic { .. } => Some(Call::Plugin(self.invocation(value))),
         }
     }
@@ -362,7 +384,7 @@ impl Catalog {
                     "{} binds an operation its planner does not list",
                     t.name
                 );
-                let tool = declare(&p.id, &revision, t, &mut names)?;
+                let tool = declare(&p.id, &revision, t, &mut names, &registry)?;
                 if matches!(tool.host, Host::Generic { .. }) {
                     ensure!(
                         !registry.rejected().iter().any(|(id, _)| id == &p.id),
@@ -645,11 +667,27 @@ fn validate_tool(
     Ok(schema)
 }
 
+fn stored_action(provider: &str, operation: &str, args: Value, preview: bool) -> Option<Action> {
+    let action: Action = serde_json::from_value(serde_json::json!({(operation):args})).ok()?;
+    (action.provider() == provider && action.valid() && action.preview() == preview)
+        .then_some(action)
+}
+
+#[cfg(test)]
+pub(super) fn stored_valid(name: &str, raw: &str) -> bool {
+    Catalog::shared().is_some_and(|catalog| {
+        catalog.providers.iter().flat_map(|p| &p.tools).any(|t| {
+            t.name == name && matches!(t.host, Host::Workflow { .. }) && t.accept(raw).is_some()
+        })
+    })
+}
+
 fn declare(
     provider: &str,
     revision: &str,
     t: RawTool,
     names: &mut HashSet<String>,
+    registry: &broker::Registry,
 ) -> Result<Declared> {
     let schema = validate_tool(provider, &t, names)?;
     let name = t.name;
@@ -681,6 +719,66 @@ fn declare(
             );
             recent = matches!(call, Call::Recent(_));
             (Host::Bound(binding), declared)
+        }
+        None if registry.get(provider).is_ok_and(|d| {
+            matches!(
+                d.credential,
+                broker::manifest::Credential::HostAuthorization { .. }
+            )
+        }) =>
+        {
+            let d = registry.get(provider)?;
+            let mut lookup = None;
+            let mut read = false;
+            let mut write = false;
+            for (id, op) in &d.operations {
+                if let Some(l) = &op.lookup {
+                    ensure!(
+                        (l.tool == name) == (id == &t.operation),
+                        "reserved standalone lookup"
+                    );
+                    if l.tool == name {
+                        lookup = Some(l.argument.clone())
+                    }
+                }
+                if op
+                    .steps
+                    .get(&t.operation)
+                    .is_some_and(|positions| positions.contains(&0))
+                {
+                    match op.access {
+                        broker::manifest::Access::Read => read = true,
+                        broker::manifest::Access::Write => write = true,
+                    }
+                }
+            }
+            ensure!(t.output.is_none() && read, "incompatible workflow");
+            if let Some(field) = &lookup {
+                ensure!(
+                    !declared && !write && t.example.get(field).is_some_and(Value::is_string),
+                    "invalid lookup"
+                );
+            } else {
+                let action = stored_action(provider, &t.operation, t.example, declared)
+                    .context("invalid stored action")?;
+                ensure!(write == action.writes(), "incompatible workflow");
+            }
+            let broker::manifest::Credential::HostAuthorization { resource, .. } = &d.credential
+            else {
+                unreachable!()
+            };
+            (
+                Host::Workflow {
+                    access: if write {
+                        crate::Access::Write
+                    } else {
+                        crate::Access::Read
+                    },
+                    resource: resource.clone(),
+                    lookup,
+                },
+                declared,
+            )
         }
         // No provider-specific Rust: the plugin's reviewed bundle runs it.
         // The manifest's access mode decides confirmation, and every result

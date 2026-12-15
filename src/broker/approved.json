@@ -15,6 +15,27 @@
           "authorization_url": "https://linear.app/oauth/authorize",
           "token_url": "https://api.linear.app/oauth/token"
         }
+      },
+      "origins": [
+        "https://api.linear.app"
+      ],
+      "credential": {
+        "kind": "host_authorization",
+        "resource": { "scope": "workspace" }
+      },
+      "operations": {
+        "access": "read",
+        "issue": "read",
+        "issueCreate": "write",
+        "commentCreate": "write",
+        "issueUpdate": "write",
+        "team": "read",
+        "open_issues": "read",
+        "search": "read",
+        "target": "read",
+        "projects": "read",
+        "teams": "read",
+        "project": "read"
       }
     }
   }

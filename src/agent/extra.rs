@@ -140,16 +140,6 @@ tools! {
     "hoot_manage_connection",Manage,Manage,always,"","Admin only. Test or set up one connection, or propose disconnection and pause Hoot. To see the current configuration use hoot_list_connections.",{"provider":"openrouter","operation":"test"};
     "artifact_create_html",Mockup,Html,always,"","Stage a requested diagram (steps or relationships) or mockup (screen layout). Use static boxes and text arrows. Then call artifact_render_png once.",{"html":"<div style='display:flex;gap:8px'><div style='border:1px solid'>Input</div>→<div style='border:1px solid'>Check</div></div>"};
     "artifact_render_png",Render,Empty,always,"","Render the staged artifact_create_html fragment once to a 1200x900 PNG. Hoot posts the image in this thread with Download HTML and Regenerate buttons. No approval or upload step is needed. Explain the visual in one short caption. Never repeat the HTML.",{};
-    // Linear: descriptions, schemas and guidance live in plugins/linear/tools.ts.
-    "linear_list_projects",Projects,Directory,linear,"linear/Projects";
-    "linear_list_teams",Teams,Directory,linear,"linear/Teams";
-    "linear_get_project",GetProject,Project,linear,"linear/GetProject";
-    "linear_list_open_issues",OpenIssues,OpenIssues,linear,"linear/OpenIssues";
-    "linear_search_issue_titles",Search,IssueSearch,linear,"linear/Search";
-    "linear_create_issue",Create,Create,writer,"linear/Create";
-    "linear_add_comment",Comment,Comment,writer,"linear/Comment";
-    "linear_update_status",Status,Status,writer,"linear/Status";
-    "linear_follow_issue",Follow,Issue,linear,"linear/Follow";
     // Sentry names, descriptions, schemas and guidance live in
     // plugins/sentry/tools.ts. These rows keep only the existing host
     // bindings until PAS-3922 moves them. The fixed-channel `sentry_list_issues`

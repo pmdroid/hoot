@@ -30,6 +30,7 @@ pub(super) async fn headers(
 ) -> Result<Headers> {
     let plugin = declaration.plugin.as_str();
     match &declaration.credential {
+        Credential::HostAuthorization { .. } => anyhow::bail!("requires host connection"),
         Credential::ApiKey { headers, .. } => {
             let fields = broker
                 .store
