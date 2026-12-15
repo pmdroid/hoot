@@ -20,7 +20,6 @@ pub fn config() -> Config {
         client_id: "client".into(),
         linear_client: Some(("test-client".into(), "test-secret".into())),
         github_app: None,
-        preference_days: 0,
         mcp_reads: Default::default(),
         mcp_status: None,
         github_client: Some(("test-client".into(), "test-secret".into())),

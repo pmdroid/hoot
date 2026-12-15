@@ -376,119 +376,6 @@ async fn cancellation_resumes_with_decline(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn personal_defaults_require_save_and_follow_only_the_owner(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    let tool =
-        |value: &str| batch(&[("preference_propose", json!({"topic":"email","value":value}))]);
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .extend([tool("Gmail"), smart_reply("Preview")]);
-    let id = p
-        .ask(
-            1,
-            "U2",
-            "When I want to list email this should always be Gmail",
-        )
-        .await?;
-    let prefs = crate::settings::preferences::load;
-    assert!(prefs(&p.app, "U2").await?.is_empty());
-    let card: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
-        .bind(id)
-        .fetch_one(&p.app.db)
-        .await?;
-    assert_eq!(card["label"], "Save");
-    assert!(!card.to_string().contains("Gmail"));
-    p.ask(2, "U1", &format!("confirm {id}")).await?;
-    assert!(prefs(&p.app, "U2").await?.is_empty());
-    p.ask(3, "U2", &format!("confirm {id}")).await?;
-    assert_eq!(prefs(&p.app, "U2").await?, ["email → Gmail"]);
-    assert!(prefs(&p.app, "U1").await?.is_empty());
-    let (nonce, ciphertext): (Vec<u8>, Vec<u8>) =
-        sqlx::query_as("SELECT nonce,ciphertext FROM requester_preferences")
-            .fetch_one(&p.app.db)
-            .await?;
-    assert_eq!(nonce.len(), 24);
-    assert!(!String::from_utf8_lossy(&ciphertext).contains("Gmail"));
-    for (n, user) in [(4, "U2"), (5, "U1")] {
-        let mut e = question(n, user, "List my emails");
-        e.mention = true;
-        e.root = e.ts.clone();
-        p.providers
-            .choices
-            .lock()
-            .unwrap()
-            .push_back(smart_reply("Checking mail."));
-        assert!(queue::admit(&p.app, &e).await?);
-        p.step(Stage::Read).await?;
-        p.step(Stage::Send).await?;
-        let prompts = p.providers.prompts.lock().unwrap();
-        let messages = prompts.last().unwrap()["messages"].as_array().unwrap();
-        let current = messages.iter().rfind(|m| m["role"] == "user").unwrap()["content"]
-            .as_str()
-            .unwrap();
-        assert_eq!(current.contains("Gmail"), user == "U2");
-        assert!(
-            messages[0]
-                .to_string()
-                .contains("Never promise future memory")
-        );
-    }
-    let dashboard = p.post("/api/preferences", json!({})).await?;
-    assert_eq!(dashboard["workspace_count"], 1);
-    assert_eq!(dashboard["preferences"], json!([]));
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .extend([tool("forget"), smart_reply("Preview")]);
-    let forget = p.ask(6, "U2", "Forget my email preference").await?;
-    p.ask(7, "U2", &format!("confirm {forget}")).await?;
-    assert!(prefs(&p.app, "U2").await?.is_empty());
-    let events: Vec<String> = sqlx::query_scalar(
-        "SELECT action FROM audit_log WHERE action LIKE 'preference.%' ORDER BY id",
-    )
-    .fetch_all(&p.app.db)
-    .await?;
-    assert_eq!(events, ["preference.saved", "preference.removed"]);
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn unbacked_promise_becomes_a_private_offer(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .push_back(smart_reply("I'll always default to Gmail."));
-    let id = p
-        .ask(
-            1,
-            "U2",
-            "When I want to list email this should always be Gmail",
-        )
-        .await?;
-    let (card, answer): (Value, String) =
-        sqlx::query_as("SELECT proposal,answer FROM queue_runs WHERE id=$1")
-            .bind(id)
-            .fetch_one(&p.app.db)
-            .await?;
-    assert_eq!(card["label"], "Save");
-    assert!(!answer.contains("Gmail"));
-    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Until you save"));
-    assert!(
-        crate::settings::preferences::load(&p.app, "U2")
-            .await?
-            .is_empty()
-    );
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
 async fn successive_plugin_writes_get_distinct_private_approvals(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
@@ -523,5 +410,54 @@ async fn successive_plugin_writes_get_distinct_private_approvals(db: PgPool) -> 
             .to_string()
             .contains("Both done.")
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn rig_saves_real_notes_only_for_the_requester(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([batch(&[("memory_save", json!({}))]), smart_reply("Draft")]);
+    let id = p
+        .ask(
+            1,
+            "U2",
+            "When I want to list email this should always be Gmail",
+        )
+        .await?;
+    let count =
+        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files").fetch_one(&p.app.db);
+    assert_eq!(count().await?, 0);
+    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Save this note"));
+    p.ask(2, "U1", &format!("confirm {id}")).await?;
+    assert_eq!(count().await?, 0);
+    p.ask(3, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(count().await?, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_operations WHERE consumed")
+            .fetch_one(&p.app.db)
+            .await?,
+        1
+    );
+    for (n, actor) in [(4, "U2"), (5, "U1")] {
+        let mut event = question(n, actor, "List my emails");
+        event.root = event.ts.clone();
+        event.mention = true;
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(smart_reply("Checking mail"));
+        assert!(queue::admit(&p.app, &event).await?);
+        p.step(Stage::Read).await?;
+        p.step(Stage::Send).await?;
+        let prompts = p.providers.prompts.lock().unwrap();
+        let messages = prompts.last().unwrap()["messages"].to_string();
+        assert_eq!(messages.contains("Gmail"), actor == "U2");
+    }
     Ok(())
 }

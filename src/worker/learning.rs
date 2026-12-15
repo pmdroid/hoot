@@ -3,7 +3,8 @@
 mod extract;
 mod facts;
 mod privacy;
-pub(crate) use privacy::safe_preference;
+mod requested;
+pub(crate) use requested::{promise, proposed_note, requested_note, save_requested_note};
 mod thread;
 use super::NoteMaintenance;
 use crate::{

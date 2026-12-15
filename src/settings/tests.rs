@@ -20,7 +20,6 @@ fn config() -> Config {
         client_id: String::new(),
         linear_client: None,
         github_app: None,
-        preference_days: 0,
         mcp_reads: Default::default(),
         mcp_status: None,
         github_client: None,

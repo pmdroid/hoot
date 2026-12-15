@@ -717,8 +717,6 @@ async fn release(app: &App, job: &Job, next: &str) -> Result<()> {
 
 /// Conversation content has a shorter lifetime than delivery deduplication.
 pub async fn cleanup(app: &App) -> Result<()> {
-    sqlx::query("DELETE FROM requester_preferences WHERE team_id=$1 AND generation=$2 AND expires_at<=now()")
-        .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await?;
     sqlx::query("UPDATE queue_runs SET mcp_sealed=NULL WHERE team_id=$1 AND generation=$2 AND mcp_until<=now() AND mcp_sealed IS NOT NULL")
         .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await?;
     // Enqueue each due watch under a row lock, without holding it while polling the provider.

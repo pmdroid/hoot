@@ -1,16 +1,16 @@
 // Screen each complete evidence excerpt. Punctuation is deliberately limited to short prose.
 pub(super) fn eligible(text: &str) -> bool {
-    screened(text).is_some_and(|prose| {
+    screened(text, false).is_some_and(|prose| {
         prose
             .trim_end_matches(['.', '。'])
             .split(['.', '。'])
             .all(statement)
     })
 }
-pub(crate) fn safe_preference(text: &str) -> bool {
-    screened(text).is_some()
+pub(super) fn safe_note(text: &str) -> bool {
+    screened(text, true).is_some()
 }
-fn screened(text: &str) -> Option<String> {
+fn screened(text: &str, requester_only: bool) -> Option<String> {
     if text.len() > 384 {
         return None;
     }
@@ -42,7 +42,7 @@ fn screened(text: &str) -> Option<String> {
     let compact: String = prose.chars().filter(|c| c.is_alphanumeric()).collect();
     if MARKERS
         .split_whitespace()
-        .any(|marker| compact.contains(marker))
+        .any(|marker| !(requester_only && marker == "email") && compact.contains(marker))
     {
         return None;
     }

@@ -376,12 +376,8 @@ pub(crate) fn append_result(body: &mut Value, text: &str, job: &Job) {
 }
 
 fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
-    if proposal["label"] == "Close" {
-        return;
-    }
     let label = match &proposal["action"] {
-        _ if proposal["label"] == "Save" => "Save",
-        _ if proposal["label"] == "Forget" => "Forget",
+        a if a.get("SaveNote").is_some() => "Save",
         a if a.get("Create").is_some() => "Create issue",
         a if a.get("Comment").is_some() => "Post comment",
         a if a.get("Status").is_some() => "Update status",

@@ -185,8 +185,8 @@ Exceptions apply only to existing plugin write grants. Channel access changes an
 
 Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The follow-up stays private. If the checkpoint exceeds 2 MiB, the model changes, or the remaining budget runs out, the action receipt can still appear without a model follow-up.
 
-## Personal preferences
+## Saving a note
 
-Ask “When I ask for email, always use Gmail” and select **Save** on the private preview. Only your future requests use that default across the workspace. A specific request takes priority and every channel's grants still apply. Hoot can use an available Gmail tool through MCP. Saving a preference does not connect an account.
+Ask Hoot to remember a short note, for example “Remember that I use Gmail for email”. Hoot previews the note privately. Choose **Save** within ten minutes. Hoot confirms only after the encrypted Markdown file and operation receipt have been committed. If the model misses a clear request to remember something, Hoot can still offer the preview.
 
-Supported defaults cover email, calendar, issue tracker, answer length and language. Only a predefined choice is stored for each topic. Hoot cannot save arbitrary instructions, credentials, destinations or auto-approval rules. To inspect or remove a choice, ask “What do you remember about me?” or “Forget my email preference”, or open **Memory → Preferences**. Admins see their own choices and an aggregate count. Removing a default does not delete messages already posted in Slack.
+The note appears in **Memory**. Only the requester can recall it in other threads in that channel, subject to the original access checks and the 30-day Notes lifetime. A note can help Hoot choose an available tool. It cannot authorize an action, connect an account or override a newer request. Other members still share automatically learned engineering notes.

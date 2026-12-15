@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 
 #[derive(Default)]
 pub(crate) struct Initial {
-    preferences: Vec<String>,
     history: Vec<Turn>,
     thread: Option<Thread>,
     checkpoint: Option<String>,
@@ -23,7 +22,6 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
     if job.watch_parent.is_some() || job.ts.starts_with("button:") {
         return Ok(Arc::new(context));
     }
-    context.preferences = crate::settings::preferences::load(app, &job.actor).await?;
     let page = queue::history::read(app, job, None, 50, Some(summary::FORMAT)).await?;
     context.project = page.project;
     let mut root = page.root;
@@ -87,8 +85,7 @@ impl Initial {
     // Attach only after tool schemas and independently scoped Notes are on
     // the wire. The original user message may include explicit lookup data.
     pub(crate) fn attach(&self, job: &Job, body: &mut Value, cap: usize, smart: bool) {
-        if self.preferences.is_empty()
-            && self.project.is_none()
+        if self.project.is_none()
             && self.thread.is_none()
             && self.history.is_empty()
             && self.checkpoint.is_none()
@@ -114,9 +111,6 @@ impl Initial {
         let room = cap.saturating_sub(fixed);
         let render = |first: usize, checkpoint: Option<&String>| {
             let mut input = base.clone();
-            if !smart && !self.preferences.is_empty() {
-                input["requester_preferences"] = json!(self.preferences);
-            }
             if !smart && let Some(project) = &self.project {
                 input["untrusted_project"] = project.clone();
             }

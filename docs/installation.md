@@ -40,7 +40,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     queue_threads, queue_inbox, queue_runs, thread_turns, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, plugin_oauth_state, plugin_oauth_clients, plugin_grants, plugin_write_receipts,
-    note_scopes, note_files, note_operations, channel_action_policy, channel_action_runs, requester_preferences TO hoot_app;
+    note_scopes, note_files, note_operations, channel_action_policy, channel_action_runs TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT SELECT,INSERT,UPDATE,DELETE ON plugin_workers TO hoot_app;
 GRANT SELECT,INSERT ON plugin_provenance,plugin_notices TO hoot_app;
@@ -635,12 +635,12 @@ Hoot stores the invocation and opaque state encrypted in the existing queue. It 
 
 To roll back, drain all workers first. The rollback for 0038 cancels pending authorizations and drops their encrypted payloads.
 
-## Channel approvals and personal preferences
+## Channel approvals and Notes
 
-Stop older workers and apply migrations 0039 and 0040 before starting the new binary. For an existing installation, run the following as the migration owner.
+Stop older workers and apply migration 0039 before starting the new binary. For an existing installation, run the following as the migration owner.
 
 ```sql
-GRANT SELECT, INSERT, UPDATE, DELETE ON channel_action_policy, channel_action_runs, requester_preferences TO hoot_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON channel_action_policy, channel_action_runs TO hoot_app;
 ```
 
-Set `HOOT_PREFERENCE_DAYS` uniformly on all replicas. The default 0 keeps preferences until removed. Positive values up to 36500 set a lifetime in days for new saves. Active preferences are encrypted with the workspace key and scoped to a Slack installation and requester. Keep the key and key ID with the database backup. Expired preferences are excluded from future requests. Rollback removes preferences, exceptions and resume data. Drain pending actions before running the rollback scripts in reverse order.
+Explicitly saved notes use the existing encrypted Notes tables and grants. They follow the 30-day Notes lifetime. Drain pending actions before rolling back migration 0039.

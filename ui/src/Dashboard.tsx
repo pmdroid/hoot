@@ -1,4 +1,3 @@
-import { Preferences } from "./Preferences";
 import { Projects, projectDescription } from "./Projects";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Memory, description } from "./Memory";
@@ -197,10 +196,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
         <div className="content stack">
           <Notice message={message} error={error} good />
           {page === "memory" ? (
-            <>
-              <Preferences request={request} />
-              <Memory request={request} />
-            </>
+            <Memory request={request} />
           ) : page === "projects" ? (
             <Projects request={request} />
           ) : (

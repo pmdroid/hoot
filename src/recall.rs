@@ -8,7 +8,10 @@ use std::{cmp::Reverse, collections::BTreeSet, time::Duration};
 fn words(text: &str) -> BTreeSet<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.len() >= 3)
-        .map(str::to_lowercase)
+        .map(|w| match w.to_lowercase().as_str() {
+            "emails" | "mail" => "email".into(),
+            _ => w.to_lowercase(),
+        })
         .collect()
 }
 

@@ -207,6 +207,15 @@ impl Audience<'_> {
         let now = clock(&mut tx).await?;
         let query = query.to_lowercase();
         files.retain_mut(|f| {
+            if f.path.starts_with("personal/")
+                && !f
+                    .current
+                    .sources
+                    .iter()
+                    .all(|s| s.actor.as_deref() == Some(self.actor))
+            {
+                return false;
+            }
             let visible =
                 |v: &Version| v.expires_at > now && self.permits(app, &w, &v.sources, now);
             if !visible(&f.current) {

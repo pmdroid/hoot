@@ -15,7 +15,7 @@ use crate::{
 };
 
 mod learning;
-pub(crate) use learning::safe_preference;
+pub(crate) use learning::{proposed_note, requested_note, save_requested_note};
 mod summary;
 #[cfg(test)]
 pub(crate) use learning::learn_one;
@@ -429,15 +429,18 @@ async fn investigate_with_context(
             ) else {
                 return Ok(explain(job, Gap::Incomplete, None));
             };
-            if job.watch_parent.is_none()
-                && let Some(pref) = crate::settings::preferences::fallback(&job.text)
-            {
-                return crate::settings::preferences::stage(app, job, &pref)
-                    .await
-                    .map(Read::notice);
+            if job.watch_parent.is_none() && requested_note(&job.text).is_some() {
+                return crate::actions::stage(
+                    app,
+                    job,
+                    crate::tools::Action::SaveNote(crate::tools::Empty {}),
+                    serde_json::json!({}),
+                )
+                .await
+                .map(Read::notice);
             }
-            if crate::settings::preferences::promise(&text) {
-                text="I didn’t save a preference. This applies only to this thread. Ask me to save a supported default and confirm it privately.".into();
+            if learning::promise(&text) {
+                text = "I didn’t save anything. This applies only to this thread.".into();
             }
             if notes.setup {
                 text.push_str(&format!(
@@ -562,9 +565,7 @@ async fn read_with_limits(
         && !crate::actions::stop_reading(&job.text)
         && let Some(workspace) =
             Some(queue::live_workspace(app, job).await?).filter(|w| w.reply_mode == "smart")
-        && !(follow_up(job)
-            && initial.active()
-            && crate::settings::preferences::requested(&job.text))
+        && !(follow_up(job) && initial.active() && requested_note(&job.text).is_some())
         && !after_action(app, job).await?
     {
         let started = std::time::Instant::now();
@@ -895,8 +896,6 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
             if let Some(visual) = crate::visuals::stored(app, job).await? {
                 return crate::visuals::deliver(app, job, visual, started).await;
             }
-            let private = crate::settings::preferences::preview(app, job)?;
-            let answer = private.as_deref().unwrap_or(answer);
             let delivery = queue::dispatch(app, job, app.slack.post(job, answer)).await?;
             settle(app, job, delivery, started).await
         }

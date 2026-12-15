@@ -992,11 +992,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
     }
     let tools = prompts[0]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 14);
-    assert!(
-        tools
-            .iter()
-            .any(|t| t["function"]["name"] == "preference_propose")
-    );
+    assert!(tools.iter().any(|t| t["function"]["name"] == "memory_save"));
     assert_eq!(
         tools
             .iter()
