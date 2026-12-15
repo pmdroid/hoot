@@ -183,6 +183,16 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
   const revision = entry.revision;
   const outdated = connection && connection.setup_revision !== revision;
 
+  // Editing a field retires its error, and the summary once none remain.
+  function forget(id: string) {
+    setErrors((current) => {
+      if (!(id in current)) return current;
+      const { [id]: _, ...rest } = current;
+      if (!Object.keys(rest).length) setNotice({});
+      return rest;
+    });
+  }
+
   function fail(error: unknown) {
     if (signal.aborted) return;
     if (error instanceof ApiError && error.field) setErrors({ [error.field]: error.message });
@@ -208,7 +218,7 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
       for (const id of cleared) delete next[id];
       return next;
     });
-    setErrors(({ [field]: _, ...rest }) => rest);
+    forget(field);
   }
 
   function credential(name: string, value: string | File | undefined) {
@@ -219,7 +229,7 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
       else credentials[name] = value;
       return { ...current, credentials };
     });
-    setErrors(({ [name]: _, ...rest }) => rest);
+    forget(name);
   }
 
   function secret(name: string, value: string | File | undefined) {
@@ -229,7 +239,7 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
       else secrets[name] = value;
       return { ...current, secrets, cleared: current.cleared.filter((c) => c !== name) };
     });
-    setErrors(({ [name]: _, ...rest }) => rest);
+    forget(name);
   }
 
   function showErrors(found: Record<string, string>) {
