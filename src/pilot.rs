@@ -2654,3 +2654,76 @@ async fn legacy_status_checks_moves_and_never_retries_uncertain_writes(db: PgPoo
     assert_eq!(calls.load(Ordering::SeqCst), 5);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn smart_reasoning_route_keeps_room_for_a_decision(db: PgPool) -> Result<()> {
+    let (log, _guard) = crate::telemetry::capture::Capture::start();
+    let p = Pilot::fresh(db).await?;
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    p.providers.choices.lock().unwrap().extend([
+        json!({"finish_reason":"length","message":{"role":"assistant","content":"ANSWER"}}),
+        smart_reply("**Answer.**"),
+        smart_reply("I'll check the repository."),
+    ]);
+    for (i, message) in [
+        "hey can you check my open paws pr in the monorepo",
+        "please use the tools to check my open paws pr in the monorepo",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut e = question(i as u32 + 1, "U2", message);
+        e.root = e.ts.clone();
+        e.mention = false;
+        assert!(queue::admit(&p.app, &e).await?);
+        p.step(Stage::Read).await?;
+        let request = p.providers.prompts.lock().unwrap()[i].clone();
+        assert_eq!(request["max_tokens"], 1024);
+        assert!(request.get("tools").is_none());
+        assert!(request.get("reasoning").is_none());
+        assert_eq!(request["provider"]["require_parameters"], true);
+        let data: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())?;
+        assert_eq!(data["current"], *message);
+        assert!(
+            data["connected_plugins"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("sentry"))
+        );
+        assert!(
+            !data["connected_plugins"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("github"))
+        );
+        if i == 0 {
+            assert!(
+                log.named("run.smart")
+                    .iter()
+                    .any(|e| e.get("cause").is_some_and(|v| v == "truncated_reply"))
+            );
+            assert!(queue::claim(&p.app).await?.is_none());
+            assert!(p.slack.acknowledgements.lock().unwrap().is_empty());
+        }
+    }
+    p.step(Stage::Send).await?;
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn smart_probe_warning_keeps_mentions_available(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    p.providers.deny_chat.store(true, Ordering::Relaxed);
+    let proof = p.post("/api/settings/test", json!({
+        "model":"google/flash", "provider":"openrouter", "revision":workspace(&p.app).await?.revision
+    })).await?;
+    assert_eq!(proof["smart"], false);
+    assert!(proof["test_id"].is_string());
+    Ok(())
+}

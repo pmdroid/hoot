@@ -498,7 +498,7 @@ impl Selection {
                     })?;
                 true
             }
-            Self::Model { id, tools } => verify_model(app, key, id).await? == *tools,
+            Self::Model { id, tools } => verify_model(app, key, id).await?.tools == *tools,
             Self::Source(source) => verify_source(app, key, source).await? == source.project_id,
         };
         if !matches {
@@ -508,7 +508,7 @@ impl Selection {
     }
 }
 
-async fn verify_model(app: &App, key: &str, model_id: &str) -> Result<bool, ApiError> {
+async fn verify_model(app: &App, key: &str, model_id: &str) -> Result<crate::Model, ApiError> {
     let model = app
         .providers
         .models(key)
@@ -524,7 +524,7 @@ async fn verify_model(app: &App, key: &str, model_id: &str) -> Result<bool, ApiE
             "OpenRouter chat or tool test failed. Check the key, route and account limits.",
         )
     })?;
-    Ok(model.tools)
+    Ok(model)
 }
 
 // Compatibility bridge for the old Apps form until generated setup is active.
@@ -645,6 +645,7 @@ async fn test_connection(app: &App, session: auth::Session, req: TestRequest) ->
         return Err(ApiError::bad("Log in with GitHub in Apps."));
     }
     let key = key_for(&app, req.provider, req.key).await?;
+    let mut smart = None;
     let selection = match req.provider {
         Provider::Github => unreachable!(),
         Provider::Shared | Provider::Regional => {
@@ -663,8 +664,20 @@ async fn test_connection(app: &App, session: auth::Session, req: TestRequest) ->
         }
         Provider::OpenRouter => {
             let id = field(req.model)?;
-            let tools = verify_model(&app, &key, &id).await?;
-            Selection::Model { id, tools }
+            let model = verify_model(&app, &key, &id).await?;
+            // Smart is optional. A failed probe must not block mentions-only installations.
+            smart = Some(matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(12),
+                    app.providers.test_smart(&key, &model)
+                )
+                .await,
+                Ok(Ok(()))
+            ));
+            Selection::Model {
+                id,
+                tools: model.tools,
+            }
         }
         Provider::Sentry => {
             let args = json!({"target":req.target,"org":req.org,"project":req.project,"environment":req.environment});
@@ -683,6 +696,7 @@ async fn test_connection(app: &App, session: auth::Session, req: TestRequest) ->
     let mut reply = json!({"test_id":id, "expires_in":TEST_TTL.as_secs()});
     if let Selection::Model { tools, .. } = &selection {
         reply["tools"] = json!(tools);
+        reply["smart"] = json!(smart);
     }
     if let Selection::Source(source) = &selection {
         reply["source"] =

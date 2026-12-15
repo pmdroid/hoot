@@ -71,6 +71,10 @@ impl Providers for Client {
         self.catalog(key).await
     }
 
+    async fn test_smart(&self, key: &str, model: &Model) -> Result<()> {
+        self.probe_smart(key, model).await
+    }
+
     async fn test_model(&self, key: &str, model: &Model) -> Result<()> {
         self.probe(key, model).await
     }
