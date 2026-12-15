@@ -12,6 +12,7 @@ use std::{
 
 pub(crate) mod dashboard;
 pub(crate) mod npm;
+mod release;
 mod snapshot;
 pub use snapshot::listen;
 pub(crate) use snapshot::{Cache, Portable, load};

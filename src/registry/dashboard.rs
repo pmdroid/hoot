@@ -60,6 +60,11 @@ enum Source {
         name: String,
         version: String,
     },
+    Release {
+        source: String,
+        name: String,
+        version: String,
+    },
     Rollback {
         plugin: String,
         digest: String,
@@ -120,6 +125,16 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
                 .map_err(|_| invalid())?;
             (format!("npm:{name}"), data, None, evidence)
         }
+        Source::Release {
+            source,
+            name,
+            version,
+        } => {
+            let (data, evidence) = release::fetch(&app, &source, &name, &version)
+                .await
+                .map_err(|_| invalid())?;
+            (format!("{source}:{name}"), data, None, evidence)
+        }
         Source::Rollback {
             plugin,
             digest,
@@ -127,37 +142,12 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
         } => {
             let v=sqlx::query_as::<_,Version>("SELECT * FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2 AND digest=$3 AND reviewed AND source='archive'")
             .bind(team).bind(plugin).bind(digest).fetch_optional(&app.db).await?.ok_or_else(stale)?;
-            (v.publisher, v.payload, Some(revision), Value::Null)
+            let evidence=sqlx::query_scalar("SELECT evidence FROM plugin_provenance WHERE team_id=$1 AND plugin_id=$2 AND digest=$3").bind(team).bind(&v.plugin_id).bind(&v.digest).fetch_optional(&app.db).await?.unwrap_or(Value::Null);
+            (v.publisher, v.payload, Some(revision), evidence)
         }
     };
-    archive::decode(&payload).map_err(|_| invalid())?;
-    let data: Value = serde_json::from_slice(&payload).map_err(|_| invalid())?;
-    let m = &data["manifest.json"];
-    let id = m["id"].as_str().ok_or_else(invalid)?;
-    let auth = &m["setup"]["plugins"][0]["auth"];
-    let method = if m["access"]["plugins"][0]["credential"]["kind"] == "oauth2" {
-        "oauth2"
-    } else {
-        "apiKey"
-    };
-    if reserved(id)
-        || auth[0]["id"] != id
-        || auth[0]["kind"] != method
-        || auth.as_array().is_none_or(|a| a.len() != 1)
-    {
-        return Err(invalid());
-    }
-    let v = Version {
-        plugin_id: id.into(),
-        digest: hash(&payload),
-        payload,
-        publisher: source,
-        source: "archive".into(),
-        reviewed: true,
-        release: m["version"].as_str().unwrap().into(),
-        approval: approval(m).map_err(|_| invalid())?,
-    };
-    snapshot::check(&v, &data).map_err(|_| invalid())?;
+    let v = candidate(source, payload).map_err(|_| invalid())?;
+    let id = &v.plugin_id;
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &session).await?;
     let rev: i64 = sqlx::query_scalar(
@@ -232,7 +222,7 @@ fn describe(payload: &[u8]) -> Result<Value, ApiError> {
     let data: Value = serde_json::from_slice(payload).map_err(|_| stale())?;
     let m = &data["manifest.json"];
     Ok(
-        json!({"version":m["version"],"access":m["access"]["plugins"][0],"tools":m["tools"]["providers"][0]["tools"],"skills":m["skills"]["skills"],"auth":m["setup"]["plugins"][0]["auth"]}),
+        json!({"version":m["version"],"access":m["access"]["plugins"][0],"tools":m["tools"]["providers"][0]["tools"],"skills":m["skills"]["skills"],"bodies":m["skills"]["bodies"],"sections":m["setup"]["plugins"][0]["sections"],"auth":m["setup"]["plugins"][0]["auth"]}),
     )
 }
 
@@ -298,6 +288,10 @@ async fn commit(
             if !approve_capabilities || digest != a.digest {
                 return Err(stale());
             }
+            if !a.known && !a.evidence.is_null() {
+                sqlx::query("INSERT INTO plugin_provenance(team_id,plugin_id,digest,evidence) VALUES($1,$2,$3,$4)")
+                  .bind(&app.config.team_id).bind(&a.plugin_id).bind(&digest).bind(&a.evidence).execute(&mut *tx).await?;
+            }
             req.action = a.action().into();
             req.plugin = a.plugin_id;
             req.expected = a.expected;
@@ -339,4 +333,36 @@ async fn commit(
         .await?;
     let revision = change(team, tx, req, upload).await.map_err(|_| stale())?;
     Ok(Json(json!({"revision":revision})))
+}
+
+pub(super) fn candidate(source: String, payload: Vec<u8>) -> Result<Version> {
+    archive::decode(&payload)?;
+    let data: Value = serde_json::from_slice(&payload)?;
+    let m = &data["manifest.json"];
+    let id = m["id"].as_str().context("id")?;
+    let auth = &m["setup"]["plugins"][0]["auth"];
+    let method = if m["access"]["plugins"][0]["credential"]["kind"] == "oauth2" {
+        "oauth2"
+    } else {
+        "apiKey"
+    };
+    if reserved(id)
+        || auth[0]["id"] != id
+        || auth[0]["kind"] != method
+        || auth.as_array().is_none_or(|a| a.len() != 1)
+    {
+        anyhow::bail!("unsupported setup");
+    }
+    let v = Version {
+        plugin_id: id.into(),
+        digest: hash(&payload),
+        payload,
+        publisher: source,
+        source: "archive".into(),
+        reviewed: true,
+        release: m["version"].as_str().unwrap().into(),
+        approval: approval(m)?,
+    };
+    snapshot::check(&v, &data)?;
+    Ok(v)
 }
