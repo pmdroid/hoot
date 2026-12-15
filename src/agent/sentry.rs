@@ -1,12 +1,12 @@
 use super::*;
-pub(super) const SENTRY_TOOL: &str = "sentry_issues";
+pub(super) const SENTRY_TOOL: &str = "sentry_list_issues";
 
 #[derive(Deserialize, rig::schemars::JsonSchema)]
 #[schemars(crate = "rig::schemars")]
 #[serde(deny_unknown_fields)]
 pub(super) struct Lookup {
     #[schemars(range(min = 1, max = 60))]
-    minutes: u32,
+    pub(super) minutes: u32,
 }
 
 pub(super) struct SentryIssues<F> {
@@ -53,7 +53,7 @@ where
     type Error = Failure;
 
     fn description(&self) -> String {
-        "Read up to five Sentry issue summaries from this channel's approved project and environment, over the last 1 to 60 minutes.".into()
+        r#"List up to five issues for this channel’s approved project and environment. For individual events use sentry_search_events. Example {"minutes":30}"#.into()
     }
 
     fn parameters(&self) -> Value {

@@ -3,22 +3,42 @@ use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{os::unix::fs::DirBuilderExt, process::Stdio, time::Duration};
 
-pub fn valid(html: &str) -> bool {
-    if html.trim().is_empty() || html.len() > 2400 || html.contains('\0') {
-        return false;
+/// Only fixed codes leave the validator. Rebuild tags so tolerated syntax
+/// (including ignored classes) never reaches the browser verbatim.
+pub(crate) fn normalize(mut html: &str) -> Result<String, &'static str> {
+    if html.len() > 2400 {
+        return Err("too_large");
     }
+    if html.contains('\0') {
+        return Err("invalid_text");
+    }
+    let mut out = String::with_capacity(html.len());
     let mut stack = Vec::new();
-    for part in html.split('<').skip(1) {
-        let Some((tag, _)) = part.split_once('>') else {
-            return false;
-        };
-        if let Some(end) = tag.strip_prefix('/') {
-            if stack.pop() != Some(end) {
-                return false;
-            }
+    let mut has_tag = false;
+    while let Some((text, rest)) = html.split_once('<') {
+        out.push_str(text);
+        if !rest.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')) {
+            out.push_str("&lt;");
+            html = rest;
             continue;
         }
-        let (name, style) = tag.split_once(' ').unwrap_or((tag, ""));
+        let (tag, tail) = rest.split_once('>').ok_or("unbalanced_tags")?;
+        html = tail;
+        let tag = tag.trim_end();
+        if let Some(end) = tag.strip_prefix('/') {
+            if stack.pop() != Some(end) {
+                return Err("unbalanced_tags");
+            }
+            out.push_str("</");
+            out.push_str(end);
+            out.push('>');
+            continue;
+        }
+        let tag = match tag.strip_suffix('/') {
+            Some(t) if t.trim_end() == "br" => "br",
+            _ => tag,
+        };
+        let (name, mut attrs) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
         if !matches!(
             name,
             "div"
@@ -29,35 +49,85 @@ pub fn valid(html: &str) -> bool {
                 | "h1"
                 | "h2"
                 | "h3"
+                | "h4"
                 | "button"
                 | "strong"
                 | "ul"
+                | "ol"
                 | "li"
-        ) || stack.len() >= 20
-        {
-            return false;
+                | "br"
+                | "em"
+                | "pre"
+                | "code"
+        ) {
+            return Err("disallowed_tag");
         }
-        if !style.is_empty() {
-            let Some(css) = style
-                .strip_prefix("style=\"")
-                .and_then(|s| s.strip_suffix('"'))
-            else {
-                return false;
-            };
-            if !css
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b" .-:#%,;()".contains(&c))
-                || css.to_ascii_lowercase().contains("url")
-            {
-                return false;
+        if stack.len() >= 20 {
+            return Err("too_deep");
+        }
+        has_tag = true;
+        if name != "br" {
+            stack.push(name);
+        }
+        out.push('<');
+        out.push_str(name);
+        let mut styled = false;
+        while !attrs.trim_start().is_empty() {
+            let (key, value) = attrs
+                .trim_start()
+                .split_once('=')
+                .ok_or("disallowed_attribute")?;
+            let value = value.trim_start();
+            let quote = value
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '"' | '\''))
+                .ok_or("disallowed_attribute")?;
+            let (value, next) = value[1..].split_once(quote).ok_or("disallowed_attribute")?;
+            if !next.is_empty() && !next.starts_with(char::is_whitespace) {
+                return Err("disallowed_attribute");
             }
+            attrs = next;
+            match key.trim_end() {
+                "class" => continue,
+                "style" if !styled => styled = true,
+                _ => return Err("disallowed_attribute"),
+            }
+            let lower = value.to_ascii_lowercase();
+            if !value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b" .-:#%,;()/".contains(&c))
+                || [
+                    "url",
+                    "//",
+                    "http:",
+                    "https:",
+                    "data:",
+                    "javascript:",
+                    "file:",
+                ]
+                .iter()
+                .any(|s| lower.contains(s))
+            {
+                return Err("disallowed_css");
+            }
+            out.push_str(" style=\"");
+            out.push_str(value);
+            out.push('"');
         }
-        stack.push(name)
+        out.push('>');
     }
-    stack.is_empty() && html.contains('<')
+    out.push_str(html);
+    if !has_tag || !stack.is_empty() {
+        return Err("unbalanced_tags");
+    }
+    if out.len() > 2400 {
+        return Err("too_large");
+    }
+    Ok(out)
 }
 pub fn document(html: &str) -> Result<String> {
-    ensure!(valid(html), "invalid fragment");
+    let html = normalize(html).map_err(|_| anyhow::anyhow!("invalid fragment"))?;
     Ok(format!(
         r#"<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>body{{margin:0;font:16px system-ui;color:#211938}}*{{box-sizing:border-box}}</style>{html}"#
     ))
@@ -163,9 +233,7 @@ mod tests {
     use super::*;
     #[test]
     fn static_only() {
-        assert!(valid(
-            "<div style=\"padding: 12px;color:#fff\"><h1>Hoot</h1></div>"
-        ));
+        assert!(normalize(r#"<div style="padding: 12px;color:#fff"><h1>Hoot</h1></div>"#).is_ok());
         for bad in [
             "<script>bad</script>",
             "<div onclick=\"x\"></div>",
@@ -174,14 +242,77 @@ mod tests {
             "<div><img></div>",
             "<p>open",
         ] {
-            assert!(!valid(bad));
+            assert!(normalize(bad).is_err());
         }
     }
+    #[test]
+    fn normalizes_common_diagram_fragments() {
+        for (raw, expected) in [
+            ("<br><br/><br />", "<br><br><br>"),
+            (
+                "<h4>Flow</h4><ol><li><em>Next</em></li></ol>",
+                "<h4>Flow</h4><ol><li><em>Next</em></li></ol>",
+            ),
+            (
+                "<pre><code>a < b <- c</code></pre>",
+                "<pre><code>a &lt; b &lt;- c</code></pre>",
+            ),
+            (
+                "<div   class='ignored'  style = 'font:14px/1.4 sans-serif' >Box</div >",
+                r#"<div style="font:14px/1.4 sans-serif">Box</div>"#,
+            ),
+        ] {
+            assert_eq!(normalize(raw).unwrap(), expected);
+            assert!(document(raw).unwrap().ends_with(expected));
+            assert_eq!(normalize(expected).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_or_oversized_fragments_with_fixed_codes() {
+        for (raw, reason) in [
+            ("<svg></svg>", "disallowed_tag"),
+            ("<table></table>", "disallowed_tag"),
+            ("<!-- hidden -->", "disallowed_tag"),
+            (
+                "<div class='box' onload='bad'></div>",
+                "disallowed_attribute",
+            ),
+            (
+                "<div style='color:red' onclick='run()'></div>",
+                "disallowed_attribute",
+            ),
+            ("<br id='x'>", "disallowed_attribute"),
+            (
+                "<div style='background:uRl(//example.org)'></div>",
+                "disallowed_css",
+            ),
+            (
+                "<div style='background:https://example.org'></div>",
+                "disallowed_css",
+            ),
+            ("<div style='color:red!important'></div>", "disallowed_css"),
+            ("<p><em></p></em>", "unbalanced_tags"),
+            ("<div>\0</div>", "invalid_text"),
+        ] {
+            assert_eq!(normalize(raw).unwrap_err(), reason, "{raw}");
+            assert!(document(raw).is_err());
+        }
+        let nested = |n| format!("{}{}", "<p>".repeat(n), "</p>".repeat(n));
+        assert!(normalize(&nested(20)).is_ok());
+        assert_eq!(normalize(&nested(21)).unwrap_err(), "too_deep");
+        let full = format!("<p>{}</p>", "x".repeat(2393));
+        assert!(normalize(&full).is_ok());
+        assert_eq!(normalize(&format!("{full}→")).unwrap_err(), "too_large");
+        assert_eq!(normalize(&full.replace('x', "<")).unwrap_err(), "too_large");
+    }
+
     #[tokio::test]
     async fn screenshot() {
         if std::env::var_os("HOOT_TEST_RENDER").is_none() {
             return;
         }
-        assert!(render("<h1>Hello</h1>").await.unwrap().len() > 1000)
+        let html = "<div class='flow' style='display:flex;gap:8px'><div>Input</div>→<div>Check<br/>Done</div></div>";
+        assert!(render(html).await.unwrap().len() > 1000)
     }
 }

@@ -5,12 +5,12 @@ use super::*;
 pub(super) struct MonitorArgs {}
 pub(super) struct Datadog(pub(super) Read);
 impl Tool for Datadog {
-    const NAME: &'static str = "datadog_monitors";
+    const NAME: &'static str = "datadog_list_alerting_monitors";
     type Args = MonitorArgs;
     type Error = Failure;
     type Output = ToolOutput;
     fn description(&self) -> String {
-        "Check for currently alerting Datadog monitors across the connected site.".into()
+        r#"Check currently alerting monitors across the site. Use datadog_list_monitors to browse by name. Example {}"#.into()
     }
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{},"additionalProperties":false})

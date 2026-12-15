@@ -16,7 +16,7 @@ fn valid_id(s: &str) -> bool {
     s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s)
 }
 
-fn valid_segment(segment: &str) -> bool {
+pub(crate) fn valid_segment(segment: &str) -> bool {
     (1..=64).contains(&segment.len())
         && !matches!(segment, "." | "..")
         && segment
@@ -336,7 +336,7 @@ fn symbol(s: &str) -> &str {
     }
 }
 
-fn project_parts(name: &str) -> Result<(&str, &str)> {
+pub(crate) fn project_parts(name: &str) -> Result<(&str, &str)> {
     let (org, project) = name.split_once('/').context("expected org/project")?;
     directory(Some(org), Some(project))?;
     Ok((org, project))

@@ -84,7 +84,10 @@ pub(crate) async fn local(
         }
         Mockup(h) => {
             let mut n = notes.lock().unwrap();
-            n.html = Some(h.html.clone());
+            n.html = Some(
+                artifacts::normalize(&h.html)
+                    .map_err(|_| Failure::Arguments("diagram or mockup"))?,
+            );
             n.rendered = false;
             json!({"generated":true})
         }

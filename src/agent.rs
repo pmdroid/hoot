@@ -8,13 +8,13 @@ pub(crate) struct Notes {
     pub links: Vec<String>,
     pub clarification: Option<String>,
     pub draft: Option<(crate::tools::Action, Value)>,
-    pub unavailable: Vec<&'static str>,
     pub evidence: Vec<Evidence>,
     pub html: Option<String>,
     pub rendered: bool,
 }
 type Shared = Arc<Mutex<Notes>>;
 pub const MAX_CALLS: usize = 6;
+pub(crate) const MAX_CORRECTIONS: usize = 2;
 
 mod datadog;
 mod linear;
@@ -23,7 +23,7 @@ use sentry::{Lookup, SENTRY_TOOL, SentryIssues};
 use std::sync::{Arc, OnceLock};
 
 use rig::{
-    agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent},
+    agent::{AgentHook, DispatchAction, DispatchEvent, HookContext, OutcomeAction, OutcomeEvent},
     completion::ToolAnnotations,
     message::Message,
     tool::{Tool, ToolContext, ToolOutput},
@@ -56,6 +56,7 @@ pub(crate) enum Failure {
     App(&'static str),
     Temporary(crate::providers::retry::Temporary),
     Model,
+    Arguments(&'static str),
 }
 
 impl Failure {
@@ -76,23 +77,42 @@ impl std::error::Error for Failure {}
 
 // Check the original JSON string before normalization can collapse duplicate
 // fields or coerce floats. Rig still owns the typed dispatch to Tool::call.
-pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
+pub(crate) fn validate_arguments(name: &str, raw: &str) -> Result<(), &'static str> {
     // Serde also accepts positional arrays for structs, but tools require objects.
-    raw.trim_start().starts_with('{')
-        && if name == SENTRY_TOOL {
-            serde_json::from_str::<Lookup>(raw).is_ok()
-        } else {
-            apps::valid(name, raw) || extra::valid(name, raw)
-        }
+    if !raw.trim_start().starts_with('{') {
+        return Err("expected_object");
+    }
+    if name == SENTRY_TOOL {
+        let args = serde_json::from_str::<Lookup>(raw).map_err(|_| "invalid_fields")?;
+        return (1..=60)
+            .contains(&args.minutes)
+            .then_some(())
+            .ok_or("invalid_minutes");
+    }
+    apps::validate(name, raw)
 }
 
-// Rig normally lets the model recover from tool errors. A failed or denied
-// read must end this investigation without sending the error back for repair.
-struct StopOnToolFailure;
+// Every real argument type denies unknown fields. Only Hoot's preflight
+// can produce this marker. Rig pairs the skipped result with the call ID.
+struct ToolGuard;
 
-impl AgentHook for StopOnToolFailure {
+impl AgentHook for ToolGuard {
+    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+        if let Some(args) = event.tool_args()
+            && let Ok(value) = serde_json::from_str::<Value>(args)
+            && let Some(feedback) = value.get("_hoot_skip")
+        {
+            return DispatchAction::skip(feedback.to_string());
+        }
+        DispatchAction::proceed()
+    }
+
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if event.tool_name().is_some() && !event.tool_result().is_some_and(|r| r.is_success()) {
+        if event.tool_name().is_some()
+            && !event
+                .tool_result()
+                .is_some_and(|r| r.is_success() || r.is_skipped())
+        {
             return OutcomeAction::stop("Tool unavailable");
         }
         OutcomeAction::proceed()
@@ -156,11 +176,11 @@ where
         .build()
         .prompt(question)
         .history(history)
-        .add_hook(StopOnToolFailure)
+        .add_hook(ToolGuard)
         .max_turns(if tools { MAX_CALLS + 1 } else { 1 })
         .tool_concurrency(1)
-        .max_invalid_tool_call_retries(0)
-        .max_consecutive_malformed_tool_calls(0)
+        .max_invalid_tool_call_retries(MAX_CORRECTIONS)
+        .max_consecutive_malformed_tool_calls(MAX_CORRECTIONS)
         .record_content_telemetry(false)
         .await;
     if let Some(failure) = failure.get() {

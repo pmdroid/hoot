@@ -304,9 +304,6 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
                     write!(text, "\n{link}")?;
                 }
             }
-            for provider in notes.unavailable {
-                write!(text, "\n{provider} unavailable.")?;
-            }
             Ok(text)
         }
         Err(Failure::Missing(provider)) => Ok(format!(
@@ -318,6 +315,9 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
         Err(Failure::Temporary(_)) => {
             Ok("The model is temporarily unavailable. Please try again in a moment.".into())
         }
+        Err(Failure::Arguments(task)) => Ok(format!(
+            "I couldn't format the {task} within the allowed limits. Try asking for a shorter text-only explanation."
+        )),
         Err(Failure::Model) => Ok(NO_MODEL.into()),
         Err(Failure::Unavailable) => Ok(NO_DATA.into()),
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),

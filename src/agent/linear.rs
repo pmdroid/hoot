@@ -7,12 +7,12 @@ pub(super) struct IssueArgs {
 }
 pub(super) struct Linear(pub(super) Read);
 impl Tool for Linear {
-    const NAME: &'static str = "linear_issue";
+    const NAME: &'static str = "linear_get_issue";
     type Args = IssueArgs;
     type Error = Failure;
     type Output = ToolOutput;
     fn description(&self) -> String {
-        "Look up a Linear issue title and current status by issue key, such as ENG-42, in the connected workspace.".into()
+        r#"Read title and status for a known Linear key. For keywords use linear_search_issue_titles. Example {"identifier":"ENG-42"}"#.into()
     }
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{"identifier":{"type":"string","pattern":"^[A-Z0-9]{1,32}-[1-9][0-9]*$"}},"required":["identifier"],"additionalProperties":false})

@@ -9,12 +9,18 @@ use super::{
     datadog::{Datadog, MonitorArgs},
     linear::{IssueArgs, Linear},
 };
-pub(super) fn valid(name: &str, raw: &str) -> bool {
+pub(super) fn validate(name: &str, raw: &str) -> Result<(), &'static str> {
     match name {
-        Linear::NAME => serde_json::from_str::<IssueArgs>(raw)
-            .is_ok_and(|args| issue_key(&args.identifier).is_ok()),
-        Datadog::NAME => serde_json::from_str::<MonitorArgs>(raw).is_ok(),
-        _ => false,
+        Linear::NAME => {
+            let args = serde_json::from_str::<IssueArgs>(raw).map_err(|_| "invalid_fields")?;
+            issue_key(&args.identifier)
+                .map(drop)
+                .map_err(|_| "invalid_issue_key")
+        }
+        Datadog::NAME => serde_json::from_str::<MonitorArgs>(raw)
+            .map(drop)
+            .map_err(|_| "invalid_fields"),
+        _ => super::extra::validate(name, raw),
     }
 }
 

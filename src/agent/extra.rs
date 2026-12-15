@@ -10,9 +10,14 @@ struct Context {
 
 impl Context {
     async fn invoke(&self, action: Action) -> Result<ToolOutput, Failure> {
-        if self.failure.get().is_some() || !action.valid() {
-            return Err(Failure::Model);
+        if let Some(failure) = self.failure.get() {
+            return Err(*failure);
         }
+        // Invalid calls are skipped before dispatch. Fail closed if typed
+        // dispatch ever disagrees with that preflight.
+        action
+            .validate()
+            .map_err(|_| Failure::Arguments("tool request"))?;
         let (app, job) = &*self.scope;
         let result = if action.provider() == "local" {
             crate::actions::local(app, job, &action, &self.notes).await
@@ -21,12 +26,6 @@ impl Context {
         };
         let summary = match result {
             Ok(s) => s,
-            Err(Failure::App(provider)) => {
-                self.notes.lock().unwrap().unavailable.push(provider);
-                return Ok(ToolOutput::text(
-                    json!({"provider":provider,"unavailable":true}).to_string(),
-                ));
-            }
             Err(e) => {
                 let _ = self.failure.set(e);
                 return Err(e);
@@ -57,34 +56,55 @@ impl Context {
     }
 }
 
-// Registration and strict validation share the same argument types. Rig owns dispatch.
-macro_rules! tools{
-    ($($name:literal,$variant:ident,$args:ty,$gate:ident,$desc:literal;)*)=>{
-        pub(super) fn valid(name:&str,raw:&str)->bool{
-            match name{
-                $($name=>serde_json::from_str::<$args>(raw).is_ok_and(|a|Action::$variant(a).valid()),)*
-                _=>false
+// Registration and preflight use the same argument types. Rig owns dispatch.
+macro_rules! tools {
+    ($($name:literal, $variant:ident, $args:ty, $gate:ident, $desc:literal;)*) => {
+        pub(super) fn validate(name: &str, raw: &str) -> Result<(), &'static str> {
+            match name {
+                $($name => {
+                    let args = serde_json::from_str::<$args>(raw).map_err(|_| "invalid_fields")?;
+                    Action::$variant(args).validate()
+                },)*
+                _ => Err("invalid_fields"),
             }
         }
-        pub(super) fn register(mut builder:rig::AgentBuilder,w:&Workspace,scope:Arc<(App,Job)>,notes:Shared,failure:Arc<OnceLock<Failure>>)->rig::AgentBuilder{
-            let ctx=Context{scope,notes,failure};
-            $(if enabled(w,stringify!($gate)){
+
+        #[test]
+        fn examples_pass_preflight() {
+            for (name, description) in [$(($name, $desc)),*] {
+                let (_, args) = description.split_once("Example ").unwrap();
+                assert_eq!(validate(name, args), Ok(()), "{name}");
+            }
+        }
+
+        pub(super) fn register(
+            mut builder: rig::AgentBuilder,
+            w: &Workspace,
+            scope: Arc<(App, Job)>,
+            notes: Shared,
+            failure: Arc<OnceLock<Failure>>,
+        ) -> rig::AgentBuilder {
+            let ctx = Context { scope, notes, failure };
+            $(if enabled(w, stringify!($gate)) {
                 struct Handler(Context);
-                impl Tool for Handler{
-                    const NAME:&'static str=$name;
-                    type Args=$args;
-                    type Output=ToolOutput;
-                    type Error=Failure;
-                    fn description(&self)->String{$desc.into()}
-                    fn parameters(&self)->Value{
-                        let mut schema=rig::schemars::schema_for!($args);
-                        schema.remove("$schema");schema.remove("title");schema.to_value()
+                impl Tool for Handler {
+                    const NAME: &'static str = $name;
+                    type Args = $args;
+                    type Output = ToolOutput;
+                    type Error = Failure;
+
+                    fn description(&self) -> String { $desc.into() }
+                    fn parameters(&self) -> Value {
+                        let mut schema = rig::schemars::schema_for!($args);
+                        schema.remove("$schema");
+                        schema.remove("title");
+                        schema.to_value()
                     }
-                    async fn call(&self,_:&mut ToolContext,args:$args)->Result<ToolOutput,Failure>{
+                    async fn call(&self, _: &mut ToolContext, args: $args) -> Result<ToolOutput, Failure> {
                         self.0.invoke(Action::$variant(args)).await
                     }
                 }
-                builder=builder.tool(Handler(ctx.clone()));
+                builder = builder.tool(Handler(ctx.clone()));
             })*
             builder
         }
@@ -103,41 +123,78 @@ fn enabled(w: &Workspace, gate: &str) -> bool {
     }
 }
 tools! {
-    "github_list_repositories",Repos,GhRepos,github,"Discover accessible GitHub repositories and default branches. Page starts at 1. Use the returned repo name in GitHub tools.";
-    "github_search_code",Code,GhSearch,github,"Find matching file paths in one repo on its default branch. Use plain keywords or symbols without search qualifiers.";
-    "github_read_file",ReadFile,GhFile,github,"Read a bounded text excerpt in a repo. Optional git_ref (branch or SHA) and start_line (1-based). Never request secrets.";
-    "github_list_pull_requests",Pulls,GhList,github,"List recent GitHub pull requests in a repo. Optional state open (default), closed or all.";
-    "github_get_pull_request",Pull,GhNumber,github,"Read PR details, merge state and head SHA in a repo by number.";
-    "github_pull_request_files",PullFiles,GhNumber,github,"See changed file names and change counts for a pull request.";
-    "github_checks",Checks,GhChecks,github,"Check CI runs in a repo using the PR head SHA as git_ref.";
-    "github_list_issues",GhIssues,GhList,github,"List recent GitHub issues in a repo. Optional state open (default), closed or all.";
-    "github_get_issue",GhIssue,GhNumber,github,"Read a GitHub issue by repo and issue number.";
-    "slack_search_messages",SlackSearch,Search,always,"Find a substring in the last page of up to 100 top-level messages of this channel. Returns up to 10 human posts.";
-    "slack_read_channel",SlackHistory,Empty,always,"One-time lookup of up to ten recent human posts for history questions. For ongoing reading use response_behavior.";
-    "response_behavior",Behavior,Mode,always,"Change participation on the current speaker’s request. Channel modes: smart = read all new messages and help when useful, mentions = stop following and wait for tags, all = reply to every message, threads = 30-minute follow-ups. Thread only: quiet = mute, resume = unmute. Hoot verifies permissions and handles confirmation.";
-    "config_connections",Connections,Empty,always,"List installed apps, current model and channel response mode.";
-    "manage_connection",Manage,Manage,always,"Admin operation test for a live check or setup for secure add or rotation, or disconnect to propose removal and pause Hoot. Providers github, linear, datadog, sentry or openrouter.";
-    "artifact_html",Mockup,Html,always,"Generate a static mockup fragment under 2400 bytes. Balanced div, span, p, section, main, h1, h2, h3, button, strong, ul, li only. Only attribute style with double quotes, simple CSS. No URLs, scripts or images. Then render or upload.";
-    "artifact_render",Render,Empty,always,"Render the current artifact_html to a 1200x900 PNG, then use artifact_upload.";
-    "artifact_upload",Upload,File,always,"Propose posting the generated html or rendered png file to this thread. Specify format html or png.";
-    "linear_list_projects",Projects,Directory,linear,"Discover visible Linear projects with IDs and teams. Optional name query. Pass next_cursor as after for more pages. State when results are partial.";
-    "linear_list_teams",Teams,Directory,linear,"List visible Linear teams and keys. Optional name query and after cursor.";
-    "linear_get_project",GetProject,Project,linear,"Read Linear project details by exact name or discovered ID. Ask which project when multiple match.";
-    "linear_list_open_issues",OpenIssues,OpenIssues,linear,"List open issues across visible teams or pass a team key. No project or keyword required. Includes backlog, triage and in-progress work. Use next_cursor as after to continue.";
-    "linear_search_issues",Search,IssueSearch,linear,"Find up to ten issues by title across visible teams. Optional project name or ID.";
-    "linear_create_issue",Create,Create,writer,"Draft a Linear issue for confirmation only on explicit request. Supply a title summarizing the user request. Description is optional. A team key alone creates an issue without a project. Include a project only when requested. Never guess. Omit unknown fields and ask the user to clarify ambiguous choices.";
-    "linear_comment",Comment,Comment,writer,"Draft a comment on an issue for confirmation only on explicit request.";
-    "linear_update_status",Status,Status,writer,"Draft a workflow transition for confirmation on explicit request. Use exact status name.";
-    "linear_follow_issue",Follow,Issue,linear,"On request, propose following issue state and linked pull requests in this thread for 24 hours.";
-    "datadog_list_monitors",Monitors,MonitorSearch,datadog,"Find monitors by simple name keywords. Omit query to list up to ten monitors.";
-    "datadog_search_logs",Logs,Telemetry,datadog,"Find log metadata by simple search words (empty for all), 1 to 1440 minutes.";
-    "datadog_query_metrics",Metrics,Metric,datadog,"Get metric summaries. Optional service and environment tags. Use a metric name, avg/sum/min/max and 1 to 1440 minutes.";
-    "datadog_traces",Traces,Telemetry,datadog,"Search indexed APM spans by simple search words or trace ID, 1 to 1440 minutes. Empty query for recent spans.";
-    "sentry_list_projects",SentryProjects,SentryProjects,sentry,"List visible Sentry projects as org/project. Optional query filters by name. Continue using next_cursor as after. Report partial results.";
-    "sentry_list_environments",SentryEnvironments,SentryEnvironments,sentry,"List available Sentry environments for one discovered org/project.";
-    "sentry_project_issues",ProjectIssues,ProjectIssues,sentry_all,"Read up to five issue summaries from a discovered Sentry org/project and exact environment, over 1 to 60 minutes.";
-    "sentry_issue_details",Details,Detail,sentry,"Read status, severity and occurrence metadata for a numeric Sentry issue ID.";
-    "sentry_stack_trace",Stack,Stack,sentry,"Read sanitized stack frames for a numeric issue ID and a 32-hex event ID from sentry_search_events.";
-    "sentry_search_events",Events,Window,sentry,"Search error events by simple words or empty string for all, 1 to 1440 minutes. Returns event and issue IDs.";
-    "sentry_releases",Releases,Period,sentry,"List recent project releases created within 1 to 43200 minutes.";
+    "github_list_repositories", Repos, GhRepos, github,
+        r#"Discover accessible repositories and default branches when the name is unclear. Use the returned name for file reads. Example {"page":1}"#;
+    "github_search_code", Code, GhSearch, github,
+        r#"Find paths by keyword on the default branch. For known paths use github_read_file. Omit search qualifiers. Example {"repo":"api","query":"rulecheck"}"#;
+    "github_read_file", ReadFile, GhFile, github,
+        r#"Read a text excerpt at a known relative path. Search first if unsure. Never request secrets. Example {"repo":"api","path":"src/main.rs","start_line":1}"#;
+    "github_list_pull_requests", Pulls, GhList, github,
+        r#"Browse recent PRs by state. For a known number use github_get_pull_request. Example {"repo":"api","state":"open"}"#;
+    "github_get_pull_request", Pull, GhNumber, github,
+        r#"Get one PR's merge state and head SHA. For changed paths use github_list_pull_request_files. Example {"repo":"api","number":42}"#;
+    "github_list_pull_request_files", PullFiles, GhNumber, github,
+        r#"List changed paths and counts for a known PR. Read individual files for content. Example {"repo":"api","number":42}"#;
+    "github_list_checks", Checks, GhChecks, github,
+        r#"Inspect CI runs for a ref. For a PR use its head SHA from github_get_pull_request, never its number. Example {"repo":"api","git_ref":"main"}"#;
+    "github_list_issues", GhIssues, GhList, github,
+        r#"Browse recent GitHub issues by state. For PRs use github_list_pull_requests. Example {"repo":"api","state":"all"}"#;
+    "github_get_issue", GhIssue, GhNumber, github,
+        r#"Read one GitHub issue by number. Use linear_get_issue for a team key. Example {"repo":"api","number":17}"#;
+    "slack_search_messages", SlackSearch, Search, always,
+        r#"Find up to ten human posts by substring among this channel's latest 100 top-level messages. Use slack_read_channel for an unfiltered recap. Example {"query":"deploy"}"#;
+    "slack_read_channel", SlackHistory, Empty, always,
+        r#"Read up to ten recent human posts once for a recap. For ongoing participation use slack_set_response_mode. Example {}"#;
+    "slack_set_response_mode", Behavior, Mode, always,
+        r#"Change future participation only at the speaker's request. Use slack_read_channel for history. Channel modes include smart (read all, help selectively), mentions (wait for tags), all (answer every post), threads (30-minute follow-ups). Use quiet/resume to mute/unmute this thread only. Hoot handles approval. Example {"mode":"smart"}"#;
+    "hoot_list_connections", Connections, Empty, always,
+        r#"Show installed apps, model and channel response mode. Use hoot_manage_connection for live tests or setup. Example {}"#;
+    "hoot_manage_connection", Manage, Manage, always,
+        r#"On admin request, test a connection, get secure setup instructions for adding or rotating credentials, or propose disconnecting and pausing Hoot. Never accept secrets in chat. Example {"provider":"github","operation":"test"}"#;
+    "artifact_create_html", Mockup, Html, always,
+        r#"Create a static diagram or mockup for a requested file. For inline diagrams use a fenced text block in Slack. Use balanced div span p section main h1-h4 button strong ul ol li em pre code and br. Only inline style with simple CSS. No SVG, URLs, images or scripts. Example {"html":"<div style='display:flex;gap:8px'><div style='border:1px solid'>Input</div>→<div style='border:1px solid'>Check</div></div>"}"#;
+    "artifact_render_png", Render, Empty, always,
+        r#"Render the latest artifact_create_html as a 1200×900 PNG before proposing a PNG upload. Skip for HTML. Example {}"#;
+    "artifact_upload_file", Upload, File, always,
+        r#"Propose sharing the generated file here only on explicit request. Create HTML first and render before requesting PNG. Hoot waits for confirmation. Example {"format":"html"}"#;
+    "linear_list_projects", Projects, Directory, linear,
+        r#"Find project names, IDs and teams. For one exact project use linear_get_project. Report partial pages. Example {"query":"Checkout"}"#;
+    "linear_list_teams", Teams, Directory, linear,
+        r#"Find team keys by name before filtering work or drafting an issue. Use linear_list_projects for project names. Example {"query":"Engineering"}"#;
+    "linear_get_project", GetProject, Project, linear,
+        r#"Read one project by exact name or ID. List projects first for partial names and clarify ambiguous matches. Example {"project":"Checkout"}"#;
+    "linear_list_open_issues", OpenIssues, OpenIssues, linear,
+        r#"Browse open work including backlog, triage and in-progress issues. Omit team for all teams. Use linear_search_issue_titles for keywords. Example {"team":"ENG"}"#;
+    "linear_search_issue_titles", Search, IssueSearch, linear,
+        r#"Match a substring in up to ten issue titles, optionally within a project. Descriptions are excluded. For a key use linear_get_issue. Example {"query":"timeout"}"#;
+    "linear_create_issue", Create, Create, writer,
+        r#"Draft a new issue for confirmation only when requested. Summarize the request in title. Include project only if requested. Omit unknown fields and clarify ambiguous choices. Example {"team":"ENG","title":"Fix checkout timeout"}"#;
+    "linear_add_comment", Comment, Comment, writer,
+        r#"Draft a comment on an existing issue for confirmation only when requested. Use linear_update_status for transitions. Example {"identifier":"ENG-42","body":"Ready for review"}"#;
+    "linear_update_status", Status, Status, writer,
+        r#"Draft a status change for confirmation only when requested. Use an exact workflow state, never guess. Example {"identifier":"ENG-42","status":"Done"}"#;
+    "linear_follow_issue", Follow, Issue, linear,
+        r#"Propose a 24-hour watch of issue status and linked PRs in this thread only on request. For a one-time check use linear_get_issue. Example {"identifier":"ENG-42"}"#;
+    "datadog_list_monitors", Monitors, MonitorSearch, datadog,
+        r#"Browse up to ten monitors or filter by name. For active alerts use datadog_list_alerting_monitors. Example {"query":"checkout"}"#;
+    "datadog_search_logs", Logs, Telemetry, datadog,
+        r#"Find log metadata by keyword. Use datadog_search_traces for spans. Pass tags separately. Example {"query":"timeout","minutes":30,"service":"api"}"#;
+    "datadog_query_metrics", Metrics, Metric, datadog,
+        r#"Summarize one metric with optional service and environment filters. Omit raw query syntax. Example {"metric":"system.cpu.user","aggregation":"avg","minutes":60}"#;
+    "datadog_search_traces", Traces, Telemetry, datadog,
+        r#"Find indexed APM spans by keyword or hex trace ID. Use datadog_search_logs for log metadata. Example {"query":"checkout","minutes":30}"#;
+    "sentry_list_projects", SentryProjects, SentryProjects, sentry,
+        r#"Discover accessible org/project names and report partial pages. Use sentry_list_environments for deployment names. Example {"query":"api"}"#;
+    "sentry_list_environments", SentryEnvironments, SentryEnvironments, sentry,
+        r#"Find exact environment names for one discovered project before querying errors. Omit issue filters. Example {"project":"acme/api"}"#;
+    "sentry_list_project_issues", ProjectIssues, ProjectIssues, sentry_all,
+        r#"Read up to five issues for a discovered project and exact environment. Use sentry_search_events for individual events. Example {"project":"acme/api","environment":"prod","minutes":30}"#;
+    "sentry_get_issue", Details, Detail, sentry,
+        r#"Get status, severity and occurrences for a known numeric issue ID. Search events first for unknown IDs. Example {"issue_id":"123"}"#;
+    "sentry_get_stack_trace", Stack, Stack, sentry,
+        r#"Read sanitized frames for one event. Use paired IDs from sentry_search_events, never an issue key. Example {"issue_id":"123","event_id":"0123456789abcdef0123456789abcdef"}"#;
+    "sentry_search_events", Events, Window, sentry,
+        r#"Find error events and paired issue/event IDs. Use an empty query for all events. For releases use sentry_list_releases. Example {"minutes":30,"query":"timeout"}"#;
+    "sentry_list_releases", Releases, Period, sentry,
+        r#"List recent project releases across all environments. Omit environment filters. Example {"minutes":1440}"#;
 }
