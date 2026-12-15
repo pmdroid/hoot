@@ -243,3 +243,47 @@ test("a failing SHA from a recorded run row resolves to its PR number without a 
   expect(prs.pull_requests[0].number).toBe(77);
   expect(prs.pull_requests[0].relation).toBe("merge_commit");
 });
+
+test("line history recordings compare a range at each commit and first parent", () => {
+  const c3 = "a".repeat(40),
+    c2 = "b".repeat(40),
+    c1 = "c".repeat(40);
+  const commits = done("commits", "list_commits", { repo, git_ref: c3, path: "src/main.rs" }, [
+    [
+      row(c3, "2026-12-03T00:00:00Z", "2026-12-03T00:00:00Z", {
+        parents: [{ sha: c2 }],
+      }),
+      row(c2, "2026-12-02T00:00:00Z", "2026-12-02T00:00:00Z", {
+        parents: [{ sha: c1 }],
+      }),
+      row(c1, "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z", { parents: [] }),
+    ],
+  ]);
+  expect(commits.commits.map((commit: any) => commit.sha)).toEqual([c3, c2, c1]);
+  const file = (value: string) => {
+    const lines = Array.from({ length: 12 }, (_, i) =>
+      i + 1 === 10 ? value : `line ${i + 1}`,
+    ).join("\n");
+    return {
+      type: "file",
+      path: "src/main.rs",
+      encoding: "base64",
+      content: btoa(lines),
+    };
+  };
+  const read = (sha: string, value: string) =>
+    done("contents", "read_file", { repo, path: "src/main.rs", start_line: 10, git_ref: sha }, [
+      file(value),
+    ]).text as string;
+  const parent = read(c1, "old line");
+  const changed = read(c2, "new line");
+  const tip = read(c3, "new line");
+  const tipParent = read(c2, "new line");
+  expect(changed).not.toBe(parent);
+  expect(changed).toContain("new line");
+  expect(parent).toContain("old line");
+  expect(tip).toBe(tipParent);
+  for (const path of [".env", "deploy/.env.production", "certs/server.pem"]) {
+    expect(() => run("contents", { repo, path, git_ref: c2 }, [membership])).toThrow();
+  }
+});

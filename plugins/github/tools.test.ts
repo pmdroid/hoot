@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { toolManifest, z } from "../../packages/sdk/tools";
 import plugin from "./index";
 import github from "./tools";
+import access from "./access";
 import cases from "./tool-cases.json";
 
 const manifest = () => JSON.parse(toolManifest([github])).providers[0];
@@ -175,10 +176,45 @@ test("change_history is declared with existing commit and PR tools", () => {
     "github_compare_commits",
   ]);
   for (const name of skill.tools) expect(byName().has(name), name).toBe(true);
+  for (const name of [
+    "github_list_commits",
+    "github_read_file",
+    "github_list_commit_pull_requests",
+    "github_get_commit",
+  ]) {
+    expect(skill.tools).toContain(name);
+    expect(byName().has(name), name).toBe(true);
+  }
   const guide = readFileSync(join(import.meta.dir, "skills/change-history.md"), "utf8");
   expect(guide).toContain("candidate, never a cause");
   expect(guide).toContain("from_fork");
   expect(guide).toContain("other_repository");
+  for (const step of [
+    "Start from an immutable full commit SHA",
+    "Call `github_list_commits` with that SHA and the file path",
+    "read the line range with `github_read_file` at the commit and at its first parent",
+    "The first commit where the text of the range differs from its first parent is the candidate",
+    "Call `github_list_commit_pull_requests` for that commit",
+  ])
+    expect(guide).toContain(step);
+  for (const rule of [
+    "not blame and not a root cause",
+    "Walk at most 5 commits",
+    "not changed in the last 5 commits that touched this file",
+    "does not follow renames",
+    "first parent",
+    "Secret paths stay refused at each revision, including parents",
+  ])
+    expect(guide).toContain(rule);
+});
+
+test("GitHub exposes no blame tool and its shared connection reads use only GET", () => {
+  expect(byName().has("github_blame_lines")).toBe(false);
+  expect(Object.hasOwn(access.operations, "blame")).toBe(false);
+  for (const [name, operation] of Object.entries(access.operations)) {
+    expect(operation.method, name).toBe("GET");
+    expect(operation.access, name).toBe("read");
+  }
 });
 
 test("investigate_issue is declared with issue search, comments, labels and milestones", () => {
