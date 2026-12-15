@@ -151,6 +151,18 @@ impl Store for Pg {
                 saved.credentials.insert(id.to_owned(), record.fields);
             }
         }
+        if app.setup.registry.revisions.contains_key(&entry.id)
+            && entry.auth.iter().any(|a| a.kind == AuthKind::Oauth2)
+        {
+            let connected:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM plugin_grants WHERE team_id=$1 AND plugin_id=$2 AND connection_id=$3)")
+                .bind(&app.config.team_id).bind(&entry.id).bind(connection).fetch_one(&app.db).await?;
+            saved
+                .details
+                .insert("connected".into(), Value::Bool(connected));
+            if connected {
+                saved.credentials.insert(entry.id.clone(), Fields::new());
+            }
+        }
         Ok(saved)
     }
 
@@ -198,6 +210,13 @@ impl Store for Pg {
         if current != expected {
             return Err(Refused::Stale);
         }
+        let replacing = matches!(
+            &change,
+            Change::Save {
+                credential: Credential::Replace(..) | Credential::Clear(..),
+                ..
+            }
+        );
         let (revision, action) = match change {
             Change::Save {
                 schema_revision,
@@ -283,6 +302,23 @@ impl Store for Pg {
                 (0, "delete")
             }
         };
+        if app.setup.registry.revisions.contains_key(&entry.id) {
+            sqlx::query("UPDATE workspace SET revision=revision+1 WHERE team_id=$1")
+                .bind(team)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE channel_grants SET approved=false WHERE team_id=$1 AND plugin_id=$2 AND connection_id=$3 AND origin='plugin'")
+                .bind(team).bind(&entry.id).bind(connection).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM plugin_oauth_state WHERE team_id=$1 AND plugin_id=$2 AND connection_id=$3")
+                .bind(team).bind(&entry.id).bind(connection).execute(&mut *tx).await?;
+            if revision == 0 || replacing {
+                sqlx::query("DELETE FROM plugin_grants WHERE team_id=$1 AND plugin_id=$2 AND connection_id=$3")
+                    .bind(team).bind(&entry.id).bind(connection).execute(&mut *tx).await?;
+            }
+            if revision == 0 {
+                replace(app, &mut tx, &entry.id, connection, 1, &Fields::new()).await?;
+            }
+        }
         crate::audit(
             &mut tx,
             team,

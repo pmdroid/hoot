@@ -58,22 +58,34 @@ pub(super) async fn headers(
                 super::oauth::authorization(broker, declaration, connection, access).await?;
             Ok(vec![("Authorization".into(), header)])
         }
-        Credential::PrivateKey {
-            lifetime_seconds,
-            exchange,
-            ..
-        } => {
+        Credential::PrivateKey { .. } => {
             let fields = broker
                 .store
                 .fields(plugin, connection)
                 .await?
                 .context("credential is not configured")?;
-            let jwt = sign(&fields, *lifetime_seconds)?;
+            setup_headers(broker, declaration, &fields).await
+        }
+    }
+}
+
+pub(super) async fn setup_headers(
+    broker: &Broker,
+    declaration: &Declaration,
+    fields: &Fields,
+) -> Result<Headers> {
+    match &declaration.credential {
+        Credential::PrivateKey {
+            lifetime_seconds,
+            exchange,
+            ..
+        } => {
+            let jwt = sign(fields, *lifetime_seconds)?;
             let Some(exchange) = exchange else {
                 return Ok(vec![("Authorization".into(), bearer(&jwt))]);
             };
             let url = super::fill(&exchange.origin, &exchange.route, |name| {
-                text(&fields, name).ok().map(str::to_owned)
+                text(fields, name).ok().map(str::to_owned)
             })?;
             ensure!(
                 declaration.origins.contains(&exchange.origin)
@@ -87,6 +99,7 @@ pub(super) async fn headers(
                 .context("missing exchanged token")?;
             Ok(vec![("Authorization".into(), bearer(token))])
         }
+        _ => api_headers(declaration, fields),
     }
 }
 

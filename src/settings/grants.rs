@@ -376,9 +376,9 @@ pub(super) async fn callback(
         Ok::<_, ApiError>(())
     };
     if done.await.is_ok() {
-        Redirect::to(&format!("/?plugin={plugin}&plugin_oauth=connected"))
+        Redirect::to(&format!("/?app={plugin}&connect=connected"))
     } else {
-        Redirect::to(&format!("/?plugin={plugin}&plugin_oauth=failed"))
+        Redirect::to(&format!("/?app={plugin}&connect=failed"))
     }
 }
 
