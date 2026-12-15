@@ -71,10 +71,10 @@ impl Context {
 // `plugins/<id>/tools.ts`, and the row keeps only the host checks. Rig owns dispatch.
 macro_rules! tools{
     ($($name:literal,$variant:ident,$args:ty,$gate:ident,$bind:literal$(,$desc:literal,$example:tt)?;)*)=>{
-        pub(super) fn valid(name:&str,raw:&str)->bool{
+        pub(super) fn parse(name:&str,raw:&str)->Option<Action>{
             match name{
-                $($name=>serde_json::from_str::<$args>(raw).is_ok_and(|a|Action::$variant(a).valid()),)*
-                _=>false
+                $($name=>serde_json::from_str::<$args>(raw).ok().map(Action::$variant).filter(Action::valid),)*
+                _=>None
             }
         }
         /// The reviewed host operation behind a manifest binding.

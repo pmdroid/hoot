@@ -280,10 +280,12 @@ async fn natural_language_workflows_dispatch_through_the_live_scope_check() {
         assert_eq!(requests.len(), 1, "{name}");
         assert_eq!(result.err(), Some(Failure::Revoked), "{name}");
     }
-    // Invalid arguments and retired names are rejected
-    // before any dispatch, ending the run without a repair request.
+    let invalid = batch(&[("linear_list_open_issues", json!({"project":"Checkout"}))]);
+    let (requests, result) = exchange(bundled(), true, vec![invalid, text()]).await;
+    assert!(result.is_ok());
+    assert!(requests[1].to_string().contains("invalid_arguments"));
+    // Retired names are never eligible for correction.
     for (name, args) in [
-        ("linear_list_open_issues", json!({"project":"Checkout"})),
         ("linear_issue", json!({"identifier":"ENG-42"})),
         ("linear_search_issues", json!({"query":"timeout"})),
         ("linear_comment", json!({"identifier":"ENG-42","body":"x"})),

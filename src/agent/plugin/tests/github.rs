@@ -275,10 +275,17 @@ async fn a_github_batch_is_validated_before_any_dispatch() {
         ),
         ("github_list_checks", json!({"repo":"hoot","number":42})),
     ]);
-    let (requests, result) =
-        exchange_in(connected(), question, bundled(), true, vec![invalid]).await;
-    assert_eq!(requests.len(), 1);
-    assert_eq!(result.err(), Some(Failure::Model));
+    let (requests, result) = exchange_in(
+        connected(),
+        question,
+        bundled(),
+        true,
+        vec![invalid, text()],
+    )
+    .await;
+    assert_eq!(requests.len(), 2);
+    assert!(result.is_ok());
+    assert!(requests[1].to_string().contains("invalid_arguments"));
 
     let renamed = batch(&[("github_checks", json!({"repo":"hoot","git_ref":"main"}))]);
     let (_, result) = exchange_in(connected(), question, bundled(), true, vec![renamed]).await;

@@ -204,6 +204,10 @@ async fn invalid_arguments_never_reach_the_host() {
         assert!(host.calls.lock().unwrap().is_empty());
         assert_eq!(host.failure.get(), Some(&Failure::Model));
     }
+    assert!(!offer.valid(
+        "linear_find_issues",
+        r#"{"query":"one","qu\u0065ry":"two"}"#
+    ));
     assert!(!offer.valid("datadog_search_traces", r#"["x",5]"#));
     assert!(!offer.valid(
         "datadog_search_traces",
@@ -642,15 +646,17 @@ async fn a_rejected_batch_runs_no_tool_and_a_valid_call_rechecks_live_scope() {
         ),
         ("datadog_search_traces", json!({"query":"x","minutes":5000})),
     ]);
-    let (requests, result) = exchange(mixed(), true, vec![invalid]).await;
-    assert_eq!(requests.len(), 1);
-    assert_eq!(result.err(), Some(Failure::Model));
+    let (requests, result) = exchange(mixed(), true, vec![invalid, text()]).await;
+    assert_eq!(requests.len(), 2);
+    assert!(result.is_ok());
+    assert!(requests[1].to_string().contains("invalid_arguments"));
 
     // The alert lookup takes no arguments, so a monitor ID rejects the batch.
     let legacy = batch(&[("datadog_list_alerting_monitors", json!({"monitor_id":101}))]);
-    let (requests, result) = exchange(mixed(), true, vec![legacy]).await;
-    assert_eq!(requests.len(), 1);
-    assert_eq!(result.err(), Some(Failure::Model));
+    let (requests, result) = exchange(mixed(), true, vec![legacy, text()]).await;
+    assert_eq!(requests.len(), 2);
+    assert!(result.is_ok());
+    assert!(requests[1].to_string().contains("invalid_arguments"));
 
     // A valid call reaches the dispatcher, whose live scope check fails here.
     let valid = batch(&[(
@@ -924,3 +930,21 @@ mod diag;
 mod linear;
 
 mod github;
+
+#[tokio::test]
+async fn corrected_sdk_enum_still_requires_live_access() {
+    let metric = |aggregation| {
+        batch(&[(
+            "datadog_query_metrics",
+            json!({"metric":"system.cpu.user","minutes":30,"aggregation":aggregation}),
+        )])
+    };
+    let mut valid = metric("avg");
+    valid["choices"][0]["message"]["tool_calls"][0]["id"] = json!("fresh");
+    let (requests, result) = ask_bundled(vec![metric("PLANTED-ENUM"), valid]).await;
+    assert_eq!(result.err(), Some(Failure::Revoked));
+    assert_eq!(requests.len(), 2);
+    let replay = requests[1]["messages"].to_string();
+    assert!(replay.contains("schema"));
+    assert!(!replay.contains("PLANTED-ENUM"));
+}

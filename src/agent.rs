@@ -109,15 +109,25 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Effect {
+    Read,
+    Draft,
+    Stage,
+    Render,
+}
+
 // Check the original JSON string before normalization can collapse duplicate
 // fields or coerce floats. Rig still owns the typed dispatch to Tool::call.
+#[cfg(test)]
 pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
     // Serde also accepts positional arrays for structs, but tools require objects.
     // Migrated providers such as Sentry are checked by their declarations.
-    raw.trim_start().starts_with('{') && (apps::valid(name, raw) || extra::valid(name, raw))
+    raw.trim_start().starts_with('{')
+        && (apps::valid(name, raw) || extra::parse(name, raw).is_some())
 }
 
-/// A fixed sub-class for arguments the host refused, for logs and future
+/// A fixed sub-class for arguments the host refused, for logs and
 /// correction hints. Never derived from text beyond these fixed checks.
 pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
@@ -132,6 +142,20 @@ pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
         return problem;
     }
     "schema"
+}
+
+pub(crate) fn argument_hint(code: &str) -> &'static str {
+    match code {
+        "malformed_json" | "not_object" => "Supply one JSON object with unique keys.",
+        "schema" => {
+            "Use only declared fields, required keys, exact types, enum values and ranges from the offered schema."
+        }
+        "oversize" => "Shorten the HTML fragment to at most 2400 UTF-8 bytes.",
+        "unbalanced" | "unclosed_tag" => "Close each element in order.",
+        "too_deep" => "Limit nesting to 20 elements.",
+        "unsafe_style" | "unsupported_attribute" => "Use only simple inline styles without URLs.",
+        _ => "Use a static HTML fragment with div boxes and plain text labels.",
+    }
 }
 
 // Rig normally lets the model recover from tool errors. A failed or denied
@@ -282,7 +306,7 @@ where
     }
     let check = {
         let offer = offer.clone();
-        Arc::new(move |name: &str, raw: &str| offer.valid(name, raw))
+        Arc::new(move |name: &str, raw: &str| offer.validate(name, raw))
     };
     let budget = Arc::new(openrouter::Budget::new(
         input.deadline,

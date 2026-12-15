@@ -52,6 +52,7 @@ pub(super) fn lookup(ctx: &Context, provider: &str, w: &crate::Workspace) -> Opt
     })
 }
 
+#[cfg(test)]
 pub(super) fn valid(name: &str, raw: &str) -> bool {
     match name {
         linear::NAME => serde_json::from_str::<IssueArgs>(raw)
