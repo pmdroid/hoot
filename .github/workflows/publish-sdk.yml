@@ -7,6 +7,10 @@ on:
       - ".github/workflows/publish-sdk.yml"
   workflow_dispatch:
     inputs:
+      stage:
+        description: Stage on npm for maintainer approval with 2FA
+        type: boolean
+        default: false
       version:
         description: Exact package version to publish from main (e.g. 0.1.0)
         type: string
@@ -63,4 +67,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: hoot-sdk
-      - run: npm publish ./pmdroid-hoot-*.tgz --access public --registry=https://registry.npmjs.org/
+      - name: Stage for npm approval
+        if: inputs.stage
+        run: npm stage publish ./pmdroid-hoot-*.tgz --access public --registry=https://registry.npmjs.org/
+      - name: Publish directly
+        if: inputs.stage == false
+        run: npm publish ./pmdroid-hoot-*.tgz --access public --registry=https://registry.npmjs.org/
