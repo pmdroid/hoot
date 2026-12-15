@@ -170,7 +170,12 @@ async fn run(command: &str) -> Result<()> {
             .await
             .map_err(|_| anyhow::anyhow!("Cannot connect with MIGRATION_DATABASE_URL"))?;
         MIGRATIONS.run(&db).await.context("Migration failed")?;
-        tracing::info!(event = "startup.migrate", outcome = "current", count = MIGRATIONS.iter().count(), "migrations applied");
+        tracing::info!(
+            event = "startup.migrate",
+            outcome = "current",
+            count = MIGRATIONS.iter().count(),
+            "migrations applied"
+        );
         println!("PostgreSQL migrations are current.");
         return Ok(());
     }
@@ -262,19 +267,20 @@ async fn main() -> ExitCode {
             let started = std::time::Instant::now();
             if let Err(error) = run(command).instrument(span.clone()).await {
                 let c = telemetry::cause(&error);
+                let summary = telemetry::summary(&error);
                 span.in_scope(|| {
                     tracing::error!(
                         event = "startup",
                         outcome = "failed",
                         command,
                         reason = c.reason,
-                        cause = c.detail,
+                        cause = %summary,
                         code = c.code.as_deref(),
                         elapsed_ms = telemetry::ms(started.elapsed()),
                         "Hoot stopped with an error"
                     )
                 });
-                eprintln!("hoot: {}", telemetry::summary(&error));
+                eprintln!("hoot: {summary}");
                 return ExitCode::FAILURE;
             }
         }

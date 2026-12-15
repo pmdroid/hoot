@@ -236,6 +236,18 @@ async fn lookup(app: &App, job: &Job, minutes: u32) -> Result<Option<Evidence>> 
     Ok(Some(evidence))
 }
 
+/// Failure replies carry a run reference, a prefix of the run ID, so an
+/// operator can find the run in the journal from the Slack thread.
+fn failure_reply(job: &Job, reason: &'static str, text: String) -> String {
+    tracing::warn!(
+        event = "run.investigate",
+        outcome = "failed",
+        reason,
+        "investigation failed"
+    );
+    format!("{text}\nReference: {}", telemetry::reference(job.id))
+}
+
 const NO_DATA: &str =
     "I couldn't verify the Sentry results. Try again or ask an admin to check the connection.";
 const NO_MODEL: &str =
@@ -294,12 +306,7 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
         },
     )
     .await;
-    // Failure replies carry a run reference so an operator can find the run.
-    let reference = telemetry::reference(job.id);
-    let failed = |reason: &'static str, text: String| {
-        tracing::warn!(event = "run.investigate", outcome = "failed", reason, "investigation failed");
-        Ok(format!("{text}\nReference: {reference}"))
-    };
+    let failed = |reason, text| Ok(failure_reply(job, reason, text));
     match result {
         Ok(answer) => {
             let notes = answer.notes;
@@ -339,7 +346,9 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
         }
         Err(Failure::Missing(provider)) => failed(
             "connection_missing",
-            format!("The {provider} connection is missing. Ask a Hoot admin to connect it in Apps."),
+            format!(
+                "The {provider} connection is missing. Ask a Hoot admin to connect it in Apps."
+            ),
         ),
         Err(Failure::App(provider)) => failed(
             "provider_unverified",
@@ -391,20 +400,45 @@ async fn read_turn(app: &App, job: &Job) -> Result<Read> {
         let elapsed_ms = telemetry::ms(started.elapsed());
         match decision {
             Ok(Ok(true)) => {
-                tracing::info!(event = "run.smart", outcome = "engage", elapsed_ms, "Smart mode will answer");
+                tracing::info!(
+                    event = "run.smart",
+                    outcome = "engage",
+                    elapsed_ms,
+                    "Smart mode will answer"
+                );
                 authorized(app, job, &[Operation::Deliver]).await?
             }
             Ok(Ok(false)) => {
-                tracing::info!(event = "run.smart", outcome = "silent", reason = "smart_declined", elapsed_ms, "Smart mode stays silent");
+                tracing::info!(
+                    event = "run.smart",
+                    outcome = "silent",
+                    reason = "smart_declined",
+                    elapsed_ms,
+                    "Smart mode stays silent"
+                );
                 return Ok(Read::Silent("smart_declined"));
             }
             Ok(Err(e)) => {
                 let c = telemetry::cause(&e);
-                tracing::warn!(event = "run.smart", outcome = "silent", reason = "smart_unavailable", cause = c.detail, code = c.code.as_deref(), elapsed_ms, "Smart decision unavailable, staying silent");
+                tracing::warn!(
+                    event = "run.smart",
+                    outcome = "silent",
+                    reason = "smart_unavailable",
+                    cause = c.detail,
+                    code = c.code.as_deref(),
+                    elapsed_ms,
+                    "Smart decision unavailable, staying silent"
+                );
                 return Ok(Read::Silent("smart_unavailable"));
             }
             Err(_) => {
-                tracing::warn!(event = "run.smart", outcome = "silent", reason = "smart_timeout", elapsed_ms, "Smart decision timed out, staying silent");
+                tracing::warn!(
+                    event = "run.smart",
+                    outcome = "silent",
+                    reason = "smart_timeout",
+                    elapsed_ms,
+                    "Smart decision timed out, staying silent"
+                );
                 return Ok(Read::Silent("smart_timeout"));
             }
         }
@@ -456,7 +490,11 @@ async fn investigate_with_status(
     let status = |busy| timeout(Duration::from_secs(1), app.slack.working(job, busy));
     let (shown, answer) = tokio::join!(status(true), work);
     if !matches!(shown, Ok(Ok(()))) {
-        tracing::debug!(event = "slack.status", outcome = "failed", "thread status unavailable");
+        tracing::debug!(
+            event = "slack.status",
+            outcome = "failed",
+            "thread status unavailable"
+        );
     }
     let _ = status(false).await;
     answer?
@@ -466,9 +504,21 @@ fn finish(outcome: &'static str, reason: &'static str, started: std::time::Insta
     let elapsed_ms = telemetry::ms(started.elapsed());
     match outcome {
         "sent" | "silent" => {
-            tracing::info!(event = "run.finish", outcome, reason, elapsed_ms, "run finished")
+            tracing::info!(
+                event = "run.finish",
+                outcome,
+                reason,
+                elapsed_ms,
+                "run finished"
+            )
         }
-        _ => tracing::warn!(event = "run.finish", outcome, reason, elapsed_ms, "run finished"),
+        _ => tracing::warn!(
+            event = "run.finish",
+            outcome,
+            reason,
+            elapsed_ms,
+            "run finished"
+        ),
     }
 }
 
@@ -519,6 +569,8 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                         "read_timeout"
                     } else if c.detail == Some("access denied") {
                         "policy_denied"
+                    } else if c.detail == Some("job authorization lost") {
+                        "authorization_lost"
                     } else {
                         c.reason
                     };
@@ -547,7 +599,12 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 return Ok(());
             }
             if !queue::mark_sending(app, job).await? {
-                tracing::warn!(event = "queue.lease", outcome = "lost", reason = "send_lease_lost", "another attempt owns this delivery");
+                tracing::warn!(
+                    event = "queue.lease",
+                    outcome = "lost",
+                    reason = "send_lease_lost",
+                    "another attempt owns this delivery"
+                );
                 return Ok(());
             }
             match app.slack.post(job, answer).await {
@@ -584,7 +641,12 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 if job.attempts >= queue::MAX_ATTEMPTS {
                     finish("unconfirmed", "no_slack_receipt", started);
                 } else {
-                    tracing::info!(event = "queue.retry", outcome = "waiting", reason = "awaiting_receipt", "waiting for the Slack echo; never re-posting");
+                    tracing::info!(
+                        event = "queue.retry",
+                        outcome = "waiting",
+                        reason = "awaiting_receipt",
+                        "waiting for the Slack echo; never re-posting"
+                    );
                 }
             }
             Ok(())
@@ -637,6 +699,86 @@ pub async fn run(app: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telemetry::capture::Capture;
+
+    // Failure, retry and terminal events name the run through its span and
+    // never carry the question or answer.
+    #[tokio::test]
+    async fn failure_retry_and_finish_events_correlate_without_content() {
+        let (log, _guard) = Capture::start();
+        let mut job = crate::fixtures::job("100.000001");
+        let reply = async { failure_reply(&job, "model_failed", NO_MODEL.into()) }
+            .instrument(telemetry::run_span(&job))
+            .await;
+        let reference = telemetry::reference(job.id);
+        assert_eq!(reply, format!("{NO_MODEL}\nReference: {reference}"));
+        let started = std::time::Instant::now();
+        async {
+            retried(&job, "slack_rate_limited", "exhausted", started);
+            finish("silent", "smart_declined", started);
+        }
+        .instrument(telemetry::run_span(&job))
+        .await;
+        job.attempts = queue::MAX_ATTEMPTS;
+        async { retried(&job, "delivery_uncertain", "unconfirmed", started) }
+            .instrument(telemetry::run_span(&job))
+            .await;
+        log.assert_safe(&["private-", "OpenRouter"]);
+        let events = log.events();
+        assert_eq!(events.len(), 4);
+        for e in &events {
+            assert_eq!(e["span.run_id"], job.id.to_string());
+            assert!(e["span.run_id"].starts_with(&reference));
+        }
+        assert_eq!(events[0]["event"], "run.investigate");
+        assert_eq!(events[0]["reason"], "model_failed");
+        assert_eq!(events[1]["event"], "queue.retry");
+        assert_eq!(events[1]["delay_ms"], "2000");
+        assert_eq!(events[1]["span.attempt"], "1");
+        assert_eq!(
+            (events[2]["event"].as_str(), events[2]["outcome"].as_str()),
+            ("run.finish", "silent")
+        );
+        assert_eq!(events[2]["level"], "INFO");
+        assert_eq!(events[3]["outcome"], "unconfirmed");
+        assert_eq!(events[3]["level"], "WARN");
+        assert_eq!(events[3]["span.attempt"], "5");
+    }
+
+    // Admission records why a message was skipped, with a Slack reference
+    // and no message text, before it touches the database.
+    #[tokio::test]
+    async fn ignored_admission_names_reason_and_event_reference() {
+        let (log, _guard) = Capture::start();
+        let app = crate::fixtures::offline_app();
+        let event = crate::Event {
+            event_id: "Ev01ABC".into(),
+            team_id: "T2".into(),
+            channel: "C1".into(),
+            root: "100.000001".into(),
+            actor: "U2".into(),
+            ts: "100.000001".into(),
+            text: "private-question".into(),
+            mention: true,
+        };
+        assert!(!queue::admit(&app, &event).await.unwrap());
+        let foreign = crate::Event {
+            team_id: "T1".into(),
+            ..event
+        };
+        // The pool never connects, so this admission fails and Slack redelivers.
+        assert!(queue::admit(&app, &foreign).await.is_err());
+        log.assert_safe(&["private-", "U2", "127.0.0.1", "postgres"]);
+        let admissions = log.named("slack.admission");
+        assert_eq!(admissions.len(), 2);
+        assert_eq!(admissions[0]["outcome"], "ignored");
+        assert_eq!(admissions[0]["reason"], "other_workspace");
+        assert_eq!(admissions[0]["event_ref"], "Ev01ABC");
+        assert_eq!(admissions[0]["ts"], "100.000001");
+        assert_eq!(admissions[1]["outcome"], "failed");
+        assert!(admissions[1]["reason"].starts_with("database"));
+        assert_eq!(admissions[1]["level"], "WARN");
+    }
     #[test]
     fn preserves_paragraphs_and_final_line_while_filtering_mentions() {
         let source = Source {

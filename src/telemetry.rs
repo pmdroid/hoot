@@ -13,7 +13,7 @@ use std::{
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::filter::Targets;
 
-/// Field names allowed on Hoot events and spans. docs/operations.md lists them
+/// Field names allowed on Hoot events and spans. docs/installation.md lists them
 /// for operators. A test checks that the instrumented paths use no others.
 pub const FIELDS: &[&str] = &[
     "message",
@@ -44,6 +44,7 @@ pub const FIELDS: &[&str] = &[
     "log_filter",
     "address",
     "workers",
+    "revision",
 ];
 
 /// Hoot-only level filter. Framework targets stay off because their
@@ -72,9 +73,11 @@ pub fn filter(spec: Option<&str>) -> Result<(Targets, String), &'static str> {
         let module_ok = target == "hoot"
             || target.strip_prefix("hoot::").is_some_and(|rest| {
                 !rest.is_empty()
-                    && rest
-                        .split("::")
-                        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+                    && rest.split("::").all(|p| {
+                        !p.is_empty()
+                            && p.bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    })
             });
         if !module_ok {
             return Err("HOOT_LOG accepts only hoot or hoot::<module> targets");
@@ -83,7 +86,10 @@ pub fn filter(spec: Option<&str>) -> Result<(Targets, String), &'static str> {
             .map_err(|_| "HOOT_LOG level must be off, error, warn, info, debug or trace")?;
         root |= target == "hoot";
         targets = targets.with_target(target, level);
-        effective.push(format!("{target}={}", level.to_string().to_ascii_lowercase()));
+        effective.push(format!(
+            "{target}={}",
+            level.to_string().to_ascii_lowercase()
+        ));
     }
     if !root {
         // Keep the default for the rest of Hoot when only one module is raised.
@@ -145,8 +151,11 @@ pub fn init() -> String {
             .with_ansi(false)
             .without_time()
     });
-    let timed =
-        (!journal).then(|| tracing_subscriber::fmt::layer().with_target(false).with_ansi(ansi));
+    let timed = (!journal).then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_target(false)
+            .with_ansi(ansi)
+    });
     tracing_subscriber::registry()
         .with(targets)
         .with(plain)
@@ -403,6 +412,7 @@ pub(crate) mod capture {
             }
             event.record(&mut Collect(&mut fields));
             fields.insert("level".into(), event.metadata().level().to_string());
+            fields.insert("target".into(), event.metadata().target().into());
             self.0.lock().unwrap().push(fields);
         }
     }
@@ -411,8 +421,9 @@ pub(crate) mod capture {
         /// Install for the current thread. Use a current-thread runtime.
         pub fn start() -> (Self, tracing::subscriber::DefaultGuard) {
             let capture = Self::default();
-            let guard =
-                tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(capture.clone()),
+            );
             tracing::callsite::rebuild_interest_cache();
             (capture, guard)
         }
@@ -425,14 +436,24 @@ pub(crate) mod capture {
                 .filter(|e| e.get("event").map(String::as_str) == Some(name))
                 .collect()
         }
-        /// Every event uses approved field names and contains none of `secrets`.
+        /// No event contains any of `secrets`. Events from the Slack, queue,
+        /// worker and startup paths also have a name and approved fields only.
+        /// Provider and agent events have their own conventions.
         pub fn assert_safe(&self, secrets: &[&str]) {
             for event in self.events() {
-                assert!(event.contains_key("event"), "unnamed event {event:?}");
+                let target = event["target"].as_str();
+                let owned = !["hoot::providers", "hoot::agent", "hoot::plugins"]
+                    .iter()
+                    .any(|prefix| target.starts_with(prefix));
+                if owned {
+                    assert!(event.contains_key("event"), "unnamed event {event:?}");
+                }
                 for (key, value) in &event {
                     let name = key.strip_prefix("span.").unwrap_or(key);
                     assert!(
-                        name == "level" || super::FIELDS.contains(&name),
+                        !owned
+                            || matches!(name, "level" | "target")
+                            || super::FIELDS.contains(&name),
                         "unapproved field {key} in {event:?}"
                     );
                     for secret in secrets {
@@ -485,7 +506,10 @@ mod tests {
     fn instance_names_are_stable_and_cleaned() {
         assert_eq!(instance_name(Some("web-1"), Some("host"), 7), "web-1");
         assert_eq!(instance_name(Some("we b/1\n"), None, 7), "web1");
-        assert_eq!(instance_name(Some("  "), Some("box.local\n"), 7), "box.local-7");
+        assert_eq!(
+            instance_name(Some("  "), Some("box.local\n"), 7),
+            "box.local-7"
+        );
         assert_eq!(instance_name(None, None, 9), "hoot-9");
         assert_eq!(instance_name(Some(&"x".repeat(99)), None, 1).len(), 64);
     }
@@ -503,7 +527,13 @@ mod tests {
         assert_eq!(cause(&literal).detail, Some("job lease lost"));
         let secret = "xoxb-private";
         let formatted = anyhow!("token {secret} rejected");
-        assert_eq!(cause(&formatted), Cause { reason: "error", ..Cause::default() });
+        assert_eq!(
+            cause(&formatted),
+            Cause {
+                reason: "error",
+                ..Cause::default()
+            }
+        );
         let context = Err::<(), _>(sqlx::Error::PoolTimedOut)
             .context("Cannot read migrations")
             .unwrap_err();
@@ -520,7 +550,10 @@ mod tests {
             "https://private.example/?token=1",
         ));
         let io = cause(&io);
-        assert_eq!((io.reason, io.code.as_deref()), ("io", Some("ConnectionRefused")));
+        assert_eq!(
+            (io.reason, io.code.as_deref()),
+            ("io", Some("ConnectionRefused"))
+        );
         let json = anyhow::Error::from(serde_json::from_str::<u8>("private").unwrap_err());
         assert_eq!(cause(&json).reason, "invalid_json");
         let mismatch = anyhow::Error::from(sqlx::migrate::MigrateError::VersionMissing(12));
@@ -531,7 +564,10 @@ mod tests {
 
     #[test]
     fn cli_summaries_keep_hoot_messages_only() {
-        assert_eq!(summary(&anyhow!("Migration mismatch")), "Migration mismatch");
+        assert_eq!(
+            summary(&anyhow!("Migration mismatch")),
+            "Migration mismatch"
+        );
         let name = "DATABASE_URL";
         assert_eq!(summary(&anyhow!("Missing {name}")), "Missing DATABASE_URL");
         let foreign = anyhow::Error::from(std::io::Error::other("postgres://user:pw@db"));
@@ -541,7 +577,10 @@ mod tests {
     #[test]
     fn slack_codes_are_snake_case_only() {
         use serde_json::json;
-        assert_eq!(slack_code(&json!({"error":"not_in_channel"})), Some("not_in_channel"));
+        assert_eq!(
+            slack_code(&json!({"error":"not_in_channel"})),
+            Some("not_in_channel")
+        );
         assert_eq!(slack_code(&json!({"error":"Bearer xoxb-1 bad"})), None);
         assert_eq!(slack_code(&json!({"ok":true})), None);
     }

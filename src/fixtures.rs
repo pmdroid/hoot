@@ -381,3 +381,41 @@ impl Providers for FakeProviders {
         )
     }
 }
+
+/// An App whose pool never connects. Database calls fail quickly.
+pub fn offline_app() -> App {
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(200))
+        .connect_lazy("postgres://hoot@127.0.0.1:1/offline")
+        .unwrap();
+    App::new(db, config()).unwrap()
+}
+
+/// A claimed read job in C1 whose question names a private marker.
+pub fn job(root: &str) -> Job {
+    Job {
+        mention: true,
+        watch_parent: None,
+        proposal: None,
+        id: uuid::Uuid::new_v4(),
+        token: uuid::Uuid::new_v4(),
+        team_id: "T1".into(),
+        generation: 1,
+        channel: "C1".into(),
+        root: root.into(),
+        actor: "U2".into(),
+        ts: root.into(),
+        text: "private-question about checkout".into(),
+        scope_revision: 1,
+        model_revision: 1,
+        model: "google/flash".into(),
+        tools: true,
+        org: "northstar".into(),
+        project: "checkout".into(),
+        project_id: "42".into(),
+        environment: "production".into(),
+        stage: Stage::Send,
+        answer: Some("private-answer".into()),
+        attempts: 1,
+    }
+}

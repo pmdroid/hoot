@@ -580,7 +580,13 @@ impl Slack for Client {
     async fn post(&self, job: &Job, text: &str) -> Delivery {
         let chars = text.chars().count();
         if job.team_id != self.config.team_id || job.generation != self.config.generation {
-            tracing::warn!(event = "slack.reply", outcome = "rejected", reason = "stale_installation", chars, "reply not attempted");
+            tracing::warn!(
+                event = "slack.reply",
+                outcome = "rejected",
+                reason = "stale_installation",
+                chars,
+                "reply not attempted"
+            );
             return Delivery::Rejected;
         }
         let source = Source {
@@ -592,7 +598,13 @@ impl Slack for Client {
         let Some(mut body) = reply(job.id, &job.actor, &job.channel, &job.root, text, &source)
         else {
             let reason = unpostable(&job.actor, &job.channel, &job.root, text);
-            tracing::warn!(event = "slack.reply", outcome = "rejected", reason, chars, "reply not attempted");
+            tracing::warn!(
+                event = "slack.reply",
+                outcome = "rejected",
+                reason,
+                chars,
+                "reply not attempted"
+            );
             return Delivery::Rejected;
         };
         if let Some(proposal) = &job.proposal {
@@ -623,15 +635,41 @@ impl Slack for Client {
                 let code = crate::telemetry::slack_code(&data);
                 let status = status.as_u16();
                 if matches!(delivery, Delivery::Sent(_)) && !truncated {
-                    tracing::info!(event = "slack.reply", outcome, reason, status, chars, elapsed_ms, "Slack reply posted");
+                    tracing::info!(
+                        event = "slack.reply",
+                        outcome,
+                        reason,
+                        status,
+                        chars,
+                        elapsed_ms,
+                        "Slack reply posted"
+                    );
                 } else {
-                    tracing::warn!(event = "slack.reply", outcome, reason, code, status, truncated, chars, elapsed_ms, "Slack reply not cleanly posted");
+                    tracing::warn!(
+                        event = "slack.reply",
+                        outcome,
+                        reason,
+                        code,
+                        status,
+                        truncated,
+                        chars,
+                        elapsed_ms,
+                        "Slack reply not cleanly posted"
+                    );
                 }
                 delivery
             }
             Err(e) => {
                 let c = crate::telemetry::cause(&e);
-                tracing::warn!(event = "slack.reply", outcome = "uncertain", reason = "slack_unreachable", cause = c.detail, chars, elapsed_ms, "Slack reply outcome unknown, the run will reconcile");
+                tracing::warn!(
+                    event = "slack.reply",
+                    outcome = "uncertain",
+                    reason = "slack_unreachable",
+                    cause = c.detail,
+                    chars,
+                    elapsed_ms,
+                    "Slack reply outcome unknown, the run will reconcile"
+                );
                 Delivery::Uncertain
             }
         }

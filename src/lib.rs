@@ -59,7 +59,11 @@ impl App {
             .build()?;
         let config = Arc::new(config);
         let tools = Arc::new(agent::Catalog::bundled()?);
-        tracing::info!(revision = tools.revision(), "tool manifest");
+        tracing::info!(
+            event = "startup.tools",
+            revision = tools.revision(),
+            "tool manifest"
+        );
         Ok(Self {
             db,
             slack: Arc::new(slack::new(http.clone(), config.clone())),

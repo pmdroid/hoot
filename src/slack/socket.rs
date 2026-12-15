@@ -264,8 +264,20 @@ pub(crate) async fn commit(app: &App, envelope: &Value) -> Result<Message> {
             None if tracing::enabled!(tracing::Level::DEBUG) => {
                 let kind = envelope["payload"]["event"]["type"].as_str().unwrap_or("");
                 // Only Slack's fixed event type names, never message fields.
-                let kind = if kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') && kind.len() <= 40 { kind } else { "other" };
-                tracing::debug!(event = "slack.admission", outcome = "ignored", reason = "not_a_question", code = kind, "Slack event skipped");
+                let kind = if kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    && kind.len() <= 40
+                {
+                    kind
+                } else {
+                    "other"
+                };
+                tracing::debug!(
+                    event = "slack.admission",
+                    outcome = "ignored",
+                    reason = "not_a_question",
+                    code = kind,
+                    "Slack event skipped"
+                );
             }
             Some(Incoming::Echo {
                 channel,
@@ -380,7 +392,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     hello(&mut stream, &app.config.app_id).await?;
-    tracing::info!(event = "slack.socket", outcome = "connected", "Slack Socket Mode connected");
+    tracing::info!(
+        event = "slack.socket",
+        outcome = "connected",
+        "Slack Socket Mode connected"
+    );
     let mut pinged = false;
     loop {
         let wait = if pinged { 10 } else { 45 };
@@ -410,7 +426,12 @@ where
                         Some("link_disabled") => "link_disabled",
                         _ => "disconnect",
                     };
-                    tracing::info!(event = "slack.socket", outcome = "disconnected", reason, "Slack asked Hoot to reconnect");
+                    tracing::info!(
+                        event = "slack.socket",
+                        outcome = "disconnected",
+                        reason,
+                        "Slack asked Hoot to reconnect"
+                    );
                     return Ok(());
                 }
                 // On timeout or storage error, drop the connection
@@ -427,7 +448,12 @@ where
                 timeout(Duration::from_secs(3), stream.flush()).await??;
             }
             Message::Close(_) => {
-                tracing::info!(event = "slack.socket", outcome = "disconnected", reason = "closed", "Slack closed the socket");
+                tracing::info!(
+                    event = "slack.socket",
+                    outcome = "disconnected",
+                    reason = "closed",
+                    "Slack closed the socket"
+                );
                 return Ok(());
             }
             _ => {}
@@ -463,7 +489,12 @@ pub async fn run(app: App) -> Result<()> {
             delay = (delay * 2).min(30);
         } else {
             if failures > 0 {
-                tracing::info!(event = "slack.socket", outcome = "recovered", attempt = failures, "Slack connection recovered");
+                tracing::info!(
+                    event = "slack.socket",
+                    outcome = "recovered",
+                    attempt = failures,
+                    "Slack connection recovered"
+                );
             }
             failures = 0;
             crate::telemetry::NOISE.reset("slack.socket");
