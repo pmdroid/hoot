@@ -897,7 +897,7 @@ async fn web_api_uploads_privately_posts_inline_and_downloads_by_direct_message(
     );
     assert_eq!(
         log[10].1,
-        json!({"channel":"C1","user":"U2","thread_ts":ROOT,"text":"Only the person who asked can use these buttons."})
+        json!({"channel":"C1","user":"U2","thread_ts":ROOT,"unfurl_links":false,"unfurl_media":false,"text":"Only the person who asked can use these buttons."})
     );
     // No request to a public channel carries markup.
     for (path, body) in &log {
