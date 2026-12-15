@@ -1,6 +1,6 @@
 // Planner for the http_fixture access declaration. Bundled into the test
 // build only and never registered as a provider.
-import { defineHttpPlugin } from "../../index";
+import { defineHttpPlugin, mcp } from "../../index";
 
 const text = (value: unknown) => {
   if (typeof value !== "string" || value.length > 200) throw new Error("Invalid item");
@@ -35,6 +35,10 @@ export default defineHttpPlugin("http_fixture", {
     project: (_, _args, pages) => ({ title: text(pages.at(-1).title) }),
   },
   search: { plan: (args) => ({ body: { query: text(args.query) } }), project: items },
+  mcpSearch: {
+    plan: (args) => mcp.callTool("lookup", { query: text(args.query) }),
+    project: (data) => items(mcp.result(data)),
+  },
   graph: {
     plan: () => ({ body: { first: 5 } }),
     project: (data) => items(data?.data),

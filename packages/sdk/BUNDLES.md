@@ -144,3 +144,24 @@ approved operation. Review grants, schemas and outbound destinations.
 The kernel, host binary, loader, database and build pipeline are trusted.
 The sandbox does not cover kernel exploits, timing channels or author-side
 Bun builds. Never build uploaded TypeScript on a service host.
+
+## Stateless MCP servers
+
+Run `bunx @pmdroid/hoot init mygateway --mcp` from a project with this SDK installed. The generated plugin uses a public OAuth client, S256 PKCE and one read-only `tools/list` operation. It lists up to 20 names and indicates whether more are available. Server-advertised names and descriptions never register new Hoot tools.
+
+This SDK supports **MCP 2026-07-28 only**. Use `http.mcp("read", origin, route)` for the access declaration and `mcp.listTools()` or `mcp.callTool(...)` from the SDK root for the planner. The SDK includes the matching protocol version and empty client capabilities in `params._meta`. The broker owns the version and Accept headers, validates the body version, and accepts JSON or one complete JSON object in a finite SSE response. Limits and deadlines apply to the entire response. There is no downgrade, session handshake, subscription or bidirectional transport.
+
+### Connect Arcade
+
+1. In the generated `access.ts`, set the API origin to `https://api.arcade.dev`. Keep `/mcp/{gateway}` and set the OAuth URLs to `https://cloud.arcade.dev/oauth2/authorize` and `https://cloud.arcade.dev/oauth2/token`. Keep `mcp` and `offline_access` in the base scopes so reads can refresh. Arcade publishes its [authorization metadata](https://cloud.arcade.dev/.well-known/oauth-authorization-server/oauth2) and [gateway resource metadata](https://api.arcade.dev/.well-known/oauth-protected-resource/mcp/arcade).
+2. Register a public client with token endpoint authentication method `none`, grant types `authorization_code` and `refresh_token`, response type `code` and the exact callback `https://YOUR-HOOT-HOST/auth/plugins/mygateway/callback`. Replace `mygateway` with your actual plugin ID. Supply the resulting client ID in Apps. Hoot does not auto-register clients.
+3. Build and test the plugin, then upload `plugin.hoot` in Apps. Review the destinations, scopes, protocol, tools and gateway binding. Enter the gateway slug, for example `arcade`, and sign in. Test the connection and explicitly activate it in each intended Slack channel.
+4. Changing the gateway requires renewed consent and channel approval. A token bound to one resource cannot be used at another gateway.
+
+### Authoring rules
+
+* Use `publicClient: true` in both `auth.oauth2` and `credential.oauth2`. Only the client ID is collected. Confidential clients still use their secret. OAuth over MCP requires PKCE.
+* Declare `routeFields: ["gateway"]` in `defineAccess`. Each bound field must be a required, unconditional, single-line, public text setting. The host accepts 1–128 ASCII letters, digits, underscores or hyphens. Every operation must bind exactly those whole path segments. Leave planner `params` empty. For a fixed endpoint remove the setting and `routeFields`, and use a literal HTTPS origin and path.
+* The optional OAuth `resource` equals the API origin plus the route template for every operation. The broker expands it from approved settings for authorization, exchange and refresh. Use a separate plugin for a different resource.
+* For each additional remote tool, review its behavior and map a fixed remote name to an explicit Hoot operation with a schema, capabilities, a projection, a skill and response fixtures. For example, a read planner can return `mcp.callTool("lookup_ticket", { id: args.id })`. Validate and project only the fields needed from `mcp.result(reply)`. Never accept an arbitrary remote method or tool name from a model.
+* If the provider genuinely uses the same scopes for reads and writes, a declaration containing a write can opt in with `allowWriteWithoutScope: true` on `credential.oauth2`. Leave `writeScopes` empty. Explicit write consent, a write grant and confirmation are still required. The installed-plugin channel activation flow currently grants reads only.

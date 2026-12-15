@@ -6,7 +6,8 @@
 // it, so editing this file can never widen a plugin's access. Plugin code in
 // QuickJS never sees keys, tokens or URLs: it names an operation and supplies
 // validated parameters, and the host performs the request.
-import type { CredentialField } from "./auth.js";
+import { mcp } from "./mcp.js";
+import { oauthFields, type CredentialField } from "./auth.js";
 
 export const ACCESS_VERSION = 1;
 
@@ -25,6 +26,8 @@ const RESERVED = new Set([
   "proxy-authorization",
   "user-agent",
   "accept-encoding",
+  "accept",
+  "mcp-protocol-version",
 ]);
 /** Largest response the host hands to a plugin, and largest request body. */
 export const MAX_RESPONSE = 1024 * 1024;
@@ -34,6 +37,8 @@ export const MAX_TIMEOUT_MS = 30_000;
 export type Access = "read" | "write";
 
 export interface OperationOptions {
+  /** Opt in to stateless MCP negotiation on a JSON POST. */
+  mcp?: typeof mcp.version;
   /** Exact regional destinations selected by the approved site grant. */
   regions?: Record<string, { origin: string; link: string }>;
   /** Allow the bare plugin name to select this no-argument read in text-only mode. */
@@ -110,9 +115,12 @@ function rest(
   path: string,
   options: OperationOptions,
 ) {
+  if (options.mcp !== undefined && (options.mcp !== mcp.version || method !== "POST"))
+    fail("MCP requires a supported version and POST");
   return {
     access,
     method,
+    ...(options.mcp && { mcp: options.mcp }),
     origin: origin(base),
     route: route(path),
     body: method !== "GET" && method !== "DELETE",
@@ -149,6 +157,13 @@ function document(raw: string): Access {
  * carry a fixed, reviewed document; plans only supply variables.
  */
 export const http = {
+  /** A stateless MCP operation at the SDK's current protocol version. */
+  mcp: (
+    access: Access,
+    base: string,
+    path: string,
+    options: Omit<OperationOptions, "mcp" | "regions"> = {},
+  ) => rest("POST", access, base, path, { ...options, mcp: mcp.version }),
   get: (base: string, path: string, options: OperationOptions = {}) =>
     rest("GET", "read", base, path, options),
   post: (access: Access, base: string, path: string, options: OperationOptions = {}) =>
@@ -264,10 +279,20 @@ export const credential = {
     writeScopes?: string[];
     pkce?: boolean;
     separator?: " " | ",";
+    publicClient?: boolean;
+    allowWriteWithoutScope?: boolean;
+    /** RFC 8707 indicator. Must match the approved operation URL template. */
+    resource?: string;
   }) {
     const { scopes, writeScopes = [], pkce = true, separator = " " } = options;
     const all = [...scopes, ...writeScopes];
     if (
+      typeof pkce !== "boolean" ||
+      (options.publicClient !== undefined && typeof options.publicClient !== "boolean") ||
+      (options.publicClient && !pkce) ||
+      (options.allowWriteWithoutScope !== undefined &&
+        typeof options.allowWriteWithoutScope !== "boolean") ||
+      (options.allowWriteWithoutScope && writeScopes.length > 0) ||
       all.some((s) => typeof s !== "string" || !SCOPE.test(s) || /[,"\\]/.test(s)) ||
       new Set(all).size !== all.length ||
       ![" ", ","].includes(separator)
@@ -275,10 +300,10 @@ export const credential = {
       fail("OAuth scopes");
     return {
       kind: "oauth2" as const,
-      fields: [
-        { name: "client_id", label: "Client ID", kind: "text", max_bytes: 256 },
-        { name: "client_secret", label: "Client secret", kind: "secret", max_bytes: 4096 },
-      ] satisfies CredentialField[],
+      fields: oauthFields(options.publicClient),
+      ...(options.publicClient && { public_client: true }),
+      ...(options.allowWriteWithoutScope && { allow_write_without_scope: true }),
+      ...(options.resource !== undefined && { resource: options.resource }),
       authorization_url: endpoint(options.authorizationUrl),
       token_url: endpoint(options.tokenUrl),
       scopes: [...scopes],
@@ -341,6 +366,8 @@ export interface AccessDeclaration<
   origins: string[];
   credential: Credential;
   operations: Ops;
+  /** Required public setup fields bound by the host to same-named path segments. */
+  routeFields?: string[];
   /** Reviewed sequence for an existing shared connection. The host supplies
    * the resource and authorization mode, never the secret. */
   connection?: {
@@ -358,7 +385,7 @@ export interface AccessDeclaration<
   };
 }
 
-const ACCESS_KEYS = ["plugin", "origins", "credential", "operations", "connection"];
+const ACCESS_KEYS = ["plugin", "origins", "credential", "operations", "connection", "routeFields"];
 
 /** Declare a plugin's network access. Every operation must use a listed origin. */
 export function defineAccess<const Ops extends Record<string, Operation>>(
@@ -377,7 +404,45 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
   if (!names.length || names.some((n) => !OPERATION.test(n))) fail("operation names");
   if (Object.values(operations).filter((op) => op.default_read).length > 1)
     fail("multiple default reads");
+  const bound = declaration.routeFields ?? [];
+  if (
+    !Array.isArray(bound) ||
+    new Set(bound).size !== bound.length ||
+    bound.some((k) => typeof k !== "string" || !NAME.test(k))
+  )
+    fail("route fields");
+  const credential = declaration.credential;
+  if (credential.kind === "oauth2") {
+    if (
+      !credential.pkce &&
+      (credential.public_client || Object.values(operations).some((o) => o.mcp))
+    )
+      fail("Public clients and MCP require PKCE");
+    if (
+      credential.allow_write_without_scope &&
+      (credential.write_scopes.length ||
+        !Object.values(operations).some((o) => o.access === "write"))
+    )
+      fail("write consent requires a write operation without additional scopes");
+  }
   for (const op of Object.values(operations)) {
+    const names = [...route(op.route).matchAll(PLACEHOLDER)].map((m) => m[1]);
+    if (bound.length && (names.length !== bound.length || names.some((n) => !bound.includes(n))))
+      fail("route field mismatch");
+    if (
+      op.mcp !== undefined &&
+      (op.mcp !== mcp.version || op.method !== "POST" || op.graphql !== null || op.regions)
+    )
+      fail("MCP requires a JSON POST");
+    if (
+      credential.kind === "oauth2" &&
+      credential.resource !== undefined &&
+      (credential.resource !== op.origin + op.route ||
+        names.length !== bound.length ||
+        op.regions ||
+        op.query.length)
+    )
+      fail("OAuth resource must match a bound route");
     if ((op.regions || op.clock || op.default_read) && op.access !== "read")
       fail("read-only option");
     if (op.regions && (!Object.keys(op.regions).length || op.route.includes("{")))

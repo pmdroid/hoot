@@ -1,3 +1,4 @@
+export { mcp } from "./mcp.js";
 import { declareSkills, type SkillPlugin, type SkilledProvider } from "./skills.js";
 import type { ProviderTools } from "./tools.js";
 export { defineSkill, type Skill, type SkilledProvider } from "./skills.js";

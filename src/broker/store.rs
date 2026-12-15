@@ -58,6 +58,7 @@ pub(crate) trait GrantLock: Send {
 #[async_trait::async_trait]
 pub(crate) trait Store: Send + Sync {
     /// Admin-configured credential fields for a plugin connection.
+    async fn settings(&self, plugin: &str, connection: &str) -> Result<serde_json::Value>;
     async fn fields(&self, plugin: &str, connection: &str) -> Result<Option<Fields>>;
     async fn put_state(&self, digest: &str, pending: Pending) -> Result<()>;
     /// Atomically remove and return an unexpired state minted for `plugin`
@@ -93,6 +94,7 @@ pub(crate) mod memory {
 
     #[derive(Clone, Default)]
     pub(crate) struct Memory {
+        pub settings: Arc<std::sync::Mutex<HashMap<(String, String), serde_json::Value>>>,
         pub fields: Arc<std::sync::Mutex<HashMap<(String, String), Fields>>>,
         pub states: Arc<std::sync::Mutex<HashMap<String, Pending>>>,
         grants: Arc<std::sync::Mutex<Grants>>,
@@ -144,6 +146,14 @@ pub(crate) mod memory {
 
     #[async_trait::async_trait]
     impl Store for Memory {
+        async fn settings(&self, plugin: &str, connection: &str) -> Result<serde_json::Value> {
+            self.settings
+                .lock()
+                .unwrap()
+                .get(&(plugin.into(), connection.into()))
+                .cloned()
+                .context("missing settings")
+        }
         async fn fields(&self, plugin: &str, connection: &str) -> Result<Option<Fields>> {
             Ok(self
                 .fields

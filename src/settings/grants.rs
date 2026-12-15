@@ -111,6 +111,19 @@ impl GrantLock for Held {
 
 #[async_trait::async_trait]
 impl Store for PgStore {
+    async fn settings(&self, plugin: &str, connection: &str) -> anyhow::Result<Value> {
+        Ok(sqlx::query_scalar(
+            "SELECT settings FROM plugin_settings JOIN workspace USING(team_id)
+            WHERE team_id=$1 AND generation=$2 AND plugin_id=$3 AND connection_id=$4",
+        )
+        .bind(&self.0.config.team_id)
+        .bind(self.0.config.generation)
+        .bind(plugin)
+        .bind(connection)
+        .fetch_one(&self.0.db)
+        .await?)
+    }
+
     async fn fields(&self, plugin: &str, connection: &str) -> anyhow::Result<Option<Fields>> {
         Ok(vault::load(&self.0, plugin, connection)
             .await?

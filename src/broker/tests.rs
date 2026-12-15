@@ -66,6 +66,8 @@ async fn handle(
     body: Bytes,
 ) -> Response {
     let path = uri.path().to_owned();
+    assert_eq!(headers["accept"], "application/json");
+    assert!(!headers.contains_key("mcp-protocol-version"));
     let auth = headers
         .get("authorization")
         .map(|v| v.to_str().unwrap().to_owned())
@@ -82,6 +84,7 @@ async fn handle(
         ("POST", "/oauth/token") => {
             assert_eq!(form["client_id"], "fixture-client");
             assert_eq!(form["client_secret"], "fixture-secret");
+            assert!(!form.contains_key("resource"));
             match form["grant_type"].as_str() {
                 "authorization_code" => {
                     if form["code"] != "good-code"
@@ -707,18 +710,30 @@ async fn api_keys_fill_several_headers() {
     let planned = direct(&b, "key_fixture", "metrics", json!({}));
     let declaration = b.registry.get("key_fixture").unwrap();
     assert!(
-        credential::headers(&b, declaration, SHARED, Access::Read)
-            .await
-            .is_err()
+        credential::headers(
+            &b,
+            declaration,
+            SHARED,
+            Access::Read,
+            &Url::parse("https://api.fixture.example/").unwrap()
+        )
+        .await
+        .is_err()
     );
     store.set_fields(
         "key_fixture",
         SHARED,
         &[("api_key", b"key-a"), ("app_key", b"key-b")],
     );
-    let headers = credential::headers(&b, declaration, SHARED, Access::Read)
-        .await
-        .unwrap();
+    let headers = credential::headers(
+        &b,
+        declaration,
+        SHARED,
+        Access::Read,
+        &Url::parse("https://api.fixture.example/").unwrap(),
+    )
+    .await
+    .unwrap();
     let names: Vec<_> = headers.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["X-Api-Key", "X-Application-Key"]);
     assert_eq!(
@@ -753,9 +768,15 @@ async fn private_keys_sign_on_the_host_and_exchange_for_installation_tokens() {
     );
     let b = broker(&store, &url);
     let declaration = b.registry.get("app_fixture").unwrap();
-    let headers = credential::headers(&b, declaration, SHARED, Access::Read)
-        .await
-        .unwrap();
+    let headers = credential::headers(
+        &b,
+        declaration,
+        SHARED,
+        Access::Read,
+        &Url::parse("https://api.fixture.example/").unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(headers[0].1.as_str(), "Bearer installation-token");
     let planned = direct(
         &b,
@@ -785,9 +806,15 @@ async fn private_keys_sign_on_the_host_and_exchange_for_installation_tokens() {
         ],
     );
     assert!(
-        credential::headers(&b, declaration, SHARED, Access::Read)
-            .await
-            .is_err()
+        credential::headers(
+            &b,
+            declaration,
+            SHARED,
+            Access::Read,
+            &Url::parse("https://api.fixture.example/").unwrap()
+        )
+        .await
+        .is_err()
     );
     server.abort();
 }
@@ -979,9 +1006,15 @@ async fn regional_reads_are_bound_to_one_exact_granted_site() -> Result<()> {
         let b = make(json!({"site":"datadoghq.eu"}));
         if let Ok(b) = b.paired("datadog", key) {
             assert!(
-                credential::headers(&b, registry.get("datadog")?, SHARED, Access::Read)
-                    .await
-                    .is_err()
+                credential::headers(
+                    &b,
+                    registry.get("datadog")?,
+                    SHARED,
+                    Access::Read,
+                    &Url::parse("https://api.fixture.example/").unwrap()
+                )
+                .await
+                .is_err()
             );
         }
     }
@@ -1000,3 +1033,5 @@ fn approval_rejects_retargeting_a_read_only_post() {
     plugin.operations.get_mut("logs").unwrap().route = "/api/v2/logs/delete".into();
     assert!(Registry::new(manifest, approvals()).get("datadog").is_err());
 }
+
+mod stateless;

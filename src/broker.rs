@@ -25,6 +25,7 @@ pub(crate) mod connection;
 mod credential;
 pub(crate) mod graphql;
 pub(crate) mod manifest;
+mod mcp;
 pub(crate) mod oauth;
 pub(crate) mod policy;
 pub(crate) mod principal;
@@ -221,6 +222,7 @@ pub(crate) struct Planned {
     operation: String,
     access: Access,
     method: Method,
+    mcp: Option<String>,
     url: Url,
     body: Option<Value>,
     max_bytes: usize,
@@ -423,8 +425,29 @@ impl Broker {
         Ok(source)
     }
 
+    async fn route_params(&self, declaration: &Declaration, connection: &str) -> Result<Value> {
+        if declaration.route_fields.is_empty() {
+            return Ok(self.resource.clone());
+        }
+        let settings = self
+            .store()?
+            .settings(&declaration.plugin, connection)
+            .await?;
+        Ok(Value::Object(declaration.route_params(&settings)?))
+    }
+
     /// Run the plugin's planner and validate the single call it asks for.
     pub async fn plan(&self, plugin: &str, operation: &str, args: Value) -> Result<Planned> {
+        self.plan_for(plugin, operation, args, &self.resource).await
+    }
+
+    async fn plan_for(
+        &self,
+        plugin: &str,
+        operation: &str,
+        args: Value,
+        resource: &Value,
+    ) -> Result<Planned> {
         let declaration = self.registry.get(plugin)?;
         ensure!(
             declaration.connection.is_none(),
@@ -438,7 +461,7 @@ impl Broker {
         let source = self.planner(plugin).await?;
         let mut args = args;
         if !op.regions.is_empty() {
-            ensure!(op.supports(&self.resource), "unsupported site");
+            ensure!(op.supports(resource), "unsupported site");
         }
         if op.clock {
             args["now"] = json!(chrono::Utc::now().timestamp());
@@ -446,15 +469,7 @@ impl Broker {
         let input = json!({"operation": operation, "args": args, "results": []});
         let step = source.run(input.clone()).await?;
         self.accept_step().await?;
-        Self::validate(
-            &self.resource,
-            declaration,
-            operation,
-            op,
-            step,
-            input,
-            source,
-        )
+        Self::validate(resource, declaration, operation, op, step, input, source)
     }
 
     fn validate(
@@ -476,7 +491,14 @@ impl Broker {
             call.len() == 4 && call.get("operation").and_then(Value::as_str) == Some(operation),
             "mismatched call"
         );
-        let params = take_object(call, "params")?;
+        let mut params = take_object(call, "params")?;
+        if !declaration.route_fields.is_empty() {
+            ensure!(
+                params.is_empty() && op.supports(resource),
+                "route parameters are host-owned"
+            );
+            params = declaration.route_params(resource)?;
+        }
         let query = take_object(call, "query")?;
         let body = match call.remove("body") {
             Some(Value::Null) => None,
@@ -519,6 +541,13 @@ impl Broker {
             }
             (None, None) => None,
         };
+        if let Some(version) = &op.mcp {
+            let request = body.as_ref().context("MCP requires a JSON body")?;
+            ensure!(
+                request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == *version,
+                "MCP version mismatch"
+            );
+        }
         if let Some(body) = &body {
             ensure!(
                 serde_json::to_vec(body)?.len() <= MAX_BODY,
@@ -526,19 +555,24 @@ impl Broker {
             );
         }
         let method = Method::from_bytes(op.method.as_bytes())?;
-        let digest = hex(&Sha256::digest(serde_json::to_vec(&json!([
+        let mut identity = json!([
             "hoot/plugin-call/v1",
             declaration.plugin,
             operation,
             op.method,
             url.as_str(),
             body
-        ]))?));
+        ]);
+        if let Some(version) = &op.mcp {
+            identity = json!(["hoot/mcp-call/v1", version, identity]);
+        }
+        let digest = hex(&Sha256::digest(serde_json::to_vec(&identity)?));
         Ok(Planned {
             plugin: declaration.plugin.clone(),
             operation: operation.into(),
             access: op.access,
             method,
+            mcp: op.mcp.clone(),
             url,
             body,
             max_bytes: op.max_bytes,
@@ -585,7 +619,8 @@ impl Broker {
         loop {
             self.check().await?;
             let headers =
-                credential::headers(self, declaration, connection, planned.access).await?;
+                credential::headers(self, declaration, connection, planned.access, &planned.url)
+                    .await?;
             let response = match planned.access {
                 Access::Read => self.read(&planned, &headers).await?.0,
                 Access::Write => {
@@ -629,12 +664,15 @@ impl Broker {
         args: Value,
         fields: Option<&store::Fields>,
     ) -> Result<Value> {
-        let plan = self.plan(plugin, op, args).await?;
+        let resource = self
+            .route_params(self.registry.get(plugin)?, connection)
+            .await?;
+        let plan = self.plan_for(plugin, op, args, &resource).await?;
         ensure!(plan.access == Access::Read, "setup requires read");
         let d = self.registry.get(plugin)?;
         let headers = match fields {
             Some(fields) => credential::setup_headers(self, d, fields).await?,
-            None => credential::headers(self, d, connection, Access::Read).await?,
+            None => credential::headers(self, d, connection, Access::Read, &plan.url).await?,
         };
         let (response, _) = self.read(&plan, &headers).await?;
         let mut input = plan.input;
@@ -748,10 +786,11 @@ impl Broker {
         planned: &Planned,
         headers: &[(String, Zeroizing<String>)],
     ) -> Result<(Value, String), Failure> {
-        let mut req = self
-            .http
-            .request(planned.method.clone(), self.wire(&planned.url))
-            .header("Accept", "application/json");
+        let mut req = mcp::negotiate(
+            self.http
+                .request(planned.method.clone(), self.wire(&planned.url)),
+            planned.mcp.as_deref(),
+        );
         for (name, value) in headers {
             let mut value = reqwest::header::HeaderValue::from_str(value)
                 .map_err(|_| Failure::Rejected(anyhow!("invalid credential")))?;
@@ -764,7 +803,13 @@ impl Broker {
         if let Some(r) = &self.runtime {
             r.check().await.map_err(Failure::Rejected)?;
         }
-        receive_page(req, planned.max_bytes, planned.timeout).await
+        receive_page(
+            req,
+            planned.max_bytes,
+            planned.timeout,
+            planned.mcp.is_some(),
+        )
+        .await
     }
 
     /// Admin discovery uses a session-bound candidate or a resolved workspace
@@ -797,11 +842,11 @@ impl Broker {
         let manifest::Credential::ApiKey { headers, .. } = &d.credential else {
             bail!("unsupported placement")
         };
-        let mut req = self
-            .http
-            .request(plan.method, self.wire(&plan.url))
-            .header("Accept", "application/json")
-            .header("User-Agent", "Hoot");
+        let mut req = mcp::negotiate(
+            self.http.request(plan.method, self.wire(&plan.url)),
+            plan.mcp.as_deref(),
+        )
+        .header("User-Agent", "Hoot");
         for h in headers {
             let prefix = &h.prefix;
             let raw = Zeroizing::new(format!("{prefix}{}", credential::text(fields, &h.field)?));
@@ -812,7 +857,7 @@ impl Broker {
         if let Some(body) = plan.body {
             req = req.json(&body);
         }
-        receive_page(req, plan.max_bytes, plan.timeout)
+        receive_page(req, plan.max_bytes, plan.timeout, plan.mcp.is_some())
             .await
             .map_err(Into::into)
     }
@@ -879,7 +924,7 @@ async fn receive(
     limit: usize,
     deadline: Duration,
 ) -> Result<Value, Failure> {
-    receive_page(req, limit, deadline)
+    receive_page(req, limit, deadline, false)
         .await
         .map(|(body, _)| body)
 }
@@ -888,6 +933,7 @@ async fn receive_page(
     req: reqwest::RequestBuilder,
     limit: usize,
     deadline: Duration,
+    mcp: bool,
 ) -> Result<(Value, String), Failure> {
     tokio::time::timeout(deadline, async {
         let mut response = req.send().await.map_err(|e| {
@@ -930,9 +976,20 @@ async fn receive_page(
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body)
-            .map(|value| (value, links))
-            .map_err(|_| Failure::Unknown(anyhow!("invalid provider response")))
+        let event_stream = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
+        let value = if event_stream {
+            mcp.then(|| mcp::single_event(&body)).flatten()
+        } else {
+            serde_json::from_slice(&body).ok()
+        };
+        value
+            .map(|v| (v, links))
+            .ok_or_else(|| Failure::Unknown(anyhow!("invalid provider response")))
     })
     .await
     .map_err(|_| Failure::Unknown(anyhow!("provider timeout")))?

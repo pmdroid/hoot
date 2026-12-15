@@ -184,6 +184,14 @@ node check.js
 cli() { bunx --no-install @pmdroid/hoot "$@"; }
 reject() { if "$@" >/dev/null 2>&1; then echo "Unexpected success: $*" >&2; exit 1; fi; }
 reject cli init ../outside
+(
+  cli init gateway --mcp
+  cd plugins/gateway
+  "$sdk/node_modules/.bin/tsc" --strict --skipLibCheck --target ES2022 --module NodeNext --noEmit ./*.ts
+  cli test
+  cli build
+  if [[ -n "${HOOT_BIN:-}" ]]; then "$HOOT_BIN" check-bundle plugin.hoot "$(sha256sum plugin.hoot | cut -d' ' -f1)"; fi
+)
 for dir in first different/depth; do
   mkdir -p "$dir"
   (

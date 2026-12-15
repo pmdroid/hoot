@@ -39,6 +39,9 @@ pub(crate) struct Approval {
     pub legacy_fields: Vec<String>,
     /// Pin reviewed HTTP methods and paths for sensitive read operations.
     pub routes: BTreeMap<String, String>,
+    pub mcp: BTreeMap<String, String>,
+    #[serde(rename = "routeFields")]
+    pub route_fields: Vec<String>,
     /// Every operation by name with its reviewed read/write class.
     pub operations: BTreeMap<String, Access>,
     /// The credential kind and its fixed destinations.
@@ -60,6 +63,11 @@ pub(crate) enum Approved {
     Oauth2 {
         authorization_url: String,
         token_url: String,
+        #[serde(default)]
+        public_client: bool,
+        #[serde(default)]
+        allow_write_without_scope: bool,
+        resource: Option<String>,
     },
     /// `exchange` is the full origin plus route template, or absent when the
     /// signed JWT itself is the credential.
@@ -94,11 +102,19 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
                 .is_none_or(|c| approval.oauth.contains_key(&c.oauth)),
         "unapproved shared read declaration"
     );
+    ensure!(
+        declaration.route_fields == approval.route_fields,
+        "unapproved route fields"
+    );
     for origin in &declaration.origins {
         ensure!(approval.origins.contains(origin), "unapproved origin");
     }
     for (name, op) in &declaration.operations {
-        if !approval.routes.is_empty() {
+        ensure!(
+            op.mcp.as_ref() == approval.mcp.get(name),
+            "unapproved MCP version"
+        );
+        if !approval.routes.is_empty() || op.mcp.is_some() || !declaration.route_fields.is_empty() {
             ensure!(
                 approval.routes.get(name) == Some(&format!("{} {}", op.method, op.route)),
                 "unapproved operation route"
@@ -160,14 +176,24 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
             Credential::Oauth2 {
                 authorization_url,
                 token_url,
+                public_client,
+                allow_write_without_scope,
+                resource,
                 ..
             },
             Approved::Oauth2 {
                 authorization_url: a,
                 token_url: t,
+                public_client: public,
+                allow_write_without_scope: same_scope,
+                resource: approved_resource,
             },
         ) => ensure!(
-            authorization_url == a && token_url == t,
+            authorization_url == a
+                && token_url == t
+                && public_client == public
+                && allow_write_without_scope == same_scope
+                && resource == approved_resource,
             "unapproved OAuth destination"
         ),
         (Credential::PrivateKey { exchange, .. }, Approved::PrivateKey { exchange: allowed }) => {

@@ -854,3 +854,92 @@ async fn embedded_read_upgrade_keeps_grants_and_secrets(db: PgPool) -> Result<()
     assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
     Ok(())
 }
+
+/// Built with the packaged CLI via `hoot init example --mcp` and `hoot build`.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool) -> Result<()> {
+    use crate::broker::oauth;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut p = Pilot::new(db.clone()).await?;
+    let bytes = include_bytes!("../../tests/fixtures/mcp.hoot");
+    let staged = p
+        .post(
+            "/api/apps/stage",
+            json!({"kind":"local","bytes":STANDARD.encode(bytes)}),
+        )
+        .await?;
+    p.post("/api/apps/installs",json!({"action":"approve","id":staged["id"],"digest":digest(bytes),"approve_capabilities":true})).await?;
+    let view = load(&p.app, None).await?;
+    let schema = &view.setup.entry("example").unwrap().revision;
+    let connect = json!({"revision":0,"auth":"example","schema_revision":schema,"fields":{"client_id":"public-test"},"values":{"gateway":"support"}});
+    let result = p
+        .post("/api/apps/setup/example/connect", connect.clone())
+        .await?;
+    let mut request = Request::get(result["location"].as_str().unwrap()).body(Body::empty())?;
+    request.headers_mut().extend(p.headers.clone());
+    let response = web::router(p.app.clone()).oneshot(request).await?;
+    let url = url::Url::parse(response.headers()[header::LOCATION].to_str()?)?;
+    let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(params["code_challenge_method"], "S256");
+    assert_eq!(
+        params["resource"],
+        "https://api.example.example/mcp/support"
+    );
+    let session: String =
+        sqlx::query_scalar("SELECT session_id FROM plugin_oauth_state WHERE plugin_id='example'")
+            .fetch_one(&db)
+            .await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let challenge = params["code_challenge"].clone();
+    let mock=axum::Router::new()
+        .route("/oauth2/token",axum::routing::post(move |body:axum::body::Bytes| async move {
+            let form:std::collections::HashMap<_,_>=url::form_urlencoded::parse(&body).into_owned().collect();
+            assert!(!form.contains_key("client_secret"));
+            assert_eq!(form["resource"],"https://api.example.example/mcp/support");
+            assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())),challenge);
+            axum::Json(json!({"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600}))
+        }))
+        .route("/mcp/support",axum::routing::post(|headers:HeaderMap,axum::Json(r):axum::Json<Value>| async move {
+            assert_eq!(headers["authorization"],"Bearer access-1");
+            assert_eq!(headers["mcp-protocol-version"],"2026-07-28");
+            assert_eq!(r["method"],"tools/list");
+            assert_eq!(r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"2026-07-28");
+            axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup"}]}}))
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    p.app.http = crate::broker::tests::client();
+    let broker = view.installed["example"]
+        .broker(&p.app, "example", None)
+        .with_rewrite(&base);
+
+    oauth::finish(
+        &broker,
+        "example",
+        &session,
+        &params["state"],
+        "code",
+        &p.app.config.public_url,
+    )
+    .await?;
+    drop(broker);
+    Arc::get_mut(&mut p.app.setup).unwrap().endpoint = Some(base);
+    let activation = json!({"revision":workspace(&p.app).await?.revision,"channel":"C1","plugin":{"id":"example","revision":1,"connection":1}});
+    p.post("/api/settings/activate", activation).await?;
+    let saved:Value=sqlx::query_scalar("SELECT resource FROM channel_grants WHERE plugin_id='example' AND channel='C1' AND approved").fetch_one(&db).await?;
+    assert_eq!(saved, json!({"gateway":"support"}));
+    let mut next = connect;
+    next["revision"] = json!(1);
+    next["values"]["gateway"] = json!("sales");
+    p.post("/api/apps/setup/example/connect", next).await?;
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT approved FROM channel_grants WHERE plugin_id='example' AND channel='C1'"
+        )
+        .fetch_one(&db)
+        .await?
+    );
+    server.abort();
+    Ok(())
+}

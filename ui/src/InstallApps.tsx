@@ -38,7 +38,11 @@ type Release = {
   version: string;
   access: {
     origins: string[];
-    operations: Record<string, { access: string; method: string; route: string; origin: string }>;
+    routeFields?: string[];
+    operations: Record<
+      string,
+      { access: string; method: string; route: string; origin: string; mcp?: string }
+    >;
     credential: { kind: string; fields: { name: string; label: string }[] };
   };
   tools: {
@@ -71,6 +75,7 @@ type Review = Pending & {
 
 function permissions(r: Release) {
   return [
+    ...(r.access.routeFields ?? []).map((name) => "Route setting " + name),
     ...r.access.origins.map((o) => "Destination " + o),
     ...Object.entries(r.access.operations).map(
       ([name, op]) =>
@@ -168,10 +173,14 @@ function ReviewDetails({
         {candidate.access.origins.join(", ")} · {candidate.access.credential.kind} ·{" "}
         {candidate.access.credential.fields.map((f) => f.label).join(", ")}
       </div>
+      {candidate.access.routeFields?.length ? (
+        <div>Route settings · {candidate.access.routeFields.join(", ")}</div>
+      ) : null}
       {Object.entries(candidate.access.operations).map(([id, op]) => (
         <div key={id}>
           {id} · {op.access} · {op.method} {op.origin}
           {op.route}
+          {op.mcp && " · MCP " + op.mcp}
         </div>
       ))}
       <details>
