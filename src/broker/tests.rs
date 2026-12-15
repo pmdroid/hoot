@@ -68,6 +68,8 @@ async fn handle(
     let path = uri.path().to_owned();
     assert_eq!(headers["accept"], "application/json");
     assert!(!headers.contains_key("mcp-protocol-version"));
+    assert!(!headers.contains_key("mcp-method"));
+    assert!(!headers.contains_key("mcp-name"));
     let auth = headers
         .get("authorization")
         .map(|v| v.to_str().unwrap().to_owned())
@@ -323,6 +325,8 @@ fn host_rejects_declarations_the_sdk_would_reject() {
             json!("https://evil.example"),
         ),
         ("/plugins/1/credential/headers/0/name", json!("Cookie")),
+        ("/plugins/1/credential/headers/0/name", json!("Mcp-Method")),
+        ("/plugins/1/credential/headers/0/name", json!("MCP-NAME")),
     ] {
         let original = manifest.pointer(path).unwrap().clone();
         *manifest.pointer_mut(path).unwrap() = value;

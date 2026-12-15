@@ -23,6 +23,8 @@ const RESERVED: &[&str] = &[
     "accept-encoding",
     "accept",
     "mcp-protocol-version",
+    "mcp-method",
+    "mcp-name",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

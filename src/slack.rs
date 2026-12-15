@@ -723,7 +723,7 @@ impl Slack for Client {
             valid_id(channel, "C") && valid_id(user, "UW") && thread.is_none_or(timestamp),
             "invalid ephemeral target"
         );
-        let mut body = json!({"channel":channel,"user":user,"text":text});
+        let mut body = json!({"channel":channel,"user":user,"text":text,"unfurl_links":false,"unfurl_media":false});
         if let Some(thread) = thread {
             body["thread_ts"] = json!(thread);
         }

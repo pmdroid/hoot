@@ -221,10 +221,22 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
   await expect(page.getByRole("textbox", { name: /^API key/ })).toBeFocused();
 
   const tested = exchange(1);
+  const login = "https://auth.example.example/continue?code=example";
+  api.expect({
+    path: tested.path,
+    body: tested.request!,
+    response: { ok: false, authorization_urls: [login] },
+  });
+  await page.getByRole("textbox", { name: /^API key/ }).fill("sk-example");
+  await button(page, "Test connection").click();
+  const link = page.getByRole("link", { name: login });
+  await expect(link).toHaveAttribute("href", login);
+  await expect(link).toHaveAttribute("rel", "noopener noreferrer");
   api.expect({ path: tested.path, body: tested.request!, response: tested.response });
   await page.getByRole("textbox", { name: /^API key/ }).fill("sk-example");
   await button(page, "Test connection").click();
   await expect(page.getByText(/^Connection works\. Save within 5 minutes/)).toBeVisible();
+  await expect(link).toHaveCount(0);
 
   // Keyboard only: open, move and choose. A source without inputs sends none.
   api.expect({

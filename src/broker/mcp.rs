@@ -1,15 +1,32 @@
-//! Stateless MCP only. The declared version controls both request headers.
+//! Stateless MCP only. Routing headers come from the validated request.
 //! The caller applies the original HTTP deadline and byte limit to the entire frame.
 use reqwest::RequestBuilder;
 use serde_json::Value;
 
-pub(super) fn negotiate(req: RequestBuilder, version: Option<&str>) -> RequestBuilder {
-    match version {
-        Some(v) => req
-            .header("Accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", v),
-        None => req.header("Accept", "application/json"),
+pub(super) fn negotiate(
+    req: RequestBuilder,
+    version: Option<&str>,
+    body: Option<&Value>,
+) -> RequestBuilder {
+    let Some(version) = version else {
+        return req.header("Accept", "application/json");
+    };
+    let req = req
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", version);
+    let Some(body) = body else {
+        return req;
+    };
+    let Some(method) = body["method"].as_str() else {
+        return req;
+    };
+    let req = req.header("Mcp-Method", method);
+    if method == "tools/call"
+        && let Some(name) = body["params"]["name"].as_str().filter(|s| tool_name(s))
+    {
+        return req.header("Mcp-Name", name);
     }
+    req
 }
 
 /// One complete event, possibly split across several data lines. Comments and
@@ -80,4 +97,106 @@ fn dynamic_mcp_calls_require_write_access() {
     assert!(!permitted(&req, Write, None));
     req["method"] = Value::from("initialize");
     assert!(!permitted(&req, Read, None));
+}
+
+/// Keep external URLs out of errors, tracing, planner results and Rig context.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Login(pub(crate) Vec<url::Url>);
+
+impl std::fmt::Display for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MCP requires external authorization")
+    }
+}
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::error::Error for Login {}
+
+fn login_url(params: &Value, d: &super::Declaration) -> Option<url::Url> {
+    if params["mode"] != "url" {
+        return None;
+    }
+    let raw = params["url"].as_str()?;
+    if raw.len() > 2048 || raw.contains(['<', '>', '|', '\\', '`']) {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.as_str() != raw
+    {
+        return None;
+    }
+    let trusted = d.origins.contains(&url.origin().ascii_serialization())
+        || matches!(&d.credential,super::manifest::Credential::Oauth2{authorization_url,..}
+            if url::Url::parse(authorization_url).is_ok_and(|a|a.origin()==url.origin()));
+    trusted.then_some(url)
+}
+
+fn login(value: &Value, d: &super::Declaration) -> Option<Login> {
+    let mut urls = Vec::new();
+    if value["result"]["resultType"] == "input_required" {
+        for request in value["result"]["inputRequests"].as_object()?.values() {
+            if request["method"] != "elicitation/create" || urls.len() >= 4 {
+                return None;
+            }
+            urls.push(login_url(&request["params"], d)?);
+        }
+    } else {
+        for params in value["error"]["data"]["elicitations"].as_array()? {
+            if urls.len() >= 4 {
+                return None;
+            }
+            urls.push(login_url(params, d)?);
+        }
+    }
+    (!urls.is_empty()).then_some(Login(urls))
+}
+
+pub(super) fn check_reply(
+    value: &Value,
+    d: &super::Declaration,
+    status: reqwest::StatusCode,
+) -> Result<(), super::Failure> {
+    use super::Failure;
+    use anyhow::anyhow;
+    let code = value["error"]["code"].as_i64();
+    if let Some(code) = code
+        && value["jsonrpc"] == "2.0"
+    {
+        tracing::warn!(
+            event = "plugin.mcp",
+            plugin = d.plugin,
+            reason = "mcp_error",
+            code,
+            status = status.as_u16(),
+            "MCP request failed"
+        );
+    }
+    if value["jsonrpc"] != "2.0"
+        || value["id"] != 1
+        || (value.get("error").is_some() && value.get("result").is_some())
+    {
+        return Err(Failure::Unknown(anyhow!("invalid MCP response")));
+    }
+    if value["result"]["resultType"] == "input_required" || code == Some(-32042) {
+        if let Some(login) = login(value, d) {
+            return Err(Failure::Rejected(login.into()));
+        }
+        tracing::warn!(
+            event = "plugin.mcp",
+            plugin = d.plugin,
+            reason = "unsupported_elicitation",
+            "MCP input unavailable"
+        );
+        return Err(Failure::Rejected(anyhow!("unsupported MCP input")));
+    }
+    if value.get("error").is_some() {
+        return Err(Failure::Rejected(anyhow!("MCP request failed")));
+    }
+    Ok(())
 }

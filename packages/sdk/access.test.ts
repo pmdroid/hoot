@@ -102,7 +102,7 @@ test("limits and GraphQL documents are bounded and classified", () => {
 
 test("credentials are placed only into declared, non-reserved headers", () => {
   const fields = [{ name: "key", label: "Key", kind: "secret" as const, max_bytes: 64 }];
-  for (const name of ["Host", "Cookie", "Content-Type", "bad header"])
+  for (const name of ["Host", "Cookie", "Content-Type", "Mcp-Method", "MCP-NAME", "bad header"])
     expect(() => credential.apiKey({ fields, headers: [{ name, field: "key" }] })).toThrow();
   expect(() =>
     credential.apiKey({ fields, headers: [{ name: "X-Key", field: "missing" }] }),

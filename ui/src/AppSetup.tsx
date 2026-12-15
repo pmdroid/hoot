@@ -226,7 +226,11 @@ function SetupForm({
   }));
   const [draft, setDraft] = useState<string>();
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [notice, setNotice] = useState<{ message?: string; error?: unknown }>({});
+  const [notice, setNotice] = useState<{
+    message?: string;
+    error?: unknown;
+    authorizationUrls?: URL[];
+  }>({});
   const stored = [
     ...(connection?.stored ?? []),
     ...(configured ? config.fields.map((f) => f.name) : []),
@@ -237,6 +241,7 @@ function SetupForm({
 
   // Editing a field retires its error, and the summary once none remain.
   function forget(id: string) {
+    if (notice.authorizationUrls) setNotice({});
     setErrors((current) => {
       if (!(id in current)) return current;
       const { [id]: _, ...rest } = current;
@@ -363,6 +368,18 @@ function SetupForm({
         }),
       );
       if (signal.aborted) return;
+      if (result.ok === false) {
+        setDraft(undefined);
+        const authorizationUrls = result.authorization_urls.map((raw) => {
+          const url = new URL(raw);
+          if (url.protocol !== "https:" || url.username || url.password || url.href !== raw) {
+            throw new Error("Invalid authorization URL");
+          }
+          return url;
+        });
+        setNotice({ authorizationUrls });
+        return;
+      }
       setDraft(result.candidate);
       setNotice({
         message: result.candidate
@@ -704,6 +721,30 @@ function SetupForm({
             </section>
           );
         })}
+        {notice.authorizationUrls && (
+          <section role="status" style={{ overflowWrap: "anywhere" }}>
+            <strong>Additional authorization required</strong>
+            <p>
+              Check the destination before continuing. Access may be shared with everyone using this
+              connection.
+            </p>
+            {notice.authorizationUrls.map((url, i) => (
+              <p key={i}>
+                <strong>{url.origin}</strong>
+                <br />
+                <a
+                  href={url.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  referrerPolicy="no-referrer"
+                >
+                  {url.href}
+                </a>
+              </p>
+            ))}
+            <p>After signing in, select Test connection again.</p>
+          </section>
+        )}
         <Notice message={notice.message} error={notice.error} good={!!notice.message} />
         <div className="actions">
           <button type="submit" className="button primary" disabled={busy || !auth}>
