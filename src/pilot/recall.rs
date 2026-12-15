@@ -143,7 +143,7 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
             .filter(|n| n.starts_with("memory_"))
             .collect();
         names.sort();
-        assert_eq!(names, ["memory_read", "memory_search"]);
+        assert_eq!(names, ["memory_read", "memory_save", "memory_search"]);
         assert_eq!(
             prompts[1]["messages"]
                 .as_array()
