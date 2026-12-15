@@ -102,7 +102,7 @@ Hoot does not refresh Slack tokens automatically. If you enable [Slack token rot
 
 ## Reading answers
 
-Hoot formats short headings, bold and italic text, lists, inline code and fenced code for Slack. Supported GitHub, Linear, Sentry and Datadog links appear as labeled sources below the answer. Approval previews keep the exact text of the proposed action.
+Hoot formats short headings, bold and italic text, lists, inline code and fenced code for Slack. Ask for a specific issue or pull request link when you need it. Hoot places requested or essential links inline after checking the current investigation’s evidence. It omits routine source lists and explains missing information when it affects the answer. Approval previews keep the exact text of the proposed action.
 
 ## Work in a shared channel
 

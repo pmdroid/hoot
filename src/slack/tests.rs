@@ -24,7 +24,16 @@ fn incoming(payload: &Value) -> Option<Incoming> {
 
 fn echo(id: Uuid) -> Value {
     let mut payload = human();
-    let mut body = reply(id, "U2", "C1", ROOT, "all clear", &source()).unwrap();
+    let mut body = reply(
+        id,
+        "U2",
+        "C1",
+        ROOT,
+        "all clear",
+        &source(),
+        "https://hoot.example",
+    )
+    .unwrap();
     body.as_object_mut().unwrap().extend(
         json!({
             "type":"message","ts":TS,"user":"UHOOT","app_id":"A1","bot_id":"B1"
@@ -121,7 +130,16 @@ fn a_receipt_requires_our_bot_and_round_trips_the_run_id() {
 #[test]
 fn reply_mentions_only_the_requester_and_does_not_broadcast() {
     let untrusted = format!("{}<!channel> <@U3>", "🦉".repeat(3000));
-    let body = reply(Uuid::new_v4(), "U2", "C1", ROOT, &untrusted, &source()).unwrap();
+    let body = reply(
+        Uuid::new_v4(),
+        "U2",
+        "C1",
+        ROOT,
+        &untrusted,
+        &source(),
+        "https://hoot.example",
+    )
+    .unwrap();
     assert_eq!(body["channel"], "C1");
     assert_eq!(body["thread_ts"], ROOT);
     assert_eq!(body["reply_broadcast"], false);
@@ -133,31 +151,65 @@ fn reply_mentions_only_the_requester_and_does_not_broadcast() {
     assert_eq!(body["blocks"][1]["expand"], true);
     assert_eq!(body["blocks"][2]["expand"], true);
     assert_eq!(body["blocks"][2]["text"]["type"], "mrkdwn");
-    assert!(reply(Uuid::new_v4(), "U2><!channel", "C1", ROOT, "x", &source()).is_none());
+    assert!(
+        reply(
+            Uuid::new_v4(),
+            "U2><!channel",
+            "C1",
+            ROOT,
+            "x",
+            &source(),
+            "https://hoot.example"
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn setup_and_confirmed_action_links_remain_clickable() {
+    let text = "Open <https://hoot.example> or <https://linear.app/acme/issue/PAS-42>.";
+    let body = reply(
+        Uuid::new_v4(),
+        "U2",
+        "C1",
+        ROOT,
+        text,
+        &source(),
+        "https://hoot.example",
+    )
+    .unwrap();
+    assert_eq!(
+        body["blocks"][1]["text"]["text"],
+        "Open <https://hoot.example|Hoot Apps> or <https://linear.app/acme/issue/PAS-42|Linear PAS-42>."
+    );
 }
 
 #[test]
 fn only_canonical_scoped_sentry_citations_become_links() {
-    let answer = "Timeouts.\n\nSentry #17 · https://northstar.sentry.io/issues/17/?project=42&environment=production";
-    let body = reply(Uuid::new_v4(), "U2", "C1", ROOT, answer, &source()).unwrap();
-    let blocks = &body["blocks"];
-    assert_eq!(blocks[1]["text"]["text"], "Timeouts.");
-    assert_eq!(blocks[2]["type"], "context");
+    let url = "https://northstar.sentry.io/issues/17/?project=42&environment=production";
+    let answer = format!("Timeouts in <{url}>.");
+    let body = reply(
+        Uuid::new_v4(),
+        "U2",
+        "C1",
+        ROOT,
+        &answer,
+        &source(),
+        "https://hoot.example",
+    )
+    .unwrap();
+    assert_eq!(body["blocks"].as_array().unwrap().len(), 2);
     assert_eq!(
-        blocks[2]["elements"][0]["text"],
-        "<https://northstar.sentry.io/issues/17/?project=42&amp;environment=production|Sentry #17>"
+        body["blocks"][1]["text"]["text"],
+        "Timeouts in <https://northstar.sentry.io/issues/17/?project=42&amp;environment=production|Sentry #17>."
     );
-    for unsafe_text in [
-        answer.replace("42", "84"),
-        answer.replace("production", "staging"),
-        answer.replace("#17", "#18"),
-        answer.replace("northstar", "somewhere"),
-        format!("{answer}|fake>"),
-        format!("{answer}\ncontinued"),
+    for bad in [
+        url.replace("42", "84"),
+        url.replace("production", "staging"),
+        url.replace("northstar", "somewhere"),
+        format!("{url}|fake>"),
     ] {
-        let (text, links) = citations(&unsafe_text, &source());
-        assert!(links.is_empty());
-        assert_eq!(text, unsafe_text);
+        assert!(citation(&bad, &source()).is_none());
     }
 }
 
@@ -476,7 +528,16 @@ async fn web_api_verifies_paginated_membership_for_bot_and_actor(db: sqlx::PgPoo
 #[test]
 fn proposal_buttons_use_the_stored_action_and_id() {
     let id = Uuid::new_v4();
-    let mut body = reply(id, "U2", "C1", ROOT, "Proposed action", &source()).unwrap();
+    let mut body = reply(
+        id,
+        "U2",
+        "C1",
+        ROOT,
+        "Proposed action",
+        &source(),
+        "https://hoot.example",
+    )
+    .unwrap();
     assert_eq!(body["blocks"].as_array().unwrap().len(), 2);
     add_controls(
         &mut body,
@@ -492,31 +553,37 @@ fn proposal_buttons_use_the_stored_action_and_id() {
 }
 
 #[test]
-fn markdown_investigation_and_verified_github_footer() {
-    let text = "**PR #10** merged on Nov 26.\n\n## What changed\n\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n- Fixes PAS-2535\nhttps://github.com/pmdroid/rulecheck\nhttps://github.com/pmdroid/rulecheck/pull/10";
-    let body = reply(Uuid::new_v4(), "U2", "C1", ROOT, text, &source()).unwrap();
+fn markdown_investigation_and_verified_inline_pull_request() {
+    let text = "**PR #10** merged on Nov 26.\n\n## What changed\n\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n- Fixes PAS-2535 in <https://github.com/pmdroid/rulecheck/pull/10>.";
+    let body = reply(
+        Uuid::new_v4(),
+        "U2",
+        "C1",
+        ROOT,
+        text,
+        &source(),
+        "https://hoot.example",
+    )
+    .unwrap();
     let section = &body["blocks"][1]["text"];
     assert_eq!(section["verbatim"], true);
     assert_eq!(
         section["text"],
-        "*PR #10* merged on Nov 26.\n\n*What changed*\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n• Fixes PAS-2535"
+        "*PR #10* merged on Nov 26.\n\n*What changed*\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n• Fixes PAS-2535 in <https://github.com/pmdroid/rulecheck/pull/10|pmdroid/rulecheck PR #10>."
     );
-    let links = &body["blocks"][2]["elements"];
-    assert_eq!(
-        links[0]["text"],
-        "<https://github.com/pmdroid/rulecheck|pmdroid/rulecheck>"
-    );
-    assert_eq!(
-        links[1]["text"],
-        "<https://github.com/pmdroid/rulecheck/pull/10|pmdroid/rulecheck PR #10>"
-    );
+    assert_eq!(body["blocks"].as_array().unwrap().len(), 2);
+    assert_eq!(body["unfurl_links"], false);
+    assert_eq!(body["unfurl_media"], false);
     assert!(markdown::citation("https://github.com/org/repo|fake>").is_none());
     assert!(markdown::citation("https://app.datadoghq.com/logs").is_some());
     assert!(markdown::citation("https://app.datadoghq.com.example.org/logs").is_none());
     assert!(markdown::citation("https://linear.app/acme/issue/PAS-2535").is_some());
-    let unsafe_text = markdown::sections("[click](https://example.org) &#60;!here&#62; <@U1> &");
+    let unsafe_text = markdown::sections(
+        "[click](https://example.org) &#60;!here&#62; <@U1> &",
+        Some((&source(), "https://hoot.example")),
+    );
     assert_eq!(unsafe_text, ["click &lt;!here&gt; &lt;@U1&gt; &amp;"]);
-    let code = markdown::sections(&format!("```rs\n{}\n```", "🦉".repeat(8000)));
+    let code = markdown::sections(&format!("```rs\n{}\n```", "🦉".repeat(8000)), None);
     assert!(
         code.iter()
             .all(|s| s.chars().count() <= 3000 && s.starts_with("```") && s.ends_with("```"))

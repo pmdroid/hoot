@@ -9,12 +9,31 @@ fn escaped(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn render(body: &str) -> String {
+fn render(body: &str, links: Option<(&crate::Source, &str)>) -> String {
     let mut out = String::new();
     let mut lists = Vec::new();
     let mut bold = 0;
+    let mut autolink = false;
     for event in Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH) {
         match event {
+            Event::Start(Tag::Link {
+                link_type: pulldown_cmark::LinkType::Autolink,
+                ..
+            }) => autolink = true,
+            Event::End(TagEnd::Link) => autolink = false,
+            Event::Text(url) if autolink => {
+                if let Some(link) = links.and_then(|(scope, dashboard)| {
+                    if url.as_ref() == dashboard {
+                        Some(format!("<{dashboard}|Hoot Apps>"))
+                    } else {
+                        super::citation(&url, scope)
+                    }
+                }) {
+                    out.push_str(&link);
+                } else {
+                    out.push_str(&escaped(&url));
+                }
+            }
             Event::Start(Tag::Heading { .. } | Tag::Strong) => {
                 if bold == 0 {
                     out.push('*')
@@ -83,8 +102,8 @@ fn render(body: &str) -> String {
 
 // Split on paragraph or word boundaries, preserving UTF-8 and Slack entities.
 // Reopen fenced blocks so Slack displays long code samples as code throughout.
-pub(super) fn sections(body: &str) -> Vec<String> {
-    let text = render(body);
+pub(super) fn sections(body: &str, links: Option<(&crate::Source, &str)>) -> Vec<String> {
+    let text = render(body, links);
     let mut rest = text.as_str();
     let mut parts = vec![];
     let mut fenced = false;

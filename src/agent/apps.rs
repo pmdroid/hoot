@@ -98,8 +98,7 @@ impl Read {
             .read_external(&key, &self.target, id)
             .await
             .map_err(|_| Failure::App(self.target.provider()))?;
-        self.citation.lock().unwrap().links.push(summary.link);
-        Ok(summary.data.to_string())
+        Ok(self.citation.lock().unwrap().summary(summary))
     }
 }
 

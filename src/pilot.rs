@@ -195,11 +195,10 @@ async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<(
         assert_eq!(posts[0].1, "U2");
         assert_eq!(posts[1].1, "U1");
         assert!(posts[2].3.contains("Earlier answers: 2"));
-        assert!(
-            posts.iter().all(
-                |v| v.2 == first.root && v.3.contains("https://northstar.sentry.io/issues/17/")
-            )
-        );
+        assert!(posts.iter().all(|v| v.2 == first.root
+            && v.3.starts_with("42 timeouts.")
+            && !v.3.contains("https://")
+            && !v.3.contains("Sentry ·")));
     }
     assert!(queue::admit(&p.app, &question(4, "U2", "sentry 30m")).await?);
     p.step(Stage::Read).await?;
@@ -319,7 +318,11 @@ async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) 
     assert_eq!(posts.len(), 2);
     assert_eq!((posts[0].1.as_str(), posts[1].1.as_str()), ("U2", "U1"));
     for (_, _, _, answer) in posts.iter() {
-        assert!(answer.contains("https://northstar.sentry.io/issues/17/"));
+        assert!(
+            answer.starts_with("42 timeouts.")
+                && !answer.contains("https://")
+                && !answer.contains("Sentry ·")
+        );
     }
     Ok(())
 }
@@ -340,7 +343,11 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
             let (_, actor, root, text) = posts.iter().find(|post| post.0 == run.id).unwrap();
             assert_eq!(actor, &run.actor);
             assert_eq!(root, &run.root);
-            assert!(text.contains("https://northstar.sentry.io/issues/17/"));
+            assert!(
+                text.starts_with("42 timeouts.")
+                    && !text.contains("https://")
+                    && !text.contains("Sentry ·")
+            );
         }
         Ok(())
     }
@@ -567,7 +574,14 @@ async fn guides_are_embedded_and_available_before_sign_in(db: PgPool) -> Result<
         let body = std::str::from_utf8(&bytes)?;
         assert!(body.contains(expected));
         assert!(body.contains("href=\"/docs/slack\""));
-        assert!(!body.contains(".md\"") && !body.contains("<script"));
+        assert!(!body.contains("<script"));
+        for href in body
+            .split("href=\"")
+            .skip(1)
+            .filter_map(|s| s.split('"').next())
+        {
+            assert!(href.starts_with("https://") || !href.ends_with(".md"));
+        }
     }
     let missing = router
         .oneshot(Request::get("/docs/unknown").body(Body::empty())?)
@@ -689,7 +703,7 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
     }
     settings::check(&p.app).await?;
     p.providers.external.lock().unwrap().clear();
-    for (i, (provider, target, text, op)) in apps.into_iter().enumerate() {
+    for (i, (_provider, target, text, op)) in apps.into_iter().enumerate() {
         for denied in [false, true] {
             let mut q = question(10 + i as u32 * 2 + u32::from(denied), "U2", text);
             q.mention = true;
@@ -705,11 +719,7 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
                 assert!(queue::claim(&p.app).await?.is_none());
             } else {
                 p.step(Stage::Send).await?;
-                assert!(
-                    p.slack.sent.lock().unwrap()[i]
-                        .3
-                        .ends_with(&format!("https://example.org/{provider}"))
-                );
+                assert!(!p.slack.sent.lock().unwrap()[i].3.contains("https://"));
             }
             let calls = p.providers.external.lock().unwrap();
             assert_eq!(calls.len(), i + 1);
@@ -823,7 +833,11 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
         );
         assert!(p.providers.reads.lock().unwrap().is_empty());
         let posts = p.slack.sent.lock().unwrap();
-        assert!(posts[i * 4 + 1].3.ends_with(provider));
+        assert!(
+            posts[i * 4..i * 4 + 3]
+                .iter()
+                .all(|post| !post.3.contains("https://"))
+        );
         assert!(posts[i * 4 + 3].3.contains("connection is missing"));
     }
     Ok(())
@@ -853,6 +867,24 @@ impl Pilot {
         Ok(self.slack.sent.lock().unwrap().last().unwrap().0)
     }
 }
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn admin_setup_keeps_the_configured_dashboard_link(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(
+            "hoot_manage_connection",
+            json!({"provider":"linear","operation":"setup"}),
+        )]),
+        smart_reply("Use Apps. https://wrong.invalid"),
+    ]);
+    p.ask(1, "U1", "Set up Linear").await?;
+    let posts = p.slack.sent.lock().unwrap();
+    assert!(posts[0].3.contains("<https://hoot.example>"));
+    assert!(!posts[0].3.contains("wrong.invalid"));
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<()> {
@@ -902,9 +934,36 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
         calls.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
         ["linear", "datadog", "sentry"]
     );
+    assert!(!p.slack.sent.lock().unwrap()[0].3.contains("https://"));
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     Ok(())
 }
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_failed_logs_read_preserves_the_monitor_finding_and_relevant_gap(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.fail_logs.store(true, Ordering::Relaxed);
+    let narrative =
+        "The monitor fired in the last 30 minutes. I couldn't verify the cause in logs.";
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[
+            ("datadog_list_monitors", json!({})),
+            (
+                "datadog_search_logs",
+                json!({"query":"timeout","minutes":30}),
+            ),
+        ]),
+        smart_reply(narrative),
+    ]);
+    p.ask(1, "U1", "Why did the monitor fire?").await?;
+    assert_eq!(p.providers.calls.lock().unwrap().len(), 2);
+    assert_eq!(p.slack.sent.lock().unwrap()[0].3, narrative);
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn proposal_is_bound_to_actor_thread_and_single_use(db: PgPool) -> Result<()> {
@@ -1418,6 +1477,45 @@ async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPo
     );
     let data = serde_json::to_string(&*p.providers.prompts.lock().unwrap())?;
     assert!(data.contains("github_read_file") && !data.contains("Bearer original"));
+    assert!(!p.slack.sent.lock().unwrap()[1].3.contains("github.com"));
+    let url = "https://github.com/acme/hoot/pull/42";
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[
+            ("github_list_repositories", json!({})),
+            (
+                "github_get_pull_request",
+                json!({"repo":"hoot","number":42}),
+            ),
+        ]),
+        smart_reply("Merged in [[ref:e52147213a91c119]]. https://github.com/acme/unrelated"),
+    ]);
+    p.ask(3, "U2", "Link me to hoot PR 42").await?;
+    assert_eq!(
+        p.slack.sent.lock().unwrap()[2].3,
+        format!("Merged in <{url}>.")
+    );
+    let prompt = p.providers.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(prompt["messages"].as_array().unwrap().iter().any(|m| {
+        m["role"] == "tool"
+            && m["content"]
+                .as_str()
+                .is_some_and(|data| data.contains("e52147213a91c119") && !data.contains(url))
+    }));
+    p.providers.choices.lock().unwrap().push_back(smart_reply(
+        "It merged. [[ref:e52147213a91c119]] https://github.com/acme/hoot/pull/42",
+    ));
+    let mut replay = question(4, "U2", "Summarize that.");
+    replay.ts = "300.000004".into();
+    replay.mention = true;
+    assert!(queue::admit(&p.app, &replay).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert!(
+        p.providers.prompts.lock().unwrap().last().unwrap()["messages"]
+            .to_string()
+            .contains(url)
+    );
+    assert_eq!(p.slack.sent.lock().unwrap()[3].3, "It merged.");
     p.post(
         "/api/settings/disconnect",
         json!({"provider":"github","revision":workspace(&p.app).await?.revision}),
@@ -1552,10 +1650,12 @@ async fn text_only_mentions_default_until_confirmed_channel_follow(db: PgPool) -
     p.ask(7, "U1", &format!("confirm {id}")).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
     assert!(p.providers.prompts.lock().unwrap().is_empty());
-    sqlx::query("UPDATE channel_settings SET active=false,channel='C2'")
-        .execute(&p.app.db)
-        .await?;
-    p.activate().await?;
+    p.post(
+        "/api/settings/activate",
+        json!({"channel":"C3","revision":workspace(&p.app).await?.revision}),
+    )
+    .await?;
+    assert_eq!(workspace(&p.app).await?.channel, "C3");
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     Ok(())
 }

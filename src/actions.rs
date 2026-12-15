@@ -33,7 +33,7 @@ pub(crate) async fn local(
     let w = queue::live_workspace(app, j)
         .await
         .map_err(|_| Failure::Revoked)?;
-    let mut link = String::new();
+    let link = String::new();
     let data = match a {
         SlackSearch(_) | SlackHistory(_) => {
             let q = if let SlackSearch(s) = a {
@@ -83,7 +83,7 @@ pub(crate) async fn local(
                     json!({"provider":m.provider,"verified":settings::test_saved(app,&w,&m.provider).await})
                 }
                 Manage(m) if m.operation == "setup" => {
-                    link = app.config.public_url.clone();
+                    notes.lock().unwrap().setup = true;
                     json!({"provider":m.provider,"instructions":"Open Apps in the linked admin dashboard to add or rotate encrypted credentials. Never paste secrets here."})
                 }
                 _ => json!({"revision":w.revision}),
@@ -380,6 +380,14 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
     ensure!(a.preview() && a.valid(), "invalid proposal");
     apply(app, j, &a, &p["target"]).await.map(Some)
 }
+fn action_link(url: &str) -> String {
+    if url.is_empty() {
+        String::new()
+    } else {
+        format!(" <{url}>")
+    }
+}
+
 async fn apply(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String> {
     use Action::*;
     match a {
@@ -458,12 +466,15 @@ async fn apply(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String>
             if let Follow(f) = a {
                 sqlx::query("UPDATE queue_runs SET watch=$3,next_poll=now()+interval '5 minutes' WHERE id=$1 AND token=$2").bind(j.id).bind(j.token).bind(json!({"action":a,"last":target})).execute(&app.db).await?;
                 return Ok(format!(
-                    "Following {}. Use unfollow {} to stop.\n{}\n{}",
-                    f.identifier, f.identifier, target, fresh.link
+                    "Following {}. Use unfollow {} to stop.\n{}{}",
+                    f.identifier,
+                    f.identifier,
+                    target,
+                    action_link(&fresh.link)
                 ));
             }
             Ok(match worker::query(app,j,a,Some(target)).await{
- Ok(summary)=>format!("Linear change confirmed. {}",summary.link),
+ Ok(summary)=>format!("Linear change confirmed. {}",action_link(&summary.link)),
  Err(_)=>"Could not confirm the outcome. Check Linear before trying again. I won’t retry this write.".into()
  })
         }
@@ -485,7 +496,7 @@ async fn poll(app: &App, j: &Job, parent: Uuid) -> Result<String> {
  .bind(parent).bind(watch).bind(&row.data).bind(done).execute(&app.db).await?;
     ensure!(changed.rows_affected() == 1, "stale watch");
     Ok(format!(
-        "{} changed to {}. Linked pull requests {}. {}\n{}",
+        "{} changed to {}. Linked pull requests {}. {}{}",
         f.identifier,
         row.data["state"],
         row.data["prs"],
@@ -494,7 +505,7 @@ async fn poll(app: &App, j: &Job, parent: Uuid) -> Result<String> {
         } else {
             "Check review and merge status on GitHub."
         },
-        row.link
+        action_link(&row.link)
     ))
 }
 

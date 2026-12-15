@@ -59,10 +59,7 @@ impl Context {
                 "Draft only. Hoot will show the exact preview. No change has been applied.",
             ));
         }
-        if !summary.link.is_empty() {
-            notes.links.push(summary.link);
-        }
-        Ok(ToolOutput::text(summary.data.to_string()))
+        Ok(ToolOutput::text(notes.summary(summary)))
     }
 }
 

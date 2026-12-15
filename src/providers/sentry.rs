@@ -149,6 +149,36 @@ pub fn sentry_url(source: &Source, issue_id: &str) -> Result<String> {
     ))
 }
 
+/// Check host-built issue and collection links again when rendering a reply.
+/// An all-projects grant uses the concrete scope resolved by the authorized read.
+pub(crate) fn citation_label(url: &str, source: &Source) -> Option<String> {
+    let (org, path) = url.strip_prefix("https://")?.split_once(".sentry.io/")?;
+    let (path, query) = path.split_once("/?project=")?;
+    let (project, env) = match query.split_once("&environment=") {
+        Some((project, env)) if valid_segment(env) && env != "None" => (project, Some(env)),
+        Some(_) => return None,
+        None => (query, None),
+    };
+    if !valid_segment(org) || org.contains(['.', '_']) || !valid_id(project) {
+        return None;
+    }
+    if source.project_id != Source::ALL
+        && (source.org != org
+            || source.project_id != project
+            || env.is_some_and(|name| name != source.environment))
+    {
+        return None;
+    }
+    match path {
+        "issues" => Some("Sentry issues".into()),
+        "releases" if env.is_none() => Some("Sentry releases".into()),
+        _ => {
+            let id = path.strip_prefix("issues/")?;
+            (env.is_some() && valid_id(id)).then(|| format!("Sentry #{id}"))
+        }
+    }
+}
+
 fn bounds(minutes: u32, end: DateTime<Utc>) -> (String, String) {
     let start = end - chrono::Duration::minutes(i64::from(minutes));
     (
