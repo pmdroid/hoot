@@ -1,0 +1,309 @@
+//! GitHub tools come from `plugins/github/tools.ts` in the bundled manifest.
+//! These tests use that real manifest, not a fixture.
+use super::*;
+
+const CASES: &str = include_str!("../../../../plugins/github/tool-cases.json");
+const NAMES: [&str; 9] = [
+    "github_checks",
+    "github_get_issue",
+    "github_get_pull_request",
+    "github_list_issues",
+    "github_list_pull_requests",
+    "github_list_repositories",
+    "github_pull_request_files",
+    "github_read_file",
+    "github_search_code",
+];
+
+fn bundled() -> Arc<Catalog> {
+    Arc::new(Catalog::bundled().unwrap())
+}
+
+fn connected() -> Workspace {
+    Workspace {
+        github_owner: "acme".into(),
+        ..workspace()
+    }
+}
+
+fn github(offer: &Offer) -> BTreeSet<&str> {
+    names(offer)
+        .into_iter()
+        .filter(|n| n.starts_with("github_"))
+        .collect()
+}
+
+#[test]
+fn the_manifest_replaces_the_built_in_github_definitions() {
+    let catalog = bundled();
+    assert!(catalog.migrated("github"));
+    let offer = Arc::new(catalog.offer(&connected()));
+    assert_eq!(github(&offer), BTreeSet::from(NAMES));
+
+    let host = Host::new(connected());
+    for def in offer.tools(&host).iter().map(|t| t.definition()) {
+        if !def.name.as_str().starts_with("github_") {
+            continue;
+        }
+        let name = def.name.as_str();
+        assert_eq!(def.annotations.read_only_hint, Some(true), "{name}");
+        assert_eq!(def.parameters["additionalProperties"], false, "{name}");
+        let example = def.parameters["examples"][0].to_string();
+        assert!(
+            def.description
+                .ends_with(&format!(" Example arguments: {example}")),
+            "{name}"
+        );
+        // Every example passes the host's own checks for the same name.
+        assert!(valid_arguments(name, &example), "{name}");
+    }
+    let description = |name: &str| {
+        offer
+            .tools(&host)
+            .into_iter()
+            .find(|t| t.name().as_str() == name)
+            .unwrap()
+            .definition()
+            .description
+    };
+    assert!(description("github_checks").contains("never the PR number"));
+    assert!(description("github_pull_request_files").contains("No patches or contents"));
+
+    let guidance = offer.guidance();
+    assert_eq!(guidance.matches("- GitHub: ").count(), 1);
+    for part in [
+        "call github_list_repositories first",
+        "pass it as git_ref to github_read_file",
+        "continue with start_line",
+        "Pull requests and issues share numbers",
+        "pass that SHA to github_checks",
+    ] {
+        assert!(guidance.contains(part), "{part}");
+    }
+    // Only reviewed prose: never the owner or other workspace data.
+    assert!(!guidance.contains("acme"));
+}
+
+#[test]
+fn disconnected_or_unapproved_channels_get_no_github_tools_or_notes() {
+    let catalog = bundled();
+    let offer = catalog.offer(&workspace());
+    assert!(github(&offer).is_empty());
+    assert!(!offer.guidance().contains("GitHub"));
+
+    let pending = Workspace {
+        pending_sources: vec!["github".into()],
+        ..connected()
+    };
+    let offer = catalog.offer(&pending.for_channel());
+    assert!(github(&offer).is_empty());
+    assert!(!offer.guidance().contains("GitHub"));
+}
+
+#[test]
+fn shared_cases_match_the_declared_schema_and_the_host() {
+    let offer = bundled().offer(&connected());
+    let cases: Value = serde_json::from_str(CASES).unwrap();
+    let cases = cases["cases"].as_array().unwrap();
+    for case in cases {
+        let (name, args) = (case["tool"].as_str().unwrap(), case["args"].to_string());
+        let valid = case["valid"].as_bool().unwrap();
+        assert!(NAMES.contains(&name), "{name}");
+        // The declared schema and binding together, as the run validates.
+        assert_eq!(offer.valid(name, &args), valid, "{name} {args}");
+        // Host policy alone: a schema never widens it.
+        assert_eq!(valid_arguments(name, &args), valid, "{name} {args}");
+    }
+    for name in NAMES {
+        assert!(cases.iter().any(|c| c["tool"] == name), "{name}");
+    }
+}
+
+/// "What changed in PR 42 and which checks failed?" as the model would
+/// resolve it: discover, read the PR, list files, check its head SHA and read
+/// one file at that SHA. Each call dispatches the reviewed host action.
+#[tokio::test]
+async fn a_pull_request_investigation_dispatches_the_bound_host_actions() {
+    let offer = Arc::new(bundled().offer(&connected()));
+    let host = Host::new(connected());
+    let tools = offer.tools(&host);
+    for (name, args) in [
+        ("github_list_repositories", json!({})),
+        (
+            "github_get_pull_request",
+            json!({"repo":"hoot","number":42}),
+        ),
+        (
+            "github_pull_request_files",
+            json!({"repo":"hoot","number":42}),
+        ),
+        ("github_checks", json!({"repo":"hoot","git_ref":"abcdef1"})),
+        (
+            "github_read_file",
+            json!({"repo":"hoot","path":"src/lib.rs","start_line":121,"git_ref":"abcdef1"}),
+        ),
+        ("github_search_code", json!({"repo":"hoot","query":"retry"})),
+        ("github_list_pull_requests", json!({"repo":"hoot"})),
+        ("github_list_issues", json!({"repo":"hoot","state":"all"})),
+        ("github_get_issue", json!({"repo":"hoot","number":17})),
+    ] {
+        call(&tools, name, args).await.unwrap();
+    }
+    assert!(host.failure.get().is_none());
+    assert_eq!(
+        *host.calls.lock().unwrap(),
+        [
+            r#"{"Repos":{"page":null}}"#,
+            r#"{"Pull":{"repo":"hoot","number":42}}"#,
+            r#"{"PullFiles":{"repo":"hoot","number":42}}"#,
+            r#"{"Checks":{"repo":"hoot","git_ref":"abcdef1"}}"#,
+            r#"{"ReadFile":{"repo":"hoot","path":"src/lib.rs","start_line":121,"git_ref":"abcdef1"}}"#,
+            r#"{"Code":{"repo":"hoot","query":"retry"}}"#,
+            r#"{"Pulls":{"repo":"hoot","state":null}}"#,
+            r#"{"GhIssues":{"repo":"hoot","state":"all"}}"#,
+            r#"{"GhIssue":{"repo":"hoot","number":17}}"#,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn invalid_github_calls_never_reach_the_host() {
+    let offer = Arc::new(bundled().offer(&connected()));
+    for (name, args) in [
+        // A PR number is not a ref for checks.
+        ("github_checks", json!({"repo":"hoot","number":42})),
+        ("github_read_file", json!({"repo":"hoot","path":"../.env"})),
+        (
+            "github_read_file",
+            json!({"repo":"hoot","path":"deploy/.env.production"}),
+        ),
+        (
+            "github_search_code",
+            json!({"repo":"acme/hoot","query":"x"}),
+        ),
+        ("github_list_repositories", json!({"page":11})),
+        ("github_get_issue", json!({"repo":"hoot","number":"17"})),
+    ] {
+        assert!(!offer.valid(name, &args.to_string()), "{name} {args}");
+        let host = Host::new(connected());
+        assert!(call(&offer.tools(&host), name, args).await.is_err());
+        assert!(host.calls.lock().unwrap().is_empty());
+        assert_eq!(host.failure.get(), Some(&Failure::Model));
+    }
+    // Names from the closed rename proposal are not tools on this branch.
+    for name in ["github_list_pull_request_files", "github_list_checks"] {
+        assert!(!offer.valid(name, r#"{"repo":"hoot","number":42}"#));
+        assert!(!names(&offer).contains(name));
+    }
+}
+
+/// Instance A offered the tools. GitHub is then disconnected, or the channel
+/// loses its approval, and instance B runs the call against current scope.
+#[tokio::test]
+async fn access_revoked_after_the_offer_is_terminal_on_any_instance() {
+    let offer = Arc::new(bundled().offer(&connected()));
+    let args = json!({"repo":"hoot","number":42});
+    let unapproved = Workspace {
+        pending_sources: vec!["github".into()],
+        ..connected()
+    };
+    for live in [workspace(), unapproved.for_channel()] {
+        let host = Host::new(live);
+        let tools = offer.tools(&host);
+        assert!(
+            call(&tools, "github_get_pull_request", args.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(host.failure.get(), Some(&Failure::Revoked));
+        assert!(
+            call(&tools, "github_list_repositories", json!({}))
+                .await
+                .is_err()
+        );
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn the_model_receives_manifest_tools_and_github_notes_once() {
+    let question = "What changed in PR 42 and which checks failed?";
+    let (requests, result) =
+        exchange_in(connected(), question, bundled(), true, vec![text()]).await;
+    assert_eq!(result.unwrap().text, "Done.");
+    let names = offered(&requests[0]);
+    let unique: BTreeSet<_> = names.iter().map(String::as_str).collect();
+    assert_eq!(unique.len(), names.len(), "duplicate tool names");
+    for name in NAMES {
+        assert!(unique.contains(name), "{name}");
+    }
+    let manifest: Value = serde_json::from_str(BUNDLED).unwrap();
+    let declared: Vec<_> = manifest["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "github")
+        .unwrap()["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for tool in requests[0]["tools"].as_array().unwrap() {
+        let f = &tool["function"];
+        if let Some(d) = declared.iter().find(|d| d["name"] == f["name"]) {
+            assert_eq!(f["description"], d["description"]);
+            assert_eq!(f["parameters"], d["parameters"]);
+        }
+    }
+    let system = requests[0]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let core = system.find("Only call tools in this request").unwrap();
+    assert!(system.find("- GitHub: ").unwrap() > core);
+    assert_eq!(system.matches("- GitHub: ").count(), 1);
+    // The removed core-prompt duplicate stays out.
+    assert!(!system.contains("Check the PR head SHA before attributing"));
+    assert!(!system.contains("acme"));
+}
+
+#[tokio::test]
+async fn a_github_batch_is_validated_before_any_dispatch() {
+    let question = "Which checks failed on PR 42?";
+    let invalid = batch(&[
+        (
+            "github_get_pull_request",
+            json!({"repo":"hoot","number":42}),
+        ),
+        ("github_checks", json!({"repo":"hoot","number":42})),
+    ]);
+    let (requests, result) =
+        exchange_in(connected(), question, bundled(), true, vec![invalid]).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(result.err(), Some(Failure::Model));
+
+    let renamed = batch(&[(
+        "github_list_checks",
+        json!({"repo":"hoot","git_ref":"main"}),
+    )]);
+    let (_, result) = exchange_in(connected(), question, bundled(), true, vec![renamed]).await;
+    assert_eq!(result.err(), Some(Failure::Model));
+
+    // A valid call reaches the dispatcher, whose live scope check fails offline.
+    let valid = batch(&[(
+        "github_get_pull_request",
+        json!({"repo":"hoot","number":42}),
+    )]);
+    let (requests, result) =
+        exchange_in(connected(), question, bundled(), true, vec![valid, text()]).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(result.err(), Some(Failure::Revoked));
+
+    // A disconnected channel is offered no GitHub tool to call.
+    let call = batch(&[("github_list_repositories", json!({}))]);
+    let (requests, result) = exchange_in(workspace(), question, bundled(), true, vec![call]).await;
+    assert!(
+        !offered(&requests[0])
+            .iter()
+            .any(|n| n.starts_with("github_"))
+    );
+    assert_eq!(result.err(), Some(Failure::Model));
+}

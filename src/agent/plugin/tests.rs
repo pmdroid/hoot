@@ -448,19 +448,36 @@ async fn exchange(
     model_tools: bool,
     replies: Vec<Value>,
 ) -> (Vec<Value>, Result<Answer, Failure>) {
+    exchange_in(
+        workspace(),
+        "Investigate timeouts",
+        tools,
+        model_tools,
+        replies,
+    )
+    .await
+}
+
+async fn exchange_in(
+    live: Workspace,
+    question: &str,
+    tools: Arc<Catalog>,
+    model_tools: bool,
+    replies: Vec<Value>,
+) -> (Vec<Value>, Result<Answer, Failure>) {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     let input = Input {
         model: "google/flash",
         tools: model_tools,
-        question: "Investigate timeouts",
+        question,
         history: &[],
         explicit: None,
     };
     let result = crate::agent::execute(
         input,
         Some(scope(tools)),
-        Some(workspace()),
+        Some(live),
         move |request| {
             let mut seen = seen.lock().unwrap();
             let data = replies[seen.len()].clone();
@@ -485,7 +502,7 @@ fn offered(request: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Datadog has migrated metadata. Linear, GitHub and Sentry stay legacy.
+/// Datadog has migrated metadata. Linear and Sentry stay legacy. GitHub is not connected.
 fn mixed() -> Arc<Catalog> {
     let mut m = manifest();
     m["providers"]
@@ -569,3 +586,5 @@ async fn a_rejected_batch_runs_no_tool_and_a_valid_call_rechecks_live_scope() {
     assert_eq!(requests.len(), 1);
     assert_eq!(result.err(), Some(Failure::Revoked));
 }
+
+mod github;

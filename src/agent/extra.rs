@@ -62,9 +62,11 @@ impl Context {
 // Registration, plugin bindings and strict validation share the same argument
 // types. Each row binds an advertised name to one reviewed Action, its host
 // gate and, for provider tools, the "<provider>/<operation>" a manifest may
-// bind to. Host-owned rows have no binding. Rig owns dispatch.
+// bind to. Host-owned rows have no binding. A row without a description is
+// declared only in its plugin's tools.ts: it keeps the binding and host
+// validation but has no built-in Rig definition. Rig owns dispatch.
 macro_rules! tools{
-    ($($name:literal,$variant:ident,$args:ty,$gate:ident,$bind:literal,$desc:literal;)*)=>{
+    ($($name:literal,$variant:ident,$args:ty,$gate:ident,$bind:literal $(,$desc:literal)?;)*)=>{
         pub(super) fn valid(name:&str,raw:&str)->bool{
             match name{
                 $($name=>serde_json::from_str::<$args>(raw).is_ok_and(|a|Action::$variant(a).valid()),)*
@@ -88,7 +90,7 @@ macro_rules! tools{
         /// Host-owned tools always. A provider's rows only while the manifest
         /// has no metadata for that provider.
         pub(super) fn register(mut builder:rig::AgentBuilder,w:&Workspace,ctx:&Context,migrated:&dyn Fn(&str)->bool)->rig::AgentBuilder{
-            $(if enabled(w,stringify!($gate))&&($bind.is_empty()||!migrated($bind.split('/').next().unwrap_or_default())){
+            $($(if enabled(w,stringify!($gate))&&($bind.is_empty()||!migrated($bind.split('/').next().unwrap_or_default())){
                 struct Handler(Context);
                 impl Tool for Handler{
                     const NAME:&'static str=$name;
@@ -105,7 +107,7 @@ macro_rules! tools{
                     }
                 }
                 builder=builder.tool(Handler(ctx.clone()));
-            })*
+            })?)*
             builder
         }
     }
@@ -132,15 +134,16 @@ pub(super) fn enabled(w: &Workspace, gate: &str) -> bool {
     }
 }
 tools! {
-    "github_list_repositories",Repos,GhRepos,github,"github/repositories","Discover accessible GitHub repositories and default branches. Page starts at 1. Use the returned repo name in GitHub tools.";
-    "github_search_code",Code,GhSearch,github,"github/search","Find matching file paths in one repo on its default branch. Use plain keywords or symbols without search qualifiers.";
-    "github_read_file",ReadFile,GhFile,github,"github/contents","Read a bounded text excerpt in a repo. Optional git_ref (branch or SHA) and start_line (1-based). Never request secrets.";
-    "github_list_pull_requests",Pulls,GhList,github,"github/pulls","List recent GitHub pull requests in a repo. Optional state open (default), closed or all.";
-    "github_get_pull_request",Pull,GhNumber,github,"github/pull","Read PR details, merge state and head SHA in a repo by number.";
-    "github_pull_request_files",PullFiles,GhNumber,github,"github/files","See changed file names and change counts for a pull request.";
-    "github_checks",Checks,GhChecks,github,"github/checks","Check CI runs in a repo using the PR head SHA as git_ref.";
-    "github_list_issues",GhIssues,GhList,github,"github/issues","List recent GitHub issues in a repo. Optional state open (default), closed or all.";
-    "github_get_issue",GhIssue,GhNumber,github,"github/issue","Read a GitHub issue by repo and issue number.";
+    // GitHub names, descriptions and schemas come from plugins/github/tools.ts.
+    "github_list_repositories",Repos,GhRepos,github,"github/repositories";
+    "github_search_code",Code,GhSearch,github,"github/search";
+    "github_read_file",ReadFile,GhFile,github,"github/contents";
+    "github_list_pull_requests",Pulls,GhList,github,"github/pulls";
+    "github_get_pull_request",Pull,GhNumber,github,"github/pull";
+    "github_pull_request_files",PullFiles,GhNumber,github,"github/files";
+    "github_checks",Checks,GhChecks,github,"github/checks";
+    "github_list_issues",GhIssues,GhList,github,"github/issues";
+    "github_get_issue",GhIssue,GhNumber,github,"github/issue";
     "slack_search_messages",SlackSearch,Search,always,"","Find a substring in the last page of up to 100 top-level messages of this channel. Returns up to 10 human posts.";
     "slack_read_channel",SlackHistory,Empty,always,"","One-time lookup of up to ten recent human posts for history questions. For ongoing reading use response_behavior.";
     "response_behavior",Behavior,Mode,always,"","Change participation on the current speaker’s request. Channel modes: smart = read all new messages and help when useful, mentions = stop following and wait for tags, all = reply to every message, threads = 30-minute follow-ups. Thread only: quiet = mute, resume = unmute. Hoot verifies permissions and handles confirmation.";

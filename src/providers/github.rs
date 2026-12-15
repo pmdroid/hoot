@@ -25,8 +25,8 @@ const fn spec(operation: &'static str, max_limit: u64) -> Spec {
     }
 }
 /// The nine approved reads. Each maps to one fixed endpoint below. These
-/// operation names are the stable plugin handler IDs. PAS-3893 binds the
-/// public tools to them: `github_list_repositories` → `repositories`,
+/// operation names are the stable plugin handler IDs. `plugins/github/tools.ts`
+/// binds the public tools to them: `github_list_repositories` → `repositories`,
 /// `github_search_code` → `search`, `github_read_file` → `contents`,
 /// `github_list_pull_requests` → `pulls`, `github_list_issues` → `issues`,
 /// `github_get_pull_request` → `pull`, `github_get_issue` → `issue`,
