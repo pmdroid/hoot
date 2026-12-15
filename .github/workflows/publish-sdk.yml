@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - "packages/sdk/**"
+      - "src/agent/plugin/archive.rs"
       - "plugins/**"
       - ".github/workflows/publish-sdk.yml"
   workflow_dispatch:
@@ -43,7 +44,12 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm test
       - run: npm pack
-      - run: bash smoke.sh
+      - run: HOOT_SAMPLE="$RUNNER_TEMP/plugin.hoot" bash smoke.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sample-plugin
+          path: ${{ runner.temp }}/plugin.hoot
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch'
         with:
@@ -51,8 +57,38 @@ jobs:
           path: packages/sdk/pmdroid-hoot-*.tgz
           if-no-files-found: error
 
-  publish:
+  portability:
     needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: sample-plugin
+          path: incoming
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - name: Rebuild on a second runner and check the packed and local bundles
+        run: |
+          npm ci --prefix packages/sdk --ignore-scripts
+          npm ci --prefix ui --ignore-scripts
+          cargo build --locked
+          export HOOT_BIN="$PWD/target/debug/hoot" HOOT_SAMPLE="$RUNNER_TEMP/rebuilt.hoot"
+          (cd packages/sdk && npm pack && bash smoke.sh)
+          cmp incoming/plugin.hoot "$HOOT_SAMPLE"
+      - name: Load the first runner's artifact without build tools or network access
+        run: |
+          pin=$(sha256sum incoming/plugin.hoot | cut -d' ' -f1)
+          docker run --rm --network none --read-only -v "$PWD/target/debug/hoot:/hoot:ro" -v "$PWD/incoming:/incoming:ro" ubuntu:24.04 /hoot check-bundle /incoming/plugin.hoot "$pin"
+
+  publish:
+    needs: portability
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: npm

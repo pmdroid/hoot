@@ -15,7 +15,7 @@ import { bundle } from "../bundle.mjs";
 import { isPluginId } from "../dist/identity.js";
 import { toolManifest } from "../dist/tools.js";
 import { setupManifest, operationRefs } from "../dist/setup.js";
-import { accessManifest } from "../dist/access.js";
+import { permissions } from "./access.mjs";
 import { buildSkills } from "../dist/skill-build.js";
 import sdk from "../package.json";
 
@@ -89,7 +89,7 @@ async function compile() {
   );
   const tools = JSON.parse(toolManifest([provider]));
   const setup = JSON.parse(setupManifest([config]));
-  const access = JSON.parse(accessManifest([declaration]));
+  const access = permissions(declaration, config.entry);
   const operations = declaration.operations;
   assert.deepEqual([...planner.operations].sort(), Object.keys(operations).sort());
   assert.deepEqual(tools.providers[0].operations, Object.keys(operations).sort());

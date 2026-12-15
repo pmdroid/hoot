@@ -159,3 +159,40 @@ TS
 "$sdk/node_modules/.bin/tsc" --strict --target ES2022 --module NodeNext consumer.ts check.ts
 node consumer.js
 node check.js
+
+# Use only the installed bin and SDK. Rebuild under an unrelated absolute path.
+cli() { bunx --no-install @pmdroid/hoot "$@"; }
+reject() { if "$@" >/dev/null 2>&1; then echo "Unexpected success: $*" >&2; exit 1; fi; }
+reject cli init ../outside
+for dir in first different/depth; do
+  mkdir -p "$dir"
+  (
+    cd "$dir"
+    cli init queue
+    cd plugins/queue
+    echo 'TOKEN=private-smoke-value' > .env
+    "$sdk/node_modules/.bin/tsc" --strict --skipLibCheck --target ES2022 --module NodeNext --noEmit ./*.ts
+    cli test
+    cli build
+    reject grep -F private-smoke-value plugin.hoot
+    reject grep -F "$consumer" plugin.hoot
+  )
+done
+cd first/plugins/queue
+cmp plugin.hoot "$consumer/different/depth/plugins/queue/plugin.hoot"
+if [[ -n "${HOOT_SAMPLE:-}" ]]; then cp plugin.hoot "$HOOT_SAMPLE"; fi
+npm pack --ignore-scripts --silent
+mkdir "$consumer/installed"
+npm install --prefix "$consumer/installed" --ignore-scripts --no-audit --no-fund "$PWD/hoot-queue-1.0.0.tgz"
+packed="$consumer/installed/node_modules/hoot-queue/plugin.hoot"
+cmp plugin.hoot "$packed"
+if [[ -n "${HOOT_BIN:-}" ]]; then
+  bash "$sdk/check-bundle.sh" "$packed"
+fi
+echo "Check pagination." >> skills/backlog.md
+cli build
+reject cmp plugin.hoot "$packed"
+mv SKILL.md original.md
+reject cli build
+ln -s original.md SKILL.md
+reject cli build
