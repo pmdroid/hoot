@@ -326,7 +326,6 @@ async fn linear_projects_called_and_returned_zero_projects() {
             stats.clone(),
         )),
         true,
-        false,
         move |_| {
             let mut n = count.lock().unwrap();
             let reply = replies[*n].clone();
