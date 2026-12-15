@@ -235,6 +235,7 @@ pub struct FakeProviders {
     pub grants: Mutex<Vec<String>>,
     pub choices: Mutex<std::collections::VecDeque<Value>>,
     pub calls: Mutex<Vec<(String, bool)>>,
+    pub next_result: Mutex<Option<Value>>,
     pub completed: AtomicBool,
     pub reads: Mutex<Vec<Source>>,
     pub prompts: Mutex<Vec<Value>>,
@@ -254,6 +255,12 @@ impl Providers for FakeProviders {
             .lock()
             .unwrap()
             .push((a.provider().into(), commit.is_some()));
+        if let Some(data) = self.next_result.lock().unwrap().take() {
+            return Ok(crate::providers::apps::Summary {
+                data,
+                link: String::new(),
+            });
+        }
         use crate::tools::Action;
         let data = match a {
             Action::Projects(_) => {
