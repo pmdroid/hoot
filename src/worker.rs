@@ -13,6 +13,11 @@ use crate::{
     queue, settings, telemetry,
 };
 
+/// Only the maintenance worker can construct the capability for note writes.
+pub(crate) struct NoteMaintenance(());
+#[cfg(test)]
+pub(crate) const TEST_MAINTENANCE: NoteMaintenance = NoteMaintenance(());
+
 pub(crate) async fn query(
     app: &App,
     job: &Job,
