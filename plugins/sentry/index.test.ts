@@ -33,7 +33,10 @@ test("project pages resume at the first match that did not fit", () => {
     run("projects", names, { org: "acme", query: "", offset: 0, remaining: 25, ...args });
   expect(page({})).toEqual({ projects: names.map((n) => `acme/${n}`), next: null });
   expect(page({ remaining: 2 })).toEqual({ projects: ["acme/api", "acme/checkout"], next: 2 });
-  expect(page({ offset: 2, query: "checkout" })).toEqual({ projects: ["acme/checkout-v2"], next: null });
+  expect(page({ offset: 2, query: "checkout" })).toEqual({
+    projects: ["acme/checkout-v2"],
+    next: null,
+  });
   expect(page({ remaining: 0, query: "web" })).toEqual({ projects: [], next: 2 });
   expect(page({ query: "acme/c" }).projects).toEqual(["acme/checkout", "acme/checkout-v2"]);
   expect(() => run("projects", { names }, { org: "acme" })).toThrow();
@@ -74,7 +77,10 @@ test("issue summaries keep 64-bit strings and replace titles with categories", (
   ]);
   clean(data);
   // Numbers, signs and leading zeros are not canonical IDs or counts.
-  const odd = run("issues", [{ id: 9007199254740995, count: 7, title: "x" }, { id: "012", count: "+7" }]);
+  const odd = run("issues", [
+    { id: 9007199254740995, count: 7, title: "x" },
+    { id: "012", count: "+7" },
+  ]);
   expect(odd.issues).toEqual([
     { id: null, category: "Sentry issue", count: null },
     { id: null, category: "Sentry issue", count: null },
@@ -112,7 +118,13 @@ test("details keep status words and timestamps and drop free text", () => {
     lastSeen: 1764601200,
     count: null,
   });
-  expect(odd).toMatchObject({ level: null, status: null, first_seen: null, last_seen: null, count: null });
+  expect(odd).toMatchObject({
+    level: null,
+    status: null,
+    first_seen: null,
+    last_seen: null,
+    count: null,
+  });
 });
 
 test("stack traces keep up to 12 sanitized in-app frames", () => {
@@ -128,7 +140,13 @@ test("stack traces keep up to 12 sanitized in-app frames", () => {
   });
   const frames = Array.from({ length: 15 }, (_, i) => frame(i));
   frames.push({ inApp: false, filename: "requests.py", function: "send" } as any);
-  frames.push(frame(99, { filename: "C:\\home\\private\\web.py", function: "charge private@example.com", lineNo: 2 ** 53 + 2 }));
+  frames.push(
+    frame(99, {
+      filename: "C:\\home\\private\\web.py",
+      function: "charge private@example.com",
+      lineNo: 2 ** 53 + 2,
+    }),
+  );
   const event = {
     eventID: EVENT,
     tags: [{ key: "user", value: "private" }],
@@ -152,8 +170,13 @@ test("stack traces keep up to 12 sanitized in-app frames", () => {
   expect(data.in_app_frames[0]).toEqual({ file: "web.py", line: null, function: "[redacted]" });
   expect(data.in_app_frames[1]).toEqual({ file: "mod14.py", line: 14, function: "fn_14" });
   clean(data);
-  expect(run("stack", { eventID: "nope", entries: [] })).toEqual({ event: null, in_app_frames: [] });
-  expect(() => run("stack", { entries: [{ type: "exception", data: {} }] })).toThrow("missing exceptions");
+  expect(run("stack", { eventID: "nope", entries: [] })).toEqual({
+    event: null,
+    in_app_frames: [],
+  });
+  expect(() => run("stack", { entries: [{ type: "exception", data: {} }] })).toThrow(
+    "missing exceptions",
+  );
   expect(() => run("stack", {})).toThrow("missing entries");
 });
 
@@ -183,7 +206,13 @@ test("events keep host-normalized identity and redact free text", () => {
     type: "TypeError",
     release: "web-1.2.3",
   });
-  expect(data.events[1]).toEqual({ event_id: null, issue_id: null, timestamp: null, type: "", release: "[redacted]" });
+  expect(data.events[1]).toEqual({
+    event_id: null,
+    issue_id: null,
+    timestamp: null,
+    type: "",
+    release: "[redacted]",
+  });
   clean(data);
   expect(() => run("events", { rows })).toThrow();
 });
@@ -197,7 +226,10 @@ test("releases keep at most ten truncated versions and creation times", () => {
   const data = run("releases", rows);
   expect(data.project_releases).toHaveLength(10);
   expect(Array.from(data.project_releases[0].version)).toHaveLength(100);
-  expect(data.project_releases[1]).toEqual({ version: "web@1.1", created: "2026-12-01T15:00:00.123Z" });
+  expect(data.project_releases[1]).toEqual({
+    version: "web@1.1",
+    created: "2026-12-01T15:00:00.123Z",
+  });
   expect(run("releases", [{ version: 3, dateCreated: "later" }]).project_releases).toEqual([
     { version: null, created: null },
   ]);
@@ -209,6 +241,7 @@ test("helpers redact anything outside the approved shapes", () => {
   expect(category(null)).toBe("Sentry issue");
   expect(symbol("handler")).toBe("handler");
   expect(symbol("a b/c.d:e$f-g_h")).toBe("a b/c.d:e$f-g_h");
-  for (const bad of ["x".repeat(121), "a@b", "\u00e9", "<@U1>", "a\nb"]) expect(symbol(bad)).toBe("[redacted]");
+  for (const bad of ["x".repeat(121), "a@b", "\u00e9", "<@U1>", "a\nb"])
+    expect(symbol(bad)).toBe("[redacted]");
   expect(symbol(undefined)).toBe("");
 });

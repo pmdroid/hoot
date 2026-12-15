@@ -4,7 +4,8 @@
 import { definePlugin } from "../../index";
 
 const documents = {
-  Search: "query FixtureSearch($title:String!){issues(first:10,filter:{title:{containsIgnoreCase:$title}}){nodes{identifier title}}}",
+  Search:
+    "query FixtureSearch($title:String!){issues(first:10,filter:{title:{containsIgnoreCase:$title}}){nodes{identifier title}}}",
   Comment: "query FixtureTarget($id:String!){issue(id:$id){id identifier}}",
 } as const;
 

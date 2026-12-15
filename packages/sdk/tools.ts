@@ -125,9 +125,11 @@ export function tool<Input extends z.ZodObject, const Operation extends string>(
   const { name, description, input, access, capabilities, operation, example } = options;
   if (typeof name !== "string" || !NAME.test(name)) fail(`name ${JSON.stringify(name)}`);
   prose(description, LIMITS.toolDescription, `description for ${name}`);
-  if (/\bexample arguments\b/i.test(description)) fail(`${name} description must not embed its own example`);
+  if (/\bexample arguments\b/i.test(description))
+    fail(`${name} description must not embed its own example`);
   if (!(input instanceof z.ZodObject)) fail(`${name} input must be a Zod object`);
-  if (typeof access !== "string" || !ACCESS.includes(access)) fail(`${name} access mode ${JSON.stringify(access)}`);
+  if (typeof access !== "string" || !ACCESS.includes(access))
+    fail(`${name} access mode ${JSON.stringify(access)}`);
   if (
     !Array.isArray(capabilities) ||
     !capabilities.length ||
@@ -165,11 +167,13 @@ export function defineTools<const Operation extends string>(
   if (displayName.includes("\n")) fail("display name must be one line");
   prose(description, LIMITS.providerDescription, "provider description");
   if (instructions !== undefined) prose(instructions, LIMITS.instructions, "instructions");
-  if (!Array.isArray(tools) || !tools.length || tools.length > LIMITS.tools) fail(`${id} tool list`);
+  if (!Array.isArray(tools) || !tools.length || tools.length > LIMITS.tools)
+    fail(`${id} tool list`);
 
   const names = new Set<string>();
   for (const t of tools) {
-    if (!t || !Object.isFrozen(t) || typeof t.name !== "string") fail(`${id} tools must come from tool()`);
+    if (!t || !Object.isFrozen(t) || typeof t.name !== "string")
+      fail(`${id} tools must come from tool()`);
     const advertised = `${id}_${t.name}`;
     if (!ADVERTISED.test(advertised)) fail(`name ${advertised} is too long`);
     if (RESERVED_TOOLS.includes(advertised)) fail(`name ${advertised} is reserved`);
@@ -182,7 +186,8 @@ export function defineTools<const Operation extends string>(
   for (const [old, current] of Object.entries(legacy)) {
     if (!ADVERTISED.test(old) || RESERVED_TOOLS.includes(old)) fail(`legacy name ${old}`);
     if (advertisedNames.has(old)) fail(`legacy name ${old} is still advertised`);
-    if (typeof current !== "string" || !names.has(current)) fail(`legacy name ${old} maps to unknown tool`);
+    if (typeof current !== "string" || !names.has(current))
+      fail(`legacy name ${old} maps to unknown tool`);
   }
   // Generate every schema now so a broken declaration fails where it is written.
   for (const t of tools) entry(id, t);
@@ -202,7 +207,10 @@ function parameters(advertised: string, t: ToolDeclaration): Record<string, any>
   let schema: Record<string, any>;
   let output: unknown;
   try {
-    schema = z.toJSONSchema(t.input, { io: "input", unrepresentable: "throw" }) as Record<string, any>;
+    schema = z.toJSONSchema(t.input, { io: "input", unrepresentable: "throw" }) as Record<
+      string,
+      any
+    >;
     output = z.toJSONSchema(t.input, { io: "output", unrepresentable: "throw" });
   } catch {
     fail(`${advertised} input schema cannot be represented as JSON Schema`);
@@ -211,7 +219,8 @@ function parameters(advertised: string, t: ToolDeclaration): Record<string, any>
   if (JSON.stringify(schema) !== JSON.stringify(output))
     fail(`${advertised} input must not use transforms, defaults or pipes`);
   delete schema.$schema;
-  if (schema.type !== "object" || !plain(schema.properties)) fail(`${advertised} input must be an object`);
+  if (schema.type !== "object" || !plain(schema.properties))
+    fail(`${advertised} input must be an object`);
   if (schema.additionalProperties !== false) fail(`${advertised} input must use z.strictObject`);
   if ("$defs" in schema || "$ref" in schema || "definitions" in schema)
     fail(`${advertised} input must not use references`);
@@ -272,7 +281,8 @@ export function toolManifest(providers: readonly ProviderTools[]): string {
   const advertised = new Set<string>();
   const sorted = [...providers].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const out = sorted.map((p) => {
-    if (!Object.isFrozen(p) || !Array.isArray(p.tools)) fail("providers must come from defineTools()");
+    if (!Object.isFrozen(p) || !Array.isArray(p.tools))
+      fail("providers must come from defineTools()");
     if (seen.has(p.id)) fail(`duplicate provider ${p.id}`);
     seen.add(p.id);
     const tools = p.tools.map((t) => entry(p.id, t)).sort((a, b) => (a.name < b.name ? -1 : 1));
@@ -293,6 +303,7 @@ export function toolManifest(providers: readonly ProviderTools[]): string {
     };
   });
   for (const p of out)
-    for (const l of p.legacy) if (advertised.has(l.name)) fail(`legacy name ${l.name} is advertised`);
+    for (const l of p.legacy)
+      if (advertised.has(l.name)) fail(`legacy name ${l.name} is advertised`);
   return JSON.stringify(canonical({ version: MANIFEST_VERSION, providers: out }), null, 2) + "\n";
 }

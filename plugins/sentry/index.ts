@@ -133,7 +133,11 @@ export default defineRestPlugin("sentry", {
     project: (rows) => ({
       issues: list(rows, "issues")
         .slice(0, 5)
-        .map((issue: any) => ({ id: id(issue?.id), category: category(issue), count: count(issue?.count) })),
+        .map((issue: any) => ({
+          id: id(issue?.id),
+          category: category(issue),
+          count: count(issue?.count),
+        })),
     }),
   },
   details: {
@@ -176,7 +180,9 @@ export default defineRestPlugin("sentry", {
         .map((release: any) => ({
           version:
             typeof release?.version === "string"
-              ? Array.from(release.version as string).slice(0, 100).join("")
+              ? Array.from(release.version as string)
+                  .slice(0, 100)
+                  .join("")
               : null,
           created: time(release?.dateCreated),
         })),

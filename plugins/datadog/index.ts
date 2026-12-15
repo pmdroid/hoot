@@ -83,7 +83,8 @@ function events(type: "logs" | "traces") {
     plan(args: Args) {
       const query = typeof args.query === "string" ? args.query : "";
       let term = "";
-      if (query) term = type === "traces" && TRACE_ID.test(query) ? "trace_id:" + query : `"${query}"`;
+      if (query)
+        term = type === "traces" && TRACE_ID.test(query) ? "trace_id:" + query : `"${query}"`;
       return { term, limit: ROWS };
     },
     project: (data: any, args: Args) =>
@@ -137,7 +138,8 @@ export default defineRestPlugin("datadog", {
   monitors: monitors((args) => (typeof args.query === "string" ? args.query : "")),
   metrics: {
     plan: (args) => ({ query: `${args.aggregation}:${args.metric}` }),
-    project: (data, args) => summary(args, "metrics", list(data, "series").slice(0, SERIES).map(series)),
+    project: (data, args) =>
+      summary(args, "metrics", list(data, "series").slice(0, SERIES).map(series)),
   },
   logs: events("logs"),
   traces: events("traces"),

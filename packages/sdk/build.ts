@@ -18,14 +18,16 @@ const build = await Bun.build({
   format: "iife",
   splitting: false,
   minify: false,
-  plugins: [{
-    name: "hoot-entry",
-    setup(builder) {
-      builder.onResolve({ filter: /^hoot:plugin$/ }, () => ({
-        path: entry,
-      }));
+  plugins: [
+    {
+      name: "hoot-entry",
+      setup(builder) {
+        builder.onResolve({ filter: /^hoot:plugin$/ }, () => ({
+          path: entry,
+        }));
+      },
     },
-  }],
+  ],
   define: { HOOT_PLUGIN_ID: JSON.stringify(id) },
 });
 if (!build.success || build.outputs.length !== 1 || build.outputs[0].kind !== "entry-point")

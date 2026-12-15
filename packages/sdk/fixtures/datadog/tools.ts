@@ -9,14 +9,21 @@ const words = (what: string) =>
     .string()
     .max(100)
     .regex(/^[A-Za-z0-9 ._-]*$/)
-    .describe(`${what}. Letters, digits, spaces, dots, underscores and hyphens, up to 100 characters.`);
+    .describe(
+      `${what}. Letters, digits, spaces, dots, underscores and hyphens, up to 100 characters.`,
+    );
 const tag = (what: string) =>
   z
     .string()
     .regex(/^[A-Za-z0-9._-]{1,60}$/)
     .optional()
     .describe(`Optional exact ${what} tag, 1 to 60 letters, digits, dots, underscores or hyphens.`);
-const minutes = z.number().int().min(1).max(1440).describe("Look-back window in minutes, 1 to 1440.");
+const minutes = z
+  .number()
+  .int()
+  .min(1)
+  .max(1440)
+  .describe("Look-back window in minutes, 1 to 1440.");
 const telemetry = (what: string) =>
   z.strictObject({
     query: words(`Plain search words for ${what}. Empty string for all`),
@@ -29,7 +36,8 @@ const read = ["datadog"] as const;
 export default defineTools({
   plugin,
   displayName: "Datadog",
-  description: "Monitors, log metadata, metric summaries and APM spans from the connected Datadog site.",
+  description:
+    "Monitors, log metadata, metric summaries and APM spans from the connected Datadog site.",
   instructions:
     "Datadog reads cover only the connected site. Pass service and environment as separate tags, never inside query text. Prefer short windows and widen only when results are empty. Say when a summary is partial.",
   tools: [
@@ -65,7 +73,9 @@ export default defineTools({
           .string()
           .regex(/^[A-Za-z0-9._]{1,100}$/)
           .describe("Metric name such as system.cpu.user. Letters, digits, dots and underscores."),
-        aggregation: z.enum(["avg", "sum", "min", "max"]).describe("How to combine points: avg, sum, min or max."),
+        aggregation: z
+          .enum(["avg", "sum", "min", "max"])
+          .describe("How to combine points: avg, sum, min or max."),
         minutes,
         service: tag("service"),
         environment: tag("environment"),

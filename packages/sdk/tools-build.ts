@@ -13,16 +13,20 @@ if (!output || (flag !== undefined && flag !== "--fixtures"))
   throw new Error("Usage: bun packages/sdk/tools-build.ts <output.json> [--fixtures]");
 
 const root = resolve(import.meta.dir, "../..");
-const FIXTURES = ["packages/sdk/fixtures/datadog/tools.ts", "packages/sdk/fixtures/graphql/tools.ts"];
+const FIXTURES = [
+  "packages/sdk/fixtures/datadog/tools.ts",
+  "packages/sdk/fixtures/graphql/tools.ts",
+];
 
 async function declarations(): Promise<[string, string | undefined][]> {
   if (flag) return FIXTURES.map((path) => [path, undefined]);
   const found: [string, string | undefined][] = [];
-  for (const dir of (await readdir(resolve(root, "plugins"), { withFileTypes: true })).sort((a, b) =>
-    a.name < b.name ? -1 : 1,
+  for (const dir of (await readdir(resolve(root, "plugins"), { withFileTypes: true })).sort(
+    (a, b) => (a.name < b.name ? -1 : 1),
   )) {
     const path = `plugins/${dir.name}/tools.ts`;
-    if (dir.isDirectory() && (await Bun.file(resolve(root, path)).exists())) found.push([path, dir.name]);
+    if (dir.isDirectory() && (await Bun.file(resolve(root, path)).exists()))
+      found.push([path, dir.name]);
   }
   return found;
 }
@@ -30,8 +34,10 @@ async function declarations(): Promise<[string, string | undefined][]> {
 const providers: ProviderTools[] = [];
 for (const [path, id] of await declarations()) {
   const provider = (await import(resolve(root, path))).default as ProviderTools;
-  if (!provider || typeof provider.id !== "string") throw new Error(`${path} must default-export defineTools()`);
-  if (id !== undefined && provider.id !== id) throw new Error(`${path} declares provider ${provider.id}, expected ${id}`);
+  if (!provider || typeof provider.id !== "string")
+    throw new Error(`${path} must default-export defineTools()`);
+  if (id !== undefined && provider.id !== id)
+    throw new Error(`${path} declares provider ${provider.id}, expected ${id}`);
   providers.push(provider);
 }
 await Bun.write(output, toolManifest(providers));

@@ -21,7 +21,8 @@ export default defineTools({
       operation: "Search",
       access: "read",
       capabilities: ["fixture"],
-      description: "Find up to ten issues by title words. Use the returned identifier with graphql_fixture_comment.",
+      description:
+        "Find up to ten issues by title words. Use the returned identifier with graphql_fixture_comment.",
       input: z.strictObject({
         query: text(100, "Title words to search for"),
         project: text(256, "Optional exact project name or discovered project ID").optional(),
@@ -39,7 +40,9 @@ export default defineTools({
         identifier: z
           .string()
           .regex(/^[A-Z0-9]{1,32}-[1-9][0-9]{0,8}$/)
-          .describe("Issue identifier such as ENG-123: an uppercase team key, a hyphen and a positive number."),
+          .describe(
+            "Issue identifier such as ENG-123: an uppercase team key, a hyphen and a positive number.",
+          ),
         body: text(1500, "Comment text in Markdown"),
       }),
       example: { identifier: "ENG-123", body: "Seen again after the 14:05 deploy." },

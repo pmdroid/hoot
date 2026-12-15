@@ -25,9 +25,7 @@ test("bundled OAuth registrations retain their existing grant options", () => {
   });
   expect(user.auth.pkce).toBe(true);
   expect(user.auth.scopes).toEqual([]);
-  expect(user.auth.token_url).toBe(
-    "https://github.com/login/oauth/access_token",
-  );
+  expect(user.auth.token_url).toBe("https://github.com/login/oauth/access_token");
   expect(user.provider).toBe(installation.provider);
   expect(user.id).not.toBe(installation.id);
   expect(installation.fields.find((f) => f.name === "private_key")).toEqual({
@@ -62,22 +60,12 @@ test("reject unsafe endpoints, invalid scopes and overrides of host protocol par
     expect(() => auth.oauth2({ ...example, tokenUrl: url })).toThrow();
     expect(() => auth.oauth2({ ...example, authorizationUrl: url })).toThrow();
   }
-  for (const key of [
-    "state",
-    "redirect_uri",
-    "client_secret",
-    "code_challenge",
-    "scope",
-  ]) {
-    expect(() =>
-      auth.oauth2({ ...example, params: { [key]: "override" } }),
-    ).toThrow();
+  for (const key of ["state", "redirect_uri", "client_secret", "code_challenge", "scope"]) {
+    expect(() => auth.oauth2({ ...example, params: { [key]: "override" } })).toThrow();
   }
   for (const scope of ["read,write", "read write", "", "read\nwrite"]) {
     expect(() => auth.oauth2({ ...example, scopes: [scope] })).toThrow();
   }
-  expect(() =>
-    auth.oauth2({ ...example, writeScopes: example.scopes }),
-  ).toThrow();
+  expect(() => auth.oauth2({ ...example, writeScopes: example.scopes })).toThrow();
   expect(() => auth.oauth2({ ...example, id: "../app" })).toThrow();
 });

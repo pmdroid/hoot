@@ -4,9 +4,10 @@ import { definePlugin, register } from "./index";
 test("a plugin can request data and finish from replayed results", () => {
   const plugin = definePlugin({
     id: "example",
-    run: ({ results }) => results.length
-      ? { done: { data: results[0].count, link: "" } }
-      : { request: { operation: "count", query: "query Count { count }" } },
+    run: ({ results }) =>
+      results.length
+        ? { done: { data: results[0].count, link: "" } }
+        : { request: { operation: "count", query: "query Count { count }" } },
   });
   expect(() => definePlugin({ ...plugin, id: "../bad" })).toThrow();
   expect(() => register(plugin, "other")).toThrow();

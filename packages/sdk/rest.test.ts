@@ -6,7 +6,9 @@ const step = (operation: string, args: Record<string, any> = {}, results: any[] 
   fixture.run({ operation, args, results });
 
 test("a REST plugin plans one read, then projects the replayed response", () => {
-  expect(step("items")).toEqual({ read: { operation: "items", options: { limit: 5, state: "open" } } });
+  expect(step("items")).toEqual({
+    read: { operation: "items", options: { limit: 5, state: "open" } },
+  });
   expect(step("items", { limit: 12 })).toHaveProperty("read.options.limit", 12);
   expect(step("account")).toEqual({ read: { operation: "account", options: {} } });
   const response = { items: [{ id: "a1", title: "Checkout", secret: "private" }] };
@@ -46,7 +48,9 @@ test("plans may only carry named scalar options", () => {
 test("results must be plain objects and the link stays empty", () => {
   for (const data of [[], "text", 4, null, new Map()]) {
     const plugin = defineRestPlugin("sample", { read: { project: () => data as any } });
-    expect(() => plugin.run({ operation: "read", args: {}, results: [{}] })).toThrow("Invalid REST result");
+    expect(() => plugin.run({ operation: "read", args: {}, results: [{}] })).toThrow(
+      "Invalid REST result",
+    );
   }
 });
 
@@ -54,5 +58,7 @@ test("registration rejects malformed handlers", () => {
   expect(() => defineRestPlugin("../bad", { read: { project: () => ({}) } })).toThrow();
   expect(() => defineRestPlugin("sample", { "bad name": { project: () => ({}) } })).toThrow();
   expect(() => defineRestPlugin("sample", { read: {} as any })).toThrow();
-  expect(() => defineRestPlugin("sample", { read: { plan: 1 as any, project: () => ({}) } })).toThrow();
+  expect(() =>
+    defineRestPlugin("sample", { read: { plan: 1 as any, project: () => ({}) } }),
+  ).toThrow();
 });
