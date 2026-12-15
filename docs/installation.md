@@ -311,4 +311,4 @@ WARN …:agent: investigation budget reached event="agent.budget" limit="tool_ca
 WARN …:agent: investigation finished event="agent.run" model="google/flash" outcome="failed" reason="limit_reached" cause="tool_budget" tools_offered=24 tool_calls=5 rounds=4 requests=4 invalid_calls=0 corrections=0 elapsed_ms=9820
 ```
 
-A reply cut off by the output token limit shows `reason="truncated_reply" finish="length"` instead, and no `agent.budget` line. A mockup refused for a tag outside the allowed list shows `reason="invalid_arguments" cause="unsupported_tag" tool="artifact_html"`. One refused for length shows `cause="oversize"`.
+A reply cut off by the output token limit shows `reason="truncated_reply" finish="length"` instead, and no `agent.budget` line. A mockup refused for a tag outside the allowed list shows `reason="invalid_arguments" cause="unsupported_tag" tool="artifact_create_html"`. One refused for length shows `cause="oversize"`.

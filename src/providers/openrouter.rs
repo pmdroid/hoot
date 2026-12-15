@@ -241,6 +241,7 @@ pub(crate) async fn should_engage(app: &crate::App, job: &crate::Job) -> Result<
 /// Validates one tool call's raw arguments by advertised name for this run.
 pub(crate) type ArgumentCheck = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn builder<F, M>(
     model: &str,
     tools: bool,

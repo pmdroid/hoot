@@ -208,7 +208,11 @@ async fn html_refusals_separate_unsupported_tags_from_oversize() {
         let (log, _, _) = ask(vec![Ok(call)]).await;
         has(
             &one(&log, "model.call"),
-            &["reason=invalid_arguments", cause, "tool=artifact_create_html"],
+            &[
+                "reason=invalid_arguments",
+                cause,
+                "tool=artifact_create_html",
+            ],
         );
         has(&one(&log, "agent.run"), &["reason=invalid_call"]);
     }

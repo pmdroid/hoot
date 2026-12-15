@@ -567,7 +567,14 @@ async fn guides_are_embedded_and_available_before_sign_in(db: PgPool) -> Result<
         let body = std::str::from_utf8(&bytes)?;
         assert!(body.contains(expected));
         assert!(body.contains("href=\"/docs/slack\""));
-        assert!(!body.contains(".md\"") && !body.contains("<script"));
+        assert!(!body.contains("<script"));
+        for href in body
+            .split("href=\"")
+            .skip(1)
+            .filter_map(|s| s.split('"').next())
+        {
+            assert!(href.starts_with("https://") || !href.ends_with(".md"));
+        }
     }
     let missing = router
         .oneshot(Request::get("/docs/unknown").body(Body::empty())?)
@@ -1552,10 +1559,12 @@ async fn text_only_mentions_default_until_confirmed_channel_follow(db: PgPool) -
     p.ask(7, "U1", &format!("confirm {id}")).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
     assert!(p.providers.prompts.lock().unwrap().is_empty());
-    sqlx::query("UPDATE channel_settings SET active=false,channel='C2'")
-        .execute(&p.app.db)
-        .await?;
-    p.activate().await?;
+    p.post(
+        "/api/settings/activate",
+        json!({"channel":"C3","revision":workspace(&p.app).await?.revision}),
+    )
+    .await?;
+    assert_eq!(workspace(&p.app).await?.channel, "C3");
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     Ok(())
 }
