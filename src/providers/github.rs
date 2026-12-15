@@ -1,10 +1,12 @@
 //! Check approved repository membership for both GitHub App and user access tokens.
 pub(crate) mod installation;
+use super::rest::Read;
 use super::{
     Client,
     apps::{Summary, logged},
 };
 use crate::tools::Action;
+const PLUGIN: &str = include_str!(concat!(env!("OUT_DIR"), "/github.js"));
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -152,12 +154,6 @@ fn excerpt(file: &Value) -> Result<String> {
     ensure!(!text.contains("PRIVATE KEY-----"), "sensitive file");
     Ok(text)
 }
-fn clip(v: &Value, n: usize) -> String {
-    v.as_str().unwrap_or_default().chars().take(n).collect()
-}
-fn brief(v: &Value) -> Value {
-    json!({"number":v["number"],"title":clip(&v["title"],180),"state":v["state"],"author":v["user"]["login"],"updated":v["updated_at"]})
-}
 pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -> Result<Summary> {
     use Action::*;
     ensure!(a.valid(), "invalid arguments");
@@ -166,10 +162,10 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
     let name = match a {
         Repos(d) => {
             let page = d.page.unwrap_or(1);
+            let plan =
+                Read::plan(PLUGIN, "repositories", json!({"owner":login,"page":page})).await?;
             let rows = repositories(client, key, install, login, page).await?;
-            return Ok(summary(
-                json!({"owner":login,"page":page,"possibly_more":rows.len()==30,"repositories":rows}),
-            ));
+            return Ok(summary(plan.finish(Value::Array(rows)).await?));
         }
         Code(q) => &q.repo,
         ReadFile(q) => &q.repo,
@@ -196,6 +192,21 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
     let full = format!("{login}/{name}");
     let base = format!("repos/{full}");
     let mut link = format!("https://github.com/{full}");
+    let (op, args) = match a {
+        Code(_) => ("search", json!({})),
+        ReadFile(q) => (
+            "contents",
+            json!({"path":q.path,"start":q.start_line.unwrap_or(1)}),
+        ),
+        Pulls(_) => ("pulls", json!({})),
+        GhIssues(_) => ("issues", json!({})),
+        Pull(_) => ("pull", json!({})),
+        GhIssue(_) => ("issue", json!({})),
+        PullFiles(_) => ("files", json!({})),
+        Checks(_) => ("checks", json!({})),
+        _ => bail!("unsupported"),
+    };
+    let plan = Read::plan(PLUGIN, op, args).await?;
     let data = match a {
         Code(q) => {
             let search = format!("{} repo:{full}", q.query);
@@ -204,7 +215,7 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
                 key,
                 "search",
                 "search/code",
-                &[("q", &search), ("per_page", "10")],
+                &[("q", &search), ("per_page", &plan.limit(10)?)],
             )
             .await?;
             let mut paths = vec![];
@@ -219,7 +230,7 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
                     paths.push(s)
                 }
             }
-            json!({"paths":paths,"total":data["total_count"],"incomplete":data["incomplete_results"]})
+            json!({"paths":paths,"total_count":data["total_count"],"incomplete_results":data["incomplete_results"]})
         }
         ReadFile(q) => {
             let encoded = q
@@ -249,19 +260,15 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
             ensure!(file["path"] == q.path, "wrong file");
             let content = excerpt(&file)?;
             let start = q.start_line.unwrap_or(1);
-            let mut lines = content.lines().skip((start - 1) as usize);
-            let mut text = String::new();
-            let mut clipped = false;
-            for _ in 0..120 {
-                if text.len() >= 5000 {
-                    break;
-                }
-                let Some(line) = lines.next() else { break };
-                text.extend(line.chars().take(500));
-                text.push('\n');
-                clipped |= line.chars().nth(500).is_some();
-            }
-            json!({"path":q.path,"sha":file["sha"],"start_line":start,"text":text,"more":lines.next().is_some(),"long_lines_clipped":clipped})
+            // Bound decoded data before crossing the JS boundary. An extra
+            // line and character let the plugin report truncation accurately.
+            let lines: Vec<String> = content
+                .lines()
+                .skip((start - 1) as usize)
+                .take(121)
+                .map(|line| line.chars().take(501).collect())
+                .collect();
+            json!({"sha":file["sha"],"lines":lines})
         }
         Pulls(q) | GhIssues(q) => {
             let pulls = matches!(a, Pulls(_));
@@ -273,13 +280,12 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
                 &format!("{base}/{kind}"),
                 &[
                     ("state", q.state.as_deref().unwrap_or("open")),
-                    ("per_page", "20"),
+                    ("per_page", &plan.limit(20)?),
                     ("sort", "updated"),
                 ],
             )
             .await?;
-            let rows = v.as_array().context("list")?;
-            json!({"items":rows.iter().filter(|i|pulls||i["pull_request"].is_null()).take(10).map(brief).collect::<Vec<_>>(),"possibly_more":rows.len()>10})
+            v
         }
         Pull(q) | GhIssue(q) => {
             let pull = matches!(a, Pull(_));
@@ -298,33 +304,34 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
                 if pull { "pull" } else { "issues" },
                 q.number
             ));
-            json!({"summary":brief(&v),"body":clip(&v["body"],2000),"draft":v["draft"],"merged":v["merged"],"head_sha":v["head"]["sha"],"base":v["base"]["ref"],"changed_files":v["changed_files"]})
+            v
         }
         PullFiles(q) => {
-            let v = get(
+            get(
                 client,
                 key,
                 "files",
                 &format!("{base}/pulls/{}/files", q.number),
-                &[("per_page", "20")],
+                &[("per_page", &plan.limit(20)?)],
             )
-            .await?;
-            json!({"files":v.as_array().context("files")?.iter().map(|f|json!({"path":f["filename"],"status":f["status"],"changes":f["changes"]})).collect::<Vec<_>>(),"limit":20})
+            .await?
         }
         Checks(q) => {
-            let v = get(
+            get(
                 client,
                 key,
                 "checks",
                 &format!("{base}/commits/{}/check-runs", q.git_ref),
-                &[("per_page", "20")],
+                &[("per_page", &plan.limit(20)?)],
             )
-            .await?;
-            json!({"total":v["total_count"],"checks":v["check_runs"].as_array().context("checks")?.iter().map(|r|json!({"name":r["name"],"status":r["status"],"conclusion":r["conclusion"]})).collect::<Vec<_>>()})
+            .await?
         }
         _ => bail!("unsupported"),
     };
-    Ok(Summary { data, link })
+    Ok(Summary {
+        data: plan.finish(data).await?,
+        link,
+    })
 }
 
 #[cfg(test)]
