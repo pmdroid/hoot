@@ -22,6 +22,7 @@ pub(crate) const RULECHECK: &str = concat!(
 pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
     Job {
         mention,
+        deadline: chrono::Utc::now() + chrono::Duration::seconds(90),
         watch_parent: None,
         proposal: None,
         id: Uuid::new_v4(),

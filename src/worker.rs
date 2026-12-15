@@ -616,7 +616,12 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
     let started = std::time::Instant::now();
     match job.stage {
         Stage::Read => {
-            match read_turn(app, job).await {
+            let Ok(read) = queue::guard(app, job, read_turn(app, job)).await else {
+                // A failed heartbeat already logged the reason. Leave the row
+                // for its current owner or for recovery after expiry.
+                return Ok(());
+            };
+            match read {
                 Ok(Read::Answer(answer)) => {
                     queue::complete(app, job, &answer).await?;
                     tracing::info!(
@@ -666,7 +671,10 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 finish("cancelled", "answer_missing", started);
                 return Ok(());
             };
-            if authorized(app, job, &[Operation::Deliver]).await.is_err() {
+            if queue::guard(app, job, authorized(app, job, &[Operation::Deliver]))
+                .await?
+                .is_err()
+            {
                 queue::cancel(app, job).await?;
                 finish("cancelled", "delivery_denied", started);
                 return Ok(());
@@ -674,22 +682,13 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
             if let Some(visual) = crate::visuals::stored(app, job).await? {
                 return crate::visuals::deliver(app, job, visual, started).await;
             }
-            if !queue::mark_sending(app, job).await? {
-                tracing::warn!(
-                    event = "queue.lease",
-                    outcome = "lost",
-                    reason = "send_lease_lost",
-                    "another attempt owns this delivery"
-                );
-                return Ok(());
-            }
-            let delivery = app.slack.post(job, answer).await;
+            let delivery = queue::dispatch(app, job, app.slack.post(job, answer)).await?;
             settle(app, job, delivery, started).await
         }
         Stage::Reconcile => {
             // Never re-post after an ambiguous write. A verified Socket Mode
             // receipt also closes the run, even if the worker has restarted.
-            if let Ok(Some(ts)) = app.slack.reconcile(job).await {
+            if let Ok(Some(ts)) = queue::guard(app, job, app.slack.reconcile(job)).await? {
                 queue::confirm(app, job, &ts).await?;
                 finish("sent", "reconciled", started);
             } else {
@@ -738,9 +737,14 @@ pub(crate) async fn settle(
     Ok(())
 }
 
-pub async fn run(app: App) {
+pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
     loop {
-        match queue::claim(&app).await {
+        let claim = tokio::select! {
+            biased;
+            _ = drain.changed() => return,
+            result = queue::claim(&app) => result,
+        };
+        match claim {
             Ok(Some(job)) => {
                 let span = telemetry::run_span(&job);
                 async {
