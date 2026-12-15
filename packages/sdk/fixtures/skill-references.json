@@ -73,6 +73,17 @@
       ]
     },
     {
+      "name": "investigate_issue",
+      "instructions": "./skills/investigate-issue.md",
+      "tools": [
+        "github_search_issues",
+        "github_list_issue_comments",
+        "github_list_labels",
+        "github_list_milestones",
+        "github_get_issue"
+      ]
+    },
+    {
       "name": "change_history",
       "instructions": "./skills/change-history.md",
       "tools": [

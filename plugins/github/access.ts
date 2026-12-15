@@ -79,6 +79,10 @@ export default defineAccess({
         "commit_pulls",
         "statuses",
         "annotations",
+        "search_issues",
+        "comments",
+        "labels",
+        "milestones",
       ].map((op) => [
         op,
         "https://github.com/{owner}/{repo}" +
@@ -94,7 +98,9 @@ export default defineAccess({
                     ? "/actions/runs"
                     : op === "commit_pulls"
                       ? "/commit/{sha}"
-                      : ""),
+                      : op === "comments"
+                        ? "/issues/{number}"
+                        : ""),
       ]),
     ),
   },
@@ -127,5 +133,9 @@ export default defineAccess({
     commit_pulls: get(repo + "/commits/{sha}/pulls"),
     statuses: get(repo + "/commits/{sha}/statuses", "per_page", "page"),
     annotations: get(repo + "/check-runs/{check_run_id}/annotations", "per_page", "page"),
+    search_issues: get("/search/issues", "q", "per_page", "page"),
+    comments: get(repo + "/issues/{number}/comments", "per_page", "page"),
+    labels: pages(repo + "/labels"),
+    milestones: get(repo + "/milestones", "state", "per_page"),
   },
 });

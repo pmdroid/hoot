@@ -28,7 +28,10 @@ test("the public GitHub tools keep their names and bind to the execution handler
     ["github_list_commit_pull_requests", "commit_pulls"],
     ["github_list_commit_statuses", "statuses"],
     ["github_list_commits", "commits"],
+    ["github_list_issue_comments", "comments"],
     ["github_list_issues", "issues"],
+    ["github_list_labels", "labels"],
+    ["github_list_milestones", "milestones"],
     ["github_list_pull_request_files", "files"],
     ["github_list_pull_requests", "pulls"],
     ["github_list_repositories", "repositories"],
@@ -37,6 +40,7 @@ test("the public GitHub tools keep their names and bind to the execution handler
     ["github_list_workflows", "workflows"],
     ["github_read_file", "contents"],
     ["github_search_code", "search"],
+    ["github_search_issues", "search_issues"],
   ]);
   // Every tool handler has exactly one tool, and every tool is read-only.
   // setup_* handlers serve the Apps setup screen (setup.ts), not the model.
@@ -166,6 +170,22 @@ test("change_history is declared with existing commit and PR tools", () => {
   expect(guide).toContain("candidate, never a cause");
   expect(guide).toContain("from_fork");
   expect(guide).toContain("other_repository");
+});
+
+test("investigate_issue is declared with issue search, comments, labels and milestones", () => {
+  const skill = github.skills.find((s) => s.name === "investigate_issue")!;
+  expect(skill.instructions).toBe("./skills/investigate-issue.md");
+  expect(skill.tools).toEqual([
+    "github_search_issues",
+    "github_list_issue_comments",
+    "github_list_labels",
+    "github_list_milestones",
+    "github_get_issue",
+  ]);
+  for (const name of skill.tools) expect(byName().has(name), name).toBe(true);
+  const guide = readFileSync(join(import.meta.dir, "skills/investigate-issue.md"), "utf8");
+  expect(guide).toContain("reported by a commenter");
+  expect(guide).toContain("never means “no prior report”");
 });
 
 test("provider instructions cover discovery, refs, paging, excerpts and PRs versus issues and checks", () => {

@@ -48,6 +48,8 @@ The GitHub tools run through the bundled [GitHub plugin](https://github.com/pmdr
 
 `github_list_commit_statuses` reads the older commit-status API for one 7–40 character commit SHA (never a branch), one page of 100 rows (page 1–5). It groups rows by `context`, returns at most 30 contexts with the newest `state`, `updated`, oldest `created` and up to three distinct overwritten `earlier_states`, counts contexts by newest state, and flags a full page with `more_pages`. It requires the optional **Commit statuses** permission. `github_list_checks` continues to cover check runs from GitHub Actions and third-party apps using its `app` field; the CI guide scans commits, checks and statuses, reconciles an Actions job with its check run by ID, and keeps status contexts with the same name separate.
 
+`github_search_issues` searches issues in one repository through `/search/issues`. The plugin builds the entire query in `plugins/github/query.ts`: it always starts with `repo:<owner>/<repo> is:issue`, strips quotes and backslashes from text before wrapping it in double quotes, and quotes label and milestone values, so caller text and labels cannot add a qualifier outside quotes. Supports optional `in`, `state`, `author`, `assignee`, up to five exact `labels`, an exact `milestone`, and a `created`/`updated` window of at most 31 days. Up to 20 issues are returned per page with number, title, state, author, created, updated, closed, comment count, up to five labels and a redacted 300-character excerpt; rows with `pull_request` are dropped, the repository guarantee is the fixed `repo:` qualifier, and `coverage` reports `search_cap` above 1,000 matches, `incomplete` for `incomplete_results`, or `more_pages`/`row_cap`. `github_list_issue_comments` reads up to 20 comments per page for an issue or PR number with redacted excerpts capped at 500 characters. `github_list_labels` returns up to 100 labels per page (name and description), and `github_list_milestones` returns up to 30 milestones filtered by state (open, closed or all) with number, title, state, due date and open/closed issue counts; both verify names before using them as search filters.
+
 Tool names, descriptions, input schemas, examples and the GitHub agent instructions are declared in [`plugins/github/tools.ts`](https://github.com/pmdroid/hoot/blob/main/plugins/github/tools.ts) with the `@pmdroid/hoot` SDK and built into the bundled tool manifest. Hoot no longer has built-in definitions or core prompt text for these tools. Every tool is read-only. The instructions tell the model to discover repositories first, pass a branch, tag or SHA as `git_ref`, page excerpts with `start_line`, report partial lists, and use a pull request's `head_sha` for checks. Models only see the tools and instructions in channels where GitHub is connected and approved. Before each call Hoot still validates the arguments against its own limits, rechecks the live channel scope and installation membership, and refuses secret files. No earlier result, including one from another server, authorizes a later call. Each tool calls one plugin handler with a stable ID:
 
 | Tool | Handler |
@@ -71,6 +73,10 @@ Tool names, descriptions, input schemas, examples and the GitHub agent instructi
 | `github_list_commit_pull_requests` | `commit_pulls` |
 | `github_list_commit_statuses` | `statuses` |
 | `github_list_check_annotations` | `annotations` |
+| `github_search_issues` | `search_issues` |
+| `github_list_issue_comments` | `comments` |
+| `github_list_labels` | `labels` |
+| `github_list_milestones` | `milestones` |
 
 ## CI history questions
 

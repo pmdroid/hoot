@@ -37,6 +37,12 @@ const state = z
   .enum(["open", "closed", "all"])
   .optional()
   .describe("open (default), closed or all. Choose all to include both.");
+const login = z
+  .string()
+  .regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})?$/)
+  .describe(
+    "GitHub login: 1–39 ASCII letters, digits or hyphens, starting with a letter or digit.",
+  );
 const decimal = z.string().regex(new RegExp(`^${decimalPattern("18446744073709551615")}$`));
 const timestamp = z.string().regex(timestampPattern);
 const read = ["github"] as const;
@@ -99,6 +105,34 @@ const annotation = z.strictObject({
   end_line: int,
   title: z.string().max(200),
   message: z.string().max(500),
+});
+const searchIssue = z.strictObject({
+  number: int,
+  title: z.string().max(200),
+  state: string,
+  author: string,
+  created: string,
+  updated: string,
+  closed: string,
+  comments: int,
+  labels: z.array(z.string().max(50)).max(5),
+  excerpt: z.string().max(300),
+});
+const issueComment = z.strictObject({
+  id: z.string().min(1).max(20),
+  author: string,
+  created: string,
+  updated: string,
+  excerpt: z.string().max(500),
+});
+const labelRow = z.strictObject({ name: z.string().max(100), description: string });
+const milestoneRow = z.strictObject({
+  number: int,
+  title: z.string().max(200),
+  state: string,
+  due: string,
+  open_issues: int,
+  closed_issues: int,
 });
 const file = z.strictObject({ path: string, status: string, changes: int });
 const changes = { files: z.array(file).max(30), more_files: z.boolean() };
@@ -273,6 +307,30 @@ const output = {
     ...coverageFields(z),
     redactions: count,
     annotations: z.array(annotation).max(20),
+  }),
+  search_issues: z.strictObject({
+    page: z.number().int().min(1).max(50),
+    time_field: z.enum(["created", "updated"]).nullable(),
+    start: string,
+    end: string,
+    ...coverageFields(z),
+    issues: z.array(searchIssue).max(20),
+  }),
+  comments: z.strictObject({
+    number: int,
+    page: z.number().int().min(1).max(20),
+    ...coverageFields(z),
+    comments: z.array(issueComment).max(20),
+  }),
+  labels: z.strictObject({
+    page: z.number().int().min(1).max(10),
+    ...coverageFields(z),
+    labels: z.array(labelRow).max(100),
+  }),
+  milestones: z.strictObject({
+    state: string,
+    ...coverageFields(z),
+    milestones: z.array(milestoneRow).max(30),
   }),
 };
 
@@ -688,6 +746,124 @@ const tools = defineTools({
       example: { repo: "api", job_id: "151260277575" },
     }),
     tool({
+      name: "search_issues",
+      operation: "search_issues",
+      output: output.search_issues,
+      access: "read",
+      capabilities: read,
+      description:
+        "Search issues in one repository by a quoted phrase and optional in, state, author, assignee, labels, milestone or created/updated window up to 31 days. Drops pull requests. Returns up to 20 issues with excerpt, labels and coverage; over 1,000 matches or incomplete_results sets partial.",
+      input: z.strictObject({
+        repo,
+        text: z
+          .string()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe(
+            "Optional search phrase, 1–200 characters. Quotes and backslashes are removed; always treated as one quoted phrase, never a qualifier.",
+          ),
+        in: z
+          .enum(["title", "body", "comments"])
+          .optional()
+          .describe("Optional search field: title, body or comments."),
+        state: state.describe("open, closed or all; omit or all searches both."),
+        author: login.optional().describe("Optional issue author GitHub login."),
+        assignee: login.optional().describe("Optional assignee GitHub login."),
+        labels: z
+          .string()
+          .min(1)
+          .max(255)
+          .optional()
+          .describe(
+            "Optional comma-separated label names, up to five names of 1–50 characters each, each quoted.",
+          ),
+        milestone: z
+          .string()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("Optional exact milestone title, 1–100 characters, quoted."),
+        time_field: z
+          .enum(["created", "updated"])
+          .optional()
+          .describe("Optional time qualifier; requires start and end within 31 days."),
+        start: timestamp
+          .optional()
+          .describe("Optional absolute UTC window start with timezone; needs time_field and end."),
+        end: timestamp
+          .optional()
+          .describe("Optional absolute UTC window end with timezone; needs time_field and start."),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe("Page of 20 issues, 1 to 50. Defaults to 1."),
+      }),
+      example: {
+        repo: "api",
+        text: "TypeError is not a function",
+        state: "all",
+        time_field: "updated",
+        start: "2026-12-10T00:00:00Z",
+        end: "2026-12-20T00:00:00Z",
+      },
+    }),
+    tool({
+      name: "list_issue_comments",
+      operation: "comments",
+      output: output.comments,
+      access: "read",
+      capabilities: read,
+      description:
+        "List up to 20 comments per page for one issue or pull request number, returning id, author, created, updated and redacted excerpt capped at 500 characters. Page 1–20; a full page flags more_pages in coverage.",
+      input: z.strictObject({
+        repo,
+        number: number("Issue or pull request"),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(20)
+          .optional()
+          .describe("Page of 20 comments, 1 to 20. Defaults to 1."),
+      }),
+      example: { repo: "api", number: 17, page: 2 },
+    }),
+    tool({
+      name: "list_labels",
+      operation: "labels",
+      output: output.labels,
+      access: "read",
+      capabilities: read,
+      description:
+        "List up to 100 repository labels per page with name and description. Page 1–10; use to confirm exact label names before github_search_issues.",
+      input: z.strictObject({
+        repo,
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(10)
+          .optional()
+          .describe("Page of 100 labels, 1 to 10. Defaults to 1."),
+      }),
+      example: { repo: "api", page: 1 },
+    }),
+    tool({
+      name: "list_milestones",
+      operation: "milestones",
+      output: output.milestones,
+      access: "read",
+      capabilities: read,
+      description:
+        "List up to 30 repository milestones with number, title, state, due date and open/closed issue counts, filtered by state open (default), closed or all. Verify a milestone title before github_search_issues; a full page flags more_pages.",
+      input: z.strictObject({ repo, state }),
+      example: { repo: "api", state: "open" },
+    }),
+    tool({
       name: "list_issues",
       operation: "issues",
       output: output.issues,
@@ -753,6 +929,19 @@ export default definePlugin({
         "github_list_commits",
         "github_list_commit_statuses",
         "github_list_check_annotations",
+      ],
+    }),
+    defineSkill({
+      name: "investigate_issue",
+      description:
+        "Search prior GitHub issues, read conversations and verify labels and milestones before reporting history.",
+      instructions: "./skills/investigate-issue.md",
+      tools: [
+        "github_search_issues",
+        "github_list_issue_comments",
+        "github_list_labels",
+        "github_list_milestones",
+        "github_get_issue",
       ],
     }),
     defineSkill({
