@@ -85,7 +85,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
             "model": w.model,
             "tools": w.tools,
         })),
-        "github_app_owner":credentials::github_app(app).await?.map(|a| a.owner),
+        "github_app_available":configured("github_app"),
         "github_oauth_available": configured("github_oauth"),
         "github":(!w.github_owner.is_empty()).then_some(&w.github_owner),
         "linear_oauth_available":configured("linear"),"linear_oauth":w.linear_oauth,

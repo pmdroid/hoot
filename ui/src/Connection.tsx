@@ -1,3 +1,4 @@
+import { CredentialForms } from "./CredentialForms";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ModelPicker, mode, useModelPicker } from "./ModelPicker";
 import { Guide, Notice, names, sourceName, useDashboard } from "./shared";
@@ -479,6 +480,7 @@ function ConnectionForm({ provider }: Props) {
             </button>
           )}
         </form>
+        {!proof && <CredentialForms provider={provider} />}
         {!ai && saved && !proof && (
           <button type="button" className="link" disabled={disabled} onClick={disconnect}>
             Disconnect {heading}

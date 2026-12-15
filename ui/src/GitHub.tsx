@@ -1,10 +1,11 @@
+import { CredentialForms } from "./CredentialForms";
 import { useState } from "react";
 import { Guide, Notice, useDashboard } from "./shared";
 import type { Settings } from "./types";
 
 export function GitHub() {
   const { settings, request, write, navigate, signal, busy } = useDashboard();
-  const app = settings.github_app_owner;
+  const app = settings.github_app_available;
   const [owner, setOwner] = useState(settings.github || "");
   const [error, setError] = useState<unknown>();
   const shared =
@@ -55,41 +56,46 @@ export function GitHub() {
   }
   return (
     <div className="grid">
-      <form
-        className="panel pad stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void connect();
-        }}
-      >
-        <h2>GitHub App</h2>
-        {app ? (
-          <p>
-            Choose repositories for <strong>{app}</strong> on GitHub. Hoot will verify the
-            installation when you return.
-          </p>
-        ) : settings.github_oauth_available ? (
-          <label>
-            Organization or user login
-            <input required value={owner} onChange={(e) => setOwner(e.target.value)} />
-          </label>
-        ) : (
-          <p>
-            Ask your server operator to configure the GitHub App. See the setup guide for details.
-          </p>
-        )}
-        {(app || settings.github_oauth_available) && (
-          <button className="button primary" disabled={busy} type="submit">
-            {app ? "Log in with GitHub" : "Connect with GitHub"}
-          </button>
-        )}
-        <Notice error={error} />
-        {settings.github && (
-          <button type="button" className="button" disabled={busy} onClick={disconnect}>
-            Disconnect GitHub
-          </button>
-        )}
-      </form>
+      <section className="panel pad stack">
+        <form
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void connect();
+          }}
+        >
+          <h2>GitHub App</h2>
+          {app ? (
+            <p>
+              Choose repositories for the configured account on GitHub. Hoot will verify the
+              installation when you return.
+            </p>
+          ) : settings.github_oauth_available ? (
+            <label>
+              Organization or user login
+              <input required value={owner} onChange={(e) => setOwner(e.target.value)} />
+            </label>
+          ) : (
+            <p>
+              {settings.credential_forms?.some((f) => f.provider === "github")
+                ? "Configure credentials below to enable GitHub login."
+                : "Ask your server operator to configure the GitHub App. See the setup guide for details."}
+            </p>
+          )}
+          {(app || settings.github_oauth_available) && (
+            <button className="button primary" disabled={busy} type="submit">
+              {app ? "Log in with GitHub" : "Connect with GitHub"}
+            </button>
+          )}
+          <Notice error={error} />
+          {settings.github && (
+            <button type="button" className="button" disabled={busy} onClick={disconnect}>
+              Disconnect GitHub
+            </button>
+          )}
+        </form>
+        <CredentialForms provider="github" />
+      </section>
       <section className="panel pad stack">
         <h2>Read-only access</h2>
         {settings.github && <strong>Connected to {settings.github}</strong>}
