@@ -1,13 +1,50 @@
-//! Check approved repository membership for both GitHub App and user access tokens.
+//! Check approved repository membership for both GitHub App and user access
+//! tokens. Rust validates every target, decodes files and performs each read;
+//! the bundled plugin in `plugins/github` reduces responses to shared fields.
+//! Public tool names, schemas and scopes stay in `crate::tools` until the
+//! plugin SDK owns tool definitions (PAS-3893).
 pub(crate) mod installation;
 use super::{
     Client,
     apps::{Summary, logged},
+    rest::{self, Read, Spec},
 };
 use crate::tools::Action;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+
+const PLUGIN: &str = include_str!(concat!(env!("OUT_DIR"), "/github.js"));
+/// Repositories per page for discovery and membership checks.
+const PAGE: u64 = 30;
+const fn spec(operation: &'static str, max_limit: u64) -> Spec {
+    Spec {
+        operation,
+        options: if max_limit > 0 { &["limit"] } else { &[] },
+        max_limit,
+    }
+}
+/// The nine approved reads. Each maps to one fixed endpoint below. These
+/// operation names are the stable plugin handler IDs. PAS-3893 binds the
+/// public tools to them: `github_list_repositories` → `repositories`,
+/// `github_search_code` → `search`, `github_read_file` → `contents`,
+/// `github_list_pull_requests` → `pulls`, `github_list_issues` → `issues`,
+/// `github_get_pull_request` → `pull`, `github_get_issue` → `issue`,
+/// `github_pull_request_files` → `files` and `github_checks` → `checks`.
+const SPECS: &[Spec] = &[
+    spec("repositories", PAGE),
+    spec("search", 10),
+    spec("contents", 0),
+    spec("pulls", 20),
+    spec("issues", 20),
+    spec("pull", 0),
+    spec("issue", 0),
+    spec("files", 20),
+    spec("checks", 20),
+];
+async fn plan(operation: &str, args: Value) -> Result<Read> {
+    Read::plan(PLUGIN, SPECS, operation, args).await
+}
 
 pub fn owner(s: &str) -> bool {
     (1..=39).contains(&s.len())
@@ -93,6 +130,7 @@ async fn repositories(
     install: Option<u64>,
     login: &str,
     page: u32,
+    per_page: u64,
 ) -> Result<Vec<Value>> {
     let data = get(
         client,
@@ -101,7 +139,10 @@ async fn repositories(
         &install
             .map(|id| format!("user/installations/{id}/repositories"))
             .unwrap_or_else(|| "installation/repositories".into()),
-        &[("per_page", "30"), ("page", &page.to_string())],
+        &[
+            ("per_page", &per_page.to_string()),
+            ("page", &page.to_string()),
+        ],
     )
     .await?;
     let mut rows = vec![];
@@ -127,7 +168,7 @@ pub(super) async fn verify(client: &Client, key: &str, login: &str) -> Result<Su
     let (header, install) = installation::authorize(client, key, login).await?;
     let key = header.as_str();
     ensure!(
-        !repositories(client, key, install, login, 1)
+        !repositories(client, key, install, login, 1, PAGE)
             .await?
             .is_empty(),
         "no repositories"
@@ -152,11 +193,32 @@ fn excerpt(file: &Value) -> Result<String> {
     ensure!(!text.contains("PRIVATE KEY-----"), "sensitive file");
     Ok(text)
 }
-fn clip(v: &Value, n: usize) -> String {
-    v.as_str().unwrap_or_default().chars().take(n).collect()
+/// Drop hypermedia and diff text before a response reaches the plugin. GitHub
+/// objects are mostly API URLs, and patches are never shared.
+fn shrink(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|k, _| {
+                !(k == "url" || k == "_links" || k == "patch" || k.ends_with("_url"))
+            });
+            map.values_mut().for_each(shrink);
+        }
+        Value::Array(rows) => rows.iter_mut().for_each(shrink),
+        _ => {}
+    }
 }
-fn brief(v: &Value) -> Value {
-    json!({"number":v["number"],"title":clip(&v["title"],180),"state":v["state"],"author":v["user"]["login"],"updated":v["updated_at"]})
+/// Hand a response to the plugin. GitHub reads keep their 2 MiB ceiling, but
+/// what remains after `shrink` must fit the shared REST bound.
+async fn finish(read: Read, mut data: Value, link: String) -> Result<Summary> {
+    shrink(&mut data);
+    ensure!(
+        serde_json::to_vec(&data)?.len() <= rest::MAX_RESPONSE,
+        "GitHub response too large"
+    );
+    read.finish(data, link).await
+}
+fn limit(read: &Read) -> Result<String> {
+    Ok(read.limit().context("missing limit")?.to_string())
 }
 pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -> Result<Summary> {
     use Action::*;
@@ -166,10 +228,12 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
     let name = match a {
         Repos(d) => {
             let page = d.page.unwrap_or(1);
-            let rows = repositories(client, key, install, login, page).await?;
-            return Ok(summary(
-                json!({"owner":login,"page":page,"possibly_more":rows.len()==30,"repositories":rows}),
-            ));
+            let read = plan("repositories", json!({"owner":login,"page":page})).await?;
+            let size = read.limit().context("missing limit")?;
+            let rows = repositories(client, key, install, login, page, size).await?;
+            return read
+                .finish(json!({ "repositories": rows }), String::new())
+                .await;
         }
         Code(q) => &q.repo,
         ReadFile(q) => &q.repo,
@@ -182,13 +246,13 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
     // Check membership before every lookup, including public code searches.
     let mut found = false;
     for page in 1..=10 {
-        let rows = repositories(client, key, install, login, page).await?;
+        let rows = repositories(client, key, install, login, page, PAGE).await?;
         found = rows.iter().any(|v| {
             v["repo"]
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case(name))
         });
-        if found || rows.len() < 30 {
+        if found || rows.len() < PAGE as usize {
             break;
         }
     }
@@ -196,6 +260,21 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
     let full = format!("{login}/{name}");
     let base = format!("repos/{full}");
     let mut link = format!("https://github.com/{full}");
+    let (operation, args) = match a {
+        Code(_) => ("search", json!({})),
+        ReadFile(q) => (
+            "contents",
+            json!({"path":q.path,"start":q.start_line.unwrap_or(1)}),
+        ),
+        Pulls(_) => ("pulls", json!({})),
+        GhIssues(_) => ("issues", json!({})),
+        Pull(_) => ("pull", json!({})),
+        GhIssue(_) => ("issue", json!({})),
+        PullFiles(_) => ("files", json!({})),
+        Checks(_) => ("checks", json!({})),
+        _ => bail!("unsupported"),
+    };
+    let read = plan(operation, args).await?;
     let data = match a {
         Code(q) => {
             let search = format!("{} repo:{full}", q.query);
@@ -204,10 +283,10 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
                 key,
                 "search",
                 "search/code",
-                &[("q", &search), ("per_page", "10")],
+                &[("q", &search), ("per_page", &limit(&read)?)],
             )
             .await?;
-            let mut paths = vec![];
+            let mut items = vec![];
             for row in data["items"].as_array().context("search")? {
                 ensure!(
                     row["repository"]["full_name"]
@@ -216,10 +295,10 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
                     "wrong repository"
                 );
                 if let Some(s) = row["path"].as_str().filter(|s| path(s)) {
-                    paths.push(s)
+                    items.push(json!({ "path": s }))
                 }
             }
-            json!({"paths":paths,"total":data["total_count"],"incomplete":data["incomplete_results"]})
+            json!({"total_count":data["total_count"],"incomplete_results":data["incomplete_results"],"items":items})
         }
         ReadFile(q) => {
             let encoded = q
@@ -249,23 +328,22 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
             ensure!(file["path"] == q.path, "wrong file");
             let content = excerpt(&file)?;
             let start = q.start_line.unwrap_or(1);
-            let mut lines = content.lines().skip((start - 1) as usize);
-            let mut text = String::new();
-            let mut clipped = false;
-            for _ in 0..120 {
-                if text.len() >= 5000 {
-                    break;
-                }
-                let Some(line) = lines.next() else { break };
-                text.extend(line.chars().take(500));
-                text.push('\n');
-                clipped |= line.chars().nth(500).is_some();
-            }
-            json!({"path":q.path,"sha":file["sha"],"start_line":start,"text":text,"more":lines.next().is_some(),"long_lines_clipped":clipped})
+            // Decoded text stays bounded before it crosses into QuickJS. One
+            // extra line and character let the plugin report truncation.
+            let lines: Vec<String> = content
+                .lines()
+                .skip((start - 1) as usize)
+                .take(121)
+                .map(|line| line.chars().take(501).collect())
+                .collect();
+            json!({"sha":file["sha"],"lines":lines})
         }
         Pulls(q) | GhIssues(q) => {
-            let pulls = matches!(a, Pulls(_));
-            let kind = if pulls { "pulls" } else { "issues" };
+            let kind = if matches!(a, Pulls(_)) {
+                "pulls"
+            } else {
+                "issues"
+            };
             let v = get(
                 client,
                 key,
@@ -273,13 +351,13 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
                 &format!("{base}/{kind}"),
                 &[
                     ("state", q.state.as_deref().unwrap_or("open")),
-                    ("per_page", "20"),
+                    ("per_page", &limit(&read)?),
                     ("sort", "updated"),
                 ],
             )
             .await?;
-            let rows = v.as_array().context("list")?;
-            json!({"items":rows.iter().filter(|i|pulls||i["pull_request"].is_null()).take(10).map(brief).collect::<Vec<_>>(),"possibly_more":rows.len()>10})
+            ensure!(v.is_array(), "list");
+            v
         }
         Pull(q) | GhIssue(q) => {
             let pull = matches!(a, Pull(_));
@@ -298,33 +376,31 @@ pub(super) async fn query(client: &Client, key: &str, login: &str, a: &Action) -
                 if pull { "pull" } else { "issues" },
                 q.number
             ));
-            json!({"summary":brief(&v),"body":clip(&v["body"],2000),"draft":v["draft"],"merged":v["merged"],"head_sha":v["head"]["sha"],"base":v["base"]["ref"],"changed_files":v["changed_files"]})
+            v
         }
         PullFiles(q) => {
-            let v = get(
+            get(
                 client,
                 key,
                 "files",
                 &format!("{base}/pulls/{}/files", q.number),
-                &[("per_page", "20")],
+                &[("per_page", &limit(&read)?)],
             )
-            .await?;
-            json!({"files":v.as_array().context("files")?.iter().map(|f|json!({"path":f["filename"],"status":f["status"],"changes":f["changes"]})).collect::<Vec<_>>(),"limit":20})
+            .await?
         }
         Checks(q) => {
-            let v = get(
+            get(
                 client,
                 key,
                 "checks",
                 &format!("{base}/commits/{}/check-runs", q.git_ref),
-                &[("per_page", "20")],
+                &[("per_page", &limit(&read)?)],
             )
-            .await?;
-            json!({"total":v["total_count"],"checks":v["check_runs"].as_array().context("checks")?.iter().map(|r|json!({"name":r["name"],"status":r["status"],"conclusion":r["conclusion"]})).collect::<Vec<_>>()})
+            .await?
         }
         _ => bail!("unsupported"),
     };
-    Ok(Summary { data, link })
+    finish(read, data, link).await
 }
 
 #[cfg(test)]
