@@ -40,7 +40,11 @@
         "commits": "read",
         "commit_pulls": "read",
         "statuses": "read",
-        "annotations": "read"
+        "annotations": "read",
+        "search_issues": "read",
+        "comments": "read",
+        "labels": "read",
+        "milestones": "read"
       },
       "connection": {
         "resource": "owner",
@@ -147,7 +151,11 @@
           "commits": "https://github.com/{owner}/{repo}",
           "commit_pulls": "https://github.com/{owner}/{repo}/commit/{sha}",
           "statuses": "https://github.com/{owner}/{repo}",
-          "annotations": "https://github.com/{owner}/{repo}"
+          "annotations": "https://github.com/{owner}/{repo}",
+          "search_issues": "https://github.com/{owner}/{repo}",
+          "comments": "https://github.com/{owner}/{repo}/issues/{number}",
+          "labels": "https://github.com/{owner}/{repo}",
+          "milestones": "https://github.com/{owner}/{repo}"
         },
         "exhausted_header": "x-ratelimit-remaining"
       }

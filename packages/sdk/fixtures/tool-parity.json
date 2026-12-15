@@ -68,7 +68,11 @@
       "github_list_commits": "commits",
       "github_list_commit_pull_requests": "commit_pulls",
       "github_list_commit_statuses": "statuses",
-      "github_list_check_annotations": "annotations"
+      "github_list_check_annotations": "annotations",
+      "github_search_issues": "search_issues",
+      "github_list_issue_comments": "comments",
+      "github_list_labels": "labels",
+      "github_list_milestones": "milestones"
     },
     "linear": {
       "linear_add_comment": "Comment",

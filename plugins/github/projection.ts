@@ -19,6 +19,12 @@ const STATUS_PAGE = 100;
 const STATUS_CONTEXTS = 30;
 const ANNOTATION_PAGE = 50;
 const ANNOTATIONS = 20;
+const SEARCH_ISSUES = 20;
+const ISSUE_EXCERPT = 300;
+const COMMENTS = 20;
+const COMMENT_EXCERPT = 500;
+const LABELS = 100;
+const MILESTONES = 30;
 const same = (a: unknown, b: string) =>
   typeof a === "string" && a.toLowerCase() === b.toLowerCase();
 const EXCERPT_LINES = 120;
@@ -461,6 +467,149 @@ export const projections = defineRestPlugin("github", {
         ...coverage({ scope, pages: 1, seen: all.length, total: null, reason }),
         counts,
         contexts: contexts.slice(0, STATUS_CONTEXTS),
+      };
+    },
+  },
+  search_issues: {
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 50) throw new Error("Invalid page");
+      const raw = rows(data?.items, "issues");
+      const totalRaw = int(data?.total_count);
+      const total = totalRaw !== null && totalRaw >= 0 ? totalRaw : null;
+      const incomplete = data?.incomplete_results === true;
+      const issues = [];
+      for (const row of raw) {
+        if (row?.pull_request != null) continue;
+        const labels: string[] = [];
+        if (Array.isArray(row?.labels))
+          for (const label of row.labels) {
+            const name = text(label?.name, 50);
+            if (name !== null && labels.length < 5) labels.push(name);
+          }
+        const body = redact(typeof row?.body === "string" ? row.body : "");
+        issues.push({
+          number: int(row?.number),
+          title: clip(row?.title, 200),
+          state: text(row?.state),
+          author: text(row?.user?.login),
+          created: text(row?.created_at),
+          updated: text(row?.updated_at),
+          closed: text(row?.closed_at),
+          comments: int(row?.comments),
+          labels,
+          excerpt: clip(body.text, ISSUE_EXCERPT),
+        });
+      }
+      const more =
+        total === null
+          ? raw.length >= SEARCH_ISSUES
+          : (page - 1) * SEARCH_ISSUES + raw.length < total;
+      const reason: CoverageReason | null =
+        total !== null && total > 1000
+          ? "search_cap"
+          : incomplete
+            ? "incomplete"
+            : raw.length > SEARCH_ISSUES
+              ? "row_cap"
+              : more
+                ? "more_pages"
+                : null;
+      const time_field = text(args.time_field, 20);
+      const start = text(args.start, 32);
+      const end = text(args.end, 32);
+      const scopeParts = [`issue search in ${clip(args.owner, 60)}/${clip(args.repo, 60)}`];
+      if (typeof args.text === "string") scopeParts.push(`for "${clip(args.text, 60)}"`);
+      if (time_field !== null && start !== null && end !== null)
+        scopeParts.push(`${time_field} ${start}..${end}`);
+      if (page > 1) scopeParts.push(`page ${page}`);
+      return {
+        page,
+        time_field: time_field === "created" || time_field === "updated" ? time_field : null,
+        start,
+        end,
+        ...coverage({
+          scope: clip(scopeParts.join(", "), 300),
+          pages: 1,
+          seen: raw.length,
+          total,
+          reason,
+        }),
+        issues: issues.slice(0, SEARCH_ISSUES),
+      };
+    },
+  },
+  comments: {
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 20) throw new Error("Invalid page");
+      const raw = rows(data, "comments");
+      const comments = raw.slice(0, COMMENTS).map((row) => {
+        const body = redact(typeof row?.body === "string" ? row.body : "");
+        return {
+          id: decimalId(row?.id),
+          author: text(row?.user?.login),
+          created: text(row?.created_at),
+          updated: text(row?.updated_at),
+          excerpt: clip(body.text, COMMENT_EXCERPT),
+        };
+      });
+      const reason: CoverageReason | null =
+        raw.length > COMMENTS ? "row_cap" : raw.length === COMMENTS ? "more_pages" : null;
+      const scope = clip(
+        `comments on ${clip(args.owner, 60)}/${clip(args.repo, 60)} #${args.number}${page > 1 ? `, page ${page}` : ""}`,
+        300,
+      );
+      return {
+        number: args.number,
+        page,
+        ...coverage({ scope, pages: 1, seen: raw.length, total: null, reason }),
+        comments,
+      };
+    },
+  },
+  labels: {
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 10) throw new Error("Invalid page");
+      const raw = rows(data, "labels");
+      const reason: CoverageReason | null =
+        raw.length > LABELS ? "row_cap" : raw.length === LABELS ? "more_pages" : null;
+      const scope = clip(
+        `labels in ${clip(args.owner, 60)}/${clip(args.repo, 60)}${page > 1 ? `, page ${page}` : ""}`,
+        300,
+      );
+      return {
+        page,
+        ...coverage({ scope, pages: 1, seen: raw.length, total: null, reason }),
+        labels: raw.slice(0, LABELS).map((row) => ({
+          name: clip(row?.name, 100),
+          description: text(row?.description, 500),
+        })),
+      };
+    },
+  },
+  milestones: {
+    project: (data, args) => {
+      const raw = rows(data, "milestones");
+      const state = text(args.state, 20) ?? "open";
+      const reason: CoverageReason | null =
+        raw.length > MILESTONES ? "row_cap" : raw.length === MILESTONES ? "more_pages" : null;
+      const scope = clip(
+        `milestones in ${clip(args.owner, 60)}/${clip(args.repo, 60)}, state ${state}`,
+        300,
+      );
+      return {
+        state,
+        ...coverage({ scope, pages: 1, seen: raw.length, total: null, reason }),
+        milestones: raw.slice(0, MILESTONES).map((row) => ({
+          number: int(row?.number),
+          title: clip(row?.title, 200),
+          state: text(row?.state),
+          due: text(row?.due_on),
+          open_issues: int(row?.open_issues),
+          closed_issues: int(row?.closed_issues),
+        })),
       };
     },
   },
