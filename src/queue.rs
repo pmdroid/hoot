@@ -86,6 +86,9 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
 }
 
 async fn admission(app: &App, event: &Event) -> Result<Admission> {
+    if !crate::slack::valid_id(&event.channel, "C") {
+        return Admission::ignored("invalid_channel", None);
+    }
     if event.team_id != app.config.team_id {
         return Admission::ignored("other_workspace", None);
     }
@@ -335,6 +338,10 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
 /// A late answer to an earlier question is still invisible at an earlier
 /// cutoff. Pending questions, unconfirmed posts and expired turns are omitted.
 pub async fn history(app: &App, job: &Job) -> Result<Vec<Turn>> {
+    retained(app, job, 12).await
+}
+
+pub(crate) async fn retained(app: &App, job: &Job, limit: i64) -> Result<Vec<Turn>> {
     let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT prior.actor, prior.text, prior.answer, prior.ts, prior.reply_ts
          FROM queue_runs current_run
@@ -343,12 +350,15 @@ pub async fn history(app: &App, job: &Job) -> Result<Vec<Turn>> {
          WHERE w.active AND current_run.id=$1 AND current_run.token=$2
             AND current_run.lease_until > now() AND current_run.expires_at > now()
             AND prior.stage='sent' AND prior.reply_seq < current_run.cutoff
-            AND prior.recalled='[]'
+            AND prior.admitted AND prior.watch_parent IS NULL AND prior.proposal IS NULL
+            AND prior.grants=current_run.grants AND prior.recalled='[]'
+            AND prior.ts NOT LIKE 'button:%'
             AND prior.expires_at > now()
-         ORDER BY prior.reply_seq DESC LIMIT 12",
+         ORDER BY prior.reply_seq DESC LIMIT $3",
     )
     .bind(job.id)
     .bind(job.token)
+    .bind(limit)
     .fetch_all(&app.db)
     .await?;
     Ok(rows
@@ -676,6 +686,21 @@ pub async fn cleanup(app: &App) -> Result<()> {
     crate::notes::cleanup(&app.db)
         .await
         .map_err(|_| anyhow::anyhow!("note cleanup failed"))
+}
+
+// A queued question must enter through retained(), even when Slack still
+// serves it. Retry identifiers outlive the content after queue cleanup.
+pub(crate) async fn queued(app: &App, job: &Job, times: &[String]) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT ts FROM queue_runs WHERE team_id=$1 AND channel=$2 AND ts=ANY($3)
+        UNION SELECT ts FROM queue_inbox WHERE team_id=$1 AND channel=$2 AND ts=ANY($3)
+        AND received_at <= now()-interval '24 hours'",
+    )
+    .bind(&job.team_id)
+    .bind(&job.channel)
+    .bind(times)
+    .fetch_all(&app.db)
+    .await?)
 }
 
 pub(crate) async fn check_thread(app: &App, job: &Job) -> Result<()> {

@@ -197,3 +197,68 @@ async fn overflow_samples_the_tail_and_keeps_the_old_human_root() {
     assert_eq!(data["incomplete"], true);
     server.abort();
 }
+
+#[tokio::test]
+async fn expansion_follows_cursor_without_changing_scope() {
+    let replies = get(|Query(q): Params| async move {
+        assert_eq!(q["channel"], "C1");
+        assert_eq!(q["latest"], "9000.000002");
+        assert_eq!(q["ts"], "9.000001");
+        assert_eq!(q["oldest"], q["ts"]);
+        let root = json!({"ts":q["ts"],"bot_id":"B2","text":"Alert"});
+        if let Some(cursor) = q.get("cursor") {
+            assert_eq!(cursor, "second");
+            Json(json!({"ok":true,"messages":[root,
+                {"ts":"10.000001","thread_ts":q["ts"],"user":"U2","text":"pause"},
+                {"ts":"11.000001","thread_ts":q["ts"],"user":"U1","is_ephemeral":true,"text":"hidden"},
+                {"ts":"12.000001","thread_ts":q["ts"],"bot_id":"B1","text":"PR merged"},
+                {"ts":q["latest"],"thread_ts":q["ts"],"user":"U2","text":"current"}]}))
+        } else {
+            Json(json!({"ok":true,"messages":[root],"response_metadata":{"next_cursor":"second"}}))
+        }
+    });
+    let api = Router::new().route("/conversations.replies", replies);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = slack::new(reqwest::Client::new(), Arc::new(fixtures::config()));
+    client.test_api = Some(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let job = follow();
+    let result = client
+        .expanded_thread(&job)
+        .await
+        .unwrap()
+        .expanded(&job, false, |_| Some("ref".into()));
+    assert_eq!(result["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(result["messages"][1]["text"], "pause");
+    assert_eq!(result["coverage"], json!({"from":job.root,"before":job.ts}));
+    assert_eq!(result["truncated"], false);
+    server.abort();
+}
+
+#[test]
+fn expansion_bounds_escaped_text_and_flags_missing_history() {
+    let job = follow();
+    for text in ["x".to_owned(), "\n\"🦉".repeat(400)] {
+        let mut messages = vec![json!({"ts":job.root,"user":"U1","text":"alert"})];
+        for n in 10..100 {
+            messages.push(
+                json!({"ts":format!("{n}.000001"),"thread_ts":job.root,"user":"U2","text":text}),
+            );
+        }
+        let result = Thread::from_page(&job, &json!({"messages":messages}), "UHOOT").expanded(
+            &job,
+            false,
+            |_| Some("0123456789abcdef".into()),
+        );
+        assert!(result.to_string().len() <= 12288);
+        let selected = result["messages"].as_array().unwrap();
+        assert!(selected.len() <= 48);
+        assert_eq!(selected[0]["ts"], job.root);
+        assert_eq!(selected.last().unwrap()["ts"], "99.000001");
+        assert_eq!(result["truncated"], true);
+    }
+    let empty = Thread::default().expanded(&job, true, |_| None);
+    assert_eq!(empty["history_unavailable"], true);
+    assert_eq!(empty["gaps"], true);
+    assert_eq!(empty["coverage"]["before"], job.ts);
+}

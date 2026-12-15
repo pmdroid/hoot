@@ -398,13 +398,16 @@ async fn initial(app: &App, job: &Job) -> Result<Initial> {
     trim_history(&mut history);
     let mut thread = None;
     if follow_up(job) {
-        let snapshot = timeout(Duration::from_secs(12), app.slack.thread(job))
+        let mut snapshot = timeout(Duration::from_secs(12), app.slack.thread(job))
             .await
             .ok()
             .flatten();
         authorized(app, job, &[Operation::History, Operation::ModelInput])
             .await
             .context("job authorization lost")?;
+        if let Some(live) = &mut snapshot {
+            live.filter(app, job, &history).await?;
+        }
         thread = Some(
             snapshot
                 .and_then(|t| t.context(job, &history))

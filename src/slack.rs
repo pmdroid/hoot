@@ -50,6 +50,13 @@ pub(crate) fn valid_id(id: &str, prefixes: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
+fn private_message(m: &Value) -> bool {
+    m["is_ephemeral"] == true
+        || m["is_private"] == true
+        || m["response_type"] == "ephemeral"
+        || m.get("channel_type").is_some_and(|s| s != "channel")
+}
+
 pub(crate) fn timestamp(ts: &str) -> bool {
     ts.split_once('.').is_some_and(|(seconds, micros)| {
         (1..=12).contains(&seconds.len())
@@ -489,7 +496,10 @@ impl Client {
 #[async_trait::async_trait]
 impl Slack for Client {
     async fn thread(&self, job: &Job) -> Option<Thread> {
-        self.read_thread(job).await
+        self.read_thread(job, false).await
+    }
+    async fn expanded_thread(&self, job: &Job) -> Option<Thread> {
+        self.read_thread(job, true).await
     }
     async fn invite(&self, channel: &str, url: &str) -> Result<()> {
         let body = json!({"channel":channel,"text":format!("Thanks for inviting Hoot! A Hoot admin can <{url}|set up this channel>. I’ll wait for approval before answering questions."),"unfurl_links":false,"unfurl_media":false});
@@ -524,7 +534,8 @@ impl Slack for Client {
             else {
                 continue;
             };
-            if m["type"] == "message"
+            if !private_message(m)
+                && m["type"] == "message"
                 && m["subtype"].is_null()
                 && m["bot_id"].is_null()
                 && m["edited"].is_null()
