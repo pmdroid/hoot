@@ -24,8 +24,10 @@ test("the nine public GitHub tools keep their names and bind to the execution ha
     ["github_read_file", "contents"],
     ["github_search_code", "search"],
   ]);
-  // Every handler has exactly one tool, and every tool is read-only.
-  expect(m.tools.map((t: any) => t.operation).sort()).toEqual([...plugin.operations!].sort());
+  // Every tool handler has exactly one tool, and every tool is read-only.
+  // setup_* handlers serve the Apps setup screen (setup.ts), not the model.
+  const handlers = plugin.operations!.filter((op) => !op.startsWith("setup_"));
+  expect(m.tools.map((t: any) => t.operation).sort()).toEqual(handlers.sort());
   for (const t of m.tools) {
     expect(t.access).toBe("read");
     expect(t.capabilities).toEqual(["github"]);
