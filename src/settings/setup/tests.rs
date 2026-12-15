@@ -17,10 +17,13 @@ const KEY: &str = "sk-sample-key-1";
 const ROTATED: &str = "sk-sample-key-2";
 
 /// The sample service: an account check, organizations and paged repositories.
+/// (operation, read options, API key) of each read.
+type Call = (String, Map<String, Value>, Option<String>);
+
 #[derive(Default)]
 struct Service {
     keys: Mutex<Vec<String>>,
-    calls: Mutex<Vec<(String, Map<String, Value>, Option<String>)>>,
+    calls: Mutex<Vec<Call>>,
 }
 
 impl Service {
@@ -630,4 +633,408 @@ fn private_values_follow_keep_clear_replace() {
     let shown = values::redacted(entry, &saved);
     assert_eq!(shown["stored"]["webhookSecret"], true);
     assert!(!shown.to_string().contains("old"));
+}
+
+/// The renderer's request and response fixtures (packages/sdk/fixtures/setup/api.json)
+/// replayed against the host, so the documented contract cannot drift.
+#[tokio::test]
+async fn api_fixtures_match_the_host() {
+    use axum::response::IntoResponse;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../packages/sdk/fixtures/setup/api.json"
+    ))
+    .unwrap();
+    let service = Service::with_keys(&["sk-example", "sk-rotated"]);
+    let replica = Replica::new(service);
+    let store = Memory::with_channels(&[("C1", "incidents")]);
+    let host = replica.host(&store);
+    let who = admin("session-1");
+    let schema = revision(&replica.setup.registry);
+    let mut candidate = String::new();
+    for ex in fixture["exchanges"].as_array().unwrap() {
+        let about = ex["about"].as_str().unwrap();
+        let text = ex["request"]
+            .to_string()
+            .replace("<setup.revision>", &schema)
+            .replace(
+                "6f1c2b9e-1d2a-4f60-9a51-2f0b8d3c7e10",
+                if candidate.is_empty() {
+                    "6f1c2b9e-1d2a-4f60-9a51-2f0b8d3c7e10"
+                } else {
+                    &candidate
+                },
+            );
+        let path = ex["path"].as_str().unwrap();
+        let action = path.rsplit('/').next().unwrap();
+        let result = match action {
+            "sample_agent" => host.describe_plugin("sample_agent", "shared").await,
+            "test" => {
+                host.test(
+                    &who,
+                    "sample_agent",
+                    "shared",
+                    serde_json::from_str(&text).unwrap(),
+                )
+                .await
+            }
+            "options" => {
+                host.options(
+                    &who,
+                    "sample_agent",
+                    "shared",
+                    serde_json::from_str(&text).unwrap(),
+                )
+                .await
+            }
+            "save" => {
+                host.save(
+                    &who,
+                    "sample_agent",
+                    "shared",
+                    serde_json::from_str(&text).unwrap(),
+                )
+                .await
+            }
+            "disconnect" => {
+                let req: Disconnect = serde_json::from_str(&text).unwrap();
+                host.disconnect(&who, "sample_agent", "shared", req.revision)
+                    .await
+            }
+            other => panic!("unknown route {other}"),
+        };
+        let (status, mut body) = match result {
+            Ok(v) => (200, v),
+            Err(e) => {
+                let response = ApiError::from(e).into_response();
+                let status = response.status().as_u16();
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice(&bytes).unwrap())
+            }
+        };
+        assert_eq!(
+            status,
+            ex["status"].as_u64().unwrap() as u16,
+            "{about}: {body}"
+        );
+        if action == "test" {
+            candidate = body["candidate"].as_str().unwrap().to_owned();
+            body["candidate"] = json!("6f1c2b9e-1d2a-4f60-9a51-2f0b8d3c7e10");
+        }
+        let Some(expected) = ex.get("response") else {
+            continue;
+        };
+        if body.get("setup").is_some() {
+            assert_eq!(body["setup"]["id"], "sample_agent");
+            body["setup"] = json!({});
+        }
+        let expected: Value =
+            serde_json::from_str(&expected.to_string().replace("<setup.revision>", &schema))
+                .unwrap();
+        assert_eq!(body, expected, "{about}");
+    }
+}
+
+/// The HTTP API on PostgreSQL with two `App`s sharing one database, as two
+/// replicas behind a load balancer without sticky sessions.
+mod pg {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{HeaderMap, Request, StatusCode, header},
+    };
+    use sqlx::PgPool;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{App, auth, fixtures};
+
+    async fn replica(db: PgPool, service: Arc<Service>) -> App {
+        let mut app = fixtures::app(db).await;
+        app.setup = Arc::new(Setup::fixtures(service));
+        app
+    }
+
+    async fn call(
+        app: &App,
+        headers: &HeaderMap,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        request.headers_mut().extend(headers.clone());
+        request
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        let response = routes()
+            .with_state(app.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let data: Value = serde_json::from_slice(&bytes).unwrap();
+        // No response ever carries a stored or submitted secret.
+        assert!(
+            !data.to_string().contains("sk-") && !data.to_string().contains("whsec"),
+            "{data}"
+        );
+        (status, data)
+    }
+
+    const PATH: &str = "/api/apps/setup/sample_agent";
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn two_replicas_serve_one_settings_api(db: PgPool) {
+        let service = Service::with_keys(&[KEY, ROTATED]);
+        let a = replica(db.clone(), service.clone()).await;
+        let b = replica(db.clone(), service.clone()).await;
+        sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode)
+            VALUES ('T1',1,'C1','incidents',true,1,'mentions')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let admin = auth::admin_headers(&a).await;
+        let schema = revision(&a.setup.registry);
+
+        // Admins only, with CSRF on every request that spends reads or writes.
+        let (cookie, _) = auth::fixture_session(&a, "U2").await.unwrap();
+        let mut member = HeaderMap::new();
+        member.insert(header::COOKIE, cookie.parse().unwrap());
+        assert_eq!(
+            call(&a, &member, "GET", "/api/apps/setup", None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let mut no_csrf = admin.clone();
+        no_csrf.remove("x-csrf-token");
+        let test = json!({"schema_revision": schema, "auth": "sample_agent_key", "fields": {"api_key": KEY}});
+        assert_eq!(
+            call(
+                &a,
+                &no_csrf,
+                "POST",
+                &format!("{PATH}/test"),
+                Some(test.clone())
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, listed) = call(&b, &admin, "GET", "/api/apps/setup", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["plugins"][1]["setup"]["id"], "sample_agent");
+        assert_eq!(
+            call(&a, &admin, "GET", "/api/apps/setup?connection=Bad!", None)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&a, &admin, "GET", "/api/apps/setup/unknown", None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+
+        // Test unsaved credentials on A, list options and save on B.
+        let (status, passed) = call(&a, &admin, "POST", &format!("{PATH}/test"), Some(test)).await;
+        assert_eq!(status, StatusCode::OK, "{passed}");
+        let candidate = passed["candidate"].clone();
+        let (status, page) = call(
+            &b,
+            &admin,
+            "POST",
+            &format!("{PATH}/options"),
+            Some(json!({"schema_revision": schema, "field": "repository", "inputs": {"organization": "acme"}, "query": "api", "candidate": candidate})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["cursor"], "2");
+        let body = |revision: i64, extra: Value| {
+            let mut v = json!({"revision": revision, "schema_revision": schema, "auth": "sample_agent_key", "values": base_values()});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let first = body(
+            0,
+            json!({"candidate": candidate, "private": {"webhookSecret": {"action": "replace", "value": "whsec-1"}}}),
+        );
+        let second = body(
+            0,
+            json!({"credentials": {"action": "replace", "fields": {"api_key": ROTATED}}}),
+        );
+        let save = format!("{PATH}/save");
+        let ((sa, _), (sb, _)) = tokio::join!(
+            call(&a, &admin, "POST", &save, Some(first)),
+            call(&b, &admin, "POST", &save, Some(second)),
+        );
+        assert!(
+            matches!(
+                (sa, sb),
+                (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+            ),
+            "{sa} {sb}"
+        );
+        let (_, saved) = call(&a, &admin, "GET", PATH, None).await;
+        assert_eq!(saved["settings"]["revision"], 1);
+        assert_eq!(saved["settings"]["credentials"]["sample_agent_key"], true);
+        let stored: (String, Value) = sqlx::query_as(
+            "SELECT schema_revision,settings FROM plugin_settings WHERE plugin_id='sample_agent'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(stored.0, schema);
+        assert!(!stored.1.to_string().contains("sk-"));
+        // The key is encrypted in plugin_credentials, never stored in plain text.
+        let raw: Vec<Vec<u8>> = sqlx::query_scalar("SELECT ciphertext FROM plugin_credentials")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+        assert!(!raw.is_empty() && raw.iter().all(|c| !c.windows(3).any(|w| w == b"sk-")));
+
+        // Stale revision and rejected option on the other replica.
+        assert_eq!(
+            call(&b, &admin, "POST", &save, Some(body(0, json!({}))))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        let mut values = base_values();
+        values["repository"] = json!("acme/secret-repo");
+        assert_eq!(
+            call(
+                &b,
+                &admin,
+                "POST",
+                &save,
+                Some(body(1, json!({"values": values})))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        // Rotate on B; the next read on A uses the new key.
+        let (status, _) = call(
+            &b,
+            &admin,
+            "POST",
+            &save,
+            Some(body(
+                1,
+                json!({"credentials": {"action": "replace", "fields": {"api_key": KEY}}}),
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            &a,
+            &admin,
+            "POST",
+            &format!("{PATH}/options"),
+            Some(json!({"schema_revision": schema, "field": "organization"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            service.calls.lock().unwrap().last().unwrap().2.as_deref(),
+            Some(KEY)
+        );
+
+        // Isolation by connection, then deletion with revision checks.
+        let (_, staging) = call(
+            &a,
+            &admin,
+            "GET",
+            &format!("{PATH}?connection=staging"),
+            None,
+        )
+        .await;
+        assert_eq!(staging["settings"]["revision"], 0);
+        let disconnect = format!("{PATH}/disconnect");
+        assert_eq!(
+            call(
+                &a,
+                &admin,
+                "POST",
+                &disconnect,
+                Some(json!({"revision": 1}))
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        let (status, gone) = call(
+            &b,
+            &admin,
+            "POST",
+            &disconnect,
+            Some(json!({"revision": 2})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{gone}");
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM plugin_credentials WHERE plugin_id IN ('sample_agent_key','sample_agent:settings')",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
+        let audit: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM audit_log WHERE action LIKE 'setup.%' ORDER BY id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(audit.last().unwrap(), "setup.delete.sample_agent.shared");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn candidates_are_session_bound_capped_and_expire(db: PgPool) {
+        let app = replica(db.clone(), Service::with_keys(&[KEY])).await;
+        let admin = auth::admin_headers(&app).await;
+        let schema = revision(&app.setup.registry);
+        let test = json!({"schema_revision": schema, "auth": "sample_agent_key", "fields": {"api_key": KEY}});
+        let mut ids = Vec::new();
+        for _ in 0..store::MAX_CANDIDATES {
+            let (status, body) = call(
+                &app,
+                &admin,
+                "POST",
+                &format!("{PATH}/test"),
+                Some(test.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            ids.push(body["candidate"].clone());
+        }
+        assert_eq!(
+            call(&app, &admin, "POST", &format!("{PATH}/test"), Some(test))
+                .await
+                .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        sqlx::query("UPDATE plugin_setup_candidates SET expires_at=now()-interval '1 second'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let (status, _) = call(
+            &app,
+            &admin,
+            "POST",
+            &format!("{PATH}/options"),
+            Some(json!({"schema_revision": schema, "field": "organization", "candidate": ids[0]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
 }

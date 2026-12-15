@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "plugin": "sample_agent",
+  "about": "Example Apps settings API exchanges for the sample plugin. Hashes and ids are placeholders. The Rust tests check that each request is accepted and that each response has the same shape as a real one. See SETTINGS_API.md.",
+  "exchanges": [
+    {
+      "about": "Read one plugin before anything is saved.",
+      "method": "GET",
+      "path": "/api/apps/setup/sample_agent",
+      "status": 200,
+      "response": {
+        "setup": {},
+        "active": true,
+        "needs_review": false,
+        "settings": {
+          "revision": 0,
+          "schema_revision": null,
+          "auth": null,
+          "values": {},
+          "stored": { "webhookSecret": false },
+          "credentials": { "sample_agent_key": false }
+        }
+      }
+    },
+    {
+      "about": "Test an unsaved API key. The candidate works on any replica for 5 minutes in the same session.",
+      "method": "POST",
+      "path": "/api/apps/setup/sample_agent/test",
+      "request": {
+        "schema_revision": "<setup.revision>",
+        "auth": "sample_agent_key",
+        "fields": { "api_key": "sk-example" }
+      },
+      "status": 200,
+      "response": {
+        "ok": true,
+        "candidate": "6f1c2b9e-1d2a-4f60-9a51-2f0b8d3c7e10",
+        "expires_in": 300
+      }
+    },
+    {
+      "about": "First page of a dependent, searchable dropdown, using the tested key. Inputs are keyed by field id.",
+      "method": "POST",
+      "path": "/api/apps/setup/sample_agent/options",
+      "request": {
+        "schema_revision": "<setup.revision>",
+        "field": "repository",
+        "inputs": { "organization": "acme" },
+        "query": "api",
+        "candidate": "6f1c2b9e-1d2a-4f60-9a51-2f0b8d3c7e10"
+      },
+      "status": 200,
+      "response": {
+        "options": [
+          { "value": "acme/api", "label": "acme/api", "detail": "Public API" },
+          { "value": "acme/api-docs", "label": "acme/api-docs" }
+        ],
+        "cursor": "2"
+      }
+    },
+    {
+      "about": "The host channel picker lists approved Slack channels.",
+      "method": "POST",
+      "path": "/api/apps/setup/sample_agent/options",
+      "request": { "schema_revision": "<setup.revision>", "field": "channel" },
+      "status": 200,
+      "response": { "options": [{ "value": "C1", "label": "#incidents" }] }
+    },
+    {
+      "about": "Save the whole form with the tested key and a new webhook secret.",
+      "method": "POST",
+      "path": "/api/apps/setup/sample_agent/save",
+      "request": {
+        "revision": 0,
+        "schema_revision": "<setup.revision>",
+        "auth": "sample_agent_key",
+        "values": {
+          "organization": "acme",
+          "repository": "acme/api",
+          "branch": "main",
+          "model": "fast",
+          "autoCreatePR": true,
+          "prTitlePrefix": "[hoot]",
+          "maxMinutes": 45,
+          "channel": "C1"
+        },
+        "private": { "webhookSecret": { "action": "replace", "value": "whsec-example" } },
+        "candidate": "6f1c2b9e-1d2a-4f60-9a51-2f0b8d3c7e10"
+      },
+      "status": 200,
+      "response": {
+        "setup": {},
+        "active": true,
+        "needs_review": false,
+        "settings": {
+          "revision": 1,
+          "schema_revision": "<setup.revision>",
+          "auth": "sample_agent_key",
+          "values": {
+            "autoCreatePR": true,
+            "branch": "main",
+            "channel": "C1",
+            "maxMinutes": 45,
+            "model": "fast",
+            "organization": "acme",
+            "prTitlePrefix": "[hoot]",
+            "repository": "acme/api"
+          },
+          "stored": { "webhookSecret": true },
+          "credentials": { "sample_agent_key": true }
+        }
+      }
+    },
+    {
+      "about": "Rotate the key and keep everything else. Omitted secrets are kept.",
+      "method": "POST",
+      "path": "/api/apps/setup/sample_agent/save",
+      "request": {
+        "revision": 1,
+        "schema_revision": "<setup.revision>",
+        "auth": "sample_agent_key",
+        "values": {
+          "organization": "acme",
+          "repository": "acme/api",
+          "channel": "C1"
+        },
+        "credentials": { "action": "replace", "fields": { "api_key": "sk-rotated" } }
+      },
+      "status": 200
+    },
+    {
+      "about": "A save from a form loaded before another admin saved.",
+      "method": "POST",
+      "path": "/api/apps/setup/sample_agent/save",
+      "request": {
+        "revision": 1,
+        "schema_revision": "<setup.revision>",
+        "auth": "sample_agent_key",
+        "values": { "organization": "acme", "repository": "acme/api", "channel": "C1" },
+        "private": { "webhookSecret": { "action": "clear" } }
+      },
+      "status": 409,
+      "response": { "error": "These settings or the app changed. Refresh and try again." }
+    },
+    {
+      "about": "Disconnect deletes values, setup secrets and API keys for this connection.",
+      "method": "POST",
+      "path": "/api/apps/setup/sample_agent/disconnect",
+      "request": { "revision": 2 },
+      "status": 200
+    }
+  ]
+}

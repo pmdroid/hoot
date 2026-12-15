@@ -1,6 +1,6 @@
 //! Generic Apps settings for plugin setup entries (PAS-3916). The reviewed
 //! `setup.json` decides which fields, sources and tests exist; this module
-//! has no provider-specific code. See docs/settings-api.md for the contract.
+//! has no provider-specific code. packages/sdk/SETTINGS_API.md is the contract.
 use std::sync::Arc;
 
 use axum::{

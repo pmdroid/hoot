@@ -204,16 +204,14 @@ fn default(field: &Field) -> Option<Value> {
     match &field.kind {
         Kind::Text { default, .. } => default.clone().map(Value::String),
         Kind::Number { default, .. } => {
-            default
-                .and_then(|d| serde_json::Number::from_f64(d))
-                .map(|n| {
-                    // Keep integers integral so stored JSON matches the manifest.
-                    if n.as_f64().is_some_and(|f| f.fract() == 0.0) {
-                        Value::from(n.as_f64().unwrap_or_default() as i64)
-                    } else {
-                        Value::Number(n)
-                    }
-                })
+            default.and_then(serde_json::Number::from_f64).map(|n| {
+                // Keep integers integral so stored JSON matches the manifest.
+                if n.as_f64().is_some_and(|f| f.fract() == 0.0) {
+                    Value::from(n.as_f64().unwrap_or_default() as i64)
+                } else {
+                    Value::Number(n)
+                }
+            })
         }
         Kind::Boolean { default } => Some(Value::Bool(*default)),
         Kind::Select { default, .. } => default.clone().map(Value::String),

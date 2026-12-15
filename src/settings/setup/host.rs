@@ -2,7 +2,10 @@
 //! plans a read and reduces its response. Credentials go to the host reader,
 //! never to QuickJS or the browser, and every failure is reported without
 //! provider text.
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
@@ -21,6 +24,8 @@ use super::{
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pages scanned per selected field when revalidating on save.
 pub(crate) const MAX_VALIDATION_PAGES: usize = 5;
+/// Reads one save may spend checking selections.
+pub(crate) const MAX_VALIDATION_READS: usize = 25;
 const MAX_CURSOR: usize = 512;
 const MAX_QUERY: usize = 256;
 const MAX_LABEL: usize = 200;
@@ -310,6 +315,7 @@ impl Host<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn page(
         &self,
         entry: &Entry,
@@ -567,6 +573,7 @@ impl Host<'_> {
         validated: &values::Validated,
         credentials: Option<&Fields>,
     ) -> Outcome<()> {
+        let reads = &mut 0usize;
         for (field_id, selected) in &validated.dynamic {
             let field = entry.field(field_id).ok_or(Error::Failed)?;
             let Kind::DynamicSelect {
@@ -600,11 +607,26 @@ impl Host<'_> {
                 })
                 .collect();
             let bound = Self::bind(inputs, &pending)?;
-            for value in selected {
+            // A searchable source is asked for each value; any other source
+            // is paged once for all of them.
+            let searches: Vec<Option<&str>> = if source.search {
+                selected.iter().map(|v| Some(v.as_str())).collect()
+            } else {
+                vec![None]
+            };
+            let mut missing: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
+            for query in searches {
                 let mut cursor: Option<String> = None;
-                let mut found = false;
                 for _ in 0..MAX_VALIDATION_PAGES {
-                    let query = source.search.then_some(value.as_str());
+                    if missing.is_empty() || query.is_some_and(|q| !missing.contains(q)) {
+                        break;
+                    }
+                    *reads += 1;
+                    if *reads > MAX_VALIDATION_READS {
+                        return Err(Error::Bad(
+                            "Too many selections to check. Choose fewer options.",
+                        ));
+                    }
                     let (options, next) = self
                         .page(
                             entry,
@@ -616,20 +638,21 @@ impl Host<'_> {
                             credentials,
                         )
                         .await?;
-                    if options.iter().any(|o| o["value"] == json!(value)) {
-                        found = true;
-                        break;
+                    for o in &options {
+                        if let Some(v) = o["value"].as_str() {
+                            missing.remove(v);
+                        }
                     }
                     match next {
                         Some(c) => cursor = Some(c),
                         None => break,
                     }
                 }
-                if !found {
-                    return Err(Error::Bad(
-                        "A selected option is no longer available. Choose it again.",
-                    ));
-                }
+            }
+            if !missing.is_empty() {
+                return Err(Error::Bad(
+                    "A selected option is no longer available. Choose it again.",
+                ));
             }
         }
         Ok(())
