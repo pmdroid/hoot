@@ -61,14 +61,28 @@ older workers before the first upgrade so they cannot bypass registry checks.
 Start one replica first to seed the bundled defaults and pin existing queued
 work. Other replicas can then start against the same database. All replicas
 must have identical embedded planners while those plugins use legacy host
-outputs. Hoot rejects a mismatched active embedded release at startup unless
-the build explicitly approves it. A build can approve the exact old and new
-digests together, in its approval policy or in `src/registry/upgrades.json`, or
-approve the previous digest when the tool permissions and
-setup declaration are unchanged. Drain workers before upgrading. A reviewed
-replacement starts a new epoch, so queued work cannot use the replacement under
-an old approval. Disabled installations stay disabled and removed plugins stay
-removed.
+outputs. Drain workers before upgrading. A reviewed replacement starts a
+new epoch, so queued work cannot use the replacement under an old approval.
+Disabled installations stay disabled and removed plugins stay removed.
+
+A single restart can skip releases. For each plugin, `src/registry/upgrades.json`
+pins the exact compiled SHA-256 digest in `current` and lists every reviewed
+predecessor in `from`. Only reviewed embedded installations published by Hoot
+qualify. Third-party archives have a separate approval flow.
+
+If startup reports an unapproved embedded upgrade, the registry transaction
+rolls back. Check the plugin ID and both digests against the release, verify
+the build toolchain (including Bun 1.3.14), and keep running the previous
+binary until the upgrade has been reviewed. Never edit database pins by hand.
+
+When changing a bundled plugin, run
+`cargo test --locked --all-features --lib embedded_upgrade_targets`.
+Review the planner, setup, skills, credentials and tool permissions for
+all supported predecessors. Move the previous `current` into `from`, retain
+the older entries and set `current` to the new compiled digest shown by the
+test. For new plugins, start with an empty `from` list. Changes requiring
+broader grants need a separate authorization migration before approval.
+CI verifies the built digests, previous upgrade paths and PostgreSQL fixtures.
 
 For the Sentry migration from the initial registry release, drain all workers
 before starting the new binary. The first replica records the new embedded
