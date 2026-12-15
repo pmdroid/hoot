@@ -72,6 +72,10 @@ pub fn routes() -> Router<App> {
         .route("/api/apps/setup/{plugin}", get(describe_plugin))
         .route("/api/apps/setup/{plugin}/options", post(options))
         .route("/api/apps/setup/{plugin}/start/{state}", get(shared::start))
+        .route(
+            "/api/apps/setup/{plugin}/verify-issuer",
+            post(verify_issuer),
+        )
         .route("/api/apps/setup/{plugin}/connect", post(shared::connect))
         .route("/api/apps/setup/{plugin}/test", post(test))
         .route("/api/apps/setup/{plugin}/save", post(save))
@@ -181,6 +185,39 @@ async fn describe_plugin(
             .describe_plugin(&plugin, &connection)
             .await?,
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyIssuer {
+    schema_revision: String,
+}
+
+async fn verify_issuer(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    body: Body<VerifyIssuer>,
+) -> Response {
+    use store::Store;
+    let session = auth::require(&app, &headers, true).await?;
+    let request = parse(body)?;
+    let view = crate::registry::load(&app, None).await?;
+    let entry = view.setup.entry(&plugin).ok_or(Error::NotFound)?;
+    Host::current(entry, &request.schema_revision)?;
+    let review = entry
+        .auth
+        .first()
+        .and_then(|a| a.oauth.as_ref())
+        .filter(|_| view.installed.contains_key(&plugin))
+        .ok_or(Error::Inactive)?;
+    if !store::Pg(app.clone()).allow_read(&who(&session)).await? {
+        return Err(Error::Limited.into());
+    }
+    let endpoint = review.registration.verified_endpoint(&app.http).await.map_err(|_| {
+        ApiError::bad("Could not verify the issuer and registration endpoint. Review the plugin before registering a client.")
+    })?;
+    Ok(Json(serde_json::json!({"registration_endpoint":endpoint})))
 }
 
 async fn options(

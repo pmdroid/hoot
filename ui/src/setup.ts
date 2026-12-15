@@ -66,7 +66,18 @@ export type CredentialInput = {
   max_bytes: number;
   accept?: string;
 };
+export type RegistrationReview = {
+  registration: {
+    issuer: string;
+    registration_endpoint: string;
+    token_endpoint_auth_method: "none";
+    source: "metadata" | "explicit";
+  };
+  scopes: string[];
+  write_scopes: string[];
+};
 export type AuthChoice = {
+  oauth?: RegistrationReview;
   id: string;
   kind: "oauth2" | "githubApp" | "apiKey";
   label: string;
@@ -119,6 +130,7 @@ export type SavedSettings = {
   credentials: Record<string, boolean>;
 };
 export type AppState = {
+  callback?: string;
   connected?: boolean;
   forms?: import("./types").CredentialForm[];
   account?: string;
@@ -172,7 +184,7 @@ export type ConnectResponse = { location: string };
 
 export function appPath(
   id: string,
-  action: "options" | "test" | "save" | "connect" | "disconnect",
+  action: "verify-issuer" | "options" | "test" | "save" | "connect" | "disconnect",
 ) {
   return "apps/setup/" + id + "/" + action;
 }

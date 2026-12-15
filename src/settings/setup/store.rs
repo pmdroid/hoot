@@ -154,6 +154,15 @@ impl Store for Pg {
         if app.setup.registry.revisions.contains_key(&entry.id)
             && entry.auth.iter().any(|a| a.kind == AuthKind::Oauth2)
         {
+            if entry.auth.iter().any(|a| a.oauth.is_some()) {
+                saved.details.insert(
+                    "callback".into(),
+                    Value::String(crate::broker::oauth::redirect_uri(
+                        &app.config.public_url,
+                        &entry.id,
+                    )),
+                );
+            }
             let connected:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM plugin_grants WHERE team_id=$1 AND plugin_id=$2 AND connection_id=$3)")
                 .bind(&app.config.team_id).bind(&entry.id).bind(connection).fetch_one(&app.db).await?;
             saved

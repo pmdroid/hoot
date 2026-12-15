@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { encode, safeLocation } from "./setup";
+import { RegistrationDetails } from "./RegistrationDetails";
+import { encode, safeLocation, type RegistrationReview } from "./setup";
 import { Notice, useDashboard } from "./shared";
 
 type Pending = { id: string; plugin: string; source: string };
@@ -69,11 +70,12 @@ type Release = {
     default: boolean;
     tools: { name: string }[];
   }[];
-  auth: unknown;
+  auth: { oauth?: RegistrationReview }[];
   sections: unknown;
   bodies?: Record<string, string>;
 };
 type Review = Pending & {
+  callback?: string;
   action: string;
   digest: string;
   candidate: Release;
@@ -183,6 +185,9 @@ function ReviewDetails({
         {candidate.access.origins.join(", ")} · {candidate.access.credential.kind} ·{" "}
         {candidate.access.credential.fields.map((f) => f.label).join(", ")}
       </div>
+      {candidate.auth?.[0]?.oauth && (
+        <RegistrationDetails review={candidate.auth[0].oauth} callback={review.callback} />
+      )}
       {candidate.access.routeFields?.length ? (
         <div>Route settings · {candidate.access.routeFields.join(", ")}</div>
       ) : null}

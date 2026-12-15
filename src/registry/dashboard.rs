@@ -310,6 +310,7 @@ async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review
     .await?;
     Ok(Json(
         json!({"saved":saved,"id":r.id,"plugin":a.plugin_id,"revision":a.expected,"action":a.action(),"digest":a.digest,"source":a.source,"priorSource":a.previous_source,"evidence":a.evidence,
+        "callback":broker::oauth::redirect_uri(&app.config.public_url, &a.plugin_id),
         "candidate":describe(&a.payload)?,"prior":a.prior.as_deref().map(describe).transpose()?}),
     ))
 }

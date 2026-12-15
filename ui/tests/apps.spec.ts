@@ -1020,3 +1020,48 @@ test("discover a release source and review cached changes without activating the
   await page.getByLabel(/I approve these capabilities/).check();
   await expect(button(page, "Approve update")).toBeDisabled();
 });
+
+test("registration details precede consent and metadata verification is explicit", async ({
+  page,
+  api,
+}) => {
+  const setup = entry("sample_agent");
+  setup.sections = [];
+  setup.sources = [];
+  const registration = {
+    source: "metadata" as const,
+    issuer: "https://issuer.example",
+    registration_endpoint: "https://issuer.example/register",
+    token_endpoint_auth_method: "none" as const,
+  };
+  setup.auth = [
+    {
+      id: setup.id,
+      label: "Public OAuth",
+      kind: "oauth2",
+      fields: [{ name: "client_id", label: "Client ID", kind: "text", max_bytes: 256 }],
+      oauth: { registration, scopes: ["read", "offline_access"], write_scopes: ["write"] },
+    },
+  ];
+  const callback = "https://hoot.local/auth/plugins/sample_agent/callback";
+  api.set({ ...state(setup), connected: false, callback });
+  await page.goto("/?app=sample_agent");
+  for (const text of [
+    "Issuer · " + registration.issuer,
+    "Registration endpoint · " + registration.registration_endpoint,
+    "Scopes · read, offline_access",
+    "Additional write scopes · write",
+    "Callback URL · " + callback,
+  ])
+    await expect(page.getByText(text, { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Client ID")).toBeVisible();
+  api.expect({
+    path: "apps/setup/sample_agent/verify-issuer",
+    body: { schema_revision: REV },
+    response: { registration_endpoint: registration.registration_endpoint },
+  });
+  await button(page, "Verify issuer metadata").click();
+  await expect(
+    page.getByText("Issuer metadata matches the reviewed registration endpoint."),
+  ).toBeVisible();
+});
