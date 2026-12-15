@@ -31,11 +31,13 @@ pub(super) fn check(v: &Version, data: &Value) -> Result<Option<Arc<broker::Regi
     let approvals = broker::policy::parse(&v.approval.to_string())?;
     let manifest = broker::manifest::parse(&data["manifest.json"]["access"].to_string())?;
     let access = broker::Registry::new(manifest, &approvals);
+    let declaration = access.get(&v.plugin_id)?;
     ensure!(
-        !matches!(
-            access.get(&v.plugin_id)?.credential,
-            broker::manifest::Credential::HostAuthorization { .. }
-        ),
+        declaration.connection.is_none()
+            && !matches!(
+                declaration.credential,
+                broker::manifest::Credential::HostAuthorization { .. }
+            ),
         "host credentials require an embedded release"
     );
     plugins::check_registration(data["plugin.js"].as_str().context("missing planner")?)?;
@@ -153,7 +155,17 @@ pub(crate) async fn load(app: &App, job: Option<&crate::Job>) -> Result<Arc<Snap
     if let Some(found) = cache.as_ref().filter(|s| s.key == key) {
         return Ok(found.clone());
     }
-    let snapshot = Arc::new(build(&mut db, team, key).await?);
+    let snapshot = build(&mut db, team, key).await?;
+    #[cfg(test)]
+    let snapshot = {
+        let mut snapshot = snapshot;
+        Arc::get_mut(&mut snapshot.tools)
+            .unwrap()
+            .endpoint
+            .clone_from(&app.tools.endpoint);
+        snapshot
+    };
+    let snapshot = Arc::new(snapshot);
     *cache = Some(snapshot.clone());
     Ok(snapshot)
 }

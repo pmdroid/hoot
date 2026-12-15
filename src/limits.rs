@@ -73,9 +73,9 @@ impl Policy {
     pub(crate) fn resolve(self, text: &str) -> Limits {
         let lower = text.to_ascii_lowercase();
         let has = |markers: &[&str]| markers.iter().any(|m| lower.contains(m));
-        let sources = ["sentry", "datadog", "linear", "github"]
+        let sources = crate::plugins::BUNDLES
             .iter()
-            .filter(|s| lower.contains(**s))
+            .filter(|(id, _)| lower.contains(*id))
             .count();
         let (calls, seconds, bytes, final_tokens) = if has(&[
             "deep dive",

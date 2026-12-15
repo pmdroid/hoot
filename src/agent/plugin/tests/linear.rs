@@ -35,7 +35,7 @@ fn linear(offer: &Offer) -> BTreeSet<&str> {
         .collect()
 }
 
-fn declared() -> Vec<Value> {
+pub(super) fn declared() -> Vec<Value> {
     let m: Value = serde_json::from_str(BUNDLED).unwrap();
     let p = m["providers"]
         .as_array()
@@ -116,19 +116,13 @@ async fn valid_calls_reach_the_existing_host_handlers() {
         call(&tools, name, example).await.unwrap();
     }
     let calls = host.calls.lock().unwrap().clone();
-    assert_eq!(calls[0], r#"linear:Some("ENG-42")"#);
-    for (call, variant) in calls[1..].iter().zip([
-        "Projects",
-        "Teams",
-        "GetProject",
-        "OpenIssues",
-        "Search",
-        "Create",
-        "Comment",
-        "Status",
-        "Follow",
-    ]) {
-        assert!(call.starts_with(&format!(r#"{{"{variant}":"#)), "{call}");
+    assert_eq!(calls.len(), TOOLS.len());
+    for (call, (tool, op, writes)) in calls.iter().zip(TOOLS) {
+        let i: Invocation = serde_json::from_str(call).unwrap();
+        assert_eq!(
+            (i.tool.as_str(), i.operation.as_str(), i.writes),
+            (tool, op, writes)
+        );
     }
     assert!(host.failure.get().is_none());
 }
@@ -322,8 +316,8 @@ async fn natural_language_workflows_dispatch_through_the_live_scope_check() {
     }
 }
 
-#[test]
-fn workflows_reject_unreviewed_scopes_and_keep_saved_proposals() {
+#[tokio::test]
+async fn workflows_reject_unreviewed_scopes_and_keep_saved_proposals() {
     let catalog = bundled();
     for resource in [
         json!({}),
@@ -356,14 +350,16 @@ fn workflows_reject_unreviewed_scopes_and_keep_saved_proposals() {
             json!({"Create":{"team":"ENG","project":null,"description":null,"title":"Fix"}}),
         ),
     ] {
-        let action: Action = serde_json::from_value(old.clone()).unwrap();
-        assert!(action.preview() && action.valid());
+        let decoded = catalog.decode("replay", json!({"action":old})).await;
+        let action = decoded.unwrap().unwrap();
+        catalog.verify(&action, &workspace()).unwrap();
         let mut args = old.as_object().unwrap().values().next().unwrap().clone();
         args.as_object_mut().unwrap().retain(|_, v| !v.is_null());
         let offer = catalog.offer(&workspace());
-        let Some(Call::Action(new)) = offer.get(name).unwrap().accept(&args.to_string()) else {
+        let Some(Call::Plugin(mut new)) = offer.get(name).unwrap().accept(&args.to_string()) else {
             panic!("missing workflow")
         };
-        assert_eq!(serde_json::to_value(new).unwrap(), old);
+        new.connection = Some(broker::SHARED.into());
+        assert_eq!(new, action);
     }
 }

@@ -54,6 +54,14 @@ fn main() {
     }
 
     let output = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    assert!(
+        Command::new("bun")
+            .arg("packages/sdk/release-build.ts")
+            .arg(&output)
+            .status()
+            .expect("Build release sources")
+            .success()
+    );
     let auth = Command::new("bun")
         .arg("packages/sdk/auth-build.ts")
         .arg(output.join("auth.json"))
@@ -85,22 +93,19 @@ fn main() {
         );
     }
 
-    // Apps metadata from every `plugins/<id>/setup.ts`. Building it here makes
-    // an invalid declaration fail the build. The host loads `setup.json` in
-    // PAS-3916; the dashboard renders it in PAS-3917.
-    // `setup-fixtures.json` holds the SDK sample entries for host tests.
-    for (file, args) in [
-        ("setup.json", None),
-        ("setup-fixtures.json", Some("--fixtures")),
-    ] {
-        let setup = Command::new("bun")
-            .arg("packages/sdk/setup-build.ts")
-            .arg(output.join(file))
-            .args(args)
-            .status()
-            .expect("Building the Apps setup manifest requires Bun 1.3");
-        assert!(setup.success(), "Apps setup manifest build failed");
-    }
+    // Keep test-only declarations out of production discovery. The SDK
+    // tests verify this snapshot against the sample declarations.
+    let setup = Command::new("bun")
+        .arg("packages/sdk/setup-build.ts")
+        .arg(output.join("setup.json"))
+        .status()
+        .expect("Building the Apps setup manifest requires Bun 1.3");
+    assert!(setup.success(), "Apps setup manifest build failed");
+    fs::copy(
+        "packages/sdk/fixtures/setup/manifest.json",
+        output.join("setup-fixtures.json"),
+    )
+    .expect("copy setup fixtures");
 
     // Network and credential declarations. access-build.ts loads every
     // `plugins/<id>/access.ts`; the host admits only approved declarations.

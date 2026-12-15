@@ -2,15 +2,14 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { isOperation, isPluginId, operationKey, parseOperationKey } from "./identity";
 import { sha256 } from "./sha256";
-import cases from "./fixtures/tool-cases.json";
+import parity from "./fixtures/tool-parity.json";
 
 test("operation keys round-trip in the host's <plugin>/<operation> form", () => {
   expect(operationKey("sample_agent", "repositories")).toBe("sample_agent/repositories");
   expect(parseOperationKey("datadog/logs")).toEqual({ plugin: "datadog", operation: "logs" });
-  // Every provider/operation host key in the shared tool cases parses.
-  const keys = (cases.cases as { host: string }[])
-    .map((c) => c.host)
-    .filter((h) => h.includes("/"));
+  const keys = Object.entries(parity.providers).flatMap(([plugin, tools]) =>
+    Object.values(tools).map((operation) => plugin + "/" + operation),
+  );
   expect(keys.length).toBeGreaterThan(0);
   for (const key of keys) {
     const { plugin, operation } = parseOperationKey(key);

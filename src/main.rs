@@ -89,12 +89,15 @@ async fn stop() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn serve(app: App, tls: Option<RustlsConfig>) -> Result<()> {
+async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()> {
     let address = app.config.bind;
     let service = web::router(app.clone()).into_make_service();
     let handle = axum_server::Handle::new();
     let mut tasks = JoinSet::new();
     // Spawned tasks keep the process span, so every line names this instance.
+    if schedule {
+        tasks.spawn(hoot::registry::scheduler(app.clone()).in_current_span());
+    }
     tasks.spawn(hoot::registry::listen(app.clone()).in_current_span());
     tasks.spawn(socket(app.clone()).in_current_span());
     tasks.spawn(slack::invitations(app.clone()).in_current_span());
@@ -198,7 +201,9 @@ async fn run(command: &str) -> Result<()> {
         return Ok(());
     }
     let config = Config::from_env()?;
-    let tls = tls(&config).await?;
+    let role = env::var("HOOT_ROLE").unwrap_or_else(|_| "all".into());
+    let dedicated = command == "serve" && role == "scheduler";
+    let tls = if dedicated { None } else { tls(&config).await? };
     let db = pool
         .connect(&config.database_url)
         .await
@@ -222,6 +227,9 @@ async fn run(command: &str) -> Result<()> {
         let input = std::io::read_to_string(std::io::stdin())?;
         println!("{}", hoot::registry::apply(&app, &input).await?);
         return Ok(());
+    }
+    if dedicated {
+        tokio::select! {_=hoot::registry::scheduler(app)=>anyhow::bail!("Scheduler stopped"),_=stop()=>return Ok(())}
     }
     app.slack
         .verify()
@@ -259,7 +267,7 @@ async fn run(command: &str) -> Result<()> {
     }
     initialize(&app).await?;
     settings::check(&app).await?;
-    serve(app, tls).await
+    serve(app, tls, role == "all").await
 }
 
 fn main() -> ExitCode {

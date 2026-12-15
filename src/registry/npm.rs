@@ -10,21 +10,14 @@ fn part(s: &str) -> bool {
 }
 
 async fn get(app: &App, url: &str, limit: usize) -> Result<Vec<u8>> {
-    #[cfg(test)]
-    let url = app
-        .setup
-        .endpoint
-        .as_ref()
-        .map(|base| url.replace("https://registry.npmjs.org", base))
-        .unwrap_or_else(|| url.to_owned());
-    let mut response = app.http.get(url).send().await?;
-    ensure!(response.status() == 200, "registry response");
-    let mut buf = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(buf.len() + chunk.len() <= limit, "package too large");
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+    super::release::get(
+        app,
+        url,
+        &[json!("https://registry.npmjs.org")],
+        false,
+        limit,
+    )
+    .await
 }
 
 pub(super) async fn fetch(app: &App, name: &str, version: &str) -> Result<(Vec<u8>, Value)> {
@@ -59,10 +52,19 @@ pub(super) async fn fetch(app: &App, name: &str, version: &str) -> Result<(Vec<u
     let account = metadata["_npmUser"]["name"]
         .as_str()
         .filter(|s| s.len() <= 128 && part(s));
-    Ok((payload, json!({"account":account,"integrity":integrity})))
+    let notes = metadata["releaseNotes"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(4096)
+        .collect::<String>();
+    Ok((
+        payload,
+        json!({"account":account,"integrity":integrity,"notes":notes,"version":resolved}),
+    ))
 }
 
-fn exact(s: &str) -> bool {
+pub(super) fn exact(s: &str) -> bool {
     s.len() <= 40
         && s.split('.').count() == 3
         && s.split('.')

@@ -49,6 +49,8 @@ pub struct App {
     pub db: PgPool,
     pub config: Arc<Config>,
     pub http: reqwest::Client,
+    #[cfg(test)]
+    pub(crate) broker_endpoint: Option<String>,
     pub slack: Arc<dyn Slack>,
     pub providers: Arc<dyn Providers>,
     pub policy: Arc<dyn AccessPolicy>,
@@ -90,6 +92,8 @@ impl App {
             }),
             config,
             http,
+            #[cfg(test)]
+            broker_endpoint: None,
             policy: Arc::new(TeamPolicy),
             candidates: Arc::default(),
             renderer: Arc::new(artifacts::Chromium),

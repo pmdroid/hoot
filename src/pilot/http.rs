@@ -11,7 +11,7 @@ const PLUGIN: &str = "http_fixture";
 const SOURCE: &str = "https://api.fixture.example/v1/projects/p1/items";
 type Requests = Arc<Mutex<Vec<String>>>;
 
-fn catalog(endpoint: &str) -> Result<Arc<agent::Catalog>> {
+fn catalog() -> Result<Arc<agent::Catalog>> {
     let mut manifest: Value = serde_json::from_str(include_str!(concat!(
         env!("OUT_DIR"),
         "/tool-fixtures.json"
@@ -20,9 +20,8 @@ fn catalog(endpoint: &str) -> Result<Arc<agent::Catalog>> {
         .as_array_mut()
         .unwrap()
         .retain(|p| p["id"] == PLUGIN);
-    let mut tools =
+    let tools =
         agent::Catalog::with_registry(&manifest.to_string(), Arc::new(registry(FIXTURE_APPROVAL)))?;
-    tools.endpoint = Some(endpoint.into());
     Ok(Arc::new(tools))
 }
 
@@ -80,9 +79,11 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    p.app.tools = catalog(&endpoint)?;
+    p.app.tools = catalog()?;
+    p.app.broker_endpoint = Some(endpoint.clone());
     let mut other = App::new(db.clone(), fixtures::config())?;
-    other.tools = catalog(&endpoint)?;
+    other.tools = catalog()?;
+    other.broker_endpoint = Some(endpoint);
     other.slack = p.slack.clone();
     other.providers = p.providers.clone();
     p.app.http = crate::broker::tests::client();

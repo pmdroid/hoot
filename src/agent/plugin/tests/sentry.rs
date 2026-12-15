@@ -25,6 +25,11 @@ fn sentry(project_id: &str) -> Workspace {
     w.project = "api".into();
     w.project_id = project_id.into();
     w.environment = "production".into();
+    if project_id == "*" {
+        w.org = "*".into();
+        w.project = "*".into();
+        w.environment = "*".into();
+    }
     granted(w)
 }
 
@@ -62,11 +67,8 @@ fn restricted_and_all_project_grants_get_distinct_issue_lookups() {
     let offer = catalog.offer(&sentry(""));
     assert!(offer.names().is_empty() && offer.guidance().is_empty());
 
-    // The OpenRouter model check offers only the synthetic fixed lookup.
-    assert_eq!(
-        names(&catalog.probe()),
-        BTreeSet::from(["sentry_list_issues"])
-    );
+    // The model check has no dependency on an installed provider.
+    assert_eq!(names(&catalog.probe()), BTreeSet::from(["hoot_probe"]));
 }
 
 #[test]
@@ -120,7 +122,7 @@ fn the_model_gets_declared_descriptions_schemas_and_one_guidance_block() {
 }
 
 #[tokio::test]
-async fn valid_calls_reach_the_existing_host_operations() {
+async fn valid_calls_produce_versioned_broker_invocations() {
     let host = Host::new(fixed());
     let tools = Arc::new(bundled().offer(&fixed())).tools(&host);
     call(&tools, "sentry_list_issues", json!({"minutes":30}))
@@ -132,17 +134,11 @@ async fn valid_calls_reach_the_existing_host_operations() {
         .await
         .unwrap();
     let calls = host.calls.lock().unwrap().clone();
-    assert_eq!(calls[0], "sentry:recent:30");
-    assert!(
-        calls[1].starts_with(r#"{"Stack":"#) && calls[1].contains(r#""issue_id":"4512345678""#),
-        "{}",
-        calls[1]
-    );
-    assert!(
-        calls[2].starts_with(r#"{"Releases":"#) && calls[2].contains(r#""minutes":1440"#),
-        "{}",
-        calls[2]
-    );
+    for (wire, operation) in calls.iter().zip(["issues", "stack", "releases"]) {
+        let i: Invocation = serde_json::from_str(wire).unwrap();
+        assert_eq!(i.operation, operation);
+        assert_eq!(i.connection.as_deref(), Some("shared"));
+    }
 
     let host = Host::new(all());
     let tools = Arc::new(bundled().offer(&all())).tools(&host);
@@ -153,11 +149,13 @@ async fn valid_calls_reach_the_existing_host_operations() {
     let page = json!({"query":"api","after":"25:1"});
     call(&tools, "sentry_list_projects", page).await.unwrap();
     let calls = host.calls.lock().unwrap().clone();
-    assert!(calls[0].starts_with(r#"{"ProjectIssues":"#), "{}", calls[0]);
-    assert!(
-        calls[1].starts_with(r#"{"SentryProjects":"#),
-        "{}",
-        calls[1]
+    assert_eq!(
+        serde_json::from_str::<Invocation>(&calls[0]).unwrap().args["minutes"],
+        15
+    );
+    assert_eq!(
+        serde_json::from_str::<Invocation>(&calls[1]).unwrap().args["after"],
+        "25:1"
     );
 }
 
@@ -247,4 +245,26 @@ async fn a_changed_or_revoked_grant_between_offer_and_call_is_terminal() {
     call(&offer.tools(&host), "sentry_list_projects", page)
         .await
         .unwrap();
+}
+#[test]
+fn fixed_command_only() {
+    let catalog = Catalog::bundled().unwrap();
+    let w = fixed();
+    let explicit = |text: &str| {
+        catalog
+            .command(text, &w.grants.0)
+            .transpose()
+            .unwrap()
+            .map(|i| i.args["minutes"].as_u64().unwrap())
+    };
+    assert_eq!(explicit("Sentry 30m"), Some(30));
+    for input in [
+        "sentry 0m",
+        "sentry 61m",
+        "sentry 2m other",
+        "quote: sentry 30m",
+        "sentry 24h",
+    ] {
+        assert_eq!(explicit(input), None)
+    }
 }

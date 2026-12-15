@@ -1,14 +1,8 @@
-//! The fixed-channel Sentry issue lookup. Its name, description, schema and
-//! guidance come from `plugins/sentry/tools.ts`. The host keeps the read: the
-//! worker resolves the channel's approved project and environment, runs the
-//! plugin's `issues` handler and verifies every ID and link.
-use std::pin::Pin;
-
+//! Synthetic data for the model connection test. No network or grant.
 use super::plugin::{Binding, Call};
 use super::*;
-
-/// The advertised name. Results and the explicit `sentry 30m` command use it.
-pub(super) const SENTRY_TOOL: &str = "sentry_list_issues";
+use std::pin::Pin;
+pub(super) const NAME: &str = "hoot_probe";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,18 +10,16 @@ struct Lookup {
     minutes: u32,
 }
 
-/// `sentry/issues` for a channel fixed to one project and environment. The
-/// all-project lookup binds the same operation behind the `sentry_all` gate.
-pub(super) fn binding(key: &str) -> Option<Binding> {
-    (key == "sentry/issues").then_some(Binding {
-        gate: "sentry_fixed",
+pub(super) fn binding() -> Binding {
+    Binding {
+        gate: "probe",
         parse: |raw| {
             serde_json::from_str::<Lookup>(raw)
                 .ok()
                 .filter(|a| (1..=60).contains(&a.minutes))
                 .map(|a| Call::Recent(a.minutes))
         },
-    })
+    }
 }
 
 type Fetch =
@@ -69,7 +61,7 @@ impl Recent {
             .map(|i| json!({"id": i.id, "title": i.title, "count": i.count, "evidence_id": notes.register(i.url.clone())}))
             .collect();
         let summary = json!({
-            "source": SENTRY_TOOL, "minutes": data.minutes,
+            "source": NAME, "minutes": data.minutes,
             "from": data.from, "to": data.to, "issues": issues,
         });
         notes.evidence.push(data);

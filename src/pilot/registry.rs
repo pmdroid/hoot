@@ -31,6 +31,45 @@ fn release(action: &str, expected: i64, new: bool) -> Value {
     r
 }
 
+pub(super) async fn upgrade_embedded(app: &App) -> Result<()> {
+    let db = &app.db;
+    let before = "SELECT jsonb_build_array(
+        (SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c),
+        (SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY channel,plugin_id,operation) FROM channel_grants g))";
+    let saved: Value = sqlx::query_scalar(before).fetch_one(db).await?;
+    sqlx::raw_sql(include_str!(
+        "../../migrations/rollback/0031_plugin_updates.sql"
+    ))
+    .execute(db)
+    .await?;
+    sqlx::raw_sql(include_str!(
+        "../../migrations/rollback/0026_plugin_registry.sql"
+    ))
+    .execute(db)
+    .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0026_plugin_registry.sql"))
+        .execute(db)
+        .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0031_plugin_updates.sql"))
+        .execute(db)
+        .await?;
+    let old = include_bytes!("../../tests/fixtures/github-8ed7874.json");
+    sqlx::query("INSERT INTO plugin_versions VALUES($1,'github',$2,$3,'embedded',$2,'embedded',true,'null')")
+        .bind(&app.config.team_id).bind(digest(old)).bind(old.as_slice()).execute(db).await?;
+    sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM plugin_versions")
+        .execute(db).await?;
+    initialize(app).await?;
+    initialize(app).await?;
+    let upgraded: bool = sqlx::query_scalar("SELECT state='enabled' AND revision=2 AND epoch=2 AND digest<>$1 FROM plugin_installations WHERE plugin_id='github'")
+        .bind(digest(old)).fetch_one(db).await?;
+    assert!(upgraded);
+    assert_eq!(
+        saved,
+        sqlx::query_scalar::<_, Value>(before).fetch_one(db).await?
+    );
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn registry_upgrade_and_tombstones(db: PgPool) -> Result<()> {
@@ -43,11 +82,19 @@ async fn registry_upgrade_and_tombstones(db: PgPool) -> Result<()> {
     let encrypted: Value = sqlx::query_scalar(credentials).fetch_one(&db).await?;
     assert!(queue::admit(&p.app, &question(1, "U1", "investigate")).await?);
     sqlx::raw_sql(include_str!(
+        "../../migrations/rollback/0031_plugin_updates.sql"
+    ))
+    .execute(&db)
+    .await?;
+    sqlx::raw_sql(include_str!(
         "../../migrations/rollback/0026_plugin_registry.sql"
     ))
     .execute(&db)
     .await?;
     sqlx::raw_sql(include_str!("../../migrations/0026_plugin_registry.sql"))
+        .execute(&db)
+        .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0031_plugin_updates.sql"))
         .execute(&db)
         .await?;
     initialize(&p.app).await?;
@@ -176,7 +223,7 @@ async fn replicas_pin_retries_and_revoke_without_notifications(db: PgPool) -> Re
             .is_err()
     );
     assert_eq!(skills(&b, &retry, "queue").await?, stable);
-    let mut pinned = load(&b, Some(&retry)).await?;
+    let pinned = load(&b, Some(&retry)).await?;
 
     let live = queue::live_workspace(&b, &retry).await?;
     let offer = pinned.tools.offer(&live);
@@ -199,11 +246,8 @@ async fn replicas_pin_retries_and_revoke_without_notifications(db: PgPool) -> Re
         }),
     );
     let server = tokio::spawn(async move { axum::serve(tcp, router).await.unwrap() });
-    // Release the cache's reference before redirecting only this job's HTTP.
-    load(&b, None).await?;
-    let tools = &mut Arc::get_mut(&mut pinned).unwrap().tools;
-    Arc::get_mut(tools).unwrap().endpoint = Some(base.clone());
-    b.tools = tools.clone();
+    b.broker_endpoint = Some(base.clone());
+    b.tools = pinned.tools.clone();
     let setup = second.broker(&b, "queue", None).with_rewrite(&base);
     assert_eq!(
         setup
@@ -527,6 +571,14 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
         .await?,
         0
     );
+    let npm = crate::registry::updates::claim(&p.app).await?.unwrap();
+    assert!(crate::registry::updates::poll(&p.app, npm).await?);
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>("SELECT failures FROM plugin_checks")
+            .fetch_one(&db)
+            .await?,
+        0
+    );
     let rollback = p
         .post(
             stage,
@@ -608,5 +660,197 @@ async fn dashboard_oauth_login(db: PgPool) -> Result<()> {
             && url.contains("code_challenge=")
             && !url.contains("fixture-secret")
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn release_failover(db: PgPool) -> Result<()> {
+    use crate::registry::updates::{claim, poll};
+    use axum::{response::IntoResponse, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut p = Pilot::new(db.clone()).await?;
+    let mut b = fixtures::app(PgPool::connect_with((*db.connect_options()).clone()).await?).await;
+    b.slack = p.slack.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    for app in [&mut p.app, &mut b] {
+        app.http = crate::broker::tests::client();
+        Arc::get_mut(&mut app.setup).unwrap().endpoint = Some(base.clone());
+    }
+    let status = Arc::new(AtomicUsize::new(200));
+    let mode = status.clone();
+    let mut bad: Value = serde_json::from_slice(SECOND)?;
+    bad["manifest.json"]["runtime"] = json!(">=99");
+    let incompatible = serde_json::to_vec(&bad)?;
+    let api = "https://api.github.com/repos/team/example/releases";
+    let metadata = move |id: u32, version: &str, bytes: &[u8]| json!({"id":id,"url":format!("{api}/{id}"),"tag_name":version,"draft":false,"prerelease":false,"body":"New guide","assets":[{"id":id,"url":format!("{api}/assets/{id}"),"name":"plugin.hoot","state":"uploaded","digest":format!("sha256:{}",digest(bytes))}]});
+    let broken = metadata(4, "v1.0.1", &incompatible);
+    let router = axum::Router::new()
+        .route(
+            "/repos/team/example/releases/tags/v1.0.0",
+            get(move || async move { axum::Json(metadata(1, "v1.0.0", FIRST)) }),
+        )
+        .route(
+            "/repos/team/example/releases/latest",
+            get(move || {
+                let code = mode.load(Ordering::SeqCst);
+                let broken = broken.clone();
+                async move {
+                    match code {
+                        429 | 503 => StatusCode::from_u16(code as u16).unwrap().into_response(),
+                        3 => axum::Json(metadata(3, "v1.0.1", SECOND)).into_response(),
+                        4 => axum::Json(broken).into_response(),
+                        _ => axum::Json(metadata(2, "v1.0.1", SECOND)).into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/repos/team/example/releases/assets/1",
+            get(|| async { FIRST }),
+        )
+        .route(
+            "/repos/team/example/releases/assets/2",
+            get(|| async { SECOND }),
+        )
+        .route(
+            "/repos/team/example/releases/assets/3",
+            get(|| async { FIRST }),
+        )
+        .route(
+            "/repos/team/example/releases/assets/4",
+            get(move || async move { incompatible }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let installs = "/api/apps/installs";
+    let stage = "/api/apps/stage";
+    let approve = |r: &Value, bytes: &[u8]| json!({"action":"approve","id":r["id"],"digest":digest(bytes),"approve_capabilities":true});
+    let staged = p
+        .post(
+            stage,
+            json!({"kind":"release","source":"github","name":"team/example","version":"v1.0.0"}),
+        )
+        .await?;
+    p.post(installs, approve(&staged, FIRST)).await?;
+    let expire = "UPDATE plugin_checks SET due=now()-interval '1 second'";
+    let stalled = claim(&p.app).await?.unwrap();
+    assert!(claim(&b).await?.is_none());
+    for code in [429, 503, 3, 4] {
+        status.store(code, Ordering::SeqCst);
+        sqlx::query(expire).execute(&db).await?;
+        assert!(poll(&b, claim(&b).await?.unwrap()).await?);
+        assert!(claim(&p.app).await?.is_none());
+        assert_eq!(
+            load(&p.app, None).await?.installed["queue"].digest,
+            digest(FIRST)
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>("SELECT failures FROM plugin_checks")
+            .fetch_one(&db)
+            .await?,
+        4
+    );
+    status.store(200, Ordering::SeqCst);
+    for _ in 0..2 {
+        sqlx::query(expire).execute(&db).await?;
+        assert!(poll(&b, claim(&b).await?.unwrap()).await?);
+    }
+    status.store(503, Ordering::SeqCst);
+    assert!(!poll(&p.app, stalled).await?);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM plugin_notices")
+            .fetch_one(&db)
+            .await?,
+        1
+    );
+    for app in [&p.app, &b] {
+        let list = dashboard(app, &p.headers, installs, None, StatusCode::OK).await?;
+        let item = &list["installed"][0];
+        assert_eq!(item["version"], "1.0.0");
+        assert_eq!(item["update"]["version"], "1.0.1");
+        assert_eq!(item["update"]["failed"], false);
+    }
+    let next = p
+        .post(
+            stage,
+            json!({"kind":"update","plugin":"queue","revision":1,"digest":digest(SECOND)}),
+        )
+        .await?;
+    let review = p.post("/api/apps/review", next.clone()).await?;
+    assert_ne!(review["candidate"]["bodies"], review["prior"]["bodies"]);
+    p.post(installs, approve(&next, SECOND)).await?;
+    assert_eq!(
+        load(&b, None).await?.installed["queue"].digest,
+        digest(SECOND)
+    );
+    let back = p
+        .post(
+            stage,
+            json!({"kind":"rollback","plugin":"queue","revision":2,"digest":digest(FIRST)}),
+        )
+        .await?;
+    p.post(installs, approve(&back, FIRST)).await?;
+    assert_eq!(
+        load(&b, None).await?.installed["queue"].digest,
+        digest(FIRST)
+    );
+    server.abort();
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn embedded_read_upgrade_keeps_grants_and_secrets(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db.clone()).await?;
+    let grants = "SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY plugin_id,operation) FROM channel_grants g";
+    let keys = "SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c";
+    let before: Value = sqlx::query_scalar(grants).fetch_one(&db).await?;
+    let encrypted: Value = sqlx::query_scalar(keys).fetch_one(&db).await?;
+    sqlx::raw_sql(include_str!(
+        "../../migrations/rollback/0031_plugin_updates.sql"
+    ))
+    .execute(&db)
+    .await?;
+    sqlx::raw_sql(include_str!(
+        "../../migrations/rollback/0026_plugin_registry.sql"
+    ))
+    .execute(&db)
+    .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0026_plugin_registry.sql"))
+        .execute(&db)
+        .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0031_plugin_updates.sql"))
+        .execute(&db)
+        .await?;
+    let payload = include_bytes!("../../tests/fixtures/sentry-8ed7874.json").as_slice();
+    let old = digest(payload);
+    sqlx::query("INSERT INTO plugin_versions VALUES ('T1','sentry',$1,$2,'embedded',$1,'embedded',true,'null')").bind(&old).bind(payload).execute(&db).await?;
+    sqlx::query("INSERT INTO plugin_installations VALUES ('T1','sentry',$1,1,1,'enabled')")
+        .bind(&old)
+        .execute(&db)
+        .await?;
+    initialize(&p.app).await?;
+    initialize(&p.app).await?;
+    let (version, revision, epoch, state): (String, i64, i64, String) = sqlx::query_as(
+        "SELECT digest,revision,epoch,state FROM plugin_installations WHERE plugin_id='sentry'",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_ne!(version, old);
+    assert_eq!((revision, epoch, state.as_str()), (2, 2, "enabled"));
+    assert_eq!(
+        before,
+        sqlx::query_scalar::<_, Value>(grants)
+            .fetch_one(&db)
+            .await?
+    );
+    assert_eq!(
+        encrypted,
+        sqlx::query_scalar::<_, Value>(keys).fetch_one(&db).await?
+    );
+    p.ask(1, "U1", "sentry 5m").await?;
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
     Ok(())
 }

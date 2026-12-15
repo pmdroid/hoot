@@ -171,8 +171,11 @@ async fn admitted(db: PgPool, text: String) -> (App, Job, Arc<fixtures::FakeSlac
     let mut app = fixtures::app(db).await;
     let slack = Arc::new(fixtures::FakeSlack::default());
     app.slack = slack.clone();
-    sqlx::query("UPDATE workspace SET active=true,reply_mode='threads',channel='C1',org='northstar',project='checkout',project_id='42',environment='production',model='google/flash',tools=true")
+    sqlx::query("UPDATE workspace SET active=true,reply_mode='threads',channel='C1',org='northstar',project='checkout',project_id='42',sentry_key_revision=1,environment='production',model='google/flash',tools=true")
         .execute(&app.db).await.unwrap();
+    crate::settings::fixture_connection(&app, "sentry")
+        .await
+        .unwrap();
     fixtures::activate_channel(&app).await;
     sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
         SELECT team_id,generation,'C3','other',true,scope_revision+1,reply_mode,pending_sources FROM workspace")

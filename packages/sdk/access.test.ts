@@ -161,3 +161,15 @@ test("HTTP planners emit one declared call, then project the response", () => {
   ])
     expect(() => bad(plan)).toThrow();
 });
+
+test("regional reads only select declared API origins", () => {
+  const regions = {
+    eu: { origin: "https://eu.fixture.example", link: "https://app.fixture.example/logs" },
+  };
+  const search = http.post("read", API, "/v2/search", { regions, defaultRead: true });
+  expect(() => declare({ search })).toThrow();
+  expect(declare({ search }, [API, regions.eu.origin]).operations.search).toMatchObject({
+    regions,
+    default_read: true,
+  });
+});

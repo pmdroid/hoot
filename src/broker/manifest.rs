@@ -45,11 +45,40 @@ pub(crate) struct Declaration {
     pub origins: Vec<String>,
     pub credential: Credential,
     pub operations: BTreeMap<String, Operation>,
+    pub connection: Option<Connection>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Connection {
+    pub resource: String,
+    pub oauth: String,
+    pub discovery: String,
+    pub prerequisites: Vec<String>,
+    pub headers: BTreeMap<String, String>,
+    pub exchange_body: serde_json::Value,
+    pub omit: Vec<String>,
+    pub paths: BTreeMap<String, String>,
+    pub citations: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
+    pub patterns: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct Region {
+    pub origin: String,
+    pub link: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Operation {
+    #[serde(default)]
+    pub regions: BTreeMap<String, Region>,
+    #[serde(default)]
+    pub default_read: bool,
+    #[serde(default)]
+    pub clock: bool,
     pub access: Access,
     pub method: String,
     pub origin: String,
@@ -261,6 +290,22 @@ impl Operation {
         );
         placeholders(&self.route)?;
         ensure!(
+            !(self.default_read || self.clock) || self.access == Access::Read,
+            "invalid default read"
+        );
+        if !self.regions.is_empty() {
+            ensure!(
+                self.access == Access::Read && placeholders(&self.route)?.is_empty(),
+                "regional reads require fixed routes"
+            );
+            for (site, region) in &self.regions {
+                ensure!(
+                    !site.is_empty() && origins.contains(&region.origin),
+                    "invalid regional origin"
+                );
+            }
+        }
+        ensure!(
             (1..=MAX_RESPONSE).contains(&self.max_bytes)
                 && (100..=MAX_TIMEOUT_MS).contains(&self.timeout_ms),
             "invalid operation limits"
@@ -306,9 +351,48 @@ impl Declaration {
             ensure!(!self.origins[..i].contains(o), "duplicate origin");
         }
         ensure!(!self.operations.is_empty(), "no operations");
+        ensure!(
+            self.operations
+                .values()
+                .filter(|op| op.default_read)
+                .count()
+                <= 1,
+            "ambiguous default read"
+        );
         for (name, op) in &self.operations {
             ensure!(operation_name(name), "invalid operation name");
             op.check(&self.origins)?;
+        }
+        if let Some(c) = &self.connection {
+            ensure!(
+                name(&c.resource)
+                    && c.patterns.contains_key(&c.resource)
+                    && name(&c.oauth)
+                    && c.exchange_body.is_object()
+                    && matches!(
+                        self.credential,
+                        Credential::PrivateKey {
+                            exchange: Some(_),
+                            ..
+                        }
+                    )
+                    && self
+                        .operations
+                        .values()
+                        .all(|op| op.method == "GET" && op.access == Access::Read)
+                    && c.prerequisites
+                        .iter()
+                        .chain(c.paths.keys())
+                        .chain(c.citations.keys())
+                        .chain([&c.discovery])
+                        .all(|k| self.operations.contains_key(k))
+                    && c.headers
+                        .iter()
+                        .all(|(k, v)| k.to_ascii_lowercase().starts_with("x-")
+                            && reqwest::header::HeaderName::from_bytes(k.as_bytes()).is_ok()
+                            && reqwest::header::HeaderValue::from_str(v).is_ok()),
+                "invalid shared read declaration"
+            );
         }
         let fields = self.credential.fields();
         if matches!(self.credential, Credential::HostAuthorization { .. }) {

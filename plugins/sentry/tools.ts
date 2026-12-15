@@ -1,8 +1,3 @@
-// Model-facing Sentry tools. Build-time only: tools-build.ts turns these
-// declarations into the manifest the Rust host reads. Every read runs through
-// the handlers in ./index.ts and the host in src/providers/sentry.rs, which
-// resolves the approved scope, checks identity and builds links. Constraints
-// mirror Action::valid in src/tools.rs. The host checks both on every call.
 import { decimalPattern, defineTools, tool, utf8, z } from "../../packages/sdk/tools";
 import { definePlugin, defineSkill } from "../../packages/sdk/index";
 import plugin from "./index";
@@ -43,6 +38,61 @@ const issueId = z
 
 const read = ["sentry"] as const;
 
+const short = z.string().max(130);
+const optional = short.nullable();
+const range = { from: short, to: short };
+const identity = { id: short, count: short };
+const outputs = {
+  list_projects: z.strictObject({ projects: z.array(short).max(25), next_cursor: optional }),
+  list_environments: z.strictObject({ project: short, environments: z.array(short).max(1000) }),
+  list_issues: z.strictObject({
+    ...range,
+    minutes: z.number().int(),
+    source: short,
+    issues: z
+      .array(z.strictObject({ ...identity, title: short, citation: z.string().max(512) }))
+      .max(5),
+  }),
+  list_project_issues: z.strictObject({
+    ...range,
+    project: short,
+    environment: short,
+    issues: z.array(z.strictObject({ ...identity, category: short })).max(5),
+  }),
+  get_issue: z.strictObject({
+    issue: short,
+    category: short,
+    level: optional,
+    status: optional,
+    first_seen: optional,
+    last_seen: optional,
+    count: optional,
+  }),
+  get_stack_trace: z.strictObject({
+    event: short,
+    in_app_frames: z
+      .array(z.strictObject({ file: short, line: z.number().int().nullable(), function: short }))
+      .max(12),
+  }),
+  search_events: z.strictObject({
+    events: z
+      .array(
+        z.strictObject({
+          event_id: optional,
+          issue_id: optional,
+          timestamp: optional,
+          type: short,
+          release: short,
+        }),
+      )
+      .max(10),
+  }),
+  list_releases: z.strictObject({
+    project_releases: z
+      .array(z.strictObject({ version: z.string().max(400).nullable(), created: short }))
+      .max(10),
+  }),
+};
 const tools = defineTools({
   plugin,
   legacy: {
@@ -60,6 +110,7 @@ const tools = defineTools({
   tools: [
     tool({
       name: "list_projects",
+      output: outputs.list_projects,
       operation: "projects",
       access: "read",
       capabilities: read,
@@ -90,6 +141,7 @@ const tools = defineTools({
     }),
     tool({
       name: "list_environments",
+      output: outputs.list_environments,
       operation: "environments",
       access: "read",
       capabilities: read,
@@ -100,6 +152,8 @@ const tools = defineTools({
     }),
     tool({
       name: "list_issues",
+      minutesCommand: true,
+      output: outputs.list_issues,
       operation: "issues",
       access: "read",
       capabilities: ["sentry_fixed"],
@@ -117,6 +171,7 @@ const tools = defineTools({
     }),
     tool({
       name: "list_project_issues",
+      output: outputs.list_project_issues,
       operation: "issues",
       access: "read",
       capabilities: ["sentry_all"],
@@ -136,6 +191,7 @@ const tools = defineTools({
     }),
     tool({
       name: "get_issue",
+      output: outputs.get_issue,
       operation: "details",
       access: "read",
       capabilities: read,
@@ -146,6 +202,7 @@ const tools = defineTools({
     }),
     tool({
       name: "get_stack_trace",
+      output: outputs.get_stack_trace,
       operation: "stack",
       access: "read",
       capabilities: read,
@@ -163,6 +220,7 @@ const tools = defineTools({
     }),
     tool({
       name: "search_events",
+      output: outputs.search_events,
       operation: "events",
       access: "read",
       capabilities: read,
@@ -188,6 +246,7 @@ const tools = defineTools({
     }),
     tool({
       name: "list_releases",
+      output: outputs.list_releases,
       operation: "releases",
       access: "read",
       capabilities: read,

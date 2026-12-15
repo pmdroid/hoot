@@ -330,5 +330,5 @@ test("output schemas are strict, bounded and in the manifest", () => {
   expect(out.properties.items.maxItems).toBe(5);
   expect(out.properties.items.items.properties.note.type).toEqual(["string", "null"]);
   // Tools without an output schema keep their Rust host binding.
-  expect(manifest().providers[0].tools[0].output).toBeUndefined();
+  expect(manifest().providers[1].tools[0].output).toBeUndefined();
 });

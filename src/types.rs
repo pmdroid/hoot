@@ -102,7 +102,7 @@ impl Workspace {
         if self.grant(paired, Access::Write).is_none() {
             self.linear_writes = false;
         }
-        if !read(&self, "datadog") {
+        if !read(&self, crate::settings::regional_id()) {
             self.datadog_site.clear();
         }
         self
@@ -230,6 +230,14 @@ pub struct Job {
     #[sqlx(default)]
     pub grants: Option<sqlx::types::Json<Vec<Grant>>>,
 }
+impl Job {
+    pub(crate) fn pinned_grants(&self) -> &[Grant] {
+        self.grants
+            .as_ref()
+            .map(|g| g.0.as_slice())
+            .unwrap_or_default()
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
     pub ts: String,
@@ -337,21 +345,17 @@ pub trait Providers: Send + Sync {
     }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
     async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
-    async fn sentry_choices(
+    async fn discover_binding(
         &self,
-        key: &str,
-        org: Option<&str>,
-        project: Option<&str>,
-    ) -> anyhow::Result<Vec<String>>;
-    async fn verify_sentry(&self, key: &str, source: &Source) -> anyhow::Result<String>; // return verified project_id
-    async fn issues(&self, key: &str, source: &Source, minutes: u32) -> anyhow::Result<Evidence>;
-    async fn github_installation(&self, jwt: &str, login: &str) -> anyhow::Result<u64>;
+        plugin: &str,
+        jwt: &str,
+        resource: &str,
+    ) -> anyhow::Result<u64>;
     async fn oauth_token(
         &self,
-        provider: &'static str,
+        plugin: &str,
         form: &[(&str, &str)],
     ) -> anyhow::Result<serde_json::Value>;
-    async fn verify_datadog(&self, key: &str, site: &str) -> anyhow::Result<()>;
     async fn read_external(
         &self,
         key: &str,

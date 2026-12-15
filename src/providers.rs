@@ -8,14 +8,12 @@
 //! a dedicated key spend limit as the hard cap across calls and retries.
 pub mod apps;
 pub(crate) mod connection;
-pub(crate) mod datadog;
-pub(crate) mod github;
+#[cfg(test)]
+#[path = "providers/github/tests.rs"]
+mod github;
 pub(crate) mod openrouter;
 pub(crate) mod rest;
 pub(crate) mod retry;
-pub(crate) mod sentry;
-pub use sentry::sentry_url;
-
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -24,7 +22,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use crate::{
-    Evidence, Model, Providers, Source,
+    Model, Providers,
     diag::{Class, Fault},
 };
 
@@ -35,11 +33,7 @@ pub struct Client {
     #[cfg(test)]
     graphql_endpoint: Option<String>,
     #[cfg(test)]
-    pub(crate) github_endpoint: Option<String>,
-    #[cfg(test)]
-    datadog_endpoint: Option<String>,
-    #[cfg(test)]
-    sentry_endpoint: Option<String>,
+    plugin_endpoint: Option<String>,
     http: reqwest::Client,
     slots: std::sync::Arc<Semaphore>,
 }
@@ -51,11 +45,7 @@ pub fn new(http: reqwest::Client) -> Client {
         #[cfg(test)]
         graphql_endpoint: None,
         #[cfg(test)]
-        github_endpoint: None,
-        #[cfg(test)]
-        datadog_endpoint: None,
-        #[cfg(test)]
-        sentry_endpoint: None,
+        plugin_endpoint: None,
         http,
         slots: Semaphore::new(8).into(),
     }
@@ -65,21 +55,14 @@ pub fn new(http: reqwest::Client) -> Client {
 impl Providers for Client {
     async fn query(
         &self,
-        key: &str,
-        w: &crate::Workspace,
+        _key: &str,
+        _w: &crate::Workspace,
         action: &crate::tools::Action,
-        commit: Option<&Value>,
+        _commit: Option<&Value>,
     ) -> Result<apps::Summary> {
         ensure!(action.valid(), "invalid request");
         let _slot = self.slots.try_acquire()?;
-        match action.provider() {
-            "github" => github::query(self, key, &w.github_owner, action).await,
-            p if p == connection::id() => {
-                connection::query(self, key, &w.linear_scope, action, commit).await
-            }
-            "datadog" => datadog::query(self, key, &w.datadog_site, action).await,
-            _ => sentry::query(self, key, w, action).await,
-        }
+        anyhow::bail!("unsupported provider")
     }
     async fn model_limits(&self, key: &str, model: &str) -> Result<(Option<usize>, Option<u64>)> {
         self.window(key, model).await
@@ -92,46 +75,14 @@ impl Providers for Client {
         self.probe(key, model).await
     }
 
-    async fn sentry_choices(
-        &self,
-        key: &str,
-        org: Option<&str>,
-        project: Option<&str>,
-    ) -> Result<Vec<String>> {
-        self.discover_sentry(key, org, project).await
-    }
-
-    async fn verify_sentry(&self, key: &str, source: &Source) -> Result<String> {
-        self.verify_project(key, source).await
-    }
-
-    async fn issues(&self, key: &str, source: &Source, minutes: u32) -> Result<Evidence> {
-        self.read_issues(key, source, minutes).await
-    }
-
-    async fn github_installation(&self, jwt: &str, login: &str) -> Result<u64> {
+    async fn discover_binding(&self, plugin: &str, jwt: &str, resource: &str) -> Result<u64> {
         let _slot = self.slots.try_acquire()?;
-        github::installation::find(self, jwt, login).await
+        self.broker().discover(plugin, jwt, resource).await
     }
-    async fn oauth_token(&self, provider: &'static str, form: &[(&str, &str)]) -> Result<Value> {
+    async fn oauth_token(&self, plugin: &str, form: &[(&str, &str)]) -> Result<Value> {
         let _slot = self.slots.try_acquire()?;
-        apps::logged(
-            provider,
-            "oauth",
-            self.http
-                .post(&crate::settings::credentials::oauth(provider)?.token_url)
-                .header("Accept", "application/json")
-                .form(form),
-            |data| {
-                ensure!(data["access_token"].is_string(), "OAuth grant failed");
-                Ok(data)
-            },
-        )
-        .await
-    }
-    async fn verify_datadog(&self, key: &str, site: &str) -> Result<()> {
-        let _slot = self.slots.try_acquire()?;
-        datadog::verify(self, key, site).await
+        let url = &crate::settings::credentials::oauth(plugin)?.token_url;
+        self.broker().token(url, form, None).await
     }
     async fn read_external(
         &self,
@@ -141,9 +92,10 @@ impl Providers for Client {
     ) -> Result<apps::Summary> {
         let _slot = self.slots.try_acquire()?;
         match target {
-            apps::Target::Github(owner) => github::verify(self, key, owner).await,
+            apps::Target::Github(owner) => {
+                self.broker().test_connection("github", key, owner).await
+            }
             apps::Target::Shared(scope) => connection::read(self, key, scope, id).await,
-            apps::Target::Datadog(value) => datadog::read(self, key, value).await,
         }
     }
     async fn chat(&self, key: &str, request: &Value) -> Result<Value> {
@@ -152,6 +104,14 @@ impl Providers for Client {
 }
 
 impl Client {
+    fn broker(&self) -> crate::broker::Broker {
+        let broker = crate::broker::Broker::stateless(self.http.clone());
+        #[cfg(test)]
+        if let Some(base) = &self.plugin_endpoint {
+            return broker.with_rewrite(base);
+        }
+        broker
+    }
     // Rig owns generation retries so each attempt rechecks access and budget.
     // Never surface reqwest errors, which may include URLs, headers or vendor text.
     async fn request(

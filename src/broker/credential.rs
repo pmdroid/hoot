@@ -46,12 +46,22 @@ pub(super) async fn headers(
     match &declaration.credential {
         Credential::HostAuthorization { .. } => anyhow::bail!("requires host connection"),
         Credential::ApiKey { .. } => {
-            let fields = broker
-                .store
-                .fields(plugin, connection)
-                .await?
-                .context("credential is not configured")?;
-            api_headers(declaration, &fields)
+            let stored;
+            let fields = if let Some((id, fields)) = &broker.legacy {
+                ensure!(
+                    id == plugin && connection == super::SHARED && access == Access::Read,
+                    "wrong credential scope"
+                );
+                fields
+            } else {
+                stored = broker
+                    .store()?
+                    .fields(plugin, connection)
+                    .await?
+                    .context("credential is not configured")?;
+                &stored
+            };
+            api_headers(declaration, fields)
         }
         Credential::Oauth2 { .. } => {
             let header =
@@ -60,7 +70,7 @@ pub(super) async fn headers(
         }
         Credential::PrivateKey { .. } => {
             let fields = broker
-                .store
+                .store()?
                 .fields(plugin, connection)
                 .await?
                 .context("credential is not configured")?;

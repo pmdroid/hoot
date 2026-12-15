@@ -11,15 +11,75 @@
       "origins": [
         "https://api.github.com"
       ],
-      "operations": {
-        "setup_repositories": "read",
-        "setup_user_repositories": "read"
-      },
       "credential": {
-        "kind": "api_key",
-        "headers": [
-          "Authorization"
-        ]
+        "kind": "private_key",
+        "exchange": "https://api.github.com/app/installations/{installation}/access_tokens"
+      },
+      "operations": {
+        "setup_installations": "read",
+        "installations": "read",
+        "user_repositories": "read",
+        "repositories": "read",
+        "setup_repositories": "read",
+        "search": "read",
+        "contents": "read",
+        "pulls": "read",
+        "issues": "read",
+        "pull": "read",
+        "issue": "read",
+        "files": "read",
+        "checks": "read"
+      },
+      "connection": {
+        "resource": "owner",
+        "oauth": "github_oauth",
+        "discovery": "setup_installations",
+        "prerequisites": [
+          "installations",
+          "repositories",
+          "user_repositories"
+        ],
+        "headers": {
+          "X-GitHub-Api-Version": "2022-11-28"
+        },
+        "exchange_body": {
+          "permissions": {
+            "contents": "read",
+            "issues": "read",
+            "pull_requests": "read",
+            "checks": "read"
+          }
+        },
+        "omit": [
+          "patch",
+          "url",
+          "_links",
+          "*_url"
+        ],
+        "patterns": {
+          "owner": "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?",
+          "repo": "[a-zA-Z0-9._-]{1,100}",
+          "number": "[1-9][0-9]{0,9}"
+        },
+        "labels": {
+          "default": "{owner}/{repo}",
+          "pull": "{owner}/{repo} PR #{number}",
+          "issue": "{owner}/{repo} Issue #{number}"
+        },
+        "paths": {
+          "contents": "path",
+          "checks": "ref"
+        },
+        "citations": {
+          "search": "https://github.com/{owner}/{repo}",
+          "contents": "https://github.com/{owner}/{repo}",
+          "pulls": "https://github.com/{owner}/{repo}",
+          "pull": "https://github.com/{owner}/{repo}/pull/{number}",
+          "issues": "https://github.com/{owner}/{repo}",
+          "issue": "https://github.com/{owner}/{repo}/issues/{number}",
+          "files": "https://github.com/{owner}/{repo}",
+          "checks": "https://github.com/{owner}/{repo}"
+        }
       }
     },
     "linear": {
@@ -53,22 +113,6 @@
         "project": "read"
       }
     },
-    "sentry": {
-      "origins": [
-        "https://sentry.io"
-      ],
-      "operations": {
-        "setup_organizations": "read",
-        "setup_projects": "read",
-        "setup_environments": "read"
-      },
-      "credential": {
-        "kind": "api_key",
-        "headers": [
-          "Authorization"
-        ]
-      }
-    },
     "datadog": {
       "origins": [
         "https://api.datadoghq.com",
@@ -78,13 +122,21 @@
         "https://api.ap1.datadoghq.com",
         "https://api.ap2.datadoghq.com"
       ],
+      "link_origins": [
+        "https://app.datadoghq.com",
+        "https://us3.datadoghq.com",
+        "https://us5.datadoghq.com",
+        "https://app.datadoghq.eu",
+        "https://ap1.datadoghq.com",
+        "https://ap2.datadoghq.com"
+      ],
       "operations": {
-        "setup_validate0": "read",
-        "setup_validate1": "read",
-        "setup_validate2": "read",
-        "setup_validate3": "read",
-        "setup_validate4": "read",
-        "setup_validate5": "read"
+        "alerts": "read",
+        "monitors": "read",
+        "metrics": "read",
+        "logs": "read",
+        "traces": "read",
+        "setup_validate": "read"
       },
       "credential": {
         "kind": "api_key",
@@ -92,6 +144,96 @@
           "DD-API-KEY",
           "DD-APPLICATION-KEY"
         ]
+      },
+      "embedded_upgrades": {
+        "3f93f699a515eb3165469ce7c422415e1d7702ba69b89735bb9425362f80d2fe": "ce0652e18fbd21ecdb2a1ffc8dec944ddd67ca0f93768a5f99ec1ee759bb6cdb"
+      },
+      "legacy_fields": [
+        "api_key",
+        "application_key"
+      ],
+      "routes": {
+        "setup_validate": "GET /api/v2/validate_keys",
+        "alerts": "GET /api/v1/monitor/search",
+        "monitors": "GET /api/v1/monitor/search",
+        "metrics": "GET /api/v1/query",
+        "logs": "POST /api/v2/logs/events/search",
+        "traces": "POST /api/v2/spans/events/search"
+      }
+    },
+    "sentry": {
+      "embedded_predecessor": "f9373e6f54e90858f5c424d59b9e81724d1fbd781f7588c25078ab1d4bce0ece",
+      "origins": [
+        "https://sentry.io"
+      ],
+      "operations": {
+        "setup_organizations": "read",
+        "setup_projects": "read",
+        "setup_environments": "read",
+        "organizations": "read",
+        "projects": "read",
+        "environments": "read",
+        "resolve": "read",
+        "environment": "read",
+        "issues": "read",
+        "details": "read",
+        "events": "read",
+        "stack": "read",
+        "releases": "read"
+      },
+      "credential": {
+        "kind": "api_key",
+        "headers": [
+          "Authorization"
+        ]
+      },
+      "scoped": {
+        "fields": [
+          "org",
+          "project",
+          "project_id",
+          "environment"
+        ],
+        "all": "sentry_all",
+        "fixed": "sentry_fixed",
+        "domain": "sentry.io",
+        "routes": {
+          "organizations": "/api/0/organizations/",
+          "projects": "/api/0/organizations/{org}/projects/",
+          "environments": "/api/0/projects/{org}/{project}/environments/",
+          "resolve": "/api/0/projects/{org}/{project}/",
+          "environment": "/api/0/projects/{org}/{project}/environments/{environment}/",
+          "issues": "/api/0/organizations/{org}/issues/",
+          "details": "/api/0/organizations/{org}/issues/{issue}/",
+          "events": "/api/0/organizations/{org}/events/",
+          "stack": "/api/0/projects/{org}/{project}/events/{event}/",
+          "releases": "/api/0/projects/{org}/{project}/releases/"
+        },
+        "constraints": {
+          "issues": {
+            "params.org": "org",
+            "query.project": "project_id",
+            "query.environment": "environment"
+          },
+          "details": {
+            "params.org": "org",
+            "query.environment": "environment"
+          },
+          "events": {
+            "params.org": "org",
+            "query.project": "project_id",
+            "query.environment": "environment"
+          },
+          "stack": {
+            "params.org": "org",
+            "params.project": "project",
+            "query.environment": "environment"
+          },
+          "releases": {
+            "params.org": "org",
+            "params.project": "project"
+          }
+        }
       }
     }
   }

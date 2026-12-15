@@ -217,11 +217,10 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder().no_proxy().build()?;
-        let call = |op| super::super::apps::logged("github", op, client.post(&url), Ok);
-        assert_eq!(call("projects").await?["ok"], true);
-        assert!(call("projects").await.is_err());
-        assert!(call("oauth").await.is_err());
-        assert_eq!(count.load(Ordering::Relaxed), 5);
+        let call = || read("test.validate", client.post(&url), 256 * 1024);
+        assert_eq!(call().await?["ok"], true);
+        assert!(call().await.is_err());
+        assert_eq!(count.load(Ordering::Relaxed), 4);
         assert!(
             !wait(
                 "test",

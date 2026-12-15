@@ -34,6 +34,12 @@ export const MAX_TIMEOUT_MS = 30_000;
 export type Access = "read" | "write";
 
 export interface OperationOptions {
+  /** Exact regional destinations selected by the approved site grant. */
+  regions?: Record<string, { origin: string; link: string }>;
+  /** Allow the bare plugin name to select this no-argument read in text-only mode. */
+  defaultRead?: boolean;
+  /** Supply a host snapshot of Unix seconds in args.now throughout a read. */
+  clock?: boolean;
   /** Query parameter names the plan may set. Values are scalars. */
   query?: string[];
   /** Largest accepted response in bytes. Defaults to 256 KiB. */
@@ -111,6 +117,9 @@ function rest(
     route: route(path),
     body: method !== "GET" && method !== "DELETE",
     graphql: null as string | null,
+    ...(options.regions && { regions: options.regions }),
+    ...(options.clock && { clock: true }),
+    ...(options.defaultRead && { default_read: true }),
     ...limits(options),
   };
 }
@@ -332,16 +341,31 @@ export interface AccessDeclaration<
   origins: string[];
   credential: Credential;
   operations: Ops;
+  /** Reviewed sequence for an existing shared connection. The host supplies
+   * the resource and authorization mode, never the secret. */
+  connection?: {
+    resource: string;
+    oauth: string;
+    discovery: string;
+    prerequisites: string[];
+    headers: Record<string, string>;
+    exchange_body: Record<string, unknown>;
+    omit: string[];
+    paths: Record<string, string>;
+    citations: Record<string, string>;
+    labels: Record<string, string>;
+    patterns: Record<string, string>;
+  };
 }
 
-const ACCESS_KEYS = ["plugin", "origins", "credential", "operations"];
+const ACCESS_KEYS = ["plugin", "origins", "credential", "operations", "connection"];
 
 /** Declare a plugin's network access. Every operation must use a listed origin. */
 export function defineAccess<const Ops extends Record<string, Operation>>(
   declaration: AccessDeclaration<Ops>,
 ) {
   const { plugin, origins, operations } = declaration;
-  // Access is pinned to these four keys. Skills, tools and setup live in
+  // Access is pinned to these keys. Skills, tools and setup live in
   // other declarations and can never add origins, credentials or writes here.
   const extra = Object.keys(declaration).filter((k) => !ACCESS_KEYS.includes(k));
   if (extra.length) fail(`unknown access keys ${extra.join(", ")}`);
@@ -351,8 +375,36 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
   origins.forEach(origin);
   const names = Object.keys(operations);
   if (!names.length || names.some((n) => !OPERATION.test(n))) fail("operation names");
-  for (const op of Object.values(operations))
+  if (Object.values(operations).filter((op) => op.default_read).length > 1)
+    fail("multiple default reads");
+  for (const op of Object.values(operations)) {
+    if ((op.regions || op.clock || op.default_read) && op.access !== "read")
+      fail("read-only option");
+    if (op.regions && (!Object.keys(op.regions).length || op.route.includes("{")))
+      fail("regional route");
+    for (const region of Object.values(op.regions ?? {})) {
+      if (!origins.includes(region.origin)) fail("unlisted regional origin");
+      if (region.link) endpoint(region.link);
+    }
     if (!origins.includes(op.origin)) fail(`operation origin ${op.origin} is not listed`);
+  }
+  const c = declaration.connection;
+  if (
+    c &&
+    (!NAME.test(c.resource) ||
+      !NAME.test(c.oauth) ||
+      declaration.credential.kind !== "private_key" ||
+      !declaration.credential.exchange ||
+      ![
+        c.discovery,
+        ...c.prerequisites,
+        ...Object.keys(c.paths),
+        ...Object.keys(c.citations),
+      ].every((id) => names.includes(id)) ||
+      Object.values(operations).some((op) => op.method !== "GET") ||
+      Object.keys(c.headers).some((key) => !/^x-[a-z0-9-]+$/i.test(key)))
+  )
+    fail("shared connection");
   const exchange =
     declaration.credential.kind === "private_key" ? declaration.credential.exchange : null;
   if (exchange && !origins.includes(exchange.origin)) fail("exchange origin is not listed");

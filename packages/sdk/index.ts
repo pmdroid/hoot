@@ -11,6 +11,11 @@ export interface Invocation {
   operation: string;
   args: Record<string, any>;
   results: any[];
+  /** Host-pinned inputs for a bounded, grant-scoped read. */
+  resource?: Record<string, string>;
+  now?: number;
+  links?: string[];
+  connection?: { resource: Record<string, string>; mode: "oauth" | "exchange" | "discovery" };
   /**
    * Set by the generic tool dispatcher only. `read` answers a read tool,
    * `preview` drafts a write for confirmation and `commit` applies the
@@ -54,6 +59,8 @@ export type Step =
   | { read: { operation: string; options: Record<string, ReadOption> } }
   | { call: Call }
   | { done: { data: unknown; link: string } }
+  /** A reviewed, billable cloud agent launch. Only the host sends it, after confirmation. */
+  | { launch: { body: Record<string, unknown> } }
   | { propose: { summary: string; data: Record<string, unknown> } };
 
 export interface Plugin<Operation extends string = string> {
@@ -63,7 +70,16 @@ export interface Plugin<Operation extends string = string> {
    * migration. Tool declarations can bind only to listed operations.
    */
   operations?: readonly Operation[];
+  workflow?: {
+    command(text: string, mode: string): WorkflowCall | null;
+    replay(action: Record<string, unknown>): WorkflowCall | null;
+  };
   run(input: Invocation): Step;
+}
+
+interface WorkflowCall {
+  operation: string;
+  input: unknown;
 }
 
 const has = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key);
@@ -107,7 +123,12 @@ export function definePlugin<Operation extends string>(
 export function register(plugin: Plugin, expectedId: string) {
   if (plugin.id !== expectedId) throw new Error("Wrong plugin");
   Object.defineProperty(globalThis, "hootRun", {
-    value: (input: Invocation) => plugin.run(input),
+    value: (input: Invocation & { workflow?: string }) => {
+      if (input.workflow === "command")
+        return plugin.workflow?.command(input.args.text, input.args.mode) ?? {};
+      if (input.workflow === "replay") return plugin.workflow?.replay(input.args.action) ?? {};
+      return plugin.run(input);
+    },
     configurable: false,
     writable: false,
   });
@@ -179,7 +200,7 @@ export function defineRestPlugin<Handlers extends Record<string, RestHandler>>(
 export interface Call {
   operation: string;
   params: Record<string, string | number>;
-  query: Record<string, ReadOption>;
+  query: Record<string, ReadOption | string[]>;
   body: Record<string, unknown> | null;
 }
 

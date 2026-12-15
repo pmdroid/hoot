@@ -32,6 +32,19 @@ mod installed;
 mod oauth;
 pub mod setup;
 mod vault;
+// The legacy schema has one site-scoped key pair. Keep the slot bound
+// to the independent approval even when its plugin is omitted.
+pub(crate) fn regional_id() -> &'static str {
+    let mut ids = crate::broker::approvals()
+        .plugins
+        .iter()
+        .filter(|(_, approval)| !approval.legacy_fields.is_empty())
+        .map(|(id, _)| id.as_str());
+    let id = ids.next().unwrap_or_default();
+    assert!(ids.next().is_none(), "ambiguous regional credential slot");
+    id
+}
+
 pub fn routes() -> Router<App> {
     let mut routes = Router::new();
     let id = connection::id();
@@ -103,7 +116,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
         "linear_oauth_available":configured(connection::id()),"linear_oauth":w.linear_oauth,
         "linear_writes": w.linear_writes, "reply_mode":w.reply_mode,
         "linear": (connection::scope().is_ok() && !w.linear_scope.is_empty()).then_some("All accessible projects"),
-        "datadog": (!w.datadog_site.is_empty()).then_some(&w.datadog_site),
+        (regional_id()): (app.tools.registry.get(regional_id()).is_ok() && !w.datadog_site.is_empty()).then_some(&w.datadog_site),
         "sentry": (!w.project_id.is_empty()).then(|| json!({
             "org": w.org,
             "project": w.project,
@@ -123,7 +136,7 @@ enum Provider {
     OpenRouter,
     Sentry,
     Shared,
-    Datadog,
+    Regional,
     Github,
 }
 
@@ -134,7 +147,7 @@ impl TryFrom<String> for Provider {
             Self::OpenRouter,
             Self::Sentry,
             Self::Shared,
-            Self::Datadog,
+            Self::Regional,
             Self::Github,
         ]
         .into_iter()
@@ -144,13 +157,13 @@ impl TryFrom<String> for Provider {
 }
 
 impl Provider {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::OpenRouter => "openrouter",
             Self::Sentry => "sentry",
             Self::Shared => connection::id(),
             Self::Github => "github",
-            Self::Datadog => "datadog",
+            Self::Regional => regional_id(),
         }
     }
 }
@@ -161,6 +174,14 @@ struct Bundle {
     revision: i64,
     nonce: Vec<u8>,
     ciphertext: Vec<u8>,
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture_connection(app: &App, provider: &str) -> anyhow::Result<()> {
+    let b = Bundle::seal(&app.config, provider, 1, "active", "fixture-key")?;
+    sqlx::query("INSERT INTO connection_credentials(team_id,provider,revision,key_id,nonce,ciphertext) VALUES ($1,$2,1,$3,$4,$5)")
+        .bind(&app.config.team_id).bind(provider).bind(b.key_id).bind(b.nonce).bind(b.ciphertext).execute(&app.db).await?;
+    Ok(())
 }
 
 impl Bundle {
@@ -289,6 +310,14 @@ pub(crate) async fn load_secret(
     Ok(key)
 }
 
+pub(crate) async fn check_revision(app: &App, grant: &crate::Grant) -> anyhow::Result<()> {
+    ensure!(
+        stored_bundle(app, &grant.plugin, None).await?.revision == grant.revision,
+        "connection changed"
+    );
+    Ok(())
+}
+
 async fn stored_bundle(app: &App, provider: &str, scope: Option<i64>) -> anyhow::Result<Bundle> {
     credential_bundle(app, provider, scope, false).await
 }
@@ -326,7 +355,7 @@ async fn credential_bundle(
                         AND g.plugin_id=c.provider)))))
             AND c.revision = CASE c.provider WHEN 'openrouter' THEN w.openrouter_key_revision
                                             WHEN 'sentry' THEN w.sentry_key_revision
-                    WHEN 'github' THEN w.github_key_revision WHEN $5 THEN w.linear_key_revision WHEN 'datadog' THEN w.datadog_key_revision END",
+                    WHEN 'github' THEN w.github_key_revision WHEN $5 THEN w.linear_key_revision WHEN $8 THEN w.datadog_key_revision END",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -335,6 +364,7 @@ async fn credential_bundle(
     .bind(connection::id())
     .bind(resource)
     .bind(if write {"write"}else{"read"})
+    .bind(regional_id())
     .fetch_optional(&app.db)
     .await?
     .context("credential is missing or out of date")
@@ -349,7 +379,7 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
         ("sentry", !w.project_id.is_empty()),
         (connection::id(), !w.linear_scope.is_empty()),
         ("github", !w.github_owner.is_empty()),
-        ("datadog", !w.datadog_site.is_empty()),
+        (regional_id(), !w.datadog_site.is_empty()),
     ] {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM connection_credentials WHERE team_id=$1 AND provider=$2)",
@@ -365,7 +395,7 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
             if provider == "github" && raw.starts_with("server:") {
                 drop(Zeroizing::new(github_key(app, &raw).await?));
             } else if provider == "github" && raw.starts_with("app:") {
-                crate::providers::github::installation::validate(&raw)?;
+                crate::broker::connection::validate(&raw)?;
             } else if provider == "github" || provider == connection::id() && w.linear_oauth {
                 oauth::decode(&raw)?;
             }
@@ -425,6 +455,7 @@ enum Selection {
     Model { id: String, tools: bool },
     Source(Source),
     App(Target),
+    Regional(String),
 }
 
 impl Selection {
@@ -434,15 +465,20 @@ impl Selection {
             Self::Source(_) => Provider::Sentry,
             Self::App(Target::Shared(_)) => Provider::Shared,
             Self::App(Target::Github(_)) => Provider::Github,
-            Self::App(Target::Datadog(_)) => Provider::Datadog,
+            Self::Regional(_) => Provider::Regional,
         }
     }
 
     async fn retest(&self, app: &App, key: &str) -> Result<(), ApiError> {
         let matches = match self {
+            Self::Regional(site) => {
+                return Box::pin(grants::test_keys(app, regional_id(), key, site))
+                    .await
+                    .map_err(|_| ApiError::bad("Check the selected site and both keys."));
+            }
             Self::App(target) => {
                 if !target.valid() {
-                    return Err(ApiError::bad("Check the connection scope or Datadog site."));
+                    return Err(ApiError::bad("Check the connection scope."));
                 }
                 if matches!(target, Target::Github(_)) {
                     return app
@@ -450,16 +486,7 @@ impl Selection {
                         .read_external(key, target, None)
                         .await
                         .map(|_| ())
-                        .map_err(|_| {
-                            ApiError::bad(
-                                "Check GitHub App installation, repository access and owner.",
-                            )
-                        });
-                }
-                if let Target::Datadog(site) = target {
-                    return app.providers.verify_datadog(key, site).await.map_err(|_| {
-                        ApiError::bad("Check the Datadog site, API key and application key.")
-                    });
+                        .map_err(|_| ApiError::bad("Check the installation and resource access."));
                 }
                 app.providers
                     .read_external(key, target, None)
@@ -500,32 +527,37 @@ async fn verify_model(app: &App, key: &str, model_id: &str) -> Result<bool, ApiE
     Ok(model.tools)
 }
 
+// Compatibility bridge for the old Apps form until generated setup is active.
+async fn candidate_read(
+    app: &App,
+    provider: &str,
+    key: &str,
+    operation: &str,
+    args: Value,
+) -> anyhow::Result<Value> {
+    let broker = crate::broker::Broker::new(
+        app.tools.registry.clone(),
+        std::sync::Arc::new(grants::PgStore(app.clone())),
+        app.http.clone(),
+    );
+    #[cfg(test)]
+    let broker = match &app.tools.endpoint {
+        Some(url) => broker.with_rewrite(url),
+        None => broker,
+    };
+    Ok(broker
+        .scoped_read(provider, operation, args, None, key)
+        .await?
+        .data)
+}
+
 async fn verify_source(app: &App, key: &str, source: &Source) -> Result<String, ApiError> {
-    if source.project_id == Source::ALL {
-        let orgs = app
-            .providers
-            .sentry_choices(key, None, None)
-            .await
-            .map_err(|_| ApiError::bad("Cannot discover Sentry organizations. Check org:read."))?;
-        for org in orgs.iter().take(20) {
-            let projects = app
-                .providers
-                .sentry_choices(key, Some(org), None)
-                .await
-                .map_err(|_| {
-                    ApiError::bad("Cannot list Sentry projects. Check organization access.")
-                })?;
-            if !projects.is_empty() {
-                return Ok(Source::ALL.into());
-            }
-        }
-        return Err(ApiError::bad(
-            "No accessible Sentry projects in the first 20 organizations.",
-        ));
-    }
-    app.providers.verify_sentry(key, source).await
-        .ok().filter(|id| !id.is_empty())
-        .ok_or_else(|| ApiError::bad("Cannot verify Sentry issue access. Check the token, organization, project and environment."))
+    let result = candidate_read(app, Provider::Sentry.name(), key, "verify", json!(source))
+        .await
+        .map_err(|_| {
+            ApiError::bad("Cannot verify issue access. Check the saved connection and scope.")
+        })?;
+    field(result["project_id"].as_str().map(str::to_owned))
 }
 
 const TEST_TTL: Duration = Duration::from_secs(300);
@@ -615,17 +647,17 @@ async fn test_connection(app: &App, session: auth::Session, req: TestRequest) ->
     let key = key_for(&app, req.provider, req.key).await?;
     let selection = match req.provider {
         Provider::Github => unreachable!(),
-        Provider::Shared | Provider::Datadog => {
-            let selection = Selection::App(if req.provider == Provider::Shared {
+        Provider::Shared | Provider::Regional => {
+            let selection = if req.provider == Provider::Shared {
                 if req.target.is_some() {
                     return Err(ApiError::bad(
                         "Refresh Hoot to review workspace access before connecting.",
                     ));
                 }
-                Target::Shared(connection::scope()?)
+                Selection::App(Target::Shared(connection::scope()?))
             } else {
-                Target::Datadog(field(req.target)?)
-            });
+                Selection::Regional(field(req.target)?)
+            };
             selection.retest(&app, &key).await?;
             selection
         }
@@ -634,75 +666,17 @@ async fn test_connection(app: &App, session: auth::Session, req: TestRequest) ->
             let tools = verify_model(&app, &key, &id).await?;
             Selection::Model { id, tools }
         }
-        Provider::Sentry if req.target.as_deref() == Some("all") => {
-            if req.org.is_some() || req.project.is_some() || req.environment.is_some() {
-                return Err(ApiError::bad(
-                    "Choose either all projects or one Sentry target.",
-                ));
-            }
-            let source = Source::all_projects();
-            verify_source(&app, &key, &source).await?;
-            Selection::Source(source)
-        }
         Provider::Sentry => {
-            if req.target.is_some() {
-                return Err(ApiError::bad("Unknown Sentry scope."));
+            let args = json!({"target":req.target,"org":req.org,"project":req.project,"environment":req.environment});
+            let result=candidate_read(&app,req.provider.name(),&key,"configure",args).await
+                .map_err(|_|ApiError::bad("Cannot verify Sentry access. Check the token, organization, project and environment."))?;
+            if result.get("choose").is_some() {
+                return Ok(Json(result));
             }
-            // Resolve one level at a time. Only a complete, verified source
-            // creates a test proof. Never silently choose among multiple matches.
-            let mut scope = HashMap::<&str, String>::new();
-            for (name, supplied, failure, empty) in [
-                (
-                    "org",
-                    req.org,
-                    "Cannot list Sentry organizations. Check the token and org:read.",
-                    "No supported Sentry organizations are visible to this token.",
-                ),
-                (
-                    "project",
-                    req.project,
-                    "Cannot list Sentry projects. Check organization access and org:read.",
-                    "No supported Sentry projects are visible in this organization.",
-                ),
-                (
-                    "environment",
-                    req.environment,
-                    "Cannot list Sentry environments. Check project access and project:read.",
-                    "No supported Sentry environments found. Check that the project has received events.",
-                ),
-            ] {
-                let value = if supplied.is_some() {
-                    field(supplied)?
-                } else {
-                    let mut options = app
-                        .providers
-                        .sentry_choices(
-                            &key,
-                            scope.get("org").map(String::as_str),
-                            scope.get("project").map(String::as_str),
-                        )
-                        .await
-                        .map_err(|_| ApiError::bad(failure))?;
-                    match options.len() {
-                        0 => return Err(ApiError::bad(empty)),
-                        1 => options.remove(0),
-                        _ => {
-                            return Ok(Json(
-                                json!({"choose":name,"options":options,"scope":scope}),
-                            ));
-                        }
-                    }
-                };
-                scope.insert(name, value);
-            }
-            let mut source = Source {
-                org: field(scope.remove("org"))?,
-                project: field(scope.remove("project"))?,
-                environment: field(scope.remove("environment"))?,
-                project_id: String::new(),
-            };
-            source.project_id = verify_source(&app, &key, &source).await?;
-            Selection::Source(source)
+            Selection::Source(
+                serde_json::from_value(result)
+                    .map_err(|_| ApiError::bad("Invalid connection scope."))?,
+            )
         }
     };
     let id = Uuid::new_v4();
@@ -818,7 +792,7 @@ async fn persist_checked(
                 || s.project != w.project
         }
         Selection::App(Target::Github(owner)) => owner != &w.github_owner,
-        Selection::App(Target::Datadog(site)) => site != &w.datadog_site,
+        Selection::Regional(site) => site != &w.datadog_site,
         Selection::App(Target::Shared(scope)) => {
             scope != &w.linear_scope || (writes && !w.linear_writes)
         }
@@ -835,19 +809,19 @@ async fn persist_checked(
         pending.push(provider.to_owned());
     }
     let saved = match &candidate.selection {
-        Selection::App(target)=>{
+        Selection::App(Target::Shared(target) | Target::Github(target)) | Selection::Regional(target)=>{
             sqlx::query_as::<_,Workspace>("UPDATE workspace SET
             github_owner=CASE WHEN $4='github' THEN $5 ELSE github_owner END,
             github_key_revision=CASE WHEN $4='github' THEN revision+1 ELSE github_key_revision END,
             linear_oauth=CASE WHEN $4=$10 THEN $7 ELSE linear_oauth END,
             linear_writes=CASE WHEN $4=$10 THEN $6 ELSE linear_writes END,
             linear_scope=CASE WHEN $4=$10 THEN $5 ELSE linear_scope END,
-            datadog_site=CASE WHEN $4='datadog' THEN $5 ELSE datadog_site END,
+            datadog_site=CASE WHEN $4=$11 THEN $5 ELSE datadog_site END,
             linear_key_revision=CASE WHEN $4=$10 THEN revision+1 ELSE linear_key_revision END,
-            datadog_key_revision=CASE WHEN $4='datadog' THEN revision+1 ELSE datadog_key_revision END,
+            datadog_key_revision=CASE WHEN $4=$11 THEN revision+1 ELSE datadog_key_revision END,
             revision=revision+1,active=$8, pending_sources=$9,scope_revision=scope_revision+(NOT $8)::int
             WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *")
-            .bind(&w.team_id).bind(w.generation).bind(w.revision).bind(provider).bind(target.id()).bind(writes).bind(oauth).bind(w.active && !pause).bind(&pending).bind(connection::id()).fetch_optional(&mut *tx).await?
+            .bind(&w.team_id).bind(w.generation).bind(w.revision).bind(provider).bind(target).bind(writes).bind(oauth).bind(w.active && !pause).bind(&pending).bind(connection::id()).bind(regional_id()).fetch_optional(&mut *tx).await?
         }
         Selection::Model { id, tools } => {
             sqlx::query_as::<_, Workspace>(
@@ -982,7 +956,7 @@ fn without_pending(mut w: Workspace) -> Workspace {
                 w.linear_writes = false;
                 w.linear_oauth = false;
             }
-            "datadog" => w.datadog_site.clear(),
+            id if id == regional_id() => w.datadog_site.clear(),
             _ => {}
         }
     }
@@ -1026,7 +1000,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
             for (provider, connected) in [
                 (Provider::Sentry, !w.project_id.is_empty()),
                 (Provider::Shared, !w.linear_scope.is_empty()),
-                (Provider::Datadog, !w.datadog_site.is_empty()),
+                (Provider::Regional, !w.datadog_site.is_empty()),
                 (Provider::Github, !w.github_owner.is_empty()),
             ] {
                 if connected && !selected.contains(&provider) {
@@ -1086,7 +1060,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         connections.push(Selection::App(Target::Shared(w.linear_scope)));
     }
     if !w.datadog_site.is_empty() {
-        connections.push(Selection::App(Target::Datadog(w.datadog_site)));
+        connections.push(Selection::Regional(w.datadog_site));
     }
     for connection in connections {
         if req.plugin.is_some() && (active || !matches!(connection, Selection::Model { .. })) {
@@ -1158,7 +1132,7 @@ async fn disconnect(
     let req = parse(body)?;
     if !matches!(
         req.provider,
-        Provider::Shared | Provider::Datadog | Provider::Sentry | Provider::Github
+        Provider::Shared | Provider::Regional | Provider::Sentry | Provider::Github
     ) {
         return Err(ApiError::bad("Only optional connections can be removed."));
     }
@@ -1276,7 +1250,10 @@ pub(crate) async fn remove_connection(
     revision: i64,
     provider: &str,
 ) -> Result<Workspace, ApiError> {
-    if provider != connection::id() && !matches!(provider, "sentry" | "datadog" | "github") {
+    if provider != connection::id()
+        && provider != regional_id()
+        && !matches!(provider, "sentry" | "github")
+    {
         return Err(stale());
     }
     let saved = sqlx::query_as::<_, Workspace>(
@@ -1291,9 +1268,9 @@ pub(crate) async fn remove_connection(
         linear_oauth=CASE WHEN $4=$5 THEN false ELSE linear_oauth END,
         linear_writes=CASE WHEN $4=$5 THEN false ELSE linear_writes END,
         linear_scope=CASE WHEN $4=$5 THEN '' ELSE linear_scope END,
-        datadog_site=CASE WHEN $4='datadog' THEN '' ELSE datadog_site END,
+        datadog_site=CASE WHEN $4=$6 THEN '' ELSE datadog_site END,
         linear_key_revision=CASE WHEN $4=$5 THEN 0 ELSE linear_key_revision END,
-        datadog_key_revision=CASE WHEN $4='datadog' THEN 0 ELSE datadog_key_revision END,
+        datadog_key_revision=CASE WHEN $4=$6 THEN 0 ELSE datadog_key_revision END,
         active=active AND NOT EXISTS(SELECT 1 FROM channel_settings s WHERE s.team_id=$1 AND s.generation=$2
            AND s.active AND NOT ($4=ANY(s.pending_sources))),
         scope_revision=scope_revision+($4<>ALL(pending_sources))::int,
@@ -1305,6 +1282,7 @@ pub(crate) async fn remove_connection(
     .bind(revision)
     .bind(provider)
     .bind(connection::id())
+    .bind(regional_id())
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(stale)?;
@@ -1337,8 +1315,8 @@ pub(crate) async fn test_saved(app: &App, w: &Workspace, provider: &str) -> bool
             environment: w.environment.clone(),
         }),
         "github" => Selection::App(Target::Github(w.github_owner.clone())),
+        id if id == regional_id() => Selection::Regional(w.datadog_site.clone()),
         id if id == connection::id() => Selection::App(Target::Shared(w.linear_scope.clone())),
-        "datadog" => Selection::App(Target::Datadog(w.datadog_site.clone())),
         _ => return false,
     };
     let start = std::time::Instant::now();

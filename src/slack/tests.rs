@@ -4,13 +4,8 @@ use super::*;
 const ROOT: &str = "1731234710.123456";
 const TS: &str = "1731234720.654321";
 
-fn source() -> Source {
-    Source {
-        org: "northstar".into(),
-        project: "checkout".into(),
-        project_id: "42".into(),
-        environment: "production".into(),
-    }
+fn source() -> Vec<crate::Grant> {
+    crate::fixtures::citation_grants("northstar", "checkout", "42", "production")
 }
 
 fn human() -> Value {
@@ -578,8 +573,16 @@ fn markdown_investigation_and_verified_inline_pull_request() {
     assert_eq!(body["unfurl_links"], false);
     assert_eq!(body["unfurl_media"], false);
     assert!(markdown::citation("https://github.com/org/repo|fake>").is_none());
-    assert!(markdown::citation("https://app.datadoghq.com/logs").is_some());
-    assert!(markdown::citation("https://app.datadoghq.com.example.org/logs").is_none());
+    assert!(
+        crate::broker::Registry::bundled()
+            .citation("https://app.datadoghq.com/logs")
+            .is_some()
+    );
+    assert!(
+        crate::broker::Registry::bundled()
+            .citation("https://app.datadoghq.com.example.org/logs")
+            .is_none()
+    );
     assert!(markdown::citation("https://linear.app/acme/issue/PAS-2535").is_some());
     let unsafe_text = markdown::sections(
         "[click](https://example.org) &#60;!here&#62; <@U1> &",
