@@ -24,6 +24,7 @@ struct Turn {
     scope_revision: i64,
     actor: String,
     text: String,
+    event_micros: Option<i64>,
     received_at: DateTime<Utc>,
     grants: sqlx::types::Json<Vec<Grant>>,
 }
@@ -38,7 +39,8 @@ async fn claim(app: &App) -> sqlx::Result<Option<Turn>> {
         UPDATE queue_runs r SET token=$3,
             lease_until=least(expires_at,clock_timestamp()+interval '30 seconds')
         FROM candidate c WHERE r.id=c.id
-        RETURNING r.id,token,channel,root,scope_revision,actor,text,received_at,grants",
+        RETURNING r.id,token,channel,root,scope_revision,actor,text,received_at,grants,
+        CASE WHEN ts ~ '^[0-9]{1,12}[.][0-9]{1,6}$' THEN (ts::numeric*1000000)::bigint END AS event_micros",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -73,6 +75,7 @@ impl Turn {
             team_id: app.config.team_id.clone(),
             app_id: app.config.app_id.clone(),
             generation: app.config.generation,
+            event_micros: Some(self.event_micros.ok_or(Error::Invalid)?),
             verified_at: self.received_at,
             expires_at: self.received_at + chrono::Duration::days(30),
         })
@@ -94,28 +97,45 @@ impl Turn {
         };
         let worker = NoteMaintenance(());
         worker
-            .reserve_call(app, &audience, &source, self.token, &self.root)
+            .reserve_call(app, &audience, &source, self.token, &self.root, &self.text)
             .await?;
         let batch = extract(&self.text).await?;
-        let Some(fact) = Fact::validate(&self.text, batch) else {
+        let facts = Fact::validate(&self.text, batch);
+        if facts.is_empty() {
             return Ok("skipped");
-        };
-        let path = fact.path();
-        let ticket = worker
-            .admit_claim(app, &audience, &path, source.clone(), self.token)
-            .await?;
+        }
+        let mut pending = Vec::new();
+        for fact in facts {
+            let path = fact.path();
+            let ticket = worker
+                .admit_claim(app, &audience, &path, source.clone(), self.token)
+                .await?;
+            pending.push((fact, path, ticket));
+        }
         for _ in 0..3 {
-            let old = audience.read(app, &path).await?;
-            let Some(markdown) = fact.merge(&source, old.as_ref().map(|f| &f.current)) else {
+            let files = audience.search(app, "").await?;
+            let mut changes = Vec::new();
+            for (fact, path, ticket) in &pending {
+                let old = files.iter().find(|f| &f.path == path);
+                if let Some(markdown) = fact.merge(&source, old.map(|f| &f.current)) {
+                    changes.push((
+                        ticket,
+                        Draft {
+                            title: fact.title(),
+                            markdown,
+                            expected: old.map(|f| (f.id, f.current.revision)),
+                            expires_at: source.expires_at,
+                        },
+                    ));
+                }
+            }
+            if changes.is_empty() {
                 return Ok("unchanged");
-            };
-            let draft = Draft {
-                title: fact.title(),
-                markdown,
-                expected: old.map(|f| (f.id, f.current.revision)),
-                expires_at: source.expires_at,
-            };
-            match worker.publish(app, &audience, &ticket, draft).await {
+            }
+            match worker
+                .publish_batch(app, &audience, &self.text, changes)
+                .await
+            {
                 Ok(_) => return Ok("published"),
                 Err(Error::Conflict) => continue,
                 Err(e) => return Err(e),

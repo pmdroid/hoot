@@ -75,6 +75,26 @@ async fn lock(db: &mut PgConnection, key: &[u8]) -> Result<()> {
     Ok(())
 }
 
+async fn check_installations(
+    db: &mut PgConnection,
+    audience: &Audience<'_>,
+    source: &Source,
+) -> Result<()> {
+    let enabled: Vec<String> = sqlx::query_scalar(
+        "SELECT p.plugin_id FROM plugin_pins p JOIN plugin_installations i USING(team_id,plugin_id,epoch)
+         WHERE p.run_id=$1 AND p.team_id=$2 AND i.state='enabled' FOR SHARE OF p,i",
+    ).bind(source.run).bind(&source.team_id).fetch_all(db).await?;
+    if !audience
+        .pinned
+        .ok_or(Error::Denied)?
+        .iter()
+        .all(|g| enabled.contains(&g.plugin))
+    {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
 impl NoteMaintenance {
     pub(crate) async fn admit(
         &self,
@@ -127,6 +147,7 @@ impl NoteMaintenance {
         source: &Source,
         token: Uuid,
         root: &str,
+        text: &str,
     ) -> Result<()> {
         audience.verify(app).await?;
         let mut tx = app.db.begin().await?;
@@ -137,6 +158,7 @@ impl NoteMaintenance {
         if !audience.permits(app, &w, std::slice::from_ref(source), now) {
             return Err(Error::Denied);
         }
+        check_installations(&mut tx, audience, source).await?;
         let request = policy::Request {
             operation: Operation::ModelInput,
             root,
@@ -154,6 +176,9 @@ impl NoteMaintenance {
             "UPDATE queue_runs SET learn_pending=false
             WHERE id=$1 AND token=$2 AND stage='sent' AND learn_pending
               AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()
+              AND admitted AND received_at=$4 AND channel=$5 AND scope_revision=$6
+              AND team_id=$7 AND generation=$8 AND actor=$9 AND root=$10 AND text=$11
+              AND grants=$12 AND ts::numeric*1000000=$13::bigint
               AND received_at + interval '24 hours' > clock_timestamp()
               AND EXISTS (SELECT 1 FROM note_scopes WHERE scope=$3 AND purged_at<$4)",
         )
@@ -161,6 +186,15 @@ impl NoteMaintenance {
         .bind(token)
         .bind(&key)
         .bind(source.verified_at)
+        .bind(&w.channel)
+        .bind(w.scope_revision)
+        .bind(&source.team_id)
+        .bind(source.generation)
+        .bind(audience.actor)
+        .bind(root)
+        .bind(text)
+        .bind(sqlx::types::Json(audience.pinned))
+        .bind(source.event_micros)
         .execute(&mut *tx)
         .await?;
         if reserved.rows_affected() != 1 {
@@ -191,100 +225,63 @@ impl NoteMaintenance {
         ticket: &Ticket,
         draft: Draft,
     ) -> Result<(Uuid, i64)> {
-        if !draft.valid() || !valid_path(&ticket.path) {
-            return Err(Error::Invalid);
-        }
+        self.publish_batch(app, audience, "", vec![(ticket, draft)])
+            .await
+    }
+
+    // The scope lock and final lease check cover every file. Any failed
+    // revision check rolls back all receipts and sealed rows together.
+    pub(crate) async fn publish_batch(
+        &self,
+        app: &App,
+        audience: &Audience<'_>,
+        original: &str,
+        changes: Vec<(&Ticket, Draft)>,
+    ) -> Result<(Uuid, i64)> {
+        let ticket = changes.first().ok_or(Error::Invalid)?.0;
         audience.verify(app).await?;
         let key = audience.scope.key(&app.config)?;
-        if key != ticket.key
-            || ticket.operation
-                != crypto::tag(
-                    &app.config,
-                    ("operation", &key, ticket.source.run, &ticket.path),
-                )?
-        {
-            return Err(Error::Denied);
-        }
         let mut tx = app.db.begin().await?;
         lock(&mut tx, &key).await?;
-        let consumed = sqlx::query(
-            "UPDATE note_operations SET consumed=true
-            WHERE scope=$1 AND operation=$2 AND NOT consumed AND expires_at>clock_timestamp() AND restrictions=$3",
-        )
-            .bind(&key).bind(&ticket.operation).bind(crypto::tag(&app.config, ("restrictions",&ticket.source))?).execute(&mut *tx).await?;
-        if consumed.rows_affected() != 1 {
-            return Err(Error::Conflict);
-        }
-        let files = load(app, &mut tx, &key).await?;
-        let full = files.len() >= MAX_FILES;
-        let old = files.into_iter().find(|f| f.path == ticket.path);
         let w = audience.live(app, &mut tx).await?;
-        let now = clock(&mut tx).await?;
-        if old
-            .as_ref()
-            .is_some_and(|f| !audience.permits(app, &w, &f.current.sources, now))
-        {
-            return Err(Error::Denied);
-        }
-        if old.as_ref().map(|f| (f.id, f.current.revision)) != draft.expected
-            || (old.is_none() && full)
-        {
-            return Err(Error::Conflict);
-        }
-        let mut sources = vec![ticket.source.clone()];
-        let mut history = Vec::new();
-        let mut expires_at = draft.expires_at.min(ticket.source.expires_at);
-        let (id, revision, learned_at) = if let Some(f) = old {
-            // Carry every restriction forward even when its revision ages out.
-            for s in &f.current.sources {
-                if !sources.contains(s) {
-                    sources.push(s.clone())
-                }
+        let mut result = None;
+        for (item, draft) in changes {
+            if !draft.valid() || !valid_path(&item.path) {
+                return Err(Error::Invalid);
             }
-            expires_at = expires_at.min(f.current.expires_at);
-            let revision = f.current.revision + 1;
-            history.push(f.current);
-            history.extend(f.history.into_iter().take(MAX_HISTORY - 1));
-            (f.id, revision, f.learned_at)
-        } else {
-            (Uuid::new_v4(), 1, now)
-        };
-        if sources.len() > 64 || expires_at <= now || !audience.permits(app, &w, &sources, now) {
-            return Err(Error::Denied);
-        }
-        let file = File {
-            id,
-            path: ticket.path.clone(),
-            learned_at,
-            history,
-            current: Version {
-                revision,
-                title: draft.title,
-                markdown: draft.markdown,
-                sources,
-                updated_at: now,
-                expires_at,
-            },
-        };
-        let row = crypto::Row::seal(&app.config, &key, &file)?;
-        let written = sqlx::query(
-            "INSERT INTO note_files(scope,id,revision,expires_at,sealed)
-            SELECT $1,$2,$3,$4,$5 WHERE $4>clock_timestamp()
-            ON CONFLICT(scope,id) DO UPDATE SET revision=excluded.revision,expires_at=excluded.expires_at,sealed=excluded.sealed
-            WHERE note_files.revision=excluded.revision-1",
-        )
-            .bind(&key).bind(id).bind(revision).bind(expires_at).bind(row.sealed).execute(&mut *tx).await?;
-        if written.rows_affected() != 1 {
-            return Err(Error::Conflict);
+            if item.source != ticket.source
+                || item.lease != ticket.lease
+                || key != item.key
+                || item.operation
+                    != crypto::tag(
+                        &app.config,
+                        ("operation", &key, item.source.run, &item.path),
+                    )?
+            {
+                return Err(Error::Denied);
+            }
+            result = Some(write(app, audience, &mut tx, &w, item, draft).await?);
         }
         if let Some(token) = ticket.lease {
+            check_installations(&mut tx, audience, &ticket.source).await?;
             let owned = sqlx::query(
                 "UPDATE queue_runs SET token=NULL, lease_until=NULL
-                WHERE id=$1 AND token=$2 AND stage='sent' AND NOT learn_pending
+                WHERE id=$1 AND token=$2 AND stage='sent' AND NOT learn_pending AND admitted
+                  AND team_id=$3 AND generation=$4 AND channel=$5 AND scope_revision=$6
+                  AND actor=$7 AND grants=$8 AND received_at=$9 AND ts::numeric*1000000=$10::bigint AND text=$11
                   AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()",
             )
             .bind(ticket.source.run)
             .bind(token)
+            .bind(&w.team_id)
+            .bind(w.generation)
+            .bind(&w.channel)
+            .bind(w.scope_revision)
+            .bind(audience.actor)
+            .bind(sqlx::types::Json(audience.pinned))
+            .bind(ticket.source.verified_at)
+            .bind(ticket.source.event_micros)
+            .bind(original)
             .execute(&mut *tx)
             .await?;
             if owned.rows_affected() != 1 {
@@ -292,8 +289,89 @@ impl NoteMaintenance {
             }
         }
         tx.commit().await?;
-        Ok((id, revision))
+        result.ok_or(Error::Invalid)
     }
+}
+
+async fn write(
+    app: &App,
+    audience: &Audience<'_>,
+    db: &mut PgConnection,
+    w: &Workspace,
+    ticket: &Ticket,
+    draft: Draft,
+) -> Result<(Uuid, i64)> {
+    let key = &ticket.key;
+    let consumed = sqlx::query(
+            "UPDATE note_operations SET consumed=true
+            WHERE scope=$1 AND operation=$2 AND NOT consumed AND expires_at>clock_timestamp() AND restrictions=$3",
+        )
+            .bind(key).bind(&ticket.operation).bind(crypto::tag(&app.config, ("restrictions",&ticket.source))?).execute(&mut *db).await?;
+    if consumed.rows_affected() != 1 {
+        return Err(Error::Conflict);
+    }
+    let files = load(app, &mut *db, key).await?;
+    let full = files.len() >= MAX_FILES;
+    let old = files.into_iter().find(|f| f.path == ticket.path);
+
+    let now = clock(&mut *db).await?;
+    if old
+        .as_ref()
+        .is_some_and(|f| !audience.permits(app, w, &f.current.sources, now))
+    {
+        return Err(Error::Denied);
+    }
+    if old.as_ref().map(|f| (f.id, f.current.revision)) != draft.expected || (old.is_none() && full)
+    {
+        return Err(Error::Conflict);
+    }
+    let mut sources = vec![ticket.source.clone()];
+    let mut history = Vec::new();
+    let mut expires_at = draft.expires_at.min(ticket.source.expires_at);
+    let (id, revision, learned_at) = if let Some(f) = old {
+        // Carry every restriction forward even when its revision ages out.
+        for s in &f.current.sources {
+            if !sources.contains(s) {
+                sources.push(s.clone())
+            }
+        }
+        expires_at = expires_at.min(f.current.expires_at);
+        let revision = f.current.revision + 1;
+        history.push(f.current);
+        history.extend(f.history.into_iter().take(MAX_HISTORY - 1));
+        (f.id, revision, f.learned_at)
+    } else {
+        (Uuid::new_v4(), 1, now)
+    };
+    if sources.len() > 64 || expires_at <= now || !audience.permits(app, w, &sources, now) {
+        return Err(Error::Denied);
+    }
+    let file = File {
+        id,
+        path: ticket.path.clone(),
+        learned_at,
+        history,
+        current: Version {
+            revision,
+            title: draft.title,
+            markdown: draft.markdown,
+            sources,
+            updated_at: now,
+            expires_at,
+        },
+    };
+    let row = crypto::Row::seal(&app.config, key, &file)?;
+    let written = sqlx::query(
+            "INSERT INTO note_files(scope,id,revision,expires_at,sealed)
+            SELECT $1,$2,$3,$4,$5 WHERE $4>clock_timestamp()
+            ON CONFLICT(scope,id) DO UPDATE SET revision=excluded.revision,expires_at=excluded.expires_at,sealed=excluded.sealed
+            WHERE note_files.revision=excluded.revision-1",
+        )
+            .bind(key).bind(id).bind(revision).bind(expires_at).bind(row.sealed).execute(&mut *db).await?;
+    if written.rows_affected() != 1 {
+        return Err(Error::Conflict);
+    }
+    Ok((id, revision))
 }
 
 /// Internal privacy invalidation works even after membership or access is lost.

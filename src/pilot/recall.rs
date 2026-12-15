@@ -29,6 +29,7 @@ async fn seed(p: &Pilot, run: uuid::Uuid) -> Result<()> {
         app_id: "A1".into(),
         generation: 1,
         grants: vec![w.grant("linear", Access::Read).unwrap().clone()],
+        event_micros: None,
         verified_at: Utc::now(),
         expires_at,
     };

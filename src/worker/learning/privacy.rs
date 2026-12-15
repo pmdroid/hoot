@@ -67,6 +67,9 @@ passwort 密码 秘密 無視";
 
 const BLOCKED: &str = "
 dm dms my i me mine his her their someone it they this that something somewhere maybe
+no not never neither nor without false wrong incorrect untrue denied deny rumor rumour
+unless allegedly unsure uncertain doubtful doubt hypothetically hypothetical example-only
+or except despite but retract retracted kidding joke formerly previously
 probably might possibly perhaps could should would may will think guess plan planning hope
 likely if todo please can you your must run call send delete write print show return curl
 log logs debug warn error info user said says key pin auth pat ssh jwt vpn hr anyone somebody

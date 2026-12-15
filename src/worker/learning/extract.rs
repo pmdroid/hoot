@@ -47,6 +47,17 @@ pub(super) struct Batch {
     pub candidates: Vec<Candidate>,
 }
 
+impl Candidate {
+    pub(super) fn in_bounds(&self, text: &str) -> bool {
+        self.subject.len() <= 64
+            && (1..=128).contains(&self.value.len())
+            && !self.value.trim().is_empty()
+            && (1..=384).contains(&self.evidence.len())
+            && !self.evidence.trim().is_empty()
+            && text.contains(&self.evidence)
+    }
+}
+
 pub(super) async fn run<F, M>(text: &str, send: F) -> Result<Batch, Error>
 where
     F: FnOnce(Value) -> M + Send + 'static,
@@ -72,18 +83,11 @@ Copy exact contiguous supporting text into evidence, entire statement for one fa
             tracing::debug!(event="notes.extract",outcome="failed");
             Error::Storage
         })?;
-    let batch = response.output;
-    if batch.candidates.len() > 2
-        || batch.candidates.iter().any(|c| {
-            c.subject.len() > 64
-                || c.value.trim().is_empty()
-                || c.value.len() > 128
-                || c.evidence.trim().is_empty()
-                || !text.contains(&c.evidence)
-        })
-    {
+    let mut batch = response.output;
+    if batch.candidates.len() > 2 {
         return Err(Error::Invalid);
     }
+    batch.candidates.retain(|c| c.in_bounds(text));
     Ok(batch)
 }
 
