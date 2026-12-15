@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { toolManifest, z } from "../../packages/sdk/tools";
 import plugin from "./index";
 import github from "./tools";
@@ -63,6 +65,24 @@ test("descriptions point between related tools", () => {
   says("github_list_checks", "head_sha", "never the PR number");
   says("github_list_issues", "Pull requests are excluded", "github_list_pull_requests");
   says("github_list_pull_requests", "github_get_pull_request", "github_list_issues");
+});
+
+test("checks description and SKILL.md state the one-commit rule", () => {
+  const description = byName().get("github_list_checks").description;
+  const skill = readFileSync(join(import.meta.dir, "SKILL.md"), "utf8");
+  for (const text of [description, skill]) {
+    for (const phrase of [
+      "at read time",
+      "never a time interval",
+      "yesterday",
+      "last 24 hours",
+      "workflow history tools",
+      "which SHA was checked",
+    ])
+      expect(text).toContain(phrase);
+  }
+  expect(description).toContain("one commit, branch or tag at read time");
+  expect(skill).toContain("one commit at read time");
 });
 
 test("provider instructions cover discovery, refs, paging, excerpts and PRs versus issues and checks", () => {

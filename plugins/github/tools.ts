@@ -1,5 +1,6 @@
 import { defineTools, tool, utf8, z } from "../../packages/sdk/tools";
 import { definePlugin, defineSkill } from "../../packages/sdk/index";
+import { coverageFields } from "./coverage";
 import plugin from "./index";
 
 const SEGMENT = String.raw`(?!\.\.?(?:/|$))[A-Za-z0-9._-]{1,100}`;
@@ -63,6 +64,28 @@ const sha = z
 const commit = z.strictObject({ sha: string, title: z.string().max(200), committed_at: string });
 const file = z.strictObject({ path: string, status: string, changes: int });
 const changes = { files: z.array(file).max(30), more_files: z.boolean() };
+const count = z.number().int().min(0);
+const checkCounts = z.strictObject({
+  success: count,
+  failure: count,
+  timed_out: count,
+  cancelled: count,
+  skipped: count,
+  neutral: count,
+  action_required: count,
+  stale: count,
+  pending: count,
+  other: count,
+});
+const check = z.strictObject({
+  id: z.string().min(1).max(20),
+  name: string,
+  app: string,
+  status: string,
+  conclusion: string,
+  started: string,
+  completed: string,
+});
 const output = {
   repositories: z.strictObject({
     owner: z.string(),
@@ -88,8 +111,12 @@ const output = {
     limit: z.number().int(),
   }),
   checks: z.strictObject({
-    total: int,
-    checks: z.array(z.strictObject({ name: string, status: string, conclusion: string })).max(20),
+    sha: z.string().min(40).max(40).nullable(),
+    page: z.number().int().min(1).max(10),
+    filter: z.enum(["latest", "all"]),
+    ...coverageFields(z),
+    counts: checkCounts,
+    checks: z.array(check).max(20),
   }),
 };
 
@@ -246,12 +273,27 @@ const tools = defineTools({
       access: "read",
       capabilities: read,
       description:
-        "List up to 20 CI check runs with status and conclusion for a commit, branch or tag. For a pull request pass its head_sha from github_get_pull_request, never the PR number.",
+        "List CI check runs for one commit, branch or tag at read time, never a time interval. Returns counts over one page of 50 runs, up to 20 rows (non-success first), sha and coverage. For a pull request pass its head_sha from github_get_pull_request, never the PR number. For yesterday or last 24 hours, use workflow history tools when they are registered; otherwise say which SHA was checked and that the interval was not. Page 2+ requires the 40-character sha.",
       input: z.strictObject({
         repo,
         git_ref: gitRef.describe(
-          "Commit SHA, branch or tag to check, such as a pull request head_sha or main. Up to 200 characters. Each slash-separated segment follows repo rules.",
+          "Commit SHA, branch or tag to check, such as a pull request head_sha or main. Up to 200 characters. Page 2+ requires a 40-character commit SHA.",
         ),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(10)
+          .optional()
+          .describe(
+            "Page of 50 check runs, 1 to 10. Defaults to 1. Pages above 1 require a 40-character commit SHA as git_ref.",
+          ),
+        filter: z
+          .enum(["latest", "all"])
+          .optional()
+          .describe(
+            "latest (default) for the newest run per check name, or all to include superseded check runs.",
+          ),
       }),
       example: { repo: "api", git_ref: "main" },
     }),

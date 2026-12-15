@@ -73,6 +73,6 @@ export default defineAccess({
     files: get(repo + "/pulls/{number}/files", "per_page"),
     commit: get(repo + "/commits/{sha}"),
     compare: get(repo + "/compare/{range}"),
-    checks: get(repo + "/commits/{ref}/check-runs", "per_page"),
+    checks: get(repo + "/commits/{ref}/check-runs", "per_page", "page", "filter"),
   },
 });

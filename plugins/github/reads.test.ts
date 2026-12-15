@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import plugin from "./index";
 import access from "./access";
+import githubTools from "./tools";
 import { defineAccess, http } from "../../packages/sdk/access";
 
 const membership = { repositories: [{ owner: { login: "ACME" }, name: "hoot" }] };
+const checksOutput = githubTools.tools.find((t) => t.name === "list_checks")!.output!;
 function run(
   operation: string,
   args: Record<string, unknown>,
@@ -185,4 +187,147 @@ test("commit evidence omits patches, blocked paths and message bodies", () => {
   expect(() =>
     run("compare", { repo: "other", base: merge, head: deployed }, [membership]),
   ).toThrow();
+});
+
+// Recorded check run shape from pmdroid/hoot commits/main/check-runs.
+const headSha = "2a7ab781b9522664a6bb128f790195b14409b44b";
+const checkRow = (i: number, over: Record<string, unknown> = {}) => {
+  const sec = String(i % 60).padStart(2, "0");
+  return {
+    id: 152773871000 + i,
+    head_sha: headSha,
+    name: `check-${i}`,
+    app: { slug: "github-actions" },
+    status: "completed",
+    conclusion: "success",
+    started_at: `2026-12-15T17:59:${sec}Z`,
+    completed_at: `2026-12-15T18:00:${sec}Z`,
+    ...over,
+  };
+};
+function runChecks(
+  args: Record<string, unknown>,
+  payload: unknown,
+  mode: "oauth" | "exchange" = "exchange",
+  extra: unknown[] = [],
+) {
+  const step = run("checks", args, [...extra, membership, payload], mode);
+  if (!("done" in step)) throw new Error("expected checks result");
+  expect(checksOutput.safeParse(step.done.data).success).toBe(true);
+  return step.done.data as any;
+}
+
+test("checks surface failures first, count the page, and report coverage limits", () => {
+  const ok20 = Array.from({ length: 20 }, (_, i) => checkRow(i));
+  const fail = checkRow(20, { name: "unit-tests", conclusion: "failure" });
+  const c1 = runChecks({ repo, git_ref: "main" }, { total_count: 21, check_runs: [...ok20, fail] });
+  expect(c1.sha).toBe(headSha);
+  expect(c1.partial).toBe(false);
+  expect(c1.coverage).toEqual({
+    scope: "check runs at 2a7ab78, latest only",
+    pages: 1,
+    seen: 21,
+    total: 21,
+    reason: null,
+  });
+  expect(c1.checks).toHaveLength(20);
+  expect(c1.checks[0].id).toBe("152773871020");
+  expect(c1.checks[0].conclusion).toBe("failure");
+  expect(c1.counts.failure).toBe(1);
+  expect(c1.counts.success).toBe(20);
+
+  const page50 = Array.from({ length: 50 }, (_, i) => checkRow(i));
+  const more = runChecks({ repo, git_ref: "main" }, { total_count: 120, check_runs: page50 });
+  expect(more.partial).toBe(true);
+  expect(more.coverage).toMatchObject({ seen: 50, total: 120, reason: "more_pages" });
+
+  const p2 = runChecks(
+    { repo, git_ref: headSha, page: 2 },
+    { total_count: 75, check_runs: page50.slice(0, 25) },
+  );
+  expect(p2.partial).toBe(false);
+  expect(p2.coverage.scope).toBe("check runs at 2a7ab78, latest only, page 2");
+
+  const unk = runChecks({ repo, git_ref: "main" }, { check_runs: [checkRow(1)] });
+  expect(unk.partial).toBe(true);
+  expect(unk.coverage.reason).toBe("unknown_total");
+
+  const failed25 = Array.from({ length: 25 }, (_, i) => checkRow(i, { conclusion: "failure" }));
+  const cap = runChecks({ repo, git_ref: "main" }, { total_count: 25, check_runs: failed25 });
+  expect(cap.checks).toHaveLength(20);
+  expect(cap.checks[0].id).toBe("152773871024");
+  expect(cap.partial).toBe(true);
+  expect(cap.coverage.reason).toBe("row_cap");
+  expect(cap.counts.failure).toBe(25);
+});
+
+test("checks pin SHAs, handle empty pages, count every bucket, and reject mismatches", () => {
+  const empty = runChecks({ repo, git_ref: "main" }, { total_count: 0, check_runs: [] });
+  expect(empty.sha).toBeNull();
+  expect(empty.partial).toBe(false);
+  expect(empty.coverage.seen).toBe(0);
+  expect(runChecks({ repo, git_ref: headSha }, { total_count: 0, check_runs: [] }).sha).toBe(
+    headSha,
+  );
+
+  for (const git_ref of ["main", headSha.slice(0, 7)])
+    expect(() => run("checks", { repo, git_ref, page: 2 }, [])).toThrow();
+  const p2Call = run("checks", { repo, git_ref: headSha, page: 2 }, [membership]) as any;
+  expect(p2Call.call.params.ref).toBe(headSha);
+  expect(p2Call.call.query).toEqual({ per_page: 50, page: 2, filter: "latest" });
+
+  const alt = "b".repeat(40);
+  const bad = [
+    [{ repo, git_ref: "main" }, [checkRow(1), checkRow(2, { head_sha: alt })]],
+    [{ repo, git_ref: alt }, [checkRow(1)]],
+    [{ repo, git_ref: "main" }, [checkRow(1, { id: "bad" })]],
+  ] as const;
+  for (const [args, check_runs] of bad)
+    expect(() => run("checks", args, [membership, { total_count: 2, check_runs }])).toThrow();
+
+  const allCall = run("checks", { repo, git_ref: "main", filter: "all" }, [membership]) as any;
+  expect(allCall.call.query).toEqual({ per_page: 50, page: 1, filter: "all" });
+  const sup = runChecks(
+    { repo, git_ref: "main", filter: "all" },
+    {
+      total_count: 2,
+      check_runs: [
+        checkRow(1, { name: "lint", conclusion: "failure" }),
+        checkRow(2, { id: "18446744073709551615", name: "lint", conclusion: "success" }),
+      ],
+    },
+  );
+  expect(sup.filter).toBe("all");
+  expect(sup.checks[1].id).toBe("18446744073709551615");
+  expect([sup.counts.failure, sup.counts.success]).toEqual([1, 1]);
+
+  const kinds = ["skipped", "cancelled", "timed_out", "neutral", "action_required", "stale"];
+  const others = [null, "startup_failure", "toString"];
+  const states = [
+    { status: "queued", conclusion: null },
+    { status: "in_progress", conclusion: "success" },
+    ...[...kinds, ...others, "success"].map((conclusion) => ({ conclusion })),
+  ];
+  const b = runChecks(
+    { repo, git_ref: "main" },
+    { total_count: 12, check_runs: states.map((o, i) => checkRow(i + 1, o)) },
+  );
+  for (const k of kinds) expect(b.counts[k]).toBe(1);
+  expect([b.counts.success, b.counts.failure, b.counts.pending, b.counts.other]).toEqual([
+    1, 0, 2, 3,
+  ]);
+});
+
+test("OAuth checks still fit in 12 requests when membership is on page 10", () => {
+  const otherPage = { repositories: Array(30).fill({ owner: { login: "acme" }, name: "other" }) };
+  const extra = [
+    { installations: [{ id: 7, account: { login: "acme" } }] },
+    ...Array(9).fill(otherPage),
+  ];
+  const args = { repo, git_ref: "main" };
+  const step = run("checks", args, [...extra, membership], "oauth") as any;
+  expect(step.call.operation).toBe("checks");
+  expect(runChecks(args, { total_count: 1, check_runs: [checkRow(1)] }, "oauth", extra).sha).toBe(
+    headSha,
+  );
 });
