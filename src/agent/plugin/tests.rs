@@ -574,7 +574,7 @@ async fn exchange_in(
         model: "google/flash",
         tools: model_tools,
         question,
-        history: &[],
+        history: None,
         explicit: None,
     };
     let result = crate::agent::execute(

@@ -10,7 +10,7 @@ const REPLIES: usize = 8;
 const ROOT_BYTES: usize = 4000;
 const REPLY_BYTES: usize = 1000;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Thread {
     messages: BTreeMap<u64, Value>,
     incomplete: bool,
@@ -158,6 +158,11 @@ impl Thread {
         self.messages
             .first_key_value()
             .is_some_and(|(_, m)| m["ts"] == job.root)
+    }
+
+    pub(crate) fn partial(&mut self) {
+        self.filtered_root = true;
+        self.incomplete = true;
     }
 
     pub(crate) fn context(mut self, job: &Job, history: &[Turn]) -> Option<Value> {

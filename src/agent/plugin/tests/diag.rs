@@ -24,7 +24,7 @@ async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, F
         model: "google/flash",
         tools: true,
         question: "List our Linear projects PLANTED-PROMPT sk-or-planted",
-        history: &[],
+        history: None,
         explicit: None,
     };
     let scope = scope(bundled(), &workspace());

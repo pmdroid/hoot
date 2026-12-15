@@ -241,7 +241,7 @@ async fn deep_dive_finishes_under_the_original_renewed_lease(pool: PgPool) -> Re
             model: &job.model,
             question: "deep dive",
             tools: true,
-            history: &[],
+            history: None,
             explicit: None,
             limits,
             deadline: tokio::time::Instant::now() + limits.duration,

@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 use tower::ServiceExt;
 
 mod approvals;
+mod checkpoints;
 mod signals;
 struct Pilot {
     app: App,
@@ -2312,18 +2313,21 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
     assert!(p.providers.reads.lock().unwrap().is_empty());
     assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM queue_runs WHERE text LIKE '%synthetic outage%' OR answer LIKE '%synthetic outage%')").fetch_one(&p.app.db).await?);
     *p.slack.thread_page.lock().unwrap() = Some(json!({"messages":[]}));
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Recovered, but the original post is missing."));
     p.ask(4, "U2", "what happened?").await?;
-    assert!(
-        p.slack
-            .sent
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .3
-            .contains("time window")
-    );
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    {
+        let calls = p.providers.prompts.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        let input: Value =
+            serde_json::from_str(calls[2]["messages"][1]["content"].as_str().unwrap())?;
+        assert_eq!(input["missing_history"], true);
+        assert!(input.to_string().contains("Recovered."));
+        assert!(!input.to_string().contains("expired question"));
+    }
     event = question(5, "U2", "follow-up");
     assert!(queue::admit(&p.app, &event).await?);
     let job = p.take(Stage::Read).await?;
@@ -2338,7 +2342,7 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
     assert!(queue::admit(&p.app, &denied).await?);
     p.step(Stage::Read).await?;
     assert_eq!(p.slack.thread_reads.load(Ordering::Relaxed), 2);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
     Ok(())
 }
 
