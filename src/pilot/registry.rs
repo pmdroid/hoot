@@ -31,12 +31,12 @@ fn release(action: &str, expected: i64, new: bool) -> Value {
     r
 }
 
-pub(super) async fn upgrade_embedded(app: &App) -> Result<()> {
-    let db = &app.db;
-    let before = "SELECT jsonb_build_array(
-        (SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c),
-        (SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY channel,plugin_id,operation) FROM channel_grants g))";
-    let saved: Value = sqlx::query_scalar(before).fetch_one(db).await?;
+async fn rebuild_registry(db: &PgPool) -> Result<()> {
+    sqlx::raw_sql(include_str!(
+        "../../migrations/rollback/0040_mcp_discovery.sql"
+    ))
+    .execute(db)
+    .await?;
     sqlx::raw_sql(include_str!(
         "../../migrations/rollback/0031_plugin_updates.sql"
     ))
@@ -53,6 +53,19 @@ pub(super) async fn upgrade_embedded(app: &App) -> Result<()> {
     sqlx::raw_sql(include_str!("../../migrations/0031_plugin_updates.sql"))
         .execute(db)
         .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0040_mcp_discovery.sql"))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn upgrade_embedded(app: &App) -> Result<()> {
+    let db = &app.db;
+    let before = "SELECT jsonb_build_array(
+        (SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c),
+        (SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY channel,plugin_id,operation) FROM channel_grants g))";
+    let saved: Value = sqlx::query_scalar(before).fetch_one(db).await?;
+    rebuild_registry(db).await?;
     let old = include_bytes!("../../tests/fixtures/github-8ed7874.json");
     sqlx::query("INSERT INTO plugin_versions VALUES($1,'github',$2,$3,'embedded',$2,'embedded',true,'null')")
         .bind(&app.config.team_id).bind(digest(old)).bind(old.as_slice()).execute(db).await?;
@@ -81,22 +94,7 @@ async fn registry_upgrade_and_tombstones(db: PgPool) -> Result<()> {
         "SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c";
     let encrypted: Value = sqlx::query_scalar(credentials).fetch_one(&db).await?;
     assert!(queue::admit(&p.app, &question(1, "U1", "investigate")).await?);
-    sqlx::raw_sql(include_str!(
-        "../../migrations/rollback/0031_plugin_updates.sql"
-    ))
-    .execute(&db)
-    .await?;
-    sqlx::raw_sql(include_str!(
-        "../../migrations/rollback/0026_plugin_registry.sql"
-    ))
-    .execute(&db)
-    .await?;
-    sqlx::raw_sql(include_str!("../../migrations/0026_plugin_registry.sql"))
-        .execute(&db)
-        .await?;
-    sqlx::raw_sql(include_str!("../../migrations/0031_plugin_updates.sql"))
-        .execute(&db)
-        .await?;
+    rebuild_registry(&db).await?;
     initialize(&p.app).await?;
     assert_eq!(
         old,
@@ -826,22 +824,7 @@ async fn embedded_read_upgrade_keeps_grants_and_secrets(db: PgPool) -> Result<()
     let keys = "SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c";
     let before: Value = sqlx::query_scalar(grants).fetch_one(&db).await?;
     let encrypted: Value = sqlx::query_scalar(keys).fetch_one(&db).await?;
-    sqlx::raw_sql(include_str!(
-        "../../migrations/rollback/0031_plugin_updates.sql"
-    ))
-    .execute(&db)
-    .await?;
-    sqlx::raw_sql(include_str!(
-        "../../migrations/rollback/0026_plugin_registry.sql"
-    ))
-    .execute(&db)
-    .await?;
-    sqlx::raw_sql(include_str!("../../migrations/0026_plugin_registry.sql"))
-        .execute(&db)
-        .await?;
-    sqlx::raw_sql(include_str!("../../migrations/0031_plugin_updates.sql"))
-        .execute(&db)
-        .await?;
+    rebuild_registry(&db).await?;
     let payload = include_bytes!("../../tests/fixtures/sentry-8ed7874.json").as_slice();
     let old = digest(payload);
     sqlx::query("INSERT INTO plugin_versions VALUES ('T1','sentry',$1,$2,'embedded',$1,'embedded',true,'null')").bind(&old).bind(payload).execute(&db).await?;
