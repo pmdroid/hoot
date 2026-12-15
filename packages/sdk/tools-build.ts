@@ -38,8 +38,6 @@ async function declarations(): Promise<[string, string | undefined][]> {
 const bundles: SkillBundle[] = [];
 const maxBytes = 2 * 1024 * 1024;
 let remaining = maxBytes;
-// Remove each exemption as PAS-3938 migrates its guides.
-const transitioning = new Set(["datadog", "github", "linear", "sentry"]);
 const providers: ProviderTools[] = [];
 for (const [path, id] of await declarations()) {
   const provider = (await import(resolve(root, path))).default as ProviderTools;
@@ -52,8 +50,8 @@ for (const [path, id] of await declarations()) {
     remaining -= Buffer.byteLength(JSON.stringify(bundle));
     if (remaining < 0) throw new Error("Skill manifest exceeds build budget");
     bundles.push(bundle);
-  } else if (id && !transitioning.has(id)) {
-    throw new Error("New plugins must declare a root skill");
+  } else if (id !== undefined) {
+    throw new Error("Plugins must declare a root skill");
   }
   providers.push(provider);
 }

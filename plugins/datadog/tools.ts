@@ -4,6 +4,7 @@
 // site, both keys, the service and environment tags, the time window and
 // channel scope, and checks every call again against src/tools.rs.
 import { defineTools, tool, z } from "../../packages/sdk/tools";
+import { definePlugin, defineSkill } from "../../packages/sdk/index";
 import plugin from "./index";
 
 const words = (what: string) =>
@@ -39,14 +40,14 @@ const telemetry = (query: string) =>
   });
 const read = ["datadog"] as const;
 
-export default defineTools({
+const tools = defineTools({
   plugin,
   legacy: { datadog_monitors: "list_alerting_monitors", datadog_traces: "search_traces" },
   displayName: "Datadog",
   description:
     "Alerting monitors, monitor search, log metadata, metric summaries and APM spans from the connected Datadog site.",
   instructions:
-    "Reads cover only the connected Datadog site. No monitor ID is needed. For what is alerting or firing now use datadog_list_alerting_monitors. Use datadog_list_monitors only to browse or find monitors by name. Windows are in minutes ending now, 1 to 1440. Start short and widen only when results are empty. Pass service and environment as separate tags, never in query text. A 16+ hex trace ID belongs in datadog_search_traces; log search treats it as text. Metric aggregation combines every matching series. Empty results can mean sampling or missing tags. Say when a summary is partial.",
+    "For firing monitors use datadog_list_alerting_monitors. Use minutes ending now, 1 to 1440, with service and environment as separate tags. A 16+ hex trace ID belongs in datadog_search_traces. Metric aggregation combines every matching series.",
   tools: [
     tool({
       name: "list_alerting_monitors",
@@ -116,6 +117,40 @@ export default defineTools({
         "Phrase to match in spans, or a 16+ character hexadecimal trace ID. Empty string for all",
       ),
       example: { query: "checkout", minutes: 30 },
+    }),
+  ],
+});
+
+export default definePlugin({
+  id: "datadog",
+  name: "Datadog",
+  tools,
+  skills: [
+    defineSkill({
+      name: "datadog",
+      description:
+        "Find monitors by name or correlate metrics, log metadata and indexed spans for a service.",
+      instructions: "./SKILL.md",
+      tools: [
+        "datadog_list_monitors",
+        "datadog_list_alerting_monitors",
+        "datadog_query_metrics",
+        "datadog_search_logs",
+        "datadog_search_traces",
+      ],
+    }),
+    defineSkill({
+      name: "investigate_alert",
+      description: "Check which monitors are firing now and inspect log evidence around an alert.",
+      instructions: "./skills/investigate-alert.md",
+      tools: ["datadog_list_alerting_monitors", "datadog_search_logs"],
+    }),
+    defineSkill({
+      name: "analyze_latency",
+      description:
+        "Compare request duration with a baseline and isolate slow spans for a service or trace.",
+      instructions: "./skills/analyze-latency.md",
+      tools: ["datadog_query_metrics", "datadog_search_traces"],
     }),
   ],
 });

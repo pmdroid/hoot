@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { operationRefs, setupManifest } from "./setup";
 import { toolManifest, z } from "./tools";
 import matrix from "./fixtures/tool-parity.json";
+import { buildSkills, eligibleSkills, loadSkill } from "./skill-build";
 import references from "./fixtures/skill-references.json";
 
 test("setup operations stay private and skill references belong to their provider", async () => {
@@ -21,11 +22,24 @@ test("setup operations stay private and skill references belong to their provide
     }
 
     const skills = references[id as keyof typeof references];
+    expect(
+      tools.skills.map(({ name, instructions, tools }: (typeof skills)[number]) => ({
+        name,
+        instructions,
+        tools,
+      })),
+    ).toEqual(skills);
+    const bundle = buildSkills(tools, root);
     expect(skills.filter((s) => s.instructions === "./SKILL.md")).toHaveLength(1);
     expect(new Set(skills.map((s) => s.name)).size).toBe(skills.length);
     for (const skill of skills) {
-      if (skill.instructions !== "./SKILL.md")
-        expect(skill.instructions).toBe(`./skills/${skill.name}.md`);
+      const offered = new Set(skill.tools);
+      const key = id + "/" + skill.name;
+      const body = loadSkill(bundle, bundle.revision, key, offered);
+      const mentions = body.match(/\b(?:datadog|sentry|github|linear)_[a-z_]+\b/g);
+      expect(new Set(mentions)).toEqual(offered);
+      offered.delete(skill.tools[0]);
+      expect(() => loadSkill(bundle, bundle.revision, key, offered)).toThrow("Skill unavailable");
       for (const name of skill.tools) expect(Object.hasOwn(inventory, name)).toBe(true);
     }
   }
@@ -71,3 +85,130 @@ test("every bundled example and alias agrees with the public catalog", async () 
     }
   }
 });
+
+const conversations = [
+  {
+    plugin: "datadog",
+    grants: ["datadog"],
+    turns: [
+      ["Which checkout monitors exist?", "datadog", ["datadog_list_monitors", "any state"]],
+      [
+        "Which are firing now?",
+        "investigate_alert",
+        ["datadog_list_alerting_monitors", "recovered", "datadog_search_logs"],
+      ],
+      [
+        "Was checkout slower than usual?",
+        "analyze_latency",
+        ["datadog_query_metrics", "baseline", "datadog_search_traces"],
+      ],
+    ],
+  },
+  {
+    plugin: "sentry",
+    grants: ["sentry", "sentry_fixed"],
+    turns: [
+      ["Any errors here?", "fixed", ["sentry_list_issues", "minutes 30 alone"]],
+      [
+        "When did this group start?",
+        "sentry",
+        ["first seen", "sentry_search_events", "sentry_get_stack_trace", "sentry_list_releases"],
+      ],
+    ],
+  },
+  {
+    plugin: "sentry",
+    grants: ["sentry", "sentry_all"],
+    turns: [
+      [
+        "Any API errors in production?",
+        "by_project",
+        ["sentry_list_projects", "sentry_list_environments", "sentry_list_project_issues"],
+      ],
+    ],
+  },
+  {
+    plugin: "github",
+    grants: ["github"],
+    turns: [
+      [
+        "Did PR 42 change this frame?",
+        "github",
+        [
+          "github_read_file",
+          "github_get_pull_request",
+          "no patch",
+          "head_sha",
+          "github_list_checks",
+          "deployment unverified",
+        ],
+      ],
+    ],
+  },
+  {
+    plugin: "linear",
+    grants: ["linear"],
+    turns: [
+      [
+        "What's open without a project?",
+        "linear",
+        ["linear_list_teams", "linear_list_open_issues", "null"],
+      ],
+      [
+        "Follow ENG-42",
+        "follow",
+        ["linear_get_issue", "linear_follow_issue", "requester confirmation"],
+      ],
+    ],
+  },
+  {
+    plugin: "linear",
+    grants: ["linear", "writer"],
+    turns: [
+      [
+        "File a timeout if new",
+        "draft_change",
+        ["linear_search_issue_titles", "linear_create_issue", "requester confirms"],
+      ],
+    ],
+  },
+] as const;
+
+for (const { plugin, grants, turns } of conversations) {
+  test(`guide conversation for ${grants.join("+")}`, async () => {
+    const root = `${import.meta.dir}/../../plugins/${plugin}`;
+    const source = (await import(`${root}/tools.ts`)).default;
+    const [provider] = JSON.parse(toolManifest([source])).providers;
+    const capabilities = new Set<string>(grants);
+    const offered = new Set<string>();
+    for (const tool of provider.tools)
+      if (tool.capabilities.every((c: string) => capabilities.has(c))) offered.add(tool.name);
+    const bundle = buildSkills(source, root);
+    const catalog = eligibleSkills(bundle, offered);
+    if (plugin === "linear")
+      expect(catalog.some((s) => s.name === "draft_change")).toBe(capabilities.has("writer"));
+    if (plugin === "sentry")
+      expect(catalog.filter((s) => !s.default).map((s) => s.name)).toEqual([
+        capabilities.has("sentry_fixed") ? "fixed" : "by_project",
+      ]);
+    const transcript: string[] = [];
+    for (const [question, selection, steps] of turns) {
+      transcript.push(question);
+      const skill = catalog.find((s) => s.name === selection);
+      expect(skill, selection).toBeDefined();
+      const body = loadSkill(bundle, bundle.revision, skill!.id, offered);
+      let offset = 0;
+      for (const step of steps) {
+        const position = body.indexOf(step, offset);
+        expect(position, selection).toBeGreaterThanOrEqual(offset);
+        offset = position + step.length;
+      }
+      transcript.push(body);
+    }
+    if (plugin === "datadog") {
+      const rootBody = bundle.bodies["datadog/datadog"];
+      expect(transcript.join("\n").split(rootBody)).toHaveLength(2);
+      expect(transcript.slice(2).join("\n")).not.toContain(rootBody.split("\n")[0]);
+    }
+  });
+}
