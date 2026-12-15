@@ -550,3 +550,60 @@ async fn two_instances_produce_equivalent_sanitized_projections() -> Result<()> 
     assert_eq!(runs[0], runs[1]);
     Ok(())
 }
+
+// A Datadog log search that never answers: each attempt hits the deadline,
+// the shared retry policy retries twice and gives up, and the final event is
+// a timeout, never an empty result. Planted keys and query text stay out.
+#[tokio::test]
+async fn timeouts_are_retried_then_logged_without_keys_or_queries() -> Result<()> {
+    let _lock = crate::providers::apps::LOG_TEST.lock().await;
+    let (log, _guard) = crate::telemetry::capture::Capture::start();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = super::super::new(reqwest::Client::builder().no_proxy().build()?);
+    client.datadog_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    let hits = Arc::new(Mutex::new(0));
+    let seen = hits.clone();
+    let app = Router::new().fallback(move || {
+        *seen.lock().unwrap() += 1;
+        async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Json(json!({"data": []}))
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let logs = Action::Logs(telemetry("planted-query-text", Some("checkout"), None));
+    let result = crate::providers::retry::DEADLINE
+        .scope(
+            std::time::Duration::from_millis(100),
+            query(&client, KEY, "datadoghq.eu", &logs),
+        )
+        .await;
+    server.abort();
+    assert!(result.is_err());
+    assert_eq!(*hits.lock().unwrap(), 3);
+    let retries = log.lines("provider.retry");
+    assert_eq!(retries.len(), 3, "{:?}", log.events());
+    for (line, decision) in retries.iter().zip(["retry", "retry", "give_up"]) {
+        assert!(line.contains(&format!("decision={decision}")), "{line}");
+        assert!(line.contains("reason=timeout"), "{line}");
+        assert!(line.contains("provider=datadog"), "{line}");
+    }
+    let request = log.lines("provider.request");
+    assert_eq!(request.len(), 1, "{:?}", log.events());
+    for field in [
+        "provider=datadog",
+        "operation=logs",
+        "outcome=error",
+        "reason=timeout",
+        "hint=",
+    ] {
+        assert!(
+            request[0].contains(field),
+            "{field} missing in {}",
+            request[0]
+        );
+    }
+    assert!(!request[0].contains("empty="));
+    log.assert_safe(&["secret-key", "planted-query", "checkout", "http://"]);
+    Ok(())
+}

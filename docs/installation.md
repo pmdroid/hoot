@@ -154,7 +154,7 @@ INFO hoot{instance=hoot-1}: Hoot starting event="startup" outcome="starting" com
 | `reply_mode`, `mention`, `operation` | The channel's reply mode, whether Hoot was mentioned and the denied operation. |
 | `chars`, `truncated`, `status`, `count`, `suppressed` | Reply length, Slack truncation, HTTP status, a count and repeats hidden by rate limiting. |
 
-Logs never contain message text, answers, prompts, model output, credentials, headers, URLs, SQL parameters or error text from other libraries. Slack user IDs are omitted. Provider and model events are described with each app.
+Logs never contain message text, answers, prompts, model output, credentials, headers, URLs, SQL parameters or error text from other libraries. Slack user IDs are omitted. Tool, model, provider and connection events are listed below under Tools, models and providers.
 
 **Lifecycle.** Each request produces these events, in order:
 
@@ -234,3 +234,81 @@ INFO hoot{instance=hoot-2}:run{run_id=1f3a9c2e-... stage=send attempt=2}: Slack 
 ```
 
 Test the model in **Apps**. A `slack.reply` with `outcome="rejected"` names Slack's error code, for example `not_in_channel` or `missing_scope`. Fix the Slack app or channel. Hoot does not retry a rejected reply.
+
+### Tools, models and providers
+
+Inside a run, the agent, the bundled plugins and the provider clients log the steps below. They share the `run{run_id=…}` span, so the same `journalctl --grep 'run_id=…'` shows them. They use these extra fields: `provider`, `plugin`, `tool`, `tools`, `model`, `turn`, `tools_offered`, `tool_calls`, `rounds`, `finish`, `empty`, `partial`, `replayable`, `decision`, `limit`, `used`, `max`, `requests`, `requests_left`, `calls_left`, `invalid_calls`, `corrections`, `skill`, `gates`, `unavailable`, `hint` and the token `input`, `output` and `cost`. Tool names are registered names, never text from the model. A failure adds a fixed `hint` with the next step.
+
+| Event | What it shows |
+| --- | --- |
+| `agent.scope` | Capabilities of the channel's approved grants, such as `datadog:datadog,linear:linear,linear:writer`. A missing capability explains a missing tool. |
+| `agent.tools` | Tools offered to the model, or `outcome="none"` with `text_only_route`, `explicit_lookup` or `evidence_preloaded`. |
+| `model.call` | Each model attempt: `turn`, `attempt`, `tool_calls`, `finish`, and the budgets left after it: `requests_left` model requests and `calls_left` tool calls. A rejected attempt adds a reason. A local limit is `tool_budget` (too many tool calls), `call_budget` (too many model requests), `token_budget` or `cost_budget`. A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object`, `schema`, or for HTML mockups `unsupported_tag`, `oversize`, `unbalanced`, `unsupported_attribute`, `unsafe_style`, `too_deep`, `empty` or `no_markup`. Errors use `model_error` or `model_temporary`. |
+| `agent.budget` | A local limit was reached: `limit` (`tool_calls`, `model_requests`, `input_tokens`, `output_tokens` or `cost` in hundredths of a cent), `used`, `max`, the `requests` and `tool_calls` so far, and `outcome="stopped"`. |
+| `tool.rejected`, `tool.correction` | A call Rig refused (`unknown_tool`, `disallowed_tool`, `invalid_arguments`) with the run's `invalid_calls`, and `outcome="corrected"` when the next model reply was accepted, with the run's `corrections`. |
+| `model.usage` | Token counts and cost of an accepted model reply. |
+| `tool.call` | Each executed tool with `elapsed_ms` and one outcome: `ok`, `empty` with `count=0`, `partial`, `drafted`, `unavailable` or `error`. |
+| `tool.denied` | The check that refused a call: `credential`, `audience`, `scope_changed`, `gate_revoked` or `invalid_arguments`. A channel policy denial is `policy.deny` with `reason="tool_scope"`. |
+| `provider.request` | One line per provider operation after retries, with `count`, `empty` and `partial` on success. Failures give `status` and a reason such as `timeout`, `connect`, `rate_limited`, `upstream_unavailable`, `unauthorized`, `http_rejected`, `graphql_errors`, `graphql_partial`, `write_rejected` or `too_large`. `replayable=false` marks writes and token exchanges, which are never retried. A successful write with `replayable=false` is a confirmed write. |
+| `provider.retry` | `decision="retry"` with `delay_ms`, or `decision="give_up"` with `limit="attempts"` or `limit="retry_after"`. |
+| `plugin.run` | A failed bundled plugin step with `plugin` and `plugin_exception`, `plugin_timeout`, `plugin_output` or `plugin_contract`. |
+| `agent.run` | The final outcome with `tools_offered`, `tool_calls`, `rounds`, `requests`, `invalid_calls` and `corrections`. Reasons include `answered_with_tools`, `model_chose_no_tools`, `no_tools_offered`, `access_revoked`, `provider_failed`, `missing_connection`, `model_temporary` and `model_error`. When Hoot refused the model's reply, the reason is the terminal class `limit_reached`, `invalid_call` or `incomplete_reply`, and `cause` names the `model.call` reason. These are not model setup problems. |
+| `skill.load` | Reserved for plugin skills: the trusted `plugin` and `skill` IDs, a `revision` digest prefix, `outcome` (`offered`, `loaded`, `repeated`, `rejected`) with a fixed `reason`, and the `chars` of loaded Markdown. Never its text. |
+| `connection.test`, `connection.retest`, `credential.save`, `oauth.callback`, `oauth.refresh` | Apps setup steps, outside any run. Failures report `rejected`, `forbidden`, `stale`, `missing`, `client_missing`, `refresh_failed` or `error`. |
+
+An empty result is only reported when the provider answered successfully. An error never carries `count` or `empty`.
+
+```sh
+# Runs stopped by a local limit or a refused model reply
+journalctl -u hoot --since today -o cat --grep 'event="(agent.budget|tool.correction)"|reason="(limit_reached|invalid_call|incomplete_reply)"'
+
+# Empty results and runs where the model skipped the offered tools
+journalctl -u hoot --since today -o cat --grep 'outcome="empty"|model_chose_no_tools'
+
+# Provider timeouts and rate limits
+journalctl -u hoot --since today -o cat --grep 'event="provider.request".*reason="(timeout|rate_limited)"'
+
+# Failed connection tests and token refreshes
+journalctl -u hoot --since today -o cat --grep 'event="(connection|oauth|credential)\.[a-z]+" outcome="error"'
+```
+
+**Example: Linear returned no projects.** The model was offered `linear_list_projects`, called it, and Linear answered with an empty list:
+
+```text
+INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: tools offered to the model event="agent.tools" outcome="offered" count=24 tools=…,linear_list_projects,…
+INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: model call event="model.call" model="google/flash" turn=1 attempt=1 outcome="ok" tools_offered=24 tool_calls=1 finish="tool_calls" elapsed_ms=812
+INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: provider request event="provider.request" provider="linear" operation="projects" outcome="empty" count=0 empty=true partial=false replayable=true elapsed_ms=143
+INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: tool call event="tool.call" tool="linear_list_projects" turn=1 outcome="empty" count=0 empty=true partial=false elapsed_ms=151
+INFO hoot{instance=hoot-1}:run{run_id=8f0c2b6e-… stage=read attempt=1}:agent: investigation finished event="agent.run" model="google/flash" outcome="answered" reason="answered_with_tools" tools_offered=24 tool_calls=1 rounds=2 unavailable=0 elapsed_ms=2210
+```
+
+If instead `agent.run` shows `reason="model_chose_no_tools"`, the model answered without calling the tool. `model.call outcome="rejected" reason="invalid_arguments" tool="linear_list_projects"` means Hoot refused the arguments before anything ran. `reason="graphql_errors"` or `reason="unauthorized" status=401` on `provider.request` means Linear refused the request.
+
+**Example: a Datadog search timed out.**
+
+```text
+INFO …:agent: retrying temporary provider failure event="provider.retry" provider="datadog" operation="request" attempt=1 decision="retry" reason="timeout" delay_ms=298
+INFO …:agent: retrying temporary provider failure event="provider.retry" provider="datadog" operation="request" attempt=2 decision="retry" reason="timeout" delay_ms=442
+WARN …:agent: giving up on temporary provider failure event="provider.retry" provider="datadog" operation="request" attempt=3 decision="give_up" reason="timeout" limit="attempts"
+WARN …:agent: provider request event="provider.request" provider="datadog" operation="logs" outcome="error" reason="timeout" replayable=true elapsed_ms=37011 hint="provider slow or unavailable, retry later"
+WARN …:agent: tool call event="tool.call" tool="datadog_search_logs" turn=1 outcome="unavailable" reason="provider_failed" elapsed_ms=37020
+```
+
+**Example: the model failed.** Temporary failures are retried, then the run ends:
+
+```text
+WARN …:agent: model call event="model.call" model="google/flash" turn=1 attempt=1 outcome="error" reason="model_temporary" tools_offered=24 elapsed_ms=30012
+INFO …:agent: retrying temporary provider failure event="provider.retry" provider="openrouter" operation="chat" attempt=1 decision="retry" reason="upstream_unavailable" delay_ms=240
+WARN …:agent: giving up on temporary provider failure event="provider.retry" provider="openrouter" operation="chat" attempt=3 decision="give_up" reason="upstream_unavailable" limit="attempts"
+WARN …:agent: investigation finished event="agent.run" model="google/flash" outcome="failed" reason="model_temporary" tools_offered=24 tool_calls=0 rounds=1 elapsed_ms=91530
+```
+
+**Example: the model asked for a seventh tool call.** Six calls are allowed per run. Hoot refuses the whole batch before anything runs, and the run ends at a local limit rather than as a model error:
+
+```text
+WARN …:agent: model call event="model.call" model="google/flash" turn=4 attempt=1 outcome="rejected" reason="tool_budget" tools_offered=24 tool_calls=2 finish="tool_calls" requests_left=3 calls_left=0 elapsed_ms=2140
+WARN …:agent: investigation budget reached event="agent.budget" limit="tool_calls" used=7 max=6 outcome="stopped" requests=4 tool_calls=5
+WARN …:agent: investigation finished event="agent.run" model="google/flash" outcome="failed" reason="limit_reached" cause="tool_budget" tools_offered=24 tool_calls=5 rounds=4 requests=4 invalid_calls=0 corrections=0 elapsed_ms=9820
+```
+
+A reply cut off by the output token limit shows `reason="truncated_reply" finish="length"` instead, and no `agent.budget` line. A mockup refused for a tag outside the allowed list shows `reason="invalid_arguments" cause="unsupported_tag" tool="artifact_html"`. One refused for length shows `cause="oversize"`.

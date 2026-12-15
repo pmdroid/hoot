@@ -14,7 +14,10 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
-const PLUGIN: &str = include_str!(concat!(env!("OUT_DIR"), "/github.js"));
+static PLUGIN: crate::plugins::Bundle = crate::plugins::Bundle {
+    id: "github",
+    source: include_str!(concat!(env!("OUT_DIR"), "/github.js")),
+};
 /// Repositories per page for discovery and membership checks.
 const PAGE: u64 = 30;
 const fn spec(operation: &'static str, max_limit: u64) -> Spec {
@@ -43,7 +46,7 @@ const SPECS: &[Spec] = &[
     spec("checks", 20),
 ];
 async fn plan(operation: &str, args: Value) -> Result<Read> {
-    Read::plan(PLUGIN, SPECS, operation, args).await
+    Read::plan(&PLUGIN, SPECS, operation, args).await
 }
 
 pub fn owner(s: &str) -> bool {

@@ -12,7 +12,10 @@ use anyhow::{Context, Result, ensure};
 use reqwest::Method;
 use serde_json::{Value, json};
 
-const PLUGIN: &str = include_str!(concat!(env!("OUT_DIR"), "/datadog.js"));
+static PLUGIN: crate::plugins::Bundle = crate::plugins::Bundle {
+    id: "datadog",
+    source: include_str!(concat!(env!("OUT_DIR"), "/datadog.js")),
+};
 /// Same ceiling as the previous native adapter.
 const MAX_RESPONSE: usize = 256 * 1024;
 /// Most monitors, log events or spans a summary may list.
@@ -199,7 +202,7 @@ async fn execute(
         args["minutes"] = json!(scope.minutes);
         args["now"] = json!(scope.now);
     }
-    let read = Read::plan(PLUGIN, SPECS, operation, args).await?;
+    let read = Read::plan(&PLUGIN, SPECS, operation, args).await?;
     let operation = read.operation();
     let tags = scope.tags();
     let http = &client.http;
@@ -272,13 +275,7 @@ async fn send(operation: &'static str, req: reqwest::RequestBuilder) -> Result<V
     } else {
         rest::fetch("datadog", req, MAX_RESPONSE).await
     };
-    tracing::info!(
-        provider = "datadog",
-        operation,
-        elapsed_ms = start.elapsed().as_millis() as u64,
-        ok = result.is_ok(),
-        "provider request"
-    );
+    crate::diag::provider("datadog", operation, start, &result, true, true);
     result
 }
 

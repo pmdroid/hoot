@@ -4,6 +4,8 @@ use reqwest::{RequestBuilder, Response};
 use serde_json::Value;
 use std::time::Duration;
 
+use crate::diag::{Class, Fault};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Temporary(pub Duration);
 impl std::fmt::Display for Temporary {
@@ -37,21 +39,82 @@ pub fn after(response: &Response) -> Duration {
         })
         .unwrap_or(Duration::MAX)
 }
-pub async fn wait(operation: &'static str, attempt: usize, Temporary(minimum): Temporary) -> bool {
-    if attempt >= 3 || minimum > Duration::from_secs(5) {
+/// The deadline for one provider attempt, headers and body included.
+pub(crate) fn deadline() -> Duration {
+    #[cfg(test)]
+    if let Ok(d) = DEADLINE.try_with(|d| *d) {
+        return d;
+    }
+    Duration::from_secs(12)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// A shorter per-attempt deadline for timeout tests.
+    pub(crate) static DEADLINE: Duration;
+}
+
+/// Wait before another attempt, or decide to give up. `reason` is the safe
+/// class label of the failure. Both decisions are logged.
+pub async fn wait(
+    operation: &'static str,
+    attempt: usize,
+    Temporary(minimum): Temporary,
+    reason: &'static str,
+) -> bool {
+    let (provider, operation) = crate::diag::split(operation);
+    let limit = if attempt >= 3 {
+        Some("attempts")
+    } else if minimum > Duration::from_secs(5) {
+        Some("retry_after")
+    } else {
+        None
+    };
+    if let Some(limit) = limit {
+        tracing::warn!(
+            event = "provider.retry",
+            provider,
+            operation,
+            attempt,
+            decision = "give_up",
+            reason,
+            limit,
+            "giving up on temporary provider failure"
+        );
         return false;
     }
     let backoff =
         Duration::from_millis(200 * (1 << (attempt - 1)) + u64::from(rand::random::<u8>()) / 2);
     let delay = minimum.max(backoff);
     tracing::info!(
+        event = "provider.retry",
+        provider,
         operation,
         attempt,
+        decision = "retry",
+        reason,
         delay_ms = delay.as_millis() as u64,
         "retrying temporary provider failure"
     );
     tokio::time::sleep(delay).await;
     true
+}
+
+/// Rate limits and outages reported as GraphQL errors, often with HTTP 200.
+pub(crate) fn graphql_class(data: &Value) -> crate::diag::Class {
+    let limited = data["errors"].as_array().is_some_and(|errors| {
+        errors.iter().any(|e| {
+            matches!(
+                e["extensions"]["code"].as_str(),
+                Some("RATELIMITED" | "RATE_LIMITED")
+            )
+        })
+    });
+    if limited {
+        crate::diag::Class::RateLimited
+    } else {
+        crate::diag::Class::Unavailable
+    }
 }
 pub fn graphql_error(data: &Value) -> bool {
     data["errors"].as_array().is_some_and(|errors| {
@@ -84,28 +147,37 @@ pub(super) async fn read_page(
         let request = req
             .try_clone()
             .ok_or_else(|| anyhow!("cannot repeat read"))?;
-        let result = super::receive_page(request.send(), limit, Duration::from_secs(12))
+        let result = super::receive_page(request.send(), limit, deadline())
             .await
             .and_then(|(data, link)| {
-                if (operation == "linear" && graphql_error(&data))
-                    || (operation == "slack"
-                        && matches!(
-                            data["error"].as_str(),
-                            Some(
-                                "ratelimited"
-                                    | "internal_error"
-                                    | "service_unavailable"
-                                    | "request_timeout"
-                            )
-                        ))
-                {
-                    return Err(temporary());
+                let class = if operation == "linear" && graphql_error(&data) {
+                    Some(graphql_class(&data))
+                } else if operation == "slack" {
+                    match data["error"].as_str() {
+                        Some("ratelimited") => Some(Class::RateLimited),
+                        Some("internal_error" | "service_unavailable" | "request_timeout") => {
+                            Some(Class::Unavailable)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(class) = class {
+                    return Err(temporary()
+                        .context(Fault::new(class, "temporary provider failure").status(200)));
                 }
                 Ok((data, link))
             });
         if let Err(e) = &result
             && let Some(temp) = e.downcast_ref::<Temporary>()
-            && wait(operation, attempt, *temp).await
+            && wait(
+                operation,
+                attempt,
+                *temp,
+                crate::diag::classify(e).0.label(),
+            )
+            .await
         {
             attempt += 1;
         } else {
@@ -155,7 +227,15 @@ mod tests {
         assert!(call("projects").await.is_err());
         assert!(call("issueCreate").await.is_err());
         assert_eq!(count.load(Ordering::Relaxed), 5);
-        assert!(!wait("test", 1, Temporary(Duration::from_secs(30))).await);
+        assert!(
+            !wait(
+                "test",
+                1,
+                Temporary(Duration::from_secs(30)),
+                "rate_limited"
+            )
+            .await
+        );
         server.abort();
         Ok(())
     }

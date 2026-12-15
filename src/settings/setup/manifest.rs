@@ -494,11 +494,11 @@ fn entry(raw: Value) -> Result<Entry> {
 /// without a planner is inactive: it is listed but cannot be configured.
 pub(crate) struct Registry {
     entries: Vec<Entry>,
-    planners: BTreeMap<String, &'static str>,
+    planners: BTreeMap<String, (&'static str, &'static str)>,
 }
 
 impl Registry {
-    pub fn load(json: &str, planners: &[(&str, &'static str)]) -> Result<Self> {
+    pub fn load(json: &str, planners: &[(&'static str, &'static str)]) -> Result<Self> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Manifest {
@@ -524,7 +524,7 @@ impl Registry {
             entries,
             planners: planners
                 .iter()
-                .map(|(id, js)| ((*id).to_owned(), *js))
+                .map(|(id, js)| ((*id).to_owned(), (*id, *js)))
                 .collect(),
         })
     }
@@ -545,7 +545,10 @@ impl Registry {
         self.entries.iter().find(|e| e.id == id)
     }
 
-    pub fn planner(&self, id: &str) -> Option<&'static str> {
-        self.planners.get(id).copied()
+    /// The reviewed planner bundle of `id`, labelled with its trusted ID.
+    pub fn planner(&self, id: &str) -> Option<crate::plugins::Bundle> {
+        self.planners
+            .get_key_value(id)
+            .map(|(_, &(id, source))| crate::plugins::Bundle { id, source })
     }
 }

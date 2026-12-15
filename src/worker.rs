@@ -23,18 +23,37 @@ pub(crate) async fn query(
         return plugin(app, job, call, commit).await;
     }
     let provider = action.provider();
+    // Each denial ends the run as revoked. Log which check refused it.
+    let denied = |reason: &'static str, hint: &'static str| {
+        tracing::warn!(
+            event = "tool.denied",
+            provider,
+            reason,
+            hint,
+            "tool call denied"
+        );
+        Failure::Revoked
+    };
     if !action.valid() || (commit.is_some() && !action.writes()) {
-        return Err(Failure::Revoked);
+        return Err(denied("invalid_action", "report the run_id"));
     }
     let key = settings::run_secret(app, provider, job.scope_revision)
         .await
-        .map_err(|_| Failure::Revoked)?;
-    policy::verify_audience(app, job)
-        .await
-        .map_err(|_| Failure::Revoked)?;
+        .map_err(|_| {
+            denied(
+                "credential",
+                "connect or reconnect the provider in Apps for this channel's scope",
+            )
+        })?;
+    policy::verify_audience(app, job).await.map_err(|_| {
+        denied(
+            "audience",
+            "the speaker or channel is no longer eligible, check channel approval",
+        )
+    })?;
     let w = queue::live_workspace(app, job)
         .await
-        .map_err(|_| Failure::Revoked)?;
+        .map_err(|_| denied("scope_changed", "channel scope changed, ask again"))?;
     let access = if action.writes() {
         Access::Write
     } else {

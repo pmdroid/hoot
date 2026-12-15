@@ -524,6 +524,16 @@ fn field(value: Option<String>) -> Result<String, ApiError> {
 async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest>) -> Response {
     let session = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
+    let provider = req.provider.name();
+    let start = std::time::Instant::now();
+    let span = tracing::info_span!("connection", provider);
+    let result = tracing::Instrument::instrument(test_connection(&app, session, req), span).await;
+    crate::diag::connection("connection.test", provider, start, &result);
+    result
+}
+
+async fn test_connection(app: &App, session: auth::Session, req: TestRequest) -> Response {
+    let app = app.clone();
     let w = workspace(&app).await?;
     if w.revision != req.revision {
         return Err(stale());
@@ -1211,8 +1221,12 @@ pub(crate) async fn test_saved(app: &App, w: &Workspace, provider: &str) -> bool
         "datadog" => Selection::App(Target::Datadog(w.datadog_site.clone())),
         _ => return false,
     };
+    let start = std::time::Instant::now();
     let Ok(key) = run_secret(app, provider, w.scope_revision).await else {
+        crate::diag::connection_outcome("connection.retest", provider, start, Some("missing"));
         return false;
     };
-    selection.retest(app, &key).await.is_ok()
+    let result = selection.retest(app, &key).await;
+    crate::diag::connection("connection.retest", provider, start, &result);
+    result.is_ok()
 }

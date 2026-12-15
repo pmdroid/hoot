@@ -3,7 +3,7 @@
 //! QuickJS runs in process. These limits do not isolate hostile native code.
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use rquickjs::{Context, Function, Runtime};
 use serde_json::Value;
 use tokio::sync::Semaphore;
@@ -11,6 +11,8 @@ use tokio::sync::Semaphore;
 // `BUNDLES` lists every reviewed `plugins/<id>` bundle and, in test builds,
 // `FIXTURE_BUNDLES` the SDK fixtures. `build.rs` discovers and writes both.
 include!(concat!(env!("OUT_DIR"), "/bundles.rs"));
+
+use crate::diag::{Class, Fault};
 
 const HEAP: usize = 32 * 1024 * 1024;
 const MAX_INPUT: usize = 2 * 1024 * 1024;
@@ -67,33 +69,93 @@ pub(crate) fn whole_matches(pattern: &str, values: &[&str]) -> Option<Vec<bool>>
     (matches.len() == values.len()).then_some(matches)
 }
 
+/// A reviewed plugin bundle embedded in the binary. `id` is the trusted
+/// provider ID used in diagnostics. `source` never enters a log.
+#[derive(Clone, Copy)]
+pub(crate) struct Bundle {
+    pub id: &'static str,
+    pub source: &'static str,
+}
+
 /// Execute one step. Only the host can interpret its result and authorize I/O.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) async fn run(source: &'static str, input: Value) -> Result<Value> {
+/// Failures are logged with the plugin ID and a fixed class, never with the
+/// exception, input, output or source.
+pub(crate) async fn run(plugin: &Bundle, input: Value) -> Result<Value> {
+    let start = Instant::now();
+    let result = step(plugin.source, input).await;
+    match &result {
+        Ok(_) => tracing::debug!(
+            event = "plugin.run",
+            plugin = plugin.id,
+            outcome = "ok",
+            elapsed_ms = crate::diag::ms(start),
+            "plugin step"
+        ),
+        Err(e) => rejected(plugin, crate::diag::classify(e).0, start),
+    }
+    result
+}
+
+/// Log a plugin step the host refused or that failed to run.
+pub(crate) fn rejected(plugin: &Bundle, class: Class, start: Instant) {
+    tracing::warn!(
+        event = "plugin.run",
+        plugin = plugin.id,
+        outcome = "error",
+        reason = class.label(),
+        elapsed_ms = crate::diag::ms(start),
+        hint = class.hint(),
+        "plugin step"
+    );
+}
+
+async fn step(source: &'static str, input: Value) -> Result<Value> {
     let input = serde_json::to_vec(&input)?;
-    ensure!(input.len() <= MAX_INPUT, "plugin input too large");
+    ensure!(
+        input.len() <= MAX_INPUT,
+        Fault::new(Class::TooLarge, "plugin input too large")
+    );
     let slot = SLOTS.acquire().await?;
     tokio::task::spawn_blocking(move || {
         // Retain the slot even if the caller abandons this blocking task.
         let _slot = slot;
-        let output = execute(source, input)
-            .ok()
-            .flatten()
-            .ok_or_else(|| anyhow!("plugin execution failed"))?;
-        ensure!(output.len() <= MAX_OUTPUT, "plugin output too large");
-        let result: Value =
-            serde_json::from_str(&output).map_err(|_| anyhow!("invalid plugin output"))?;
-        ensure!(result.is_object(), "plugin result must be an object");
+        let started = Instant::now();
+        let output = match execute(source, input) {
+            Ok(Some(output)) => output,
+            Ok(None) => anyhow::bail!(Fault::new(Class::PluginOutput, "plugin execution failed")),
+            Err(_) => {
+                let class = if started.elapsed() >= LIMIT {
+                    Class::PluginTimeout
+                } else {
+                    Class::PluginException
+                };
+                anyhow::bail!(Fault::new(class, "plugin execution failed"))
+            }
+        };
+        ensure!(
+            output.len() <= MAX_OUTPUT,
+            Fault::new(Class::PluginOutput, "plugin output too large")
+        );
+        let result: Value = serde_json::from_str(&output)
+            .map_err(|_| Fault::new(Class::PluginOutput, "invalid plugin output"))?;
+        ensure!(
+            result.is_object(),
+            Fault::new(Class::PluginOutput, "plugin result must be an object")
+        );
         Ok(result)
     })
     .await
-    .map_err(|_| anyhow!("plugin worker failed"))?
+    .map_err(|_| Fault::new(Class::PluginException, "plugin worker failed"))?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn bundle(source: &'static str) -> &'static Bundle {
+        Box::leak(Box::new(Bundle { id: "test", source }))
+    }
 
     #[tokio::test]
     async fn input_is_data_and_state_is_fresh() -> Result<()> {
@@ -107,7 +169,7 @@ mod tests {
         "#;
         let input = json!({"title": "'); throw Error('oops') // 🦉"});
         for _ in 0..2 {
-            let result = run(source, input.clone()).await?;
+            let result = run(bundle(source), input.clone()).await?;
             assert_eq!(result["input"], input);
             assert_eq!(result["previous"], 0);
             assert_eq!(result["io"], json!(vec!["undefined"; 4]));
@@ -123,7 +185,7 @@ mod tests {
             "globalThis.hootRun = () => ({s: 'a'.repeat(300000)})",
             "throw Error('private data')",
         ] {
-            let error = run(source, Value::Null).await.unwrap_err();
+            let error = run(bundle(source), Value::Null).await.unwrap_err();
             assert!(!error.to_string().contains("private data"));
         }
     }
@@ -147,6 +209,6 @@ mod tests {
     #[tokio::test]
     async fn interrupts_runaway_scripts() {
         let source = "globalThis.hootRun = () => { while (true) {} }";
-        assert!(run(source, Value::Null).await.is_err());
+        assert!(run(bundle(source), Value::Null).await.is_err());
     }
 }

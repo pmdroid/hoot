@@ -919,6 +919,7 @@ async fn natural_language_datadog_requests_reach_the_bound_tools() {
     }
 }
 
+mod diag;
 mod linear;
 
 mod github;

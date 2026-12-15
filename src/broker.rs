@@ -93,7 +93,13 @@ impl Registry {
                 .expect("invalid bundled access manifest");
             let registry = Registry::new(manifest, approvals());
             for (plugin, reason) in &registry.rejected {
-                tracing::error!(plugin, reason, "plugin access declaration rejected");
+                tracing::error!(
+                    event = "plugin.access",
+                    plugin,
+                    outcome = "rejected",
+                    reason,
+                    "plugin access declaration rejected"
+                );
             }
             Arc::new(registry)
         });
@@ -140,7 +146,7 @@ pub(crate) struct Planned {
     timeout: Duration,
     digest: String,
     input: Value,
-    source: &'static str,
+    source: crate::plugins::Bundle,
 }
 
 impl Planned {
@@ -173,17 +179,17 @@ pub(crate) struct Broker {
     registry: Arc<Registry>,
     store: Arc<dyn Store>,
     http: reqwest::Client,
-    sources: fn(&str) -> Option<&'static str>,
+    sources: fn(&str) -> Option<crate::plugins::Bundle>,
     /// Tests send approved requests to a local mock after every check.
     #[cfg(test)]
     rewrite: Option<Url>,
 }
 
-fn bundled_source(plugin: &str) -> Option<&'static str> {
+fn bundled_source(plugin: &str) -> Option<crate::plugins::Bundle> {
     let find = |list: &'static [(&'static str, &'static str)]| {
         list.iter()
             .find(|(id, _)| *id == plugin)
-            .map(|(_, source)| *source)
+            .map(|&(id, source)| crate::plugins::Bundle { id, source })
     };
     let found = find(crate::plugins::BUNDLES);
     #[cfg(test)]
@@ -227,7 +233,7 @@ impl Broker {
         ensure!(args.is_object(), "invalid arguments");
         let source = (self.sources)(plugin).context("plugin bundle unavailable")?;
         let input = json!({"operation": operation, "args": args, "results": []});
-        let step = crate::plugins::run(source, input.clone()).await?;
+        let step = crate::plugins::run(&source, input.clone()).await?;
         self.validate(declaration, operation, op, step, input, source)
     }
 
@@ -238,7 +244,7 @@ impl Broker {
         op: &Operation,
         mut step: Value,
         input: Value,
-        source: &'static str,
+        source: crate::plugins::Bundle,
     ) -> Result<Planned> {
         let call = step
             .as_object_mut()
@@ -336,7 +342,7 @@ impl Broker {
         };
         let mut input = planned.input;
         input["results"] = json!([response]);
-        let step = crate::plugins::run(planned.source, input).await?;
+        let step = crate::plugins::run(&planned.source, input).await?;
         finished(step)
     }
 
@@ -364,7 +370,15 @@ impl Broker {
         loop {
             match self.send(planned, headers).await {
                 Ok(value) => return Ok(value),
-                Err(Failure::Temporary(t)) if retry::wait("plugin", attempt, t).await => {
+                Err(Failure::Temporary(t))
+                    if retry::wait(
+                        "plugin",
+                        attempt,
+                        t,
+                        crate::diag::classify(&t.into()).0.label(),
+                    )
+                    .await =>
+                {
                     attempt += 1
                 }
                 Err(f) => return Err(f.into()),
@@ -396,6 +410,7 @@ impl Broker {
         };
         self.store.finish_write(receipt, outcome).await?;
         tracing::info!(
+            event = "plugin.write",
             plugin = planned.plugin,
             operation = planned.operation,
             outcome = outcome.as_str(),

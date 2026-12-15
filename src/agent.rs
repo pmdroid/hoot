@@ -3,11 +3,13 @@
 mod apps;
 mod extra;
 mod plugin;
+mod trace;
 pub(crate) use plugin::Catalog;
 /// SDK fixture declarations bound to host operations, for database tests.
 #[cfg(test)]
 pub(crate) use plugin::tests::manifest as fixture_manifest;
 use std::sync::Mutex;
+pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
     pub links: Vec<String>,
@@ -90,6 +92,23 @@ pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
     raw.trim_start().starts_with('{') && (apps::valid(name, raw) || extra::valid(name, raw))
 }
 
+/// A fixed sub-class for arguments the host refused, for logs and future
+/// correction hints. Never derived from text beyond these fixed checks.
+pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return "malformed_json";
+    };
+    if !value.is_object() {
+        return "not_object";
+    }
+    if name == "artifact_html"
+        && let Some(problem) = value["html"].as_str().and_then(crate::artifacts::problem)
+    {
+        return problem;
+    }
+    "schema"
+}
+
 // Rig normally lets the model recover from tool errors. A failed or denied
 // read must end this investigation without sending the error back for repair.
 struct StopOnToolFailure;
@@ -113,7 +132,8 @@ where
     M: Future<Output = Result<Value, Failure>> + Send + 'static,
     T: Future<Output = Result<Evidence, Failure>> + Send + 'static,
 {
-    execute(input, scope, None, complete, lookup).await
+    let span = crate::diag::agent_span(scope.as_ref().map(|s| &s.1));
+    tracing::Instrument::instrument(execute(input, scope, None, complete, lookup), span).await
 }
 
 /// `snapshot` replaces the live workspace read in offline tests only.
@@ -123,6 +143,34 @@ async fn execute<M, T>(
     snapshot: Option<crate::Workspace>,
     complete: impl Fn(Value) -> M + Send + Sync + 'static,
     lookup: impl Fn(u32) -> T + Send + Sync + 'static,
+) -> Result<Answer, Failure>
+where
+    M: Future<Output = Result<Value, Failure>> + Send + 'static,
+    T: Future<Output = Result<Evidence, Failure>> + Send + 'static,
+{
+    let start = std::time::Instant::now();
+    let stats = Arc::<Stats>::default();
+    let model = input.model.to_owned();
+    let mut tools = Err("not_started");
+    let result = investigate(input, scope, snapshot, complete, lookup, &stats, &mut tools).await;
+    // The model ID is validated before any call, so it is safe to log.
+    let model = if openrouter::valid_model(&model) {
+        model.as_str()
+    } else {
+        "invalid"
+    };
+    trace::finish(model, &stats, start, tools, &result);
+    result
+}
+
+async fn investigate<M, T>(
+    input: Input<'_>,
+    scope: Option<Arc<(crate::App, crate::Job)>>,
+    snapshot: Option<crate::Workspace>,
+    complete: impl Fn(Value) -> M + Send + Sync + 'static,
+    lookup: impl Fn(u32) -> T + Send + Sync + 'static,
+    stats: &Arc<Stats>,
+    offered: &mut Result<(), &'static str>,
 ) -> Result<Answer, Failure>
 where
     M: Future<Output = Result<Value, Failure>> + Send + 'static,
@@ -151,6 +199,23 @@ where
         question.push_str(&data);
     }
     let tools = input.tools && input.explicit.is_none() && notes.lock().unwrap().links.is_empty();
+    *offered = if tools {
+        Ok(())
+    } else if !input.tools {
+        Err("text_only_route")
+    } else if input.explicit.is_some() {
+        Err("explicit_lookup")
+    } else {
+        Err("evidence_preloaded")
+    };
+    if let Err(reason) = offered {
+        tracing::info!(
+            event = "agent.tools",
+            outcome = "none",
+            reason = *reason,
+            "no tools offered"
+        );
+    }
     // One live snapshot selects tools and guidance. Every call rechecks access.
     let live = match (scope.as_ref().filter(|_| tools), snapshot) {
         (Some(_), Some(w)) => Some(w),
@@ -168,6 +233,25 @@ where
         (None, _) if tools => Catalog::shared().map(|c| c.probe()).unwrap_or_default(),
         _ => plugin::Offer::default(),
     });
+    if let Some(w) = &live {
+        // Which capabilities the approved grants hold explains a missing
+        // tool. Plugin and capability names are host identifiers; anything
+        // else is dropped and the list is bounded.
+        let mut gates: Vec<String> = w
+            .approved()
+            .flat_map(|g| g.capabilities.iter().map(move |c| (&g.plugin, c)))
+            .filter(|(p, c)| crate::diag::trusted_id(p) && crate::diag::trusted_id(c))
+            .map(|(p, c)| format!("{p}:{c}"))
+            .collect();
+        gates.sort();
+        gates.dedup();
+        gates.truncate(32);
+        tracing::info!(
+            event = "agent.scope",
+            gates = %gates.join(","),
+            "channel tool gates"
+        );
+    }
     let check = {
         let offer = offer.clone();
         Arc::new(move |name: &str, raw: &str| offer.valid(name, raw))
@@ -180,6 +264,7 @@ where
         failure.clone(),
         offer.guidance(),
         check,
+        stats.clone(),
     )?;
 
     if tools {
@@ -206,6 +291,11 @@ where
         .build()
         .prompt(question)
         .history(history)
+        .add_hook(trace::Trace {
+            stats: stats.clone(),
+            failure: failure.clone(),
+            started: Default::default(),
+        })
         .add_hook(StopOnToolFailure)
         .max_turns(if tools { MAX_CALLS + 1 } else { 1 })
         .tool_concurrency(1)

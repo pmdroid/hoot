@@ -378,10 +378,10 @@ async fn github_bundle_accepts_input_up_to_the_quickjs_limit() -> Result<()> {
     };
     let near = read(2 * 1024 * 1024 - 256);
     assert!(serde_json::to_vec(&near)?.len() <= 2 * 1024 * 1024);
-    let step = crate::plugins::run(PLUGIN, near).await?;
+    let step = crate::plugins::run(&PLUGIN, near).await?;
     assert_eq!(step["done"]["data"]["paths"], json!(["src/lib.rs"]));
     assert!(
-        crate::plugins::run(PLUGIN, read(2 * 1024 * 1024))
+        crate::plugins::run(&PLUGIN, read(2 * 1024 * 1024))
             .await
             .is_err()
     );

@@ -2,7 +2,10 @@ use super::*;
 use axum::{Json, Router, routing::get};
 
 // Built from packages/sdk/fixtures/rest with the same SDK and bundler as providers.
-const FIXTURE: &str = include_str!(concat!(env!("OUT_DIR"), "/rest_fixture.js"));
+static FIXTURE: crate::plugins::Bundle = crate::plugins::Bundle {
+    id: "rest_fixture",
+    source: include_str!(concat!(env!("OUT_DIR"), "/rest_fixture.js")),
+};
 
 const SPECS: &[Spec] = &[
     Spec {
@@ -23,7 +26,7 @@ fn spec(operation: &'static str) -> &'static Spec {
 
 #[tokio::test]
 async fn bundled_plugin_plans_one_read_and_projects_safe_fields() -> Result<()> {
-    let read = Read::plan(FIXTURE, SPECS, "items", json!({})).await?;
+    let read = Read::plan(&FIXTURE, SPECS, "items", json!({})).await?;
     assert_eq!(read.operation(), "items");
     assert_eq!(read.limit(), Some(5));
     assert_eq!(read.text("state"), Some("open"));
@@ -40,7 +43,7 @@ async fn bundled_plugin_plans_one_read_and_projects_safe_fields() -> Result<()> 
     );
     assert_eq!(summary.link, link);
 
-    let read = Read::plan(FIXTURE, SPECS, "account", json!({})).await?;
+    let read = Read::plan(&FIXTURE, SPECS, "account", json!({})).await?;
     assert!(read.options.is_empty());
     let summary = read.finish(json!({"name":"Hoot"}), String::new()).await?;
     assert_eq!(summary.data, json!({"name":"Hoot"}));
@@ -51,23 +54,23 @@ async fn bundled_plugin_plans_one_read_and_projects_safe_fields() -> Result<()> 
 async fn rejects_unknown_operations_and_excessive_limits() -> Result<()> {
     // The host refuses before any JavaScript runs, and the SDK refuses too.
     assert!(
-        Read::plan(FIXTURE, SPECS, "secret", json!({}))
+        Read::plan(&FIXTURE, SPECS, "secret", json!({}))
             .await
             .is_err()
     );
     let input = json!({"operation":"secret","args":{},"results":[]});
-    assert!(crate::plugins::run(FIXTURE, input).await.is_err());
+    assert!(crate::plugins::run(&FIXTURE, input).await.is_err());
     assert!(
-        Read::plan(FIXTURE, SPECS, "items", json!(null))
+        Read::plan(&FIXTURE, SPECS, "items", json!(null))
             .await
             .is_err()
     );
 
-    let at_limit = Read::plan(FIXTURE, SPECS, "items", json!({"limit":20})).await?;
+    let at_limit = Read::plan(&FIXTURE, SPECS, "items", json!({"limit":20})).await?;
     assert_eq!(at_limit.limit(), Some(20));
     for limit in [0, -1, 21, 1_000_000] {
         let args = json!({ "limit": limit });
-        assert!(Read::plan(FIXTURE, SPECS, "items", args).await.is_err());
+        assert!(Read::plan(&FIXTURE, SPECS, "items", args).await.is_err());
     }
     // An option the host did not approve for this operation.
     const NO_STATE: &[Spec] = &[Spec {
@@ -76,7 +79,7 @@ async fn rejects_unknown_operations_and_excessive_limits() -> Result<()> {
         max_limit: 20,
     }];
     assert!(
-        Read::plan(FIXTURE, NO_STATE, "items", json!({}))
+        Read::plan(&FIXTURE, NO_STATE, "items", json!({}))
             .await
             .is_err()
     );
@@ -85,7 +88,7 @@ async fn rejects_unknown_operations_and_excessive_limits() -> Result<()> {
 
 #[tokio::test]
 async fn rejects_malformed_responses_inside_the_plugin() {
-    let read = Read::plan(FIXTURE, SPECS, "items", json!({}))
+    let read = Read::plan(&FIXTURE, SPECS, "items", json!({}))
         .await
         .unwrap();
     let Err(error) = read.finish(json!({"items":"private"}), String::new()).await else {
@@ -149,7 +152,11 @@ async fn hand_written_plugins_cannot_bypass_the_contract() {
         // A plugin-supplied link.
         "globalThis.hootRun = i => i.results.length ? {done:{data:{},link:'https://evil.test'}} : {read:{operation:i.operation,options:{}}}",
     ] {
-        let result = match Read::plan(source, SPECS, "items", json!({})).await {
+        let plugin = Box::leak(Box::new(crate::plugins::Bundle {
+            id: "hand_written",
+            source,
+        }));
+        let result = match Read::plan(plugin, SPECS, "items", json!({})).await {
             Ok(read) => read.finish(json!({}), String::new()).await.map(|_| ()),
             Err(e) => Err(e),
         };

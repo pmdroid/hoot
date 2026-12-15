@@ -18,12 +18,15 @@ pub use sentry::sentry_url;
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use reqwest::{RequestBuilder, Response};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
-use crate::{Evidence, Model, Providers, Source};
+use crate::{
+    Evidence, Model, Providers, Source,
+    diag::{Class, Fault},
+};
 
 #[derive(Clone)]
 pub struct Client {
@@ -164,21 +167,24 @@ impl Client {
         key: &str,
         max_bytes: usize,
     ) -> Result<Value> {
-        ensure!(!key.trim().is_empty(), "missing provider credential");
-        let _slot = self.slots.try_acquire().map_err(|_| retry::temporary())?;
+        ensure!(
+            !key.trim().is_empty(),
+            Fault::new(Class::Credential, "missing provider credential")
+        );
+        let _slot = self
+            .slots
+            .try_acquire()
+            .map_err(|_| retry::temporary().context(Fault::new(Class::Busy, "provider busy")))?;
         let start = Instant::now();
         let req = request.bearer_auth(key);
-        let result = if operation == "openrouter.chat" {
-            receive(req.send(), max_bytes, Duration::from_secs(12)).await
+        let chat = operation == "openrouter.chat";
+        let result = if chat {
+            receive(req.send(), max_bytes, retry::deadline()).await
         } else {
             retry::read(operation, req, max_bytes).await
         };
-        tracing::info!(
-            operation,
-            elapsed_ms = start.elapsed().as_millis() as u64,
-            ok = result.is_ok(),
-            "provider request"
-        );
+        let (provider, name) = crate::diag::split(operation);
+        crate::diag::provider(provider, name, start, &result, !chat, true);
         result
     }
 }
@@ -199,47 +205,80 @@ async fn receive_page(
 ) -> Result<(Value, Option<reqwest::header::HeaderValue>)> {
     tokio::time::timeout(deadline, async {
         let response = pending.await.map_err(|e| {
-            if e.is_timeout() || e.is_connect() || e.is_request() {
-                retry::temporary()
+            if e.is_timeout() {
+                retry::temporary().context(Fault::new(Class::Timeout, "provider timeout"))
+            } else if e.is_connect() || e.is_request() {
+                retry::temporary().context(Fault::new(Class::Connect, "provider unreachable"))
             } else {
-                anyhow!("provider request failed")
+                Fault::new(Class::Connect, "provider request failed").into()
             }
         })?;
         let link = response.headers().get(reqwest::header::LINK).cloned();
         Ok((read_json(response, limit).await?, link))
     })
     .await
-    .map_err(|_| retry::temporary().context("provider timeout"))?
+    .map_err(|_| retry::temporary().context(Fault::new(Class::Timeout, "provider timeout")))?
 }
 
 async fn read_json(mut response: Response, limit: usize) -> Result<Value> {
     let status = response.status();
+    let code = status.as_u16();
     let delay = retry::after(&response);
-    if retry::status(status.as_u16().into()) {
-        return Err(retry::Temporary(delay).into());
+    if retry::status(code.into()) {
+        let class = if code == 429 {
+            Class::RateLimited
+        } else {
+            Class::Unavailable
+        };
+        return Err(anyhow::Error::from(retry::Temporary(delay))
+            .context(Fault::new(class, "temporary provider failure").status(code)));
     }
     // Linear also reports rate limits as a GraphQL error with HTTP 400.
-    let linear_400 = status.as_u16() == 400 && response.url().host_str() == Some("api.linear.app");
-    ensure!(
-        status.is_success() || linear_400,
-        "provider rejected request"
-    );
+    let linear_400 = code == 400 && response.url().host_str() == Some("api.linear.app");
+    if !status.is_success() && !linear_400 {
+        let class = if matches!(code, 401 | 403) {
+            Class::Unauthorized
+        } else {
+            Class::Rejected
+        };
+        return Err(Fault::new(class, "provider rejected request")
+            .status(code)
+            .into());
+    }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| retry::temporary())? {
-        ensure!(chunk.len() <= limit - body.len(), "provider body too large");
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        retry::temporary()
+            .context(Fault::new(Class::Truncated, "provider body interrupted").status(code))
+    })? {
+        if chunk.len() > limit - body.len() {
+            return Err(Fault::new(Class::TooLarge, "provider body too large")
+                .status(code)
+                .into());
+        }
         body.extend_from_slice(&chunk);
     }
     let data = serde_json::from_slice(&body).map_err(|e| {
         if e.is_eof() {
             retry::temporary()
+                .context(Fault::new(Class::Truncated, "provider body truncated").status(code))
         } else {
-            anyhow!("invalid provider response")
+            Fault::new(Class::InvalidResponse, "invalid provider response")
+                .status(code)
+                .into()
         }
     })?;
     if retry::graphql_error(&data) && response.url().host_str() == Some("api.linear.app") {
-        return Err(retry::Temporary(delay).into());
+        return Err(anyhow::Error::from(retry::Temporary(delay)).context(
+            Fault::new(retry::graphql_class(&data), "temporary provider failure").status(code),
+        ));
     }
-    ensure!(!linear_400, "provider rejected request");
+    if linear_400 {
+        return Err(
+            Fault::new(Class::GraphqlErrors, "provider rejected request")
+                .status(code)
+                .into(),
+        );
+    }
     Ok(data)
 }
 

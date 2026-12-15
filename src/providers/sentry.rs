@@ -14,7 +14,10 @@ use super::Client;
 use super::rest::{self, Read, Spec};
 use crate::{Evidence, Issue, Source};
 
-const PLUGIN: &str = include_str!(concat!(env!("OUT_DIR"), "/sentry.js"));
+static PLUGIN: crate::plugins::Bundle = crate::plugins::Bundle {
+    id: "sentry",
+    source: include_str!(concat!(env!("OUT_DIR"), "/sentry.js")),
+};
 const API: &str = "https://sentry.io/api/0";
 const MAX_ISSUES: usize = 5;
 const MAX_BODY: usize = 512 * 1024;
@@ -73,7 +76,7 @@ const CATEGORIES: &[&str] = &[
 ];
 
 async fn plan(operation: &str, args: Value) -> Result<Read> {
-    Read::plan(PLUGIN, SPECS, operation, args).await
+    Read::plan(&PLUGIN, SPECS, operation, args).await
 }
 
 fn api(_client: &Client) -> &str {
@@ -251,13 +254,10 @@ impl Client {
             }
             let start = std::time::Instant::now();
             let result = super::retry::read_page("sentry.discovery", req, 4 * 1024 * 1024).await;
-            tracing::info!(
-                operation = "sentry.discovery",
-                elapsed_ms = start.elapsed().as_millis() as u64,
-                ok = result.is_ok(),
-                "provider request"
-            );
-            let (data, link) = result?;
+            let (data, link) = result.inspect_err(|e| {
+                crate::diag::provider_error("sentry", "discovery", start, e, true);
+            })?;
+            crate::diag::provider_ok("sentry", "discovery", start, &data, true, true);
             for item in data.as_array().context("invalid Sentry directory")? {
                 let value = item[field].as_str().context("missing Sentry name")?;
                 if valid_segment(value)

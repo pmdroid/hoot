@@ -1,4 +1,3 @@
-use anyhow::Context;
 use anyhow::{Result, anyhow, ensure};
 use rig::{
     AgentBuilder,
@@ -153,7 +152,7 @@ fn catalog(body: &Value) -> Result<Vec<Model>> {
     Ok(models)
 }
 
-fn valid_model(id: &str) -> bool {
+pub(crate) fn valid_model(id: &str) -> bool {
     (1..=256).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
@@ -216,7 +215,13 @@ pub(crate) async fn should_engage(app: &crate::App, job: &crate::Job) -> Result<
         });
         if let Err(err) = &result
             && let Some(temp) = err.downcast_ref::<retry::Temporary>()
-            && retry::wait("openrouter.triage", attempt, *temp).await
+            && retry::wait(
+                "openrouter.triage",
+                attempt,
+                *temp,
+                crate::diag::classify(err).0.label(),
+            )
+            .await
         {
             attempt += 1;
             continue;
@@ -244,6 +249,7 @@ pub(crate) fn builder<F, M>(
     failure: Arc<OnceLock<Failure>>,
     guidance: &str,
     check: ArgumentCheck,
+    stats: Arc<agent::Stats>,
 ) -> Result<AgentBuilder, Failure>
 where
     F: Fn(Value) -> M + Send + Sync + 'static,
@@ -257,6 +263,8 @@ where
         remaining: Arc::new(AtomicUsize::new(agent::MAX_CALLS + 1)),
         failure,
         check,
+        model: model.into(),
+        stats,
     };
     // Hoot attaches the credential only after the live authorization check.
     let capabilities = if host_tools {
@@ -287,6 +295,80 @@ struct Transport<F> {
     send: Arc<F>,
     failure: Arc<OnceLock<Failure>>,
     check: ArgumentCheck,
+    /// A validated model ID, safe to log.
+    model: Arc<str>,
+    stats: Arc<agent::Stats>,
+}
+
+/// One allowlisted event per model attempt. Never logs content or arguments.
+struct Call {
+    model: Arc<str>,
+    turn: usize,
+    offered: usize,
+    /// Tool calls already made in this run, from Rig's request.
+    previous: usize,
+    remaining: Arc<AtomicUsize>,
+}
+
+impl Call {
+    fn log(
+        &self,
+        attempt: usize,
+        start: std::time::Instant,
+        outcome: &'static str,
+        reason: Option<&'static str>,
+        reply: Option<&Value>,
+        // The offered tool name and fixed sub-class of a refused call.
+        (tool, cause): (Option<&str>, Option<&'static str>),
+    ) {
+        let choice = reply.map(|d| &d["choices"][0]);
+        let tool_calls = choice.map(|c| c["message"]["tool_calls"].as_array().map_or(0, Vec::len));
+        let finish = choice.and_then(|c| match c["finish_reason"].as_str() {
+            Some(f @ ("stop" | "tool_calls" | "length" | "content_filter" | "error")) => Some(f),
+            Some(_) => Some("other"),
+            None => None,
+        });
+        let model = &*self.model;
+        let elapsed_ms = crate::diag::ms(start);
+        // Remaining local budgets after this attempt: model requests and
+        // tool calls. Both are bounded counters.
+        let requests_left = self.remaining.load(Ordering::Relaxed);
+        let calls_left = agent::MAX_CALLS.saturating_sub(self.previous + tool_calls.unwrap_or(0));
+        if outcome == "ok" {
+            tracing::info!(
+                event = "model.call",
+                model,
+                turn = self.turn,
+                attempt,
+                outcome,
+                tools_offered = self.offered,
+                tool_calls,
+                finish,
+                requests_left,
+                calls_left,
+                elapsed_ms,
+                "model call"
+            );
+        } else {
+            tracing::warn!(
+                event = "model.call",
+                model,
+                turn = self.turn,
+                attempt,
+                outcome,
+                reason,
+                cause,
+                tool,
+                tools_offered = self.offered,
+                tool_calls,
+                finish,
+                requests_left,
+                calls_left,
+                elapsed_ms,
+                "model call"
+            );
+        }
+    }
 }
 
 impl<F, M> HttpClientExt for Transport<F>
@@ -302,6 +384,8 @@ where
         let remaining = self.remaining.clone();
         let failure = self.failure.clone();
         let check = self.check.clone();
+        let model = self.model.clone();
+        let stats = self.stats.clone();
         async move {
             let reject = || http::Error::permanent("OpenRouter exchange failed");
             if failure.get().is_some()
@@ -312,21 +396,107 @@ where
                 return Err(reject());
             }
             let body: Value = serde_json::from_slice(request.body()).map_err(|_| reject())?;
+            // Registered tool names from Rig's request, never model text.
+            let offered: Vec<&str> = body["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            let previous = body["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["tool_calls"].as_array())
+                .map(Vec::len)
+                .sum();
+            let call = Call {
+                model,
+                turn: stats.round(&offered),
+                offered: offered.len(),
+                previous,
+                remaining: remaining.clone(),
+            };
             let mut attempt = 1;
             let data = loop {
-                remaining
+                let start = std::time::Instant::now();
+                if remaining
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                    .map_err(|_| reject())?;
+                    .is_err()
+                {
+                    call.log(
+                        attempt,
+                        start,
+                        "rejected",
+                        Some("call_budget"),
+                        None,
+                        (None, None),
+                    );
+                    stats.rejected("call_budget");
+                    let max = (agent::MAX_CALLS + 1) as u64;
+                    stats.exhausted("model_requests", max, max, "stopped");
+                    return Err(reject());
+                }
+                stats.request();
                 let err = match send(body.clone()).await {
                     Ok(data) if transient_reply(&data) => {
+                        call.log(
+                            attempt,
+                            start,
+                            "error",
+                            Some("transient_reply"),
+                            None,
+                            (None, None),
+                        );
                         Failure::Temporary(retry::Temporary(std::time::Duration::ZERO))
                     }
-                    Ok(data) => break data,
-                    Err(err) => err,
+                    Ok(data) => match validate_reply(&data, &body, &*check) {
+                        Ok(()) => {
+                            call.log(attempt, start, "ok", None, Some(&data), (None, None));
+                            stats.accepted(call.turn);
+                            break data;
+                        }
+                        Err(r) => {
+                            let tool = r.tool.and_then(|t| offered.iter().find(|o| **o == t));
+                            call.log(
+                                attempt,
+                                start,
+                                "rejected",
+                                Some(r.reason),
+                                Some(&data),
+                                (tool.copied(), r.cause),
+                            );
+                            if r.cause.is_some() || r.reason == "unknown_tool" {
+                                stats.invalid();
+                            }
+                            if let Some((limit, used, max)) = r.limit {
+                                stats.exhausted(limit, used, max, "stopped");
+                            }
+                            stats.rejected(r.reason);
+                            return Err(reject());
+                        }
+                    },
+                    Err(err) => {
+                        call.log(
+                            attempt,
+                            start,
+                            "error",
+                            Some(err.label().0),
+                            None,
+                            (None, None),
+                        );
+                        err
+                    }
                 };
                 if let Failure::Temporary(t) = err
                     && remaining.load(Ordering::Relaxed) > 0
-                    && retry::wait("openrouter.chat", attempt, t).await
+                    && retry::wait(
+                        "openrouter.chat",
+                        attempt,
+                        t,
+                        crate::diag::Class::Unavailable.label(),
+                    )
+                    .await
                 {
                     attempt += 1;
                     continue;
@@ -334,7 +504,6 @@ where
                 let _ = failure.set(err);
                 return Err(reject());
             };
-            validate_reply(&data, &body, &*check).map_err(|_| reject())?;
             let bytes = Bytes::from(serde_json::to_vec(&data).map_err(|_| reject())?);
             let body: LazyBody = Box::pin(async move { Ok(bytes) });
             Ok(Response::builder()
@@ -377,22 +546,80 @@ fn transient_reply(data: &Value) -> bool {
                     .is_empty()))
 }
 
-fn validate_reply(data: &Value, request: &Value, check: &dyn Fn(&str, &str) -> bool) -> Result<()> {
-    ensure!(
+/// Why a model reply was refused. `tool` is set only for an offered name.
+#[derive(Debug)]
+pub(crate) struct Rejection {
+    pub reason: &'static str,
+    pub tool: Option<String>,
+    /// A fixed sub-class for invalid arguments, such as `malformed_json`
+    /// or `unsupported_tag`.
+    pub cause: Option<&'static str>,
+    /// The local limit reached, with bounded used and maximum counters.
+    pub limit: Option<(&'static str, u64, u64)>,
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid model reply")
+    }
+}
+
+impl std::error::Error for Rejection {}
+
+fn refuse(reason: &'static str) -> Rejection {
+    Rejection {
+        reason,
+        tool: None,
+        cause: None,
+        limit: None,
+    }
+}
+
+fn limit(reason: &'static str, limit: &'static str, used: u64, max: u64) -> Rejection {
+    Rejection {
+        limit: Some((limit, used, max)),
+        ..refuse(reason)
+    }
+}
+
+/// A reply that stopped for another reason than the expected one. A token
+/// limit (`length`) is a truncated reply, not a call limit.
+fn unfinished(choice: &Value) -> Rejection {
+    refuse(match choice["finish_reason"].as_str() {
+        Some("length") => "truncated_reply",
+        Some("content_filter") => "filtered_reply",
+        _ => "incomplete_reply",
+    })
+}
+
+fn validate_reply(
+    data: &Value,
+    request: &Value,
+    check: &dyn Fn(&str, &str) -> bool,
+) -> Result<(), Rejection> {
+    let ensure = |ok: bool, reason| if ok { Ok(()) } else { Err(refuse(reason)) };
+    ensure(
         data["error"].is_null() && data["choices"].as_array().is_some_and(|a| a.len() == 1),
-        "missing model reply"
-    );
+        "missing_reply",
+    )?;
     let usage = &data["usage"];
     let input = usage["prompt_tokens"]
         .as_u64()
-        .ok_or_else(|| anyhow!("missing input token usage"))?;
+        .ok_or_else(|| refuse("missing_usage"))?;
     let output = usage["completion_tokens"]
         .as_u64()
-        .ok_or_else(|| anyhow!("missing output token usage"))?;
-    ensure!(
-        input <= REQUEST_CAP as u64 && output <= MAX_OUTPUT,
-        "generation token budget exceeded"
-    );
+        .ok_or_else(|| refuse("missing_usage"))?;
+    if input > REQUEST_CAP as u64 {
+        return Err(limit(
+            "token_budget",
+            "input_tokens",
+            input,
+            REQUEST_CAP as u64,
+        ));
+    }
+    if output > MAX_OUTPUT {
+        return Err(limit("token_budget", "output_tokens", output, MAX_OUTPUT));
+    }
     // ChatUsage permits null or omitted cost. Bound it by the token prices
     // sent to the router, which also disallow a per-request charge.
     let estimated = usage["cost"].is_null();
@@ -401,60 +628,96 @@ fn validate_reply(data: &Value, request: &Value, check: &dyn Fn(&str, &str) -> b
     } else {
         usage["cost"]
             .as_f64()
-            .ok_or_else(|| anyhow!("invalid generation cost"))?
+            .ok_or_else(|| refuse("invalid_cost"))?
     };
-    tracing::info!(input, output, cost, estimated, "OpenRouter usage");
-    ensure!((0.0..=0.72).contains(&cost), "generation budget exceeded");
+    tracing::info!(
+        event = "model.usage",
+        input,
+        output,
+        cost,
+        estimated,
+        "OpenRouter usage"
+    );
+    if !(0.0..=0.72).contains(&cost) {
+        // Bounded in hundredths of a cent; a negative cost is invalid.
+        let used = (cost.max(0.0) * 10_000.0).min(1e12) as u64;
+        return Err(limit("cost_budget", "cost", used, 7_200));
+    }
 
     let choice = &data["choices"][0];
     let message = &choice["message"];
-    ensure!(message["role"] == "assistant", "missing assistant message");
+    ensure(message["role"] == "assistant", "missing_reply")?;
     let calls = &message["tool_calls"];
     if calls.is_null() || calls.as_array().is_some_and(Vec::is_empty) {
-        ensure!(
-            choice["finish_reason"] == "stop",
-            "incomplete model response"
-        );
+        if choice["finish_reason"] != "stop" {
+            return Err(unfinished(choice));
+        }
         let text = message["content"].as_str().unwrap_or_default().trim();
-        ensure!(
-            !text.is_empty() && text.len() <= 8192,
-            "invalid model response"
-        );
+        ensure(!text.is_empty() && text.len() <= 8192, "invalid_text")?;
         // A string never authorizes an operation, even if it contains JSON.
         return Ok(());
     }
     // Check the entire batch before Rig executes any of it. Count prior
     // calls from this run only. Shared history contains plain text.
-    let batch = calls.as_array().context("missing calls")?;
-    let messages = request["messages"].as_array().context("missing messages")?;
-    let offered = request["tools"].as_array().context("no tools")?;
+    let batch = calls.as_array().ok_or_else(|| refuse("malformed_call"))?;
+    let messages = request["messages"]
+        .as_array()
+        .ok_or_else(|| refuse("malformed_call"))?;
+    let offered = request["tools"]
+        .as_array()
+        .ok_or_else(|| refuse("tools_not_offered"))?;
     let previous: Vec<_> = messages
         .iter()
         .filter_map(|m| m["tool_calls"].as_array())
         .flatten()
         .collect();
-    ensure!(
-        choice["finish_reason"] == "tool_calls" && previous.len() + batch.len() <= agent::MAX_CALLS,
-        "tool budget"
-    );
+    if choice["finish_reason"] != "tool_calls" {
+        return Err(unfinished(choice));
+    }
+    let used = previous.len() + batch.len();
+    if used > agent::MAX_CALLS {
+        return Err(limit(
+            "tool_budget",
+            "tool_calls",
+            used as u64,
+            agent::MAX_CALLS as u64,
+        ));
+    }
     let mut ids = std::collections::HashSet::new();
     let mut inputs = std::collections::HashSet::new();
     for call in previous.into_iter().chain(batch) {
-        let id = call["id"].as_str().context("missing call id")?;
-        let name = call["function"]["name"].as_str().context("missing tool")?;
-        let raw = call["function"]["arguments"]
-            .as_str()
-            .context("missing arguments")?;
-        ensure!(
-            !id.is_empty()
-                && id.len() <= 256
-                && ids.insert(id)
-                && call["type"] == "function"
-                && offered.iter().any(|t| t["function"]["name"] == name)
-                && check(name, raw)
-                && inputs.insert((name, serde_json::from_str::<Value>(raw)?)),
-            "unexpected or repeated tool call"
-        );
+        let field = |v: &'_ Value| v.as_str().map(str::to_owned);
+        let (Some(id), Some(name), Some(raw)) = (
+            field(&call["id"]),
+            field(&call["function"]["name"]),
+            field(&call["function"]["arguments"]),
+        ) else {
+            return Err(refuse("malformed_call"));
+        };
+        ensure(
+            !id.is_empty() && id.len() <= 256 && call["type"] == "function",
+            "malformed_call",
+        )?;
+        ensure(ids.insert(id), "repeated_call")?;
+        ensure(
+            offered.iter().any(|t| t["function"]["name"] == *name),
+            "unknown_tool",
+        )?;
+        let named = |reason| Rejection {
+            tool: Some(name.clone()),
+            ..refuse(reason)
+        };
+        let invalid = || Rejection {
+            cause: Some(agent::invalid_cause(&name, &raw)),
+            ..named("invalid_arguments")
+        };
+        if !check(&name, &raw) {
+            return Err(invalid());
+        }
+        let args = serde_json::from_str::<Value>(&raw).map_err(|_| invalid())?;
+        if !inputs.insert((name.clone(), args)) {
+            return Err(named("repeated_call"));
+        }
     }
     Ok(())
 }
