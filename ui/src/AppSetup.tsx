@@ -3,7 +3,7 @@ import { RegistrationDetails } from "./RegistrationDetails";
 import { ApiError } from "./api";
 import { CredentialInput } from "./CredentialForms";
 import { OptionPicker } from "./OptionPicker";
-import { Badge, Monogram, Notice, useDashboard } from "./shared";
+import { Badge, PluginMark, Notice, useDashboard } from "./shared";
 import {
   CATEGORY_LABELS,
   MANIFEST_VERSION,
@@ -105,7 +105,7 @@ export function AppCards({ apps }: { apps: ReturnType<typeof useApps> }) {
     return (
       <section key={entry.id} className="panel pad" aria-label={entry.display_name}>
         <div className="between">
-          <Monogram name={entry.display_name} />
+          <PluginMark name={entry.display_name} icon={entry.icon} />
           <Badge on={on && !problem}>{problem ? "Unavailable" : label}</Badge>
         </div>
         <h2>{entry.display_name}</h2>
@@ -527,7 +527,7 @@ function SetupForm({
         <section className="panel pad stack" aria-labelledby="app-connection">
           <div className="between">
             <div className="row">
-              <Monogram name={entry.display_name} />
+              <PluginMark name={entry.display_name} icon={entry.icon} />
               <div className="tight">
                 <h2 id="app-connection">{entry.display_name}</h2>
                 <small>{entry.summary}</small>

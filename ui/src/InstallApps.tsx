@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { encode, safeLocation, type RegistrationReview } from "./setup";
-import { Notice, useDashboard } from "./shared";
+import { Notice, PluginMark, useDashboard } from "./shared";
 
 type Pending = { id: string; plugin: string; source: string };
 type Evidence = { account?: string; integrity?: string; reference?: string; notes?: string };
@@ -25,6 +25,7 @@ type Inventory = {
   discovery?: {
     plugin: string;
     name: string;
+    icon?: import("./setup").PluginIcon | null;
     version: string;
     state: string;
     runtime: string;
@@ -353,7 +354,8 @@ export function InstallApps() {
                 key={item.digest + index}
               >
                 <strong>
-                  {item.name || item.plugin} · {item.version}
+                  <PluginMark icon={item.icon} size={20} /> {item.name || item.plugin} ·{" "}
+                  {item.version}
                 </strong>
                 <span>
                   {item.source === "embedded" ? "Bundled" : item.source} ·{" "}

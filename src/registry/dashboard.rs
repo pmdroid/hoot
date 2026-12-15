@@ -33,6 +33,7 @@ pub(crate) async fn installed_apps(app: &App) -> Result<Vec<Value>, sqlx::Error>
     'update',(SELECT jsonb_build_object('failed',failures>0,'version',evidence->'version','notes',evidence->'notes','digest',encode(sha256(candidate),'hex'))
       FROM plugin_checks c WHERE c.team_id=i.team_id AND c.plugin_id=i.plugin_id AND c.publisher=v.publisher AND c.generation=$2 AND c.revision=i.revision),
     'name',convert_from(v.payload,'UTF8')::json #>> '{manifest.json,setup,plugins,0,display_name}',
+    'icon',coalesce(convert_from(v.payload,'UTF8')::json #> '{manifest.json,setup,plugins,0,icon}',convert_from(v.payload,'UTF8')::json->'icon.rgba'),
     'source',publisher,'version',release,'digest',digest,'connection',(SELECT revision FROM plugin_settings s WHERE s.team_id=i.team_id AND s.plugin_id=i.plugin_id AND s.connection_id='shared'),
     'oauth',convert_from(v.payload,'UTF8')::jsonb #>> '{manifest.json,access,plugins,0,credential,kind}'='oauth2',
     'writes',convert_from(v.payload,'UTF8')::jsonb #> '{manifest.json,tools,providers,0,tools}' @> '[{\"access\":\"write\"}]'::jsonb,
@@ -62,9 +63,9 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
             UNION ALL SELECT DISTINCT plugin_id,source,'',digest,'pending',payload,evidence FROM plugin_reviews
             WHERE team_id=$1 AND generation=$2 AND expires_at>now()
         ), manifests AS MATERIALIZED (
-            SELECT plugin_id,publisher,release,digest,state,evidence,convert_from(payload,'UTF8')::json->'manifest.json' AS m FROM cards
+            SELECT plugin_id,publisher,release,digest,state,evidence,convert_from(payload,'UTF8')::json->'manifest.json' AS m,convert_from(payload,'UTF8')::json->'icon.rgba' AS pixels FROM cards
         ) SELECT jsonb_build_object('plugin',plugin_id,'source',publisher,'digest',digest,'state',state,
-            'name',m#>>'{setup,plugins,0,display_name}','runtime',m->>'runtime','evidence',evidence,
+            'name',m#>>'{setup,plugins,0,display_name}','icon',coalesce(m#>'{setup,plugins,0,icon}',pixels),'runtime',m->>'runtime','evidence',evidence,
             'version',CASE WHEN release=digest THEN 'build '||left(digest,12) ELSE m->>'version' END,
             'tools',coalesce(json_array_length(m#>'{tools,providers,0,tools}'),0))
             FROM manifests ORDER BY plugin_id,release")

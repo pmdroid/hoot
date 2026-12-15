@@ -95,10 +95,12 @@ export type OptionSource = {
 };
 export type ActionId = "connect" | "test" | "rotate" | "disconnect";
 export type Action = { id: ActionId; label: string; operation?: string; confirm?: string };
+export type PluginIcon = string | { path: string; color: string };
 export type PluginEntry = {
   id: string;
   revision: string;
   display_name: string;
+  icon?: PluginIcon;
   summary: string;
   category: string;
   guide: string[];

@@ -173,6 +173,22 @@ fn loads_reviewed_manifests_and_fails_closed() {
         let r = manifest::revision(&m["plugins"][1]).unwrap();
         m["plugins"][1]["revision"] = json!(r);
     };
+    let icon = json!({"path":"M12 1L23 12L12 23L1 12Z","color":"#8056E5"});
+    assert!(!mutate(&|m| {
+        m["plugins"][1]["icon"] = icon.clone();
+        resign(m);
+    }));
+    for invalid in [
+        Value::Null,
+        json!({"path":"<svg/>","color":"#8056E5"}),
+        json!({"path":"M1 2","color":"url(https://example.org)"}),
+        json!({"path":"M1 2","color":"#abcdef","href":"example"}),
+    ] {
+        assert!(mutate(&|m| {
+            m["plugins"][1]["icon"] = invalid.clone();
+            resign(m);
+        }));
+    }
     let cases: [&dyn Fn(&mut Value); 6] = [
         &|m| m["plugins"][1]["sections"][0]["fields"][0]["kind"] = json!("color"),
         &|m| m["plugins"][1]["sections"][0]["fields"][0]["unknown"] = json!(1),

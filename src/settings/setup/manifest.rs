@@ -235,6 +235,7 @@ struct RawEntry {
     revision: String,
     #[allow(dead_code)]
     display_name: String,
+    icon: Option<Icon>,
     #[allow(dead_code)]
     summary: String,
     #[allow(dead_code)]
@@ -387,8 +388,33 @@ fn field(raw: Value) -> Result<Field> {
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Icon {
+    path: String,
+    color: String,
+}
+impl Icon {
+    fn valid(&self) -> bool {
+        self.path.len() <= 4096
+            && self.path.starts_with(['M', 'm'])
+            && self.path.bytes().any(|b| b.is_ascii_digit())
+            && self
+                .path
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b"MmLlHhVvCcSsQqTtAaZz., +-".contains(&b))
+            && self.color.len() == 7
+            && self.color.starts_with('#')
+            && self.color[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
 fn entry(raw: Value) -> Result<Entry> {
     let parsed: RawEntry = serde_json::from_value(raw.clone())?;
+    ensure!(
+        raw.get("icon").is_none() || parsed.icon.as_ref().is_some_and(Icon::valid),
+        "invalid setup icon"
+    );
     ensure!(id_like(&parsed.id, 48, false), "invalid plugin id");
     ensure!(
         parsed.revision == revision(&raw)?,
@@ -569,6 +595,7 @@ impl Registry {
         planner: crate::plugins::Planner,
         digest: &str,
         revision: i64,
+        pixels: Option<String>,
     ) -> Result<()> {
         let entry = self
             .entries
@@ -580,6 +607,12 @@ impl Registry {
             Sha256::digest(format!("{}:{digest}:{revision}", entry.revision))
         );
         entry.raw["revision"] = Value::String(entry.revision.clone());
+        // Archive validation has already checked the pixel count and digest.
+        if entry.raw.get("icon").is_none()
+            && let Some(pixels) = pixels
+        {
+            entry.raw["icon"] = Value::String(pixels);
+        }
         self.revisions.insert(id.into(), revision);
         self.planners.insert(id.into(), planner);
         Ok(())

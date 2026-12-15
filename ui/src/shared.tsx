@@ -71,7 +71,62 @@ export function Mark({ name, size = 32 }: { name: string; size?: number }) {
     );
   return <img src={"/assets/" + name + ".png"} alt="" width={size} height={size} />;
 }
-/** A neutral tile for plugins from the Apps manifest, drawn from the display name only. */
+function PixelMark({ data, size }: { data: string; size: number }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const ctx = canvas.current?.getContext("2d");
+    if (!ctx) return;
+    const pixels = Uint8ClampedArray.from(atob(data), (c) => c.charCodeAt(0));
+    ctx.putImageData(new ImageData(pixels, 64, 64), 0, 0);
+  }, [data]);
+  return (
+    <canvas
+      aria-hidden="true"
+      width={64}
+      height={64}
+      ref={canvas}
+      style={{ width: size, height: size, verticalAlign: "middle" }}
+    />
+  );
+}
+/** Render a single path. Never mount plugin markup or load a third-party URL. */
+export function PluginMark({
+  icon,
+  name,
+  size = 32,
+}: {
+  icon?: import("./setup").PluginIcon | null;
+  name?: string;
+  size?: number;
+}) {
+  if (typeof icon === "string" && icon.length === 21848 && /^[A-Za-z0-9+/]+==$/.test(icon)) {
+    return <PixelMark data={icon} size={size} />;
+  }
+  if (
+    !icon ||
+    typeof icon === "string" ||
+    typeof icon.path !== "string" ||
+    icon.path.length > 4096 ||
+    !/^[Mm][0-9MmLlHhVvCcSsQqTtAaZz., +-]+$/.test(icon.path) ||
+    !/[0-9]/.test(icon.path) ||
+    typeof icon.color !== "string" ||
+    !/^#[0-9a-fA-F]{6}$/.test(icon.color)
+  ) {
+    return name ? <Monogram name={name} size={size} /> : null;
+  }
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      style={{ verticalAlign: "middle" }}
+    >
+      <path d={icon.path} fill={icon.color} />
+    </svg>
+  );
+}
+
 export function Monogram({ name, size = 32 }: { name: string; size?: number }) {
   const letter = [...name.trim()][0]?.toUpperCase() ?? "?";
   return (

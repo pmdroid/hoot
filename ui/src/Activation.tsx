@@ -1,5 +1,15 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { names, Badge, Guide, Mark, Notice, Preview, sourceName, useDashboard } from "./shared";
+import {
+  names,
+  Badge,
+  Guide,
+  Mark,
+  PluginMark,
+  Notice,
+  Preview,
+  sourceName,
+  useDashboard,
+} from "./shared";
 import type { Channel, ChannelPlugin, Provider, Settings } from "./types";
 
 type Access = "disabled" | "read" | "write";
@@ -363,12 +373,12 @@ function ChannelEditor({ channel }: { channel: string }) {
                       className="link"
                       onClick={() => navigate(`app:${item.plugin}`)}
                     >
-                      Set up {name}
+                      <PluginMark icon={item.icon} size={20} /> Set up {name}
                     </button>
                   ) : (
                     <>
                       <label>
-                        {name}
+                        <PluginMark icon={item.icon} size={20} /> {name}
                         <select
                           aria-label={name + " access"}
                           value={access}

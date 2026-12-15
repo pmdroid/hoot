@@ -189,6 +189,8 @@ export interface Actions<Operation extends string = string> {
 export interface SetupOptions<Operation extends string> {
   plugin: Planner<Operation>;
   displayName: string;
+  /** Single filled SVG path on a 24 by 24 canvas. No markup or image URL. */
+  icon?: { path: string; color: string };
   summary: string;
   category?: Category;
   /** Ordered plain-text steps. No links or markup. */
@@ -640,6 +642,7 @@ export function defineSetup<const Operation extends string>(
     [
       "plugin",
       "displayName",
+      "icon",
       "summary",
       "category",
       "guide",
@@ -657,6 +660,19 @@ export function defineSetup<const Operation extends string>(
   const operations = new Set<string>(plugin.operations);
 
   const displayName = prose(o.displayName, SETUP_LIMITS.displayName, "display name");
+  let icon: SetupOptions<Operation>["icon"];
+  if (o.icon !== undefined) {
+    const { path, color } = only(o.icon, ["path", "color"], "icon");
+    if (
+      typeof path !== "string" ||
+      path.length > 4096 ||
+      !/^[Mm][0-9MmLlHhVvCcSsQqTtAaZz., +-]+$/.test(path) ||
+      !/[0-9]/.test(path)
+    )
+      fail("icon path");
+    if (typeof color !== "string" || !/^#[0-9a-fA-F]{6}$/.test(color)) fail("icon color");
+    icon = { path, color };
+  }
   const summary = prose(o.summary, SETUP_LIMITS.summary, "summary");
   const category = o.category ?? "other";
   if (!(CATEGORIES as readonly string[]).includes(category)) fail(`category ${category}`);
@@ -795,6 +811,7 @@ export function defineSetup<const Operation extends string>(
   const entry = canonical({
     id,
     display_name: displayName,
+    ...(icon && { icon }),
     summary,
     category,
     guide,

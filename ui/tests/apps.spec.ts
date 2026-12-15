@@ -14,6 +14,7 @@ const fixtures = resolve(process.cwd(), "../packages/sdk/fixtures/setup");
 const manifest: SetupManifest = JSON.parse(readFileSync(fixtures + "/manifest.json", "utf8"));
 const entry = (id: string) => structuredClone(manifest.plugins.find((p) => p.id === id)!);
 const sample = entry("sample_agent");
+sample.icon = { path: "M12 1L23 12L12 23L1 12Z", color: "#8056E5" };
 const github = entry("github");
 const REV = sample.revision;
 const contract = JSON.parse(
@@ -197,6 +198,24 @@ const picker = (page: Page, label: string) =>
 const shot = (page: Page, name: string) =>
   page.screenshot({ path: "test-results/screenshots/" + name + ".png", fullPage: true });
 
+test("installed pixel icons render without a network request", async ({ page, api }) => {
+  const app = api.apps.plugins.find((p) => p.setup.id === "beacon_ops")!;
+  app.setup = {
+    ...app.setup,
+    icon: Buffer.from(new Uint8Array(64 * 64 * 4).fill(255)).toString("base64"),
+  };
+  await page.goto("/");
+  await button(page, "Apps").click();
+  const canvas = card(page, "Beacon Ops").locator("canvas");
+  await expect
+    .poll(() =>
+      canvas.evaluate(
+        (node: HTMLCanvasElement) => node.getContext("2d")!.getImageData(0, 0, 1, 1).data[3],
+      ),
+    )
+    .toBe(255);
+});
+
 test("a fixture-only plugin sets up dynamic options and saves without a frontend registration", async ({
   page,
   api,
@@ -206,8 +225,14 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
   // Cards for every active manifest entry, including an id the dashboard never saw.
   for (const name of ["Sample Agent", "Beacon Ops"]) await expect(card(page, name)).toHaveCount(1);
   await expect(card(page, "Beacon Ops")).toContainText("Observability");
+  await expect(card(page, "Beacon Ops").locator(".monogram")).toHaveText("B");
+  await expect(card(page, "Sample Agent").locator('path[fill="#8056E5"]')).toHaveAttribute(
+    "d",
+    "M12 1L23 12L12 23L1 12Z",
+  );
   await card(page, "Sample Agent").getByRole("button", { name: "Connect" }).click();
   await expect(page).toHaveURL(/\/\?app=sample_agent$/);
+  await expect(page.locator('path[fill="#8056E5"]')).toBeVisible();
   for (const step of sample.guide) await expect(page.getByText(step)).toBeVisible();
   await expect(picker(page, "Organization")).toBeDisabled();
   await expect(picker(page, "Organization")).toContainText("Test the connection to load options");

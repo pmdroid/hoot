@@ -47,6 +47,7 @@ pub(super) fn check(v: &Version, data: &Value) -> Result<Option<Arc<broker::Regi
 async fn build(db: &mut PgConnection, team: &str, key: Key) -> Result<Snapshot> {
     let mut providers = Vec::new();
     let mut entries = Vec::new();
+    let mut icons = BTreeMap::new();
     let mut installed = BTreeMap::new();
     let mut auth = BTreeMap::new();
     let mut skills = BTreeMap::new();
@@ -79,6 +80,9 @@ async fn build(db: &mut PgConnection, team: &str, key: Key) -> Result<Snapshot> 
                     ensure!(name == id, "credential must use plugin identity");
                 }
             }
+            if let Some(icon) = data["icon.rgba"].as_str() {
+                icons.insert(id.clone(), icon.to_owned());
+            }
             entries.push(entry.clone());
         }
         ensure!(m["skills"]["plugin"] == *id, "missing plugin skills");
@@ -101,7 +105,13 @@ async fn build(db: &mut PgConnection, team: &str, key: Key) -> Result<Snapshot> 
         include!(concat!(env!("OUT_DIR"), "/planners.rs")),
     )?;
     for (id, p) in &installed {
-        setup.install(id, p.planner.clone(), &p.digest, p.revision)?;
+        setup.install(
+            id,
+            p.planner.clone(),
+            &p.digest,
+            p.revision,
+            icons.remove(id),
+        )?;
     }
     let text = json!({"version":2,"providers":providers}).to_string();
     let guides = json!({"version":1,"tools_sha256":hash(text.as_bytes()),"plugins":skills.values().collect::<Vec<_>>()});
