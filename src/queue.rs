@@ -335,8 +335,8 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
 /// A late answer to an earlier question is still invisible at an earlier
 /// cutoff. Pending questions, unconfirmed posts and expired turns are omitted.
 pub async fn history(app: &App, job: &Job) -> Result<Vec<Turn>> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT prior.actor, prior.text, prior.answer
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT prior.actor, prior.text, prior.answer, prior.ts, prior.reply_ts
          FROM queue_runs current_run
          JOIN channel_workspace w USING (team_id, generation, channel, scope_revision)
          JOIN queue_runs prior USING (team_id, generation, channel, scope_revision, root)
@@ -354,7 +354,9 @@ pub async fn history(app: &App, job: &Job) -> Result<Vec<Turn>> {
     Ok(rows
         .into_iter()
         .rev()
-        .map(|(actor, question, answer)| Turn {
+        .map(|(actor, question, answer, ts, reply_ts)| Turn {
+            ts,
+            reply_ts,
             actor,
             question,
             answer,
@@ -674,6 +676,30 @@ pub async fn cleanup(app: &App) -> Result<()> {
     crate::notes::cleanup(&app.db)
         .await
         .map_err(|_| anyhow::anyhow!("note cleanup failed"))
+}
+
+pub(crate) async fn check_thread(app: &App, job: &Job) -> Result<()> {
+    sqlx::query(
+        "SELECT 1 FROM queue_runs r
+        JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
+        JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
+        WHERE r.id=$1 AND r.token=$2 AND r.team_id=$3 AND r.generation=$4
+          AND r.channel=$5 AND r.root=$6 AND r.ts=$7 AND r.actor=$8
+          AND r.stage='read' AND r.admitted AND w.active
+          AND (r.mention OR (NOT t.muted AND w.reply_mode IN ('threads','all','smart')))
+          AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
+    )
+    .bind(job.id)
+    .bind(job.token)
+    .bind(&job.team_id)
+    .bind(job.generation)
+    .bind(&job.channel)
+    .bind(&job.root)
+    .bind(&job.ts)
+    .bind(&job.actor)
+    .fetch_one(&app.db)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

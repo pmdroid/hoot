@@ -10,6 +10,8 @@ use uuid::Uuid;
 use crate::{Channel, Config, Delivery, FileError, Job, Member, Slack, Source, VisualPost};
 
 mod markdown;
+mod thread;
+pub use thread::Thread;
 mod socket;
 #[cfg(test)]
 pub(crate) use socket::commit;
@@ -486,6 +488,9 @@ impl Client {
 
 #[async_trait::async_trait]
 impl Slack for Client {
+    async fn thread(&self, job: &Job) -> Option<Thread> {
+        self.read_thread(job).await
+    }
     async fn invite(&self, channel: &str, url: &str) -> Result<()> {
         let body = json!({"channel":channel,"text":format!("Thanks for inviting Hoot! A Hoot admin can <{url}|set up this channel>. I’ll wait for approval before answering questions."),"unfurl_links":false,"unfurl_media":false});
         let req = self
