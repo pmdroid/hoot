@@ -7,7 +7,7 @@ import { marked } from "marked";
 const output = resolve(process.argv[2] ?? "dist");
 await mkdir(output, { recursive: true });
 const licenses = await Promise.all(
-  ["react", "react-dom", "scheduler"].map(
+  ["react", "react-dom", "scheduler", "marked"].map(
     async (name) => name + "\n" + (await readFile("node_modules/" + name + "/LICENSE", "utf8")),
   ),
 );

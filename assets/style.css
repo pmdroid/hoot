@@ -375,3 +375,30 @@ input[type=file] { padding: 8px }
 .menu-note small { color: var(--warn) }
 .menu .options { margin: 0; padding: 0; list-style: none }
 @media (prefers-reduced-motion: reduce) { .toggle input[type=checkbox], .toggle input[type=checkbox]::after { transition: none } }
+
+.memory { overflow-wrap: anywhere }
+.memory-filters { display: grid; grid-template-columns: 2fr 1fr 1fr auto; gap: 12px; align-items: end }
+.memory-filters select {
+  font: inherit; font-weight: 400; color: var(--ink); background: var(--paper);
+  min-width: 0; width: 100%; padding: 10px; height: 43px;
+  border: 1px solid #d9d0e8; border-radius: 8px;
+}
+.memory-filters button { min-height: 43px }
+.memory-summary { flex-wrap: wrap; gap: 4px }
+.memory .step:last-child { padding-bottom: 0 }
+.memory-body { line-height: 1.65 }
+.memory-body > * + * { margin-top: 12px }
+.memory-body p { color: var(--ink) }
+.memory-body pre { white-space: pre-wrap; background: var(--base); padding: 12px }
+@media (max-width: 700px) {
+  .memory-filters { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .memory-filters label:first-child { grid-column: 1 / -1 }
+  .memory .step { display: grid; gap: 5px }
+  .memory .step > span:last-child { display: none }
+  header nav { flex-wrap: wrap; height: auto; row-gap: 0 }
+  header nav button { min-height: 44px }
+}
+@media (max-width: 700px) {
+  .member-memory { padding-bottom: 10px; justify-content: space-between }
+  .member-memory .account { margin-left: 0; max-width: 100%; width: 100%; justify-content: space-between }
+}
