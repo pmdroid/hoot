@@ -232,6 +232,17 @@ export const projections = defineRestPlugin("github", {
       ...detail.project(row),
       merge_commit_sha: text(row.merge_commit_sha),
       merged_at: text(row.merged_at),
+      requested_reviewers: (Array.isArray(row?.requested_reviewers) ? row.requested_reviewers : [])
+        .slice(0, 10)
+        .map((user: any) => text(user?.login, 100))
+        .filter((login: string | null): login is string => login !== null),
+      requested_teams: (Array.isArray(row?.requested_teams) ? row.requested_teams : [])
+        .slice(0, 10)
+        .map((team: any) => text(team?.slug, 100))
+        .filter((slug: string | null): slug is string => slug !== null),
+      head_ref: text(row?.head?.ref),
+      mergeable: flag(row?.mergeable),
+      mergeable_state: text(row?.mergeable_state),
     }),
   },
   commit: {
@@ -478,29 +489,6 @@ export const projections = defineRestPlugin("github", {
       const totalRaw = int(data?.total_count);
       const total = totalRaw !== null && totalRaw >= 0 ? totalRaw : null;
       const incomplete = data?.incomplete_results === true;
-      const issues = [];
-      for (const row of raw) {
-        if (row?.pull_request != null) continue;
-        const labels: string[] = [];
-        if (Array.isArray(row?.labels))
-          for (const label of row.labels) {
-            const name = text(label?.name, 50);
-            if (name !== null && labels.length < 5) labels.push(name);
-          }
-        const body = redact(typeof row?.body === "string" ? row.body : "");
-        issues.push({
-          number: int(row?.number),
-          title: clip(row?.title, 200),
-          state: text(row?.state),
-          author: text(row?.user?.login),
-          created: text(row?.created_at),
-          updated: text(row?.updated_at),
-          closed: text(row?.closed_at),
-          comments: int(row?.comments),
-          labels,
-          excerpt: clip(body.text, ISSUE_EXCERPT),
-        });
-      }
       const more =
         total === null
           ? raw.length >= SEARCH_ISSUES
@@ -518,14 +506,58 @@ export const projections = defineRestPlugin("github", {
       const time_field = text(args.time_field, 20);
       const start = text(args.start, 32);
       const end = text(args.end, 32);
-      const scopeParts = [`issue search in ${clip(args.owner, 60)}/${clip(args.repo, 60)}`];
+      const is_pr = args.kind === "pr";
+      const rowsOut = [];
+      for (const row of raw) {
+        if (is_pr ? row?.pull_request == null : row?.pull_request != null) continue;
+        const labels: string[] = [];
+        if (Array.isArray(row?.labels))
+          for (const label of row.labels) {
+            const name = text(label?.name, 50);
+            if (name !== null && labels.length < 5) labels.push(name);
+          }
+        if (is_pr) {
+          rowsOut.push({
+            number: int(row?.number),
+            title: clip(row?.title, 200),
+            state: text(row?.state),
+            draft: flag(row?.draft),
+            author: text(row?.user?.login),
+            created: text(row?.created_at),
+            updated: text(row?.updated_at),
+            closed: text(row?.closed_at),
+            merged_at: text(row?.pull_request?.merged_at ?? row?.merged_at),
+            labels,
+          });
+        } else {
+          const body = redact(typeof row?.body === "string" ? row.body : "");
+          rowsOut.push({
+            number: int(row?.number),
+            title: clip(row?.title, 200),
+            state: text(row?.state),
+            author: text(row?.user?.login),
+            created: text(row?.created_at),
+            updated: text(row?.updated_at),
+            closed: text(row?.closed_at),
+            comments: int(row?.comments),
+            labels,
+            excerpt: clip(body.text, ISSUE_EXCERPT),
+          });
+        }
+      }
+      const scopeParts = [
+        `${is_pr ? "pull request" : "issue"} search in ${clip(args.owner, 60)}/${clip(args.repo, 60)}`,
+      ];
       if (typeof args.text === "string") scopeParts.push(`for "${clip(args.text, 60)}"`);
       if (time_field !== null && start !== null && end !== null)
         scopeParts.push(`${time_field} ${start}..${end}`);
       if (page > 1) scopeParts.push(`page ${page}`);
-      return {
+      const common = {
         page,
-        time_field: time_field === "created" || time_field === "updated" ? time_field : null,
+        time_field:
+          time_field === "created" || time_field === "updated" || time_field === "merged"
+            ? time_field
+            : null,
         start,
         end,
         ...coverage({
@@ -535,7 +567,86 @@ export const projections = defineRestPlugin("github", {
           total,
           reason,
         }),
-        issues: issues.slice(0, SEARCH_ISSUES),
+      };
+      return is_pr
+        ? { ...common, pull_requests: rowsOut.slice(0, SEARCH_ISSUES) }
+        : { ...common, issues: rowsOut.slice(0, SEARCH_ISSUES) };
+    },
+  },
+  reviews: {
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 20) throw new Error("Invalid page");
+      const raw = rows(data, "reviews");
+      const rowsOut = raw.slice(0, 30).map((row) => {
+        const body = redact(typeof row?.body === "string" ? row.body : "");
+        return {
+          id: decimalId(row?.id),
+          author: text(row?.user?.login),
+          state: text(row?.state, 40),
+          submitted: text(row?.submitted_at),
+          commit: text(row?.commit_id, 40),
+          excerpt: clip(body.text, ISSUE_EXCERPT),
+        };
+      });
+      const reason: CoverageReason | null =
+        raw.length > 30 ? "row_cap" : raw.length === 30 ? "more_pages" : null;
+      const scope = clip(
+        `reviews on ${clip(args.owner, 60)}/${clip(args.repo, 60)} #${args.number}${page > 1 ? `, page ${page}` : ""}`,
+        300,
+      );
+      return {
+        number: args.number,
+        page,
+        ...coverage({ scope, pages: 1, seen: raw.length, total: null, reason }),
+        reviews: rowsOut,
+      };
+    },
+  },
+  review_comments: {
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 5) throw new Error("Invalid page");
+      const raw = rows(data, "comments");
+      const groups = new Map<string, any[]>();
+      for (const row of raw) {
+        const id = decimalId(row?.id);
+        const key = row?.in_reply_to_id != null ? decimalId(row.in_reply_to_id) : id;
+        const list = groups.get(key) ?? [];
+        list.push(row);
+        groups.set(key, list);
+      }
+      const threads = [];
+      for (const [thread_id, list] of groups) {
+        const first = list[0];
+        const last = list[list.length - 1];
+        const body = redact(typeof first?.body === "string" ? first.body : "");
+        threads.push({
+          thread_id,
+          path: text(first?.path, 400),
+          line: int(first?.line),
+          commit: text(first?.commit_id, 40),
+          outdated: first?.line == null,
+          author: text(first?.user?.login),
+          created: text(first?.created_at),
+          replies: Math.max(0, list.length - 1),
+          last_author: text(last?.user?.login),
+          last_updated: text(last?.updated_at ?? last?.created_at),
+          excerpt: clip(body.text, ISSUE_EXCERPT),
+          resolved: "unknown",
+        });
+      }
+      const reason: CoverageReason | null =
+        raw.length >= 100 ? "more_pages" : threads.length > 20 ? "row_cap" : null;
+      const scope = clip(
+        `review threads on ${clip(args.owner, 60)}/${clip(args.repo, 60)} #${args.number}${page > 1 ? `, page ${page}` : ""}`,
+        300,
+      );
+      return {
+        number: args.number,
+        page,
+        ...coverage({ scope, pages: 1, seen: raw.length, total: null, reason }),
+        threads: threads.slice(0, 20),
       };
     },
   },

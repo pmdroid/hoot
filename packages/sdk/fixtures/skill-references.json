@@ -84,6 +84,18 @@
       ]
     },
     {
+      "name": "review_pull_requests",
+      "instructions": "./skills/review-pull-requests.md",
+      "tools": [
+        "github_search_pull_requests",
+        "github_list_pull_request_reviews",
+        "github_list_review_threads",
+        "github_get_pull_request",
+        "github_list_issue_comments",
+        "github_list_checks"
+      ]
+    },
+    {
       "name": "change_history",
       "instructions": "./skills/change-history.md",
       "tools": [

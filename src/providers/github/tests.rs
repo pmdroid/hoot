@@ -134,7 +134,9 @@ async fn github_tools_read_only_installed_repositories() -> Result<()> {
         pull.data,
         json!({"summary":{"number":42,"title":"Fix","state":"open","author":null,"updated":null},
             "merge_commit_sha":null,"merged_at":null,
-            "body":"body","draft":null,"merged":null,"head_sha":"abcdef","base":null,"changed_files":null})
+            "body":"body","draft":null,"merged":null,"head_sha":"abcdef","head_ref":null,
+            "base":null,"changed_files":null,"requested_reviewers":[],"requested_teams":[],
+            "mergeable":null,"mergeable_state":null})
     );
     let run_id = json!({"repo":"hoot","run_id":"49616421435"});
     let run = query(&client, key, "run", run_id).await?;

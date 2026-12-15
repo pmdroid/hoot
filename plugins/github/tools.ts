@@ -134,6 +134,40 @@ const milestoneRow = z.strictObject({
   open_issues: int,
   closed_issues: int,
 });
+const searchPull = z.strictObject({
+  number: int,
+  title: z.string().max(200),
+  state: string,
+  draft: bool,
+  author: string,
+  created: string,
+  updated: string,
+  closed: string,
+  merged_at: string,
+  labels: z.array(z.string().max(50)).max(5),
+});
+const pullReview = z.strictObject({
+  id: z.string().min(1).max(20),
+  author: string,
+  state: string,
+  submitted: string,
+  commit: string,
+  excerpt: z.string().max(300),
+});
+const reviewThread = z.strictObject({
+  thread_id: z.string().min(1).max(20),
+  path: string,
+  line: int,
+  commit: string,
+  outdated: z.boolean(),
+  author: string,
+  created: string,
+  replies: z.number().int().min(0),
+  last_author: string,
+  last_updated: string,
+  excerpt: z.string().max(300),
+  resolved: z.enum(["unknown"]),
+});
 const file = z.strictObject({ path: string, status: string, changes: int });
 const changes = { files: z.array(file).max(30), more_files: z.boolean() };
 const count = z.number().int().min(0);
@@ -210,7 +244,15 @@ const output = {
   }),
   pulls: listing,
   issues: listing,
-  pull: detail.extend({ merge_commit_sha: string, merged_at: string }),
+  pull: detail.extend({
+    merge_commit_sha: string,
+    merged_at: string,
+    requested_reviewers: z.array(z.string().max(100)).max(10),
+    requested_teams: z.array(z.string().max(100)).max(10),
+    head_ref: string,
+    mergeable: bool,
+    mergeable_state: string,
+  }),
   issue: detail,
   files: z.strictObject({
     files: z.array(file).max(20),
@@ -315,6 +357,26 @@ const output = {
     end: string,
     ...coverageFields(z),
     issues: z.array(searchIssue).max(20),
+  }),
+  search_pull_requests: z.strictObject({
+    page: z.number().int().min(1).max(50),
+    time_field: z.enum(["created", "updated", "merged"]).nullable(),
+    start: string,
+    end: string,
+    ...coverageFields(z),
+    pull_requests: z.array(searchPull).max(20),
+  }),
+  reviews: z.strictObject({
+    number: int,
+    page: z.number().int().min(1).max(20),
+    ...coverageFields(z),
+    reviews: z.array(pullReview).max(30),
+  }),
+  review_threads: z.strictObject({
+    number: int,
+    page: z.number().int().min(1).max(5),
+    ...coverageFields(z),
+    threads: z.array(reviewThread).max(20),
   }),
   comments: z.strictObject({
     number: int,
@@ -559,6 +621,117 @@ const tools = defineTools({
           .describe("Page of 100 statuses, 1 to 5. Defaults to 1."),
       }),
       example: { repo: "api", sha: "2a7ab781b9522664a6bb128f790195b14409b44b" },
+    }),
+    tool({
+      name: "search_pull_requests",
+      operation: "search_issues",
+      output: output.search_pull_requests,
+      access: "read",
+      capabilities: read,
+      description:
+        "Search pull requests in one repository by quoted phrase and optional base, head, state (open, closed, merged or all), author, review_requested, reviewed_by, labels or created/updated/merged window up to 31 days. Drops rows without pull_request. Returns up to 20 PRs with labels and coverage.",
+      input: z.strictObject({
+        repo,
+        kind: z.enum(["pr"]).describe("Fixed to pr; use github_search_issues for issue searches."),
+        text: z
+          .string()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe(
+            "Optional search phrase, 1–200 characters. Quotes and backslashes are removed; always one quoted phrase, never a qualifier.",
+          ),
+        base: gitRef
+          .optional()
+          .describe("Optional base branch ref, up to 200 characters, same ref rules as repo."),
+        head: gitRef
+          .optional()
+          .describe("Optional head branch ref, up to 200 characters, same ref rules as repo."),
+        state: z
+          .enum(["open", "closed", "merged", "all"])
+          .optional()
+          .describe("open, closed, merged or all; merged uses is:merged."),
+        author: login.optional().describe("Optional pull request author GitHub login."),
+        review_requested: login.optional().describe("Optional login with a requested review."),
+        reviewed_by: login.optional().describe("Optional login who reviewed the PR."),
+        labels: z
+          .string()
+          .min(1)
+          .max(255)
+          .optional()
+          .describe(
+            "Optional comma-separated label names, up to five names of 1–50 characters each, quoted.",
+          ),
+        time_field: z
+          .enum(["created", "updated", "merged"])
+          .optional()
+          .describe("Optional time qualifier; requires start and end within 31 days."),
+        start: timestamp
+          .optional()
+          .describe("Optional absolute UTC window start with timezone; needs time_field and end."),
+        end: timestamp
+          .optional()
+          .describe("Optional absolute UTC window end with timezone; needs time_field and start."),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe("Page of 20 pull requests, 1 to 50. Defaults to 1."),
+      }),
+      example: {
+        repo: "api",
+        kind: "pr",
+        base: "main",
+        state: "open",
+        review_requested: "octo",
+        time_field: "updated",
+        start: "2026-12-01T00:00:00Z",
+        end: "2026-12-15T00:00:00Z",
+      },
+    }),
+    tool({
+      name: "list_pull_request_reviews",
+      operation: "reviews",
+      output: output.reviews,
+      access: "read",
+      capabilities: read,
+      description:
+        "List up to 30 reviews per page for one pull request number: id, author, GitHub review state (APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED, PENDING), submitted time, commit SHA and redacted excerpt. Page 1–20; a full page flags more_pages.",
+      input: z.strictObject({
+        repo,
+        number: number("Pull request"),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(20)
+          .optional()
+          .describe("Page of 30 reviews, 1 to 20. Defaults to 1."),
+      }),
+      example: { repo: "api", number: 42, page: 1 },
+    }),
+    tool({
+      name: "list_review_threads",
+      operation: "review_comments",
+      output: output.review_threads,
+      access: "read",
+      capabilities: read,
+      description:
+        "List up to 20 review-comment threads per page for a pull request, grouped by in_reply_to_id: thread_id, path, line, commit, outdated, author, created, replies, last_author, last_updated, redacted excerpt and resolved (always unknown in REST). Page 1–5; 100 comments flags more_pages.",
+      input: z.strictObject({
+        repo,
+        number: number("Pull request"),
+        page: z
+          .number()
+          .int()
+          .min(1)
+          .max(5)
+          .optional()
+          .describe("Page of 100 review comments, 1 to 5. Defaults to 1."),
+      }),
+      example: { repo: "api", number: 42, page: 2 },
     }),
     tool({
       name: "list_pull_requests",
@@ -942,6 +1115,20 @@ export default definePlugin({
         "github_list_labels",
         "github_list_milestones",
         "github_get_issue",
+      ],
+    }),
+    defineSkill({
+      name: "review_pull_requests",
+      description:
+        "Search pull requests and inspect reviews, review threads, conversation comments and checks.",
+      instructions: "./skills/review-pull-requests.md",
+      tools: [
+        "github_search_pull_requests",
+        "github_list_pull_request_reviews",
+        "github_list_review_threads",
+        "github_get_pull_request",
+        "github_list_issue_comments",
+        "github_list_checks",
       ],
     }),
     defineSkill({

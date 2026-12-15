@@ -33,19 +33,22 @@ test("the public GitHub tools keep their names and bind to the execution handler
     ["github_list_labels", "labels"],
     ["github_list_milestones", "milestones"],
     ["github_list_pull_request_files", "files"],
+    ["github_list_pull_request_reviews", "reviews"],
     ["github_list_pull_requests", "pulls"],
     ["github_list_repositories", "repositories"],
+    ["github_list_review_threads", "review_comments"],
     ["github_list_workflow_jobs", "jobs"],
     ["github_list_workflow_runs", "runs"],
     ["github_list_workflows", "workflows"],
     ["github_read_file", "contents"],
     ["github_search_code", "search"],
     ["github_search_issues", "search_issues"],
+    ["github_search_pull_requests", "search_issues"],
   ]);
   // Every tool handler has exactly one tool, and every tool is read-only.
   // setup_* handlers serve the Apps setup screen (setup.ts), not the model.
   const handlers = plugin.operations!.filter((op) => !op.startsWith("setup_"));
-  expect(m.tools.map((t: any) => t.operation).sort()).toEqual(handlers.sort());
+  expect([...new Set(m.tools.map((t: any) => t.operation))].sort()).toEqual(handlers.sort());
   for (const t of m.tools) {
     expect(t.access).toBe("read");
     expect(t.capabilities).toEqual(["github"]);
@@ -186,6 +189,24 @@ test("investigate_issue is declared with issue search, comments, labels and mile
   const guide = readFileSync(join(import.meta.dir, "skills/investigate-issue.md"), "utf8");
   expect(guide).toContain("reported by a commenter");
   expect(guide).toContain("never means “no prior report”");
+});
+
+test("review_pull_requests is declared with PR search, review and thread tools", () => {
+  const skill = github.skills.find((s) => s.name === "review_pull_requests")!;
+  expect(skill.instructions).toBe("./skills/review-pull-requests.md");
+  expect(skill.tools).toEqual([
+    "github_search_pull_requests",
+    "github_list_pull_request_reviews",
+    "github_list_review_threads",
+    "github_get_pull_request",
+    "github_list_issue_comments",
+    "github_list_checks",
+  ]);
+  for (const name of skill.tools) expect(byName().has(name), name).toBe(true);
+  const guide = readFileSync(join(import.meta.dir, "skills/review-pull-requests.md"), "utf8");
+  expect(guide).toContain("approved an earlier commit");
+  expect(guide).toContain("resolution unknown");
+  expect(guide).toContain("Green checks do not prove approval");
 });
 
 test("provider instructions cover discovery, refs, paging, excerpts and PRs versus issues and checks", () => {

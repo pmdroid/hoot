@@ -149,15 +149,28 @@ export function read({ operation: op, args, results, connection }: Invocation): 
   let commentsPage = 1,
     labelsPage = 1,
     milestonesState = "open",
+    reviewsPage = 1,
+    threadsPage = 1,
     searchPage = 1,
-    searchTimeField: "created" | "updated" | null = null,
+    searchTimeField: "created" | "updated" | "merged" | null = null,
     searchStart: string | null = null,
     searchEnd: string | null = null,
-    searchLabels: string[] | undefined;
+    searchLabels: string[] | undefined,
+    searchKind: "issue" | "pr" = "issue";
   if (op === "comments") {
     requireValue(Number.isInteger(number) && number >= 1 && number <= 4294967295);
     commentsPage = args.page ?? 1;
     requireValue(Number.isInteger(commentsPage) && commentsPage >= 1 && commentsPage <= 20);
+  }
+  if (op === "reviews") {
+    requireValue(Number.isInteger(number) && number >= 1 && number <= 4294967295);
+    reviewsPage = args.page ?? 1;
+    requireValue(Number.isInteger(reviewsPage) && reviewsPage >= 1 && reviewsPage <= 20);
+  }
+  if (op === "review_comments") {
+    requireValue(Number.isInteger(number) && number >= 1 && number <= 4294967295);
+    threadsPage = args.page ?? 1;
+    requireValue(Number.isInteger(threadsPage) && threadsPage >= 1 && threadsPage <= 5);
   }
   if (op === "labels") {
     labelsPage = args.page ?? 1;
@@ -168,15 +181,29 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     requireValue(["open", "closed", "all"].includes(milestonesState));
   }
   if (op === "search_issues") {
+    searchKind = args.kind === "pr" ? "pr" : "issue";
+    if (args.kind !== undefined) requireValue(args.kind === "pr");
     if (args.text !== undefined)
       requireValue(
         typeof args.text === "string" && args.text.length >= 1 && args.text.length <= 200,
       );
     if (args.in !== undefined) requireValue(["title", "body", "comments"].includes(args.in));
-    if (args.state !== undefined) requireValue(["open", "closed", "all"].includes(args.state));
-    for (const name of ["author", "assignee"])
+    if (args.state !== undefined)
+      requireValue(
+        searchKind === "pr"
+          ? ["open", "closed", "merged", "all"].includes(args.state)
+          : ["open", "closed", "all"].includes(args.state),
+      );
+    for (const name of ["author", "assignee", "review_requested", "reviewed_by"])
       if (args[name] !== undefined)
         requireValue(typeof args[name] === "string" && login.test(args[name]));
+    for (const name of ["base", "head"])
+      if (args[name] !== undefined)
+        requireValue(
+          typeof args[name] === "string" &&
+            args[name].length <= 200 &&
+            args[name].split("/").every(segment),
+        );
     if (typeof args.labels === "string")
       searchLabels = args.labels.split(",").map((label: string) => label.trim());
     else if (Array.isArray(args.labels)) searchLabels = args.labels;
@@ -196,7 +223,11 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           args.milestone.length <= 100,
       );
     if (args.time_field !== undefined)
-      requireValue(args.time_field === "created" || args.time_field === "updated");
+      requireValue(
+        searchKind === "pr"
+          ? ["created", "updated", "merged"].includes(args.time_field)
+          : args.time_field === "created" || args.time_field === "updated",
+      );
     const hasTime =
       args.time_field !== undefined || args.start !== undefined || args.end !== undefined;
     if (hasTime) {
@@ -409,12 +440,16 @@ export function read({ operation: op, args, results, connection }: Invocation): 
             op,
             {},
             {
-              q: searchQuery("issue", owner, repo, {
+              q: searchQuery(searchKind, owner, repo, {
                 text: args.text,
                 in: args.in,
                 state: args.state,
                 author: args.author,
                 assignee: args.assignee,
+                base: args.base,
+                head: args.head,
+                review_requested: args.review_requested,
+                reviewed_by: args.reviewed_by,
                 labels: searchLabels,
                 milestone: args.milestone,
                 time_field: searchTimeField ?? undefined,
@@ -431,6 +466,10 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           return call(op, base, { per_page: 100, page: labelsPage });
         case "milestones":
           return call(op, base, { state: milestonesState, per_page: 30 });
+        case "reviews":
+          return call(op, { ...base, number }, { per_page: 30, page: reviewsPage });
+        case "review_comments":
+          return call(op, { ...base, number }, { per_page: 100, page: threadsPage });
         case "pulls":
         case "issues":
           return call(op, base, { state: args.state ?? "open", sort: "updated", per_page: 20 });
@@ -463,7 +502,16 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     }
     if (op === "contents") data = excerpt(data, args);
     if (
-      ["commit_pulls", "statuses", "annotations", "comments", "labels", "milestones"].includes(op)
+      [
+        "commit_pulls",
+        "statuses",
+        "annotations",
+        "comments",
+        "labels",
+        "milestones",
+        "reviews",
+        "review_comments",
+      ].includes(op)
     )
       requireValue(Array.isArray(data));
     if (op === "search_issues")
@@ -472,6 +520,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     if (op === "contents") outArgs.start = args.start_line ?? 1;
     if (op === "search_issues") {
       outArgs.page = searchPage;
+      outArgs.kind = searchKind;
       outArgs.time_field = searchTimeField;
       outArgs.start = searchStart;
       outArgs.end = searchEnd;
@@ -481,6 +530,8 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     if (op === "comments") outArgs.page = commentsPage;
     if (op === "labels") outArgs.page = labelsPage;
     if (op === "milestones") outArgs.state = milestonesState;
+    if (op === "reviews") outArgs.page = reviewsPage;
+    if (op === "review_comments") outArgs.page = threadsPage;
     return project(op, data, outArgs);
   }
   throw new Error("Repository unavailable");
