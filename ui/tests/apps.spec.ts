@@ -1054,7 +1054,7 @@ test("registration details precede consent and metadata verification is explicit
     "Callback URL · " + callback,
   ])
     await expect(page.getByText(text, { exact: true })).toBeVisible();
-  await expect(page.getByLabel("Client ID")).toBeVisible();
+  await expect(page.getByLabel("Client ID")).toHaveCount(0);
   api.expect({
     path: "apps/setup/sample_agent/verify-issuer",
     body: { schema_revision: REV },
@@ -1064,4 +1064,25 @@ test("registration details precede consent and metadata verification is explicit
   await expect(
     page.getByText("Issuer metadata matches the reviewed registration endpoint."),
   ).toBeVisible();
+  const path = "apps/setup/sample_agent/connect";
+  const body = { revision: 0, schema_revision: REV, auth: setup.id, values: {}, callback };
+  api.expect({
+    path,
+    body: { ...body, reviewed_client: false },
+    status: 400,
+    response: { error: "Automatic registration unavailable." },
+  });
+  await button(page, "Connect").click();
+  await expect(page.getByText("Automatic registration unavailable.")).toBeVisible();
+  await button(page, "Use manual setup").click();
+  await page.getByLabel("Client ID").fill("existing");
+  api.expect({
+    path,
+    body: { ...body, reviewed_client: true, fields: { client_id: "existing" } },
+    status: 400,
+    response: { error: "Manual login failed." },
+  });
+  page.once("dialog", (dialog) => void dialog.accept());
+  await button(page, "Connect").click();
+  await expect(page.getByText("Manual login failed.")).toBeVisible();
 });

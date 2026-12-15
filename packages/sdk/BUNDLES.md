@@ -154,9 +154,21 @@ This SDK supports **MCP 2026-07-28 only**. Use `http.mcp("read", origin, route)`
 ### Connect Arcade
 
 1. In the generated `access.ts`, set the API origin to `https://api.arcade.dev`. Keep `/mcp/{gateway}` and set the OAuth URLs to `https://cloud.arcade.dev/oauth2/authorize` and `https://cloud.arcade.dev/oauth2/token`. Keep `mcp` and `offline_access` in the base scopes so reads can refresh. Arcade publishes its [authorization metadata](https://cloud.arcade.dev/.well-known/oauth-authorization-server/oauth2) and [gateway resource metadata](https://api.arcade.dev/.well-known/oauth-protected-resource/mcp/arcade).
-2. Register a public client with token endpoint authentication method `none`, grant types `authorization_code` and `refresh_token`, response type `code` and the exact callback `https://YOUR-HOOT-HOST/auth/plugins/mygateway/callback`. Replace `mygateway` with your actual plugin ID. Supply the resulting client ID in Apps. Hoot does not auto-register clients.
-3. Build and test the plugin, then upload `plugin.hoot` in Apps. Review the destinations, scopes, protocol, tools and gateway binding. Enter the gateway slug, for example `arcade`, and sign in. Test the connection and explicitly activate it in each intended Slack channel.
-4. Changing the gateway requires renewed consent and channel approval. A token bound to one resource cannot be used at another gateway.
+2. Add `https://cloud.arcade.dev` alongside the API origin in `origins`. In the shared `oauth` options use `publicClient: true as const`, `pkce: true as const` and the following reviewed declaration. Pass it to both the access and setup declarations.
+
+```ts
+registration: {
+  source: "metadata",
+  issuer: "https://cloud.arcade.dev/oauth2",
+  registration_endpoint: "https://cloud.arcade.dev/oauth2/register",
+  token_endpoint_auth_method: "none",
+} as const,
+```
+
+3. Build and test the plugin, then upload `plugin.hoot` in Apps. Review the destinations, scopes, protocol and tools. Check that all replicas use the same public Hoot URL. Verify the displayed callback, enter the gateway slug (for example `arcade`) and click **Connect**. Hoot keeps an existing client or registers one before opening S256 PKCE consent. Only the public ID goes into OAuth requests.
+4. Test the connection and explicitly activate it in each intended Slack channel. Changing the gateway requires renewed consent and channel approval.
+
+**Manual setup and recovery.** If registration is unavailable, check the issuer for an existing public client first. A timeout can mean the issuer created one. Hoot retains an unresolved attempt across restarts and will not silently repeat the request. Reconcile it with the issuer, then choose **Use manual setup** and confirm the verified client ID. If necessary register a public client with authentication method `none`, grants `authorization_code` and `refresh_token`, response type `code` and the exact callback `https://YOUR-HOOT-HOST/auth/plugins/mygateway/callback` (substitute your plugin ID). Never paste a secret or registration token. Replacement clears the previous grant and requires fresh consent and channel approval. Review changed endpoints in a new bundle and use manual setup for a changed client destination or callback.
 
 ### Authoring rules
 
