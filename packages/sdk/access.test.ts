@@ -19,7 +19,11 @@ const declare = (operations: Record<string, any>, origins = [API]) =>
 test("fixture declarations produce a versioned, deterministic manifest", () => {
   const manifest = JSON.parse(accessManifest(fixtures));
   expect(manifest.version).toBe(1);
-  expect(manifest.plugins.map((p: any) => p.plugin)).toEqual(["http_fixture", "key_fixture", "app_fixture"]);
+  expect(manifest.plugins.map((p: any) => p.plugin)).toEqual([
+    "http_fixture",
+    "key_fixture",
+    "app_fixture",
+  ]);
   expect(oauth.operations.items).toEqual({
     access: "read",
     method: "GET",
@@ -34,7 +38,10 @@ test("fixture declarations produce a versioned, deterministic manifest", () => {
   expect(oauth.operations.search).toMatchObject({ access: "read", method: "POST", body: true });
   expect(oauth.operations.create).toMatchObject({ access: "write", timeout_ms: 5000 });
   expect(oauth.operations.graph).toMatchObject({ access: "read", method: "POST", query: [] });
-  expect(keys.credential).toMatchObject({ kind: "api_key", headers: [{ name: "X-Api-Key" }, { name: "X-Application-Key" }] });
+  expect(keys.credential).toMatchObject({
+    kind: "api_key",
+    headers: [{ name: "X-Api-Key" }, { name: "X-Application-Key" }],
+  });
   expect(signed.credential).toMatchObject({
     kind: "private_key",
     algorithm: "RS256",
@@ -45,14 +52,28 @@ test("fixture declarations produce a versioned, deterministic manifest", () => {
 });
 
 test("origins must be bare HTTPS origins and cover every operation", () => {
-  for (const bad of ["http://api.fixture.example", `${API}/v1`, "https://user:pw@api.fixture.example", "api.fixture.example"])
+  for (const bad of [
+    "http://api.fixture.example",
+    `${API}/v1`,
+    "https://user:pw@api.fixture.example",
+    "api.fixture.example",
+  ])
     expect(() => http.get(bad, "/x")).toThrow();
   expect(() => declare({ a: http.get("https://other.example", "/x") })).toThrow("not listed");
   expect(() => declare({ a: http.get(API, "/x") }, [API, API])).toThrow("origins");
 });
 
 test("routes cannot escape their segments", () => {
-  for (const bad of ["x", "/a/../b", "//evil.example/x", "/a/{b}c", "/a?b=1", "/a/{B}", "/a/{x}/{x}", "/a#b"])
+  for (const bad of [
+    "x",
+    "/a/../b",
+    "//evil.example/x",
+    "/a/{b}c",
+    "/a?b=1",
+    "/a/{B}",
+    "/a/{x}/{x}",
+    "/a#b",
+  ])
     expect(() => http.get(API, bad)).toThrow();
   expect(http.get(API, "/a/{b}/c").route).toBe("/a/{b}/c");
 });
@@ -62,7 +83,12 @@ test("limits and GraphQL documents are bounded and classified", () => {
   expect(() => http.get(API, "/x", { timeoutMs: 60_000 })).toThrow();
   expect(() => http.get(API, "/x", { query: ["Bad"] })).toThrow();
   expect(http.graphql(API, "/g", "mutation M { a }").access).toBe("write");
-  for (const bad of ["subscription S { a }", "{ a }", "query A { a } mutation B { b }", "query Q { a }\u0000"])
+  for (const bad of [
+    "subscription S { a }",
+    "{ a }",
+    "query A { a } mutation B { b }",
+    "query Q { a }\u0000",
+  ])
     expect(() => http.graphql(API, "/g", bad)).toThrow();
 });
 
@@ -70,28 +96,60 @@ test("credentials are placed only into declared, non-reserved headers", () => {
   const fields = [{ name: "key", label: "Key", kind: "secret" as const, max_bytes: 64 }];
   for (const name of ["Host", "Cookie", "Content-Type", "bad header"])
     expect(() => credential.apiKey({ fields, headers: [{ name, field: "key" }] })).toThrow();
-  expect(() => credential.apiKey({ fields, headers: [{ name: "X-Key", field: "missing" }] })).toThrow();
   expect(() =>
-    credential.apiKey({ fields, headers: [{ name: "X-Key", field: "key" }, { name: "x-key", field: "key" }] }),
+    credential.apiKey({ fields, headers: [{ name: "X-Key", field: "missing" }] }),
   ).toThrow();
-  expect(() => credential.oauth2({ authorizationUrl: "http://a.example/x", tokenUrl: `${API}/t`, scopes: [] })).toThrow();
   expect(() =>
-    credential.privateKey({ issuerLabel: "App", exchange: { origin: API, route: "/i/{missing}/t", tokenField: "token" } }),
+    credential.apiKey({
+      fields,
+      headers: [
+        { name: "X-Key", field: "key" },
+        { name: "x-key", field: "key" },
+      ],
+    }),
+  ).toThrow();
+  expect(() =>
+    credential.oauth2({ authorizationUrl: "http://a.example/x", tokenUrl: `${API}/t`, scopes: [] }),
+  ).toThrow();
+  expect(() =>
+    credential.privateKey({
+      issuerLabel: "App",
+      exchange: { origin: API, route: "/i/{missing}/t", tokenField: "token" },
+    }),
   ).toThrow("placeholder");
   expect(() => credential.privateKey({ issuerLabel: "App", lifetimeSeconds: 3600 })).toThrow();
 });
 
 test("HTTP planners emit one declared call, then project the response", () => {
-  const run = (operation: string, args: any = {}, results: any[] = []) => planner.run({ operation, args, results });
+  const run = (operation: string, args: any = {}, results: any[] = []) =>
+    planner.run({ operation, args, results });
   expect(run("items", { project: "p1" })).toEqual({
-    call: { operation: "items", params: { project: "p1" }, query: { limit: 5, state: "open" }, body: null },
+    call: {
+      operation: "items",
+      params: { project: "p1" },
+      query: { limit: 5, state: "open" },
+      body: null,
+    },
   });
-  expect(run("create", { project: "p1", title: "Hi" })).toHaveProperty("call.body", { title: "Hi" });
+  expect(run("create", { project: "p1", title: "Hi" })).toHaveProperty("call.body", {
+    title: "Hi",
+  });
   expect(run("items", {}, [{ items: [{ id: "a", secret: "x" }] }])).toEqual({
     done: { data: { items: [{ id: "a" }] }, link: "" },
   });
   expect(() => run("unknown")).toThrow("Unknown HTTP operation");
-  const bad = (plan: any) => defineHttpPlugin("s", { a: { plan: () => plan, project: () => ({}) } }).run({ operation: "a", args: {}, results: [] });
-  for (const plan of [{ headers: {} }, { url: "https://evil.example" }, { params: { a: { b: 1 } } }, { body: [] }, { query: { a: [1] } }])
+  const bad = (plan: any) =>
+    defineHttpPlugin("s", { a: { plan: () => plan, project: () => ({}) } }).run({
+      operation: "a",
+      args: {},
+      results: [],
+    });
+  for (const plan of [
+    { headers: {} },
+    { url: "https://evil.example" },
+    { params: { a: { b: 1 } } },
+    { body: [] },
+    { query: { a: [1] } },
+  ])
     expect(() => bad(plan)).toThrow();
 });

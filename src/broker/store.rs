@@ -89,13 +89,14 @@ pub(crate) mod memory {
     use tokio::sync::{Mutex, OwnedMutexGuard};
 
     type Grants = HashMap<(String, String), Arc<Mutex<Option<String>>>>;
+    type Receipts = BTreeMap<String, (String, Option<Outcome>)>;
 
     #[derive(Clone, Default)]
     pub(crate) struct Memory {
         pub fields: Arc<std::sync::Mutex<HashMap<(String, String), Fields>>>,
         pub states: Arc<std::sync::Mutex<HashMap<String, Pending>>>,
         grants: Arc<std::sync::Mutex<Grants>>,
-        pub receipts: Arc<std::sync::Mutex<BTreeMap<String, (String, Option<Outcome>)>>>,
+        pub receipts: Arc<std::sync::Mutex<Receipts>>,
     }
 
     impl Memory {
@@ -183,7 +184,9 @@ pub(crate) mod memory {
             Ok(())
         }
         async fn lock_grant(&self, plugin: &str, connection: &str) -> Result<Box<dyn GrantLock>> {
-            Ok(Box::new(Held(self.slot(plugin, connection).lock_owned().await)))
+            Ok(Box::new(Held(
+                self.slot(plugin, connection).lock_owned().await,
+            )))
         }
         async fn begin_write(&self, r: &Receipt<'_>) -> Result<()> {
             let mut receipts = self.receipts.lock().unwrap();

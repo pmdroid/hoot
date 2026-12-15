@@ -70,10 +70,11 @@ async fn handle(
         .get("authorization")
         .map(|v| v.to_str().unwrap().to_owned())
         .unwrap_or_default();
-    service.log.lock().unwrap().push(format!(
-        "{method} {}",
-        uri.path_and_query().unwrap()
-    ));
+    service
+        .log
+        .lock()
+        .unwrap()
+        .push(format!("{method} {}", uri.path_and_query().unwrap()));
     let form: std::collections::HashMap<String, String> =
         url::form_urlencoded::parse(&body).into_owned().collect();
     let authorized = auth == format!("Bearer {}", service.access.lock().unwrap());
@@ -84,14 +85,18 @@ async fn handle(
             match form["grant_type"].as_str() {
                 "authorization_code" => {
                     if form["code"] != "good-code"
-                        || form["redirect_uri"] != "https://hoot.example/auth/plugins/http_fixture/callback"
+                        || form["redirect_uri"]
+                            != "https://hoot.example/auth/plugins/http_fixture/callback"
                         || form.get("code_verifier").is_none_or(|v| v.len() < 43)
                     {
                         return json(400, json!({"error": "invalid_grant"}));
                     }
                     *service.access.lock().unwrap() = "access-1".into();
                     *service.refresh.lock().unwrap() = "refresh-1".into();
-                    json(200, json!({"access_token": "access-1", "refresh_token": "refresh-1", "expires_in": 3600}))
+                    json(
+                        200,
+                        json!({"access_token": "access-1", "refresh_token": "refresh-1", "expires_in": 3600}),
+                    )
                 }
                 "refresh_token" => {
                     // Refresh tokens are single-use: a stale one is rejected.
@@ -104,20 +109,28 @@ async fn handle(
                     let access = format!("access-{}", *n + 1);
                     *refresh = format!("refresh-{}", *n + 1);
                     *service.access.lock().unwrap() = access.clone();
-                    json(200, json!({"access_token": access, "refresh_token": *refresh, "expires_in": 3600}))
+                    json(
+                        200,
+                        json!({"access_token": access, "refresh_token": *refresh, "expires_in": 3600}),
+                    )
                 }
                 _ => json(400, json!({})),
             }
         }
-        (_, "/v1/projects/moved/items") => {
-            (StatusCode::FOUND, [("location", "https://evil.example/steal")]).into_response()
-        }
+        (_, "/v1/projects/moved/items") => (
+            StatusCode::FOUND,
+            [("location", "https://evil.example/steal")],
+        )
+            .into_response(),
         ("GET", "/v1/projects/p1/items") if authorized => {
             assert_eq!(uri.query(), Some("limit=5&state=open"));
             json(200, json!({"items": [{"id": "a1", "internal": "dropped"}]}))
         }
         ("POST", "/v1/search") if authorized => {
-            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"query": "checkout"}));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"query": "checkout"})
+            );
             json(200, json!({"items": [{"id": "s1"}]}))
         }
         ("POST", "/graphql") if authorized => {
@@ -145,7 +158,9 @@ async fn handle(
             let jwt = auth.strip_prefix("Bearer ").unwrap();
             let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
             validation.set_required_spec_claims(&["exp", "iss"]);
-            let claims = jsonwebtoken::decode::<Value>(jwt, &key, &validation).unwrap().claims;
+            let claims = jsonwebtoken::decode::<Value>(jwt, &key, &validation)
+                .unwrap()
+                .claims;
             assert_eq!(claims["iss"], "123");
             json(201, json!({"token": "installation-token"}))
         }
@@ -189,7 +204,10 @@ fn configured() -> Memory {
     store.set_fields(
         "http_fixture",
         SHARED,
-        &[("client_id", b"fixture-client"), ("client_secret", b"fixture-secret")],
+        &[
+            ("client_id", b"fixture-client"),
+            ("client_secret", b"fixture-secret"),
+        ],
     );
     store
 }
@@ -227,10 +245,19 @@ fn fixture_declarations_are_admitted_only_under_their_approval() {
         registry(&approval.to_string())
     };
     for (path, value) in [
-        ("/plugins/http_fixture/origins", json!(["https://other.example"])),
+        (
+            "/plugins/http_fixture/origins",
+            json!(["https://other.example"]),
+        ),
         ("/plugins/http_fixture/operations/create", json!("read")),
-        ("/plugins/http_fixture/credential/token_url", json!("https://evil.example/token")),
-        ("/plugins/key_fixture/credential/headers", json!(["X-Api-Key"])),
+        (
+            "/plugins/http_fixture/credential/token_url",
+            json!("https://evil.example/token"),
+        ),
+        (
+            "/plugins/key_fixture/credential/headers",
+            json!(["X-Api-Key"]),
+        ),
         ("/plugins/app_fixture/credential/exchange", Value::Null),
     ] {
         let plugin = path.split('/').nth(2).unwrap();
@@ -265,7 +292,10 @@ fn host_rejects_declarations_the_sdk_would_reject() {
         (&format!("{ops}/items/max_bytes"), json!(4 * 1024 * 1024)),
         (&format!("{ops}/items/timeout_ms"), json!(600_000)),
         (&format!("{ops}/graph/graphql"), json!("mutation M { a }")),
-        (&format!("{ops}/create/origin"), json!("https://evil.example")),
+        (
+            &format!("{ops}/create/origin"),
+            json!("https://evil.example"),
+        ),
         ("/plugins/1/credential/headers/0/name", json!("Cookie")),
     ] {
         let original = manifest.pointer(path).unwrap().clone();
@@ -287,9 +317,16 @@ async fn consent_refresh_rotation_and_reads_use_only_declarations() {
     let start = oauth::start(&b, "http_fixture", SHARED, "session-a", false, PUBLIC)
         .await
         .unwrap();
-    assert!(start.as_str().starts_with("https://auth.fixture.example/oauth/authorize?"));
+    assert!(
+        start
+            .as_str()
+            .starts_with("https://auth.fixture.example/oauth/authorize?")
+    );
     let params: std::collections::HashMap<_, _> = start.query_pairs().into_owned().collect();
-    assert_eq!(params["redirect_uri"], "https://hoot.example/auth/plugins/http_fixture/callback");
+    assert_eq!(
+        params["redirect_uri"],
+        "https://hoot.example/auth/plugins/http_fixture/callback"
+    );
     assert_eq!(params["scope"], "read");
     assert_eq!(params["code_challenge_method"], "S256");
     let state = params["state"].clone();
@@ -312,7 +349,12 @@ async fn consent_refresh_rotation_and_reads_use_only_declarations() {
         .unwrap();
     assert_eq!(items, json!({"items": [{"id": "a1"}]}));
     let found = b
-        .read_operation("http_fixture", "search", SHARED, json!({"query": "checkout"}))
+        .read_operation(
+            "http_fixture",
+            "search",
+            SHARED,
+            json!({"query": "checkout"}),
+        )
         .await
         .unwrap();
     assert_eq!(found, json!({"items": [{"id": "s1"}]}));
@@ -361,13 +403,36 @@ async fn consent_rejects_foreign_expired_and_cross_plugin_callbacks() {
     let b = broker(&store, &url);
     let state = consent(&b, false).await;
     // Another dashboard session, another plugin's callback path, or a bad code.
-    assert!(oauth::finish(&b, "http_fixture", "session-b", &state, "good-code", PUBLIC).await.is_err());
-    assert!(oauth::finish(&b, "key_fixture", "session-a", &state, "good-code", PUBLIC).await.is_err());
+    assert!(
+        oauth::finish(&b, "http_fixture", "session-b", &state, "good-code", PUBLIC)
+            .await
+            .is_err()
+    );
+    assert!(
+        oauth::finish(&b, "key_fixture", "session-a", &state, "good-code", PUBLIC)
+            .await
+            .is_err()
+    );
     // A failed match must not consume the state for the rightful session.
     let state2 = consent(&b, false).await;
-    assert!(oauth::finish(&b, "http_fixture", "session-a", &state2, "bad", PUBLIC).await.is_err());
+    assert!(
+        oauth::finish(&b, "http_fixture", "session-a", &state2, "bad", PUBLIC)
+            .await
+            .is_err()
+    );
     // The state was consumed even though the code was bad.
-    assert!(oauth::finish(&b, "http_fixture", "session-a", &state2, "good-code", PUBLIC).await.is_err());
+    assert!(
+        oauth::finish(
+            &b,
+            "http_fixture",
+            "session-a",
+            &state2,
+            "good-code",
+            PUBLIC
+        )
+        .await
+        .is_err()
+    );
     oauth::finish(&b, "http_fixture", "session-a", &state, "good-code", PUBLIC)
         .await
         .unwrap();
@@ -376,9 +441,24 @@ async fn consent_rejects_foreign_expired_and_cross_plugin_callbacks() {
     for pending in store.states.lock().unwrap().values_mut() {
         pending.expires = 0;
     }
-    assert!(oauth::finish(&b, "http_fixture", "session-a", &state3, "good-code", PUBLIC).await.is_err());
+    assert!(
+        oauth::finish(
+            &b,
+            "http_fixture",
+            "session-a",
+            &state3,
+            "good-code",
+            PUBLIC
+        )
+        .await
+        .is_err()
+    );
     // Non-OAuth plugins cannot start consent.
-    assert!(oauth::start(&b, "key_fixture", SHARED, "session-a", false, PUBLIC).await.is_err());
+    assert!(
+        oauth::start(&b, "key_fixture", SHARED, "session-a", false, PUBLIC)
+            .await
+            .is_err()
+    );
     server.abort();
 }
 
@@ -394,7 +474,10 @@ async fn writes_need_a_matching_confirmation_and_run_once() {
         .await
         .unwrap();
     let args = json!({"project": "p1", "title": "Ship"});
-    let planned = b.plan("http_fixture", "create", args.clone()).await.unwrap();
+    let planned = b
+        .plan("http_fixture", "create", args.clone())
+        .await
+        .unwrap();
     let ok = Confirmation::approved("r0", planned.digest());
     assert!(b.execute(planned, SHARED, Some(&ok)).await.is_err());
 
@@ -404,42 +487,75 @@ async fn writes_need_a_matching_confirmation_and_run_once() {
         .unwrap();
 
     // No confirmation, a confirmation for a different request, or the read helper.
-    let planned = b.plan("http_fixture", "create", args.clone()).await.unwrap();
-    assert_eq!(planned.access(), Access::Write);
-    assert_eq!(planned.preview()["url"], "https://api.fixture.example/v1/projects/p1/items");
-    assert!(b.execute(planned, SHARED, None).await.is_err());
-    let other = b
-        .plan("http_fixture", "create", json!({"project": "p1", "title": "Other"}))
+    let planned = b
+        .plan("http_fixture", "create", args.clone())
         .await
         .unwrap();
-    let planned = b.plan("http_fixture", "create", args.clone()).await.unwrap();
+    assert_eq!(planned.access(), Access::Write);
+    assert_eq!(
+        planned.preview()["url"],
+        "https://api.fixture.example/v1/projects/p1/items"
+    );
+    assert!(b.execute(planned, SHARED, None).await.is_err());
+    let other = b
+        .plan(
+            "http_fixture",
+            "create",
+            json!({"project": "p1", "title": "Other"}),
+        )
+        .await
+        .unwrap();
+    let planned = b
+        .plan("http_fixture", "create", args.clone())
+        .await
+        .unwrap();
     let wrong = Confirmation::approved("r1", other.digest());
     assert!(b.execute(planned, SHARED, Some(&wrong)).await.is_err());
-    assert!(b.read_operation("http_fixture", "create", SHARED, args.clone()).await.is_err());
+    assert!(
+        b.read_operation("http_fixture", "create", SHARED, args.clone())
+            .await
+            .is_err()
+    );
     assert_eq!(*service.creates.lock().unwrap(), 0);
 
     // The approved write runs once and is receipted.
-    let planned = b.plan("http_fixture", "create", args.clone()).await.unwrap();
+    let planned = b
+        .plan("http_fixture", "create", args.clone())
+        .await
+        .unwrap();
     let confirmed = Confirmation::approved("r2", planned.digest());
     assert_eq!(
         b.execute(planned, SHARED, Some(&confirmed)).await.unwrap(),
         json!({"id": "new-1"})
     );
-    assert_eq!(store.receipts.lock().unwrap()["r2"].1, Some(Outcome::Succeeded));
+    assert_eq!(
+        store.receipts.lock().unwrap()["r2"].1,
+        Some(Outcome::Succeeded)
+    );
     // Replaying the same confirmation is refused before any request.
-    let planned = b.plan("http_fixture", "create", args.clone()).await.unwrap();
+    let planned = b
+        .plan("http_fixture", "create", args.clone())
+        .await
+        .unwrap();
     assert!(b.execute(planned, SHARED, Some(&confirmed)).await.is_err());
     assert_eq!(*service.creates.lock().unwrap(), 1);
 
     // A write that times out is uncertain: recorded, reported, never retried.
     let slow = b
-        .plan("http_fixture", "create", json!({"project": "p1", "title": "slow"}))
+        .plan(
+            "http_fixture",
+            "create",
+            json!({"project": "p1", "title": "slow"}),
+        )
         .await
         .unwrap();
     let c = Confirmation::approved("r3", slow.digest());
     let error = b.execute(slow, SHARED, Some(&c)).await.unwrap_err();
     assert!(error.is::<Uncertain>());
-    assert_eq!(store.receipts.lock().unwrap()["r3"].1, Some(Outcome::Uncertain));
+    assert_eq!(
+        store.receipts.lock().unwrap()["r3"].1,
+        Some(Outcome::Uncertain)
+    );
     assert_eq!(*service.creates.lock().unwrap(), 2);
     server.abort();
 }
@@ -457,9 +573,17 @@ async fn off_scope_requests_and_redirects_are_rejected() {
     // The planner offers `escape`, but the declaration does not.
     assert!(b.plan("http_fixture", "escape", json!({})).await.is_err());
     // Path traversal and segment injection stay inside one encoded segment.
-    assert!(b.plan("http_fixture", "items", json!({"project": ".."})).await.is_err());
+    assert!(
+        b.plan("http_fixture", "items", json!({"project": ".."}))
+            .await
+            .is_err()
+    );
     let planned = b
-        .plan("http_fixture", "items", json!({"project": "a/../../admin?x=1"}))
+        .plan(
+            "http_fixture",
+            "items",
+            json!({"project": "a/../../admin?x=1"}),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -471,10 +595,18 @@ async fn off_scope_requests_and_redirects_are_rejected() {
     let op = &declaration.operations["items"];
     let source = bundled_source("http_fixture").unwrap();
     let call = |call: Value| {
-        b.validate(declaration, "items", op, json!({"call": call}), json!({}), source)
-            .map(|_| ())
+        b.validate(
+            declaration,
+            "items",
+            op,
+            json!({"call": call}),
+            json!({}),
+            source,
+        )
+        .map(|_| ())
     };
-    let good = json!({"operation": "items", "params": {"project": "p1"}, "query": {}, "body": null});
+    let good =
+        json!({"operation": "items", "params": {"project": "p1"}, "query": {}, "body": null});
     assert!(call(good.clone()).is_ok());
     for bad in [
         json!({"operation": "items", "params": {"project": "p1"}, "query": {}, "body": null, "url": "https://evil.example"}),
@@ -498,14 +630,22 @@ async fn off_scope_requests_and_redirects_are_rejected() {
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "unauthorized redirect");
-    assert!(!service.log.lock().unwrap().iter().any(|l| l.contains("steal")));
+    assert!(
+        !service
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("steal"))
+    );
     server.abort();
 }
 
 fn direct(b: &Broker, plugin: &str, operation: &str, params: Value) -> Planned {
     let declaration = b.registry.get(plugin).unwrap();
     let op = &declaration.operations[operation];
-    let step = json!({"call": {"operation": operation, "params": params, "query": {}, "body": null}});
+    let step =
+        json!({"call": {"operation": operation, "params": params, "query": {}, "body": null}});
     b.validate(declaration, operation, op, step, json!({}), "")
         .unwrap()
 }
@@ -517,14 +657,25 @@ async fn api_keys_fill_several_headers() {
     let b = broker(&store, &url);
     let planned = direct(&b, "key_fixture", "metrics", json!({}));
     let declaration = b.registry.get("key_fixture").unwrap();
-    assert!(credential::headers(&b, declaration, SHARED, Access::Read).await.is_err());
-    store.set_fields("key_fixture", SHARED, &[("api_key", b"key-a"), ("app_key", b"key-b")]);
+    assert!(
+        credential::headers(&b, declaration, SHARED, Access::Read)
+            .await
+            .is_err()
+    );
+    store.set_fields(
+        "key_fixture",
+        SHARED,
+        &[("api_key", b"key-a"), ("app_key", b"key-b")],
+    );
     let headers = credential::headers(&b, declaration, SHARED, Access::Read)
         .await
         .unwrap();
     let names: Vec<_> = headers.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["X-Api-Key", "X-Application-Key"]);
-    assert_eq!(b.read(&planned, &headers).await.unwrap(), json!({"series": []}));
+    assert_eq!(
+        b.read(&planned, &headers).await.unwrap(),
+        json!({"series": []})
+    );
     assert_eq!(service.log.lock().unwrap().as_slice(), ["GET /v1/metrics"]);
     server.abort();
 }
@@ -545,7 +696,11 @@ async fn private_keys_sign_on_the_host_and_exchange_for_installation_tokens() {
     store.set_fields(
         "app_fixture",
         SHARED,
-        &[("issuer", b"123"), ("private_key", pem.as_bytes()), ("installation", b"42")],
+        &[
+            ("issuer", b"123"),
+            ("private_key", pem.as_bytes()),
+            ("installation", b"42"),
+        ],
     );
     let b = broker(&store, &url);
     let declaration = b.registry.get("app_fixture").unwrap();
@@ -553,19 +708,38 @@ async fn private_keys_sign_on_the_host_and_exchange_for_installation_tokens() {
         .await
         .unwrap();
     assert_eq!(headers[0].1.as_str(), "Bearer installation-token");
-    let planned = direct(&b, "app_fixture", "repo", json!({"owner": "acme", "repo": "hoot"}));
-    assert_eq!(b.read(&planned, &headers).await.unwrap(), json!({"name": "hoot"}));
+    let planned = direct(
+        &b,
+        "app_fixture",
+        "repo",
+        json!({"owner": "acme", "repo": "hoot"}),
+    );
+    assert_eq!(
+        b.read(&planned, &headers).await.unwrap(),
+        json!({"name": "hoot"})
+    );
     assert_eq!(
         service.log.lock().unwrap().as_slice(),
-        ["POST /app/installations/42/access_tokens", "GET /repos/acme/hoot"]
+        [
+            "POST /app/installations/42/access_tokens",
+            "GET /repos/acme/hoot"
+        ]
     );
     // An installation value cannot steer the exchange to another route.
     store.set_fields(
         "app_fixture",
         SHARED,
-        &[("issuer", b"123"), ("private_key", pem.as_bytes()), ("installation", b"..")],
+        &[
+            ("issuer", b"123"),
+            ("private_key", pem.as_bytes()),
+            ("installation", b".."),
+        ],
     );
-    assert!(credential::headers(&b, declaration, SHARED, Access::Read).await.is_err());
+    assert!(
+        credential::headers(&b, declaration, SHARED, Access::Read)
+            .await
+            .is_err()
+    );
     server.abort();
 }
 
@@ -574,5 +748,8 @@ fn production_approvals_pin_existing_oauth_destinations() {
     let linear = &approvals().get("linear").unwrap().oauth["linear"];
     assert_eq!(linear.token_url, "https://api.linear.app/oauth/token");
     let github = &approvals().get("github").unwrap().oauth["github_oauth"];
-    assert_eq!(github.authorization_url, "https://github.com/login/oauth/authorize");
+    assert_eq!(
+        github.authorization_url,
+        "https://github.com/login/oauth/authorize"
+    );
 }

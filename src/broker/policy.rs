@@ -109,7 +109,9 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
             "unapproved OAuth destination"
         ),
         (Credential::PrivateKey { exchange, .. }, Approved::PrivateKey { exchange: allowed }) => {
-            let declared = exchange.as_ref().map(|x| format!("{}{}", x.origin, x.route));
+            let declared = exchange
+                .as_ref()
+                .map(|x| format!("{}{}", x.origin, x.route));
             ensure!(declared == *allowed, "unapproved token exchange");
         }
         _ => anyhow::bail!("unapproved credential kind"),

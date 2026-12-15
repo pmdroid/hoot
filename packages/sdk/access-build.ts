@@ -15,7 +15,9 @@ if (!output || (flag !== undefined && flag !== "--fixtures"))
 const root = resolve(import.meta.dir, "../..");
 const declarations: AccessManifest[] = [];
 if (flag) {
-  declarations.push(...(await import(resolve(root, "packages/sdk/fixtures/http/access.ts"))).default);
+  declarations.push(
+    ...(await import(resolve(root, "packages/sdk/fixtures/http/access.ts"))).default,
+  );
 } else {
   const dirs = (await readdir(resolve(root, "plugins"), { withFileTypes: true }))
     .filter((d) => d.isDirectory())
@@ -25,7 +27,8 @@ if (flag) {
     const path = resolve(root, "plugins", id, "access.ts");
     if (!(await Bun.file(path).exists())) continue;
     const declaration = (await import(path)).default as AccessManifest;
-    if (declaration?.plugin !== id) throw new Error(`plugins/${id}/access.ts must default-export defineAccess() for ${id}`);
+    if (declaration?.plugin !== id)
+      throw new Error(`plugins/${id}/access.ts must default-export defineAccess() for ${id}`);
     declarations.push(declaration);
   }
 }

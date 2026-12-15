@@ -46,7 +46,8 @@ pub(super) async fn headers(
                 .collect()
         }
         Credential::Oauth2 { .. } => {
-            let header = super::oauth::authorization(broker, declaration, connection, access).await?;
+            let header =
+                super::oauth::authorization(broker, declaration, connection, access).await?;
             Ok(vec![("Authorization".into(), header)])
         }
         Credential::PrivateKey {

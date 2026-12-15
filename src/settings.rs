@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 use crate::{ApiError, App, Config, Source, Workspace, audit, auth, policy, workspace};
 
 pub(crate) mod credentials;
+pub(crate) mod grants;
 mod oauth;
 mod vault;
 pub fn routes() -> Router<App> {
@@ -34,6 +35,8 @@ pub fn routes() -> Router<App> {
         .route("/auth/github/callback", get(oauth::github_callback))
         .route("/api/linear/authorize", post(oauth::start))
         .route("/auth/linear/callback", get(oauth::callback))
+        .route("/api/plugins/{plugin}/authorize", post(grants::start))
+        .route("/auth/plugins/{plugin}/callback", get(grants::callback))
         .route("/api/settings", get(settings))
         .route("/api/channel", post(preview))
         .route("/api/channels", get(channels))

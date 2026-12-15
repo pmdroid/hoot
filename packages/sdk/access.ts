@@ -6,7 +6,7 @@
 // it, so editing this file can never widen a plugin's access. Plugin code in
 // QuickJS never sees keys, tokens or URLs: it names an operation and supplies
 // validated parameters, and the host performs the request.
-import type { CredentialField } from "./auth";
+import type { CredentialField } from "./auth.js";
 
 export const ACCESS_VERSION = 1;
 
@@ -71,7 +71,10 @@ function route(raw: string) {
   const names = [...raw.matchAll(PLACEHOLDER)].map((m) => m[1]);
   // Each placeholder must fill a whole path segment, never part of the origin.
   const segments = raw.split("/").filter((s) => s.includes("{") || s.includes("}"));
-  if (segments.some((s) => !/^\{[a-z][a-z0-9_]{0,47}\}$/.test(s)) || new Set(names).size !== names.length)
+  if (
+    segments.some((s) => !/^\{[a-z][a-z0-9_]{0,47}\}$/.test(s)) ||
+    new Set(names).size !== names.length
+  )
     fail(`route ${raw} placeholders must be whole segments`);
   return raw;
 }
@@ -94,7 +97,13 @@ function limits({ query = [], maxBytes = 256 * 1024, timeoutMs = 12_000 }: Opera
 
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
-function rest(method: Method, access: Access, base: string, path: string, options: OperationOptions) {
+function rest(
+  method: Method,
+  access: Access,
+  base: string,
+  path: string,
+  options: OperationOptions,
+) {
   return {
     access,
     method,
@@ -108,11 +117,17 @@ function rest(method: Method, access: Access, base: string, path: string, option
 
 /** Classify a fixed GraphQL document. Reads hold one query and no mutation. */
 function document(raw: string): Access {
-  if (typeof raw !== "string" || !raw.trim() || raw.length > 8192 || /\p{Cc}/u.test(raw.replace(/[\n\t]/g, "")))
+  if (
+    typeof raw !== "string" ||
+    !raw.trim() ||
+    raw.length > 8192 ||
+    /\p{Cc}/u.test(raw.replace(/[\n\t]/g, ""))
+  )
     fail("GraphQL document");
   const text = raw.trim();
-  const words = text.match(/\b(query|mutation|subscription)\b/g) ?? [];
-  if (words.includes("subscription") || words.length !== 1) fail("GraphQL document must hold one query or mutation");
+  const words: string[] = text.match(/\b(query|mutation|subscription)\b/g) ?? [];
+  if (words.includes("subscription") || words.length !== 1)
+    fail("GraphQL document must hold one query or mutation");
   if (text.startsWith("query")) return "read";
   if (text.startsWith("mutation")) return "write";
   return fail("GraphQL document must start with query or mutation");
@@ -135,7 +150,12 @@ export const http = {
     rest("PATCH", "write", base, path, options),
   del: (base: string, path: string, options: OperationOptions = {}) =>
     rest("DELETE", "write", base, path, options),
-  graphql: (base: string, path: string, query: string, options: Omit<OperationOptions, "query"> = {}) => ({
+  graphql: (
+    base: string,
+    path: string,
+    query: string,
+    options: Omit<OperationOptions, "query"> = {},
+  ) => ({
     ...rest("POST", document(query), base, path, { ...options, query: [] }),
     graphql: query.trim(),
   }),
@@ -187,7 +207,12 @@ function placement(headers: HeaderPlacement[], fields: CredentialField[]) {
 
 function endpoint(raw: string) {
   const url = new URL(raw);
-  if (url.protocol !== "https:" || url.username || url.password || raw !== url.origin + url.pathname)
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    raw !== url.origin + url.pathname
+  )
     fail(`endpoint ${raw}`);
   return raw;
 }
@@ -262,17 +287,30 @@ export const credential = {
     if (options.exchange) {
       const path = route(options.exchange.route);
       for (const [, name] of path.matchAll(PLACEHOLDER))
-        if (!extra.some((f) => f.name === name && f.kind === "text")) fail(`exchange placeholder ${name}`);
+        if (!extra.some((f) => f.name === name && f.kind === "text"))
+          fail(`exchange placeholder ${name}`);
       if (!NAME.test(options.exchange.tokenField)) fail("exchange token field");
-      exchange = { origin: origin(options.exchange.origin), route: path, token_field: options.exchange.tokenField };
+      exchange = {
+        origin: origin(options.exchange.origin),
+        route: path,
+        token_field: options.exchange.tokenField,
+      };
     }
-    return { kind: "private_key" as const, fields, algorithm: "RS256" as const, lifetime_seconds: lifetimeSeconds, exchange };
+    return {
+      kind: "private_key" as const,
+      fields,
+      algorithm: "RS256" as const,
+      lifetime_seconds: lifetimeSeconds,
+      exchange,
+    };
   },
 };
 
 export type Credential = ReturnType<(typeof credential)[keyof typeof credential]>;
 
-export interface AccessDeclaration<Ops extends Record<string, Operation> = Record<string, Operation>> {
+export interface AccessDeclaration<
+  Ops extends Record<string, Operation> = Record<string, Operation>,
+> {
   plugin: string;
   origins: string[];
   credential: Credential;
@@ -280,16 +318,20 @@ export interface AccessDeclaration<Ops extends Record<string, Operation> = Recor
 }
 
 /** Declare a plugin's network access. Every operation must use a listed origin. */
-export function defineAccess<const Ops extends Record<string, Operation>>(declaration: AccessDeclaration<Ops>) {
+export function defineAccess<const Ops extends Record<string, Operation>>(
+  declaration: AccessDeclaration<Ops>,
+) {
   const { plugin, origins, operations } = declaration;
   if (!NAME.test(plugin)) fail("plugin id");
-  if (!Array.isArray(origins) || !origins.length || new Set(origins).size !== origins.length) fail("origins");
+  if (!Array.isArray(origins) || !origins.length || new Set(origins).size !== origins.length)
+    fail("origins");
   origins.forEach(origin);
   const names = Object.keys(operations);
   if (!names.length || names.some((n) => !OPERATION.test(n))) fail("operation names");
   for (const op of Object.values(operations))
     if (!origins.includes(op.origin)) fail(`operation origin ${op.origin} is not listed`);
-  const exchange = declaration.credential.kind === "private_key" ? declaration.credential.exchange : null;
+  const exchange =
+    declaration.credential.kind === "private_key" ? declaration.credential.exchange : null;
   if (exchange && !origins.includes(exchange.origin)) fail("exchange origin is not listed");
   return Object.freeze({ version: ACCESS_VERSION, ...declaration, origins: [...origins] });
 }

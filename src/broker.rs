@@ -214,10 +214,6 @@ impl Broker {
         }
     }
 
-    pub fn registry(&self) -> &Registry {
-        &self.registry
-    }
-
     /// Run the plugin's planner and validate the single call it asks for.
     pub async fn plan(&self, plugin: &str, operation: &str, args: Value) -> Result<Planned> {
         let declaration = self.registry.get(plugin)?;
@@ -248,8 +244,7 @@ impl Broker {
             .and_then(Value::as_object_mut)
             .context("unexpected plugin step")?;
         ensure!(
-            call.len() == 4
-                && call.get("operation").and_then(Value::as_str) == Some(operation),
+            call.len() == 4 && call.get("operation").and_then(Value::as_str) == Some(operation),
             "mismatched call"
         );
         let params = take_object(call, "params")?;
@@ -321,8 +316,7 @@ impl Broker {
                 "confirmation does not match this write"
             );
         }
-        let headers =
-            credential::headers(self, declaration, connection, planned.access).await?;
+        let headers = credential::headers(self, declaration, connection, planned.access).await?;
         let response = match planned.access {
             Access::Read => self.read(&planned, &headers).await?,
             Access::Write => {
@@ -345,11 +339,18 @@ impl Broker {
         args: Value,
     ) -> Result<Value> {
         let planned = self.plan(plugin, operation, args).await?;
-        ensure!(planned.access == Access::Read, "write requires confirmation");
+        ensure!(
+            planned.access == Access::Read,
+            "write requires confirmation"
+        );
         self.execute(planned, connection, None).await
     }
 
-    async fn read(&self, planned: &Planned, headers: &[(String, Zeroizing<String>)]) -> Result<Value> {
+    async fn read(
+        &self,
+        planned: &Planned,
+        headers: &[(String, Zeroizing<String>)],
+    ) -> Result<Value> {
         let mut attempt = 1;
         loop {
             match self.send(planned, headers).await {
@@ -499,7 +500,9 @@ async fn receive(
             return Err(Failure::Unknown(anyhow!("unauthorized redirect")));
         }
         if retry::status(status.as_u16().into()) {
-            return Err(Failure::Temporary(retry::Temporary(retry::after(&response))));
+            return Err(Failure::Temporary(retry::Temporary(retry::after(
+                &response,
+            ))));
         }
         if !status.is_success() {
             return Err(Failure::Rejected(anyhow!("provider rejected request")));
@@ -567,13 +570,19 @@ pub(crate) fn fill(base: &str, route: &str, value: impl Fn(&str) -> Option<Strin
     Ok(url)
 }
 
-fn build_url(op: &Operation, params: &Map<String, Value>, query: &Map<String, Value>) -> Result<Url> {
+fn build_url(
+    op: &Operation,
+    params: &Map<String, Value>,
+    query: &Map<String, Value>,
+) -> Result<Url> {
     let names = manifest::placeholders(&op.route)?;
     ensure!(
         params.len() == names.len() && params.keys().all(|k| names.contains(&k.as_str())),
         "route parameters do not match the declaration"
     );
-    let mut url = fill(&op.origin, &op.route, |name| params.get(name).and_then(scalar))?;
+    let mut url = fill(&op.origin, &op.route, |name| {
+        params.get(name).and_then(scalar)
+    })?;
     if !query.is_empty() {
         let mut pairs = url.query_pairs_mut();
         for (name, value) in query {

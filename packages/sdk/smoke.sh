@@ -12,6 +12,7 @@ cat > consumer.ts <<'TS'
 import { definePlugin, defineRestPlugin } from "@pmdroid/hoot";
 import { auth } from "@pmdroid/hoot/auth";
 import { defineTools, tool, toolManifest, z } from "@pmdroid/hoot/tools";
+import { accessManifest, credential, defineAccess, http } from "@pmdroid/hoot/access";
 
 const plugin = definePlugin({
   id: "sample",
@@ -43,6 +44,17 @@ const manifest = JSON.parse(toolManifest([tools]));
 if (manifest.version !== 1 || manifest.providers[0].tools[0].name !== "sample_rest_list_items")
   throw Error("SDK smoke test failed");
 if (plugin.id !== "sample" || form.id !== "github_app") throw Error("SDK smoke test failed");
+const access = defineAccess({
+  plugin: "sample_rest",
+  origins: ["https://api.sample.example"],
+  credential: credential.apiKey({
+    fields: [{ name: "key", label: "Key", kind: "secret", max_bytes: 64 }],
+    headers: [{ name: "X-Key", field: "key" }],
+  }),
+  operations: { items: http.get("https://api.sample.example", "/v1/items", { query: ["limit"] }) },
+});
+if (JSON.parse(accessManifest([access])).plugins[0].operations.items.method !== "GET")
+  throw Error("SDK smoke test failed");
 TS
 "$sdk/node_modules/.bin/tsc" --strict --target ES2022 --module NodeNext consumer.ts
 node consumer.js

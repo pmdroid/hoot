@@ -18,7 +18,11 @@ export const oauth = defineAccess({
   operations: {
     items: http.get(API, "/v1/projects/{project}/items", { query: ["limit", "state"] }),
     search: http.post("read", API, "/v1/search", { maxBytes: 65536 }),
-    graph: http.graphql(API, "/graphql", "query Items($first: Int!) { items(first: $first) { id } }"),
+    graph: http.graphql(
+      API,
+      "/graphql",
+      "query Items($first: Int!) { items(first: $first) { id } }",
+    ),
     create: http.post("write", API, "/v1/projects/{project}/items", { timeoutMs: 5000 }),
   },
 });
@@ -47,7 +51,11 @@ export const signed = defineAccess({
   credential: credential.privateKey({
     issuerLabel: "App ID",
     extraFields: [{ name: "installation", label: "Installation ID", kind: "text", max_bytes: 20 }],
-    exchange: { origin: API, route: "/app/installations/{installation}/access_tokens", tokenField: "token" },
+    exchange: {
+      origin: API,
+      route: "/app/installations/{installation}/access_tokens",
+      tokenField: "token",
+    },
   }),
   operations: { repo: http.get(API, "/repos/{owner}/{repo}") },
 });

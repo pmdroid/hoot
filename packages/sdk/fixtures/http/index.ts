@@ -13,7 +13,10 @@ const items = (data: any) => {
 
 export default defineHttpPlugin("http_fixture", {
   items: {
-    plan: (args) => ({ params: { project: text(args.project) }, query: { limit: 5, state: "open" } }),
+    plan: (args) => ({
+      params: { project: text(args.project) },
+      query: { limit: 5, state: "open" },
+    }),
     project: items,
   },
   search: { plan: (args) => ({ body: { query: text(args.query) } }), project: items },
@@ -22,7 +25,10 @@ export default defineHttpPlugin("http_fixture", {
     project: (data) => items(data?.data),
   },
   create: {
-    plan: (args) => ({ params: { project: text(args.project) }, body: { title: text(args.title) } }),
+    plan: (args) => ({
+      params: { project: text(args.project) },
+      body: { title: text(args.title) },
+    }),
     project: (data) => ({ id: text(data?.id) }),
   },
   // Tries to reach a route the access declaration does not list.

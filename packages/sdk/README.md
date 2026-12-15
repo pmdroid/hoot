@@ -122,3 +122,68 @@ Each form ID must be unique and stable across upgrades. A provider can offer mul
 New OAuth registrations default to PKCE and space-separated scopes. The host adds `writeScopes` to the base scopes only when writes are enabled. [Linear](https://github.com/pmdroid/hoot/blob/main/plugins/linear/auth.ts) retains its existing app actor and comma-separated scopes. Leave client values, callback URLs, state and PKCE challenges to the host.
 
 Register the declaration in `packages/sdk/auth-build.ts` and review the provider endpoints and permissions in the Rust host before enabling a service. A declaration alone cannot authorize network requests. Inspect the resulting public metadata with `bun packages/sdk/auth-build.ts /tmp/hoot-auth.json`.
+
+## Declaring network access and credentials (access manifest v1)
+
+New providers do not need Rust code for HTTP, authentication or signing. Declare the service in `plugins/<id>/access.ts`, plan calls with `defineHttpPlugin` in `plugins/<id>/index.ts` and ask a host reviewer to approve the declaration. [access-build.ts](https://github.com/pmdroid/hoot/blob/main/packages/sdk/access-build.ts) finds every `plugins/<id>/access.ts` and writes `access.json` for the Rust broker in [broker.rs](https://github.com/pmdroid/hoot/blob/main/src/broker.rs).
+
+```ts
+import { credential, defineAccess, http } from "@pmdroid/hoot/access";
+
+const API = "https://api.sample.example";
+
+export default defineAccess({
+  plugin: "sample",
+  origins: [API],
+  credential: credential.apiKey({
+    fields: [
+      { name: "api_key", label: "API key", kind: "secret", max_bytes: 128 },
+      { name: "app_key", label: "Application key", kind: "secret", max_bytes: 128 },
+    ],
+    headers: [
+      { name: "X-Api-Key", field: "api_key" },
+      { name: "X-Application-Key", field: "app_key" },
+    ],
+  }),
+  operations: {
+    items: http.get(API, "/v1/projects/{project}/items", { query: ["limit"] }),
+    search: http.post("read", API, "/v1/search", { maxBytes: 65536 }),
+    graph: http.graphql(API, "/graphql", "query Items($first: Int!) { items(first: $first) { id } }"),
+    create: http.post("write", API, "/v1/projects/{project}/items", { timeoutMs: 5000 }),
+  },
+});
+```
+
+- **Origins and routes.** Origins are bare `https://host[:port]` values. Routes are fixed paths whose `{name}` placeholders each fill one whole segment. The host percent-encodes parameters, so `/` and `?` cannot escape a segment, and it refuses `.` and `..` values.
+- **Operations.** `get` reads. `put`, `patch` and `del` write. `post` must state `"read"` or `"write"`, which covers read-only search APIs that only accept POST. `graphql` operations carry a fixed document with exactly one `query` (read) or `mutation` (write). Plans only supply variables.
+- **Limits.** `maxBytes` defaults to 256 KiB and is at most 1 MiB. `timeoutMs` defaults to 12 seconds and is at most 30 seconds. Request bodies are limited to 64 KiB.
+- **Credentials.** `apiKey` places up to four text fields into named headers with an optional `Bearer `, `Token ` or `Basic ` prefix. It cannot use reserved headers such as `Host`, `Cookie` or `Content-Type`. `oauth2` uses host-managed client ID and secret fields, single-use state, PKCE by default, the redirect URI `<public URL>/auth/plugins/<id>/callback` and refresh. `privateKey` keeps an RS256 PEM in the host, which signs a short-lived JWT with `iss` set to the `issuer` field. If `exchange` is set, the host trades the JWT for a token at a declared route, filling placeholders such as `{installation}` from text fields. That is how GitHub App installation tokens work.
+
+The planner names one declared operation per step:
+
+```ts
+import { defineHttpPlugin } from "@pmdroid/hoot";
+
+export default defineHttpPlugin("sample", {
+  items: {
+    plan: (args) => ({ params: { project: args.project }, query: { limit: 5 } }),
+    project: (data) => ({ items: data.items.map((i: any) => ({ id: i.id })) }),
+  },
+});
+```
+
+It returns `{ call: { operation, params, query, body } }`, then `{ done: { data, link: "" } }` after the host replays the response. Plans cannot name URLs, headers, credentials or confirmation flags. The host rejects undeclared query names, missing or extra route parameters, nested values and bodies on GET or DELETE.
+
+### What the host enforces
+
+The broker admits a declaration only if [approved.json](https://github.com/pmdroid/hoot/blob/main/src/broker/approved.json) covers it. That file is host code, kept outside `plugins/` and reviewed separately. Every origin, every operation with its read or write class, the credential kind, approved header names, OAuth endpoints and the token exchange URL must be listed. If any part is not covered, the plugin gets no network access, so editing `access.ts` cannot widen it. Bundled declarations are checked in `cargo test`. Installed plugins will store the same approval shape per version (PAS-3898).
+
+On every request the host rebuilds the URL from the declaration and checks the final origin. It adds the credential itself, enforces the deadline and response ceiling, and refuses 3xx responses instead of following them. Reads are retried with the shared backoff. A write runs only with a host-issued confirmation bound to the request digest (plugin, operation, method, URL and body). That confirmation creates a durable single-use receipt in `plugin_write_receipts` before sending. A timeout, interrupted response or 5xx is recorded as `uncertain` and is never retried automatically. An OAuth grant without write consent cannot write.
+
+OAuth state is stored only as a SHA-256 digest in `plugin_oauth_state`. It is bound to the plugin and dashboard session and consumed by `DELETE … RETURNING`, so consent can start on one replica and finish on another. Grants in `plugin_grants` are encrypted with the workspace key and bound to the plugin and connection. Refresh locks the grant row and rereads it, so replicas racing near expiry rotate the refresh token once. See the [fixture declarations](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/http/access.ts) and the [host acceptance tests](https://github.com/pmdroid/hoot/blob/main/src/broker/tests.rs).
+
+### Migration notes
+
+- Migration `0016_plugin_broker.sql` only adds tables. Existing `connection_credentials`, `plugin_credentials` and the Linear and GitHub OAuth state columns are unchanged, and existing grants, callbacks (`/auth/linear/callback` and `/auth/github/callback`), GitHub App installations, channel grants and environment fallbacks keep working without reconnecting.
+- The Linear and GitHub OAuth destinations used to be hardcoded in `settings/credentials.rs`. They now come from the `oauth` entries in `approved.json`. The values are the same.
+- Bundled providers still use their own host modules until each one moves to `access.ts`. Those conversions are tracked separately.

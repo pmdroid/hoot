@@ -196,7 +196,9 @@ pub(crate) fn graphql_access(document: &str) -> Result<Access> {
     ensure!(
         !document.trim().is_empty()
             && document.len() <= 8192
-            && !document.chars().any(|c| c.is_control() && c != '\n' && c != '\t'),
+            && !document
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
         "invalid GraphQL document"
     );
     let words: Vec<&str> = document
@@ -309,8 +311,13 @@ impl Declaration {
                     ensure!(
                         !h.name.is_empty()
                             && h.name.len() <= 64
-                            && h.name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
-                            && h.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            && h.name
+                                .bytes()
+                                .next()
+                                .is_some_and(|b| b.is_ascii_alphabetic())
+                            && h.name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
                             && !RESERVED.contains(&lower.as_str())
                             && header_value_safe(&h.prefix)
                             && text_field(&h.field)
@@ -361,7 +368,9 @@ impl Declaration {
                     "invalid signature lifetime"
                 );
                 ensure!(
-                    fields.iter().any(|f| f.name == "issuer" && f.kind == "text")
+                    fields
+                        .iter()
+                        .any(|f| f.name == "issuer" && f.kind == "text")
                         && fields
                             .iter()
                             .any(|f| f.name == "private_key" && f.kind == "file"),

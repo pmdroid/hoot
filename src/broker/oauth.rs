@@ -52,14 +52,22 @@ impl Token {
         let get = |name: &str| {
             data[name]
                 .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 4096 && s.bytes().all(|b| b.is_ascii_graphic()))
+                .filter(|s| {
+                    !s.is_empty() && s.len() <= 4096 && s.bytes().all(|b| b.is_ascii_graphic())
+                })
                 .map(str::to_owned)
         };
         let expires = match data.get("expires_in") {
             None | Some(Value::Null) => i64::MAX,
             Some(ttl) => {
-                let ttl = ttl.as_i64().filter(|n| *n > MARGIN).context("invalid expiry")?;
-                Utc::now().timestamp().checked_add(ttl).context("invalid expiry")?
+                let ttl = ttl
+                    .as_i64()
+                    .filter(|n| *n > MARGIN)
+                    .context("invalid expiry")?;
+                Utc::now()
+                    .timestamp()
+                    .checked_add(ttl)
+                    .context("invalid expiry")?
             }
         };
         Ok(Self {
@@ -115,7 +123,11 @@ fn client(declaration: &Declaration) -> Result<Client<'_>> {
     }
 }
 
-async fn secrets(broker: &Broker, plugin: &str, connection: &str) -> Result<(String, Zeroizing<String>)> {
+async fn secrets(
+    broker: &Broker,
+    plugin: &str,
+    connection: &str,
+) -> Result<(String, Zeroizing<String>)> {
     let fields = broker
         .store
         .fields(plugin, connection)
@@ -152,7 +164,10 @@ pub(crate) async fn start(
             .append_pair("state", &state);
         let mut scopes = spec.scopes.to_vec();
         if writes {
-            ensure!(!spec.write_scopes.is_empty(), "plugin declares no write scope");
+            ensure!(
+                !spec.write_scopes.is_empty(),
+                "plugin declares no write scope"
+            );
             scopes.extend_from_slice(spec.write_scopes);
         }
         if !scopes.is_empty() {
@@ -198,7 +213,12 @@ pub(crate) async fn finish(
     ensure!(!state.is_empty() && state.len() <= 128, "invalid state");
     let pending = broker
         .store
-        .take_state(&state_digest(state), plugin, session, Utc::now().timestamp())
+        .take_state(
+            &state_digest(state),
+            plugin,
+            session,
+            Utc::now().timestamp(),
+        )
         .await?
         .context("invalid or expired state")?;
     ensure!(!code.is_empty() && code.len() <= 4096, "invalid code");
@@ -255,7 +275,10 @@ pub(super) async fn authorization(
     if current.fresh() {
         return Ok(current.header());
     }
-    let refresh = current.refresh.as_deref().context("grant cannot be refreshed")?;
+    let refresh = current
+        .refresh
+        .as_deref()
+        .context("grant cannot be refreshed")?;
     let data = broker
         .token(
             spec.token_url,
