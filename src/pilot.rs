@@ -15,6 +15,11 @@ mod approvals;
 mod checkpoints;
 mod projects;
 mod signals;
+pub(crate) async fn channel_fixture(db: PgPool) -> (App, Arc<FakeSlack>) {
+    let pilot = Pilot::new(db).await.unwrap();
+    (pilot.app, pilot.slack)
+}
+
 struct Pilot {
     app: App,
     slack: Arc<FakeSlack>,
@@ -1443,7 +1448,7 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
             json!({
                "type":"interactive","envelope_id":"env","payload":{
                "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":user},
-               "container":{"type":"message","channel_id":"C1","message_ts":message},
+               "container":{"type":"message","channel_id":"C1","is_ephemeral":true,"message_ts":message},
                "actions":[{"type":"button","action_id":format!("hoot_{verb}"),"block_id":format!("proposal:{id}"),"value":id}]
             }})
         };
@@ -1461,6 +1466,7 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
         let mut forged = click("U2", &ts, "confirm");
         forged["payload"]["message"] = json!({"thread_ts":"999.000001"});
         slack::commit(&p.app, &forged).await?;
+        forged["payload"]["container"]["is_ephemeral"] = json!(false);
         forged["payload"]["message"] = json!({"is_ephemeral":true});
         slack::commit(&p.app, &forged).await?;
         slack::commit(&p.app, &click("U1", &ts, "confirm")).await?;
@@ -1493,6 +1499,7 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
         assert_eq!(result["ts"], ts);
         assert_eq!(result["channel"], "C1");
         for edit in updates.iter() {
+            assert_eq!(edit["user"], "U2");
             assert!(
                 edit["blocks"]
                     .as_array()
@@ -2262,7 +2269,10 @@ async fn slack_answers_precede_automatic_repository_learning(db: PgPool) -> Resu
         assert_eq!(worker::learn_one(app).await, None);
         let prompts = pilot.providers.prompts.lock().unwrap();
         let prompt = prompts.last().unwrap();
-        assert_eq!(prompt["messages"][1]["content"], text);
+        let transcript = prompt["messages"][1]["content"].as_str().unwrap();
+        assert!(transcript.starts_with("Checkout lives in example/old."));
+        assert!(transcript.ends_with(text));
+        assert!(!transcript.contains("Thanks"));
         assert_eq!(prompt["messages"].as_array().unwrap().len(), 2);
         assert_eq!(prompt["tools"][0]["function"]["name"], "submit");
     }

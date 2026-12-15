@@ -662,7 +662,7 @@ async fn record_receipt(
         "UPDATE queue_runs SET stage='sent', slack_parts=NULL, reply_seq=$2, reply_ts=$3, token=NULL, lease_until=NULL,
             learn_pending=(learn_pending AND admitted AND channel LIKE 'C%' AND watch_parent IS NULL
              AND proposal IS NULL AND ts NOT LIKE 'button:%' AND grants IS NOT NULL
-             AND btrim(answer)<>'' AND btrim($3)<>'' AND octet_length(text) BETWEEN 1 AND 384)
+             AND btrim(answer)<>'' AND btrim($3)<>'' AND edit_of IS NULL)
          WHERE id=$1 AND ($4::uuid IS NULL OR (token=$4 AND lease_until > clock_timestamp()))",
     )
     .bind(id)

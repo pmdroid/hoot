@@ -3,6 +3,7 @@
 mod extract;
 mod facts;
 mod privacy;
+mod thread;
 use super::NoteMaintenance;
 use crate::{
     Access, App, Grant, broker,
@@ -86,9 +87,6 @@ impl Turn {
         app: &App,
         extract: impl AsyncFnOnce(&str) -> Result<extract::Batch, Error>,
     ) -> Result<&'static str, Error> {
-        if !privacy::eligible(&self.text) {
-            return Ok("skipped");
-        }
         let source = self.source(app)?;
         let audience = Audience {
             scope: &source.scope,
@@ -96,27 +94,35 @@ impl Turn {
             pinned: Some(&self.grants),
         };
         let worker = NoteMaintenance(());
+        let thread = thread::Thread::load(app, self, &source.scope.key(&app.config)?).await?;
+        let prompt = thread.prompt();
         worker
             .reserve_call(app, &audience, &source, self.token, &self.root, &self.text)
             .await?;
-        let batch = extract(&self.text).await?;
-        let facts = Fact::validate(&self.text, batch);
+        if prompt.is_empty() {
+            return Ok("skipped");
+        }
+        let batch = extract(&prompt).await?;
+        let facts = thread.validate(batch);
         if facts.is_empty() {
             return Ok("skipped");
         }
         let mut pending = Vec::new();
-        for fact in facts {
+        for (fact, current, at) in facts {
             let path = fact.path();
             let ticket = worker
                 .admit_claim(app, &audience, &path, source.clone(), self.token)
                 .await?;
-            pending.push((fact, path, ticket));
+            pending.push((fact, path, ticket, current, at));
         }
         for _ in 0..3 {
             let files = audience.search(app, "").await?;
             let mut changes = Vec::new();
-            for (fact, path, ticket) in &pending {
+            for (fact, path, ticket, current, at) in &pending {
                 let old = files.iter().find(|f| &f.path == path);
+                if !current && old.is_some() {
+                    continue;
+                }
                 if let Some(markdown) = fact.merge(&source, old.map(|f| &f.current)) {
                     changes.push((
                         ticket,
@@ -124,7 +130,7 @@ impl Turn {
                             title: fact.title(),
                             markdown,
                             expected: old.map(|f| (f.id, f.current.revision)),
-                            expires_at: source.expires_at,
+                            expires_at: *at + chrono::Duration::days(30),
                         },
                     ));
                 }

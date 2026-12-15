@@ -180,6 +180,10 @@ impl NoteMaintenance {
               AND team_id=$7 AND generation=$8 AND actor=$9 AND root=$10 AND text=$11
               AND grants=$12 AND ts::numeric*1000000=$13::bigint
               AND received_at + interval '24 hours' > clock_timestamp()
+              AND EXISTS (SELECT FROM queue_threads t WHERE
+                  (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=
+                  (queue_runs.team_id,queue_runs.generation,queue_runs.channel,queue_runs.root,queue_runs.scope_revision)
+                  AND NOT t.muted AND queue_runs.cutoff>t.forgotten_through FOR UPDATE)
               AND EXISTS (SELECT 1 FROM note_scopes WHERE scope=$3 AND purged_at<$4)",
         )
         .bind(source.run)
@@ -269,7 +273,11 @@ impl NoteMaintenance {
                 WHERE id=$1 AND token=$2 AND stage='sent' AND NOT learn_pending AND admitted
                   AND team_id=$3 AND generation=$4 AND channel=$5 AND scope_revision=$6
                   AND actor=$7 AND grants=$8 AND received_at=$9 AND ts::numeric*1000000=$10::bigint AND text=$11
-                  AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()",
+                  AND EXISTS (SELECT FROM queue_threads t WHERE
+                  (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=
+                  (queue_runs.team_id,queue_runs.generation,queue_runs.channel,queue_runs.root,queue_runs.scope_revision)
+                  AND NOT t.muted AND queue_runs.cutoff>t.forgotten_through FOR UPDATE)
+              AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()",
             )
             .bind(ticket.source.run)
             .bind(token)

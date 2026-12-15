@@ -26,7 +26,7 @@ const DECISION: &str = "After yesterday’s incident we decided to migrate from 
 
 fn check_request(body: &Value, text: &str) {
     assert_eq!(body["model"], "google/gemini-2.5-flash-lite");
-    assert_eq!(body["max_tokens"], 96);
+    assert_eq!(body["max_tokens"], 256);
     assert_eq!(
         body["provider"],
         json!({"allow_fallbacks":false,"require_parameters":true,"data_collection":"deny",
@@ -105,9 +105,9 @@ async fn failures_spend_only_one_call() {
     for (path, bad) in [
         ("/usage", Value::Null),
         ("/usage/total_tokens", json!(123)),
-        ("/usage/cost", json!(0.00031)),
-        ("/usage/completion_tokens", json!(97)),
-        ("/usage/prompt_tokens", json!(1025)),
+        ("/usage/cost", json!(0.00191)),
+        ("/usage/completion_tokens", json!(257)),
+        ("/usage/prompt_tokens", json!(8193)),
         ("/choices/0/message/refusal", json!("PLANTED-REFUSAL")),
         ("/choices/0/finish_reason", json!("length")),
         (
@@ -251,22 +251,32 @@ async fn setup(db: PgPool) -> App {
 }
 
 async fn deliver(app: &App, n: i32, text: &str) -> Turn {
-    let ts = format!("{n}.0");
+    deliver_in(
+        app,
+        n,
+        &format!("{n}.000000"),
+        "U1",
+        text,
+        "Unsupported claim about example/other",
+    )
+    .await
+}
+
+async fn deliver_in(app: &App, n: i32, root: &str, actor: &str, text: &str, answer: &str) -> Turn {
+    let ts = format!("{n}.000000");
     let event = Event {
         team_id: "T1".into(),
         event_id: format!("E{n}"),
         channel: "C1".into(),
-        actor: "U1".into(),
-        ts: ts.clone(),
-        root: ts,
+        actor: actor.into(),
+        ts,
+        root: root.into(),
         text: text.into(),
         mention: true,
     };
     assert!(queue::admit(app, &event).await.unwrap());
     let job = queue::claim(app).await.unwrap().unwrap();
-    queue::complete(app, &job, "Unsupported claim about example/other")
-        .await
-        .unwrap();
+    queue::complete(app, &job, answer).await.unwrap();
     assert!(claim(app).await.unwrap().is_none());
     let out = queue::claim(app).await.unwrap().unwrap();
     assert!(queue::mark_sending(app, &out).await.unwrap());
@@ -483,7 +493,7 @@ async fn silent_notice_uncertain_and_expired_runs_never_reach_extraction(db: PgP
 
 #[sqlx::test]
 #[ignore = "requires disposable PostgreSQL"]
-async fn original_statements_only_and_no_unvalidated_writes(db: PgPool) {
+async fn screened_statements_only_and_no_unvalidated_writes(db: PgPool) {
     let app = setup(db).await;
     for (n, text) in [OWNER, DECISION].into_iter().enumerate() {
         let turn = deliver(&app, n as i32 + 1, text).await;
@@ -612,6 +622,7 @@ async fn batch_replay_late_events_and_competing_moves(db: PgPool) {
 async fn invalidation_during_extraction_fences_publication(db: PgPool) {
     let app = setup(db).await;
     for (n, sql) in [
+        "UPDATE queue_threads SET forgotten_through=seq",
         "UPDATE queue_runs SET text='Other text' WHERE token IS NOT NULL",
         "UPDATE queue_runs SET expires_at=now() WHERE token IS NOT NULL",
         "UPDATE channel_settings SET scope_revision=scope_revision+1",
@@ -636,5 +647,67 @@ async fn invalidation_during_extraction_fences_publication(db: PgPool) {
             .await
             .unwrap(),
         0
+    );
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn teammates_and_delivered_investigation_share_one_learning_call(db: PgPool) {
+    let (app, slack) = crate::pilot::channel_fixture(db).await;
+    let now = Utc::now().timestamp() as i32;
+    let root = format!("{}.000000", now - 10);
+    let unrelated = deliver(&app, now - 20, MOVED).await;
+    let empty = async |_: &str| Ok(extract::Batch { candidates: vec![] });
+    unrelated.learn(&app, empty).await.unwrap();
+    let first = deliver_in(
+        &app,
+        now - 10,
+        &root,
+        "U1",
+        OWNER,
+        "Backoff fixed timeouts.",
+    )
+    .await;
+    first.learn(&app, empty).await.unwrap();
+    *slack.thread_page.lock().unwrap() = Some(json!({"messages":[
+        {"ts":root,"user":"U1","text":OWNER},
+        {"ts":format!("{}.000000",now-6),"thread_ts":root,"user":"U3","text":"Checkout runs on Kafka."},
+        {"ts":format!("{}.000000",now-3),"thread_ts":root,"user":"U3","text":"API key: private. Billing runs on Kafka."},
+        {"ts":format!("{}.000000",now-2),"thread_ts":root,"bot_id":"B1","text":"Billing runs on Kafka."}
+    ]}));
+    let cause = "Connection pool exhaustion caused checkout timeouts.";
+    let question = "What happened in production? ".repeat(20);
+    let answer = format!(
+        "**Root cause:** {cause}\nBilling runs on Kafka.\n- Fix: Retries resolved checkout timeouts."
+    );
+    let last = deliver_in(&app, now, &root, "U2", &question, &answer).await;
+    let outcome=last.learn(&app,async |text|{
+        assert!(text.contains(OWNER),"{text}");
+        assert!(text.contains("Checkout runs on Kafka."),"{text}");
+        assert!(text.contains("[investigation] Backoff fixed timeouts."));
+        assert!(text.contains(cause));
+        assert!(text.contains("Retries resolved checkout timeouts."));
+        assert!(!text.contains("Billing") && !text.contains("private") && !text.contains("example/"));
+        Ok(serde_json::from_value(json!({"candidates":[owner(OWNER),
+            {"kind":"troubleshooting","subject":"checkout-timeouts","value":"connection-pool-exhaustion","correction":false,"evidence":cause}]})).unwrap())
+    }).await;
+    assert_eq!(outcome, Ok("published"));
+    let source = last.source(&app).unwrap();
+    let audience = Audience {
+        scope: &source.scope,
+        actor: "U1",
+        pinned: None,
+    };
+    let files = audience.search(&app, "").await.unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(
+        files
+            .iter()
+            .any(|f| f.current.markdown == "Investigation: connection-pool-exhaustion")
+    );
+    assert!(
+        files
+            .iter()
+            .any(|f| f.current.markdown == "Reported: platform")
     );
 }

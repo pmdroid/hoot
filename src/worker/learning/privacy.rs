@@ -1,5 +1,4 @@
-// Screen the entire original message. Never strip a suspicious part and
-// forward the rest. Punctuation is deliberately limited to short prose.
+// Screen each complete evidence excerpt. Punctuation is deliberately limited to short prose.
 pub(super) fn eligible(text: &str) -> bool {
     if text.len() > 384 {
         return false;
@@ -134,4 +133,78 @@ fn statement(s: &str) -> bool {
         }
     }
     true
+}
+
+// Indicators that can qualify or invalidate other lines in the same message.
+const HAZARDS: &str = "
+dm dms sensitive payroll otp jwt ssh key pin auth pat maybe possibly likely might could
+uncertain unconfirmed hypothesis suspected not never false wrong if speculation probably
+potential possible hypothetical unless doubt rumor no unclear allegedly retracted unsure
+perhaps unlikely supposedly speculative conjecture";
+
+/// Never truncate an assertion, strip negation or concatenate separate messages.
+pub(super) fn statements(text: &str) -> Vec<&str> {
+    if text.len() > 65536 || text.contains("```") {
+        return vec![];
+    }
+    let lower = text.to_lowercase();
+    let compact: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
+    if MARKERS
+        .split_whitespace()
+        .filter(|m| *m != "http")
+        .any(|m| compact.contains(m))
+        || lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            HAZARDS
+                .split_ascii_whitespace()
+                .any(|hazard| hazard == word)
+        })
+        || text.contains(['{', '}', '=', '@'])
+    {
+        return vec![];
+    }
+    if eligible(text) {
+        return vec![text];
+    }
+    text.lines()
+        .flat_map(|line| {
+            let line = line.trim();
+            let line = line
+                .strip_prefix("- ")
+                .or_else(|| line.strip_prefix("• "))
+                .unwrap_or(line);
+            let line = [
+                "Root cause:",
+                "Conclusion:",
+                "Fix:",
+                "Finding:",
+                "Resolution:",
+            ]
+            .iter()
+            .find_map(|label| line.trim_start_matches('*').strip_prefix(label))
+            .map(|rest| rest.trim_start_matches('*').trim())
+            .unwrap_or(line);
+            let line = line.trim_matches('*');
+            // Only split long prose at sentence boundaries, never inside
+            // a URL, host name, code span or inline payload.
+            if line.contains(['`', '>', '<', ':', '?', '[', ']']) || line.contains("..") {
+                return Vec::new();
+            }
+            if eligible(line) {
+                return vec![line];
+            }
+            let mut statements = Vec::new();
+            let mut rest = line;
+            while let Some((sentence, next)) = rest.split_once(". ") {
+                let full = &rest[..sentence.len() + 1];
+                if eligible(full) {
+                    statements.push(full);
+                }
+                rest = next.trim_start();
+            }
+            if eligible(rest) {
+                statements.push(rest);
+            }
+            statements
+        })
+        .collect()
 }

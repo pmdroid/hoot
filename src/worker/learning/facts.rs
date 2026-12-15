@@ -16,6 +16,7 @@ pub(super) struct Fact {
     previous: Option<String>,
     candidate: Claim,
     correction: bool,
+    pub(super) investigation: bool,
 }
 
 fn slug(s: &str) -> bool {
@@ -233,7 +234,7 @@ impl Fact {
             [s, "is", "caused", "by", v] | [s, "indicate" | "indicates", v] => {
                 ("troubleshooting", s, v, false)
             }
-            _ => return None,
+            _ => return Self::finding(&words, corrected.is_some()),
         };
         if !slug(subject)
             || !(if kind == "repository" {
@@ -251,8 +252,78 @@ impl Fact {
                 value: value.to_string(),
             },
             previous,
+            investigation: false,
             correction: correction || corrected.is_some(),
         })
+    }
+
+    fn finding(words: &[&str], correction: bool) -> Option<Self> {
+        fn phrase(words: &[&str]) -> Option<String> {
+            let words = words.strip_prefix(&["the"]).unwrap_or(words);
+            if !(1..=4).contains(&words.len())
+                || !words.iter().all(|w| {
+                    slug(w)
+                        && !matches!(
+                            *w,
+                            "by" | "were"
+                                | "are"
+                                | "caused"
+                                | "fixed"
+                                | "resolved"
+                                | "suspected"
+                                | "unconfirmed"
+                                | "possible"
+                                | "potential"
+                                | "seems"
+                                | "appears"
+                                | "seem"
+                                | "possible-cause"
+                        )
+                })
+            {
+                return None;
+            }
+            let id = words.join("-");
+            slug(&id).then_some(id)
+        }
+        let i = words
+            .iter()
+            .position(|w| matches!(*w, "fixed" | "resolved" | "caused"))?;
+        let kind = if words[i] == "caused" {
+            "troubleshooting"
+        } else {
+            "fix"
+        };
+        let (left, right) = (&words[..i], &words[i + 1..]);
+        let (subject, value) = match (left, right) {
+            ([s @ .., "was" | "were" | "is" | "are"], ["by", v @ ..]) => (s, v),
+            _ => (right, left),
+        };
+        Some(Self {
+            previous: None,
+            investigation: false,
+            correction,
+            candidate: Claim {
+                kind,
+                subject: phrase(subject)?,
+                value: phrase(value)?,
+            },
+        })
+    }
+
+    pub(super) fn is_finding(line: &str) -> bool {
+        line.split(['.', '。'])
+            .any(|s| Self::parse(s).is_some_and(|f| f.conclusion()))
+    }
+    pub(super) fn contradicted_by(&self, line: &str) -> bool {
+        line.split(['.', '。'])
+            .flat_map(|s| s.split(" and "))
+            .filter_map(Self::parse)
+            .any(|f| f.path() == self.path() && f.candidate != self.candidate)
+    }
+
+    pub(super) fn conclusion(&self) -> bool {
+        !self.correction && matches!(self.candidate.kind, "fix" | "troubleshooting")
     }
 
     pub(super) fn path(&self) -> String {
@@ -277,7 +348,9 @@ impl Fact {
                 .grants
                 .iter()
                 .any(|g| g.resource["service"] == c.subject && g.resource["repository"] == c.value);
-        let label = if verified {
+        let label = if self.investigation {
+            "Investigation"
+        } else if verified {
             "Verified"
         } else if self.correction && c.kind == "repository" {
             "Reported move"
@@ -288,7 +361,10 @@ impl Fact {
         let Some(old) = old else { return Some(line) };
         let primary = old.markdown.lines().next()?;
         let (strength, value) = primary.split_once(": ")?;
-        if !matches!(strength, "Verified" | "Reported move" | "Reported") {
+        if !matches!(
+            strength,
+            "Verified" | "Reported move" | "Reported" | "Investigation"
+        ) {
             return None;
         }
         if old.sources.iter().any(|s| s.run == source.run) {
