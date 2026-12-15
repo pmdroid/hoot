@@ -11,12 +11,12 @@ use axum::{
 };
 use std::sync::Mutex;
 
-const FIXTURE_APPROVAL: &str = r#"{
+pub(crate) const FIXTURE_APPROVAL: &str = r#"{
   "version": 1,
   "plugins": {
     "http_fixture": {
       "origins": ["https://api.fixture.example"],
-      "operations": {"items": "read", "search": "read", "graph": "read", "create": "write"},
+      "operations": {"items": "read", "detail": "read", "search": "read", "graph": "read", "create": "write"},
       "credential": {"kind": "oauth2",
         "authorization_url": "https://auth.fixture.example/oauth/authorize",
         "token_url": "https://auth.fixture.example/oauth/token"}
@@ -37,7 +37,7 @@ const FIXTURE_APPROVAL: &str = r#"{
 const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/access-fixtures.json"));
 const PUBLIC: &str = "https://hoot.example";
 
-fn registry(approval: &str) -> Registry {
+pub(crate) fn registry(approval: &str) -> Registry {
     Registry::new(
         manifest::parse(MANIFEST).unwrap(),
         &policy::parse(approval).unwrap(),
@@ -182,7 +182,7 @@ async fn serve() -> (Arc<Service>, String, tokio::task::JoinHandle<()>) {
     (service, url, server)
 }
 
-fn client() -> reqwest::Client {
+pub(crate) fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

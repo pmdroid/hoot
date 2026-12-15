@@ -36,7 +36,7 @@ pub(crate) fn manifest() -> Value {
     m["providers"]
         .as_array_mut()
         .unwrap()
-        .retain(|p| p["id"] != "memo_fixture");
+        .retain(|p| p["id"] != "memo_fixture" && p["id"] != "http_fixture");
     let mut extra = tool(&mut m, "datadog_search_logs").clone();
     extra["name"] = json!("datadog_recent_errors");
     extra["local_name"] = json!("recent_errors");

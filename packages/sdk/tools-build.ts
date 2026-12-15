@@ -20,6 +20,7 @@ const FIXTURES = [
   "packages/sdk/fixtures/skills/tools.ts",
   "packages/sdk/fixtures/graphql/tools.ts",
   "packages/sdk/fixtures/memo/tools.ts",
+  "packages/sdk/fixtures/http/tools.ts",
 ];
 
 async function declarations(): Promise<[string, string | undefined][]> {

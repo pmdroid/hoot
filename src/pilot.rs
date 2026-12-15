@@ -1940,6 +1940,7 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
 
 mod credentials;
 
+mod http;
 mod plugin_tools;
 
 // An operator can follow each request from admission to its terminal state
