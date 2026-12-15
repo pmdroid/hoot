@@ -104,7 +104,7 @@ pub(super) async fn run(
         call: call.clone(),
     });
     #[cfg(test)]
-    let broker = match &app.tools.endpoint {
+    let broker = match app.tools.endpoint.as_ref().or(app.setup.endpoint.as_ref()) {
         Some(url) => broker.with_rewrite(url),
         None => broker,
     };

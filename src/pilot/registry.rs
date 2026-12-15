@@ -146,7 +146,10 @@ async fn replicas_pin_retries_and_revoke_without_notifications(db: PgPool) -> Re
     sqlx::query("INSERT INTO channel_grants(team_id,generation,channel,scope_revision,plugin_id,connection_id,operation,resource,capabilities,connection_revision,approved)
         SELECT team_id,generation,channel,scope_revision,'queue','shared','read','{}',ARRAY['queue'],1,true FROM channel_settings WHERE channel='C1'").execute(&db).await?;
     assert!(queue::admit(a, &question(1, "U1", "check items")).await?);
-    let job = queue::claim(&b).await?.unwrap();
+    let job = queue::claim(a).await?.unwrap();
+    let first = &start.installed["queue"];
+    let abandoned = first.broker(a, "queue", Some((&job, crate::Access::Read)));
+    abandoned.plan("queue", "items", json!({})).await?;
     let stable = skills(&b, &job, "queue").await?;
     let update = release("update", 1, true).to_string();
     let (x, y) = tokio::join!(apply(a, &update), apply(&b, &update));
@@ -164,6 +167,14 @@ async fn replicas_pin_retries_and_revoke_without_notifications(db: PgPool) -> Re
         .await?;
     let retry = queue::claim(&b).await?.unwrap();
     assert_eq!(retry.id, job.id);
+    assert!(abandoned.plan("queue", "items", json!({})).await.is_err());
+    assert!(
+        second
+            .broker(&b, "queue", Some((&retry, crate::Access::Read)))
+            .plan("queue", "items", json!({}))
+            .await
+            .is_err()
+    );
     assert_eq!(skills(&b, &retry, "queue").await?, stable);
     let mut pinned = load(&b, Some(&retry)).await?;
 
@@ -263,6 +274,339 @@ async fn rollback_to_another_publisher_needs_fresh_review(db: PgPool) -> Result<
     assert_eq!(
         load(&a, None).await?.installed["queue"].digest,
         digest(FIRST)
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn replica_refuses_unsettled_write_after_parent_loss(db: PgPool) -> Result<()> {
+    use crate::{
+        broker::store::{Receipt, Store},
+        settings::grants::PgStore,
+    };
+    let p = Pilot::new(db.clone()).await?;
+    let b = fixtures::app(PgPool::connect_with((*db.connect_options()).clone()).await?).await;
+    let receipt = Receipt {
+        id: "confirmed-once",
+        plugin: "queue",
+        connection: "shared",
+        operation: "create",
+        digest: &digest(FIRST),
+    };
+    PgStore(p.app.clone()).begin_write(&receipt).await?;
+    drop(p);
+    assert!(PgStore(b).begin_write(&receipt).await.is_err());
+    let states: Vec<String> = sqlx::query_scalar("SELECT status FROM plugin_write_receipts")
+        .fetch_all(&db)
+        .await?;
+    assert_eq!(states, ["started"]);
+    Ok(())
+}
+
+async fn dashboard(
+    app: &App,
+    headers: &HeaderMap,
+    path: &str,
+    body: Option<Value>,
+    status: StatusCode,
+) -> Result<Value> {
+    let mut req = if let Some(value) = body {
+        Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(value.to_string()))?
+    } else {
+        Request::get(path).body(Body::empty())?
+    };
+    req.headers_mut().extend(headers.clone());
+    let response = web::router(app.clone()).oneshot(req).await?;
+    let actual = response.status();
+    let bytes = to_bytes(response.into_body(), 128 * 1024).await?;
+    let data: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(actual, status, "{path} {data}");
+    Ok(data)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn dashboard_install(db: PgPool) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut p = Pilot::new(db.clone()).await?;
+    let mut other =
+        fixtures::app(PgPool::connect_with((*db.connect_options()).clone()).await?).await;
+    other.slack = p.slack.clone();
+    let local = |bytes: &[u8]| json!({"kind":"local","bytes":STANDARD.encode(bytes)});
+    let stage = "/api/apps/stage";
+    let installs = "/api/apps/installs";
+    let (cookie, csrf) = auth::fixture_session(&p.app, "U2").await?;
+    let mut rejected = p.headers.clone();
+    rejected.insert(header::COOKIE, cookie.parse()?);
+    rejected.insert("x-csrf-token", csrf.parse()?);
+    dashboard(
+        &p.app,
+        &rejected,
+        stage,
+        Some(local(FIRST)),
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    let mut broken = FIRST.to_vec();
+    broken.push(b' ');
+    dashboard(
+        &p.app,
+        &p.headers,
+        stage,
+        Some(local(&broken)),
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+    let staged = p.post(stage, local(FIRST)).await?;
+    let list = dashboard(&other, &p.headers, installs, None, StatusCode::OK).await?;
+    assert_eq!(list["pending"][0]["id"], staged["id"]);
+    let review = dashboard(
+        &other,
+        &p.headers,
+        "/api/apps/review",
+        Some(staged),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(review["candidate"]["skills"].as_array().unwrap().len(), 3);
+    let approve = |id: &Value, bytes: &[u8]| json!({"id":id,"digest":digest(bytes),"approve_capabilities":true,"action":"approve"});
+    let first = approve(&review["id"], FIRST);
+    dashboard(
+        &other,
+        &p.headers,
+        installs,
+        Some(first.clone()),
+        StatusCode::OK,
+    )
+    .await?;
+    dashboard(
+        &p.app,
+        &p.headers,
+        installs,
+        Some(first),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    let view = load(&p.app, None).await?;
+    let schema = &view.setup.entry("queue").unwrap().revision;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM channel_grants WHERE plugin_id='queue'")
+            .fetch_one(&db)
+            .await?,
+        0
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let mut broader: Value = serde_json::from_slice(SECOND)?;
+    broader["manifest.json"]["access"]["plugins"][0]["origins"] =
+        json!(["https://api.queue.example", "https://more.example"]);
+    let version = broader["manifest.json"]["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bytes = serde_json::to_vec(&broader)?;
+    let (tgz, sri) = crate::registry::npm::tests::package("@fixture/queue", &version, &bytes)?;
+    let dist = json!({"_npmUser":{"name":"fixture"},"name":"@fixture/queue","version":version,"dist":{"integrity":sri,"tarball":format!("https://registry.npmjs.org/@fixture/queue/-/queue-{version}.tgz")}});
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = hits.clone();
+    let router = axum::Router::new()
+        .route(
+            "/@fixture%2Fqueue/latest",
+            axum::routing::get(move || async move { axum::Json(dist) }),
+        )
+        .route(
+            &format!("/@fixture/queue/-/queue-{version}.tgz"),
+            axum::routing::get(move || async move { tgz }),
+        )
+        .route(
+            "/items",
+            axum::routing::get(move |headers: HeaderMap| {
+                let calls = calls.clone();
+                async move {
+                    assert_eq!(headers["X-Api-Key"], "fixture-secret-queue");
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({"items":[1,2]}))
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    p.app.http = crate::broker::tests::client();
+    Arc::get_mut(&mut p.app.setup).unwrap().endpoint = Some(base);
+    let test=p.post("/api/apps/setup/queue/test",json!({"schema_revision":schema,"auth":"queue","fields":{"api_key":"fixture-secret-queue"}})).await?;
+    dashboard(&other,&p.headers,"/api/apps/setup/queue/save",Some(json!({"revision":0,"schema_revision":schema,"auth":"queue","candidate":test["candidate"]})),StatusCode::OK).await?;
+    let activation = json!({"revision":workspace(&p.app).await?.revision,"channel":"C1","plugin":{"id":"queue","revision":1,"connection":1}});
+    let mut refused = activation.clone();
+    refused["channel"] = json!("C2");
+    dashboard(
+        &p.app,
+        &p.headers,
+        "/api/settings/activate",
+        Some(refused),
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+    p.post("/api/settings/activate", activation.clone()).await?;
+    dashboard(
+        &other,
+        &p.headers,
+        "/api/settings/activate",
+        Some(activation),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert!(queue::admit(&p.app, &question(1, "U1", "check items")).await?);
+    let job = queue::claim(&other).await?.unwrap();
+    assert!(skills(&other, &job, "queue").await.is_ok());
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("queue_items", json!({}))]),
+        smart_reply("Two items in the queue."),
+    ]);
+    worker::process(&p.app, &job).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert!(
+        p.slack
+            .sent
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .3
+            .contains("Two items")
+    );
+    let next = p
+        .post(
+            stage,
+            json!({"kind":"npm","name":"@fixture/queue","version":""}),
+        )
+        .await?;
+    let review = p.post("/api/apps/review", next.clone()).await?;
+    assert_eq!(
+        review["candidate"]["access"]["origins"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(review["evidence"]["account"], "fixture");
+    let update = approve(&next["id"], &bytes);
+    let mut denied = update.clone();
+    denied["approve_capabilities"] = json!(false);
+    dashboard(
+        &other,
+        &p.headers,
+        installs,
+        Some(denied),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert_eq!(
+        load(&other, None).await?.installed["queue"].digest,
+        digest(FIRST)
+    );
+    let race = |app: App| {
+        let mut req = Request::post(installs)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(update.to_string()))
+            .unwrap();
+        req.headers_mut().extend(p.headers.clone());
+        web::router(app).oneshot(req)
+    };
+    let (a, b) = tokio::join!(race(p.app.clone()), race(other.clone()));
+    let mut codes = [a.unwrap().status(), b.unwrap().status()];
+    codes.sort();
+    assert_eq!(codes, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM channel_grants WHERE plugin_id='queue' AND approved"
+        )
+        .fetch_one(&db)
+        .await?,
+        0
+    );
+    let rollback = p
+        .post(
+            stage,
+            json!({"kind":"rollback","plugin":"queue","revision":2,"digest":digest(FIRST)}),
+        )
+        .await?;
+    dashboard(
+        &other,
+        &p.headers,
+        installs,
+        Some(approve(&rollback["id"], FIRST)),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        load(&p.app, None).await?.installed["queue"].digest,
+        digest(FIRST)
+    );
+    dashboard(
+        &other,
+        &p.headers,
+        installs,
+        Some(json!({"action":"disable","plugin":"queue","revision":3})),
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(skills(&p.app, &job, "queue").await.is_err());
+    p.post(
+        installs,
+        json!({"action":"remove","plugin":"queue","revision":4}),
+    )
+    .await?;
+    server.abort();
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn dashboard_oauth_login(db: PgPool) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let p = Pilot::new(db.clone()).await?;
+    let mut data: Value = serde_json::from_slice(FIRST)?;
+    let m = &mut data["manifest.json"];
+    let fields = json!([{"name":"client_id","kind":"text","label":"Client ID","max_bytes":128},{"name":"client_secret","kind":"secret","label":"Client secret","max_bytes":128}]);
+    m["access"]["plugins"][0]["credential"] = json!({"kind":"oauth2","fields":fields,"authorization_url":"https://auth.queue.example/login","token_url":"https://auth.queue.example/token","scopes":["read"],"write_scopes":[],"pkce":true,"separator":" "});
+    let setup = &mut m["setup"]["plugins"][0];
+    setup["auth"][0]["kind"] = json!("oauth2");
+    setup["auth"][0]["fields"] = fields;
+    setup["revision"] = json!(settings::setup::manifest::revision(setup)?);
+    let bytes = serde_json::to_vec(&data)?;
+    let staged = p
+        .post(
+            "/api/apps/stage",
+            json!({"kind":"local","bytes":STANDARD.encode(&bytes)}),
+        )
+        .await?;
+    p.post("/api/apps/installs",json!({"action":"approve","id":staged["id"],"digest":digest(&bytes),"approve_capabilities":true})).await?;
+    let view = load(&p.app, None).await?;
+    let schema = &view.setup.entry("queue").unwrap().revision;
+    let description = dashboard(
+        &p.app,
+        &p.headers,
+        "/api/apps/setup/queue",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(description["connected"], false);
+    let result=p.post("/api/apps/setup/queue/connect",json!({"revision":0,"auth":"queue","schema_revision":schema,"fields":{"client_id":"test-client","client_secret":"fixture-secret-oauth"}})).await?;
+    let mut other = fixtures::app(db).await;
+    other.slack = p.slack.clone();
+    let mut request = Request::get(result["location"].as_str().unwrap()).body(Body::empty())?;
+    request.headers_mut().extend(p.headers.clone());
+    let response = web::router(other).oneshot(request).await?;
+    let url = response.headers()[header::LOCATION].to_str()?;
+    assert!(
+        url.starts_with("https://auth.queue.example/login?")
+            && url.contains("state=")
+            && url.contains("code_challenge=")
+            && !url.contains("fixture-secret")
     );
     Ok(())
 }

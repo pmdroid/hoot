@@ -332,6 +332,13 @@ impl Broker {
         Ok(())
     }
 
+    async fn accept_step(&self) -> Result<()> {
+        if let Some(runtime) = &self.runtime {
+            runtime.check().await?;
+        }
+        self.check().await
+    }
+
     /// Run the plugin's planner and validate the single call it asks for.
     pub async fn plan(&self, plugin: &str, operation: &str, args: Value) -> Result<Planned> {
         let declaration = self.registry.get(plugin)?;
@@ -351,6 +358,7 @@ impl Broker {
         };
         let input = json!({"operation": operation, "args": args, "results": []});
         let step = source.run(input.clone()).await?;
+        self.accept_step().await?;
         Self::validate(declaration, operation, op, step, input, source)
     }
 
@@ -470,6 +478,7 @@ impl Broker {
             pages.push(response);
             let count = pages.len();
             let step = planned.source.run(input.clone()).await?;
+            self.accept_step().await?;
             if step.get("call").is_none() {
                 return finished(step);
             }
@@ -502,13 +511,15 @@ impl Broker {
         ensure!(plan.access == Access::Read, "setup requires read");
         let d = self.registry.get(plugin)?;
         let headers = match fields {
-            Some(fields) => credential::api_headers(d, fields)?,
+            Some(fields) => credential::setup_headers(self, d, fields).await?,
             None => credential::headers(self, d, connection, Access::Read).await?,
         };
         let response = self.read(&plan, &headers).await?;
         let mut input = plan.input;
         input["results"] = json!([response]);
-        finished(plan.source.run(input).await?)
+        let step = plan.source.run(input).await?;
+        self.accept_step().await?;
+        finished(step)
     }
 
     /// Convenience for reads: plan and execute.

@@ -1,0 +1,342 @@
+use super::*;
+use crate::{ApiError, auth};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use uuid::Uuid;
+
+type Response = Result<Json<Value>, ApiError>;
+
+pub(crate) fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/apps/installs", get(list).post(commit))
+        .route("/api/apps/review", post(review))
+        .route(
+            "/api/apps/stage",
+            post(stage).layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
+}
+
+fn stale() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "The review expired, the installation changed or the release is incompatible. Refresh Apps and review again.",
+    )
+}
+
+async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
+    auth::require(&app, &headers, false).await?;
+    let team = &app.config.team_id;
+    let pending:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'plugin',r.plugin_id,'source',r.source)
+    FROM plugin_reviews r LEFT JOIN plugin_installations i USING(team_id,plugin_id)
+    WHERE team_id=$1 AND generation=$2 AND expires_at>now() AND expected=coalesce(i.revision,0) ORDER BY expires_at DESC")
+    .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
+    let installed:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('plugin',plugin_id,'revision',i.revision,'state',i.state,
+    'source',publisher,'version',release,'digest',digest,'connection',(SELECT revision FROM plugin_settings s WHERE s.team_id=i.team_id AND s.plugin_id=i.plugin_id AND s.connection_id='shared'),
+    'channels',ARRAY(SELECT channel FROM channel_grants g JOIN channel_settings c USING(team_id,generation,channel,scope_revision)
+        WHERE g.team_id=i.team_id AND g.plugin_id=i.plugin_id AND g.generation=$2 AND g.approved AND c.active),
+    'previous',(SELECT h.digest FROM plugin_history h WHERE h.team_id=i.team_id AND h.plugin_id=i.plugin_id AND h.digest<>i.digest AND h.reviewed ORDER BY revision DESC LIMIT 1))
+    FROM plugin_installations i JOIN plugin_versions USING(team_id,plugin_id,digest)
+    WHERE team_id=$1 AND source='archive' AND state<>'removed' ORDER BY plugin_id")
+    .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
+    let workers:Vec<Option<Value>>=sqlx::query_scalar("SELECT revisions FROM plugin_workers WHERE team_id=$1 AND seen>now()-interval '90 seconds'")
+    .bind(team).fetch_all(&app.db).await?;
+    Ok(Json(
+        json!({"pending":pending,"installed":installed,"workers":workers}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
+enum Source {
+    Local {
+        bytes: String,
+    },
+    Npm {
+        name: String,
+        version: String,
+    },
+    Rollback {
+        plugin: String,
+        digest: String,
+        revision: i64,
+    },
+}
+
+fn approval(m: &Value) -> Result<Value> {
+    let access = &m["access"]["plugins"][0];
+    let c = &access["credential"];
+    let credential = match c["kind"].as_str() {
+        Some("api_key") => {
+            json!({"kind":"api_key","headers":c["headers"].as_array().context("headers")?.iter().map(|h|&h["name"]).collect::<Vec<_>>()})
+        }
+        Some("oauth2") => {
+            json!({"kind":"oauth2","authorization_url":c["authorization_url"],"token_url":c["token_url"]})
+        }
+        Some("private_key") => {
+            let exchange = &c["exchange"];
+            let endpoint = exchange.as_object().map(|_| {
+                format!(
+                    "{}{}",
+                    exchange["origin"].as_str().unwrap_or_default(),
+                    exchange["route"].as_str().unwrap_or_default()
+                )
+            });
+            json!({"kind":"private_key","exchange":endpoint})
+        }
+        _ => anyhow::bail!("unsupported credential"),
+    };
+    let operations = access["operations"]
+        .as_object()
+        .context("operations")?
+        .iter()
+        .map(|(k, v)| (k, &v["access"]))
+        .collect::<BTreeMap<_, _>>();
+    Ok(
+        json!({"version":1,"plugins":{(m["id"].as_str().context("id")?):{"origins":access["origins"],"operations":operations,"credential":credential}}}),
+    )
+}
+
+async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Source>) -> Response {
+    let session = auth::require(&app, &headers, true).await?;
+    let team = &app.config.team_id;
+    let invalid = || {
+        ApiError::bad("Check the package name, version, bundle integrity and worker compatibility.")
+    };
+    let (source, payload, expected, evidence) = match input {
+        Source::Local { bytes } => (
+            "Local archive".to_string(),
+            STANDARD.decode(bytes).map_err(|_| invalid())?,
+            None,
+            Value::Null,
+        ),
+        Source::Npm { name, version } => {
+            let (data, evidence) = npm::fetch(&app, &name, &version)
+                .await
+                .map_err(|_| invalid())?;
+            (format!("npm:{name}"), data, None, evidence)
+        }
+        Source::Rollback {
+            plugin,
+            digest,
+            revision,
+        } => {
+            let v=sqlx::query_as::<_,Version>("SELECT * FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2 AND digest=$3 AND reviewed AND source='archive'")
+            .bind(team).bind(plugin).bind(digest).fetch_optional(&app.db).await?.ok_or_else(stale)?;
+            (v.publisher, v.payload, Some(revision), Value::Null)
+        }
+    };
+    archive::decode(&payload).map_err(|_| invalid())?;
+    let data: Value = serde_json::from_slice(&payload).map_err(|_| invalid())?;
+    let m = &data["manifest.json"];
+    let id = m["id"].as_str().ok_or_else(invalid)?;
+    let auth = &m["setup"]["plugins"][0]["auth"];
+    let method = if m["access"]["plugins"][0]["credential"]["kind"] == "oauth2" {
+        "oauth2"
+    } else {
+        "apiKey"
+    };
+    if reserved(id)
+        || auth[0]["id"] != id
+        || auth[0]["kind"] != method
+        || auth.as_array().is_none_or(|a| a.len() != 1)
+    {
+        return Err(invalid());
+    }
+    let v = Version {
+        plugin_id: id.into(),
+        digest: hash(&payload),
+        payload,
+        publisher: source,
+        source: "archive".into(),
+        reviewed: true,
+        release: m["version"].as_str().unwrap().into(),
+        approval: approval(m).map_err(|_| invalid())?,
+    };
+    snapshot::check(&v, &data).map_err(|_| invalid())?;
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &session).await?;
+    let rev: i64 = sqlx::query_scalar(
+        "SELECT revision FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2",
+    )
+    .bind(team)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or_default();
+    if expected.is_some_and(|e| e != rev) {
+        return Err(stale());
+    }
+    let attempt = Uuid::new_v4();
+    sqlx::query("DELETE FROM plugin_reviews WHERE team_id=$1 AND expires_at<=now()")
+        .bind(team)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO plugin_reviews(id,team_id,generation,plugin_id,expected,actor,source,payload,digest,evidence)
+        SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 WHERE (SELECT count(*) FROM plugin_reviews WHERE team_id=$2)<32 RETURNING id")
+    .bind(attempt).bind(team).bind(app.config.generation).bind(id).bind(rev).bind(&session.actor).bind(&v.publisher).bind(v.payload).bind(v.digest).bind(evidence)
+    .fetch_optional(&mut *tx).await?.ok_or(ApiError::bad("Too many pending reviews. Try again in an hour."))?;
+    crate::audit(
+        &mut tx,
+        team,
+        &session.actor,
+        &format!("plugins.stage.{id}"),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"id":attempt})))
+}
+
+#[derive(sqlx::FromRow)]
+struct Attempt {
+    plugin_id: String,
+    expected: i64,
+    source: String,
+    payload: Vec<u8>,
+    digest: String,
+    state: Option<String>,
+    prior: Option<Vec<u8>>,
+    previous_source: Option<String>,
+    evidence: Value,
+    known: bool,
+}
+impl Attempt {
+    async fn get(tx: &mut Tx<'_>, app: &App, id: Uuid) -> Result<Self, ApiError> {
+        sqlx::query_as("SELECT r.*,i.state,v.payload prior,v.publisher previous_source,
+        EXISTS(SELECT FROM plugin_versions x WHERE x.team_id=r.team_id AND x.plugin_id=r.plugin_id AND x.digest=r.digest AND x.publisher=r.source AND x.reviewed) known
+        FROM plugin_reviews r LEFT JOIN plugin_installations i USING(team_id,plugin_id)
+        LEFT JOIN plugin_versions v ON v.team_id=i.team_id AND v.plugin_id=i.plugin_id AND v.digest=i.digest
+        WHERE r.team_id=$1 AND generation=$2 AND r.id=$3 AND r.expires_at>now() AND r.expected=coalesce(i.revision,0)")
+        .bind(&app.config.team_id).bind(app.config.generation).bind(id).fetch_optional(&mut **tx).await?.ok_or_else(stale)
+    }
+    fn action(&self) -> &str {
+        match (self.state.as_deref(), self.known) {
+            (Some("removed"), true) => "restore",
+            (_, true) => "rollback",
+            (None | Some("removed"), false) => "install",
+            _ => "update",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Review {
+    id: Uuid,
+}
+
+fn describe(payload: &[u8]) -> Result<Value, ApiError> {
+    let data: Value = serde_json::from_slice(payload).map_err(|_| stale())?;
+    let m = &data["manifest.json"];
+    Ok(
+        json!({"version":m["version"],"access":m["access"]["plugins"][0],"tools":m["tools"]["providers"][0]["tools"],"skills":m["skills"]["skills"],"auth":m["setup"]["plugins"][0]["auth"]}),
+    )
+}
+
+async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review>) -> Response {
+    auth::require(&app, &headers, false).await?;
+    let mut tx = app.db.begin().await?;
+    let a = Attempt::get(&mut tx, &app, r.id).await?;
+    Ok(Json(
+        json!({"id":r.id,"plugin":a.plugin_id,"revision":a.expected,"action":a.action(),"digest":a.digest,"source":a.source,"priorSource":a.previous_source,"evidence":a.evidence,
+        "candidate":describe(&a.payload)?,"prior":a.prior.as_deref().map(describe).transpose()?}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Decision {
+    Approve {
+        id: Uuid,
+        digest: String,
+        approve_capabilities: bool,
+    },
+    Disable {
+        plugin: String,
+        revision: i64,
+    },
+    Enable {
+        plugin: String,
+        revision: i64,
+    },
+    Remove {
+        plugin: String,
+        revision: i64,
+    },
+}
+
+async fn commit(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(decision): Json<Decision>,
+) -> Response {
+    let session = auth::require(&app, &headers, true).await?;
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &session).await?;
+    let mut req = Request {
+        actor: session.actor,
+        plugin: String::new(),
+        expected: 0,
+        action: String::new(),
+        file: None,
+        publisher: None,
+        target: None,
+        reviewed_digest: None,
+        approval: Value::Null,
+    };
+    let mut upload = None;
+    match decision {
+        Decision::Approve {
+            id,
+            digest,
+            approve_capabilities,
+        } => {
+            let a = Attempt::get(&mut tx, &app, id).await?;
+            if !approve_capabilities || digest != a.digest {
+                return Err(stale());
+            }
+            req.action = a.action().into();
+            req.plugin = a.plugin_id;
+            req.expected = a.expected;
+            req.reviewed_digest = Some(digest.clone());
+            req.publisher = Some(a.source);
+            req.target = Some(digest);
+            let data: Value = serde_json::from_slice(&a.payload).map_err(|_| stale())?;
+            req.approval = approval(&data["manifest.json"]).map_err(|_| stale())?;
+            upload = Some(a.payload);
+        }
+        Decision::Disable { plugin, revision } => {
+            req.plugin = plugin;
+            req.expected = revision;
+            req.action = "disable".into()
+        }
+        Decision::Enable { plugin, revision } => {
+            req.plugin = plugin;
+            req.expected = revision;
+            req.action = "enable".into()
+        }
+        Decision::Remove { plugin, revision } => {
+            req.plugin = plugin;
+            req.expected = revision;
+            req.action = "remove".into()
+        }
+    }
+    if reserved(&req.plugin) {
+        return Err(stale());
+    }
+    let team = &app.config.team_id;
+    if req.action == "enable" {
+        sqlx::query("SELECT 1 FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2 AND state='disabled'")
+            .bind(team).bind(&req.plugin).fetch_optional(&mut *tx).await?.ok_or_else(stale)?;
+    }
+    sqlx::query("DELETE FROM plugin_reviews WHERE team_id=$1 AND plugin_id=$2")
+        .bind(team)
+        .bind(&req.plugin)
+        .execute(&mut *tx)
+        .await?;
+    let revision = change(team, tx, req, upload).await.map_err(|_| stale())?;
+    Ok(Json(json!({"revision":revision})))
+}

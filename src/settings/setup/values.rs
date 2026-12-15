@@ -347,6 +347,13 @@ pub(crate) fn credentials(
         choice.kind == AuthKind::ApiKey,
         "use the credential flow for this sign-in method"
     );
+    credential_fields(choice, raw)
+}
+
+pub(super) fn credential_fields(
+    choice: &AuthChoice,
+    raw: BTreeMap<String, Zeroizing<String>>,
+) -> Result<Fields> {
     ensure!(raw.len() == choice.fields.len(), "wrong credential fields");
     let mut fields = Fields::new();
     for spec in &choice.fields {
@@ -390,7 +397,7 @@ pub(crate) fn redacted(entry: &Entry, saved: &Saved) -> Value {
     let credentials: Map<String, Value> = entry
         .auth
         .iter()
-        .filter(|c| c.kind == AuthKind::ApiKey)
+        .filter(|c| c.kind == AuthKind::ApiKey || saved.credentials.contains_key(&c.id))
         .map(|c| {
             (
                 c.id.clone(),

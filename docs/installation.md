@@ -42,6 +42,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     visual_artifacts, plugin_oauth_state, plugin_grants, plugin_write_receipts,
     note_scopes, note_files, note_operations TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
+GRANT SELECT,INSERT,UPDATE,DELETE ON plugin_workers TO hoot_app;
+GRANT SELECT,INSERT,DELETE ON plugin_reviews TO hoot_app;
 GRANT SELECT, INSERT ON plugin_versions, plugin_history, plugin_pins TO hoot_app;
 GRANT SELECT, INSERT, UPDATE ON plugin_installations TO hoot_app;
 GRANT INSERT ON audit_log TO hoot_app;
@@ -92,7 +94,7 @@ publisher, replace the digest and actor below and run
 }
 ```
 
-Only pin code trusted to run in the server process. An install without a
+Review the code and publisher before pinning the isolated planner. An install without a
 reviewed digest stays disabled and cannot be enabled. Use a new release
 with **update** for a reviewed replacement. Updates require the same
 fields as installs. Review destinations, operations, setup, capability
@@ -458,3 +460,39 @@ To roll back, stop workers, let outstanding approvals expire and run [the outbox
 ## Multipart Slack replies
 
 Stop older workers before enabling multipart delivery. Apply migration 0029 with the migration role and restart all replicas on the same release. The existing queue_runs privileges cover the remaining rendered sections and per-part receipts. For rollback, drain pending multipart replies first, stop workers and run migrations/rollback/0029_slack_parts.sql with psql -1. The script refuses to discard pending parts.
+
+## Install a plugin from Apps
+
+Apply migration 0030 and the service grants above on the shared database.
+Sign in as an owner or admin. In **Apps**, choose **Install or update**.
+Enter a scoped npm name and an exact version, or leave the version blank
+to resolve latest once. For a local install select a prebuilt .hoot file
+up to 2 MiB. Hoot reads the archive in memory. It never runs npm scripts,
+installs dependencies or builds source.
+
+Compare the displayed SHA-256 with a digest obtained independently from
+the publisher. For npm, Hoot also checks the tarball against the registry's
+SHA-512 value. The account reported by npm is a claim. Neither checksum
+authenticates the author. Check the destinations, credentials, tools and
+skills before accepting the capabilities. Pending reviews last one hour.
+Another admin can open the same review from Apps on any replica.
+
+Connect and test the app through its generated form. New plugins have no
+channel access. In **Installed plugins** choose the Slack channel ID and
+confirm read access. This can activate Hoot in that channel. Only reads
+that support an empty resource scope can be shared here. Writes and
+operations requiring a resource selection stay off.
+
+Refresh status to see which committed revisions workers have loaded.
+Workers report every 30 seconds and after notifications. Reports expire
+after 90 seconds. A failed registry load appears as incompatible or
+unavailable. Check the worker logs and binary compatibility. An admin can
+disable a release, review the previous release for rollback or uninstall.
+Disabling, uninstalling or changing permissions revokes channel approvals.
+Recheck saved settings after a release change. Uninstall retains encrypted
+settings and release history. Disconnect first to delete credentials.
+
+To roll back migration 0030, stop upgraded replicas and run
+migrations/rollback/0030_plugin_reviews.sql with psql -1. This discards
+pending reviews, worker reports and pending login URLs. Committed releases
+and grants remain in the registry.

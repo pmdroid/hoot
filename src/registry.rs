@@ -10,6 +10,8 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+pub(crate) mod dashboard;
+pub(crate) mod npm;
 mod snapshot;
 pub use snapshot::listen;
 pub(crate) use snapshot::{Cache, Portable, load};
@@ -214,14 +216,18 @@ pub async fn apply(app: &App, input: &str) -> Result<i64> {
         !r.actor.trim().is_empty() && r.actor.len() <= 128,
         "missing actor"
     );
-    let team = &app.config.team_id;
-    let id = &r.plugin;
     let mut tx = app.db.begin().await?;
     sqlx::query("SELECT 1 FROM workspace WHERE team_id=$1 AND generation=$2 FOR UPDATE")
-        .bind(team)
+        .bind(&app.config.team_id)
         .bind(app.config.generation)
         .fetch_one(&mut *tx)
         .await?;
+    let revision = change(&app.config.team_id, tx, r, None).await?;
+    Ok(revision)
+}
+
+async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>) -> Result<i64> {
+    let id = &r.plugin;
     let old:Option<(i64,i64,String,String)>=sqlx::query_as("SELECT revision,epoch,state,digest FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2")
     .bind(team).bind(id).fetch_optional(&mut *tx).await?;
     let (rev, epoch, state, current) = old.unwrap_or_default();
@@ -240,10 +246,13 @@ pub async fn apply(app: &App, input: &str) -> Result<i64> {
                 installing == (rev == 0 || state == "removed"),
                 "invalid installation state"
             );
-            let payload = archive::read(
-                r.file.as_deref().context("missing archive")?,
-                archive::LIMIT,
-            )?;
+            let payload = match upload {
+                Some(bytes) => bytes,
+                None => archive::read(
+                    r.file.as_deref().context("missing archive")?,
+                    archive::LIMIT,
+                )?,
+            };
             let digest = hash(&payload);
             let reviewed = r.reviewed_digest.as_ref() == Some(&digest);
             ensure!(
@@ -278,9 +287,12 @@ pub async fn apply(app: &App, input: &str) -> Result<i64> {
                 },
             )
         }
-        "rollback" | "enable" | "disable" | "remove" => {
+        "restore" | "rollback" | "enable" | "disable" | "remove" => {
             ensure!(rev > 0, "unknown plugin");
             let (digest, next) = match r.action.as_str() {
+                "restore" if state == "removed" && r.reviewed_digest.is_some() => {
+                    (r.target.as_ref().context("missing target")?, "enabled")
+                }
                 "rollback" if state != "removed" => (
                     r.target.as_ref().context("missing rollback digest")?,
                     state.as_str(),
@@ -342,6 +354,10 @@ pub async fn apply(app: &App, input: &str) -> Result<i64> {
     } else {
         rev + 1
     };
+    if version.source != "embedded" && (!compatible || state == "removed") {
+        sqlx::query("UPDATE channel_grants SET approved=false WHERE team_id=$1 AND plugin_id=$2 AND origin='plugin' AND approved")
+            .bind(team).bind(id).execute(&mut *tx).await?;
+    }
     record(
         &mut tx,
         team,
@@ -399,6 +415,10 @@ impl Dispatch {
                 crate::policy::allow(&self.app, &w, &request, &self.app.db).await?,
                 "revoked"
             );
+            sqlx::query("SELECT 1 FROM plugin_pins p JOIN plugin_installations i USING(team_id,plugin_id,epoch)
+                WHERE p.team_id=$1 AND p.run_id=$2 AND p.plugin_id=$3 AND p.digest=$4 AND p.revision=$5 AND i.state='enabled'")
+                .bind(&self.app.config.team_id).bind(job.id).bind(&self.id)
+                .bind(&self.plugin.digest).bind(self.plugin.revision).fetch_one(&self.app.db).await?;
             if *access == crate::Access::Read {
                 return Ok(());
             }

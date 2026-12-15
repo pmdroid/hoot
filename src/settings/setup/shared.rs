@@ -283,7 +283,7 @@ pub(super) async fn connect(
     query: ScopeQuery,
     body: Body<Connect>,
 ) -> Response {
-    auth::require(&app, &headers, true).await?;
+    let session = auth::require(&app, &headers, true).await?;
     if scope(query)? != "shared" {
         return Err(ApiError::forbidden());
     }
@@ -291,18 +291,91 @@ pub(super) async fn connect(
     let app = active(app, "shared").await?;
     let store = store::Pg(app.clone());
     let host = host(&app, &store);
-    let (entry, _) = host.entry(&plugin)?;
+    let (entry, planner) = host.entry(&plugin)?;
     Host::current(entry, &req.schema_revision)?;
     let choice = entry
         .choice(&req.auth)
         .filter(|c| c.kind != manifest::AuthKind::ApiKey)
         .ok_or(ApiError::bad("Unknown connection method."))?;
-    let saved = load(&app, entry, "shared").await?;
+    use super::store::Store;
+    let saved = store.load(entry, "shared").await?;
     if saved.revision != req.revision {
         return Err(settings::stale());
     }
     let checked = values::validate(entry, &saved, Some(&req.auth), req.values, BTreeMap::new())
         .map_err(|_| ApiError::bad("Check the account settings."))?;
+    if app.setup.registry.revisions.contains_key(&plugin) {
+        if choice.kind != manifest::AuthKind::Oauth2 {
+            return Err(Error::Inactive.into());
+        }
+        let credential = match req.fields {
+            Some(fields) => Credential::Replace(
+                plugin.clone(),
+                values::credential_fields(
+                    choice,
+                    fields
+                        .into_iter()
+                        .map(|(k, v)| (k, Zeroizing::new(v)))
+                        .collect(),
+                )
+                .map_err(|_| ApiError::bad("Check the OAuth client credentials."))?,
+            ),
+            None => Credential::Keep,
+        };
+        host.revalidate(entry, planner, &checked, None).await?;
+        store
+            .commit(
+                &who(&session),
+                entry,
+                "shared",
+                req.revision,
+                Change::Save {
+                    schema_revision: req.schema_revision,
+                    choice: checked.choice,
+                    values: checked.values,
+                    private: checked.private,
+                    credential,
+                    consume: None,
+                },
+            )
+            .await
+            .map_err(Error::from)?;
+        let view = crate::registry::load(&app, None).await?;
+        let release = view
+            .installed
+            .get(&plugin)
+            .filter(|p| Some(&p.revision) == app.setup.registry.revisions.get(&plugin))
+            .ok_or_else(settings::stale)?;
+        let mut url = crate::broker::oauth::start(
+            &release.broker(&app, &plugin, None),
+            &plugin,
+            "shared",
+            &session.id,
+            false,
+            &app.config.public_url,
+        )
+        .await
+        .map_err(|_| ApiError::bad("Check the OAuth client settings."))?;
+        let mut state = None;
+        let pairs: Vec<_> = url
+            .query_pairs()
+            .filter_map(|(k, v)| {
+                if k == "state" {
+                    state = Some(v.into_owned());
+                    None
+                } else {
+                    Some((k.into_owned(), v.into_owned()))
+                }
+            })
+            .collect();
+        let state = state.ok_or_else(settings::stale)?;
+        url.query_pairs_mut().clear().extend_pairs(pairs);
+        sqlx::query("UPDATE plugin_oauth_state SET login_url=$1 WHERE state_digest=$2 AND session_id=$3 AND plugin_id=$4 RETURNING 1")
+            .bind(url.as_str()).bind(crate::broker::state_digest(&state)).bind(session.id).bind(&plugin).fetch_optional(&app.db).await?.ok_or_else(settings::stale)?;
+        return Ok(Json(
+            json!({"location":format!("/api/apps/setup/{plugin}/start/{state}")}),
+        ));
+    }
     let mut revision = req.revision;
     if let Some(fields) = req.fields {
         if fields.is_empty() {
@@ -368,6 +441,13 @@ pub(super) async fn start(
     headers: HeaderMap,
 ) -> Result<axum::response::Redirect, ApiError> {
     let session = auth::require(&app, &headers, false).await?;
+    let login:Option<String>=sqlx::query_scalar("SELECT login_url FROM plugin_oauth_state WHERE session_id=$1 AND plugin_id=$2 AND state_digest=$3 AND expires_at>now() AND login_url IS NOT NULL")
+        .bind(&session.id).bind(&plugin).bind(crate::broker::state_digest(&state)).fetch_optional(&app.db).await?;
+    if let Some(login) = login {
+        let mut url = url::Url::parse(&login).map_err(|_| settings::stale())?;
+        url.query_pairs_mut().append_pair("state", &state);
+        return Ok(axum::response::Redirect::to(url.as_str()));
+    }
     app.setup
         .registry
         .entry(&plugin)
