@@ -444,3 +444,33 @@ async fn ambient_posts_and_tool_data_never_render(db: PgPool) -> Result<()> {
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn corrected_html_renders_only_the_valid_batch(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let mut bad = batch(&[
+        ("artifact_create_html", json!({"html":"<img>PLANTED-HTML"})),
+        ("artifact_render_png", json!({})),
+    ]);
+    bad["message"]["tool_calls"][0]["id"] = json!("bad-html");
+    bad["message"]["tool_calls"][1]["id"] = json!("bad-render");
+    let [corrected, caption] = draw("Pipeline");
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([bad, corrected, caption]);
+    p.mention(1, "U1", ASK).await?;
+    assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(p.posted().len(), 1);
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[1].to_string().contains("unsupported_tag"));
+    assert!(
+        !prompts
+            .iter()
+            .any(|r| r.to_string().contains("PLANTED-HTML"))
+    );
+    Ok(())
+}
