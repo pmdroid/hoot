@@ -37,11 +37,7 @@ export const RESERVED_PROVIDERS: readonly string[] = Object.freeze([
   "response",
   "slack",
 ]);
-export const RESERVED_TOOLS: readonly string[] = Object.freeze([
-  "datadog_monitors",
-  "linear_issue",
-  "sentry_issues",
-]);
+export const RESERVED_TOOLS: readonly string[] = Object.freeze(["linear_issue", "sentry_issues"]);
 
 /** A host-approved planner. REST plugins list operations automatically. */
 export interface Planner<Operation extends string = string> {
