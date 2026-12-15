@@ -356,7 +356,7 @@ pub(super) async fn connect(
             .get(&plugin)
             .filter(|p| Some(&p.revision) == app.setup.registry.revisions.get(&plugin))
             .ok_or_else(settings::stale)?;
-        let mut url = crate::broker::oauth::start(
+        let url = crate::broker::oauth::start(
             &release.broker(&app, &plugin, None),
             &plugin,
             "shared",
@@ -366,25 +366,7 @@ pub(super) async fn connect(
         )
         .await
         .map_err(|_| ApiError::bad("Check the OAuth client settings."))?;
-        let mut state = None;
-        let pairs: Vec<_> = url
-            .query_pairs()
-            .filter_map(|(k, v)| {
-                if k == "state" {
-                    state = Some(v.into_owned());
-                    None
-                } else {
-                    Some((k.into_owned(), v.into_owned()))
-                }
-            })
-            .collect();
-        let state = state.ok_or_else(settings::stale)?;
-        url.query_pairs_mut().clear().extend_pairs(pairs);
-        sqlx::query("UPDATE plugin_oauth_state SET login_url=$1 WHERE state_digest=$2 AND session_id=$3 AND plugin_id=$4 RETURNING 1")
-            .bind(url.as_str()).bind(crate::broker::state_digest(&state)).bind(session.id).bind(&plugin).fetch_optional(&app.db).await?.ok_or_else(settings::stale)?;
-        return Ok(Json(
-            json!({"location":format!("/api/apps/setup/{plugin}/start/{state}")}),
-        ));
+        return settings::grants::login(&app, &plugin, &session.id, url).await;
     }
     let mut revision = req.revision;
     if let Some(fields) = req.fields {

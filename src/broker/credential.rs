@@ -41,6 +41,7 @@ pub(super) async fn headers(
     declaration: &Declaration,
     connection: &str,
     access: Access,
+    target: &url::Url,
 ) -> Result<Headers> {
     let plugin = declaration.plugin.as_str();
     match &declaration.credential {
@@ -65,7 +66,8 @@ pub(super) async fn headers(
         }
         Credential::Oauth2 { .. } => {
             let header =
-                super::oauth::authorization(broker, declaration, connection, access).await?;
+                super::oauth::authorization(broker, declaration, connection, access, target)
+                    .await?;
             Ok(vec![("Authorization".into(), header)])
         }
         Credential::PrivateKey { .. } => {

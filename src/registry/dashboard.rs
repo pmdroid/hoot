@@ -39,7 +39,11 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
     'update',(SELECT jsonb_build_object('failed',failures>0,'version',evidence->'version','notes',evidence->'notes','digest',encode(sha256(candidate),'hex'))
       FROM plugin_checks c WHERE c.team_id=i.team_id AND c.plugin_id=i.plugin_id AND c.publisher=v.publisher AND c.generation=$2 AND c.revision=i.revision),
     'source',publisher,'version',release,'digest',digest,'connection',(SELECT revision FROM plugin_settings s WHERE s.team_id=i.team_id AND s.plugin_id=i.plugin_id AND s.connection_id='shared'),
-    'channels',ARRAY(SELECT channel FROM channel_grants g JOIN channel_settings c USING(team_id,generation,channel,scope_revision)
+    'oauth',convert_from(v.payload,'UTF8')::jsonb #>> '{manifest.json,access,plugins,0,credential,kind}'='oauth2',
+    'writes',convert_from(v.payload,'UTF8')::jsonb #> '{manifest.json,tools,providers,0,tools}' @> '[{\"access\":\"write\"}]'::jsonb,
+    'write_channels',ARRAY(SELECT channel FROM channel_grants g JOIN channel_settings c USING(team_id,generation,channel,scope_revision)
+        WHERE g.team_id=i.team_id AND g.plugin_id=i.plugin_id AND g.generation=$2 AND g.approved AND c.active AND g.operation='write'),
+    'channels',ARRAY(SELECT DISTINCT channel FROM channel_grants g JOIN channel_settings c USING(team_id,generation,channel,scope_revision)
         WHERE g.team_id=i.team_id AND g.plugin_id=i.plugin_id AND g.generation=$2 AND g.approved AND c.active),
     'previous',(SELECT h.digest FROM plugin_history h WHERE h.team_id=i.team_id AND h.plugin_id=i.plugin_id AND h.digest<>i.digest AND h.reviewed ORDER BY revision DESC LIMIT 1))
     FROM plugin_installations i JOIN plugin_versions v USING(team_id,plugin_id,digest)
@@ -102,7 +106,13 @@ fn approval(m: &Value) -> Result<Value> {
             json!({"kind":"api_key","headers":c["headers"].as_array().context("headers")?.iter().map(|h|&h["name"]).collect::<Vec<_>>()})
         }
         Some("oauth2") => {
-            json!({"kind":"oauth2","authorization_url":c["authorization_url"],"token_url":c["token_url"]})
+            let mut approved = json!({"kind":"oauth2","authorization_url":c["authorization_url"],"token_url":c["token_url"]});
+            for key in ["public_client", "allow_write_without_scope", "resource"] {
+                if let Some(value) = c.get(key) {
+                    approved[key] = value.clone();
+                }
+            }
+            approved
         }
         Some("private_key") => {
             let exchange = &c["exchange"];
@@ -117,14 +127,38 @@ fn approval(m: &Value) -> Result<Value> {
         }
         _ => anyhow::bail!("unsupported credential"),
     };
-    let operations = access["operations"]
-        .as_object()
-        .context("operations")?
+    let ops = access["operations"].as_object().context("operations")?;
+    let routes = ops
+        .iter()
+        .map(|(k, v)| {
+            (
+                k,
+                format!(
+                    "{} {}",
+                    v["method"].as_str().unwrap_or_default(),
+                    v["route"].as_str().unwrap_or_default()
+                ),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mcp_tools = ops
+        .iter()
+        .filter_map(|(k, v)| v.get("mcp_tool").map(|name| (k, name)))
+        .collect::<BTreeMap<_, _>>();
+    let mcp = ops
+        .iter()
+        .filter_map(|(k, v)| v.get("mcp").map(|version| (k, version)))
+        .collect::<BTreeMap<_, _>>();
+    let route_fields = access
+        .get("routeFields")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let operations = ops
         .iter()
         .map(|(k, v)| (k, &v["access"]))
         .collect::<BTreeMap<_, _>>();
     Ok(
-        json!({"version":1,"plugins":{(m["id"].as_str().context("id")?):{"origins":access["origins"],"operations":operations,"credential":credential}}}),
+        json!({"version":1,"plugins":{(m["id"].as_str().context("id")?):{"origins":access["origins"],"operations":operations,"credential":credential,"mcp":mcp,"mcp_tools":mcp_tools,"routes":routes,"routeFields":route_fields}}}),
     )
 }
 

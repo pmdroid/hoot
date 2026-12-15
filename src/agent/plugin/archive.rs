@@ -169,6 +169,21 @@ impl Manifest {
         let registry = Registry::load(&self.setup.to_string(), &[])?;
         ensure!(registry.entries().len() == 1, "expected one setup");
         let setup = registry.entry(&self.id).context("setup identity")?;
+        for name in &network.route_fields {
+            use crate::settings::setup::manifest::Kind;
+            ensure!(
+                setup.field(name).is_some_and(|f| f.required
+                    && f.visible_when.is_none()
+                    && matches!(
+                        f.kind,
+                        Kind::Text {
+                            multiline: false,
+                            ..
+                        }
+                    )),
+                "route fields require public text settings"
+            );
+        }
         let fields = &self.access["plugins"][0]["credential"]["fields"];
         for choice in setup.raw["auth"].as_array().context("missing auth")? {
             ensure!(fields == &choice["fields"], "credential fields");

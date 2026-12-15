@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { encode } from "./setup";
+import { encode, safeLocation } from "./setup";
 import { Notice, useDashboard } from "./shared";
 
 type Pending = { id: string; plugin: string; source: string };
@@ -14,6 +14,9 @@ type Installed = {
   revision: number;
   connection: number | null;
   channels: string[];
+  write_channels: string[];
+  writes: boolean;
+  oauth: boolean;
   previous: string | null;
 };
 type Inventory = {
@@ -38,7 +41,18 @@ type Release = {
   version: string;
   access: {
     origins: string[];
-    operations: Record<string, { access: string; method: string; route: string; origin: string }>;
+    routeFields?: string[];
+    operations: Record<
+      string,
+      {
+        access: string;
+        method: string;
+        route: string;
+        origin: string;
+        mcp?: string;
+        mcp_tool?: string;
+      }
+    >;
     credential: { kind: string; fields: { name: string; label: string }[] };
   };
   tools: {
@@ -71,6 +85,7 @@ type Review = Pending & {
 
 function permissions(r: Release) {
   return [
+    ...(r.access.routeFields ?? []).map((name) => "Route setting " + name),
     ...r.access.origins.map((o) => "Destination " + o),
     ...Object.entries(r.access.operations).map(
       ([name, op]) =>
@@ -168,10 +183,18 @@ function ReviewDetails({
         {candidate.access.origins.join(", ")} · {candidate.access.credential.kind} ·{" "}
         {candidate.access.credential.fields.map((f) => f.label).join(", ")}
       </div>
+      {candidate.access.routeFields?.length ? (
+        <div>Route settings · {candidate.access.routeFields.join(", ")}</div>
+      ) : null}
       {Object.entries(candidate.access.operations).map(([id, op]) => (
         <div key={id}>
           {id} · {op.access} · {op.method} {op.origin}
           {op.route}
+          {op.mcp &&
+            " · MCP " +
+              op.mcp +
+              " · " +
+              (op.mcp_tool ?? (op.access === "read" ? "tools/list" : "tools/call (any tool)"))}
         </div>
       ))}
       <details>
@@ -540,31 +563,74 @@ export function InstallApps() {
               </div>
               <small>
                 {item.channels.length
-                  ? "Approved channels · " + item.channels.join(", ")
+                  ? "Approved channels · " +
+                    item.channels
+                      .map(
+                        (id) =>
+                          id +
+                          (item.write_channels?.includes(id)
+                            ? " (read and write)"
+                            : " (read only)"),
+                      )
+                      .join(", ")
                   : "No channel access"}
               </small>
+              {enabled && connection && item.writes && item.oauth && (
+                <button
+                  className="button"
+                  onClick={() =>
+                    void run(async () => {
+                      if (
+                        item.channels.length &&
+                        !window.confirm(
+                          "Reauthorizing can change the connected account. You’ll need to reapprove " +
+                            plugin +
+                            " in " +
+                            item.channels.join(", ") +
+                            ". Continue?",
+                        )
+                      )
+                        return;
+                      const { location } = await request<{ location: string }>(
+                        "plugins/" + encodeURIComponent(plugin) + "/authorize",
+                        { writes: true, redirect: true },
+                      );
+                      const destination = safeLocation(location);
+                      if (!destination) throw new Error("Invalid authorization destination.");
+                      window.location.assign(destination);
+                    })
+                  }
+                >
+                  Authorize writes with OAuth
+                </button>
+              )}
               {enabled && connection && (
                 <form
                   className="row"
                   onSubmit={(e) => {
                     e.preventDefault();
-                    const channel = String(new FormData(e.currentTarget).get("channel")).trim();
-                    if (
-                      window.confirm(
-                        "Approve supported read tools from " +
-                          plugin +
-                          " in " +
+                    const data = new FormData(e.currentTarget);
+                    const channel = String(data.get("channel")).trim();
+                    const access = String(data.get("access"));
+                    const message =
+                      access === "disabled"
+                        ? "Disable " + plugin + " in " + channel + "?"
+                        : "Allow everyone in " +
                           channel +
-                          "? This activates Hoot in this channel.",
-                      )
-                    )
+                          " to use " +
+                          plugin +
+                          (access === "write"
+                            ? " for reads and confirmed writes"
+                            : " for reads only") +
+                          "? This activates Hoot in this channel.";
+                    if (window.confirm(message))
                       void run(async () => {
                         await request("settings/activate", {
                           revision: settings.revision,
                           channel,
-                          plugin: { id: plugin, revision, connection },
+                          plugin: { id: plugin, revision, connection, access },
                         });
-                        reload("Channel access approved.", "apps");
+                        reload("Channel access updated.", "apps");
                       });
                   }}
                 >
@@ -578,7 +644,15 @@ export function InstallApps() {
                       placeholder="C012345"
                     />
                   </label>
-                  <button className="button">Approve read access</button>
+                  <label>
+                    Channel access
+                    <select aria-label="Channel access" name="access" defaultValue="read">
+                      <option value="disabled">Disabled</option>
+                      <option value="read">Read only</option>
+                      {item.writes && <option value="write">Read and write</option>}
+                    </select>
+                  </label>
+                  <button className="button">Save channel access</button>
                 </form>
               )}
             </div>

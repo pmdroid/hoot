@@ -993,6 +993,11 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     .await?;
     let active = channel_state.as_ref().is_some_and(|c| c.0);
     if req.revision != w.revision
+        || (!active
+            && req
+                .plugin
+                .as_ref()
+                .is_some_and(installed::Selection::disabled))
         || (req.plugin.is_none() && active != add.is_some())
         || (req.plugin.is_some() && (add.is_some() || req.sources.is_some()))
     {
@@ -1116,7 +1121,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
             .bind(&saved.team_id).bind(saved.generation).bind(&saved.channel).bind(saved.scope_revision).bind(old_scope).execute(&mut *tx).await?;
     }
     if let Some(plugin) = &req.plugin {
-        plugin.grant(&mut tx, &saved).await?;
+        plugin.grant(&app, &mut tx, &saved).await?;
     }
     let action = req
         .plugin

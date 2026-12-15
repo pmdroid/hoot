@@ -173,3 +173,73 @@ test("regional reads only select declared API origins", () => {
     default_read: true,
   });
 });
+
+test("stateless MCP routes bind a public setup field to the OAuth resource", async () => {
+  const { auth } = await import("./auth");
+  const options = {
+    authorizationUrl: "https://auth.fixture.example/authorize",
+    tokenUrl: "https://auth.fixture.example/token",
+    scopes: ["mcp", "offline_access"],
+    publicClient: true,
+  };
+  const form = auth.oauth2({ ...options, id: "sample", provider: "sample", label: "Sign in" });
+  const oauth = credential.oauth2({
+    ...options,
+    resource: API + "/mcp/{gateway}",
+    allowWriteWithoutScope: true,
+  });
+  const access = {
+    plugin: "sample",
+    origins: [API],
+    credential: oauth,
+    routeFields: ["gateway"],
+    operations: {
+      list: http.post("read", API, "/mcp/{gateway}", { mcp: "2026-07-28" }),
+      create: http.post("write", API, "/mcp/{gateway}", { mcp: "2026-07-28" }),
+    },
+  };
+  expect(form.fields).toEqual(oauth.fields);
+  expect(form.fields.map((f) => f.name)).toEqual(["client_id"]);
+  const output = JSON.parse(accessManifest([defineAccess(access)])).plugins[0];
+  expect(output.credential).toMatchObject({
+    public_client: true,
+    pkce: true,
+    write_scopes: [],
+    allow_write_without_scope: true,
+  });
+  expect(output.operations.list.mcp).toBe("2026-07-28");
+  expect(() => credential.oauth2({ ...options, pkce: false })).toThrow();
+  expect(() =>
+    auth.oauth2({ ...options, id: "sample", provider: "sample", label: "Sign in", pkce: false }),
+  ).toThrow();
+  expect(() => defineAccess({ ...access, routeFields: ["other"] })).toThrow();
+  expect(() =>
+    defineAccess({
+      ...access,
+      credential: { ...oauth, resource: "https://other.example/mcp/{gateway}" },
+    }),
+  ).toThrow();
+  expect(() => defineAccess({ ...access, operations: { list: access.operations.list } })).toThrow();
+  expect(() => http.get(API, "/", { mcp: "2026-07-28" })).toThrow();
+  expect(() => http.post("read", API, "/", { mcp: "bogus" as never })).toThrow();
+});
+
+test("the MCP SDK always emits the supported version and rejects failed replies", async () => {
+  const { mcp } = await import("./index");
+  const op = http.mcp("read", API, "/mcp");
+  expect(op.mcp).toBe("2026-07-28");
+  expect(http.mcp("read", API, "/mcp", { mcpTool: "lookup" }).mcp_tool).toBe("lookup");
+  expect(() => http.post("read", API, "/", { mcpTool: "lookup" })).toThrow();
+  expect(() => http.mcp("read", API, "/mcp", { mcpTool: "*" })).toThrow();
+  for (const request of [mcp.listTools(), mcp.callTool("lookup", { key: "one" })]) {
+    expect(request.body.params._meta["io.modelcontextprotocol/protocolVersion"]).toBe(op.mcp);
+    expect(request.body.params._meta["io.modelcontextprotocol/clientCapabilities"]).toEqual({});
+  }
+  expect(mcp.result({ jsonrpc: "2.0", id: 1, result: { tools: [] } })).toEqual({ tools: [] });
+  for (const reply of [
+    { id: 2, result: {} },
+    { id: 1, result: { isError: true } },
+    { id: 1, error: {} },
+  ])
+    expect(() => mcp.result({ jsonrpc: "2.0", ...reply })).toThrow();
+});

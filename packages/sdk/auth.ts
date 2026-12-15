@@ -6,6 +6,7 @@ interface Identity {
 }
 
 interface OAuthOptions extends Identity {
+  publicClient?: boolean;
   authorizationUrl: string;
   tokenUrl: string;
   scopes: string[];
@@ -48,6 +49,15 @@ function endpoint(raw: string) {
   return raw;
 }
 
+export function oauthFields(publicClient = false): CredentialField[] {
+  const fields: CredentialField[] = [
+    { name: "client_id", label: "Client ID", kind: "text", max_bytes: 256 },
+  ];
+  if (!publicClient)
+    fields.push({ name: "client_secret", label: "Client secret", kind: "secret", max_bytes: 4096 });
+  return fields;
+}
+
 function oauth2(options: OAuthOptions) {
   const { scopes, writeScopes = [], pkce = true, params = {}, separator = " " } = options;
   const all = [...scopes, ...writeScopes];
@@ -59,7 +69,9 @@ function oauth2(options: OAuthOptions) {
     ) ||
     new Set(all).size !== all.length ||
     ![" ", ","].includes(separator) ||
-    typeof pkce !== "boolean"
+    typeof pkce !== "boolean" ||
+    (options.publicClient !== undefined && typeof options.publicClient !== "boolean") ||
+    (options.publicClient && !pkce)
   ) {
     throw new Error("Invalid OAuth scope or PKCE options");
   }
@@ -79,17 +91,10 @@ function oauth2(options: OAuthOptions) {
   }
   return {
     ...identity(options),
-    fields: [
-      { name: "client_id", label: "Client ID", kind: "text", max_bytes: 256 },
-      {
-        name: "client_secret",
-        label: "Client secret",
-        kind: "secret",
-        max_bytes: 4096,
-      },
-    ] satisfies CredentialField[],
+    fields: oauthFields(options.publicClient),
     auth: {
       kind: "oauth2" as const,
+      ...(options.publicClient && { public_client: true }),
       authorization_url: endpoint(options.authorizationUrl),
       token_url: endpoint(options.tokenUrl),
       scopes: [...scopes],

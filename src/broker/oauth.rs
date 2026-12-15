@@ -35,6 +35,8 @@ struct Token {
     refresh: Option<String>,
     expires: i64,
     writes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resource: Option<String>,
 }
 
 impl Drop for Token {
@@ -47,8 +49,17 @@ impl Drop for Token {
     }
 }
 
+pub(crate) fn write_consent(raw: &str) -> bool {
+    Token::decode(raw).is_ok_and(|token| token.writes)
+}
+
 impl Token {
-    fn parse(data: &Value, writes: bool, previous: Option<&str>) -> Result<Self> {
+    fn parse(
+        data: &Value,
+        writes: bool,
+        previous: Option<&str>,
+        resource: Option<String>,
+    ) -> Result<Self> {
         let get = |name: &str| {
             data[name]
                 .as_str()
@@ -76,6 +87,7 @@ impl Token {
             refresh: get("refresh_token").or_else(|| previous.map(str::to_owned)),
             expires,
             writes,
+            resource,
         })
     }
     fn encode(&self) -> Result<Zeroizing<String>> {
@@ -99,6 +111,9 @@ struct Client<'a> {
     write_scopes: &'a [String],
     pkce: bool,
     separator: &'a str,
+    public_client: bool,
+    allow_write_without_scope: bool,
+    resource: Option<&'a str>,
 }
 
 fn client(declaration: &Declaration) -> Result<Client<'_>> {
@@ -110,6 +125,9 @@ fn client(declaration: &Declaration) -> Result<Client<'_>> {
             write_scopes,
             pkce,
             separator,
+            public_client,
+            allow_write_without_scope,
+            resource,
             ..
         } => Ok(Client {
             authorization_url,
@@ -118,25 +136,78 @@ fn client(declaration: &Declaration) -> Result<Client<'_>> {
             write_scopes,
             pkce: *pkce,
             separator,
+            public_client: *public_client,
+            allow_write_without_scope: *allow_write_without_scope,
+            resource: resource.as_deref(),
         }),
         _ => bail!("plugin does not use OAuth"),
     }
 }
 
+struct Credentials {
+    id: String,
+    secret: Option<Zeroizing<String>>,
+    resource: Option<String>,
+}
+
+impl Credentials {
+    fn append<'a>(&'a self, form: &mut Vec<(&'a str, &'a str)>) {
+        form.push(("client_id", &self.id));
+        if let Some(secret) = &self.secret {
+            form.push(("client_secret", secret));
+        }
+        if let Some(resource) = &self.resource {
+            form.push(("resource", resource));
+        }
+    }
+
+    // Bind the single-use state to the reviewed destination across replicas.
+    fn state(&self, nonce: &str) -> String {
+        match &self.resource {
+            Some(resource) => format!(
+                "{nonce}.{}",
+                super::state_digest(&format!("{nonce}\n{}\n{resource}", self.id))
+            ),
+            None => nonce.to_owned(),
+        }
+    }
+}
+
 async fn secrets(
     broker: &Broker,
-    plugin: &str,
+    declaration: &Declaration,
     connection: &str,
-) -> Result<(String, Zeroizing<String>)> {
+    spec: &Client<'_>,
+) -> Result<Credentials> {
+    let plugin = &declaration.plugin;
     let fields = broker
         .store()?
         .fields(plugin, connection)
         .await?
         .context("configure the OAuth client first")?;
-    Ok((
-        text(&fields, "client_id")?.to_owned(),
-        Zeroizing::new(text(&fields, "client_secret")?.to_owned()),
-    ))
+    let resource = if let Some(template) = spec.resource {
+        let params = broker.route_params(declaration, connection).await?;
+        let op = declaration
+            .operations
+            .values()
+            .next()
+            .context("missing operation")?;
+        let route = template
+            .strip_prefix(&op.origin)
+            .context("unapproved resource")?;
+        Some(super::fill(&op.origin, route, |k| params[k].as_str().map(str::to_owned))?.to_string())
+    } else {
+        None
+    };
+    Ok(Credentials {
+        id: text(&fields, "client_id")?.to_owned(),
+        secret: if spec.public_client {
+            None
+        } else {
+            Some(Zeroizing::new(text(&fields, "client_secret")?.to_owned()))
+        },
+        resource,
+    })
 }
 
 /// Begin consent for one plugin connection. Returns the provider URL.
@@ -151,21 +222,24 @@ pub(crate) async fn start(
     ensure!(connection_id(connection), "invalid connection");
     let declaration = broker.registry.get(plugin)?;
     let spec = client(declaration)?;
-    let (client_id, _) = secrets(broker, plugin, connection).await?;
+    let credentials = secrets(broker, declaration, connection, &spec).await?;
     let mut url = super::manifest::endpoint(spec.authorization_url)?;
-    let state = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let state = credentials.state(&URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()));
     let mut verifier = None;
     {
         let mut query = url.query_pairs_mut();
         query
-            .append_pair("client_id", &client_id)
+            .append_pair("client_id", &credentials.id)
             .append_pair("redirect_uri", &redirect_uri(public_url, plugin))
             .append_pair("response_type", "code")
             .append_pair("state", &state);
+        if let Some(resource) = &credentials.resource {
+            query.append_pair("resource", resource);
+        }
         let mut scopes = spec.scopes.to_vec();
         if writes {
             ensure!(
-                !spec.write_scopes.is_empty(),
+                !spec.write_scopes.is_empty() || spec.allow_write_without_scope,
                 "plugin declares no write scope"
             );
             scopes.extend_from_slice(spec.write_scopes);
@@ -225,20 +299,23 @@ pub(crate) async fn finish(
     let declaration = broker.registry.get(plugin)?;
     let spec = client(declaration)?;
     ensure!(spec.pkce == pending.verifier.is_some(), "invalid state");
-    let (client_id, secret) = secrets(broker, plugin, &pending.connection).await?;
+    let credentials = secrets(broker, declaration, &pending.connection, &spec).await?;
+    ensure!(
+        credentials.state(state.split('.').next().unwrap_or_default()) == state,
+        "changed OAuth destination"
+    );
     let uri = redirect_uri(public_url, plugin);
     let mut form = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
         ("redirect_uri", uri.as_str()),
-        ("client_id", client_id.as_str()),
-        ("client_secret", secret.as_str()),
     ];
+    credentials.append(&mut form);
     if let Some(v) = &pending.verifier {
         form.push(("code_verifier", v.as_str()));
     }
     let data = broker.token(spec.token_url, &form, None).await?;
-    let token = Token::parse(&data, pending.writes, None)?;
+    let token = Token::parse(&data, pending.writes, None, credentials.resource)?;
     broker
         .store()?
         .save_grant(plugin, &pending.connection, &token.encode()?)
@@ -251,6 +328,7 @@ pub(super) async fn authorization(
     declaration: &Declaration,
     connection: &str,
     access: Access,
+    target: &Url,
 ) -> Result<Zeroizing<String>> {
     let plugin = declaration.plugin.as_str();
     let raw = broker
@@ -258,7 +336,13 @@ pub(super) async fn authorization(
         .grant(plugin, connection)
         .await?
         .context("connection has no grant")?;
+    let spec = client(declaration)?;
+    let expected = spec.resource.map(|_| target.as_str());
     let token = Token::decode(&raw)?;
+    ensure!(
+        token.resource.as_deref() == expected,
+        "OAuth resource changed"
+    );
     ensure!(
         access == Access::Read || token.writes,
         "connection was not granted write access"
@@ -266,12 +350,19 @@ pub(super) async fn authorization(
     if token.fresh() {
         return Ok(token.header());
     }
-    let spec = client(declaration)?;
     // Load the client before locking. Never wait on another store call while
     // holding the refresh lock.
-    let (client_id, secret) = secrets(broker, plugin, connection).await?;
+    let credentials = secrets(broker, declaration, connection, &spec).await?;
+    ensure!(
+        credentials.resource.as_deref() == expected,
+        "OAuth settings changed"
+    );
     let lock = broker.store()?.lock_grant(plugin, connection).await?;
     let current = Token::decode(lock.current().context("connection has no grant")?)?;
+    ensure!(
+        current.resource.as_deref() == expected,
+        "OAuth resource changed"
+    );
     ensure!(
         access == Access::Read || current.writes,
         "write consent changed"
@@ -283,19 +374,10 @@ pub(super) async fn authorization(
         .refresh
         .as_deref()
         .context("grant cannot be refreshed")?;
-    let data = broker
-        .token(
-            spec.token_url,
-            &[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh),
-                ("client_id", &client_id),
-                ("client_secret", &secret),
-            ],
-            None,
-        )
-        .await?;
-    let next = Token::parse(&data, current.writes, Some(refresh))?;
+    let mut form = vec![("grant_type", "refresh_token"), ("refresh_token", refresh)];
+    credentials.append(&mut form);
+    let data = broker.token(spec.token_url, &form, None).await?;
+    let next = Token::parse(&data, current.writes, Some(refresh), credentials.resource)?;
     lock.replace(&next.encode()?).await?;
     Ok(next.header())
 }

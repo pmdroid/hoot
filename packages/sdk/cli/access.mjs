@@ -13,12 +13,29 @@ export function permissions(input, setup) {
   const c = access.credential;
   const properties = {
     api_key: ["headers"],
-    oauth2: ["authorization_url", "token_url", "scopes", "write_scopes", "pkce", "separator"],
+    oauth2: [
+      "authorization_url",
+      "token_url",
+      "scopes",
+      "write_scopes",
+      "pkce",
+      "separator",
+      "public_client",
+      "allow_write_without_scope",
+      "resource",
+    ],
     private_key: ["algorithm", "lifetime_seconds", "exchange"],
   };
   assert(Object.hasOwn(properties, c.kind), "Unknown credential");
   keys(c, ["kind", "fields", ...properties[c.kind]]);
   for (const field of c.fields) keys(field, ["name", "label", "kind", "max_bytes", "accept"]);
+  for (const name of access.routeFields ?? []) {
+    const field = setup.sections.flatMap((section) => section.fields).find((f) => f.id === name);
+    assert(
+      field?.kind === "text" && field.required && !field.visible_when && !field.multiline,
+      "Route fields must be required, unconditional single-line text settings",
+    );
+  }
   for (const choice of setup.auth)
     assert.deepEqual(choice.fields, c.fields, "Credential fields differ from setup");
   for (const header of c.headers ?? []) keys(header, ["name", "field", "prefix"]);
@@ -27,6 +44,8 @@ export function permissions(input, setup) {
     keys(op, [
       "access",
       "method",
+      "mcp",
+      "mcp_tool",
       "origin",
       "route",
       "body",

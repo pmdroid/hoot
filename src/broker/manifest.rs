@@ -21,6 +21,8 @@ const RESERVED: &[&str] = &[
     "proxy-authorization",
     "user-agent",
     "accept-encoding",
+    "accept",
+    "mcp-protocol-version",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -45,6 +47,8 @@ pub(crate) struct Declaration {
     pub origins: Vec<String>,
     pub credential: Credential,
     pub operations: BTreeMap<String, Operation>,
+    #[serde(default, rename = "routeFields")]
+    pub route_fields: Vec<String>,
     pub connection: Option<Connection>,
 }
 
@@ -81,6 +85,8 @@ pub(crate) struct Operation {
     pub clock: bool,
     pub access: Access,
     pub method: String,
+    pub mcp: Option<String>,
+    pub mcp_tool: Option<String>,
     pub origin: String,
     pub route: String,
     pub body: bool,
@@ -147,6 +153,11 @@ pub(crate) enum Credential {
         token_url: String,
         scopes: Vec<String>,
         write_scopes: Vec<String>,
+        #[serde(default)]
+        public_client: bool,
+        #[serde(default)]
+        allow_write_without_scope: bool,
+        resource: Option<String>,
         pkce: bool,
         separator: String,
     },
@@ -326,6 +337,21 @@ impl Operation {
             "POST" => {}
             _ => ensure!(self.access == Access::Write, "method must be a write"),
         }
+        if let Some(name) = &self.mcp_tool {
+            ensure!(
+                self.mcp.is_some() && super::mcp::tool_name(name),
+                "invalid MCP tool"
+            );
+        }
+        if let Some(version) = &self.mcp {
+            ensure!(
+                version == "2026-07-28"
+                    && self.method == "POST"
+                    && self.graphql.is_none()
+                    && self.regions.is_empty(),
+                "invalid MCP operation"
+            );
+        }
         if let Some(document) = &self.graphql {
             ensure!(
                 self.method == "POST" && self.query.is_empty(),
@@ -341,6 +367,29 @@ impl Operation {
 }
 
 impl Declaration {
+    /// Only the reviewed subset of public settings may become route parameters.
+    pub fn route_params(
+        &self,
+        settings: &serde_json::Value,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let mut params = serde_json::Map::new();
+        for key in &self.route_fields {
+            let segment = settings
+                .get(key)
+                .and_then(|v| v.as_str())
+                .context("missing route setting")?;
+            ensure!(
+                (1..=128).contains(&segment.len())
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+                "invalid route setting"
+            );
+            params.insert(key.clone(), segment.into());
+        }
+        Ok(params)
+    }
+
     /// Structural validation independent of any approval.
     pub fn check(&self) -> Result<()> {
         ensure!(self.version == VERSION, "unsupported access manifest");
@@ -359,9 +408,27 @@ impl Declaration {
                 <= 1,
             "ambiguous default read"
         );
+        for (index, field) in self.route_fields.iter().enumerate() {
+            ensure!(
+                name(field) && !self.route_fields[..index].contains(field),
+                "invalid route field"
+            );
+        }
         for (name, op) in &self.operations {
             ensure!(operation_name(name), "invalid operation name");
             op.check(&self.origins)?;
+            if !self.route_fields.is_empty() {
+                let params = placeholders(&op.route)?;
+                ensure!(
+                    self.connection.is_none()
+                        && params.len() == self.route_fields.len()
+                        && self
+                            .route_fields
+                            .iter()
+                            .all(|key| params.contains(&key.as_str())),
+                    "route field mismatch"
+                );
+            }
         }
         if let Some(c) = &self.connection {
             ensure!(
@@ -461,15 +528,49 @@ impl Declaration {
                 scopes,
                 write_scopes,
                 separator,
-                ..
+                public_client,
+                allow_write_without_scope,
+                pkce,
+                resource,
             } => {
                 endpoint(authorization_url)?;
                 endpoint(token_url)?;
                 let names: Vec<_> = fields.iter().map(|f| f.name.as_str()).collect();
                 ensure!(
-                    names == ["client_id", "client_secret"],
+                    if *public_client {
+                        *pkce && names == ["client_id"] && fields[0].kind == "text"
+                    } else {
+                        names == ["client_id", "client_secret"]
+                            && fields[0].kind == "text"
+                            && fields[1].kind == "secret"
+                    },
                     "OAuth fields are host-defined"
                 );
+                ensure!(
+                    *pkce || !self.operations.values().any(|op| op.mcp.is_some()),
+                    "MCP OAuth requires PKCE"
+                );
+                if *allow_write_without_scope {
+                    ensure!(
+                        write_scopes.is_empty()
+                            && self
+                                .operations
+                                .values()
+                                .any(|op| op.access == Access::Write),
+                        "invalid write consent"
+                    );
+                }
+                if let Some(resource) = resource {
+                    for op in self.operations.values() {
+                        ensure!(
+                            *resource == format!("{}{}", op.origin, op.route)
+                                && op.query.is_empty()
+                                && op.regions.is_empty()
+                                && placeholders(&op.route)?.len() == self.route_fields.len(),
+                            "OAuth resource must match the approved operation URL"
+                        );
+                    }
+                }
                 ensure!(matches!(separator.as_str(), " " | ","), "invalid separator");
                 let all: Vec<_> = scopes.iter().chain(write_scopes).collect();
                 for (i, s) in all.iter().enumerate() {
