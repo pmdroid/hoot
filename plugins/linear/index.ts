@@ -248,6 +248,7 @@ export default definePlugin({
     "Comment",
     "Status",
     "Follow",
+    "setup_teams",
   ],
   run({ operation, args, results }) {
     const first = results[0];
@@ -255,6 +256,21 @@ export default definePlugin({
     if (args.target != null) return mutate(operation, q, args.target, first);
 
     switch (operation) {
+      // Apps connection test (plugins/linear/setup.ts): one host read of the
+      // teams the saved grant or key can see, as `{ items, cursor? }`.
+      case "setup_teams": {
+        const limit = Number.isSafeInteger(args.limit) ? Math.min(args.limit, 100) : 50;
+        if (!first) {
+          const options = /** @type {Record<string, string | number>} */ ({ limit });
+          if (typeof args.cursor === "string") options.after = label(args.cursor);
+          return { read: { operation, options } };
+        }
+        const items = rows(first.teams)
+          .slice(0, limit)
+          .map((row) => ({ id: uuid(row.id), name: label(row.name), key: label(row.key) }));
+        const next = cursor(first.teams);
+        return done(next === null ? { items } : { items, cursor: next });
+      }
       case "access": {
         if (!first) return request("access");
         rows(first.projects);

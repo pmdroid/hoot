@@ -103,7 +103,51 @@ function list(value: unknown, what: string): any[] {
   return value;
 }
 
+// Apps setup discovery (plugins/sentry/setup.ts). Each returns one page in the
+// option contract `{ items, cursor? }`. Slugs are matched against the source's
+// valuePattern by the host, so anything else is dropped there too.
+const SLUG = /^[a-z0-9][a-z0-9_-]{0,99}$/;
+const ENVIRONMENT = /^[^\s/]{1,64}$/;
+const OPTIONS = 100;
+
+function slugs(rows: unknown, what: string, args: Record<string, any>) {
+  const query = (text(args.query) ?? "").toLowerCase();
+  const limit = Number.isSafeInteger(args.limit) ? Math.min(args.limit, OPTIONS) : OPTIONS;
+  return {
+    items: list(rows, what)
+      .map((row: any) => ({ slug: text(row?.slug), name: text(row?.name) ?? text(row?.slug) }))
+      .filter((row) => row.slug !== null && SLUG.test(row.slug))
+      .filter((row) => !query || `${row.slug} ${row.name}`.toLowerCase().includes(query))
+      .slice(0, limit),
+  };
+}
+
 export default defineRestPlugin("sentry", {
+  setup_organizations: {
+    plan: (args) => ({ limit: Number.isSafeInteger(args.limit) ? args.limit : OPTIONS }),
+    project: (rows, args) => slugs(rows, "organizations", args),
+  },
+  setup_projects: {
+    plan: (args) => ({
+      org: String(args.organization ?? ""),
+      limit: Number.isSafeInteger(args.limit) ? args.limit : OPTIONS,
+      ...(typeof args.query === "string" ? { query: args.query } : {}),
+    }),
+    project: (rows, args) => slugs(rows, "projects", args),
+  },
+  setup_environments: {
+    plan: (args) => ({
+      org: String(args.organization ?? ""),
+      project: String(args.project ?? ""),
+    }),
+    project: (rows) => ({
+      items: list(rows, "environments")
+        .map((row: any) => text(row?.name))
+        .filter((name): name is string => name !== null && ENVIRONMENT.test(name))
+        .slice(0, OPTIONS)
+        .map((name) => ({ name })),
+    }),
+  },
   // One organization's project slugs, already validated by the host. Returns
   // matches from `offset` and the index of the first match that did not fit.
   projects: {
