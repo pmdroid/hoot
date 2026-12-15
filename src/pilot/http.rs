@@ -87,6 +87,15 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
     other.providers = p.providers.clone();
     p.app.http = crate::broker::tests::client();
     other.http = crate::broker::tests::client();
+    // This pilot injects its own catalog. Register the matching test planner
+    // so admission, retries and confirmations use real installation pins.
+    sqlx::query("WITH fixture AS (
+        INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
+        VALUES ('T1',$1,encode(sha256($2),'hex'),$2,'fixture','1','embedded',true,$3)
+        RETURNING team_id,plugin_id,digest)
+        INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM fixture")
+        .bind(PLUGIN).bind(crate::broker::bundled_source(PLUGIN).unwrap().source.as_bytes())
+        .bind(serde_json::from_str::<Value>(FIXTURE_APPROVAL)?).execute(&db).await?;
     fixture_fields(&other, PLUGIN, 1).await?;
     PgStore(other.clone())
         .save_grant(

@@ -17,14 +17,14 @@ use std::{
     path::Path,
 };
 
-const LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const LIMIT: usize = 2 * 1024 * 1024;
 fn hash(data: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Archive {
+pub(crate) struct Archive {
     #[serde(rename = "manifest.json")]
     manifest: Manifest,
     #[serde(rename = "plugin.js")]
@@ -241,7 +241,7 @@ impl Manifest {
     }
 }
 
-fn decode(bytes: &[u8]) -> Result<Archive> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<Archive> {
     ensure!(bytes.len() <= LIMIT, "archive too large");
     let value: Value = serde_json::from_slice(bytes)?;
     ensure!(
@@ -263,7 +263,7 @@ fn decode(bytes: &[u8]) -> Result<Archive> {
     Ok(archive)
 }
 
-fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
+pub(crate) fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
     for part in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
         ensure!(!fs::symlink_metadata(part)?.is_symlink(), "symlink");
     }

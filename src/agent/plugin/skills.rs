@@ -80,7 +80,7 @@ impl Bundle {
 }
 
 impl Catalog {
-    pub(super) fn with_skills(mut self, tools: &str, text: &str) -> Result<Self> {
+    pub(crate) fn with_skills(mut self, tools: &str, text: &str) -> Result<Self> {
         let manifest: Manifest =
             serde_json::from_str(text).map_err(|_| anyhow::anyhow!("invalid skill manifest"))?;
         ensure!(

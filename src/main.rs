@@ -18,6 +18,7 @@ const HELP: &str = concat!(
 Usage: hoot [COMMAND]
 
   check-bundle FILE SHA256 | FILE PUBLIC.der SIGNATURE    Load a reviewed plugin offline
+  plugins          Apply a reviewed registry change from stdin
   migrate          Apply embedded PostgreSQL migrations with MIGRATION_DATABASE_URL
   check            Validate configuration, database, Slack bot and saved credentials
   serve            Start the dashboard, Slack Socket Mode and background workers
@@ -94,6 +95,7 @@ async fn serve(app: App, tls: Option<RustlsConfig>) -> Result<()> {
     let handle = axum_server::Handle::new();
     let mut tasks = JoinSet::new();
     // Spawned tasks keep the process span, so every line names this instance.
+    tasks.spawn(hoot::registry::listen(app.clone()).in_current_span());
     tasks.spawn(socket(app.clone()).in_current_span());
     tasks.spawn(slack::invitations(app.clone()).in_current_span());
     let cleanup = app.clone();
@@ -216,6 +218,11 @@ async fn run(command: &str) -> Result<()> {
         "Migration mismatch. Check the deployment version and run hoot migrate"
     );
     let app = App::new(db, config)?;
+    if command == "plugins" {
+        let input = std::io::read_to_string(std::io::stdin())?;
+        println!("{}", hoot::registry::apply(&app, &input).await?);
+        return Ok(());
+    }
     app.slack
         .verify()
         .await
@@ -282,7 +289,7 @@ async fn main() -> ExitCode {
         [arg] if arg == "-V" || arg == "--version" => {
             println!("hoot {}", env!("CARGO_PKG_VERSION"))
         }
-        [arg] if arg == "migrate" || arg == "serve" || arg == "check" => {
+        [arg] if arg == "plugins" || arg == "migrate" || arg == "serve" || arg == "check" => {
             // Framework diagnostics can contain model-supplied call IDs and tool
             // errors, so only Hoot targets are enabled. See docs/operations.md.
             let log_filter = telemetry::init();

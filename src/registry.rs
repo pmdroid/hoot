@@ -1,0 +1,430 @@
+//! Durable per-workspace installation authority. LISTEN is only a cache hint.
+use crate::{App, archive, broker, plugins};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{Postgres, Transaction};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
+
+mod snapshot;
+pub use snapshot::listen;
+pub(crate) use snapshot::{Cache, Portable, load};
+type Tx<'a> = Transaction<'a, Postgres>;
+
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+// Transitional built-ins have host-owned outputs and no portable access
+// declaration. Only exact build artifacts can use this compatibility path.
+static DEFAULTS: LazyLock<BTreeMap<String, Vec<u8>>> = LazyLock::new(|| {
+    let tools: Value = serde_json::from_str(crate::agent::plugin::BUNDLED).unwrap();
+    let setup: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/setup.json"))).unwrap();
+    let skills: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/skills.json"))).unwrap();
+    let mut defaults = BTreeMap::new();
+    for &(id, source) in plugins::BUNDLES {
+        let find =
+            |v: &Value, key: &str| v.as_array().unwrap().iter().find(|p| p[key] == id).cloned();
+        let provider = find(&tools["providers"], "id");
+        let entry = find(&setup["plugins"], "id");
+        let data = json!({
+            "plugin.js":source,
+            "manifest.json":{
+                "id":id,
+                "tools":{"providers":provider.into_iter().collect::<Vec<_>>(),"version":2},
+                "setup":{"plugins":entry.into_iter().collect::<Vec<_>>(),"version":1},
+                "skills":find(&skills["plugins"],"plugin")
+            }
+        });
+        defaults.insert(id.to_owned(), serde_json::to_vec(&data).unwrap());
+    }
+    defaults
+});
+
+fn reserved(id: &str) -> bool {
+    static AUTH: LazyLock<Vec<Value>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/auth.json"))).unwrap()
+    });
+    matches!(id, "slack" | "openrouter" | "hoot")
+        || DEFAULTS.contains_key(id)
+        || AUTH.iter().any(|form| form["id"] == id)
+        || DEFAULTS.values().any(|bytes| {
+            let data: Value = serde_json::from_slice(bytes).unwrap();
+            data["manifest.json"]["setup"]["plugins"][0]["auth"]
+                .as_array()
+                .is_some_and(|choices| choices.iter().any(|c| c["id"] == id))
+        })
+}
+
+pub(crate) async fn disabled(app: &App, id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2 AND state<>'enabled')")
+        .bind(&app.config.team_id).bind(id).fetch_one(&app.db).await?)
+}
+
+#[derive(sqlx::FromRow)]
+struct Version {
+    plugin_id: String,
+    digest: String,
+    payload: Vec<u8>,
+    publisher: String,
+    release: String,
+    source: String,
+    reviewed: bool,
+    approval: Value,
+}
+impl Version {
+    fn validate(&self) -> Result<Value> {
+        ensure!(self.digest == hash(&self.payload), "bad plugin digest");
+        if self.source == "embedded" {
+            ensure!(
+                DEFAULTS.get(&self.plugin_id) == Some(&self.payload),
+                "incompatible embedded version"
+            );
+        } else {
+            archive::decode(&self.payload)?;
+        }
+        let v: Value = serde_json::from_slice(&self.payload)?;
+        ensure!(
+            v["manifest.json"]["id"] == self.plugin_id,
+            "plugin identity mismatch"
+        );
+        Ok(v)
+    }
+    async fn save(&self, tx: &mut Tx<'_>, team: &str) -> Result<()> {
+        sqlx::query("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+        .bind(team).bind(&self.plugin_id).bind(&self.digest).bind(&self.payload).bind(&self.publisher).bind(&self.release).bind(&self.source).bind(self.reviewed).bind(&self.approval).execute(&mut **tx).await?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
+    let team = &app.config.team_id;
+    for (id, payload) in DEFAULTS.iter() {
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2)",
+        )
+        .bind(team)
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?
+        {
+            continue;
+        }
+        let digest = hash(payload);
+        let v = Version {
+            plugin_id: id.clone(),
+            release: digest.clone(),
+            digest,
+            payload: payload.clone(),
+            publisher: "embedded".into(),
+            source: "embedded".into(),
+            reviewed: true,
+            approval: Value::Null,
+        };
+        v.save(tx, team).await?;
+        record(
+            tx,
+            team,
+            &v,
+            Change {
+                revision: 1,
+                epoch: 1,
+                state: "enabled",
+                action: "seed",
+                actor: "system",
+                reviewed: true,
+            },
+        )
+        .await?;
+        sqlx::query("INSERT INTO plugin_pins SELECT id,team_id,$2,$3,1,1 FROM queue_runs WHERE team_id=$1 AND grants @> jsonb_build_array(jsonb_build_object('plugin',$2::text)) ON CONFLICT DO NOTHING")
+        .bind(team).bind(id).bind(&v.digest).execute(&mut **tx).await?;
+    }
+    snapshot::validate(tx, team).await
+}
+
+struct Change<'a> {
+    revision: i64,
+    epoch: i64,
+    state: &'a str,
+    action: &'a str,
+    actor: &'a str,
+    reviewed: bool,
+}
+
+async fn record(tx: &mut Tx<'_>, team: &str, v: &Version, c: Change<'_>) -> Result<()> {
+    sqlx::query("INSERT INTO plugin_installations(team_id,plugin_id,digest,revision,epoch,state) VALUES($1,$2,$3,$4,$5,$6)
+      ON CONFLICT(team_id,plugin_id) DO UPDATE SET digest=excluded.digest,revision=excluded.revision,epoch=excluded.epoch,state=excluded.state")
+    .bind(team).bind(&v.plugin_id).bind(&v.digest).bind(c.revision).bind(c.epoch).bind(c.state).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO plugin_history(team_id,plugin_id,revision,digest,actor,action,reviewed) VALUES($1,$2,$3,$4,$5,$6,$7)")
+    .bind(team).bind(&v.plugin_id).bind(c.revision).bind(&v.digest).bind(c.actor).bind(c.action).bind(c.reviewed).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM plugin_oauth_state WHERE team_id=$1 AND plugin_id=$2")
+        .bind(team)
+        .bind(&v.plugin_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM plugin_setup_candidates WHERE team_id=$1 AND plugin_id=$2")
+        .bind(team)
+        .bind(&v.plugin_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SELECT pg_notify('hoot_plugins',$1)")
+        .bind(json!([team, v.plugin_id, c.revision]).to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    plugin: String,
+    expected: i64,
+    action: String,
+    actor: String,
+    file: Option<std::path::PathBuf>,
+    publisher: Option<String>,
+    target: Option<String>,
+    reviewed_digest: Option<String>,
+    #[serde(default)]
+    approval: Value,
+}
+
+fn permissions(v: &Value) -> Value {
+    let m = &v["manifest.json"];
+    let tools = m["tools"]["providers"][0]["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| json!([t["name"], t["operation"], t["capabilities"], t["access"]]))
+        .collect::<Vec<_>>();
+    json!([m["access"], tools, m["setup"]["plugins"][0]["auth"]])
+}
+
+/// Local operator interface. The digest pin comes from independent review,
+/// never from a field in the archive or from a dashboard upload.
+pub async fn apply(app: &App, input: &str) -> Result<i64> {
+    let r: Request = serde_json::from_str(input)?;
+    ensure!(
+        !r.actor.trim().is_empty() && r.actor.len() <= 128,
+        "missing actor"
+    );
+    let team = &app.config.team_id;
+    let id = &r.plugin;
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT 1 FROM workspace WHERE team_id=$1 AND generation=$2 FOR UPDATE")
+        .bind(team)
+        .bind(app.config.generation)
+        .fetch_one(&mut *tx)
+        .await?;
+    let old:Option<(i64,i64,String,String)>=sqlx::query_as("SELECT revision,epoch,state,digest FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2")
+    .bind(team).bind(id).fetch_optional(&mut *tx).await?;
+    let (rev, epoch, state, current) = old.unwrap_or_default();
+    ensure!(rev == r.expected, "stale plugin revision");
+    let get = "SELECT * FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2 AND digest=$3";
+    let previous = sqlx::query_as::<_, Version>(get)
+        .bind(team)
+        .bind(id)
+        .bind(&current)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let installing = r.action == "install";
+    let (version, next) = match r.action.as_str() {
+        "install" | "update" => {
+            ensure!(
+                installing == (rev == 0 || state == "removed"),
+                "invalid installation state"
+            );
+            let payload = archive::read(
+                r.file.as_deref().context("missing archive")?,
+                archive::LIMIT,
+            )?;
+            let digest = hash(&payload);
+            let reviewed = r.reviewed_digest.as_ref() == Some(&digest);
+            ensure!(
+                reviewed || (installing && r.reviewed_digest.is_none()),
+                "reviewed digest required"
+            );
+            archive::decode(&payload)?;
+            let value: Value = serde_json::from_slice(&payload)?;
+            let publisher = r.publisher.context("missing publisher")?;
+            ensure!(
+                !publisher.trim().is_empty() && publisher != "embedded" && !reserved(id),
+                "reserved identity"
+            );
+            let v = Version {
+                plugin_id: id.clone(),
+                digest,
+                payload,
+                publisher,
+                release: value["manifest.json"]["version"].as_str().unwrap().into(),
+                source: "archive".into(),
+                reviewed,
+                approval: r.approval,
+            };
+            v.validate()?;
+            v.save(&mut tx, team).await?;
+            (
+                v,
+                if reviewed && (installing || state == "enabled") {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+            )
+        }
+        "rollback" | "enable" | "disable" | "remove" => {
+            ensure!(rev > 0, "unknown plugin");
+            let (digest, next) = match r.action.as_str() {
+                "rollback" if state != "removed" => (
+                    r.target.as_ref().context("missing rollback digest")?,
+                    state.as_str(),
+                ),
+                "enable" if state != "enabled" => (&current, "enabled"),
+                "disable" if state == "enabled" => (&current, "disabled"),
+                "remove" if state != "removed" => (&current, "removed"),
+                _ => anyhow::bail!("invalid transition"),
+            };
+            (
+                sqlx::query_as::<_, Version>(get)
+                    .bind(team)
+                    .bind(id)
+                    .bind(digest)
+                    .fetch_one(&mut *tx)
+                    .await?,
+                next,
+            )
+        }
+        _ => anyhow::bail!("unknown action"),
+    };
+    let reviewed = r.reviewed_digest.as_ref() == Some(&version.digest);
+    let mut compatible = false;
+    if !matches!(r.action.as_str(), "disable" | "remove") {
+        let data = version.validate()?;
+        if let Some(old) = previous {
+            let before = old.validate()?;
+            compatible =
+                old.publisher == version.publisher && permissions(&before) == permissions(&data);
+            ensure!(
+                compatible || reviewed,
+                "publisher or permissions require explicit review"
+            );
+            if before["manifest.json"]["setup"] != data["manifest.json"]["setup"] {
+                let saved: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM plugin_settings WHERE team_id=$1 AND plugin_id=$2)",
+                )
+                .bind(team)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+                for field in ["auth", "sections"] {
+                    ensure!(
+                        !saved
+                            || before["manifest.json"]["setup"]["plugins"][0][field]
+                                == data["manifest.json"]["setup"]["plugins"][0][field],
+                        "incompatible saved settings"
+                    );
+                }
+            }
+        }
+        if version.reviewed {
+            snapshot::check(&version, &data)?;
+        }
+    }
+    ensure!(next != "enabled" || version.reviewed, "untrusted release");
+    let epoch = if compatible && next == "enabled" && state == "enabled" {
+        epoch
+    } else {
+        rev + 1
+    };
+    record(
+        &mut tx,
+        team,
+        &version,
+        Change {
+            revision: rev + 1,
+            epoch,
+            state: next,
+            action: &r.action,
+            actor: &r.actor,
+            reviewed,
+        },
+    )
+    .await?;
+    snapshot::validate(&mut tx, team).await?;
+    tx.commit().await?;
+    Ok(rev + 1)
+}
+
+pub(crate) struct Dispatch {
+    pub id: String,
+    pub plugin: Arc<Portable>,
+    app: App,
+    run: Option<(crate::Job, crate::Access)>,
+}
+
+impl Portable {
+    pub(crate) fn broker(
+        self: &Arc<Self>,
+        app: &App,
+        id: &str,
+        run: Option<(&crate::Job, crate::Access)>,
+    ) -> broker::Broker {
+        let mut b = broker::Broker::new(
+            self.access.clone(),
+            Arc::new(crate::settings::grants::PgStore(app.clone())),
+            app.http.clone(),
+        );
+        b.runtime = Some(Dispatch {
+            id: id.into(),
+            plugin: self.clone(),
+            app: app.clone(),
+            run: run.map(|(j, a)| (j.clone(), a)),
+        });
+        b
+    }
+}
+
+impl Dispatch {
+    pub async fn check(&self) -> Result<()> {
+        if let Some((job, access)) = &self.run {
+            let w = crate::queue::live_workspace(&self.app, job).await?;
+            let request = crate::policy::Request::plugin(job, &self.id, *access);
+            ensure!(
+                crate::policy::allow(&self.app, &w, &request, &self.app.db).await?,
+                "revoked"
+            );
+            if *access == crate::Access::Read {
+                return Ok(());
+            }
+        }
+        sqlx::query("SELECT 1 FROM plugin_installations i JOIN workspace w USING(team_id) WHERE team_id=$1 AND w.generation=$2 AND plugin_id=$3 AND i.revision=$4 AND state='enabled'")
+        .bind(&self.app.config.team_id).bind(self.app.config.generation).bind(&self.id).bind(self.plugin.revision).fetch_one(&self.app.db).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn skills(app: &App, job: &crate::Job, plugin: &str) -> Result<Value> {
+    let w = crate::queue::live_workspace(app, job).await?;
+    let grant = w
+        .approved()
+        .find(|g| g.plugin == plugin)
+        .context("missing grant")?;
+    let request = crate::policy::Request::plugin(job, plugin, grant.operation);
+    ensure!(
+        crate::policy::allow(app, &w, &request, &app.db).await?,
+        "revoked"
+    );
+    let snapshot = load(app, Some(job)).await?;
+    Ok(snapshot
+        .skills
+        .get(plugin)
+        .context("no skill manifest")?
+        .clone())
+}

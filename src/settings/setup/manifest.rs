@@ -494,7 +494,8 @@ fn entry(raw: Value) -> Result<Entry> {
 /// without a planner is inactive: it is listed but cannot be configured.
 pub(crate) struct Registry {
     entries: Vec<Entry>,
-    planners: BTreeMap<String, (&'static str, &'static str)>,
+    planners: BTreeMap<String, crate::plugins::Planner>,
+    pub(crate) revisions: BTreeMap<String, i64>,
 }
 
 impl Registry {
@@ -522,9 +523,10 @@ impl Registry {
         );
         Ok(Self {
             entries,
+            revisions: Default::default(),
             planners: planners
                 .iter()
-                .map(|(id, js)| ((*id).to_owned(), (*id, *js)))
+                .map(|(id, js)| ((*id).to_owned(), crate::plugins::Planner::new(id, js)))
                 .collect(),
         })
     }
@@ -546,9 +548,29 @@ impl Registry {
     }
 
     /// The reviewed planner bundle of `id`, labelled with its trusted ID.
-    pub fn planner(&self, id: &str) -> Option<crate::plugins::Bundle> {
-        self.planners
-            .get_key_value(id)
-            .map(|(_, &(id, source))| crate::plugins::Bundle { id, source })
+    pub fn planner(&self, id: &str) -> Option<crate::plugins::Planner> {
+        self.planners.get(id).cloned()
+    }
+
+    pub fn install(
+        &mut self,
+        id: &str,
+        planner: crate::plugins::Planner,
+        digest: &str,
+        revision: i64,
+    ) -> Result<()> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .context("missing setup")?;
+        entry.revision = format!(
+            "{:x}",
+            Sha256::digest(format!("{}:{digest}:{revision}", entry.revision))
+        );
+        entry.raw["revision"] = Value::String(entry.revision.clone());
+        self.revisions.insert(id.into(), revision);
+        self.planners.insert(id.into(), planner);
+        Ok(())
     }
 }

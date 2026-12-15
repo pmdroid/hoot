@@ -281,6 +281,7 @@ pub(super) async fn connect(
         return Err(ApiError::forbidden());
     }
     let req = parse(body)?;
+    let app = active(app, "shared").await?;
     let store = store::Pg(app.clone());
     let host = host(&app, &store);
     let (entry, _) = host.entry(&plugin)?;

@@ -2209,3 +2209,4 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
     assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     Ok(())
 }
+mod registry;

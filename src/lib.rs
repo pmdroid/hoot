@@ -14,6 +14,7 @@ pub(crate) mod diag;
 mod notes;
 mod plugins;
 mod recall;
+pub mod registry;
 pub use agent::plugin::archive;
 pub mod policy;
 pub mod providers;
@@ -41,6 +42,7 @@ pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
 
 #[derive(Clone)]
 pub struct App {
+    pub(crate) registry: Arc<registry::Cache>,
     pub db: PgPool,
     pub config: Arc<Config>,
     pub http: reqwest::Client,
@@ -75,6 +77,7 @@ impl App {
             "tool manifest"
         );
         Ok(Self {
+            registry: Arc::default(),
             db,
             slack: Arc::new(slack::new(http.clone(), config.clone())),
             providers: Arc::new(providers::new(http.clone())),
@@ -111,6 +114,7 @@ pub async fn initialize(app: &App) -> Result<()> {
         generation == app.config.generation,
         "installation generation is stale"
     );
+    registry::seed(app, &mut tx).await?;
     tx.commit().await?;
     Ok(())
 }

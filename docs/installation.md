@@ -42,11 +42,76 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     visual_artifacts, plugin_oauth_state, plugin_grants, plugin_write_receipts,
     note_scopes, note_files, note_operations TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
+GRANT SELECT, INSERT ON plugin_versions, plugin_history, plugin_pins TO hoot_app;
+GRANT SELECT, INSERT, UPDATE ON plugin_installations TO hoot_app;
 GRANT INSERT ON audit_log TO hoot_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
 ```
 
 Migration 0015 adds the plugin_credentials table. Reapply the grants above before serving traffic. Existing grants stay in connection_credentials.
+
+### Upgrading to the runtime registry
+
+Apply migration 0026 and the runtime grants above before starting Hoot. Drain
+older workers before the first upgrade so they cannot bypass registry checks.
+Start one replica first to seed the bundled defaults and pin existing queued
+work. Other replicas can then start against the same database. All replicas
+must have identical embedded planners while those plugins use legacy host
+outputs. Hoot rejects a mismatched embedded release at startup.
+
+Use **hoot plugins** on a trusted administration host with the service
+configuration. It reads one JSON change from standard input and prints the
+committed installation revision. Inspect the current state with
+`SELECT plugin_id, revision, state, digest FROM plugin_installations`
+and check previous digests in `plugin_history`. Use expected revision zero
+for a new plugin. Concurrent changes with the same revision cannot both win.
+
+For example, after independently reviewing the SDK queue example and its
+publisher, replace the digest and actor below and run
+`hoot plugins < change.json`.
+
+```json
+{
+  "action": "install",
+  "plugin": "queue",
+  "actor": "operator",
+  "expected": 0,
+  "publisher": "sdk-fixture",
+  "file": "plugin.hoot",
+  "reviewed_digest": "<reviewed SHA-256>",
+  "approval": {
+    "version": 1,
+    "plugins": {
+      "queue": {
+        "origins": ["https://api.queue.example"],
+        "operations": {"alerts": "read", "items": "read"},
+        "credential": {"kind": "api_key", "headers": ["X-Api-Key"]}
+      }
+    }
+  }
+}
+```
+
+Only pin code trusted to run in the server process. An install without a
+reviewed digest stays disabled and cannot be enabled. Use a new release
+with **update** for a reviewed replacement. Updates require the same
+fields as installs. Review destinations, operations, setup, capability
+changes and any publisher change before supplying the pin. The approval
+ceiling follows the broker approval format. Existing channel grants remain
+necessary. A plugin cannot grant itself access by declaring a tool.
+
+For **disable**, **enable** or **remove**, send only action, plugin, actor
+and expected. Removal keeps a tombstone, encrypted settings and history.
+Use **enable** to restore a reviewed release. For **rollback**, also set
+target to a previously installed digest. Supply reviewed_digest equal to
+target when the publisher or permissions differ. Incompatible saved setup
+fields prevent activation. History and pinned versions are retained.
+Replicas reconcile on notification and every 30 seconds. Access checks
+read PostgreSQL even when the listener is disconnected.
+
+To revert the schema, stop every replica and back up the registry first.
+The rollback script drops version history and job pins. An older binary
+will use its bundled defaults again, including previously disabled ones.
 
 ### Upgrading to channel grants
 

@@ -95,7 +95,7 @@ pub(crate) struct Bundle {
 /// exception, input, output or source.
 pub(crate) async fn run(plugin: &Bundle, input: Value) -> Result<Value> {
     let start = Instant::now();
-    let result = step(plugin.source, input).await;
+    let result = step(plugin.source.into(), input).await;
     match &result {
         Ok(_) => tracing::debug!(
             event = "plugin.run",
@@ -122,7 +122,7 @@ pub(crate) fn rejected(plugin: &Bundle, class: Class, start: Instant) {
     );
 }
 
-async fn step(source: &'static str, input: Value) -> Result<Value> {
+async fn step(source: std::sync::Arc<str>, input: Value) -> Result<Value> {
     let input = serde_json::to_vec(&input)?;
     ensure!(
         input.len() <= MAX_INPUT,
@@ -133,7 +133,7 @@ async fn step(source: &'static str, input: Value) -> Result<Value> {
         // Retain the slot even if the caller abandons this blocking task.
         let _slot = slot;
         let started = Instant::now();
-        let output = match execute(source, input) {
+        let output = match execute(&source, input) {
             Ok(Some(output)) => output,
             Ok(None) => anyhow::bail!(Fault::new(Class::PluginOutput, "plugin execution failed")),
             Err(_) => {
@@ -161,6 +161,31 @@ async fn step(source: &'static str, input: Value) -> Result<Value> {
     .map_err(|_| Fault::new(Class::PluginException, "plugin worker failed"))?
 }
 
+#[derive(Clone)]
+pub(crate) struct Planner {
+    id: String,
+    source: std::sync::Arc<str>,
+}
+impl Planner {
+    pub fn new(id: &str, source: &str) -> Self {
+        Self {
+            id: id.into(),
+            source: source.into(),
+        }
+    }
+    pub async fn run(&self, input: Value) -> Result<Value> {
+        let result = step(self.source.clone(), input).await;
+        if result.is_err() {
+            tracing::warn!(event="plugin.run",plugin=%self.id,outcome="error","planner failed");
+        }
+        result
+    }
+}
+impl From<Bundle> for Planner {
+    fn from(b: Bundle) -> Self {
+        Self::new(b.id, b.source)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
