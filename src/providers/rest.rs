@@ -6,10 +6,6 @@
 //! the approved operations, endpoint selection from the validated options,
 //! credentials, retries, the response ceiling and the evidence link. A plugin
 //! cannot add a read, choose a URL, see a credential or supply a link.
-// Provider modules adopt this contract one at a time. Remove this allowance
-// once the first REST provider calls it outside tests.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::{Method, RequestBuilder};
 use serde_json::{Map, Value, json};
@@ -75,10 +71,12 @@ impl Read {
         self.options.get(name).and_then(Value::as_str)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn flag(&self, name: &str) -> Option<bool> {
         self.options.get(name).and_then(Value::as_bool)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn integer(&self, name: &str) -> Option<i64> {
         self.options.get(name).and_then(Value::as_i64)
     }
@@ -163,6 +161,25 @@ pub(crate) async fn fetch(
         .method()
         .clone();
     ensure!(method == Method::GET, "REST reads must use GET");
+    super::retry::read(provider, req, limit).await
+}
+
+/// Perform a read-only search that the provider API only offers as a POST
+/// with a JSON body, such as Datadog's log and span searches. The provider
+/// module names each such endpoint. Only paths ending in `/search` qualify,
+/// so a plugin cannot turn this into a write. Retries and the response
+/// ceiling match `fetch`.
+pub(crate) async fn search(
+    provider: &'static str,
+    req: RequestBuilder,
+    limit: usize,
+) -> Result<Value> {
+    ensure!(limit <= MAX_RESPONSE, "REST response limit too large");
+    let built = req.try_clone().context("cannot repeat read")?.build()?;
+    ensure!(
+        built.method() == Method::POST && built.url().path().ends_with("/search"),
+        "REST searches must POST to a search endpoint"
+    );
     super::retry::read(provider, req, limit).await
 }
 
