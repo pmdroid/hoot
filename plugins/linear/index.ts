@@ -1,0 +1,346 @@
+import { definePlugin } from "../../packages/sdk/index";
+
+// Host owns credentials, HTTP, retries, and authorizing each operation.
+// Replaying results makes each step deterministic, including scoped searches.
+const documents = {
+  access: `query HootAccess { organization { id } projects(first:1) { nodes { id } } teams(first:1) { nodes { id } } }`,
+  issue: `query HootIssue($id:String!){issue(id:$id){id identifier title url state{name} team{key} project{id name}}}`,
+  issueCreate: `mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{id identifier url title project{id name} team{id key} state{name}}}}`,
+  commentCreate: `mutation($input:CommentCreateInput!){commentCreate(input:$input){success comment{issue{id identifier url title project{id name} team{key} state{name}}}}}`,
+  issueUpdate: `mutation($id:String!,$input:IssueUpdateInput!){issueUpdate(id:$id,input:$input){success issue{id identifier url title project{id name} team{key} state{name}}}}`,
+  team: `query HootTeam($key:String!){teams(first:2,filter:{key:{eq:$key}}){nodes{id key}}}`,
+  open_issues: `query HootOpen($filter:IssueFilter!,$after:String){issues(first:10,after:$after,filter:$filter){nodes{id identifier url title project{id name} team{key} state{name type}} pageInfo{hasNextPage endCursor}}}`,
+  search: `query HootSearch($filter:IssueFilter!){issues(first:10,filter:$filter){nodes{id identifier url title project{id name} team{key} state{name}} pageInfo{hasNextPage}}}`,
+  target: `query HootTarget($id:String!){issue(id:$id){id identifier title url project{id name} team{key states(first:50){nodes{id name}}} state{name type} attachments(first:20){nodes{url}}}}`,
+  projects: `query HootProjects($filter:ProjectFilter,$after:String) {
+  projects(first:20,after:$after,filter:$filter) {
+    nodes { id name status { name } teams(first:10) { nodes { key } pageInfo { hasNextPage } } }
+    pageInfo { hasNextPage endCursor }
+  }
+}`,
+  teams: `query HootTeams($filter:TeamFilter,$after:String) {
+  teams(first:30,after:$after,filter:$filter) {
+    nodes { id name key }
+    pageInfo { hasNextPage endCursor }
+  }
+}`,
+  project: `query HootProject($filter:ProjectFilter) {
+  projects(first:6,filter:$filter) {
+    nodes { id name status { name } startDate targetDate
+      teams(first:50) { nodes { id key } pageInfo { hasNextPage } }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}`,
+};
+
+/**
+ * @param {unknown} ok
+ */
+function check(ok) {
+  if (!ok) throw new Error("Invalid Linear response or destination");
+}
+
+/**
+ * @param {unknown} value
+ */
+function label(value) {
+  check(typeof value === "string" && value.trim() && !/[\x00-\x1f\x7f-\x9f]/.test(value));
+  let bytes = 0;
+  for (const ch of value) {
+    const n = ch.codePointAt(0);
+    bytes += n < 128 ? 1 : n < 2048 ? 2 : n < 65536 ? 3 : 4;
+  }
+  check(bytes <= 512);
+  return value;
+}
+
+/**
+ * @param {string} id
+ */
+function valid(id) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)
+    && id !== "00000000-0000-0000-0000-000000000000";
+}
+
+/**
+ * @param {unknown} id
+ */
+function uuid(id) {
+  check(valid(label(id)));
+  return id;
+}
+
+/**
+ * @param {Record<string, any>} conn
+ */
+function rows(conn) {
+  check(Array.isArray(conn.nodes));
+  return conn.nodes;
+}
+
+/**
+ * @param {Record<string, any>} conn
+ */
+function more(conn) {
+  check(typeof conn.pageInfo.hasNextPage === "boolean");
+  return conn.pageInfo.hasNextPage;
+}
+
+/**
+ * @param {Record<string, any>} conn
+ */
+function cursor(conn) {
+  return more(conn) ? label(conn.pageInfo.endCursor) : null;
+}
+
+/**
+ * @param {Record<string, any>} conn
+ * @param {string} field
+ * @param {string} value
+ */
+function matchingId(conn, field, value) {
+  const matches = rows(conn).filter(row => label(row[field]).toLowerCase() === value.toLowerCase());
+  check(matches.length === 1);
+  return uuid(matches[0].id);
+}
+
+/**
+ * @param {Record<string, any>} p
+ */
+function project(p) {
+  return {
+    id: uuid(p.id), name: label(p.name), status: label(p.status.name),
+    teams: rows(p.teams).map(t => label(t.key)), more_teams: more(p.teams),
+  };
+}
+
+/**
+ * @param {unknown} value
+ */
+function issueKey(value) {
+  const id = label(value);
+  const match = /^([A-Z0-9]{1,32})-([1-9][0-9]{0,9})$/.exec(id);
+  check(match && Number(match[2]) <= 2147483647);
+  return id;
+}
+
+/**
+ * @param {Record<string, any>} i
+ * @param {string} id
+ */
+function issue(i, id) {
+  check(i.identifier === issueKey(id) && i.team.key === id.split("-")[0]);
+  uuid(i.id);
+  if (i.project != null) uuid(i.project.id);
+  const url = /^https:\/\/linear\.app\/([A-Za-z0-9-]+)\/issue\/([^/?#]+)(?:[/?#]|$)/.exec(label(i.url));
+  check(url && url[2] === id);
+  return {
+    data: {
+      source: "linear", project: i.project == null ? null : label(i.project.name),
+      identifier: id, title: label(i.title), state: label(i.state.name),
+    },
+    link: "https://linear.app/" + url[1] + "/issue/" + id,
+  };
+}
+
+/**
+ * @param {unknown} url
+ */
+function pull(url) {
+  if (typeof url !== "string") return false;
+  const match = /^https:\/\/github\.com\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\/pull\/([1-9][0-9]{0,19})$/.exec(url);
+  return !!match && (match[1].length < 20 || match[1] <= "18446744073709551615");
+}
+
+/**
+ * @param {keyof typeof documents} operation
+ * @param {Record<string, any>} [variables]
+ */
+function request(operation, variables = undefined) {
+  return { request: { operation, query: documents[operation], variables } };
+}
+
+/**
+ * @param {any} data
+ * @param {string} [link]
+ */
+function done(data, link = "") {
+  return { done: { data, link } };
+}
+
+/**
+ * @param {string} clarification
+ */
+function clarify(clarification) {
+  return done({ clarification });
+}
+
+/**
+ * @param {string} operation
+ * @param {Record<string, any>} input
+ * @param {Record<string, any>} target
+ * @param {Record<string, any>} [response]
+ */
+function mutate(operation, input, target, response) {
+  let step;
+  if (operation === "Create") {
+    check(input.team == null || input.team === target.team);
+    const fields = {
+      teamId: uuid(target.team_id), title: input.title,
+      ...(input.description != null ? { description: input.description } : {}),
+      ...(input.project != null ? { projectId: uuid(target.project) } : {}),
+    };
+    if (input.project == null) check(input.team && target.project == null);
+    step = request("issueCreate", { input: fields });
+  } else {
+    check(input.identifier === target.identifier);
+    const id = uuid(target.issue_id);
+    if (operation === "Comment") {
+      step = request("commentCreate", { input: { issueId: id, body: input.body } });
+    } else {
+      check(operation === "Status");
+      step = request("issueUpdate", { id, input: { stateId: uuid(target.state_id) } });
+    }
+  }
+  if (!response) return step;
+  const result = response[step.request.operation];
+  check(result.success === true);
+  const i = operation === "Comment" ? result.comment.issue : result.issue;
+  check((i.project?.id ?? null) === target.project);
+  if (operation === "Create") {
+    check(i.team.id === target.team_id && i.team.key === target.team);
+  } else {
+    check(i.id === target.issue_id && i.identifier === target.identifier);
+  }
+  return { done: issue(i, i.identifier) };
+}
+
+export default definePlugin({
+  id: "linear",
+  run({ operation, args, results }) {
+    const first = results[0];
+    const q = args.input;
+    if (args.target != null) return mutate(operation, q, args.target, first);
+
+    switch (operation) {
+      case "access": {
+        if (!first) return request("access");
+        rows(first.projects);
+        rows(first.teams);
+        return done(uuid(first.organization.id));
+      }
+      case "issue": {
+        const id = issueKey(args.identifier);
+        if (!first) return request("issue", { id });
+        return { done: issue(first.issue, id) };
+      }
+      case "Projects":
+      case "Teams": {
+        const teams = operation === "Teams";
+        const field = teams ? "teams" : "projects";
+        const name = { name: { containsIgnoreCase: q.query } };
+        const filter = q.query == null ? null : teams
+          ? { or: [name, { key: { eqIgnoreCase: q.query } }] } : name;
+        if (!first) return request(field, { after: q.after ?? null, filter });
+        const conn = first[field];
+        const records = rows(conn).map(row => teams
+          ? { id: uuid(row.id), name: label(row.name), key: label(row.key) }
+          : project(row));
+        return done({ [field]: records, next_cursor: cursor(conn) });
+      }
+      case "OpenIssues": {
+        const open = ["triage", "backlog", "unstarted", "started"];
+        const filter = {
+          state: { type: { in: open } },
+          ...(q.team != null ? { team: { key: { eq: q.team } } } : {}),
+        };
+        if (!first) return request("open_issues", { filter, after: q.after ?? null });
+        const issues = rows(first.issues).map(i => {
+          check(open.includes(i.state.type) && (q.team == null || q.team === i.team.key));
+          return issue(i, i.identifier).data;
+        });
+        return done({ issues, next_cursor: cursor(first.issues) });
+      }
+      case "Create":
+      case "GetProject":
+      case "Search": {
+        if (operation === "Create" && q.project == null) {
+          if (!q.team) return clarify("Which team key should own the issue? A project is optional.");
+          if (!first) return request("team", { key: q.team });
+          if (!rows(first.teams).length) return clarify("Which visible Linear team key should I use?");
+          return done({ team: q.team, team_id: matchingId(first.teams, "key", q.team), project: null });
+        }
+
+        let selected = "";
+        if (q.project != null) {
+          const selector = label(q.project);
+          const filter = valid(selector) ? { id: { eq: selector } } : { name: { eqIgnoreCase: selector } };
+          if (!first) return request("project", { filter });
+          const choices = rows(first.projects);
+          if (choices.length !== 1 || more(first.projects)) {
+            const options = choices.map(p => label(p.name) + " (" + uuid(p.id) + ")");
+            return clarify(options.length
+              ? "Which Linear project should I use? Please specify a name or ID. Matches include " + options.join(", ")
+              : "I couldn’t find a matching Linear project. Which accessible project should I use?");
+          }
+          const p = choices[0];
+          const details = project(p);
+          check(details.id === selector || details.name.toLowerCase() === selector.toLowerCase());
+          selected = details.id;
+          if (operation === "GetProject") {
+            return done({
+              ...details,
+              start_date: typeof p.startDate === "string" ? p.startDate : null,
+              target_date: typeof p.targetDate === "string" ? p.targetDate : null,
+            });
+          }
+          if (operation === "Create") {
+            const onlyTeam = details.teams.length === 1 && !details.more_teams;
+            const team = q.team ?? (onlyTeam ? details.teams[0] : null);
+            if (!details.teams.includes(team)) {
+              return clarify("Which team should own the issue in " + details.name +
+                "? Visible team keys: " + JSON.stringify(details.teams));
+            }
+            return done({
+              project: selected, project_name: details.name, team,
+              team_id: matchingId(p.teams, "key", team),
+            });
+          }
+        }
+        check(operation === "Search");
+        const filter = {
+          title: { containsIgnoreCase: q.query },
+          ...(selected ? { project: { id: { eq: selected } } } : {}),
+        };
+        const search = selected ? results[1] : first;
+        if (!search) return request("search", { filter });
+        const issues = rows(search.issues).slice(0, 10).map(i => {
+          check(!selected || i.project?.id === selected);
+          return issue(i, i.identifier).data;
+        });
+        return done({ issues, more: more(search.issues) });
+      }
+      case "Comment":
+      case "Status":
+      case "Follow": {
+        const id = issueKey(q.identifier);
+        if (!first) return request("target", { id });
+        const i = first.issue;
+        const row = issue(i, id);
+        const target = { project: i.project?.id ?? null, issue_id: i.id, identifier: id };
+        if (operation === "Status") {
+          return done({ ...target, state_id: matchingId(i.team.states, "name", q.status) }, row.link);
+        }
+        if (operation === "Follow") {
+          const links = rows(i.attachments).map(a => a.url).filter(pull);
+          return done({ ...target, prs: [...new Set(links)].sort(),
+            state: row.data.state, type: label(i.state.type) }, row.link);
+        }
+        return done(target, row.link);
+      }
+      default:
+        throw new Error("Unsupported Linear operation");
+    }
+  },
+});
