@@ -216,35 +216,68 @@ fn unpostable(actor: &str, channel: &str, root: &str, text: &str) -> Option<&'st
     }
 }
 
+// Only a leading, fixed opt-in can request the verified speaker. The
+// model never supplies an ID, and Markdown still escapes all Slack markup.
+fn address(text: &str) -> (bool, &str) {
+    match text
+        .strip_prefix("@requester")
+        .and_then(|s| s.strip_prefix(char::is_whitespace))
+    {
+        Some(body) if !body.trim().is_empty() => (true, body.trim_start()),
+        _ => (false, text),
+    }
+}
+
+fn sections(
+    text: &str,
+    actor: &str,
+    channel: &str,
+    source: &[crate::Grant],
+    dashboard: &str,
+) -> Vec<String> {
+    let (mention, body) = address(text);
+    let mut parts = markdown::sections(body, Some((source, dashboard)));
+    if mention && valid_id(actor, "UW") && !parts.is_empty() {
+        parts.insert(0, format!("<@{actor}>"));
+    }
+    // Attribute receipts without generating an extra user notification.
+    for part in &mut parts {
+        *part = part.replace(
+            &format!("Note saved for #{channel} by @{actor} at "),
+            &format!("Note saved for <#{channel}> by `@{actor}` at "),
+        );
+    }
+    parts
+}
+
 pub(crate) fn multipart(job: &Job, text: &str, dashboard: &str) -> Option<Vec<Vec<String>>> {
     if text.starts_with("Proposed action\n") {
         return None;
     }
-    let sections = markdown::sections(text, Some((job.pinned_grants(), dashboard)));
-    // Four sections leave room for the mention and cap each post at 12k rendered characters.
+    let sections = sections(
+        text,
+        &job.actor,
+        &job.channel,
+        job.pinned_grants(),
+        dashboard,
+    );
     (sections.len() > 4 || text.chars().count() > 12_000)
         .then(|| sections.chunks(4).map(|s| s.to_vec()).collect())
 }
 
+fn section(part: &str) -> Value {
+    json!({"type":"section","expand":true,"text":{"type":"mrkdwn","verbatim":true,"text":part}})
+}
+
 fn part_message(job: &Job, sections: &[String]) -> Option<Value> {
-    let label = if job.part_id.is_none() {
-        format!("<@{}>", job.actor)
-    } else {
-        "_Continued_".into()
-    };
     if sections.is_empty()
         || sections.len() > 4
-        || unpostable(&job.actor, &job.channel, &job.root, &label).is_some()
+        || unpostable(&job.actor, &job.channel, &job.root, &sections[0]).is_some()
     {
         return None;
     }
-    let mut blocks = vec![
-        json!({"type":"section","block_id":format!("hoot:{}",job.part_id.unwrap_or(job.id)),
-        "text":{"type":"mrkdwn","verbatim":true,"text":label}}),
-    ];
-    for part in sections {
-        blocks.push(json!({"type":"section","expand":true,"text":{"type":"mrkdwn","verbatim":true,"text":part}}));
-    }
+    let mut blocks: Vec<_> = sections.iter().map(|part| section(part)).collect();
+    blocks[0]["block_id"] = json!(format!("hoot:{}", job.part_id.unwrap_or(job.id)));
     Some(
         json!({"channel":job.channel,"thread_ts":job.root,"blocks":blocks,
         "unfurl_links":false,"unfurl_media":false,"reply_broadcast":false}),
@@ -263,11 +296,7 @@ fn reply(
     if unpostable(actor, channel, root, text).is_some() {
         return None;
     }
-    // Keep the trusted requester mention and echo receipt separate from model text.
-    let mut blocks = vec![json!({
-        "type":"section", "block_id":format!("hoot:{id}"),
-        "text":{"type":"mrkdwn","verbatim":true,"text":format!("<@{actor}>")}
-    })];
+    let mut blocks = Vec::new();
     // Show the exact proposed payload, including literal Markdown punctuation.
     let literal = text.starts_with("Proposed action\n");
     if literal {
@@ -278,15 +307,13 @@ fn reply(
             );
         }
     } else {
-        for part in markdown::sections(text, Some((source, dashboard))) {
-            // Only the verified destination and requester can become Slack markup.
-            let part = part.replace(
-                &format!("Note saved for #{channel} by @{actor} at "),
-                &format!("Note saved for <#{channel}> by <@{actor}> at "),
-            );
-            blocks.push(json!({"type":"section","expand":true,"text":{"type":"mrkdwn","verbatim":true,"text":part}}));
-        }
+        blocks.extend(
+            sections(text, actor, channel, source, dashboard)
+                .iter()
+                .map(|s| section(s)),
+        );
     }
+    blocks.first_mut()?["block_id"] = json!(format!("hoot:{id}"));
     Some(json!({
         "channel": channel, "thread_ts":root, "blocks":blocks,
         "unfurl_links":false, "unfurl_media":false, "reply_broadcast":false
@@ -307,7 +334,7 @@ pub(crate) fn proposal_update(
             && valid_id(&job.actor, "UW"),
         "invalid proposal target"
     );
-    let actor = format!("<@{}>", job.actor);
+    let actor = format!("`@{}`", job.actor);
     let mut title = None;
     let mut headline = match outcome {
         None => "⏳ Applying change…".into(),
@@ -372,7 +399,10 @@ pub(crate) fn proposal_update(
 // Buttons come only from persisted proposals. Model output cannot create controls.
 pub(crate) fn append_result(body: &mut Value, text: &str, job: &Job) {
     let blocks = body["blocks"].as_array_mut().unwrap();
-    for part in markdown::sections(text, None).into_iter().take(44) {
+    for part in markdown::sections(address(text).1, None)
+        .into_iter()
+        .take(44)
+    {
         blocks.push(json!({"type":"section","text":{"type":"mrkdwn","text":part,"verbatim":true}}));
     }
     if let Some(p) = &job.proposal {
@@ -402,7 +432,7 @@ fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
     }
 }
 
-/// One threaded message: requester mention and caption, the private PNG as an
+/// One threaded message: caption, the private PNG as an
 /// image block with alt text, the version and two buttons that carry only the
 /// opaque handle. No field can hold markup or a URL.
 pub(crate) fn visual_message(
@@ -431,13 +461,17 @@ pub(crate) fn visual_message(
     {
         return None;
     }
-    let caption = markdown::sections(&v.caption, None).join(" ");
+    let (mention, body) = address(&v.caption);
+    let mut caption = markdown::sections(body, None).join(" ");
+    if mention {
+        caption.insert_str(0, &format!("<@{actor}> "));
+    }
     Some(json!({
         "channel": channel, "thread_ts": root,
         "text": format!("{} (version {})", v.title, v.version),
         "blocks": [
             {"type":"section","block_id":format!("hoot:{id}"),
-             "text":{"type":"mrkdwn","verbatim":true,"text":format!("<@{actor}> {caption}")}},
+             "text":{"type":"mrkdwn","verbatim":true,"text":caption}},
             {"type":"image","slack_file":{"id":v.file_id},"alt_text":v.alt_text,
              "title":{"type":"plain_text","text":v.title}},
             {"type":"context","elements":[{"type":"plain_text",

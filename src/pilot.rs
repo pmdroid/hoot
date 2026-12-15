@@ -1527,14 +1527,14 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
         }
         if verb == "cancel" {
             assert_eq!(updates.len(), 4);
-            assert_eq!(result["text"], "Cancelled by <@U2>");
+            assert_eq!(result["text"], "Cancelled by `@U2`");
         } else {
             assert_eq!(updates.len(), 3);
             assert_eq!(updates[1], updates[2]);
             assert_eq!(updates[0]["ts"], ts);
             assert_eq!(
                 result["text"],
-                "✅ Created Linear issue <https://linear.app/team/issue/ENG-42|ENG-42>\nApproved by <@U2>\nTest issue"
+                "✅ Created Linear issue <https://linear.app/team/issue/ENG-42|ENG-42>\nApproved by `@U2`\nTest issue"
             );
             assert_eq!(result["blocks"][1]["text"]["text"], "Test issue");
         }

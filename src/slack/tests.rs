@@ -141,14 +141,26 @@ fn reply_mentions_only_the_requester_and_does_not_broadcast() {
     assert_eq!(body["channel"], "C1");
     assert_eq!(body["thread_ts"], ROOT);
     assert_eq!(body["reply_broadcast"], false);
-    assert_eq!(body["blocks"][0]["text"]["text"], "<@U2>");
+    assert!(!body.to_string().contains("<@"));
+    let tagged = reply(
+        Uuid::new_v4(),
+        "U2",
+        "C1",
+        ROOT,
+        "@requester Please check this.",
+        &source(),
+        "https://hoot.example",
+    )
+    .unwrap();
+    assert_eq!(tagged["blocks"][0]["text"]["text"], "<@U2>");
+    assert_eq!(tagged["blocks"][1]["text"]["text"], "Please check this.");
     assert_eq!(
-        body["blocks"][2]["text"]["text"],
+        body["blocks"][1]["text"]["text"],
         "&lt;!channel&gt; &lt;@U3&gt;"
     );
+    assert_eq!(body["blocks"][0]["expand"], true);
     assert_eq!(body["blocks"][1]["expand"], true);
-    assert_eq!(body["blocks"][2]["expand"], true);
-    assert_eq!(body["blocks"][2]["text"]["type"], "mrkdwn");
+    assert_eq!(body["blocks"][1]["text"]["type"], "mrkdwn");
     assert!(
         reply(
             Uuid::new_v4(),
@@ -177,7 +189,7 @@ fn setup_and_confirmed_action_links_remain_clickable() {
     )
     .unwrap();
     assert_eq!(
-        body["blocks"][1]["text"]["text"],
+        body["blocks"][0]["text"]["text"],
         "Open <https://hoot.example|Hoot Apps> or <https://linear.app/acme/issue/PAS-42|Linear PAS-42>."
     );
 }
@@ -196,9 +208,9 @@ fn only_canonical_scoped_sentry_citations_become_links() {
         "https://hoot.example",
     )
     .unwrap();
-    assert_eq!(body["blocks"].as_array().unwrap().len(), 2);
+    assert_eq!(body["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(
-        body["blocks"][1]["text"]["text"],
+        body["blocks"][0]["text"]["text"],
         "Timeouts in <https://northstar.sentry.io/issues/17/?project=42&amp;environment=production|Sentry #17>."
     );
     for bad in [
@@ -536,13 +548,13 @@ fn proposal_buttons_use_the_stored_action_and_id() {
         "https://hoot.example",
     )
     .unwrap();
-    assert_eq!(body["blocks"].as_array().unwrap().len(), 2);
+    assert_eq!(body["blocks"].as_array().unwrap().len(), 1);
     add_controls(
         &mut body,
         id,
         &json!({"action":{"Create":{"title":"untrusted"}}}),
     );
-    let actions = &body["blocks"][2];
+    let actions = &body["blocks"][1];
     assert_eq!(actions["block_id"], format!("proposal:{id}"));
     assert_eq!(actions["elements"][0]["text"]["text"], "Create issue");
     assert_eq!(actions["elements"][0]["value"], id.to_string());
@@ -563,13 +575,13 @@ fn markdown_investigation_and_verified_inline_pull_request() {
         "https://hoot.example",
     )
     .unwrap();
-    let section = &body["blocks"][1]["text"];
+    let section = &body["blocks"][0]["text"];
     assert_eq!(section["verbatim"], true);
     assert_eq!(
         section["text"],
         "*PR #10* merged on Nov 26.\n\n*What changed*\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n• Fixes PAS-2535 in <https://github.com/pmdroid/rulecheck/pull/10|pmdroid/rulecheck PR #10>."
     );
-    assert_eq!(body["blocks"].as_array().unwrap().len(), 2);
+    assert_eq!(body["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(body["unfurl_links"], false);
     assert_eq!(body["unfurl_media"], false);
     assert!(markdown::citation("https://github.com/org/repo|fake>").is_none());
@@ -717,7 +729,7 @@ fn visual_message_posts_image_caption_alt_text_and_two_buttons_only() {
             "channel":"C1","thread_ts":ROOT,"text":"Rulecheck pipeline (version 1)",
             "blocks":[
                 {"type":"section","block_id":format!("hoot:{id}"),
-                 "text":{"type":"mrkdwn","verbatim":true,"text":"<@U2> Here is the Rulecheck pipeline."}},
+                 "text":{"type":"mrkdwn","verbatim":true,"text":"Here is the Rulecheck pipeline."}},
                 {"type":"image","slack_file":{"id":"F0VISUAL"},
                  "alt_text":"Rulecheck pipeline. 4 sections: Load rules, Scan repository, Cross-file checks, Report.",
                  "title":{"type":"plain_text","text":"Rulecheck pipeline"}},
@@ -924,7 +936,13 @@ fn multipart_keeps_links_whole_and_balances_unicode_code() {
         "a".repeat(2978),
         "🦉 & <x>\n".repeat(2300)
     );
-    let parts = multipart(&job, &text, dashboard).unwrap();
+    assert!(
+        !multipart(&job, &text, dashboard)
+            .unwrap()
+            .concat()
+            .contains(&"<@U2>".to_owned())
+    );
+    let parts = multipart(&job, &format!("@requester {text}"), dashboard).unwrap();
     assert!(parts.len() > 1);
     let mut owls = 0;
     let mut links = 0;
@@ -976,7 +994,7 @@ async fn proposal_edits_replace_controls_only_on_the_bound_reply() -> Result<()>
             assert_eq!(body["blocks"][1]["text"]["type"], "plain_text");
             assert_eq!(
                 body["text"],
-                "✅ Change applied\nApproved by <@U2>\n&lt;!channel&gt; &amp; details"
+                "✅ Change applied\nApproved by `@U2`\n&lt;!channel&gt; &amp; details"
             );
             Json(json!({"ok":true,"channel":"C1","ts":TS}))
         }),
