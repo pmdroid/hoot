@@ -20,7 +20,7 @@ lint:
 	cargo clippy --locked --all-targets --all-features -- -D warnings
 
 test:
-	bun test packages/sdk plugins/linear
+	bun test packages/sdk plugins
 	cargo test --locked --all-features
 
 check: format-check lint test
