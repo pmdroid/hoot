@@ -64,12 +64,17 @@ fn main() {
     // Model-facing tool metadata. tools-build.ts loads every
     // `plugins/<id>/tools.ts`, so adding tools needs no change here. Zod and
     // schema generation stay in Bun and never enter a QuickJS bundle.
-    for (file, args) in [
-        ("tools.json", None),
-        ("tool-fixtures.json", Some("--fixtures")),
+    for (file, skills, args) in [
+        ("tools.json", "skills.json", None),
+        (
+            "tool-fixtures.json",
+            "skill-fixtures.json",
+            Some("--fixtures"),
+        ),
     ] {
         let status = Command::new("bun")
             .arg("packages/sdk/tools-build.ts")
+            .env("HOOT_SKILL_OUTPUT", output.join(skills))
             .arg(output.join(file))
             .args(args)
             .status()

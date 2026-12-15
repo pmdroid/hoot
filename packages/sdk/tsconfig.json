@@ -5,8 +5,8 @@
     "strict": true,
     "declaration": true,
     "outDir": "dist",
-    "types": [],
+    "types": ["node"],
     "noEmitOnError": true
   },
-  "files": ["index.ts", "auth.ts", "tools.ts", "setup.ts", "identity.ts", "sha256.ts", "access.ts"]
+  "files": ["index.ts", "skill-build.ts", "auth.ts", "tools.ts", "setup.ts", "identity.ts", "sha256.ts", "access.ts"]
 }
