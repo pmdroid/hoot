@@ -3,7 +3,7 @@ use std::{env, path::Path, process::Command};
 /// Reviewed planners bundled into the binary as `$OUT_DIR/<id>.js`. A provider
 /// PR adds its id here in the same change that adds `plugins/<id>/index.ts`
 /// and the `include_str!` in its Rust host module, so every commit builds.
-const PLUGINS: &[&str] = &["linear"];
+const PLUGINS: &[&str] = &["linear", "datadog"];
 
 /// Test-only bundles: (id, entry). They exercise the SDK inside QuickJS and
 /// are never registered as providers.
