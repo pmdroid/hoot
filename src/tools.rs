@@ -167,6 +167,7 @@ pub enum Action {
     GhIssue(GhNumber),
     SlackSearch(Search),
     SlackHistory(Empty),
+    SlackThread(Empty),
     Behavior(Mode),
     Connections(Empty),
     Manage(Manage),
@@ -228,6 +229,7 @@ impl Action {
             | Self::Events(_)
             | Self::Releases(_) => "sentry",
             Self::SlackSearch(_)
+            | Self::SlackThread(_)
             | Self::SlackHistory(_)
             | Self::Behavior(_)
             | Self::Connections(_)
@@ -290,7 +292,10 @@ impl Action {
             Self::Comment(a) => key(&a.identifier) && text(&a.body, 1500),
             Self::Status(a) => key(&a.identifier) && text(&a.status, 80),
             Self::Follow(a) => key(&a.identifier),
-            Self::Connections(_) | Self::Render(_) | Self::SlackHistory(_) => true,
+            Self::Connections(_)
+            | Self::Render(_)
+            | Self::SlackThread(_)
+            | Self::SlackHistory(_) => true,
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
             Self::Behavior(m) => MODES.contains(&m.mode.as_str()),
             Self::Manage(m) => {

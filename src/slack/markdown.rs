@@ -157,6 +157,14 @@ pub(super) fn citation(line: &str) -> Option<String> {
     let path = line.strip_prefix("https://")?;
     let parts: Vec<_> = path.split('/').collect();
     let label = match parts.as_slice() {
+        ["slack.com", "archives", channel, post]
+            if super::valid_id(channel, "C")
+                && post.strip_prefix('p').is_some_and(|ts| {
+                    (7..=18).contains(&ts.len()) && ts.bytes().all(|b| b.is_ascii_digit())
+                }) =>
+        {
+            "Slack message".into()
+        }
         ["github.com", org, name] if owner(org) && repo(name) => format!("{org}/{name}"),
         ["github.com", org, name, kind @ ("pull" | "issues"), id]
             if owner(org)

@@ -941,7 +941,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
         assert_eq!(injected[0]["role"], "tool");
     }
     let tools = prompts[0]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 32);
+    assert_eq!(tools.len(), 33);
     assert_eq!(
         tools
             .iter()
@@ -2207,5 +2207,132 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
     p.step(Stage::Read).await?;
     assert_eq!(p.slack.thread_reads.load(Ordering::Relaxed), 2);
     assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn thread_reader_isolates_shared_issue_and_rechecks_access(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let mut first = question(2, "U1", "PAS-1 public update");
+    first.mention = true;
+    let mut other = question(3, "U1", "PAS-1 other thread");
+    other.root = other.ts.clone();
+    other.mention = true;
+    for event in [&first, &other] {
+        assert!(queue::admit(&p.app, event).await?);
+        let j = p.take(Stage::Read).await?;
+        queue::complete(&p.app, &j, &format!("answer to {}", event.text)).await?;
+        p.step(Stage::Send).await?;
+    }
+    let mut current = question(4, "U2", "PAS-1 recap");
+    current.ts = "301.000004".into();
+    assert!(queue::admit(&p.app, &current).await?);
+    let job = p.take(Stage::Read).await?;
+    *p.slack.thread_page.lock().unwrap() = Some(json!({"messages":[
+        {"ts":job.root,"bot_id":"B1","text":"old alert"},
+        {"ts":first.ts,"thread_ts":job.root,"user":"U1","text":"live duplicate"},
+        {"ts":other.ts,"thread_ts":other.root,"user":"U1","text":other.text},
+        {"ts":"100.000005","thread_ts":job.root,"user":"U2","text":"discussed"},
+        {"ts":"302.000001","thread_ts":job.root,"user":"U2","text":"future"}
+    ]}));
+    let notes = std::sync::Mutex::new(agent::Notes::default());
+    let action = tools::Action::SlackThread(tools::Empty {});
+    let read = || actions::local(&p.app, &job, &action, &notes);
+    let data = read().await.unwrap().data;
+    let rows = data["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["text"], "old alert");
+    assert_eq!(rows[1]["text"], first.text);
+    assert_eq!(rows[2]["text"], "discussed");
+    assert_eq!(rows[3]["author"], "Hoot");
+    assert_eq!(rows[3]["text"], "answer to PAS-1 public update");
+    for row in rows {
+        let links = &notes.lock().unwrap().links;
+        let url = &links[row["evidence_id"].as_str().unwrap()];
+        assert!(
+            slack::citation(
+                url,
+                &Source {
+                    org: job.org.clone(),
+                    project: job.project.clone(),
+                    project_id: job.project_id.clone(),
+                    environment: job.environment.clone()
+                }
+            )
+            .is_some()
+        );
+    }
+    sqlx::query("UPDATE queue_runs SET expires_at=now() WHERE ts=$1")
+        .bind(&first.ts)
+        .execute(&p.app.db)
+        .await?;
+    let expired = read().await.unwrap().data.to_string();
+    assert!(!expired.contains("public update") && !expired.contains("live duplicate"));
+    p.slack.removed.store(true, Ordering::Relaxed);
+    assert!(read().await.is_err());
+    p.slack.removed.store(false, Ordering::Relaxed);
+    sqlx::query("UPDATE queue_threads SET muted=true")
+        .execute(&p.app.db)
+        .await?;
+    assert!(read().await.is_err());
+    sqlx::query("UPDATE queue_threads SET muted=false")
+        .execute(&p.app.db)
+        .await?;
+    sqlx::query("UPDATE channel_grants SET approved=false WHERE channel='C1'")
+        .execute(&p.app.db)
+        .await?;
+    assert!(read().await.is_err());
+    assert_eq!(p.slack.thread_reads.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn second_speaker_cannot_recover_restricted_turns(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let id = p.ask(1, "U1", "restricted request").await?;
+    sqlx::query("UPDATE queue_runs SET answer='restricted answer',recalled=$2 WHERE id=$1")
+        .bind(id)
+        .bind(json!([[uuid::Uuid::new_v4(), 1]]))
+        .execute(&p.app.db)
+        .await?;
+    *p.slack.thread_page.lock().unwrap() = Some(json!({"messages":[
+        {"ts":"100.000001","user":"U1","text":"restricted request"},
+        {"ts":"101.000001","thread_ts":"100.000001","user":"UHOOT","text":"restricted answer"},
+        {"ts":"102.000001","thread_ts":"100.000001","user":"U1","is_private":true,"text":"restricted derivative"},
+        {"ts":"103.000001","thread_ts":"100.000001","user":"U1","text":"shared discussion"}
+    ]}));
+    for (n, request) in ["recap", "decision brief", "Linear draft"]
+        .into_iter()
+        .enumerate()
+    {
+        p.providers.prompts.lock().unwrap().clear();
+        p.providers.choices.lock().unwrap().extend([
+            batch(&[("slack_read_thread", json!({}))]),
+            smart_reply("Only public evidence."),
+        ]);
+        p.ask(n as u32 + 2, "U2", request).await?;
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        let wire = serde_json::to_string(&*prompts)?;
+        assert!(
+            !wire.contains("restricted request")
+                && !wire.contains("restricted answer")
+                && !wire.contains("restricted derivative")
+        );
+        let tool = prompts[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap()
+            .to_string();
+        assert!(
+            tool.contains("shared discussion")
+                && tool.contains("coverage")
+                && tool.contains("evidence_id")
+        );
+    }
     Ok(())
 }
