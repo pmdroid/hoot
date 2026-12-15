@@ -24,6 +24,8 @@ test("the public GitHub tools keep their names and bind to the execution handler
     ["github_get_workflow_run", "run"],
     ["github_get_workflow_run_attempt", "attempt"],
     ["github_list_checks", "checks"],
+    ["github_list_commit_pull_requests", "commit_pulls"],
+    ["github_list_commits", "commits"],
     ["github_list_issues", "issues"],
     ["github_list_pull_request_files", "files"],
     ["github_list_pull_requests", "pulls"],
@@ -141,6 +143,24 @@ test("the CI specialist lists only its CI tools and keeps the history method", (
     "A failed tool means “not checked”, never “none found”",
   ])
     expect(guide).toContain(claim);
+});
+
+test("change_history is declared with existing commit and PR tools", () => {
+  const skill = github.skills.find((s) => s.name === "change_history")!;
+  expect(skill.instructions).toBe("./skills/change-history.md");
+  expect(skill.tools).toEqual([
+    "github_list_commits",
+    "github_list_commit_pull_requests",
+    "github_get_pull_request",
+    "github_read_file",
+    "github_get_commit",
+    "github_compare_commits",
+  ]);
+  for (const name of skill.tools) expect(byName().has(name), name).toBe(true);
+  const guide = readFileSync(join(import.meta.dir, "skills/change-history.md"), "utf8");
+  expect(guide).toContain("candidate, never a cause");
+  expect(guide).toContain("from_fork");
+  expect(guide).toContain("other_repository");
 });
 
 test("provider instructions cover discovery, refs, paging, excerpts and PRs versus issues and checks", () => {

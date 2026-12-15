@@ -43,6 +43,7 @@ export default defineAccess({
       run_id: "[1-9][0-9]{0,19}",
       attempt: "(?:[1-9]|[1-4][0-9]|50)",
       job_id: "[1-9][0-9]{0,19}",
+      sha: "[0-9a-f]{7,40}",
     },
     labels: {
       default: "{owner}/{repo}",
@@ -71,6 +72,8 @@ export default defineAccess({
         "attempt",
         "jobs",
         "job",
+        "commits",
+        "commit_pulls",
       ].map((op) => [
         op,
         "https://github.com/{owner}/{repo}" +
@@ -84,7 +87,9 @@ export default defineAccess({
                   ? "/actions/runs/{run_id}/attempts/{attempt}"
                   : op === "job"
                     ? "/actions/runs"
-                    : ""),
+                    : op === "commit_pulls"
+                      ? "/commit/{sha}"
+                      : ""),
       ]),
     ),
   },
@@ -113,5 +118,7 @@ export default defineAccess({
     attempt: get(repo + "/actions/runs/{run_id}/attempts/{attempt}"),
     jobs: pages(repo + "/actions/runs/{run_id}/attempts/{attempt}/jobs"),
     job: get(repo + "/actions/jobs/{job_id}"),
+    commits: get(repo + "/commits", "sha", "since", "until", "path", "per_page", "page"),
+    commit_pulls: get(repo + "/commits/{sha}/pulls"),
   },
 });

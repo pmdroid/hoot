@@ -111,11 +111,11 @@ export function read({ operation: op, args, results, connection }: Invocation): 
   }
   const listing = op === "repositories" || op === "setup_repositories";
   const { repo, number, git_ref: ref } = args;
-  if (op === "commit") requireValue(revision(args.sha));
+  if (op === "commit" || op === "commit_pulls") requireValue(revision(args.sha));
   if (op === "compare") requireValue(revision(args.base) && revision(args.head));
   if (!listing) requireValue(segment(repo));
   if (op === "contents") requireValue(path(args.path));
-  if (ref !== undefined || op === "checks")
+  if (ref !== undefined || op === "checks" || op === "commits")
     requireValue(typeof ref === "string" && ref.length <= 200 && ref.split("/").every(segment));
   const checksPage = args.page === undefined ? 1 : args.page;
   const checksFilter = args.filter === undefined ? "latest" : args.filter;
@@ -158,6 +158,20 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     if (args.head_sha !== undefined) requireValue(fullSha(args.head_sha));
     if (args.workflow_id !== undefined)
       requireValue(typeof args.workflow_id === "string" && decimalId(args.workflow_id));
+  }
+  let commitsSince: string | null = null,
+    commitsUntil: string | null = null,
+    commitsPage = 1;
+  if (op === "commits") {
+    requireValue((args.since === undefined) === (args.until === undefined));
+    if (args.since !== undefined) {
+      const range = absoluteRange(args.since, args.until, 10080);
+      [commitsSince, commitsUntil] = [iso(range.start), iso(range.end)];
+    }
+    if (args.path !== undefined) requireValue(path(args.path));
+    commitsPage = args.page ?? 1;
+    requireValue(Number.isInteger(commitsPage) && commitsPage >= 1 && commitsPage <= 20);
+    if (commitsPage > 1) requireValue(fullSha(ref));
   }
   if (op === "search")
     requireValue(
@@ -256,6 +270,46 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           : project(op, { pages, budget_stopped: true }, outArgs);
       return project(op, { pages, budget_stopped: false }, outArgs);
     }
+    if (op === "commits") {
+      const pinned = fullSha(ref);
+      const raw = results.slice(i);
+      const query = (sha: string) => {
+        const q: Record<string, unknown> = { sha, per_page: 30, page: commitsPage };
+        if (commitsSince !== null) q.since = commitsSince;
+        if (commitsUntil !== null) q.until = commitsUntil;
+        if (args.path !== undefined) q.path = args.path;
+        return q;
+      };
+      if (!raw.length)
+        return pinned
+          ? call(op, base, query(ref as string))
+          : call(op, base, { sha: ref as string, per_page: 1 });
+      if (!pinned && raw.length === 1) {
+        const pin = raw[0];
+        requireValue(Array.isArray(pin) && pin.length === 1 && fullSha(pin[0]?.sha));
+        return call(op, base, query(pin[0].sha));
+      }
+      requireValue(raw.length <= 2 && results.length <= 12);
+      const data = raw[raw.length - 1];
+      let tip: string;
+      if (pinned) {
+        requireValue(raw.length === 1);
+        tip = ref as string;
+      } else {
+        requireValue(raw.length === 2);
+        const pin = raw[0];
+        requireValue(Array.isArray(pin) && pin.length === 1 && fullSha(pin[0]?.sha));
+        tip = pin[0].sha;
+      }
+      requireValue(Array.isArray(data) && data.length <= 30);
+      return project(op, data, {
+        ...args,
+        tip_sha: tip,
+        page: commitsPage,
+        since: commitsSince,
+        until: commitsUntil,
+      });
+    }
     if (i === results.length) {
       switch (op) {
         case "commit":
@@ -280,6 +334,8 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           return call(op, { ...base, run_id: args.run_id, attempt: attNum });
         case "job":
           return call(op, { ...base, job_id: args.job_id });
+        case "commit_pulls":
+          return call(op, { ...base, sha: args.sha });
         case "pulls":
         case "issues":
           return call(op, base, { state: args.state ?? "open", sort: "updated", per_page: 20 });
@@ -311,7 +367,8 @@ export function read({ operation: op, args, results, connection }: Invocation): 
       data = { ...data, files: data.files.filter((row: any) => path(row?.filename)) };
     }
     if (op === "contents") data = excerpt(data, args);
-    return project(op, data, { ...args, start: args.start_line ?? 1 });
+    if (op === "commit_pulls") requireValue(Array.isArray(data));
+    return project(op, data, { ...args, owner, start: args.start_line ?? 1 });
   }
   throw new Error("Repository unavailable");
 }

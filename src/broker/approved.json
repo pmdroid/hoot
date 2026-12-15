@@ -36,7 +36,9 @@
         "run": "read",
         "attempt": "read",
         "jobs": "read",
-        "job": "read"
+        "job": "read",
+        "commits": "read",
+        "commit_pulls": "read"
       },
       "connection": {
         "resource": "owner",
@@ -102,7 +104,8 @@
           "number": "[1-9][0-9]{0,9}",
           "run_id": "[1-9][0-9]{0,19}",
           "attempt": "(?:[1-9]|[1-4][0-9]|50)",
-          "job_id": "[1-9][0-9]{0,19}"
+          "job_id": "[1-9][0-9]{0,19}",
+          "sha": "[0-9a-f]{7,40}"
         },
         "labels": {
           "default": "{owner}/{repo}",
@@ -132,7 +135,9 @@
           "run": "https://github.com/{owner}/{repo}/actions/runs/{run_id}",
           "attempt": "https://github.com/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt}",
           "jobs": "https://github.com/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt}",
-          "job": "https://github.com/{owner}/{repo}/actions/runs"
+          "job": "https://github.com/{owner}/{repo}/actions/runs",
+          "commits": "https://github.com/{owner}/{repo}",
+          "commit_pulls": "https://github.com/{owner}/{repo}/commit/{sha}"
         }
       }
     },
@@ -149,7 +154,9 @@
       "credential": {
         "kind": "host_authorization",
         "pair_identity": "access",
-        "resource": { "scope": "workspace" }
+        "resource": {
+          "scope": "workspace"
+        }
       },
       "operations": {
         "setup_teams": "read",
