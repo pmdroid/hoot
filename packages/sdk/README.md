@@ -45,7 +45,7 @@ The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/provide
 
 1. Append `"<id>"` to `PLUGINS` in `build.rs`.
 2. Load the bundle in the provider's Rust module with `include_str!(concat!(env!("OUT_DIR"), "/<id>.js"))`.
-3. Declare the provider's `rest::Spec` list and call `rest::Read::plan`, `rest::fetch` and `Read::finish`.
+3. Declare the provider's `rest::Spec` list and call `rest::Read::plan`, `rest::fetch` and `Read::finish`. [Sentry](https://github.com/pmdroid/hoot/blob/main/src/providers/sentry.rs) is the reference REST provider.
 4. Add Bun tests beside the plugin and Rust tests that run the built bundle.
 
 Each pull request then builds without waiting for other providers. Test-only bundles go in `FIXTURES` with an explicit entry path.

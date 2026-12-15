@@ -4,6 +4,14 @@ Hoot can discover all Sentry Cloud projects and environments visible to a shared
 
 Before connecting, complete [installation](installation.md) and [Slack setup](slack.md). Sign in as a Hoot owner or admin. You can test Sentry while Hoot is paused.
 
+## Bundled plugin
+
+Sentry discovery and investigation reads run in a bundled TypeScript plugin built into the binary from `plugins/sentry`. Keep the same tokens, connection mode, channel approvals and tool names. No reconnection is needed. Single-project connections stay restricted to their saved project and environment, and all-project connections keep live discovery.
+
+Hoot itself verifies the project, environment, issue and event IDs, validates discovery cursors, sets every Sentry URL and time window and builds the issue links. The plugin sees only the response for one approved read and returns the fields that may be shared. Hoot passes IDs and counts to it as decimal strings, so values above 2^53 stay exact. It then checks that each ID, count, event and discovery entry matches what it verified. Release creation times are reported in UTC. Issue level, status and timestamps that are not plain words or ISO 8601 times appear as empty.
+
+The plugin handles only how reads run. Hoot still defines the public Sentry tool names, descriptions, input schemas, access scopes and agent instructions, so tool calls and channel grants are unchanged.
+
 ## Add to a live channel
 
 Connecting a new source leaves Hoot active. The new connection stays private until an admin selects **Apps → Review channel access** and adds it to the current channel. This starts fresh thread context and expires previous proposals and queued replies. Replacing a shared credential still pauses Hoot. Full activation after a pause shares all sources on the review screen.

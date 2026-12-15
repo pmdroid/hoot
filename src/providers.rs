@@ -33,6 +33,8 @@ pub struct Client {
     github_endpoint: Option<String>,
     #[cfg(test)]
     datadog_endpoint: Option<String>,
+    #[cfg(test)]
+    sentry_endpoint: Option<String>,
     http: reqwest::Client,
     slots: std::sync::Arc<Semaphore>,
 }
@@ -45,6 +47,8 @@ pub fn new(http: reqwest::Client) -> Client {
         github_endpoint: None,
         #[cfg(test)]
         datadog_endpoint: None,
+        #[cfg(test)]
+        sentry_endpoint: None,
         http,
         slots: Semaphore::new(8).into(),
     }
