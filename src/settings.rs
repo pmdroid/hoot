@@ -99,7 +99,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
         .filter(|p| p["state"] == "enabled")
         .map(|p| {
             json!({
-                "plugin": p["plugin"], "name": p["name"], "revision": p["revision"],
+                "plugin": p["plugin"], "name": p["name"], "icon":p["icon"], "revision": p["revision"],
                 "connection": p["connection"], "channels": p["channels"],
                 "write_channels": p["write_channels"], "writes": p["writes"], "oauth": p["oauth"]
             })

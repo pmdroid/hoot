@@ -12,6 +12,7 @@ The output is deterministic. Plugins are sorted by id, object keys are sorted, a
       "id": "sample_agent",              // planner id, ^[a-z][a-z0-9_]{0,47}$
       "revision": "d1f1…",               // SHA-256 hex of this entry without "revision"
       "display_name": "Sample Agent",
+      "icon": { "path": "M12 1L23 12L12 23L1 12Z", "color": "#8056E5" },
       "summary": "…",
       "category": "agents",              // agents | code | issues | observability | other
       "guide": ["Step one.", "…"],       // 1–8 plain-text steps

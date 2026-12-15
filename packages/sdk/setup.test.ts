@@ -211,6 +211,23 @@ const sources = {
 const t = (id: string, extra: object = {}) => field.text({ id, label: id, ...extra });
 const bad = (options: any) => () => defineSetup(options);
 
+test("setup carries only bounded inline path icons", () => {
+  const icon = { path: "M2 2H22V22H2Z", color: "#7c3aed" };
+  const setup = defineSetup({ ...base, icon });
+  expect(setup.entry.icon).toEqual(icon);
+  expect(setup.entry.revision).not.toEqual(defineSetup(base).entry.revision);
+  expect(defineSetup(base).entry).not.toHaveProperty("icon");
+  for (const invalid of [
+    null,
+    "https://example.org/icon.svg",
+    { ...icon, path: "<svg/>" },
+    { ...icon, path: "M" + "0".repeat(4096) },
+    { ...icon, color: "url(https://example.org)" },
+    { ...icon, href: "link" },
+  ]) {
+    expect(bad({ ...base, icon: invalid })).toThrow();
+  }
+});
 test("a minimal valid declaration passes", () => {
   expect(defineSetup(fields(t("a"))).id).toBe("bad");
   expect(defineSetup(base).entry.actions).toHaveLength(2);

@@ -880,7 +880,12 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     use crate::broker::oauth;
     use base64::{Engine, engine::general_purpose::STANDARD};
     let mut p = Pilot::new(db.clone()).await?;
-    let bytes = include_bytes!("../../tests/fixtures/mcp.hoot");
+    let mut archive: Value =
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/mcp.hoot"))?;
+    let pixels = vec![128_u8; 64 * 64 * 4];
+    archive["icon.rgba"] = json!(STANDARD.encode(&pixels));
+    archive["manifest.json"]["hashes"]["icon.rgba"] = json!(digest(&pixels));
+    let bytes = &serde_json::to_vec(&archive)?;
     let staged = p
         .post(
             "/api/apps/stage",
@@ -890,6 +895,15 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     p.post("/api/apps/installs",json!({"action":"approve","id":staged["id"],"digest":digest(bytes),"approve_capabilities":true})).await?;
     let view = load(&p.app, None).await?;
     let schema = &view.setup.entry("example").unwrap().revision;
+    assert_eq!(
+        view.setup.entry("example").unwrap().raw["icon"],
+        archive["icon.rgba"]
+    );
+    let apps = crate::registry::dashboard::installed_apps(&p.app).await?;
+    assert_eq!(
+        apps.iter().find(|v| v["plugin"] == "example").unwrap()["icon"],
+        archive["icon.rgba"]
+    );
     let connect = json!({"revision":0,"auth":"example","schema_revision":schema,"fields":{"client_id":"public-test"},"values":{"gateway":"support"}});
     let result = p
         .post("/api/apps/setup/example/connect", connect.clone())

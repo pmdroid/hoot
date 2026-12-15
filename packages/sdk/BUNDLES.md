@@ -24,7 +24,7 @@ origin and adapt the files below. The example uses fixture responses only.
 | tools.ts | Default `definePlugin` containing `defineTools`, input and output schemas, examples, capabilities, instructions and explicit `defineSkill` declarations. |
 | SKILL.md and skills/*.md | One required default and optional specialists. Each names a subset of the plugin's tools. |
 | responses.json | Array of operation, args, response and expected output. Test runs the bundled planner twice per case and checks the schemas and projection. |
-| icon.rgba | Optional 64 × 64 raw RGBA8 pixels in row order, with no headers, metadata or scripts. |
+| icon.rgba | Optional 64 × 64 raw RGBA8 pixels in row order, with no headers, metadata or scripts. The dashboard uses these pixels when setup.ts omits its inline icon. |
 
 Keep secrets, filesystem reads, timestamps, random values and environment
 variables out of declarations, source, examples and Markdown. The CLI

@@ -60,6 +60,7 @@ import plugin from "./index";
 const tools = defineTools({
   plugin,
   displayName: "Sample",
+  icon: { path: "M12 1L23 12L12 23L1 12Z", color: "#8056E5" },
   description: "Open items from the sample service.",
   tools: [
     tool({
@@ -209,7 +210,10 @@ Review the provider endpoints and permissions in the Rust host before enabling a
 
 ## Declaring Apps setup
 
-A plugin describes its whole Apps entry in `plugins/<id>/setup.ts`: card text, setup guide, auth methods, settings, dropdown sources and actions. Import it from `@pmdroid/hoot/setup`. Hoot renders every entry with one generic dashboard renderer, so a plugin that uses the supported fields needs no React, routes or frontend registration.
+A plugin describes its whole Apps entry in `plugins/<id>/setup.ts`: card text, setup guide, auth methods, settings, dropdown sources and actions. Import it from `@pmdroid/hoot/setup`.
+
+Optionally pass `icon: { path, color }` to `defineSetup`. Use one filled SVG path on a 24 × 24 canvas (up to 4096 ASCII characters) and a six-digit hex color such as `#8056E5`. Supply the path data alone. URLs, markup and CSS are rejected. For multicolor artwork, place a 64 × 64 raw RGBA8 file named `icon.rgba` beside `setup.ts` before building the bundle. The inline path takes precedence if both are present. Omit both for the default monogram. Upgrade the host before installing an entry with the new optional field.
+Hoot renders every entry with one generic dashboard renderer, so a plugin that uses the supported fields needs no React, routes or frontend registration.
 
 ```ts
 import { auth } from "@pmdroid/hoot/auth";

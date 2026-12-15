@@ -37,6 +37,7 @@ export type CredentialForm = {
 };
 export type ChannelPlugin = {
   plugin: string;
+  icon?: import("./setup").PluginIcon | null;
   name: string;
   revision: number;
   connection: number | null;
