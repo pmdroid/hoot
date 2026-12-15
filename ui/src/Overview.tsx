@@ -34,21 +34,28 @@ function useConnections(): ConnectionInfo[] {
 }
 export function Overview() {
   const {
-    settings: { channels, channel, active, github, linear, datadog, sentry },
+    settings: { channels, channel, active, github, linear, datadog, sentry, plugins },
     navigate,
     busy,
   } = useDashboard();
+  const connected = plugins?.filter((p) => p.connection).map((p) => p.name || p.plugin) ?? [];
   const steps = [
     ...useConnections(),
     {
       id: "apps",
       label: "Data sources",
       detail:
-        [github && "GitHub", sentry && "Sentry", linear && "Linear", datadog && "Datadog"]
+        [
+          github && "GitHub",
+          sentry && "Sentry",
+          linear && "Linear",
+          datadog && "Datadog",
+          ...connected,
+        ]
           .filter(Boolean)
           .join(" · ") || "Connect GitHub, Sentry, Linear or Datadog.",
       page: "apps" as const,
-      done: !!(github || linear || sentry || datadog),
+      done: !!(github || linear || sentry || datadog || connected.length),
     },
     {
       id: "owl",

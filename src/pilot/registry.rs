@@ -481,7 +481,23 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
     Arc::get_mut(&mut p.app.setup).unwrap().endpoint = Some(base);
     let test=p.post("/api/apps/setup/queue/test",json!({"schema_revision":schema,"auth":"queue","fields":{"api_key":"fixture-secret-queue"}})).await?;
     dashboard(&other,&p.headers,"/api/apps/setup/queue/save",Some(json!({"revision":0,"schema_revision":schema,"auth":"queue","candidate":test["candidate"]})),StatusCode::OK).await?;
-    let activation = json!({"revision":workspace(&p.app).await?.revision,"channel":"C1","plugin":{"id":"queue","revision":1,"connection":1}});
+    let paused = p.post("/api/settings/pause", json!({})).await?;
+    let plugin = &paused["plugins"][0];
+    assert_eq!(plugin["plugin"], "queue");
+    assert_eq!(plugin["connection"], 1);
+    let selection = json!({"id":plugin["plugin"],"revision":plugin["revision"],"connection":plugin["connection"],"access":"read"});
+    let activation =
+        json!({"revision":paused["revision"],"channel":"C1","sources":[],"plugins":[selection]});
+    let mut duplicate = activation.clone();
+    duplicate["plugins"] = json!([selection, selection]);
+    dashboard(
+        &p.app,
+        &p.headers,
+        "/api/settings/activate",
+        Some(duplicate),
+        StatusCode::CONFLICT,
+    )
+    .await?;
     let mut refused = activation.clone();
     refused["channel"] = json!("C2");
     dashboard(
@@ -492,7 +508,9 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
         StatusCode::BAD_REQUEST,
     )
     .await?;
-    p.post("/api/settings/activate", activation.clone()).await?;
+    let shared = p.post("/api/settings/activate", activation.clone()).await?;
+    assert_eq!(shared["plugins"][0]["channels"], json!(["C1"]));
+    assert_eq!(shared["pending_sources"], json!(["sentry"]));
     dashboard(
         &other,
         &p.headers,

@@ -1,7 +1,15 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { names, Badge, Guide, Mark, Notice, Preview, sourceName, useDashboard } from "./shared";
-import type { Channel, Provider, Settings } from "./types";
+import type { Channel, ChannelPlugin, Provider, Settings } from "./types";
 
+type Access = "disabled" | "read" | "write";
+function currentAccess(item: ChannelPlugin, channel: string): Access {
+  return item.write_channels.includes(channel)
+    ? "write"
+    : item.channels.includes(channel)
+      ? "read"
+      : "disabled";
+}
 function ConnectionSummary({ provider, value }: { provider: Provider; value: string | undefined }) {
   const { navigate, busy } = useDashboard();
   return (
@@ -21,6 +29,13 @@ function ConnectionSummary({ provider, value }: { provider: Provider; value: str
 export function Activation() {
   const { settings, busy } = useDashboard();
   const channels = settings.channels ?? [];
+  function unshared(c: NonNullable<Settings["channels"]>[number]) {
+    if (!c.active) return "";
+    const count =
+      c.pending_sources.length +
+      (settings.plugins?.filter((p) => p.connection && !p.channels.includes(c.id)).length ?? 0);
+    return count ? " · " + count + " unshared" : "";
+  }
   const [id, setId] = useState(
     () => sessionStorage.getItem("hoot-channel") ?? settings.channel ?? "",
   );
@@ -43,9 +58,7 @@ export function Activation() {
                 <strong>#{c.name}</strong>
                 <small>
                   {c.id} · {c.active ? c.reply_mode : "Paused"}
-                  {c.active && c.pending_sources.length
-                    ? " · " + c.pending_sources.length + " unshared"
-                    : ""}
+                  {unshared(c)}
                 </small>
               </div>
               <button className="link" disabled={busy || id === c.id} onClick={() => setId(c.id)}>
@@ -67,6 +80,23 @@ function ChannelEditor({ channel }: { channel: string }) {
   const selected = settings.channels?.find((c) => c.id === (verified?.id ?? channel));
   const active = selected?.active ?? (settings.active && channel === settings.channel);
   const sources = (["sentry", "linear", "github", "datadog"] as const).filter((p) => settings[p]);
+  const plugins = settings.plugins ?? [];
+  const [changes, setChanges] = useState<Record<string, Access>>({});
+  const accessFor = (item: ChannelPlugin): Access =>
+    Object.hasOwn(changes, item.plugin)
+      ? changes[item.plugin]
+      : active
+        ? currentAccess(item, verified?.id ?? channel)
+        : "disabled";
+  const selection = (item: ChannelPlugin) => ({
+    id: item.plugin,
+    revision: item.revision,
+    connection: item.connection,
+    access: accessFor(item),
+  });
+  const selectedPlugins = plugins
+    .filter((p) => p.connection && accessFor(p) !== "disabled")
+    .map(selection);
   const [excluded, setExcluded] = useState<Provider[]>(selected?.pending_sources ?? []);
   const [channels, setChannels] = useState<Channel[]>([]);
   const [choice, setChoice] = useState("");
@@ -111,6 +141,7 @@ function ChannelEditor({ channel }: { channel: string }) {
   }, [request, signal, settings.channels, channel]);
 
   function change(id: string) {
+    setChanges({});
     setChannelId(id);
     setVerified(null);
     setError(undefined);
@@ -143,7 +174,7 @@ function ChannelEditor({ channel }: { channel: string }) {
     if (id) void verify(id);
   }
 
-  async function activate(addSource?: Provider) {
+  async function activate(addSource?: Provider, item?: ChannelPlugin) {
     if (!verified || busy || activating) return;
     setActivating(true);
     setError(undefined);
@@ -153,14 +184,22 @@ function ChannelEditor({ channel }: { channel: string }) {
           revision,
           channel: verified.id,
           add_source: addSource,
+          plugin: item ? selection(item) : undefined,
+          plugins: !active && selectedPlugins.length ? selectedPlugins : undefined,
           sources:
-            !addSource && excluded.length
+            !active && (excluded.length || selectedPlugins.length)
               ? sources.filter((p) => !excluded.includes(p))
               : undefined,
         }),
       );
       if (!signal.aborted) {
-        if (addSource)
+        if (item)
+          navigate(
+            "activation",
+            (item.name || item.plugin) + " access updated for #" + verified.name + ".",
+            data,
+          );
+        else if (addSource)
           navigate("activation", names[addSource] + " added to #" + verified.name + ".", data);
         else navigate("home", "Hoot is active. Mention @Hoot in the selected Slack channel.", data);
       }
@@ -184,8 +223,9 @@ function ChannelEditor({ channel }: { channel: string }) {
 
   const manual = !channels.length || !choice;
   const pending = active ? (selected?.pending_sources ?? settings.pending_sources ?? []) : [];
-  const hasSource = settings.github || sentry || settings.linear || settings.datadog;
-  const ready = sources.some((p) => !excluded.includes(p)) && openrouter;
+  const hasSource = sources.length || plugins.some((p) => p.connection);
+  const ready =
+    (sources.some((p) => !excluded.includes(p)) || selectedPlugins.length > 0) && openrouter;
   return (
     <div className="grid">
       <section className="panel pad stack">
@@ -292,24 +332,82 @@ function ChannelEditor({ channel }: { channel: string }) {
             audience can say “stop reading this channel” to switch to mentions only.
           </p>
         )}
-        {!active && sources.length > 0 && (
-          <fieldset className="stack" disabled={busy}>
+        {((!active && sources.length > 0) || plugins.length > 0) && (
+          <fieldset className="stack" disabled={busy || activating}>
             <legend>Share with this channel</legend>
-            {sources.map((p) => (
-              <label key={p} className="row">
-                <input
-                  type="checkbox"
-                  style={{ width: "auto" }}
-                  checked={!excluded.includes(p)}
-                  onChange={(e) =>
-                    setExcluded(
-                      e.target.checked ? excluded.filter((x) => x !== p) : [...excluded, p],
-                    )
-                  }
-                />{" "}
-                {names[p]}
-              </label>
-            ))}
+            {!active &&
+              sources.map((p) => (
+                <label key={p} className="row">
+                  <input
+                    type="checkbox"
+                    style={{ width: "auto" }}
+                    checked={!excluded.includes(p)}
+                    onChange={(e) =>
+                      setExcluded(
+                        e.target.checked ? excluded.filter((x) => x !== p) : [...excluded, p],
+                      )
+                    }
+                  />{" "}
+                  {names[p]}
+                </label>
+              ))}
+            {plugins.map((item) => {
+              const name = item.name || item.plugin;
+              const access = accessFor(item);
+              const changed = access !== currentAccess(item, verified?.id ?? channel);
+              return (
+                <div key={item.plugin} className="stack selection">
+                  {!item.connection ? (
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={() => navigate(`app:${item.plugin}`)}
+                    >
+                      Set up {name}
+                    </button>
+                  ) : (
+                    <>
+                      <label>
+                        {name}
+                        <select
+                          aria-label={name + " access"}
+                          value={access}
+                          onChange={(e) =>
+                            setChanges({ ...changes, [item.plugin]: e.target.value as Access })
+                          }
+                        >
+                          <option value="disabled">Not shared</option>
+                          <option value="read">Read only</option>
+                          {item.writes && <option value="write">Read and write</option>}
+                        </select>
+                      </label>
+                      {access === "write" && (
+                        <small>
+                          Participants can confirm writes in Slack.{" "}
+                          {item.oauth && "Authorize writes in Apps first."}
+                        </small>
+                      )}
+                      {active && changed && (
+                        <>
+                          <small>
+                            Changing access starts fresh thread context and expires pending replies
+                            and proposals.
+                          </small>
+                          <button
+                            type="button"
+                            className="button primary"
+                            disabled={!verified}
+                            onClick={() => activate(undefined, item)}
+                          >
+                            Save {name} access
+                          </button>
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })}
           </fieldset>
         )}
         {settings.linear_writes && !(active ? pending : excluded).includes("linear") && (
@@ -318,7 +416,7 @@ function ChannelEditor({ channel }: { channel: string }) {
         {sentry && !pending.includes("sentry") && (
           <ConnectionSummary provider="sentry" value={sourceName(sentry)} />
         )}
-        {!hasSource && (
+        {!hasSource && !plugins.length && (
           <button type="button" className="button" onClick={() => navigate("apps")}>
             Choose a data source
           </button>
