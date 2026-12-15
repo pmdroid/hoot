@@ -261,7 +261,16 @@ async fn stored_bundle(app: &App, provider: &str, scope: Option<i64>) -> anyhow:
           WHERE w.team_id = $1 AND w.generation = $2 AND c.provider = $3
             AND ($4::bigint IS NULL OR (w.active AND EXISTS (
                 SELECT 1 FROM channel_settings s WHERE s.team_id=w.team_id AND s.generation=w.generation
-                AND s.active AND s.scope_revision=$4 AND NOT (c.provider=ANY(s.pending_sources)))))
+                AND s.active AND s.scope_revision=$4
+                -- An approved grant of this plugin, or none at all for the model key.
+                AND (EXISTS (SELECT 1 FROM channel_grants g
+                      WHERE (g.team_id,g.generation,g.channel,g.scope_revision)
+                          = (s.team_id,s.generation,s.channel,s.scope_revision)
+                        AND g.plugin_id=c.provider AND g.approved)
+                  OR NOT EXISTS (SELECT 1 FROM channel_grants g
+                      WHERE (g.team_id,g.generation,g.channel,g.scope_revision)
+                          = (s.team_id,s.generation,s.channel,s.scope_revision)
+                        AND g.plugin_id=c.provider)))))
             AND c.revision = CASE c.provider WHEN 'openrouter' THEN w.openrouter_key_revision
                                             WHEN 'sentry' THEN w.sentry_key_revision
                     WHEN 'github' THEN w.github_key_revision WHEN 'linear' THEN w.linear_key_revision WHEN 'datadog' THEN w.datadog_key_revision END",
@@ -844,6 +853,31 @@ struct Activation {
     channel: String,
 }
 
+/// The sources an activation would approve. Settings still keep approvals in
+/// the legacy columns until the settings API writes grants directly. The
+/// `channel_grants` triggers derive the runtime grants from the result.
+fn without_pending(mut w: Workspace) -> Workspace {
+    for provider in &w.pending_sources {
+        match provider.as_str() {
+            "sentry" => {
+                w.org.clear();
+                w.project.clear();
+                w.project_id.clear();
+                w.environment.clear();
+            }
+            "github" => w.github_owner.clear(),
+            "linear" => {
+                w.linear_scope.clear();
+                w.linear_writes = false;
+                w.linear_oauth = false;
+            }
+            "datadog" => w.datadog_site.clear(),
+            _ => {}
+        }
+    }
+    w
+}
+
 async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activation>) -> Response {
     let admin = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
@@ -870,7 +904,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
             return Err(stale());
         }
         w.pending_sources.retain(|p| p != name);
-        w = w.for_channel();
+        w = without_pending(w);
     } else {
         w.pending_sources.clear();
         if let Some(selected) = req.sources {
@@ -884,7 +918,7 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
                     w.pending_sources.push(provider.name().into());
                 }
             }
-            w = w.for_channel();
+            w = without_pending(w);
         }
     }
     if w.model.is_empty()

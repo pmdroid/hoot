@@ -82,14 +82,7 @@ impl Read {
         let w = queue::live_workspace(app, job)
             .await
             .map_err(|_| Failure::Revoked)?;
-        let request = policy::Request {
-            connection: self.target.provider(),
-            project_id: self.target.id(),
-            org: "",
-            project: "",
-            environment: "",
-            ..policy::Request::job(job, self.target.operation())
-        };
+        let request = policy::Request::plugin(job, self.target.provider(), crate::Access::Read);
         if !policy::allow(app, &w, &request, &app.db)
             .await
             .unwrap_or(false)

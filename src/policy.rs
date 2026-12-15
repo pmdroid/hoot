@@ -1,6 +1,8 @@
 //! Every request path uses the same policy. The initial policy has one shared
 //! audience. The source and Slack destination always come from trusted state.
-use crate::{App, Event, Job, Workspace};
+//! Plugin access comes only from live channel grants, never from a provider
+//! name, and a run may use only grants it was admitted with.
+use crate::{Access, App, Event, Grant, Job, Workspace};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9,17 +11,28 @@ pub enum Operation {
     Admit,
     History,
     Discover,
-    SentryRead,
-    LinearRead,
-    LinearWrite,
+    /// Read through a plugin connection named by [`Request::plugin`].
+    PluginRead,
+    /// Write through a plugin connection. Needs its own write grant.
+    PluginWrite,
     SlackRead,
     Upload,
     Configure,
-    DatadogRead,
-    GithubRead,
     ModelInput,
     Deliver,
 }
+
+impl Operation {
+    /// The grant operation a plugin call needs. `None` for host operations.
+    pub fn access(self) -> Option<Access> {
+        match self {
+            Self::PluginRead => Some(Access::Read),
+            Self::PluginWrite => Some(Access::Write),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Audience {
     SharedChannel,
@@ -33,11 +46,11 @@ pub struct Request<'a> {
     pub root: &'a str,
     pub run_id: Option<Uuid>,
     pub operation: Operation,
-    pub connection: &'static str,
-    pub org: &'a str,
-    pub project: &'a str,
-    pub project_id: &'a str,
-    pub environment: &'a str,
+    /// The plugin of a [`Operation::PluginRead`] or [`Operation::PluginWrite`].
+    pub plugin: &'a str,
+    /// The approved grants the run was admitted with. `None` is a run with
+    /// no snapshot, which only activation may have.
+    pub pinned: Option<&'a [Grant]>,
     pub audience: Audience,
     pub scope_revision: i64,
 }
@@ -68,50 +81,37 @@ impl AccessPolicy for TeamPolicy {
             || r.audience != Audience::SharedChannel
         {
             Some("audience")
-        } else if matches!(
-            r.operation,
-            Operation::LinearRead
-                | Operation::LinearWrite
-                | Operation::DatadogRead
-                | Operation::GithubRead
-        ) {
-            let (name, id) = if r.operation == Operation::GithubRead {
-                ("github", &w.github_owner)
-            } else if r.operation != Operation::DatadogRead {
-                ("linear", &w.linear_scope)
-            } else {
-                ("datadog", &w.datadog_site)
-            };
-            ((r.operation == Operation::LinearWrite && !w.linear_writes)
-                || r.connection != name
-                || id.is_empty()
-                || r.project_id != id)
-                .then_some("target")
-        } else if w.project_id.is_empty() {
-            (r.operation == Operation::SentryRead
-                || !r.project_id.is_empty()
-                || (w.linear_scope.is_empty()
-                    && w.datadog_site.is_empty()
-                    && w.github_owner.is_empty()))
-            .then_some("target")
-        } else if r.connection != "sentry"
-            || r.org != w.org
-            || r.project != w.project
-            || r.project_id != w.project_id
-            || r.environment != w.environment
-            || [r.org, r.project, r.project_id, r.environment]
-                .iter()
-                .any(|v| v.is_empty())
-        {
-            Some("target")
-        } else {
+        } else if activation {
+            // Settings verify the selected sources before activation, and
+            // the new scope's grants only exist once it commits.
             None
+        } else {
+            grants(w, r)
         };
         Decision {
             allowed: deny.is_none(),
             reason: deny.unwrap_or("shared_channel"),
             revision: w.scope_revision,
         }
+    }
+}
+
+/// A channel needs at least one approved grant. Every grant a run was
+/// admitted with must still be live and identical, so revocation, a changed
+/// resource or a rotated credential stops the run. A plugin call also needs
+/// the live grant for its operation to be one the run was admitted with, so
+/// nothing approved later widens an older run.
+fn grants(w: &Workspace, r: &Request<'_>) -> Option<&'static str> {
+    let Some(pinned) = r.pinned else {
+        return Some("stale_scope");
+    };
+    if w.approved().next().is_none() || !pinned.iter().all(|p| w.approved().any(|g| g == p)) {
+        return Some("target");
+    }
+    let access = r.operation.access()?;
+    match w.grant(r.plugin, access) {
+        Some(live) if !r.plugin.is_empty() && pinned.contains(live) => None,
+        _ => Some("target"),
     }
 }
 
@@ -125,22 +125,21 @@ impl<'a> Request<'a> {
             root: "",
             run_id: None,
             operation: Operation::Activate,
-            connection: "sentry",
+            plugin: "",
+            pinned: None,
             audience: Audience::SharedChannel,
-            org: &w.org,
-            project: &w.project,
-            project_id: &w.project_id,
-            environment: &w.environment,
             scope_revision: w.scope_revision,
         }
     }
 
-    pub fn admission(w: &'a Workspace, e: &'a Event, id: Uuid) -> Self {
+    /// `snapshot` holds the approved grants the new run will keep.
+    pub fn admission(w: &'a Workspace, e: &'a Event, id: Uuid, snapshot: &'a [Grant]) -> Self {
         Self {
             team_id: &e.team_id,
             root: &e.root,
             run_id: Some(id),
             operation: Operation::Admit,
+            pinned: Some(snapshot),
             ..Self::activation(w, &e.actor, &e.channel)
         }
     }
@@ -154,13 +153,24 @@ impl<'a> Request<'a> {
             root: &job.root,
             run_id: Some(job.id),
             operation,
-            connection: "sentry",
+            plugin: "",
+            pinned: job.grants.as_ref().map(|g| g.0.as_slice()),
             audience: Audience::SharedChannel,
-            org: &job.org,
-            project: &job.project,
-            project_id: &job.project_id,
-            environment: &job.environment,
             scope_revision: job.scope_revision,
+        }
+    }
+
+    /// A read or write through `plugin` for a claimed run.
+    pub fn plugin(job: &'a Job, plugin: &'a str, access: Access) -> Self {
+        Self {
+            plugin,
+            ..Self::job(
+                job,
+                match access {
+                    Access::Read => Operation::PluginRead,
+                    Access::Write => Operation::PluginWrite,
+                },
+            )
         }
     }
 }
@@ -182,9 +192,14 @@ pub(crate) async fn allow<'db>(
     let decision = app.policy.decide(w, request);
     let fresh = decision.revision == request.scope_revision;
     let allowed = decision.allowed && fresh;
+    let grant = request
+        .operation
+        .access()
+        .and_then(|access| w.grant(request.plugin, access));
     sqlx::query(
-        "INSERT INTO audit_log(team_id,actor,action,run_id,scope_revision,operation,reason)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        "INSERT INTO audit_log(team_id,actor,action,run_id,scope_revision,operation,reason,
+            plugin_id,connection_id,grant_revision)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
     )
     .bind(&w.team_id)
     .bind(request.actor)
@@ -201,6 +216,9 @@ pub(crate) async fn allow<'db>(
     } else {
         "stale_scope"
     })
+    .bind((!request.plugin.is_empty()).then_some(request.plugin))
+    .bind(grant.map(|g| &g.connection))
+    .bind(grant.map(|g| g.revision))
     .execute(db)
     .await?;
     Ok(allowed)
@@ -222,3 +240,6 @@ pub(crate) async fn verify_audience(app: &App, job: &Job) -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

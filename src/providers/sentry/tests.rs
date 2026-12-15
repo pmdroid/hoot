@@ -85,6 +85,7 @@ fn workspace(org: &str, project: &str, project_id: &str, environment: &str) -> c
         github_owner: String::new(),
         datadog_site: String::new(),
         pending_sources: vec![],
+        grants: Default::default(),
     }
 }
 

@@ -37,13 +37,24 @@ GRANT USAGE ON SCHEMA public TO hoot_app;
 GRANT SELECT ON _sqlx_migrations TO hoot_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
-    queue_threads, queue_inbox, queue_runs, channel_settings, channel_invitations, plugin_credentials TO hoot_app;
+    queue_threads, queue_inbox, queue_runs, channel_settings, channel_invitations, plugin_credentials, channel_grants TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT INSERT ON audit_log TO hoot_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
 ```
 
 Migration 0015 adds the plugin_credentials table. Reapply the grants above before serving traffic. Existing grants stay in connection_credentials.
+
+### Upgrading to channel grants
+
+Migration 0016 adds the channel_grants table. Each row grants one channel read or write access to one plugin connection, limited to a resource such as a Sentry project or Datadog site. Access checks, tool offers, credential loads and audit entries use these rows. Hoot no longer checks provider columns or pending-source lists.
+
+- The migration backfills grants from the existing provider settings of every channel. Approved sources stay approved, pending sources stay pending, and no channel gains access. OAuth grants, refresh tokens, GitHub installations, environment fallbacks and active channels are unchanged. Nobody needs to reconnect.
+- Settings still save to the existing columns. Database triggers rebuild the matching grants in the same transaction, so a replica on the previous build and one on the new build always see the same access.
+- Each queued run keeps the grants it was admitted with. A revoked, changed or newly approved grant stops a run that is already queued rather than widening it. Runs that were queued during the upgrade adopt their channel's current approved grants.
+- A grant for a new plugin starts unapproved and needs no migration.
+
+Reapply the database grants above, which now include channel_grants, before serving traffic. The service role runs the triggers, so it needs write access to the table. To roll back, stop every replica of the newer build. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0016_connection_grants.sql) with `psql -1` as the migration role before you start the older binary. Settings stayed in the existing columns, so no access is lost.
 
 ### Upgrading app credentials
 
@@ -73,6 +84,8 @@ The repository's `.env.example` lists every variable. Inject values into the Hoo
 | `HOOT_TLS_CERT` and `HOOT_TLS_KEY` | For direct HTTPS, supply both PEM paths and set the bind address and port. For a loopback HTTPS proxy, leave both unset. |
 | `HOOT_ENCRYPTION_KEY` | Base64 encoding of 32 random bytes. Generate once with `openssl rand -base64 32` in a private terminal. |
 | `HOOT_ENCRYPTION_KEY_ID` | A stable label such as `v1` for that specific encryption key. |
+| `HOOT_LOG` | Optional. Default `info`. See section 6, Read the logs. |
+| `HOOT_INSTANCE` | Optional replica name shown in every log line. Default `<hostname>-<pid>`. |
 
 Store the encryption key and its ID in a secret manager, separately from database backups. Every restart must use the same key and ID to decrypt saved credentials. Restrict access to the service environment, database and backups.
 
@@ -98,3 +111,104 @@ Use `@Hoot sentry 30m`, `@Hoot linear ENG-42` with a real issue key, or `@Hoot d
 | Service refuses to start | Check missing variables, both TLS paths or a loopback bind, key length and key ID. Ensure the migration URL is absent. |
 | Login fails or the channel is missing | Check [Slack setup](slack.md), the callback origin, app invitation and bot scopes. |
 | Provider test fails | Follow the troubleshooting steps for [OpenRouter](openrouter.md) or [Sentry](sentry.md). Failed replacements keep the previous configuration. |
+
+## 6. Read the logs
+
+Hoot writes one line per event to standard output. systemd stores it in the journal. Under systemd, Hoot omits its own timestamp and colour codes, because journald adds a timestamp. The first line after a start shows the effective settings:
+
+```text
+INFO hoot{instance=hoot-1}: Hoot starting event="startup" outcome="starting" command="serve" version="0.1.0" log_filter=hoot=info
+```
+
+**Settings.** `HOOT_LOG` sets the level for Hoot's own events: `off`, `error`, `warn`, `info` (default), `debug` or `trace`. To raise one area only, use a list such as `hoot::slack=debug` or `info,hoot::queue=debug`. Hoot rejects any target outside `hoot`, including `RUST_LOG`-style crate targets, because library diagnostics can contain model-supplied data. An invalid value keeps the default and logs `event="startup.log_filter"`. Debug adds skipped Slack event types and settled echo receipts. Every level uses the same approved fields. Restart Hoot after changing a variable.
+
+**Fields.** Every line has a stable `event` name and a short message. Lines can also carry these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `instance` | The replica, from `HOOT_INSTANCE` or `<hostname>-<pid>`. |
+| `run_id` | The queue job UUID. It is the same on every attempt, retry and replica. |
+| `event_ref`, `channel`, `ts` | The Slack event ID, channel ID and message timestamp of an incoming message. |
+| `stage`, `attempt` | The queue stage (`read`, `send` or `reconcile`) and its attempt number. |
+| `outcome`, `reason` | What happened and why, as fixed values listed below. |
+| `cause`, `code` | Hoot's own guidance, and a Slack error code, HTTP status, SQLSTATE or migration version. |
+| `elapsed_ms`, `delay_ms` | Duration of the step, and the wait before a retry or reconnect. |
+| `reply_mode`, `mention`, `operation` | The channel's reply mode, whether Hoot was mentioned and the denied operation. |
+| `chars`, `truncated`, `status`, `count`, `suppressed` | Reply length, Slack truncation, HTTP status, a count and repeats hidden by rate limiting. |
+
+Logs never contain message text, answers, prompts, model output, credentials, headers, URLs, SQL parameters or error text from other libraries. Slack user IDs are omitted. Provider and model events are described with each app.
+
+**Lifecycle.** Each request produces these events, in order:
+
+| Event | Outcomes and reasons |
+| --- | --- |
+| `slack.socket` | `connected`, `disconnected` (`refresh_requested`, `slack_warning`, `closed`), `failed` with `attempt` and `delay_ms`, `recovered`, `waiting` (`workspace_not_claimed`). |
+| `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`. `failed`: Slack redelivers the event. |
+| `queue.claim` | `claimed` by a worker. A failed claim names the database `reason`. |
+| `run.smart` | Smart mode: `engage` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`). |
+| `policy.deny` | The `operation` or `reason` (`audience_unverified`) that stopped the run. |
+| `run.read` | `answered` with `chars`, or `cancelled` with a `reason`. |
+| `run.investigate` | `failed` (`connection_missing`, `model_failed`, `model_temporary`, `provider_unverified`, `evidence_unavailable`). The reply ends with `Reference: <first 8 characters of run_id>`. |
+| `run.confirm` | `confirmed`, `cancelled` or `ignored` for a proposal button or command. |
+| `slack.reply` | `sent`, `retry` (`rate_limited`), `rejected` (`slack_error` with Slack's `code`, `reply_too_long`, `stale_installation`) or `uncertain`. A truncated reply has `reason="truncated"`. |
+| `slack.receipt` | The reply was `confirmed` by the API `response` or the Socket Mode `echo`. |
+| `queue.retry` | `scheduled` with `delay_ms`, or `waiting` for a Slack receipt. Hoot never posts the same reply twice. |
+| `queue.lease`, `run.interrupted` | Another worker took over the run, or the lease expired during work. The run is retried or expires. |
+| `run.finish` | Terminal state: `sent`, `silent`, `cancelled`, `failed`, `exhausted`, `unconfirmed` or `expired` (after 24 hours). |
+| `startup`, `startup.migrate`, `shutdown` | Process start, migration result, listening address and failures with `reason` and `cause`. |
+
+Repeated failures in background loops (`slack.socket`, `queue.claim`, `queue.cleanup`, `slack.invitation`) are logged once a minute at most, with the number of `suppressed` repeats.
+
+**Follow and isolate.** Replace `hoot` with your unit name.
+
+```sh
+# Follow live output, or only warnings and errors
+journalctl -u hoot -f -o cat
+journalctl -u hoot -f -o cat --grep '^ ?(WARN|ERROR) '
+
+# Startup and migration problems since the last boot
+journalctl -u hoot -b --grep 'event="startup'
+
+# Every terminal state in the last hour that was not a sent reply
+journalctl -u hoot --since -1h -o cat --grep 'event="run.finish"' | grep -v 'outcome="sent"'
+```
+
+**Example: a question got no reply.** The Slack link to the message ends in `/archives/C0123ABCD/p1765771810123456`. Its timestamp is `1765771810.123456`. Find the admission decision:
+
+```sh
+journalctl -u hoot --since today -o cat --grep 'ts="1765771810.123456"'
+```
+
+```text
+INFO hoot{instance=hoot-1}: Slack message not queued event="slack.admission" outcome="ignored" reason="mentions_only" reply_mode="mentions" mention=false event_ref="Ev0A1B2C3D" channel="C0123ABCD" ts="1765771810.123456" elapsed_ms=4
+```
+
+The channel answers only mentions. If the line says `enqueued`, copy its `run_id` and isolate the run across every replica:
+
+```sh
+journalctl -u hoot --since today -o cat --grep 'run_id=6f1c2a9e-4b7d-4c1e-9a55-0d3e8f2b7c41'
+```
+
+```text
+INFO hoot{instance=hoot-1}: Slack message queued event="slack.admission" outcome="enqueued" run_id=6f1c2a9e-4b7d-4c1e-9a55-0d3e8f2b7c41 reason="follow_up" reply_mode="smart" ...
+INFO hoot{instance=hoot-2}:run{run_id=6f1c2a9e-4b7d-4c1e-9a55-0d3e8f2b7c41 stage=read attempt=1}: run claimed event="queue.claim" outcome="claimed"
+INFO hoot{instance=hoot-2}:run{run_id=6f1c2a9e-4b7d-4c1e-9a55-0d3e8f2b7c41 stage=read attempt=1}: Smart mode stays silent event="run.smart" outcome="silent" reason="smart_declined" elapsed_ms=812
+INFO hoot{instance=hoot-2}:run{run_id=6f1c2a9e-4b7d-4c1e-9a55-0d3e8f2b7c41 stage=read attempt=1}: run finished event="run.finish" outcome="silent" reason="smart_declined" elapsed_ms=1490
+```
+
+Smart mode decided the message did not need an answer. Mention Hoot to get a reply.
+
+**Example: a reply says something went wrong.** A failure reply ends with a reference such as `Reference: 1f3a9c2e`. It is the start of the run ID:
+
+```sh
+journalctl -u hoot --since -1d -o cat --grep 'run_id=1f3a9c2e'
+```
+
+```text
+WARN hoot{instance=hoot-1}:run{run_id=1f3a9c2e-... stage=read attempt=1}: investigation failed event="run.investigate" outcome="failed" reason="model_failed"
+WARN hoot{instance=hoot-1}:run{run_id=1f3a9c2e-... stage=send attempt=1}: Slack reply not cleanly posted event="slack.reply" outcome="retry" reason="rate_limited" code="ratelimited" status=200 truncated=false chars=96 elapsed_ms=143
+INFO hoot{instance=hoot-1}:run{run_id=1f3a9c2e-... stage=send attempt=1}: run scheduled for another attempt event="queue.retry" outcome="scheduled" reason="slack_rate_limited" delay_ms=2000 elapsed_ms=150
+INFO hoot{instance=hoot-2}:run{run_id=1f3a9c2e-... stage=send attempt=2}: Slack reply posted event="slack.reply" outcome="sent" reason="ok" status=200 chars=96 elapsed_ms=120
+```
+
+Test the model in **Apps**. A `slack.reply` with `outcome="rejected"` names Slack's error code, for example `not_in_channel` or `missing_scope`. Fix the Slack app or channel. Hoot does not retry a rejected reply.
