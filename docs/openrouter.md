@@ -81,3 +81,13 @@ Check `model.synthesis` for the reason and remaining requests and calls. Compare
 ## Automatic retries
 
 Hoot retries a temporary failure up to twice with increasing, randomized delays. It respects Retry-After and stops if the server requests more than five seconds. A model retry resends only the current step, rechecks authorization and counts against the run allowance. The reserved final request runs once. Timed-out requests can still incur charges. Hoot uses the selected route throughout. Invalid credentials, access denials and unsafe tool calls stop immediately. Provider reads can also retry. Hoot never blindly replays mutations, OAuth exchanges or uploads.
+
+## Slack history compaction
+
+The request builder supports a rolling checkpoint and a window of complete confirmed turns. This module alone does not enable Slack history storage or change Smart mode, approval handling, Notes learning or retention. A turn omitted from a request stays in the source history.
+
+The caller supplies a freshly authorized thread revision, the matching checkpoint and every subsequent confirmed turn in sequence. Change the revision on edits or access changes. Supply only shareable text and projected tool exchanges, excluding credentials and reasoning. Recheck the revision and prior coverage before replacing a stored checkpoint. A stale prefix must be reloaded.
+
+Include approved Notes, Slack context, system instructions, tool definitions and the current question in the base request. Supply the final OpenRouter serializer for byte measurement and a metered, tool-free completion on the approved route. The builder reserves the answer first, keeps at most 64 recent turns and sends at most one summary request covering up to 64 older turns per invocation. Both requests must fit the model and configured limits, serialized byte ceiling and remaining token and cost allowances. Token estimates are approximate. Keep the transport’s final size and usage checks in place.
+
+A timeout, incomplete response, missing usage or insufficient budget leaves the last checkpoint intact. Keep the full reservation for unmetered attempts. An inclusive gap identifies omitted sequences, including a checkpoint that could not fit. Treat those turns as unknown and reverify historical claims before acting. If the current request alone is too large, use the existing clipping safeguards and refuse an oversized request without dropping the question.
