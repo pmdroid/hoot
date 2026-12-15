@@ -1,0 +1,19 @@
+{
+  "datadog": [
+    { "name": "datadog", "instructions": "./SKILL.md", "tools": ["datadog_list_monitors"] },
+    { "name": "investigate_alert", "instructions": "./skills/investigate_alert.md", "tools": ["datadog_monitors", "datadog_search_logs"] },
+    { "name": "analyze_latency", "instructions": "./skills/analyze_latency.md", "tools": ["datadog_traces", "datadog_query_metrics"] }
+  ],
+  "github": [
+    { "name": "github", "instructions": "./SKILL.md", "tools": ["github_list_repositories", "github_search_code"] }
+  ],
+  "linear": [
+    { "name": "linear", "instructions": "./SKILL.md", "tools": ["linear_issue", "linear_search_issues"] },
+    { "name": "comment", "instructions": "./skills/comment.md", "tools": ["linear_issue", "linear_comment"] }
+  ],
+  "sentry": [
+    { "name": "sentry", "instructions": "./SKILL.md", "tools": ["sentry_issue_details"] },
+    { "name": "fixed", "instructions": "./skills/fixed.md", "tools": ["sentry_issues"] },
+    { "name": "by_project", "instructions": "./skills/by_project.md", "tools": ["sentry_project_issues"] }
+  ]
+}

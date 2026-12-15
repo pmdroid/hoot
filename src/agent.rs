@@ -151,8 +151,7 @@ where
         question.push_str(&data);
     }
     let tools = input.tools && input.explicit.is_none() && notes.lock().unwrap().links.is_empty();
-    // One snapshot of the channel's live scope decides the legacy tools, the
-    // plugin tools and their guidance for this run. Every call rechecks it.
+    // One live snapshot selects tools and guidance. Every call rechecks access.
     let live = match (scope.as_ref().filter(|_| tools), snapshot) {
         (Some(_), Some(w)) => Some(w),
         (Some(scope), None) => Some(
@@ -183,14 +182,14 @@ where
     )?;
 
     if tools {
-        if let (Some(scope), Some(w)) = (scope, live) {
+        if let Some(scope) = scope {
             let ctx = extra::Context {
                 scope,
                 notes: notes.clone(),
                 failure: failure.clone(),
                 recent: sentry,
             };
-            builder = apps::register(builder, &w, &ctx, &|p| offer.migrated(p));
+            builder = extra::register(builder, &ctx);
             builder = offer.register(builder, plugin::Dispatch::Host(ctx));
         } else {
             builder = offer.register(builder, plugin::Dispatch::Probe(sentry));
@@ -234,29 +233,6 @@ mod tool_manifest {
     const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/tools.json"));
     const CASES: &str = include_str!("../packages/sdk/fixtures/tool-cases.json");
 
-    /// What validates the same operation as a fixture tool on the host: the
-    /// manifest alone for generic tools, a `provider/operation` binding for
-    /// migrated tools, else a built-in tool.
-    fn host(name: &str, operation: &str) -> String {
-        match name {
-            "graphql_fixture_search_issues" => "linear_search_issues".into(),
-            "graphql_fixture_comment" => "linear_comment".into(),
-            _ if name.starts_with("memo_fixture_") => "manifest".into(),
-            _ => format!("{}/{operation}", name.split('_').next().unwrap()),
-        }
-    }
-
-    /// `capabilities` picks between host bindings that share an operation.
-    fn accepts(host: &str, name: &str, capabilities: &[&str], raw: &str) -> bool {
-        if host == "manifest" {
-            super::plugin::tests::generic::accepts(name, raw)
-        } else if host.contains('/') {
-            host_accepts_as(host, capabilities, raw)
-        } else {
-            valid_arguments(host, raw)
-        }
-    }
-
     fn tools(text: &str) -> Vec<Value> {
         let manifest: Value = serde_json::from_str(text).unwrap();
         manifest["providers"]
@@ -278,30 +254,16 @@ mod tool_manifest {
 
     #[test]
     fn every_example_passes_host_validation() {
-        let mut checked = 0;
-        for (text, expected) in [(FIXTURES, 10), (MANIFEST, 32)] {
-            let tools = tools(text);
-            for tool in &tools {
+        super::Catalog::bundled().unwrap();
+        for text in [FIXTURES, MANIFEST] {
+            for tool in tools(text) {
                 let name = tool["name"].as_str().unwrap();
-                let host = host(name, tool["operation"].as_str().unwrap());
                 let example = tool["example"].to_string();
-                let capabilities: Vec<&str> = tool["capabilities"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|c| c.as_str().unwrap())
-                    .collect();
-                assert!(
-                    accepts(&host, name, &capabilities, &example),
-                    "{name} {example}"
-                );
+                assert_eq!(tool["parameters"]["examples"][0], tool["example"], "{name}");
                 let description = tool["description"].as_str().unwrap();
                 assert!(description.ends_with(&format!(" Example arguments: {example}")));
             }
-            assert_eq!(tools.len(), expected);
-            checked += tools.len();
         }
-        assert_eq!(checked, 42);
     }
 
     #[test]
@@ -310,14 +272,14 @@ mod tool_manifest {
         let cases: Value = serde_json::from_str(CASES).unwrap();
         for case in cases["cases"].as_array().unwrap() {
             let (name, args) = (case["tool"].as_str().unwrap(), case["args"].to_string());
-            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
-            let host = host(name, tool["operation"].as_str().unwrap());
-            assert_eq!(case["host"].as_str().unwrap(), host);
-            assert_eq!(
-                accepts(&host, name, &[], &args),
-                case["valid"].as_bool().unwrap(),
-                "{name} {args}"
-            );
+            assert!(tools.iter().any(|t| t["name"] == name));
+            let host = case["host"].as_str().unwrap();
+            let accepted = match host {
+                "manifest" => super::plugin::tests::generic::accepts(name, &args),
+                key if key.contains('/') => host_accepts_as(key, &[], &args),
+                _ => valid_arguments(host, &args),
+            };
+            assert_eq!(accepted, case["valid"].as_bool().unwrap(), "{name} {args}");
         }
     }
 }

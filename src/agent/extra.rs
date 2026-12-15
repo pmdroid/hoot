@@ -1,6 +1,6 @@
 use super::plugin::{Binding, Call};
 use super::*;
-use crate::{App, Job, Workspace, tools::*, worker};
+use crate::{App, Job, tools::*, worker};
 
 /// Run state shared by every host-executed tool, legacy or SDK-declared.
 #[derive(Clone)]
@@ -94,10 +94,8 @@ macro_rules! tools{
         pub(super) fn host_owned(name:&str)->bool{
             [$(($name,$bind)),*].iter().any(|(n,b)|*n==name&&b.is_empty())
         }
-        /// Host-owned tools always. A provider's rows only while the manifest
-        /// has no metadata for that provider.
-        pub(super) fn register(mut builder:rig::AgentBuilder,w:&Workspace,ctx:&Context,migrated:&dyn Fn(&str)->bool)->rig::AgentBuilder{
-            $($(if enabled(w,$bind.split('/').next().unwrap_or_default(),stringify!($gate))&&($bind.is_empty()||!migrated($bind.split('/').next().unwrap_or_default())){
+        pub(super) fn register(mut builder:rig::AgentBuilder,ctx:&Context)->rig::AgentBuilder{
+            $($(if $bind.is_empty(){
                 struct Handler(Context);
                 impl Tool for Handler{
                     const NAME:&'static str=$name;
@@ -118,13 +116,6 @@ macro_rules! tools{
             builder
         }
     }
-}
-/// Whether a live grant of `plugin` enables `gate`. Gates and declared
-/// capabilities are capability names on approved channel grants, so the
-/// offered tools follow the grants with no list of providers or gates here.
-/// Host-owned rows use `always`.
-pub(super) fn enabled(w: &Workspace, plugin: &str, gate: &str) -> bool {
-    gate == "always" || (!plugin.is_empty() && w.capable(plugin, gate))
 }
 tools! {
     // GitHub names, descriptions and schemas come from plugins/github/tools.ts.

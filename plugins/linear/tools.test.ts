@@ -47,6 +47,7 @@ test("descriptions end with a valid example and route between lookup, search and
   expect(description("linear_issue")).toContain("linear_search_issues");
   expect(description("linear_search_issues")).toContain("linear_list_open_issues");
   expect(description("linear_list_open_issues")).toContain("without a project");
+  expect(description("linear_create_issue")).toContain("a team key alone is enough");
   expect(description("linear_comment")).toContain("Nothing is posted until the requester confirms");
 });
 
@@ -66,7 +67,6 @@ test("instructions explain teams, projects, keys, paging, ambiguity and confirma
     "only draft a proposal",
     "only after the requester confirms in this thread",
     "the connection is read-only",
-    "a team key alone is enough",
   ])
     expect(p.write_instructions).toContain(phrase);
 });

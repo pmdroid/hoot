@@ -25,12 +25,12 @@ const scoped = {
   project: project
     .optional()
     .describe(
-      "Exact org/project from sentry_list_projects. Required when sentry_project_issues is offered. Omit it in a channel fixed to one project.",
+      "Exact org/project from sentry_list_projects. Required in an all-project channel. Omit it in a channel fixed to one project.",
     ),
   environment: environment
     .optional()
     .describe(
-      "Exact environment from sentry_list_environments. Required with project when sentry_project_issues is offered. Omit it in a channel fixed to one environment.",
+      "Exact environment from sentry_list_environments. Required with project in an all-project channel. Omit it in a channel fixed to one environment.",
     ),
 };
 const issueId = z
@@ -49,8 +49,8 @@ export default defineTools({
     "Sentry projects, environments, issue summaries, error events, sanitized in-app stack frames and project releases visible to the channel's approved Sentry connection.",
   instructions: [
     "Sentry reads cover only the channel's approved scope.",
-    "If sentry_issues is offered, the channel is fixed to one project and environment: call it with minutes only and omit project and environment elsewhere.",
-    "If sentry_project_issues is offered, the channel can read every visible project: discover names with sentry_list_projects, resolve the exact environment with sentry_list_environments, then pass project as org/project and environment on each scoped read.",
+    "In a fixed channel, list issues with minutes only and omit project and environment elsewhere.",
+    "In an all-project channel, discover names with sentry_list_projects, resolve the exact environment with sentry_list_environments, then pass project as org/project and environment on each scoped read.",
     "Match the service and deployment in the question, ask when several fit and name the projects you checked.",
     "Issue IDs are numeric groups. Event IDs are 32 hex characters. For a stack trace use the issue_id and event_id pair from the same sentry_search_events row.",
     "Issue lookups cover 1 to 60 minutes, event searches 1 to 1440 and releases up to 43200. Releases apply to the whole project, not one environment.",
@@ -189,7 +189,7 @@ export default defineTools({
         project: project
           .optional()
           .describe(
-            "Exact org/project from sentry_list_projects. Required when sentry_project_issues is offered. Omit it in a channel fixed to one project.",
+            "Exact org/project from sentry_list_projects. Required in an all-project channel. Omit it in a channel fixed to one project.",
           ),
       }),
       example: { minutes: 1440 },

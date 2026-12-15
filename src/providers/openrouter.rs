@@ -604,6 +604,8 @@ mod tests {
         let requests = calls.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         let (initial, next) = (&requests[0], &requests[1]);
+        assert_eq!(initial["tools"].as_array().unwrap().len(), 1);
+        assert!(!initial.to_string().contains("Provider notes"));
         assert_eq!(initial["tools"][0]["function"]["name"], "sentry_issues");
         let params = &initial["tools"][0]["function"]["parameters"];
         assert_eq!(params["required"], json!(["minutes"]));

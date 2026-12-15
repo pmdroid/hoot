@@ -103,17 +103,6 @@ impl Read {
     }
 }
 
-/// Legacy registration for providers the manifest does not describe yet.
-/// Both standalone lookups are SDK-declared, so only the built-in tools remain.
-pub(super) fn register(
-    builder: rig::AgentBuilder,
-    w: &crate::Workspace,
-    ctx: &Context,
-    migrated: &dyn Fn(&str) -> bool,
-) -> rig::AgentBuilder {
-    super::extra::register(builder, w, ctx, migrated)
-}
-
 /// Only the current human message can select a fixed lookup.
 pub(super) async fn explicit(
     scope: Arc<(App, Job)>,

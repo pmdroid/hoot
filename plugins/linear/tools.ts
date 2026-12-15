@@ -66,9 +66,6 @@ export default defineTools({
     "Follow and any offered issue, comment or status tools only draft a proposal. Use them only when the current speaker explicitly asks.",
     "Hoot shows the exact preview and applies it only after the requester confirms in this thread, so never say a draft was applied.",
     "Without those write tools the connection is read-only: say so instead of drafting.",
-    "For a new issue a team key alone is enough. A project is added only when requested, and the description is optional. For a test issue for a clear team, draft a short title.",
-    "For a status change use the exact workflow state name.",
-    "Omit unknown fields and ask about an unresolved material choice instead of guessing.",
   ].join(" "),
   tools: [
     tool({
@@ -143,7 +140,7 @@ export default defineTools({
       access: "write",
       capabilities: WRITE,
       description:
-        "Draft a new Linear issue for confirmation, only on explicit request. Summarize the request in the title. A team key alone creates an issue without a project. Include a project only when requested. The description is optional. Omit unknown fields and ask about ambiguous choices. Nothing is created until the requester confirms.",
+        "Draft a new Linear issue for confirmation, only on explicit request. For a new issue a team key alone is enough. Draft a short title, including for a test issue. Include a project only when requested. The description is optional. Omit unknown fields and ask about ambiguous choices. Nothing is created until the requester confirms.",
       input: z.strictObject({
         team: team("Team that owns the issue. Required without a project.").optional(),
         project: project("Optional project, only when requested.").optional(),

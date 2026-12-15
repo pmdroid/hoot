@@ -1,0 +1,26 @@
+# Tool parity
+
+At main `76e7d72`, the four provider migrations expose 32 public names for 31 planner operations. A channel can see at most 31 of those names at once. The fixed-project and all-project Sentry issue lists share the `issues` operation and require different grants.
+
+| Migration | Public names | Channel access | Setup declaration and connection test |
+| --- | ---: | --- | --- |
+| Linear #37 | 10 | Seven with read access, including confirmed follows. Issue creation, comments and status changes need writer access. | `plugins/linear/setup.ts` offers OAuth or API keys and tests `setup_teams`. |
+| Datadog #36 | 5 | Approved site, with separate alert and monitor lookups | `plugins/datadog/setup.ts` takes the site and API and application keys. It tests `setup_validate`. |
+| GitHub #38 | 9 | Repositories accessible to the approved installation | `plugins/github/setup.ts` offers GitHub App installation and optional OAuth. It tests `setup_repositories`. |
+| Sentry #51 | 8 | Six common reads and either `sentry_issues` or `sentry_project_issues` | `plugins/sentry/setup.ts` tests `setup_organizations` and discovers projects and environments. |
+
+[Setup parity](SETUP_PARITY.md) tracks activation separately. Setup reads never become model tools by virtue of appearing in the planner.
+
+## Changes since the 40-tool baseline
+
+- PR #45 removed `artifact_upload`. Slack now posts the rendered image. Seven host tools remain, giving 39 distinct names across configurations and at most 38 in one request.
+- No provider additions, removals or renames since the four migrations. [The inventory](fixtures/tool-parity.json) records every public name and operation. Its `proposed17` pairs come from the parent diff of `2a74f09` in closed PR #17. None of the 12 provider or six host proposals shipped under those new names. PAS-3941 owns the naming changes.
+- Keep the reviewed argument distinctions when editing descriptions. For example, GitHub uses a repository name without the owner, Datadog separates tags from search text, Linear takes an issue key for a direct lookup, and Sentry requires a numeric group ID and a 32-digit hexadecimal event ID for a stack trace. Use the plugin's current input schema and case files for exact limits.
+
+## Changing a tool
+
+Edit the plugin's TypeScript declarations and cases. Compare `bun packages/sdk/tools-build.ts /tmp/hoot-tools.json` with the inventory. Record each addition, removal or rename here and update the fixture in the same change. A second public name for an operation needs its own scope or distinct purpose. Keep former names out of prompts and guides. The inventory is test data. Rig reads the generated manifest.
+
+Run `bun test packages/sdk plugins` and `cargo test agent::plugin`. The request tests compare descriptions, schemas, examples and guidance with the generated manifest. The memo fixture exercises QuickJS dispatch without a Rust binding. Run `make test-db` with DATABASE_URL pointing to disposable PostgreSQL for the worker and replica tests. A job pinned to a revoked grant stops before chat. Use a fresh turn to inspect the new offer.
+
+[Skill references](fixtures/skill-references.json) are test inputs for permission checks, including two Datadog specialists. Main at this revision has no skill declarations or Markdown loader. PAS-3932 and PAS-3936 own build-time resolution and on-demand selection. The malformed-batch test uses a corrected follow-up turn. PAS-3935 owns automatic correction within a turn.
