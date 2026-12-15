@@ -172,7 +172,7 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
             _ => false,
         };
         if direct {
-            return apply(app, j, &a, &target, None).await;
+            return configure(app, j, &a, &target).await;
         }
     }
     let detail = match &a {
@@ -317,7 +317,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
             mode: "mentions".into(),
         });
         let w = queue::live_workspace(app, j).await?;
-        return apply(app, j, &action, &json!({"revision":w.revision}), None)
+        return configure(app, j, &action, &json!({"revision":w.revision}))
             .await
             .map(Some);
     }
@@ -342,7 +342,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         let row = worker::plugin(app, j, &call, None).await?;
         return Ok(Some(presentation(&call, &row.data, None).await?.text));
     }
-    let [verb, arg] = words.as_slice() else {
+    let [_, arg] = words.as_slice() else {
         return Ok(None);
     };
     if let Some(call) = app
@@ -369,32 +369,144 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         }
         return Ok(Some(format!("Stopped {count} follow-ups for {arg}.")));
     }
-    if !matches!(*verb, "confirm" | "cancel") {
-        return Ok(None);
-    }
-    let Ok(id) = Uuid::parse_str(arg) else {
-        return Ok(None);
-    };
-    // Consume before external I/O. An ambiguous response must never cause a second write.
-    let proposal = queue::consume_proposal(app, j, id).await?;
-    let Some(p) = proposal else {
-        tracing::info!(event = "run.confirm", outcome = "ignored", reason = "no_pending_proposal", run_id = %id, "confirmation does not match a pending proposal");
-        return Ok(Some("No pending proposal for you in this thread. Check for an earlier confirmation before trying again.".into()));
-    };
-    if *verb == "cancel" {
-        tracing::info!(event = "run.confirm", outcome = "cancelled", run_id = %id, "proposal cancelled");
-        return Ok(Some("Proposal cancelled.".into()));
-    }
-    tracing::info!(event = "run.confirm", outcome = "confirmed", run_id = %id, "proposal confirmed, applying");
-    if p == json!({}) {
-        return Ok(Some(
-            "The proposal changed. Request a fresh proposal.".into(),
-        ));
-    }
-    let a = replay(app, &p["action"]).await?;
-    ensure!(a.preview() && a.valid(), "invalid proposal");
-    apply(app, j, &a, &p["target"], Some(id)).await.map(Some)
+    Ok(None)
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Outcome {
+    Cancelled,
+    Changed,
+    Failed,
+    Unknown,
+    Configured,
+    Started,
+    Succeeded {
+        label: Option<String>,
+        title: Option<String>,
+        identifier: Option<String>,
+        link: Option<String>,
+    },
+}
+
+pub(crate) fn decision(job: &Job) -> Option<(Uuid, bool)> {
+    let mut words = job.text.split_whitespace();
+    let cancel = match words.next()? {
+        "confirm" => false,
+        "cancel" => true,
+        _ => return None,
+    };
+    let id = Uuid::parse_str(words.next()?).ok()?;
+    (words.next().is_none() && job.watch_parent.is_none()).then_some((id, cancel))
+}
+
+pub(crate) async fn decide(
+    app: &App,
+    j: &Job,
+    id: Uuid,
+    cancel: bool,
+    deadline: tokio::time::Instant,
+) -> Result<worker::Read> {
+    use worker::Read;
+    // Recovery must never enter the provider path, even if no result survived.
+    if j.edit_of.is_some() {
+        return Ok(Read::Edit(if cancel {
+            Outcome::Cancelled
+        } else {
+            Outcome::Unknown
+        }));
+    }
+    let Some(p) = queue::consume_proposal(app, j, id).await? else {
+        tracing::info!(event="run.confirm",outcome="ignored",reason="no_pending_proposal",run_id=%id,"no pending proposal");
+        return Ok(Read::Silent("no_pending_proposal"));
+    };
+    if cancel {
+        tracing::info!(event="run.confirm",outcome="cancelled",run_id=%id,"proposal cancelled");
+        return Ok(Read::Edit(Outcome::Cancelled));
+    }
+    tracing::info!(event="run.confirm",outcome="confirmed",run_id=%id,"proposal confirmed, applying");
+    if p == json!({}) {
+        return Ok(Read::Edit(Outcome::Changed));
+    }
+    // Await before applying. A delayed progress task must never follow the result.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        queue::edits::update(app, j),
+    )
+    .await;
+    let result = tokio::time::timeout_at(
+        deadline - std::time::Duration::from_secs(1),
+        apply(app, j, id, &p),
+    )
+    .await;
+    Ok(Read::Edit(match result {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => Outcome::Failed,
+        Err(_) => Outcome::Unknown,
+    }))
+}
+
+async fn apply(app: &App, j: &Job, id: Uuid, p: &Value) -> Result<Outcome> {
+    let a = replay(app, &p["action"]).await?;
+    ensure!(a.valid() && a.preview(), "invalid proposal");
+    let target = &p["target"];
+    let Action::Plugin(call) = &a else {
+        configure(app, j, &a, target).await?;
+        return Ok(Outcome::Configured);
+    };
+    let fresh = match worker::query(app, j, &a, None).await {
+        Ok(row) => row,
+        Err(Failure::Revoked) => return Ok(Outcome::Changed),
+        Err(_) => return Ok(Outcome::Failed),
+    };
+    if fresh.data != *target {
+        return Ok(Outcome::Changed);
+    }
+    if app.tools.watch(call) {
+        let saved=sqlx::query("UPDATE queue_runs SET watch=$3,next_poll=now()+interval '5 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()").bind(j.id).bind(j.token).bind(json!({"action":a,"last":target})).execute(&app.db).await?;
+        ensure!(saved.rows_affected() == 1, "expired");
+        return Ok(Outcome::Started);
+    }
+    let Ok(row) = worker::plugin(app, j, call, Some((target, id))).await else {
+        // Only a durable, definitive rejection can disambiguate a write error.
+        let rejected = sqlx::query_scalar::<_, bool>(
+            "SELECT status='failed' FROM plugin_write_receipts WHERE team_id=$1 AND receipt_id=$2 AND plugin_id=$3",
+        ).bind(&j.team_id).bind(id.to_string()).bind(&call.plugin).fetch_optional(&app.db).await;
+        return Ok(if matches!(rejected, Ok(Some(true))) {
+            Outcome::Failed
+        } else {
+            Outcome::Unknown
+        });
+    };
+    let label = if app.tools.workflow(call).is_some() {
+        presentation(call, target, None)
+            .await
+            .ok()
+            .and_then(|p| p.receipt)
+    } else {
+        None
+    };
+    let title = call.args["title"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 1000)
+        .map(str::to_owned);
+    let link = crate::slack::citation(&row.link, j.pinned_grants()).map(|_| row.link);
+    let identifier = row.data["identifier"]
+        .as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 80
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .map(str::to_owned);
+    Ok(Outcome::Succeeded {
+        label,
+        title,
+        identifier,
+        link,
+    })
+}
+
 fn action_link(url: &str) -> String {
     if url.is_empty() {
         String::new()
@@ -403,13 +515,7 @@ fn action_link(url: &str) -> String {
     }
 }
 
-async fn apply(
-    app: &App,
-    j: &Job,
-    a: &Action,
-    target: &Value,
-    receipt: Option<Uuid>,
-) -> Result<String> {
+async fn configure(app: &App, j: &Job, a: &Action, target: &Value) -> Result<String> {
     use Action::*;
     match a {
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => {
@@ -460,38 +566,6 @@ async fn apply(
             }
             Ok(format!("Channel response mode is now {}.", m.mode))
         }
-        // A generic plugin write: repeat the preview under the current
-        // manifest and scope, refuse if anything changed, then commit once.
-        Plugin(call) => {
-            let Ok(fresh) = worker::query(app, j, a, None).await else {
-                return Ok(
-                    "Could not verify this proposal under the current access. No change made."
-                        .into(),
-                );
-            };
-            if fresh.data != *target {
-                return Ok("The proposal changed. Request a fresh proposal.".into());
-            }
-            if app.tools.watch(call) {
-                let detail = presentation(call, target, None).await?.text;
-                let saved=sqlx::query("UPDATE queue_runs SET watch=$3,next_poll=now()+interval '5 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()").bind(j.id).bind(j.token).bind(json!({"action":a,"last":target})).execute(&app.db).await?;
-                ensure!(saved.rows_affected() == 1, "expired");
-                return Ok(format!("Confirmed. {detail}{}", action_link(&fresh.link)));
-            }
-            Ok(
-                match worker::plugin(
-                    app,
-                    j,
-                    call,
-                    Some((target, receipt.context("missing proposal")?)),
-                )
-                .await
-                {
-                    Ok(row) => format!("Change confirmed.{}", action_link(&row.link)),
-                    Err(_) => "Could not confirm the outcome. I won’t retry this change.".into(),
-                },
-            )
-        }
         _ => anyhow::bail!("invalid action"),
     }
 }
@@ -500,6 +574,7 @@ async fn apply(
 struct Presentation {
     text: String,
     stop: Option<bool>,
+    receipt: Option<String>,
 }
 
 async fn presentation(

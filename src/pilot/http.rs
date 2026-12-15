@@ -65,6 +65,9 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
                     StatusCode::SERVICE_UNAVAILABLE.into_response()
                 }
                 "/v1/projects/p1/items" => {
+                    if body.contains("rejected") {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
                     if body.contains("ambiguous") {
                         "invalid-canary".into_response()
                     } else {
@@ -152,6 +155,7 @@ async fn requester_only_single_use_and_uncertain_write(db: PgPool) -> Result<()>
     for (n, title, status) in [
         (1, "draft-canary", "succeeded"),
         (5, "ambiguous", "uncertain"),
+        (9, "rejected", "failed"),
     ] {
         choose(
             &p,
@@ -173,20 +177,22 @@ async fn requester_only_single_use_and_uncertain_write(db: PgPool) -> Result<()>
         std::mem::swap(&mut p.app, &mut other);
         p.ask(n + 1, "U2", &confirm).await?;
         let before = log.lock().unwrap().len();
-        assert_eq!(before, if n == 1 { 0 } else { 1 });
+        assert_eq!(before, (n as usize - 1) / 4);
         p.ask(n + 2, "U1", &confirm).await?;
-        if status == "uncertain" {
-            assert!(
-                p.slack
-                    .sent
-                    .lock()
-                    .unwrap()
-                    .last()
-                    .unwrap()
-                    .3
-                    .contains("won’t retry")
-            );
-        }
+        let result = p.slack.updates.lock().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!result.contains("invalid-canary"));
+        assert!(
+            result.contains(match status {
+                "uncertain" => "outcome could not be verified",
+                "failed" => "Could not apply",
+                _ => "Change applied",
+            }),
+            "{result}"
+        );
+        assert_eq!(p.slack.sent.lock().unwrap().len(), before + 1);
         std::mem::swap(&mut p.app, &mut other);
         p.ask(n + 3, "U1", &confirm).await?;
         assert_eq!(log.lock().unwrap().len(), before + 1);
@@ -197,7 +203,7 @@ async fn requester_only_single_use_and_uncertain_write(db: PgPool) -> Result<()>
                 .await?;
         assert_eq!(actual, status);
     }
-    assert_eq!(capture.named("plugin.write").len(), 2);
+    assert_eq!(capture.named("plugin.write").len(), 3);
     capture.assert_safe(&[
         "draft-canary",
         "token-canary",
@@ -380,13 +386,9 @@ async fn changed_write_or_reconnected_account_requires_fresh_approval(db: PgPool
         }
         p.ask(n + 1, "U1", &format!("confirm {id}")).await?;
         assert!(
-            p.slack
-                .sent
-                .lock()
+            p.slack.updates.lock().unwrap().last().unwrap()["text"]
+                .as_str()
                 .unwrap()
-                .last()
-                .unwrap()
-                .3
                 .contains("proposal changed")
         );
         assert!(log.lock().unwrap().is_empty());

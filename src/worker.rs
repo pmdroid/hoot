@@ -492,6 +492,7 @@ async fn investigate_with_context(
 }
 
 pub(crate) enum Read {
+    Edit(crate::actions::Outcome),
     Answer { text: String, eligible: bool },
     Silent(&'static str),
 }
@@ -538,6 +539,16 @@ async fn read_with_limits(
         ),
     )
     .await??;
+    if let Some((id, cancel)) = crate::actions::decision(job) {
+        let acknowledge = async {
+            if !job.ts.starts_with("button:") {
+                let _ = timeout(Duration::from_secs(2), app.slack.acknowledge(job)).await;
+            }
+        };
+        let decide = Box::pin(crate::actions::decide(app, job, id, cancel, deadline));
+        let (_, result) = tokio::join!(acknowledge, decide);
+        return result;
+    }
     let initial = tokio::time::timeout_at(deadline, initial(app, job)).await??;
     if !job.mention
         && job.watch_parent.is_none()
@@ -784,6 +795,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 return Ok(());
             };
             match read {
+                Ok(Read::Edit(outcome)) => queue::edits::finish(app, job, outcome).await,
                 Ok(Read::Answer {
                     text: answer,
                     eligible,
@@ -853,6 +865,20 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 queue::cancel(app, job).await?;
                 finish("cancelled", "delivery_denied", started);
                 return Ok(());
+            }
+            if job.edit_of.is_some() {
+                let delivery = queue::guard(app, job, queue::edits::update(app, job)).await??;
+                // Replacing the same blocks is idempotent even after a lost response.
+                return settle(
+                    app,
+                    job,
+                    match delivery {
+                        Delivery::Uncertain => Delivery::Retry,
+                        other => other,
+                    },
+                    started,
+                )
+                .await;
             }
             if let Some(visual) = crate::visuals::stored(app, job).await? {
                 return crate::visuals::deliver(app, job, visual, started).await;

@@ -157,7 +157,11 @@ async fn button(app: &App, p: &Value) -> Result<()> {
         || p["team"]["id"] != cfg.team_id
         || p["api_app_id"] != cfg.app_id
         || p["container"]["type"] != "message"
-        || p["container"]["is_ephemeral"] == true
+        || super::private_message(&p["container"])
+        || super::private_message(&p["message"])
+        || p["message"]
+            .get("user")
+            .is_some_and(|user| user != &cfg.bot_user_id)
     {
         return Ok(());
     }
@@ -193,7 +197,7 @@ async fn button(app: &App, p: &Value) -> Result<()> {
     let root:Option<String>=sqlx::query_scalar(
         "SELECT r.root FROM queue_runs r JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
          WHERE w.active AND r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.channel=$4
-         AND r.reply_ts=$5 AND r.actor=$6 AND r.stage='sent' AND r.proposal IS NOT NULL
+         AND r.reply_ts=$5 AND r.reply_ts<>r.root AND r.actor=$6 AND r.stage='sent' AND r.proposal IS NOT NULL
          AND r.consumed_at IS NULL AND r.proposal_until>now()")
         .bind(id).bind(&cfg.team_id).bind(cfg.generation).bind(channel).bind(message).bind(actor)
         .fetch_optional(&app.db).await?;
@@ -208,6 +212,14 @@ async fn button(app: &App, p: &Value) -> Result<()> {
         );
     }
     if let Some(root) = root {
+        if p["message"].get("thread_ts").is_some_and(|ts| ts != &root)
+            || p["message"].get("ts").is_some_and(|ts| ts != message)
+            || p["container"]
+                .get("thread_ts")
+                .is_some_and(|ts| ts != &root)
+        {
+            return Ok(());
+        }
         // Both buttons share an inbox key. The first accepted click wins even
         // before the worker has consumed the proposal.
         let key = format!("button:{id}");

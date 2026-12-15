@@ -284,6 +284,78 @@ fn reply(
     }))
 }
 
+pub(crate) fn proposal_update(
+    job: &Job,
+    ts: &str,
+    outcome: Option<&crate::actions::Outcome>,
+) -> Result<Value> {
+    use crate::actions::Outcome::*;
+    ensure!(
+        timestamp(ts)
+            && ts != job.root
+            && valid_id(&job.channel, "C")
+            && valid_id(&job.actor, "UW"),
+        "invalid proposal target"
+    );
+    let actor = format!("<@{}>", job.actor);
+    let mut title = None;
+    let mut headline = match outcome {
+        None => "⏳ Applying change…".into(),
+        Some(Cancelled) => format!("Cancelled by {actor}"),
+        Some(Changed) => "Access or the proposal changed. Request a fresh proposal.".into(),
+        Some(Failed) => "Could not apply this change.".into(),
+        Some(Unknown) => "The outcome could not be verified. I won’t retry this change.".into(),
+        Some(Configured) => "✅ Settings updated".into(),
+        Some(Started) => "✅ Started".into(),
+        Some(Succeeded {
+            label,
+            title: approved,
+            identifier,
+            link,
+        }) => {
+            let label = label
+                .as_deref()
+                .filter(|s| {
+                    !s.trim().is_empty()
+                        && s.len() <= 80
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ')
+                })
+                .unwrap_or("Change applied");
+            title = approved.as_deref();
+            let mut result = format!("✅ {label}");
+            if let Some(url) = link
+                && let Some(citation) = citation(url, job.pinned_grants())
+            {
+                result.push(' ');
+                if let Some(id) = identifier
+                    && url.rsplit('/').next() == Some(id)
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    result.push_str(&format!("<{url}|{id}>"));
+                } else {
+                    result.push_str(&citation);
+                }
+            }
+            result
+        }
+    };
+    if !matches!(outcome, None | Some(Cancelled)) {
+        headline.push_str(&format!("\nApproved by {actor}"));
+    }
+    let mut blocks =
+        vec![json!({"type":"section","text":{"type":"mrkdwn","text":headline,"verbatim":true}})];
+    if let Some(title) = title {
+        blocks.push(
+            json!({"type":"section","text":{"type":"plain_text","text":title,"emoji":false}}),
+        );
+        headline.push('\n');
+        headline.push_str(&markdown::escaped(title));
+    }
+    Ok(
+        json!({"channel":job.channel,"ts":ts,"text":headline,"blocks":blocks,"parse":"none","unfurl_links":false,"unfurl_media":false}),
+    )
+}
+
 // Buttons come only from persisted proposals. Model output cannot create controls.
 fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
     let label = match &proposal["action"] {
@@ -766,6 +838,16 @@ impl Slack for Client {
         Ok(())
     }
 
+    async fn update(&self, body: &Value) -> Delivery {
+        let Ok((status, data)) = request(self.api_post("chat.update").json(body)).await else {
+            return Delivery::Uncertain;
+        };
+        match delivery(status, &data, body["channel"].as_str().unwrap_or_default()) {
+            Delivery::Sent(ts) if body["ts"] != ts => Delivery::Uncertain,
+            result => result,
+        }
+    }
+
     async fn post(&self, job: &Job, text: &str) -> Delivery {
         let chars = text.chars().count();
         if job.team_id != self.config.team_id || job.generation != self.config.generation {
@@ -803,6 +885,8 @@ impl Slack for Client {
             return Delivery::Rejected;
         };
         if let Some(proposal) = &job.proposal {
+            body["text"] = json!(format!("<@{}> {}", job.actor, markdown::escaped(text)));
+            body["parse"] = json!("none");
             add_controls(&mut body, job.id, proposal);
         }
         let req = self

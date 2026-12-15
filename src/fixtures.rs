@@ -77,6 +77,7 @@ pub struct FakeSlack {
     pub offline: AtomicBool,
     pub socket_unavailable: AtomicBool,
     pub lost: AtomicBool,
+    pub updates: Mutex<Vec<Value>>,
     pub sent: Mutex<Vec<(uuid::Uuid, String, String, String)>>,
 }
 
@@ -228,6 +229,14 @@ impl Slack for FakeSlack {
         ensure!(!self.reject_status.load(Ordering::Relaxed), "unsupported");
         Ok(())
     }
+    async fn update(&self, body: &Value) -> Delivery {
+        self.updates.lock().unwrap().push(body.clone());
+        if self.lost.swap(false, Ordering::Relaxed) {
+            Delivery::Uncertain
+        } else {
+            Delivery::Sent(body["ts"].as_str().unwrap().into())
+        }
+    }
     async fn post(&self, j: &Job, text: &str) -> Delivery {
         if self.rate_limit.swap(false, Ordering::Relaxed) {
             return Delivery::Retry;
@@ -358,7 +367,11 @@ impl Providers for FakeProviders {
         if let Some(data) = data {
             return Ok(crate::providers::apps::Summary {
                 data,
-                link: String::new(),
+                link: if commit.is_some() {
+                    "https://linear.app/team/issue/ENG-42".into()
+                } else {
+                    String::new()
+                },
             });
         }
         if op == "Follow" {
@@ -574,6 +587,7 @@ pub fn job(root: &str) -> Job {
         deadline: chrono::Utc::now() + chrono::Duration::seconds(90),
         watch_parent: None,
         proposal: None,
+        edit_of: None,
         part_id: None,
         slack_parts: None,
         recalled: Default::default(),

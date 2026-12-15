@@ -890,9 +890,19 @@ impl Pilot {
         }
         event.mention = true;
         assert!(queue::admit(&self.app, &event).await?);
-        self.step(Stage::Read).await?;
-        self.step(Stage::Send).await?;
-        Ok(self.slack.sent.lock().unwrap().last().unwrap().0)
+        let read = self.take(Stage::Read).await?;
+        worker::process(&self.app, &read).await?;
+        if crate::actions::decision(&read).is_some() {
+            if let Some(send) = queue::claim(&self.app).await? {
+                assert_eq!(send.stage, Stage::Send);
+                assert_eq!(send.id, read.id);
+                assert!(send.edit_of.is_some());
+                worker::process(&self.app, &send).await?;
+            }
+        } else {
+            self.step(Stage::Send).await?;
+        }
+        Ok(read.id)
     }
 }
 #[sqlx::test(migrations = "./migrations")]
@@ -1029,7 +1039,8 @@ async fn proposal_is_bound_to_actor_thread_and_single_use(db: PgPool) -> Result<
     wrong.mention = true;
     assert!(queue::admit(&p.app, &wrong).await?);
     p.step(Stage::Read).await?;
-    p.step(Stage::Send).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert!(p.slack.updates.lock().unwrap().is_empty());
     assert_eq!(p.providers.calls.lock().unwrap().len(), 1);
     p.ask(4, "U1", &confirm).await?;
     p.ask(5, "U1", &confirm).await?;
@@ -1080,7 +1091,7 @@ async fn watch_suppresses_unchanged_and_stops_on_completion(db: PgPool) -> Resul
         assert!(queue::claim(&p.app).await?.is_none());
     }
     assert!(
-        p.slack.sent.lock().unwrap()[2]
+        p.slack.sent.lock().unwrap()[1]
             .3
             .contains("github.com/team/repo/pull/2")
     );
@@ -1244,7 +1255,10 @@ async fn linear_discovery_is_live_and_rechecks_creation_destination(db: PgPool) 
     );
     p.providers.completed.store(true, Ordering::Relaxed);
     p.ask(5, "U2", &format!("confirm {id}")).await?;
-    let reply = p.slack.sent.lock().unwrap()[4].3.clone();
+    let reply = p.slack.updates.lock().unwrap().last().unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(reply.contains("proposal changed"), "{reply}");
     assert!(
         !p.providers
@@ -1441,19 +1455,62 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
             assert!(queue::claim(&p.app).await?.is_none());
             continue;
         }
+        let mut forged = click("U2", &ts, "confirm");
+        forged["payload"]["message"] = json!({"thread_ts":"999.000001"});
+        slack::commit(&p.app, &forged).await?;
+        forged["payload"]["message"] = json!({"is_ephemeral":true});
+        slack::commit(&p.app, &forged).await?;
         slack::commit(&p.app, &click("U1", &ts, "confirm")).await?;
         slack::commit(&p.app, &click("U2", "999.000001", "confirm")).await?;
         assert!(queue::claim(&p.app).await?.is_none());
-        slack::commit(&p.app, &click("U2", &ts, verb)).await?;
+        let first = click("U2", &ts, verb);
+        tokio::try_join!(slack::commit(&p.app, &first), slack::commit(&p.app, &first))?;
         slack::commit(&p.app, &click("U2", &ts, "confirm")).await?;
-        p.step(Stage::Read).await?;
-        p.step(Stage::Send).await?;
-        assert!(queue::claim(&p.app).await?.is_none());
-        if verb == "cancel" {
+        let read = p.take(Stage::Read).await?;
+        worker::process(&p.app, &read).await?;
+        if verb == "confirm" {
             assert_eq!(
-                p.slack.sent.lock().unwrap().last().unwrap().3,
-                "Proposal cancelled."
+                p.slack.updates.lock().unwrap()[0]["text"],
+                "⏳ Applying change…"
             );
+            p.slack.lost.store(true, Ordering::Relaxed);
+            p.step(Stage::Send).await?;
+            sqlx::query("UPDATE queue_runs SET ready_at=now() WHERE id=$1 AND stage='send'")
+                .bind(read.id)
+                .execute(&p.app.db)
+                .await?;
+        }
+        p.step(Stage::Send).await?;
+        assert!(queue::edits::update(&p.app, &read).await.is_err());
+        slack::commit(&p.app, &click("U2", &ts, "confirm")).await?;
+        assert!(queue::claim(&p.app).await?.is_none());
+        assert_eq!(p.slack.sent.lock().unwrap().len(), i + 1);
+        let updates = p.slack.updates.lock().unwrap();
+        let result = updates.last().unwrap();
+        assert_eq!(result["ts"], ts);
+        assert_eq!(result["channel"], "C1");
+        for edit in updates.iter() {
+            assert!(
+                edit["blocks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|b| b["type"] == "section")
+            );
+            assert!(edit["text"].as_str().is_some_and(|t| !t.is_empty()));
+        }
+        if verb == "cancel" {
+            assert_eq!(updates.len(), 4);
+            assert_eq!(result["text"], "Cancelled by <@U2>");
+        } else {
+            assert_eq!(updates.len(), 3);
+            assert_eq!(updates[1], updates[2]);
+            assert_eq!(updates[0]["ts"], ts);
+            assert_eq!(
+                result["text"],
+                "✅ Created Linear issue <https://linear.app/team/issue/ENG-42|ENG-42>\nApproved by <@U2>\nTest issue"
+            );
+            assert_eq!(result["blocks"][1]["text"]["text"], "Test issue");
         }
     }
     assert_eq!(
@@ -2587,7 +2644,10 @@ async fn legacy_status_checks_moves_and_never_retries_uncertain_writes(db: PgPoo
             .await?;
         let confirm = format!("confirm {id}");
         p.ask(n + 1, "U1", &confirm).await?;
-        let sent = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+        let sent = p.slack.updates.lock().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert!(sent.contains(expected), "{sent}");
         p.ask(n + 2, "U1", &confirm).await?;
     }

@@ -955,3 +955,43 @@ fn multipart_keeps_links_whole_and_balances_unicode_code() {
             .ends_with("Conclusion")
     );
 }
+
+#[tokio::test]
+async fn proposal_edits_replace_controls_only_on_the_bound_reply() -> Result<()> {
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(format!("http://{}", listener.local_addr()?));
+    let router = Router::new().route(
+        "/chat.update",
+        post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["authorization"], "Bearer bot-test");
+            assert_eq!(body["channel"], "C1");
+            assert_eq!(body["ts"], TS);
+            assert!(body.get("thread_ts").is_none());
+            assert!(!body.to_string().contains("evil.example"));
+            assert_eq!(body["blocks"][1]["text"]["type"], "plain_text");
+            assert_eq!(
+                body["text"],
+                "✅ Change applied\nApproved by <@U2>\n&lt;!channel&gt; &amp; details"
+            );
+            Json(json!({"ok":true,"channel":"C1","ts":TS}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let job = crate::fixtures::job(ROOT);
+    let outcome = crate::actions::Outcome::Succeeded {
+        label: Some("<!everyone>".into()),
+        title: Some("<!channel> & details".into()),
+        identifier: Some("M-1".into()),
+        link: Some("https://evil.example/issue/M-1".into()),
+    };
+    assert!(proposal_update(&job, ROOT, None).is_err());
+    let body = proposal_update(&job, TS, Some(&outcome))?;
+    assert!(matches!(client.update(&body).await,Delivery::Sent(ts) if ts==TS));
+    server.abort();
+    Ok(())
+}
