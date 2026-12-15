@@ -1,20 +1,65 @@
 import { credential, defineAccess, http } from "../../packages/sdk/access";
-const origins = ["https://api.github.com"];
+
+const origin = "https://api.github.com";
+const repo = "/repos/{owner}/{repo}";
+const get = (route: string, ...query: string[]) =>
+  http.get(origin, route, { query, maxBytes: 1048576 });
+const list = (path: string) => get(repo + path, "per_page", "state", "sort");
+const pages = (path: string) => get(path, "per_page", "page");
 export default defineAccess({
   plugin: "github",
-  origins,
-  credential: credential.apiKey({
-    fields: [{ name: "api_key", label: "Authorization", kind: "secret", max_bytes: 8192 }],
-    headers: [{ name: "Authorization", field: "api_key", prefix: "Bearer " }],
+  origins: [origin],
+  credential: credential.privateKey({
+    issuerLabel: "App ID",
+    extraFields: [{ name: "installation", kind: "text", label: "Installation ID", max_bytes: 20 }],
+    exchange: {
+      origin,
+      route: "/app/installations/{installation}/access_tokens",
+      tokenField: "token",
+    },
   }),
-  operations: {
-    setup_repositories: http.get(origins[0], "/installation/repositories", {
-      query: ["page", "per_page"],
-    }),
-    setup_user_repositories: http.get(
-      origins[0],
-      "/user/installations/{installation}/repositories",
-      { query: ["page", "per_page"] },
+  connection: {
+    resource: "owner",
+    oauth: "github_oauth",
+    discovery: "setup_installations",
+    prerequisites: ["installations", "repositories", "user_repositories"],
+    headers: { "X-GitHub-Api-Version": "2022-11-28" },
+    exchange_body: {
+      permissions: { contents: "read", issues: "read", pull_requests: "read", checks: "read" },
+    },
+    omit: ["patch", "url", "_links", "*_url"],
+    patterns: {
+      owner: "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?",
+      repo: "[a-zA-Z0-9._-]{1,100}",
+      number: "[1-9][0-9]{0,9}",
+    },
+    labels: {
+      default: "{owner}/{repo}",
+      pull: "{owner}/{repo} PR #{number}",
+      issue: "{owner}/{repo} Issue #{number}",
+    },
+    paths: { contents: "path", checks: "ref" },
+    citations: Object.fromEntries(
+      ["search", "contents", "pulls", "pull", "issues", "issue", "files", "checks"].map((op) => [
+        op,
+        "https://github.com/{owner}/{repo}" +
+          (op === "pull" ? "/pull/{number}" : op === "issue" ? "/issues/{number}" : ""),
+      ]),
     ),
+  },
+  operations: {
+    setup_installations: get("/app/installations", "per_page"),
+    installations: get("/user/installations", "per_page"),
+    user_repositories: pages("/user/installations/{installation}/repositories"),
+    repositories: pages("/installation/repositories"),
+    setup_repositories: pages("/installation/repositories"),
+    search: get("/search/code", "q", "per_page"),
+    contents: get(repo + "/contents/{path}", "ref"),
+    pulls: list("/pulls"),
+    issues: list("/issues"),
+    pull: get(repo + "/pulls/{number}"),
+    issue: get(repo + "/issues/{number}"),
+    files: get(repo + "/pulls/{number}/files", "per_page"),
+    checks: get(repo + "/commits/{ref}/check-runs", "per_page"),
   },
 });

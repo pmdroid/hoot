@@ -18,17 +18,13 @@ if (!output || (flag !== undefined && flag !== "--fixtures" && flag !== "--agent
   );
 
 const root = resolve(import.meta.dir, "../..");
-const FIXTURES = [
-  "packages/sdk/fixtures/skills/tools.ts",
-  "packages/sdk/fixtures/graphql/tools.ts",
-  "packages/sdk/fixtures/memo/guides.ts",
-  "packages/sdk/fixtures/http/tools.ts",
-];
-
 async function declarations(): Promise<[string, string | undefined][]> {
   // Agent launches use a separate host contract from generic tools.
   if (flag === "--agent-fixture") return [["packages/sdk/fixtures/agent/tools.ts", undefined]];
-  if (flag) return FIXTURES.map((path) => [path, undefined]);
+  if (flag) {
+    const { FIXTURES } = await import("./fixtures/tool-paths");
+    return FIXTURES.map((path) => [path, undefined]);
+  }
   const found: [string, string | undefined][] = [];
   for (const dir of (await readdir(resolve(root, "plugins"), { withFileTypes: true })).sort(
     (a, b) => (a.name < b.name ? -1 : 1),

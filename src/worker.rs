@@ -8,11 +8,9 @@ use tokio::time::{sleep, timeout};
 use tracing::Instrument;
 
 use crate::{
-    Access, App, Delivery, Evidence, Job, Operation, Source, Stage,
+    Access, App, Delivery, Job, Operation, Stage,
     agent::{self, Failure, Gap},
-    policy,
-    providers::sentry_url,
-    queue, settings, telemetry,
+    policy, queue, settings, telemetry,
 };
 
 mod learning;
@@ -49,7 +47,7 @@ pub(crate) async fn query(
         );
         Failure::Revoked
     };
-    if !action.valid() || (commit.is_some() && !action.writes()) {
+    if !action.valid() || commit.is_some() {
         return Err(denied("invalid_action", "report the run_id"));
     }
     queue::live_workspace(app, job)
@@ -58,9 +56,8 @@ pub(crate) async fn query(
         .approved()
         .find(|g| g.plugin == provider)
         .ok_or(Failure::Revoked)?;
-    let key = settings::load_secret(app, provider, Some(job.scope_revision), action.writes())
+    let key = settings::run_secret(app, provider, job.scope_revision)
         .await
-        .map(zeroize::Zeroizing::new)
         .map_err(|_| {
             denied(
                 "credential",
@@ -76,11 +73,7 @@ pub(crate) async fn query(
     let w = queue::live_workspace(app, job)
         .await
         .map_err(|_| denied("scope_changed", "channel scope changed, ask again"))?;
-    let access = if action.writes() {
-        Access::Write
-    } else {
-        Access::Read
-    };
+    let access = Access::Read;
     let request = policy::Request::plugin(job, provider, access);
     if !policy::allow(app, &w, &request, &app.db)
         .await
@@ -93,14 +86,6 @@ pub(crate) async fn query(
             "tool access denied"
         );
         return Err(Failure::Revoked);
-    }
-    if matches!(
-        action,
-        crate::tools::Action::SentryProjects(_) | crate::tools::Action::SentryEnvironments(_)
-    ) {
-        return crate::providers::sentry::discovery(&*app.providers, &key, &w, action)
-            .await
-            .map_err(|e| Failure::provider_error("sentry", &e));
     }
     app.providers
         .query(&key, &w, action, commit)
@@ -120,7 +105,7 @@ pub(crate) async fn plugin(
 ) -> Result<crate::providers::apps::Summary, Failure> {
     let live = plugin_scope(app, job, call).await?;
     if app.tools.registry.get(&call.plugin).is_ok() {
-        http::run(app, job, &live, call, commit).await
+        Box::pin(http::run(app, job, &live, call, commit)).await
     } else {
         app.tools
             .execute(call, &live, commit.map(|(target, _)| target))
@@ -133,7 +118,7 @@ async fn plugin_scope(
     job: &Job,
     call: &crate::tools::Invocation,
 ) -> Result<crate::Workspace, Failure> {
-    let access = if call.writes {
+    let access = if call.writes && !app.tools.watch(call) {
         Access::Write
     } else {
         Access::Read
@@ -153,19 +138,10 @@ async fn plugin_scope(
         return Err(Failure::Revoked);
     }
     let grant = w.grant(&call.plugin, access).ok_or(Failure::Revoked)?;
-    http::current(app, grant)
+    http::current(app, &w, grant)
         .await
         .map_err(|_| Failure::Revoked)?;
     Ok(w)
-}
-
-fn source(job: &Job) -> Source {
-    Source {
-        org: job.org.clone(),
-        project: job.project.clone(),
-        project_id: job.project_id.clone(),
-        environment: job.environment.clone(),
-    }
 }
 
 pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Result<()> {
@@ -183,7 +159,7 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
     let live = queue::live_workspace(app, job).await?;
     if let Some(grants) = &job.grants {
         for grant in grants.iter() {
-            http::current(app, grant).await?;
+            http::current(app, &live, grant).await?;
         }
     }
     let reading_thread = follow_up(job)
@@ -209,34 +185,11 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
     crate::recall::recheck(app, job).await
 }
 
-/// The fixed lookup reads through the same live grant as a plugin tool.
-async fn authorized_plugin(app: &App, job: &Job, plugin: &str) -> Result<()> {
-    policy::verify_audience(app, job).await?;
-    let live = queue::live_workspace(app, job).await?;
-    let request = policy::Request::plugin(job, plugin, Access::Read);
-    ensure!(
-        policy::allow(app, &live, &request, &app.db).await?,
-        "access denied"
-    );
-    Ok(())
-}
-
-/// A person can request a deterministic lookup even on a text-only route.
-/// This parser is called only on the current human's message.
-fn explicit(text: &str) -> Option<u32> {
-    let mut words = text.split_whitespace();
-    if !words.next()?.eq_ignore_ascii_case("sentry") {
-        return None;
-    }
-    let minutes = words.next()?.strip_suffix('m')?.parse().ok()?;
-    ((1..=60).contains(&minutes) && words.next().is_none()).then_some(minutes)
-}
-
 fn response(
     registry: &crate::broker::Registry,
     text: &str,
     links: &std::collections::BTreeMap<String, String>,
-    source: &Source,
+    source: &[crate::Grant],
 ) -> Result<String> {
     // Filter model tokens before expanding references. Never mine thread text for links.
     let clean = text
@@ -293,56 +246,6 @@ fn response(
     Ok(answer)
 }
 
-async fn lookup(app: &App, job: &Job, minutes: u32) -> Result<Evidence> {
-    ensure!((1..=60).contains(&minutes), "invalid window");
-    let key = settings::run_secret(app, "sentry", job.scope_revision).await?;
-    authorized_plugin(app, job, "sentry").await?;
-    // Read only the project the run's grant names. The job's own copy must agree.
-    let target = source(job);
-    let pinned: Source = job
-        .grants
-        .as_ref()
-        .and_then(|g| {
-            g.iter()
-                .find(|g| g.plugin == "sentry" && g.operation == Access::Read)
-        })
-        .and_then(|g| serde_json::from_value(g.resource.clone()).ok())
-        .context("no Sentry grant")?;
-    ensure!(
-        (
-            &pinned.org,
-            &pinned.project,
-            &pinned.project_id,
-            &pinned.environment
-        ) == (
-            &target.org,
-            &target.project,
-            &target.project_id,
-            &target.environment
-        ),
-        "access denied"
-    );
-    let evidence = app
-        .providers
-        .issues(&key, &target, minutes)
-        .await
-        .map_err(|error| match Failure::provider_error("sentry", &error) {
-            Failure::App(_) => Failure::Unavailable,
-            other => other,
-        })?;
-    ensure!(
-        evidence.minutes == minutes && evidence.issues.len() <= 5,
-        "invalid evidence"
-    );
-    for issue in &evidence.issues {
-        ensure!(
-            sentry_url(&target, &issue.id)? == issue.url,
-            "invalid evidence link"
-        );
-    }
-    Ok(evidence)
-}
-
 /// Failure replies carry a run reference, a prefix of the run ID, so an
 /// operator can find the run in the journal from the Slack thread.
 fn failure_reply(job: &Job, reason: &'static str, text: String) -> String {
@@ -355,7 +258,8 @@ fn failure_reply(job: &Job, reason: &'static str, text: String) -> String {
     format!("{text}\nReference: {}", telemetry::reference(job.id))
 }
 
-const NO_DATA: &str = "I couldn't verify the Sentry results. Try this lookup again later.";
+const NO_DATA: &str =
+    "I couldn't verify the results. Try again or ask an admin to check the connection.";
 
 fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
     let (reason, message) = gap.description();
@@ -418,7 +322,10 @@ pub(crate) async fn investigate(
     limits: crate::limits::Limits,
 ) -> Result<Read> {
     let context = initial(app, job).await?;
-    investigate_with_context(app, job, deadline, &context, limits).await
+    Box::pin(investigate_with_context(
+        app, job, deadline, &context, limits,
+    ))
+    .await
 }
 
 async fn investigate_with_context(
@@ -478,13 +385,9 @@ async fn investigate_with_context(
                 history
             },
             question: &question,
-            explicit: if job.project_id == Source::ALL {
-                None
-            } else {
-                explicit(&job.text)
-            },
+            explicit: None,
         },
-        Some(scope.clone()),
+        Some(scope),
         move |request| {
             let scope = model_scope.clone();
             let key = key.clone();
@@ -499,15 +402,7 @@ async fn investigate_with_context(
                     .map_err(Failure::model_error)
             }
         },
-        move |minutes| {
-            let scope = scope.clone();
-            async move {
-                let (app, job) = &*scope;
-                lookup(app, job, minutes)
-                    .await
-                    .map_err(|e| e.downcast::<Failure>().unwrap_or(Failure::Revoked))
-            }
-        },
+        |_| async { Err(Failure::Model) },
     ))
     .await;
     let failed = |reason, text| Ok(Read::notice(failure_reply(job, reason, text)));
@@ -548,7 +443,7 @@ async fn investigate_with_context(
                 &app.tools.registry,
                 &answer.text,
                 &notes.links,
-                &source(job),
+                job.pinned_grants(),
             ) else {
                 return Ok(explain(job, Gap::Incomplete, None));
             };
@@ -1180,7 +1075,7 @@ mod tests {
                 &crate::broker::Registry::bundled(),
                 &body,
                 &Default::default(),
-                &Source::all_projects()
+                &[]
             )
             .unwrap(),
             body.replace(" <@U1>", "")
@@ -1188,13 +1083,8 @@ mod tests {
     }
     #[test]
     fn only_selected_current_evidence_is_linked() {
-        let source = Source {
-            org: "example".into(),
-            project: "app".into(),
-            project_id: "5".into(),
-            environment: "prod".into(),
-        };
-        let url = sentry_url(&source, "17").unwrap();
+        let source = crate::fixtures::citation_grants("example", "app", "5", "prod");
+        let url = "https://example.sentry.io/issues/17/?project=5&environment=prod".to_owned();
         let links = std::collections::BTreeMap::from([
             ("issue".into(), url.clone()),
             ("repo".into(), "https://github.com/acme/unrelated".into()),
@@ -1234,20 +1124,6 @@ mod tests {
                 .unwrap(),
                 "Result."
             );
-        }
-    }
-
-    #[test]
-    fn fixed_command_only() {
-        assert_eq!(explicit("Sentry 30m"), Some(30));
-        for input in [
-            "sentry 0m",
-            "sentry 61m",
-            "sentry 2m other",
-            "quote: sentry 30m",
-            "sentry 24h",
-        ] {
-            assert_eq!(explicit(input), None)
         }
     }
 }

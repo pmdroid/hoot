@@ -1,9 +1,6 @@
 //! Host-owned reader/writer pairs for approved GraphQL workflows.
 use super::apps::Summary;
-use crate::{
-    broker::{graphql, manifest::Access},
-    tools::Action,
-};
+use crate::broker::{graphql, manifest::Access};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
@@ -78,6 +75,7 @@ async fn invoke(
         operation,
         args,
         access,
+        None,
         #[cfg(test)]
         client.graphql_endpoint.as_deref(),
     )
@@ -94,15 +92,7 @@ pub(super) async fn read(
     let (reader, writer) = credentials(key)?;
     let registry = Registry::bundled();
     let declaration = registry.get(id())?;
-    if let Some(value) = identifier {
-        let mut lookups = declaration
-            .operations
-            .iter()
-            .filter_map(|(name, op)| op.lookup.as_ref().map(|l| (name, &l.argument)));
-        let (operation, argument) = lookups.next().context("missing lookup")?;
-        ensure!(lookups.next().is_none(), "ambiguous lookup");
-        return invoke(client, reader, operation, json!({(argument):value})).await;
-    }
+    ensure!(identifier.is_none(), "only setup probes supported");
     let Credential::HostAuthorization {
         pair_identity: Some(identity),
         ..
@@ -125,35 +115,6 @@ pub(super) async fn read(
         data: Value::Null,
         link: String::new(),
     })
-}
-
-pub(super) async fn query(
-    client: &super::Client,
-    key: &str,
-    resource: &str,
-    action: &Action,
-    commit: Option<&Value>,
-) -> Result<Summary> {
-    ensure!(
-        resource == scope()? && action.provider() == id() && action.valid(),
-        "invalid scope"
-    );
-    let (reader, writer) = credentials(key)?;
-    let credential = match commit {
-        Some(target) => {
-            ensure!(target.is_object() && action.writes(), "invalid commit");
-            writer.context("missing writer")?
-        }
-        None => reader,
-    };
-    // Use the same externally tagged action stored in confirmed proposals.
-    let tagged = serde_json::to_value(action)?;
-    let (operation, input) = tagged
-        .as_object()
-        .and_then(|obj| obj.iter().next())
-        .context("missing action")?;
-    let args = json!({"input":input,"target":commit});
-    invoke(client, credential, operation, args).await
 }
 
 #[cfg(test)]

@@ -390,7 +390,7 @@ impl Offer {
                     .any(|n| self.skills.pinned[*n].operation == access)
                 {
                     let grant = w.grant(plugin, access).ok_or_else(denied)?;
-                    crate::worker::current_connection(app, grant)
+                    crate::worker::current_connection(app, &w, grant)
                         .await
                         .map_err(|_| denied())?;
                     let request = policy::Request::plugin(job, plugin, access);

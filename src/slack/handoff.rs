@@ -144,7 +144,7 @@ async fn workspace(app: &App, job: &Job, channel: &str, root: &str) -> Option<Wo
         return None;
     }
     for grant in &shared {
-        worker::current_connection(app, grant).await.ok()?;
+        worker::current_connection(app, &w, grant).await.ok()?;
     }
     app.slack
         .channel(channel, Some(&job.actor))

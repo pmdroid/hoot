@@ -37,6 +37,9 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
     ] {
         let mut w = granted(Workspace {
             github_owner: "acme".into(),
+            org: if project == "*" { "*" } else { "acme" }.into(),
+            project: if project == "*" { "*" } else { "api" }.into(),
+            environment: if project == "*" { "*" } else { "prod" }.into(),
             project_id: project.into(),
             linear_writes: writer,
             ..workspace()

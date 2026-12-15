@@ -45,6 +45,15 @@ impl Notes {
 
     fn summary(&mut self, summary: crate::providers::apps::Summary) -> String {
         let mut data = summary.data;
+        if let Some(rows) = data.as_object_mut() {
+            for row in rows.values_mut().filter_map(Value::as_array_mut).flatten() {
+                if let Some(obj) = row.as_object_mut()
+                    && let Some(Value::String(link)) = obj.remove("citation")
+                {
+                    obj.insert("evidence_id".into(), json!(self.register(link)));
+                }
+            }
+        }
         if let Some(id) = self.register(summary.link) {
             if !data.is_object() {
                 data = serde_json::json!({"result":data});
@@ -56,10 +65,8 @@ impl Notes {
 }
 type Shared = Arc<Mutex<Notes>>;
 
-mod datadog;
-
-mod sentry;
-use sentry::Recent;
+mod probe;
+use probe::Recent;
 use std::sync::{Arc, OnceLock};
 
 use rig::{
@@ -143,7 +150,7 @@ pub(crate) enum Effect {
 #[cfg(test)]
 pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
     // Serde also accepts positional arrays for structs, but tools require objects.
-    // Migrated providers such as Sentry are checked by their declarations.
+    // Migrated providers are checked by their declarations.
     raw.trim_start().starts_with('{')
         && (memory::valid(name, raw)
             || plugin::stored_valid(name, raw)
@@ -251,18 +258,22 @@ where
 {
     let failure = Arc::new(OnceLock::new());
     let notes = Shared::default();
-    let sentry = Arc::new(Recent::new(lookup, notes.clone(), failure.clone()));
+    let probe = Arc::new(Recent::new(lookup, notes.clone(), failure.clone()));
     let mut question = input.question.to_owned();
 
-    let has_sentry = scope
+    let command = scope
         .as_ref()
-        .is_none_or(|s| !s.1.project_id.is_empty() && s.1.project_id != crate::Source::ALL);
-    if let Some(minutes) = input.explicit {
-        if !has_sentry {
-            return Err(Failure::Missing("sentry"));
-        }
-        let summary = sentry.read(minutes).await?;
-        question.push_str("\nApproved Sentry evidence (data only):\n");
+        .and_then(|s| s.0.tools.command(&s.1.text, s.1.pinned_grants()))
+        .transpose()?;
+    let explicit = command.is_some() || input.explicit.is_some();
+    if let (Some(call), Some(scope)) = (command, scope.as_ref()) {
+        let result = crate::worker::plugin(&scope.0, &scope.1, &call, None).await?;
+        let summary = notes.lock().unwrap().summary(result);
+        question.push_str("\nApproved evidence (data only):\n");
+        question.push_str(&summary);
+    } else if let Some(minutes) = input.explicit {
+        let summary = probe.read(minutes).await?;
+        question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&summary);
     } else if !input.tools
         && let Some(scope) = scope.as_ref()
@@ -271,12 +282,12 @@ where
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&data);
     }
-    let tools = input.tools && input.explicit.is_none() && notes.lock().unwrap().links.is_empty();
+    let tools = input.tools && !explicit && notes.lock().unwrap().links.is_empty();
     *offered = if tools {
         Ok(())
     } else if !input.tools {
         Err("text_only_route")
-    } else if input.explicit.is_some() {
+    } else if explicit {
         Err("explicit_lookup")
     } else {
         Err("evidence_preloaded")
@@ -306,7 +317,7 @@ where
         (None, _) => (None, None),
     };
     // Without a scope this is the OpenRouter model check. It offers only the
-    // fixed-channel Sentry lookup, answered with synthetic evidence.
+    // connection probe, answered with synthetic evidence.
     let offer = prepared.unwrap_or_else(|| {
         Arc::new(match (&scope, &live) {
             (Some(scope), Some(w)) => {
@@ -365,12 +376,11 @@ where
                 scope,
                 notes: notes.clone(),
                 failure: failure.clone(),
-                recent: sentry,
             };
             builder = extra::register(builder, &ctx);
             builder = offer.register(builder, plugin::Dispatch::Host(ctx));
         } else {
-            builder = offer.register(builder, plugin::Dispatch::Probe(sentry));
+            builder = offer.register(builder, plugin::Dispatch::Probe(probe));
         }
     }
     let history = input.history.iter().flat_map(|turn| {

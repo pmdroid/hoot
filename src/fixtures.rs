@@ -30,9 +30,13 @@ pub fn config() -> Config {
 }
 
 pub async fn app(db: PgPool) -> App {
+    app_with_providers(db, Arc::new(FakeProviders::default())).await
+}
+pub async fn app_with_providers(db: PgPool, providers: Arc<FakeProviders>) -> App {
     let mut app = App::new(db, config()).unwrap();
     app.slack = Arc::new(FakeSlack::default());
-    app.providers = Arc::new(FakeProviders::default());
+    mock_reads(&mut app, providers.clone()).await;
+    app.providers = providers;
     app.renderer = Arc::new(FakeRenderer::default());
     initialize(&app).await.unwrap();
     app
@@ -301,10 +305,18 @@ impl Providers for FakeProviders {
         a: &crate::tools::Action,
         commit: Option<&Value>,
     ) -> Result<crate::providers::apps::Summary> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((a.provider().into(), commit.is_some()));
+        let (provider, op, input) = match a {
+            Action::Plugin(i) => (i.plugin.as_str(), i.operation.as_str(), &i.args),
+            _ => (a.provider(), "", &Value::Null),
+        };
+        if op == "issue" {
+            self.external.lock().unwrap().push("workspace".into());
+        } else {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((provider.into(), commit.is_some()));
+        }
         if let Some(data) = self.next_result.lock().unwrap().take() {
             return Ok(crate::providers::apps::Summary {
                 data,
@@ -312,37 +324,34 @@ impl Providers for FakeProviders {
             });
         }
         use crate::tools::Action;
-        if matches!(a, Action::Logs(_)) && self.fail_logs.load(Ordering::Relaxed) {
-            anyhow::bail!("synthetic read failure");
-        }
-        if let Action::Pull(pr) = a {
-            return Ok(crate::providers::apps::Summary {
-                data: json!({"number":pr.number,"state":"merged"}),
-                link: format!("https://github.com/acme/{}/pull/{}", pr.repo, pr.number),
-            });
-        }
-        let data = match a {
-            Action::Repos(_) => {
-                Some(json!({"repositories":[{"repo":"unrelated"},{"repo":"hoot"}]}))
-            }
-            Action::Projects(_) => {
-                Some(json!({"projects":[{"name":"Checkout","status":"Active"}],"next_cursor":null}))
-            }
-            Action::Teams(_) => {
-                Some(json!({"teams":[{"name":"Engineering","key":"ENG"}],"next_cursor":null}))
-            }
-            Action::GetProject(_) => Some(json!({"name":"Checkout","teams":["ENG"]})),
-            Action::OpenIssues(_) => Some(
-                json!({"issues":[{"identifier":"ENG-42","title":"Timeout","state":"Todo"}],"next_cursor":null}),
+        let issue = json!({"source":"linear","project":null,"identifier":"ENG-42","title":"Timeout","state":"Todo"});
+        let project = json!({"id":"original","name":"Checkout","status":"Active","teams":["ENG"],"more_teams":false});
+        let data = match op {
+            "issue" => Some(issue),
+            "Search" => Some(json!({"issues":[],"more":false})),
+            "Projects" => Some(json!({"projects":[project],"next_cursor":null})),
+            "Teams" => Some(
+                json!({"teams":[{"id":"team","name":"Engineering","key":"ENG"}],"next_cursor":null}),
             ),
-            Action::Create(c) if c.project.is_none() && c.team.is_some() => {
-                Some(json!({"team":c.team,"team_id":"team","project":null}))
+            "GetProject" => {
+                let mut p = project;
+                p["start_date"] = Value::Null;
+                p["target_date"] = Value::Null;
+                Some(p)
             }
-            Action::Create(c) if c.project.is_none() => Some(
+            "OpenIssues" => Some(json!({"issues":[issue],"next_cursor":null})),
+            _ if commit.is_some() => Some(issue),
+            "Comment" => {
+                Some(json!({"issue_id":"one","project":null,"identifier":input["identifier"]}))
+            }
+            "Create" if input["project"].is_null() && input["team"].is_null() => Some(
                 json!({"clarification":"Which team key should own the issue? A project is optional."}),
             ),
-            Action::Create(_) if commit.is_none() => Some(
-                json!({"project_name":"Checkout","team":"ENG","project":if self.completed.load(Ordering::Relaxed){"changed"}else{"original"}}),
+            "Create" if input["project"].is_null() => {
+                Some(json!({"team":input["team"],"team_id":"team","project":null}))
+            }
+            "Create" => Some(
+                json!({"team_id":"team","project_name":"Checkout","team":"ENG","project":if self.completed.load(Ordering::Relaxed){"changed"}else{"original"}}),
             ),
             _ => None,
         };
@@ -352,10 +361,10 @@ impl Providers for FakeProviders {
                 link: String::new(),
             });
         }
-        if let Action::Follow(f) = a {
+        if op == "Follow" {
             let done = self.completed.load(Ordering::Relaxed);
             return Ok(crate::providers::apps::Summary {
-                data: json!({"issue_id":"11111111-2222-4333-8444-555555555555","identifier":f.identifier,"project":null,"type":if done{"completed"}else{"started"},"state":if done{"Done"}else{"Active"},"prs":["https://github.com/team/repo/pull/2"]}),
+                data: json!({"issue_id":"11111111-2222-4333-8444-555555555555","identifier":input["identifier"],"project":null,"type":if done{"completed"}else{"started"},"state":if done{"Done"}else{"Active"},"prs":["https://github.com/team/repo/pull/2"]}),
                 link: String::new(),
             });
         }
@@ -382,60 +391,15 @@ impl Providers for FakeProviders {
         ensure!(key != "bad" && model.chat, "invalid chat model");
         Ok(())
     }
-    async fn sentry_choices(
-        &self,
-        key: &str,
-        org: Option<&str>,
-        project: Option<&str>,
-    ) -> Result<Vec<String>> {
-        ensure!(key != "bad", "invalid token");
-        Ok(match (org, project) {
-            (None, None) if key == "empty" => vec![],
-            (None, None) => vec!["northstar".into()],
-            (Some("northstar"), None) if key == "multiple" => {
-                vec!["billing".into(), "checkout".into()]
-            }
-            (Some("northstar"), None) => vec!["checkout".into()],
-            (Some("northstar"), Some("checkout")) => vec!["production".into()],
-            _ => anyhow::bail!("unknown target"),
-        })
-    }
-    async fn verify_sentry(&self, key: &str, source: &Source) -> Result<String> {
-        ensure!(
-            key != "bad"
-                && source.org == "northstar"
-                && source.project == "checkout"
-                && source.environment == "production"
-                && (source.project_id.is_empty() || source.project_id == "42"),
-            "wrong target"
-        );
-        Ok("42".into())
-    }
-    async fn issues(&self, key: &str, source: &Source, minutes: u32) -> Result<Evidence> {
-        self.verify_sentry(key, source).await?;
-        self.reads.lock().unwrap().push(source.clone());
-        ensure!(!self.fail_issues.load(Ordering::Relaxed), "unavailable");
-        Ok(Evidence {
-            minutes,
-            from: "2026-01-01T00:00:00Z".into(),
-            to: "2026-01-01T00:30:00Z".into(),
-            issues: vec![Issue {
-                id: "17".into(),
-                title: "Payment timeout".into(),
-                count: 42,
-                url: providers::sentry_url(source, "17")?,
-            }],
-        })
-    }
-    async fn github_installation(&self, jwt: &str, login: &str) -> Result<u64> {
+    async fn discover_binding(&self, _plugin: &str, jwt: &str, login: &str) -> Result<u64> {
         ensure!(
             jwt.starts_with("Bearer ey") && login == "acme",
             "invalid installation"
         );
         Ok(7)
     }
-    async fn oauth_token(&self, provider: &'static str, form: &[(&str, &str)]) -> Result<Value> {
-        if provider == "github" {
+    async fn oauth_token(&self, plugin: &str, form: &[(&str, &str)]) -> Result<Value> {
+        if plugin == "github" {
             if form.contains(&("grant_type", "refresh_token")) {
                 ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
                 self.grants.lock().unwrap().push("github-refresh".into());
@@ -453,7 +417,7 @@ impl Providers for FakeProviders {
                 json!({"access_token":"original","refresh_token":"gh-refresh","expires_in":28800}),
             );
         }
-        ensure!(provider == "linear", "unknown provider");
+        ensure!(plugin == "linear", "unknown provider");
         let values: std::collections::HashMap<_, _> = form.iter().copied().collect();
         ensure!(
             values["client_id"] == "test-client" && values["client_secret"] == "test-secret",
@@ -481,10 +445,6 @@ impl Providers for FakeProviders {
             }
             _ => anyhow::bail!("bad grant"),
         }
-    }
-    async fn verify_datadog(&self, key: &str, _site: &str) -> Result<()> {
-        ensure!(key.starts_with("fixture-secret"), "key");
-        Ok(())
     }
     async fn read_external(
         &self,
@@ -693,4 +653,89 @@ pub fn granted(mut w: Workspace) -> Workspace {
     }
     w.grants = sqlx::types::Json(grants);
     w
+}
+
+async fn mock_reads(app: &mut App, providers: Arc<FakeProviders>) {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode, Uri},
+        response::IntoResponse,
+    };
+    async fn serve(
+        axum::extract::State(p): axum::extract::State<Arc<FakeProviders>>,
+        uri: Uri,
+        headers: HeaderMap,
+    ) -> axum::response::Response {
+        let key = headers["authorization"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap();
+        if key == "bad" {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let issue = json!({"id":"17","project":{"id":"42","slug":"checkout"},"count":42,"title":"TimeoutError: private"});
+        let data = match uri.path() {
+            "/api/0/organizations/" if key == "empty" => json!([]),
+            "/api/0/organizations/" => json!([{"slug":"northstar"}]),
+            "/api/0/organizations/northstar/projects/" if key == "multiple" => {
+                json!([{"slug":"checkout"},{"slug":"billing"}])
+            }
+            "/api/0/organizations/northstar/projects/" => json!([{"slug":"checkout"}]),
+            "/api/0/projects/northstar/checkout/" => {
+                json!({"id":"42","slug":"checkout","organization":{"slug":"northstar"}})
+            }
+            "/api/0/projects/northstar/checkout/environments/" => json!([{"name":"production"}]),
+            "/api/0/projects/northstar/checkout/environments/production/" => {
+                json!({"name":"production"})
+            }
+            "/api/0/organizations/northstar/issues/17/" => {
+                p.calls.lock().unwrap().push(("sentry".into(), false));
+                issue
+            }
+            "/api/0/organizations/northstar/issues/" => {
+                let q = uri.query().unwrap();
+                assert!(q.contains("environment=production") && q.contains("project=42"));
+                if q.contains("limit=5") {
+                    p.reads.lock().unwrap().push(Source {
+                        org: "northstar".into(),
+                        project: "checkout".into(),
+                        project_id: "42".into(),
+                        environment: "production".into(),
+                    });
+                    if p.fail_issues.load(Ordering::Relaxed) {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                }
+                json!([issue])
+            }
+            _ => return StatusCode::FORBIDDEN.into_response(),
+        };
+        Json(data).into_response()
+    }
+    let router = Router::new()
+        .fallback(axum::routing::get(serve))
+        .with_state(providers);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    app.http = crate::broker::tests::client();
+    Arc::get_mut(&mut app.tools).unwrap().endpoint =
+        Some(format!("http://{}", listener.local_addr().unwrap()));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+}
+
+pub fn citation_grants(
+    org: &str,
+    project: &str,
+    project_id: &str,
+    environment: &str,
+) -> Vec<Grant> {
+    vec![Grant {
+        plugin: "sentry".into(),
+        connection: "shared".into(),
+        approved: true,
+        operation: Access::Read,
+        revision: 1,
+        capabilities: vec!["sentry".into(), "sentry_fixed".into()],
+        resource: json!({"org":org,"project":project,"project_id":project_id,"environment":environment}),
+    }]
 }

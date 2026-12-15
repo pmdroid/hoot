@@ -31,14 +31,14 @@ impl GithubApp {
             "Invalid GITHUB_APP_SLUG"
         );
         ensure!(
-            crate::providers::github::owner(&owner),
+            crate::broker::connection::valid_resource("github", &owner),
             "Invalid GITHUB_APP_OWNER"
         );
         let pem = zeroize::Zeroizing::new(
             std::fs::read_to_string(required("GITHUB_APP_PRIVATE_KEY_FILE")?)
                 .context("Cannot read GitHub App private key")?,
         );
-        crate::providers::github::installation::validate_config(&id, &pem)
+        crate::broker::connection::validate_config(&id, &pem)
             .context("Invalid GitHub App ID or private key")?;
         Ok(Some(Self {
             slug,

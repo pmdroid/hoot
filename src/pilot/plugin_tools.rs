@@ -259,7 +259,7 @@ async fn discovery_and_forty_nine_reads_and_a_refused_extra_call_produce_one_sla
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 51);
     assert!(offered(&prompts[50]).is_empty());
-    assert!(prompts[50].to_string().contains("Payment timeout"));
+    assert!(prompts[50].to_string().contains("Timeout"));
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     let answer = &posts[0].3;

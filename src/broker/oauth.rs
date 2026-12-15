@@ -129,7 +129,7 @@ async fn secrets(
     connection: &str,
 ) -> Result<(String, Zeroizing<String>)> {
     let fields = broker
-        .store
+        .store()?
         .fields(plugin, connection)
         .await?
         .context("configure the OAuth client first")?;
@@ -183,7 +183,7 @@ pub(crate) async fn start(
         }
     }
     broker
-        .store
+        .store()?
         .put_state(
             &state_digest(&state),
             Pending {
@@ -212,7 +212,7 @@ pub(crate) async fn finish(
 ) -> Result<()> {
     ensure!(!state.is_empty() && state.len() <= 128, "invalid state");
     let pending = broker
-        .store
+        .store()?
         .take_state(
             &state_digest(state),
             plugin,
@@ -240,7 +240,7 @@ pub(crate) async fn finish(
     let data = broker.token(spec.token_url, &form, None).await?;
     let token = Token::parse(&data, pending.writes, None)?;
     broker
-        .store
+        .store()?
         .save_grant(plugin, &pending.connection, &token.encode()?)
         .await
 }
@@ -254,7 +254,7 @@ pub(super) async fn authorization(
 ) -> Result<Zeroizing<String>> {
     let plugin = declaration.plugin.as_str();
     let raw = broker
-        .store
+        .store()?
         .grant(plugin, connection)
         .await?
         .context("connection has no grant")?;
@@ -270,7 +270,7 @@ pub(super) async fn authorization(
     // Load the client before locking. Never wait on another store call while
     // holding the refresh lock.
     let (client_id, secret) = secrets(broker, plugin, connection).await?;
-    let lock = broker.store.lock_grant(plugin, connection).await?;
+    let lock = broker.store()?.lock_grant(plugin, connection).await?;
     let current = Token::decode(lock.current().context("connection has no grant")?)?;
     ensure!(
         access == Access::Read || current.writes,

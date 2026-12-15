@@ -18,8 +18,19 @@ use serde_json::{Map, json};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
+pub(super) fn regional_secret(entry: &Entry) -> Option<&str> {
+    if entry.id != settings::regional_id() {
+        return None;
+    }
+    let mut secrets = entry.fields.iter().filter(|field| field.private());
+    let first = secrets.next()?;
+    secrets.next().is_none().then_some(first.id.as_str())
+}
+
 pub(super) fn bundled(entry: &Entry) -> bool {
-    entry.id == paired::id() || matches!(entry.id.as_str(), "github" | "datadog" | "sentry")
+    entry.id == paired::id()
+        || entry.id == settings::regional_id()
+        || matches!(entry.id.as_str(), "github" | "sentry")
 }
 
 pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<Saved> {
@@ -42,7 +53,7 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
             w.linear_scope,
             if w.linear_oauth { "OAuth" } else { "API key" }
         ),
-        "datadog" => w.datadog_site.clone(),
+        p if p == settings::regional_id() => w.datadog_site.clone(),
         "sentry" if w.project_id == Source::ALL => "All accessible projects".into(),
         "sentry" if !w.project_id.is_empty() => {
             format!("{}/{} · {}", w.org, w.project, w.environment)
@@ -85,7 +96,7 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
             saved.values.insert("writes".into(), json!(w.linear_writes));
             plugin
         }
-        p if p == paired::id() || p == "datadog" => {
+        p if p == paired::id() || p == settings::regional_id() => {
             let (key, extra) = if plugin == paired::id() {
                 paired::credentials(&raw)?
             } else {
@@ -98,24 +109,23 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
                     if plugin == paired::id() {
                         "writeKey"
                     } else {
-                        "applicationKey"
+                        regional_secret(entry)
+                            .ok_or_else(|| anyhow::anyhow!("missing regional secret"))?
                     }
                     .into(),
                     bytes(extra),
                 );
             }
-            if plugin == paired::id() {
-                entry
-                    .auth
-                    .iter()
-                    .find(|c| c.kind == manifest::AuthKind::ApiKey)
-                    .ok_or_else(|| anyhow::anyhow!("missing API key form"))?
-                    .id
-                    .as_str()
-            } else {
+            if plugin == settings::regional_id() {
                 saved.values.insert("site".into(), json!(w.datadog_site));
-                "datadog_api_key"
             }
+            entry
+                .auth
+                .iter()
+                .find(|c| c.kind == manifest::AuthKind::ApiKey)
+                .ok_or_else(|| anyhow::anyhow!("missing API key form"))?
+                .id
+                .as_str()
         }
         "sentry" => {
             fields.insert("api_key".into(), bytes(&raw));
@@ -211,24 +221,24 @@ pub(super) async fn commit(
             .ok_or(Refused::Invalid)
     };
     let selection = match plugin {
-        p if p == paired::id() || p == "datadog" => {
+        p if p == paired::id() || p == settings::regional_id() => {
             if plugin == paired::id() && key.as_str() == "oauth" {
                 return Err(Refused::Invalid);
             }
             let extra = if plugin == paired::id() {
                 "writeKey"
             } else {
-                "applicationKey"
+                regional_secret(entry).ok_or(Refused::Invalid)?
             };
             if private.contains_key(extra) {
                 key.push(':');
                 key.push_str(field(&private, extra).map_err(|_| Refused::Invalid)?);
             }
-            Selection::App(if plugin == paired::id() {
-                Target::Shared(paired::scope()?)
+            if plugin == paired::id() {
+                Selection::App(Target::Shared(paired::scope()?))
             } else {
-                Target::Datadog(value("site")?)
-            })
+                Selection::Regional(value("site")?)
+            }
         }
         "sentry" => {
             let mut source = if value("scope")? == "all" {

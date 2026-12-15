@@ -30,8 +30,12 @@ test("the five public Datadog tools and the Apps test bind to the reviewed plann
 
 test("each example plans one read for its bound operation", () => {
   for (const t of manifest().tools) {
-    const step: any = plugin.run({ operation: t.operation, args: t.example, results: [] });
-    expect(step.read.operation, t.name).toBe(t.operation);
+    const step: any = plugin.run({
+      operation: t.operation,
+      args: { ...t.example, now: 1765762200 },
+      results: [],
+    });
+    expect(step.call.operation, t.name).toBe(t.operation);
   }
 });
 
@@ -47,10 +51,15 @@ test("active alerts and monitor search stay distinct", () => {
   expect(search.description).toContain("datadog_list_alerting_monitors");
   // The alert lookup ignores any query and always asks for alerting monitors.
   expect(plugin.run({ operation: "alerts", args: {}, results: [] })).toEqual({
-    read: { operation: "alerts", options: { query: "status:alert", limit: 10 } },
+    call: {
+      operation: "alerts",
+      params: {},
+      body: null,
+      query: { query: "status:alert", per_page: 10 },
+    },
   });
   expect(plugin.run({ operation: "monitors", args: {}, results: [] })).toEqual({
-    read: { operation: "monitors", options: { query: "", limit: 10 } },
+    call: { operation: "monitors", params: {}, body: null, query: { query: "", per_page: 10 } },
   });
   expect(schema("datadog_list_alerting_monitors").safeParse({ query: "checkout" }).success).toBe(
     false,

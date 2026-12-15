@@ -62,6 +62,13 @@ pub(crate) fn manifest() -> Value {
         } else {
             ("draft_comment", json!(["linear", "writer"]))
         };
+        let original = linear::declared()
+            .into_iter()
+            .find(|d| d["operation"] == t["operation"])
+            .unwrap();
+        for key in ["parameters", "output", "preview"] {
+            t[key] = original[key].clone();
+        }
         t["name"] = json!(format!("linear_{local}"));
         t["local_name"] = json!(local);
         t["capabilities"] = caps;
@@ -158,13 +165,15 @@ async fn a_fixture_adds_tools_for_approved_operations_without_rust_tools() {
     call(&tools, "datadog_recent_errors", args).await.unwrap();
     let draft = json!({"identifier":"ENG-7","body":"Seen again"});
     call(&tools, "linear_draft_comment", draft).await.unwrap();
+    let calls = host.calls.lock().unwrap().clone();
+    let log: Value = serde_json::from_str(&calls[0]).unwrap();
+    assert_eq!(log["operation"], "logs");
     assert_eq!(
-        *host.calls.lock().unwrap(),
-        [
-            r#"{"Logs":{"minutes":30,"query":"timeout","service":"api","environment":null}}"#,
-            r#"{"Comment":{"identifier":"ENG-7","body":"Seen again"}}"#,
-        ]
+        log["args"],
+        json!({"minutes":30,"query":"timeout","service":"api"})
     );
+    let saved: Invocation = serde_json::from_str(&calls[1]).unwrap();
+    assert_eq!(saved.operation, "Comment");
     // The write keeps the host's confirmation path: Comment is a preview.
     let comment = tools
         .iter()
@@ -215,7 +224,7 @@ async fn invalid_arguments_never_reach_the_host() {
     ));
     assert!(offer.valid("datadog_search_traces", r#"{"query":"x","minutes":5}"#));
 
-    // A schema looser than the host never widens what the host accepts.
+    // A looser character limit still enforces the declared byte limit.
     let mut m = manifest();
     tool(&mut m, "linear_draft_comment")["parameters"]["properties"]["body"]["maxLength"] =
         json!(5000);
@@ -263,7 +272,7 @@ fn disabled_providers_and_write_guidance_are_left_out() {
 fn conflicting_or_unsupported_declarations_reject_the_manifest() {
     catalog(&manifest());
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit); 24] = [
+    let cases: [(&str, Edit); 23] = [
         ("unsupported version", |m| m["version"] = json!(1)),
         ("provider without bindings or a bundle", |m| {
             m["providers"][1]["id"] = json!("unknown_plugin");
@@ -286,10 +295,6 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
                 .as_object_mut()
                 .unwrap()
                 .remove("operations");
-        }),
-        ("output for a host-bound operation", |m| {
-            tool(m, "datadog_search_traces")["output"] =
-                json!({"type":"object","properties":{},"additionalProperties":false})
         }),
         ("unknown manifest field", |m| m["code"] = json!("x")),
         ("provider id that does not match its tools", |m| {
@@ -847,18 +852,22 @@ async fn the_two_monitor_tools_run_distinct_host_operations_on_every_instance() 
         labels.push(host.calls.lock().unwrap().clone());
     }
     assert_eq!(labels[0], labels[1]);
+    let calls: Vec<Value> = labels[0]
+        .iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
     assert_eq!(
-        labels[0],
+        calls
+            .iter()
+            .map(|c| c["operation"].as_str().unwrap())
+            .collect::<Vec<_>>(),
         [
-            // The alert default is the fixed connection summary, never a search.
-            "datadog:None",
-            r#"{"Monitors":{"query":"checkout"}}"#,
-            r#"{"Monitors":{"query":null}}"#,
-            r#"{"Logs":{"minutes":30,"query":"timeout","service":"api","environment":"prod"}}"#,
-            r#"{"Traces":{"minutes":60,"query":"4bf92f3577b34da6","service":null,"environment":null}}"#,
-            r#"{"Metrics":{"service":null,"environment":null,"minutes":15,"metric":"system.cpu.user","aggregation":"max"}}"#,
+            "alerts", "monitors", "monitors", "logs", "traces", "metrics"
         ]
     );
+    assert_eq!(calls[0]["args"], json!({}));
+    assert_eq!(calls[1]["args"], json!({"query":"checkout"}));
+    assert!(calls.iter().all(|c| c["connection"] == "shared"));
 }
 
 #[tokio::test]

@@ -759,7 +759,7 @@ pub(super) async fn begin_github(
     } else {
         let owner = req
             .owner
-            .filter(|o| crate::providers::github::owner(o))
+            .filter(|o| crate::broker::connection::valid_resource("github", o))
             .ok_or_else(|| ApiError::bad("Enter a GitHub organization or user login."))?;
         let (client, _) = client(&app, "github").await?;
         let mut pending = json!({"owner":owner});
@@ -815,7 +815,7 @@ async fn github_finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<()
             return Err(stale());
         }
         let key =
-            crate::providers::github::installation::prepare(&*app.providers, owner, id, &cfg.pem)
+            crate::broker::connection::prepare(&*app.providers, "github", owner, id, &cfg.pem)
                 .await?;
         if !key.starts_with(&format!("app:{id}:{install}:")) {
             return Err(stale());

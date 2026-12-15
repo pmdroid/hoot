@@ -40,6 +40,11 @@ const MAX_DETAIL: usize = 300;
 /// grant. Errors must not echo provider responses.
 #[async_trait]
 pub trait Reads: Send + Sync {
+    /// A shared connection can require several broker reads before projection.
+    async fn connected_test(&self, _plugin: &str, _account: &str) -> Result<Option<Value>> {
+        Ok(None)
+    }
+
     async fn read(
         &self,
         plugin: &str,
@@ -190,8 +195,14 @@ fn scalar_ok(name: &str, value: &Value, page: Option<u32>) -> bool {
     }
 }
 
-// Exactly {"read": {"operation": <operation>, "options": {..scalars..}}}.
+// Accept scalar read options or an HTTP connection probe with no plugin-supplied parameters.
 fn planned(step: Value, operation: &str, page: Option<u32>) -> Result<Map<String, Value>> {
+    if page.is_none()
+        && operation.starts_with("setup_")
+        && step == json!({"call":{"operation":operation,"params":{},"query":{},"body":null}})
+    {
+        return Ok(Map::new());
+    }
     let Value::Object(mut outer) = step else {
         return Err(anyhow!("unexpected step"));
     };
@@ -570,6 +581,7 @@ impl Host<'_> {
             ),
             None => None,
         };
+        let mut account = None;
         let mut credentials: Option<Fields> = match &unsaved {
             Some(f) => Some(f.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
             None => {
@@ -579,6 +591,11 @@ impl Host<'_> {
                 {
                     return Err(Error::Bad("Connect this account first."));
                 }
+                account = saved
+                    .details
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 Self::stored(entry, &saved, Some(&choice.id))
             }
         };
@@ -600,7 +617,7 @@ impl Host<'_> {
             )
             .map_err(|_| Error::Bad("Check the connection fields."))?;
             if let Some(keys) = credentials.as_mut() {
-                super::reader::supplement(keys, &checked);
+                super::reader::supplement(entry, keys, &checked);
             }
         }
         if choice.kind == AuthKind::ApiKey && credentials.is_none() {
@@ -609,16 +626,29 @@ impl Host<'_> {
         if !self.store.allow_read(who).await? {
             return Err(Error::Limited);
         }
-        let result = self
-            .read(
-                entry,
-                planner,
-                operation,
-                Map::new(),
-                None,
-                credentials.as_ref(),
-            )
-            .await?;
+        let connected = if let (None, Some(account)) = (&credentials, account) {
+            tokio::time::timeout(READ_TIMEOUT, self.reads.connected_test(plugin, &account))
+                .await
+                .map_err(|_| Error::Unavailable)?
+                .map_err(|_| Error::Unavailable)?
+        } else {
+            None
+        };
+        let result = match connected {
+            Some(Value::Object(data)) => data,
+            Some(_) => return Err(Error::Unavailable),
+            None => {
+                self.read(
+                    entry,
+                    planner,
+                    operation,
+                    Map::new(),
+                    None,
+                    credentials.as_ref(),
+                )
+                .await?
+            }
+        };
         if result
             .get("items")
             .and_then(Value::as_array)
@@ -813,7 +843,7 @@ impl Host<'_> {
             let mut keys = credentials
                 .clone()
                 .ok_or(Error::Bad("Enter the keys or use the connect action."))?;
-            super::reader::supplement(&mut keys, &validated);
+            super::reader::supplement(entry, &mut keys, &validated);
             if !self.store.allow_read(who).await? {
                 return Err(Error::Limited);
             }
@@ -862,5 +892,22 @@ impl Host<'_> {
             .commit(who, entry, connection, revision, Change::Delete)
             .await?;
         self.describe_one(entry, connection).await
+    }
+}
+
+#[test]
+fn http_setup_probe_cannot_redirect_or_supply_request_data() {
+    let probe = json!({"call":{"operation":"setup_validate","params":{},"query":{},"body":null}});
+    assert!(
+        planned(probe.clone(), "setup_validate", None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(planned(probe.clone(), "setup_other", None).is_err());
+    assert!(planned(probe.clone(), "setup_validate", Some(1)).is_err());
+    for key in ["params", "query", "body", "headers", "url"] {
+        let mut modified = probe.clone();
+        modified["call"][key] = json!({"override":"value"});
+        assert!(planned(modified, "setup_validate", None).is_err());
     }
 }

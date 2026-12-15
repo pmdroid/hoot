@@ -632,6 +632,7 @@ async fn off_scope_requests_and_redirects_are_rejected() {
     let source = bundled_source("http_fixture").unwrap();
     let call = |call: Value| {
         Broker::validate(
+            &Value::Null,
             declaration,
             "items",
             op,
@@ -686,7 +687,16 @@ fn direct(b: &Broker, plugin: &str, operation: &str, params: Value) -> Planned {
         id: "test",
         source: "",
     };
-    Broker::validate(declaration, operation, op, step, json!({}), source).unwrap()
+    Broker::validate(
+        &Value::Null,
+        declaration,
+        operation,
+        op,
+        step,
+        json!({}),
+        source,
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -712,7 +722,7 @@ async fn api_keys_fill_several_headers() {
     let names: Vec<_> = headers.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["X-Api-Key", "X-Application-Key"]);
     assert_eq!(
-        b.read(&planned, &headers).await.unwrap(),
+        b.read(&planned, &headers).await.unwrap().0,
         json!({"series": []})
     );
     assert_eq!(service.log.lock().unwrap().as_slice(), ["GET /v1/metrics"]);
@@ -754,7 +764,7 @@ async fn private_keys_sign_on_the_host_and_exchange_for_installation_tokens() {
         json!({"owner": "acme", "repo": "hoot"}),
     );
     assert_eq!(
-        b.read(&planned, &headers).await.unwrap(),
+        b.read(&planned, &headers).await.unwrap().0,
         json!({"name": "hoot"})
     );
     assert_eq!(
@@ -885,4 +895,95 @@ async fn the_principal_alone_selects_the_credential() {
     // The channel's own principal reads normally.
     b.read_operation(&read(), "items", args).await.unwrap();
     server.abort();
+}
+
+#[tokio::test]
+async fn regional_reads_are_bound_to_one_exact_granted_site() -> Result<()> {
+    let registry = Registry::bundled();
+    let make = |resource: Value| {
+        Broker::new(Registry::bundled(), Arc::new(Memory::default()), client()).scoped(&resource)
+    };
+    for site in [
+        "datadoghq.com",
+        "datadoghq.eu",
+        "us3.datadoghq.com",
+        "us5.datadoghq.com",
+        "ap1.datadoghq.com",
+        "ap2.datadoghq.com",
+    ] {
+        let resource = json!({"site":site});
+        let b = make(resource.clone());
+        for (operation, path) in [
+            ("logs", "/api/v2/logs/events/search"),
+            ("traces", "/api/v2/spans/events/search"),
+        ] {
+            let plan = b
+                .plan(
+                    "datadog",
+                    operation,
+                    json!({"minutes":1440,"query":"timeout","service":"api","environment":"prod"}),
+                )
+                .await?;
+            assert_eq!(plan.url.as_str(), format!("https://api.{site}{path}"));
+            assert_eq!(plan.method, Method::POST);
+            assert_eq!(plan.access, Access::Read);
+            assert_eq!(plan.max_bytes, 256 * 1024);
+            assert_eq!(
+                plan.body.as_ref().unwrap()["filter"],
+                json!({"query":"service:api env:prod \"timeout\"","from":"now-1440m","to":"now"})
+            );
+            assert!(plan.covers(&resource));
+            assert!(registry.citation(&plan.source_link()).is_some());
+        }
+        let plan = b
+            .plan(
+                "datadog",
+                "metrics",
+                json!({"minutes":30,"metric":"system.cpu.user","aggregation":"avg","now":0}),
+            )
+            .await?;
+        let query: BTreeMap<_, _> = plan.url.query_pairs().collect();
+        assert_eq!(query["query"], "avg:system.cpu.user{*}");
+        assert_eq!(
+            query["to"].parse::<i64>()? - query["from"].parse::<i64>()?,
+            1800
+        );
+        assert_ne!(query["to"], "0");
+    }
+    for invalid in [
+        json!({}),
+        json!({"site":"datadoghq.com.evil"}),
+        json!({"site":"datadoghq.com","service":"api"}),
+    ] {
+        assert!(
+            make(invalid)
+                .plan("datadog", "alerts", json!({}))
+                .await
+                .is_err()
+        );
+    }
+    for key in ["missing", "a:b:c", ":app", "api:", "api:app\n"] {
+        let b = make(json!({"site":"datadoghq.eu"}));
+        if let Ok(b) = b.paired("datadog", key) {
+            assert!(
+                credential::headers(&b, registry.get("datadog")?, SHARED, Access::Read)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn approval_rejects_retargeting_a_read_only_post() {
+    let mut manifest =
+        manifest::parse(include_str!(concat!(env!("OUT_DIR"), "/access.json"))).unwrap();
+    let plugin = manifest
+        .plugins
+        .iter_mut()
+        .find(|p| p.plugin == "datadog")
+        .unwrap();
+    plugin.operations.get_mut("logs").unwrap().route = "/api/v2/logs/delete".into();
+    assert!(Registry::new(manifest, approvals()).get("datadog").is_err());
 }

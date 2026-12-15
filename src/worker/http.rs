@@ -25,7 +25,7 @@ impl broker::Guard for Scope {
 
 /// The encrypted field set and the channel approval must refer to the same
 /// connection generation. Token refresh rotates the token, not the field set.
-pub(crate) async fn current(app: &App, grant: &Grant) -> Result<()> {
+pub(crate) async fn current(app: &App, w: &Workspace, grant: &Grant) -> Result<()> {
     let Ok(declaration) = app.tools.registry.get(&grant.plugin) else {
         return Ok(());
     };
@@ -39,7 +39,63 @@ pub(crate) async fn current(app: &App, grant: &Grant) -> Result<()> {
         );
         return Ok(());
     }
+    if declaration.connection.is_some() {
+        ensure!(
+            grant.connection == broker::SHARED && grant.operation == Access::Read,
+            "unsupported connection"
+        );
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM connection_credentials c
+                JOIN channel_grants g ON g.team_id=c.team_id AND g.plugin_id=c.provider
+                    AND g.connection_revision=c.revision
+                WHERE c.team_id=$1 AND c.provider=$2 AND c.revision=$3
+                    AND g.generation=$4 AND g.channel=$5 AND g.scope_revision=$6
+                    AND g.origin='legacy_v1' AND g.approved AND g.operation='read'
+                    AND g.connection_id='shared' AND g.resource=$7)",
+        )
+        .bind(&app.config.team_id)
+        .bind(&grant.plugin)
+        .bind(grant.revision)
+        .bind(app.config.generation)
+        .bind(&w.channel)
+        .bind(w.scope_revision)
+        .bind(&grant.resource)
+        .fetch_one(&app.db)
+        .await?;
+        ensure!(current, "connection changed");
+        return Ok(());
+    }
     if !app.tools.has_generic_tools(&grant.plugin) {
+        return Ok(());
+    }
+    if let Some(scope) = broker::scoped::scope(&grant.plugin) {
+        ensure!(scope.supports(grant), "unsupported grant");
+        return crate::settings::check_revision(app, grant).await;
+    }
+    if broker::approvals()
+        .get(&grant.plugin)
+        .is_some_and(|a| !a.legacy_fields.is_empty())
+    {
+        ensure!(
+            grant.connection == broker::SHARED && grant.operation == crate::Access::Read,
+            "unsupported legacy grant"
+        );
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM connection_credentials c
+             JOIN channel_grants g ON g.team_id=c.team_id AND g.plugin_id=c.provider
+             WHERE c.team_id=$1 AND c.provider=$2 AND c.revision=$3
+               AND g.connection_revision=c.revision AND g.resource=$4
+               AND g.origin='legacy_v1' AND g.generation=$5 AND g.channel=$6 AND g.approved)",
+        )
+        .bind(&app.config.team_id)
+        .bind(&grant.plugin)
+        .bind(grant.revision)
+        .bind(&grant.resource)
+        .bind(app.config.generation)
+        .bind(&w.channel)
+        .fetch_one(&app.db)
+        .await?;
+        ensure!(current, "connection changed");
         return Ok(());
     }
     let oauth = matches!(
@@ -71,6 +127,61 @@ pub(super) async fn run(
     commit: Option<(&Value, uuid::Uuid)>,
 ) -> Result<Summary, Failure> {
     let grant = app.tools.verify_http(call, live, None)?;
+    if app.tools.workflow(call).is_some() {
+        use broker::{graphql, manifest::Access};
+        let scope = Scope {
+            app: app.clone(),
+            job: job.clone(),
+            call: call.clone(),
+        };
+        let key = settings::load_secret(
+            app,
+            &call.plugin,
+            Some(job.scope_revision),
+            grant.operation == crate::Access::Write,
+        )
+        .await
+        .map(zeroize::Zeroizing::new)
+        .map_err(|_| Failure::Revoked)?;
+        let (reader, writer) =
+            crate::providers::connection::credentials(&key).map_err(|_| Failure::Revoked)?;
+        let (key, access) = match commit {
+            Some(_) if call.writes && !app.tools.watch(call) => {
+                (writer.ok_or(Failure::Revoked)?, Access::Write)
+            }
+            Some(_) => return Err(Failure::Revoked),
+            None => (reader, Access::Read),
+        };
+        let target = commit.map(|c| c.0);
+        let request = graphql::invoke(
+            &app.http,
+            &call.plugin,
+            key,
+            &call.operation,
+            json!({"input":call.args,"target":target}),
+            access,
+            Some(&scope),
+            #[cfg(test)]
+            app.setup.endpoint.as_deref(),
+        );
+        #[cfg(test)]
+        let request = async {
+            if app.setup.endpoint.is_none() {
+                let action = crate::tools::Action::Plugin(call.clone());
+                return app.providers.query(key, live, &action, target).await;
+            }
+            request.await
+        };
+        let row = request.await.map_err(|e| {
+            e.downcast_ref::<Failure>()
+                .copied()
+                .unwrap_or(Failure::App("plugin"))
+        })?;
+        let live = super::plugin_scope(app, job, call).await?;
+        app.tools
+            .check_workflow(call, &live, &row.data, commit.is_some())?;
+        return Ok(row);
+    }
     let access = if call.writes {
         broker::manifest::Access::Write
     } else {
@@ -98,17 +209,102 @@ pub(super) async fn run(
             app.http.clone(),
         )
     }
+    .scoped(&grant.resource)
     .guarded(Scope {
         app: app.clone(),
         job: job.clone(),
         call: call.clone(),
     });
     #[cfg(test)]
-    let broker = match app.tools.endpoint.as_ref().or(app.setup.endpoint.as_ref()) {
+    let endpoint = if broker::scoped::scope(&call.plugin).is_some()
+        || app
+            .tools
+            .registry
+            .get(&call.plugin)
+            .is_ok_and(|d| d.connection.is_some())
+    {
+        app.tools.endpoint.as_ref()
+    } else {
+        app.setup.endpoint.as_ref().or(app.broker_endpoint.as_ref())
+    };
+    #[cfg(test)]
+    let broker = match endpoint {
         Some(url) => broker.with_rewrite(url),
         None => broker,
     };
-    let failed = Failure::App("plugin");
+    let failed = if call
+        .capabilities
+        .iter()
+        .any(|c| broker::scoped::scope(&call.plugin).is_some_and(|s| s.fixed == *c))
+    {
+        Failure::Unavailable
+    } else {
+        Failure::App("plugin")
+    };
+    if app
+        .tools
+        .registry
+        .get(&call.plugin)
+        .map_err(|_| failed)?
+        .connection
+        .is_some()
+    {
+        if commit.is_some() || call.writes || principal.connection() != broker::SHARED {
+            return Err(Failure::Revoked);
+        }
+        let key = crate::settings::run_secret(app, principal.plugin(), job.scope_revision)
+            .await
+            .map_err(|_| Failure::Revoked)?;
+        let summary = broker
+            .connected_read(
+                principal.plugin(),
+                &call.operation,
+                call.args.clone(),
+                &grant.resource,
+                &key,
+            )
+            .await
+            .map_err(|e| e.downcast_ref::<Failure>().copied().unwrap_or(failed))?;
+        let live = super::plugin_scope(app, job, call).await?;
+        app.tools.verify_http(call, &live, Some(&summary.data))?;
+        return Ok(summary);
+    }
+    if broker::scoped::scope(&call.plugin).is_some() {
+        if commit.is_some() || call.writes || principal.connection() != broker::SHARED {
+            return Err(Failure::Revoked);
+        }
+        let key = zeroize::Zeroizing::new(
+            crate::settings::run_secret(app, &call.plugin, job.scope_revision)
+                .await
+                .map_err(|_| Failure::Revoked)?,
+        );
+        let summary = broker
+            .scoped_read(
+                &call.plugin,
+                &call.operation,
+                call.args.clone(),
+                Some(grant),
+                &key,
+            )
+            .await
+            .map_err(|e| e.downcast_ref::<Failure>().copied().unwrap_or(failed))?;
+        let live = super::plugin_scope(app, job, call).await?;
+        app.tools.verify_http(call, &live, Some(&summary.data))?;
+        return Ok(summary);
+    }
+    let broker = if broker::approvals()
+        .get(&grant.plugin)
+        .is_some_and(|a| !a.legacy_fields.is_empty())
+    {
+        let key = zeroize::Zeroizing::new(
+            crate::settings::run_secret(app, &grant.plugin, job.scope_revision)
+                .await
+                .map_err(|_| Failure::Revoked)?,
+        );
+        broker.paired(&grant.plugin, &key).map_err(|_| failed)?
+    } else {
+        broker
+    };
     let plan = broker
         .plan(&call.plugin, &call.operation, call.args.clone())
         .await
