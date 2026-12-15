@@ -62,8 +62,12 @@ Start one replica first to seed the bundled defaults and pin existing queued
 work. Other replicas can then start against the same database. All replicas
 must have identical embedded planners while those plugins use legacy host
 outputs. Hoot rejects a mismatched active embedded release at startup unless
-the build explicitly approves its previous digest and the tool permissions
-and setup declaration are unchanged.
+the build explicitly approves it. A build can approve the exact old and new
+digests together, or approve the previous digest when the tool permissions and
+setup declaration are unchanged. Drain workers before upgrading. A reviewed
+replacement starts a new epoch, so queued work cannot use the replacement under
+an old approval. Disabled installations stay disabled and removed plugins stay
+removed.
 
 For the Sentry migration from the initial registry release, drain all workers
 before starting the new binary. The first replica records the new embedded

@@ -49,7 +49,19 @@ pub(crate) struct Declaration {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct Region {
+    pub origin: String,
+    pub link: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Operation {
+    #[serde(default)]
+    pub regions: BTreeMap<String, Region>,
+    #[serde(default)]
+    pub default_read: bool,
+    #[serde(default)]
+    pub clock: bool,
     pub access: Access,
     pub method: String,
     pub origin: String,
@@ -261,6 +273,22 @@ impl Operation {
         );
         placeholders(&self.route)?;
         ensure!(
+            !(self.default_read || self.clock) || self.access == Access::Read,
+            "invalid default read"
+        );
+        if !self.regions.is_empty() {
+            ensure!(
+                self.access == Access::Read && placeholders(&self.route)?.is_empty(),
+                "regional reads require fixed routes"
+            );
+            for (site, region) in &self.regions {
+                ensure!(
+                    !site.is_empty() && origins.contains(&region.origin),
+                    "invalid regional origin"
+                );
+            }
+        }
+        ensure!(
             (1..=MAX_RESPONSE).contains(&self.max_bytes)
                 && (100..=MAX_TIMEOUT_MS).contains(&self.timeout_ms),
             "invalid operation limits"
@@ -306,6 +334,14 @@ impl Declaration {
             ensure!(!self.origins[..i].contains(o), "duplicate origin");
         }
         ensure!(!self.operations.is_empty(), "no operations");
+        ensure!(
+            self.operations
+                .values()
+                .filter(|op| op.default_read)
+                .count()
+                <= 1,
+            "ambiguous default read"
+        );
         for (name, op) in &self.operations {
             ensure!(operation_name(name), "invalid operation name");
             op.check(&self.origins)?;

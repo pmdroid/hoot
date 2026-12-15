@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use tower::ServiceExt;
 
+mod signals;
 struct Pilot {
     app: App,
     slack: Arc<FakeSlack>,
@@ -34,6 +35,7 @@ impl Pilot {
         let renderer = Arc::new(FakeRenderer::default());
         let mut app = fixtures::app_with_providers(pool, providers.clone()).await;
         app.slack = slack.clone();
+        signals::serve(&mut app, providers.clone()).await?;
         app.renderer = renderer.clone();
         let (cookie, csrf) = auth::fixture_session(&app, "U1").await?;
         let mut headers = HeaderMap::new();
@@ -738,7 +740,11 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             }
             let calls = p.providers.external.lock().unwrap();
             assert_eq!(calls.len(), i + 1);
-            assert_eq!(calls[i], target);
+            if i == 0 {
+                assert_eq!(calls[i], target);
+            } else {
+                assert!(calls[i].starts_with("/api/v1/monitor/search?"));
+            }
         }
     }
     assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
@@ -842,10 +848,13 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
                 .contains("Approved evidence")
         );
         assert!(prompts[4]["messages"].to_string().contains(command));
-        assert_eq!(
-            p.providers.external.lock().unwrap().as_slice(),
-            [target, target]
-        );
+        let external = p.providers.external.lock().unwrap();
+        if i == 0 {
+            assert_eq!(external.as_slice(), [target, target]);
+        } else {
+            assert_eq!(external.len(), 2);
+            assert!(external.iter().all(|s| s.contains("status%3Aalert")));
+        }
         assert!(p.providers.reads.lock().unwrap().is_empty());
         let posts = p.slack.sent.lock().unwrap();
         assert!(
@@ -975,8 +984,6 @@ async fn a_failed_logs_read_preserves_the_monitor_finding_and_relevant_gap(
     p.providers.fail_logs.store(true, Ordering::Relaxed);
     let narrative =
         "The monitor fired in the last 30 minutes. I couldn't verify the cause in logs.";
-    *p.providers.next_result.lock().unwrap() =
-        Some(json!({"monitors":[{"name":"Checkout","state":"Alert"}]}));
     p.providers.choices.lock().unwrap().extend([
         batch(&[("datadog_list_monitors", json!({}))]),
         batch(&[(

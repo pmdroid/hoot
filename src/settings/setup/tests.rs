@@ -1155,6 +1155,8 @@ mod pg {
         let setup = Arc::get_mut(&mut app.setup).unwrap();
         assert!(setup.reads.is_none());
         setup.endpoint = Some(endpoint.into());
+        // Saving retests the shared credential through the worker broker.
+        app.broker_endpoint = Some(endpoint.into());
         app
     }
 

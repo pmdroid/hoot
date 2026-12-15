@@ -1,8 +1,3 @@
-// Model-facing Datadog tools. Build-time only: tools-build.ts turns these
-// declarations into the manifest the Rust host registers with Rig. Each tool
-// binds to a planner operation in ./index.ts. The host keeps the regional
-// site, both keys, the service and environment tags, the time window and
-// channel scope, and checks every call again against src/tools.rs.
 import { defineTools, tool, z } from "../../packages/sdk/tools";
 import { definePlugin, defineSkill } from "../../packages/sdk/index";
 import plugin from "./index";
@@ -40,6 +35,62 @@ const telemetry = (query: string) =>
   });
 const read = ["datadog"] as const;
 
+const monitorOutput = z.strictObject({
+  source: z.string(),
+  total: z.number().int().nullable(),
+  monitors: z
+    .array(
+      z.strictObject({
+        id: z.number().int(),
+        name: z.string().max(120),
+        state: z.string().max(512),
+      }),
+    )
+    .max(10),
+});
+const metadata = z.string().max(100).nullable();
+const context = {
+  source: z.string(),
+  type: z.string(),
+  service: metadata,
+  environment: metadata,
+  minutes: z.number().int(),
+  as_of_unix: z.number().int(),
+};
+const eventOutput = z.strictObject({
+  ...context,
+  rows: z
+    .array(
+      z.strictObject({
+        id: metadata,
+        time: metadata,
+        end: metadata,
+        status: metadata,
+        service: metadata,
+        span_id: metadata,
+        parent_id: metadata,
+        type: metadata,
+        trace_id: metadata,
+        http_status: z.number().int().nullable(),
+        error_kind: metadata,
+      }),
+    )
+    .max(10),
+});
+const metricOutput = z.strictObject({
+  ...context,
+  rows: z
+    .array(
+      z.strictObject({
+        samples: z.number().int(),
+        latest_ms_value: z.array(z.number()).length(2).nullable(),
+        min: z.number().nullable(),
+        max: z.number().nullable(),
+      }),
+    )
+    .max(5),
+});
+
 const tools = defineTools({
   plugin,
   legacy: { datadog_monitors: "list_alerting_monitors", datadog_traces: "search_traces" },
@@ -52,6 +103,7 @@ const tools = defineTools({
     tool({
       name: "list_alerting_monitors",
       operation: "alerts",
+      output: monitorOutput,
       access: "read",
       capabilities: read,
       description:
@@ -62,6 +114,7 @@ const tools = defineTools({
     tool({
       name: "list_monitors",
       operation: "monitors",
+      output: monitorOutput,
       access: "read",
       capabilities: read,
       description:
@@ -74,6 +127,7 @@ const tools = defineTools({
     tool({
       name: "search_logs",
       operation: "logs",
+      output: eventOutput,
       access: "read",
       capabilities: read,
       description:
@@ -84,6 +138,7 @@ const tools = defineTools({
     tool({
       name: "query_metrics",
       operation: "metrics",
+      output: metricOutput,
       access: "read",
       capabilities: read,
       description:
@@ -109,6 +164,7 @@ const tools = defineTools({
     tool({
       name: "search_traces",
       operation: "traces",
+      output: eventOutput,
       access: "read",
       capabilities: read,
       description:

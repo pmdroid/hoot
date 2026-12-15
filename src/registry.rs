@@ -111,36 +111,43 @@ impl Version {
 pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
     let team = &app.config.team_id;
     for (id, payload) in DEFAULTS.iter() {
-        let installed: Option<(String, i64, String)> = sqlx::query_as(
-            "SELECT digest,revision,state FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2",
+        let installed: Option<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT digest, revision, state, source FROM plugin_installations
+             JOIN plugin_versions USING(team_id,plugin_id,digest)
+             WHERE team_id=$1 AND plugin_id=$2",
         )
         .bind(team)
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
         let digest = hash(payload);
-        let (revision, state) = if let Some((old, revision, state)) = installed {
-            if old == digest
-                || broker::approvals()
-                    .get(id)
-                    .and_then(|a| a.embedded_predecessor.as_ref())
-                    != Some(&old)
+        let approval = broker::approvals().get(id);
+        let (revision, state, action) = match installed {
+            None => (1, "enabled".to_owned(), "seed"),
+            Some((old, revision, state, source))
+                if source == "embedded"
+                    && state != "removed"
+                    && approval.and_then(|a| a.embedded_upgrades.get(&old)) == Some(&digest) =>
             {
-                continue;
+                (revision + 1, state, "upgrade")
             }
-            let previous: Vec<u8> = sqlx::query_scalar(
-                "SELECT payload FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2 AND digest=$3 AND source='embedded' AND publisher='embedded' AND reviewed",
-            ).bind(team).bind(id).bind(old).fetch_one(&mut **tx).await?;
-            let before: Value = serde_json::from_slice(&previous)?;
-            let after: Value = serde_json::from_slice(payload)?;
-            ensure!(
-                permissions(&before) == permissions(&after)
-                    && before["manifest.json"]["setup"] == after["manifest.json"]["setup"],
-                "incompatible embedded upgrade"
-            );
-            (revision + 1, state)
-        } else {
-            (1, "enabled".to_owned())
+            Some((old, revision, state, _))
+                if old != digest
+                    && approval.and_then(|a| a.embedded_predecessor.as_ref()) == Some(&old) =>
+            {
+                let previous: Vec<u8> = sqlx::query_scalar(
+                    "SELECT payload FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2 AND digest=$3 AND source='embedded' AND publisher='embedded' AND reviewed",
+                ).bind(team).bind(id).bind(old).fetch_one(&mut **tx).await?;
+                let before: Value = serde_json::from_slice(&previous)?;
+                let after: Value = serde_json::from_slice(payload)?;
+                ensure!(
+                    permissions(&before) == permissions(&after)
+                        && before["manifest.json"]["setup"] == after["manifest.json"]["setup"],
+                    "incompatible embedded upgrade"
+                );
+                (revision + 1, state, "update")
+            }
+            _ => continue,
         };
         let v = Version {
             plugin_id: id.clone(),
@@ -161,12 +168,13 @@ pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
                 revision,
                 epoch: revision,
                 state: &state,
-                action: if revision == 1 { "seed" } else { "update" },
+                action,
                 actor: "system",
                 reviewed: true,
             },
         )
         .await?;
+        // Old jobs must never execute under a replacement planner.
         if revision != 1 {
             continue;
         }

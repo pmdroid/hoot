@@ -7,6 +7,7 @@
 //! credentials, retries, the response ceiling and the evidence link. A plugin
 //! cannot add a read, choose a URL, see a credential or supply a link.
 use anyhow::{Context, Result, anyhow, ensure};
+#[cfg(test)]
 use reqwest::{Method, RequestBuilder};
 use serde_json::{Map, Value, json};
 
@@ -31,6 +32,7 @@ pub(crate) struct Spec {
 pub(crate) struct Read {
     plugin: &'static crate::plugins::Bundle,
     input: Value,
+    #[cfg(test)]
     operation: &'static str,
     options: Map<String, Value>,
 }
@@ -54,11 +56,13 @@ impl Read {
         Ok(Self {
             plugin,
             input,
+            #[cfg(test)]
             operation: spec.operation,
             options: contract(plugin, start, planned(step, spec))?,
         })
     }
 
+    #[cfg(test)]
     pub fn operation(&self) -> &'static str {
         self.operation
     }
@@ -68,6 +72,7 @@ impl Read {
         self.options.get("limit").and_then(Value::as_u64)
     }
 
+    #[cfg(test)]
     pub fn text(&self, name: &str) -> Option<&str> {
         self.options.get(name).and_then(Value::as_str)
     }
@@ -163,6 +168,7 @@ fn finished(mut step: Value) -> Result<Value> {
 
 /// Perform a planned read with the shared retry policy. Only GET requests are
 /// retried, and responses above `limit` (at most `MAX_RESPONSE`) are rejected.
+#[cfg(test)]
 pub(crate) async fn fetch(
     provider: &'static str,
     req: RequestBuilder,
@@ -176,25 +182,6 @@ pub(crate) async fn fetch(
         .method()
         .clone();
     ensure!(method == Method::GET, "REST reads must use GET");
-    super::retry::read(provider, req, limit).await
-}
-
-/// Perform a read-only search that the provider API only offers as a POST
-/// with a JSON body, such as Datadog's log and span searches. The provider
-/// module names each such endpoint. Only paths ending in `/search` qualify,
-/// so a plugin cannot turn this into a write. Retries and the response
-/// ceiling match `fetch`.
-pub(crate) async fn search(
-    provider: &'static str,
-    req: RequestBuilder,
-    limit: usize,
-) -> Result<Value> {
-    ensure!(limit <= MAX_RESPONSE, "REST response limit too large");
-    let built = req.try_clone().context("cannot repeat read")?.build()?;
-    ensure!(
-        built.method() == Method::POST && built.url().path().ends_with("/search"),
-        "REST searches must POST to a search endpoint"
-    );
     super::retry::read(provider, req, limit).await
 }
 

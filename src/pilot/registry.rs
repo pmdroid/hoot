@@ -184,7 +184,7 @@ async fn replicas_pin_retries_and_revoke_without_notifications(db: PgPool) -> Re
             .is_err()
     );
     assert_eq!(skills(&b, &retry, "queue").await?, stable);
-    let mut pinned = load(&b, Some(&retry)).await?;
+    let pinned = load(&b, Some(&retry)).await?;
 
     let live = queue::live_workspace(&b, &retry).await?;
     let offer = pinned.tools.offer(&live);
@@ -207,11 +207,8 @@ async fn replicas_pin_retries_and_revoke_without_notifications(db: PgPool) -> Re
         }),
     );
     let server = tokio::spawn(async move { axum::serve(tcp, router).await.unwrap() });
-    // Release the cache's reference before redirecting only this job's HTTP.
-    load(&b, None).await?;
-    let tools = &mut Arc::get_mut(&mut pinned).unwrap().tools;
-    Arc::get_mut(tools).unwrap().endpoint = Some(base.clone());
-    b.tools = tools.clone();
+    b.broker_endpoint = Some(base.clone());
+    b.tools = pinned.tools.clone();
     let setup = second.broker(&b, "queue", None).with_rewrite(&base);
     assert_eq!(
         setup
@@ -773,11 +770,19 @@ async fn embedded_read_upgrade_keeps_grants_and_secrets(db: PgPool) -> Result<()
     let before: Value = sqlx::query_scalar(grants).fetch_one(&db).await?;
     let encrypted: Value = sqlx::query_scalar(keys).fetch_one(&db).await?;
     sqlx::raw_sql(include_str!(
+        "../../migrations/rollback/0031_plugin_updates.sql"
+    ))
+    .execute(&db)
+    .await?;
+    sqlx::raw_sql(include_str!(
         "../../migrations/rollback/0026_plugin_registry.sql"
     ))
     .execute(&db)
     .await?;
     sqlx::raw_sql(include_str!("../../migrations/0026_plugin_registry.sql"))
+        .execute(&db)
+        .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0031_plugin_updates.sql"))
         .execute(&db)
         .await?;
     let payload = include_bytes!("../../tests/fixtures/sentry-8ed7874.json").as_slice();

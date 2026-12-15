@@ -28,11 +28,12 @@ const action = (setup: PluginSetup, id: string) =>
 /** Plan, then project one recorded response, as the settings host does. */
 function read(planner: any, operation: string, args: Entry, response: unknown) {
   const step = planner.run({ operation, args, results: [] });
-  expect(Object.keys(step)).toEqual(["read"]);
-  expect(step.read.operation).toBe(operation);
+  if (step.call) expect(Object.keys(step)).toEqual(["call"]);
+  else expect(Object.keys(step)).toEqual(["read"]);
+  expect((step.call ?? step.read).operation).toBe(operation);
   const done = planner.run({ operation, args, results: [response] });
   expect(done.done.link).toBe("");
-  return { options: step.read.options, data: done.done.data };
+  return { options: step.read?.options, data: done.done.data };
 }
 
 test("every bundled provider declares its Apps entry from the SDK", () => {

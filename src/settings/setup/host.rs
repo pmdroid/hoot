@@ -190,8 +190,14 @@ fn scalar_ok(name: &str, value: &Value, page: Option<u32>) -> bool {
     }
 }
 
-// Exactly {"read": {"operation": <operation>, "options": {..scalars..}}}.
+// Accept scalar read options or an HTTP connection probe with no plugin-supplied parameters.
 fn planned(step: Value, operation: &str, page: Option<u32>) -> Result<Map<String, Value>> {
+    if page.is_none()
+        && operation.starts_with("setup_")
+        && step == json!({"call":{"operation":operation,"params":{},"query":{},"body":null}})
+    {
+        return Ok(Map::new());
+    }
     let Value::Object(mut outer) = step else {
         return Err(anyhow!("unexpected step"));
     };
@@ -600,7 +606,7 @@ impl Host<'_> {
             )
             .map_err(|_| Error::Bad("Check the connection fields."))?;
             if let Some(keys) = credentials.as_mut() {
-                super::reader::supplement(keys, &checked);
+                super::reader::supplement(entry, keys, &checked);
             }
         }
         if choice.kind == AuthKind::ApiKey && credentials.is_none() {
@@ -813,7 +819,7 @@ impl Host<'_> {
             let mut keys = credentials
                 .clone()
                 .ok_or(Error::Bad("Enter the keys or use the connect action."))?;
-            super::reader::supplement(&mut keys, &validated);
+            super::reader::supplement(entry, &mut keys, &validated);
             if !self.store.allow_read(who).await? {
                 return Err(Error::Limited);
             }
@@ -862,5 +868,22 @@ impl Host<'_> {
             .commit(who, entry, connection, revision, Change::Delete)
             .await?;
         self.describe_one(entry, connection).await
+    }
+}
+
+#[test]
+fn http_setup_probe_cannot_redirect_or_supply_request_data() {
+    let probe = json!({"call":{"operation":"setup_validate","params":{},"query":{},"body":null}});
+    assert!(
+        planned(probe.clone(), "setup_validate", None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(planned(probe.clone(), "setup_other", None).is_err());
+    assert!(planned(probe.clone(), "setup_validate", Some(1)).is_err());
+    for key in ["params", "query", "body", "headers", "url"] {
+        let mut modified = probe.clone();
+        modified["call"][key] = json!({"override":"value"});
+        assert!(planned(modified, "setup_validate", None).is_err());
     }
 }

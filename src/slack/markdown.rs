@@ -186,18 +186,6 @@ pub(super) fn citation(line: &str) -> Option<String> {
         ["linear.app", team, "issue", id] if owner(team) && crate::tools::issue_key(id).is_ok() => {
             format!("Linear {id}")
         }
-        [host, ..]
-            if crate::providers::datadog::valid(host.strip_prefix("app.").unwrap_or(host)) =>
-        {
-            match &parts[1..] {
-                ["logs"] => "Datadog logs",
-                ["apm", "traces"] => "Datadog traces",
-                ["monitors", "manage"] => "Datadog monitors",
-                ["metric", "explorer"] => "Datadog metrics",
-                _ => return None,
-            }
-            .into()
-        }
         _ => return None,
     };
     Some(format!("<{line}|{label}>"))

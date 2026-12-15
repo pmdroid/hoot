@@ -175,7 +175,6 @@ async fn failed_logs_are_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<(
     let p = Pilot::new(db).await?;
     p.connected().await?;
     p.providers.fail_logs.store(true, Ordering::Relaxed);
-    *p.providers.next_result.lock().unwrap() = Some(json!({"monitors":[{"name":"Checkout"}]}));
     let cut =
         json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-CUT"}});
     p.providers.choices.lock().unwrap().extend([
@@ -193,7 +192,7 @@ async fn failed_logs_are_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<(
         1,
         "Investigate Checkout",
         "provider_failed",
-        "datadog_list_monitors (1 returned)",
+        "datadog_list_monitors (2 returned)",
     )
     .await?;
     let prompts = p.providers.prompts.lock().unwrap();

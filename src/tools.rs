@@ -51,11 +51,22 @@ pub struct Mode {
     #[schemars(extend("enum" = MODES))]
     pub mode: String,
 }
-const CONNECTIONS: [&str; 5] = ["sentry", "datadog", "linear", "github", "openrouter"];
+fn connections() -> Vec<&'static str> {
+    [
+        "sentry",
+        crate::settings::regional_id(),
+        crate::providers::connection::id(),
+        "github",
+    ]
+    .into_iter()
+    .filter(|id| crate::plugins::BUNDLES.iter().any(|(name, _)| name == id))
+    .chain(["openrouter"])
+    .collect()
+}
 const OPERATIONS: [&str; 3] = ["test", "setup", "disconnect"];
 args!(Manage {
     /// Exact service ID. Use the connection list to check configured services.
-    #[schemars(extend("enum" = CONNECTIONS))]
+    #[schemars(extend("enum" = connections()))]
     provider: String,
     /// test checks live access, setup opens secure setup or rotation, disconnect proposes removal. OpenRouter cannot be disconnected.
     #[schemars(extend("enum" = OPERATIONS))]
@@ -90,14 +101,6 @@ args!(Status {
     status: String
 });
 args!(Issue { identifier: String });
-args!(MonitorSearch {query:Option<String>});
-args!(Telemetry {minutes:u32,query:String,service:Option<String>,environment:Option<String>});
-args!(Metric {
- service:Option<String>,environment:Option<String>,
-    minutes: u32,
-    metric: String,
-    aggregation: String
-});
 /// Version of [`Invocation`]. `packages/sdk/index.ts` exports the same value.
 pub const INVOCATION_VERSION: u32 = 1;
 
@@ -178,19 +181,8 @@ pub enum Action {
     Comment(Comment),
     Status(Status),
     Follow(Issue),
-    Monitors(MonitorSearch),
-    Logs(Telemetry),
-    Metrics(Metric),
-    Traces(Telemetry),
     /// A manifest tool dispatched without a provider binding.
     Plugin(Invocation),
-}
-fn tag(value: &Option<String>) -> bool {
-    value.as_ref().is_none_or(|s| {
-        (1..=60).contains(&s.len())
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    })
 }
 fn words(s: &str) -> bool {
     s.len() <= 100
@@ -209,7 +201,6 @@ impl Action {
             | Self::Checks(_)
             | Self::GhIssues(_)
             | Self::GhIssue(_) => "github",
-            Self::Monitors(_) | Self::Logs(_) | Self::Metrics(_) | Self::Traces(_) => "datadog",
             Self::SlackSearch(_)
             | Self::SlackThread(_)
             | Self::SlackHistory(_)
@@ -280,7 +271,7 @@ impl Action {
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
             Self::Behavior(m) => MODES.contains(&m.mode.as_str()),
             Self::Manage(m) => {
-                CONNECTIONS.contains(&m.provider.as_str())
+                connections().contains(&m.provider.as_str())
                     && OPERATIONS.contains(&m.operation.as_str())
                     && !(m.operation == "disconnect" && m.provider == "openrouter")
             }
@@ -289,23 +280,6 @@ impl Action {
                 text(&a.query, 100) && a.project.as_deref().is_none_or(|p| text(p, 256))
             }
             Self::GetProject(a) => text(&a.project, 256),
-            Self::Monitors(m) => m.query.as_deref().is_none_or(words),
-            Self::Logs(a) | Self::Traces(a) => {
-                (1..=1440).contains(&a.minutes)
-                    && words(&a.query)
-                    && tag(&a.service)
-                    && tag(&a.environment)
-            }
-            Self::Metrics(a) => {
-                (1..=1440).contains(&a.minutes)
-                    && tag(&a.service)
-                    && tag(&a.environment)
-                    && text(&a.metric, 100)
-                    && a.metric
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._".contains(&c))
-                    && matches!(a.aggregation.as_str(), "avg" | "sum" | "max" | "min")
-            }
             Self::Plugin(i) => i.valid(),
             Self::OpenIssues(d) => {
                 d.team.as_ref().is_none_or(|team| key(&format!("{team}-1")))

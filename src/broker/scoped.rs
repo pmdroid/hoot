@@ -155,7 +155,15 @@ impl Broker {
                 .get(&name)
                 .context("undeclared operation")?;
             policy.check(&name, op, &step["call"], grant)?;
-            let plan = Self::validate(declaration, &name, op, step, Value::Null, source.clone())?;
+            let plan = Self::validate(
+                &self.resource,
+                declaration,
+                &name,
+                op,
+                step,
+                Value::Null,
+                source.clone(),
+            )?;
             let (mut value, link) = self.read(&plan, &auth).await?;
             self.check().await?;
             exact(&mut value);

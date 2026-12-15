@@ -1,9 +1,4 @@
-// Datadog investigation reads. Each operation is one host-approved read.
-// The Rust host owns the regional endpoint, both credential headers, the
-// HTTP method, the service and environment tags, the time window and the
-// response ceiling. This planner picks the search term and result limit, then
-// reduces the response to metadata that is safe to share with the channel.
-import { defineRestPlugin } from "../../packages/sdk";
+import { defineHttpPlugin } from "../../packages/sdk";
 
 type Args = Record<string, any>;
 
@@ -62,7 +57,7 @@ function summary(args: Args, type: string, rows: unknown[]) {
 
 function monitors(plan: (args: Args) => string) {
   return {
-    plan: (args: Args) => ({ query: plan(args), limit: ROWS }),
+    plan: (args: Args) => ({ query: { query: plan(args), per_page: ROWS } }),
     project: (data: any) => ({
       source: "datadog",
       total: count(data?.metadata?.total_count),
@@ -76,6 +71,36 @@ function monitors(plan: (args: Args) => string) {
   };
 }
 
+function tags(args: Args) {
+  const values: string[] = [];
+  if (args.service) values.push("service:" + args.service);
+  if (args.environment) values.push("env:" + args.environment);
+  return values;
+}
+
+function scoped(data: any, args: Args, type: string) {
+  const rows = list(data, type === "metrics" ? "series" : "data");
+  for (const row of rows) {
+    if (type === "metrics") {
+      if (
+        !tags(args).every((t) => typeof row?.scope === "string" && row.scope.split(",").includes(t))
+      )
+        throw new Error("Wrong metric scope");
+    } else {
+      const a = row?.attributes;
+      if (args.service && a?.service !== args.service) throw new Error("Wrong service");
+      if (
+        args.environment &&
+        !(type === "traces"
+          ? a?.env === args.environment
+          : Array.isArray(a?.tags) && a.tags.includes("env:" + args.environment))
+      )
+        throw new Error("Wrong environment");
+    }
+  }
+  return rows;
+}
+
 // Log and span events share one projection. Message bodies, tags and custom
 // attributes never leave this function. Only the listed metadata does.
 function events(type: "logs" | "traces") {
@@ -85,13 +110,24 @@ function events(type: "logs" | "traces") {
       let term = "";
       if (query)
         term = type === "traces" && TRACE_ID.test(query) ? "trace_id:" + query : `"${query}"`;
-      return { term, limit: ROWS };
+      if (query && !query.trim()) throw new Error("Empty phrase");
+      return {
+        body: {
+          filter: {
+            query: [...tags(args), term].filter(Boolean).join(" ") || "*",
+            from: `now-${args.minutes}m`,
+            to: "now",
+          },
+          sort: "-timestamp",
+          page: { limit: ROWS },
+        },
+      };
     },
     project: (data: any, args: Args) =>
       summary(
         args,
         type,
-        list(data, "data")
+        scoped(data, args, type)
           .slice(0, ROWS)
           .map((item: any) => {
             const a = item?.attributes ?? {};
@@ -132,7 +168,7 @@ function series(s: any) {
   return { samples, latest_ms_value: latest, min, max };
 }
 
-export default defineRestPlugin("datadog", {
+export default defineHttpPlugin("datadog", {
   // Apps connection test (plugins/datadog/setup.ts): Datadog's key validation
   // endpoint. Anything but `{ status: "ok" }` fails the test.
   setup_validate: {
@@ -145,9 +181,15 @@ export default defineRestPlugin("datadog", {
   alerts: monitors(() => "status:alert"),
   monitors: monitors((args) => (typeof args.query === "string" ? args.query : "")),
   metrics: {
-    plan: (args) => ({ query: `${args.aggregation}:${args.metric}` }),
+    plan: (args) => ({
+      query: {
+        from: args.now - args.minutes * 60,
+        to: args.now,
+        query: `${args.aggregation}:${args.metric}{${tags(args).join(",") || "*"}}`,
+      },
+    }),
     project: (data, args) =>
-      summary(args, "metrics", list(data, "series").slice(0, SERIES).map(series)),
+      summary(args, "metrics", scoped(data, args, "metrics").slice(0, SERIES).map(series)),
   },
   logs: events("logs"),
   traces: events("traces"),

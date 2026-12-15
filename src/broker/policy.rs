@@ -32,6 +32,13 @@ pub(crate) struct Approval {
     pub scoped: Option<super::scoped::Scope>,
     /// HTTPS origins the plugin may call.
     pub origins: Vec<String>,
+    pub link_origins: Vec<String>,
+    /// Independently reviewed old and new SHA-256 digests of embedded releases.
+    pub embedded_upgrades: BTreeMap<String, String>,
+    /// Ordered fields in an encrypted legacy colon-separated connection.
+    pub legacy_fields: Vec<String>,
+    /// Pin reviewed HTTP methods and paths for sensitive read operations.
+    pub routes: BTreeMap<String, String>,
     /// Every operation by name with its reviewed read/write class.
     pub operations: BTreeMap<String, Access>,
     /// The credential kind and its fixed destinations.
@@ -82,6 +89,26 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
         ensure!(approval.origins.contains(origin), "unapproved origin");
     }
     for (name, op) in &declaration.operations {
+        if !approval.routes.is_empty() {
+            ensure!(
+                approval.routes.get(name) == Some(&format!("{} {}", op.method, op.route)),
+                "unapproved operation route"
+            );
+        }
+        for region in op.regions.values().filter(|r| !r.link.is_empty()) {
+            let url = url::Url::parse(&region.link)?;
+            ensure!(
+                url.scheme() == "https"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && approval
+                        .link_origins
+                        .contains(&url.origin().ascii_serialization()),
+                "unapproved link"
+            );
+        }
         ensure!(
             approval.operations.get(name) == Some(&op.access),
             "unapproved operation or access class"

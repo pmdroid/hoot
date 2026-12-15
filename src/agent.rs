@@ -65,7 +65,6 @@ impl Notes {
 }
 type Shared = Arc<Mutex<Notes>>;
 
-mod datadog;
 mod probe;
 use probe::Recent;
 use std::sync::{Arc, OnceLock};

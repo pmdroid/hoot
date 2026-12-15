@@ -8,7 +8,6 @@
 //! a dedicated key spend limit as the hard cap across calls and retries.
 pub mod apps;
 pub(crate) mod connection;
-pub(crate) mod datadog;
 pub(crate) mod github;
 pub(crate) mod openrouter;
 pub(crate) mod rest;
@@ -33,9 +32,6 @@ pub struct Client {
     graphql_endpoint: Option<String>,
     #[cfg(test)]
     pub(crate) github_endpoint: Option<String>,
-    #[cfg(test)]
-    datadog_endpoint: Option<String>,
-
     http: reqwest::Client,
     slots: std::sync::Arc<Semaphore>,
 }
@@ -48,9 +44,6 @@ pub fn new(http: reqwest::Client) -> Client {
         graphql_endpoint: None,
         #[cfg(test)]
         github_endpoint: None,
-        #[cfg(test)]
-        datadog_endpoint: None,
-
         http,
         slots: Semaphore::new(8).into(),
     }
@@ -72,7 +65,6 @@ impl Providers for Client {
             p if p == connection::id() => {
                 connection::query(self, key, &w.linear_scope, action, commit).await
             }
-            "datadog" => datadog::query(self, key, &w.datadog_site, action).await,
             _ => anyhow::bail!("unsupported provider"),
         }
     }
@@ -107,10 +99,6 @@ impl Providers for Client {
         )
         .await
     }
-    async fn verify_datadog(&self, key: &str, site: &str) -> Result<()> {
-        let _slot = self.slots.try_acquire()?;
-        datadog::verify(self, key, site).await
-    }
     async fn read_external(
         &self,
         key: &str,
@@ -121,7 +109,6 @@ impl Providers for Client {
         match target {
             apps::Target::Github(owner) => github::verify(self, key, owner).await,
             apps::Target::Shared(scope) => connection::read(self, key, scope, id).await,
-            apps::Target::Datadog(value) => datadog::read(self, key, value).await,
         }
     }
     async fn chat(&self, key: &str, request: &Value) -> Result<Value> {

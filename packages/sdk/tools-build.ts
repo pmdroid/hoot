@@ -16,15 +16,11 @@ if (!output || (flag !== undefined && flag !== "--fixtures"))
   throw new Error("Usage: bun packages/sdk/tools-build.ts <output.json> [--fixtures]");
 
 const root = resolve(import.meta.dir, "../..");
-const FIXTURES = [
-  "packages/sdk/fixtures/skills/tools.ts",
-  "packages/sdk/fixtures/graphql/tools.ts",
-  "packages/sdk/fixtures/memo/guides.ts",
-  "packages/sdk/fixtures/http/tools.ts",
-];
-
 async function declarations(): Promise<[string, string | undefined][]> {
-  if (flag) return FIXTURES.map((path) => [path, undefined]);
+  if (flag) {
+    const { FIXTURES } = await import("./fixtures/tool-paths");
+    return FIXTURES.map((path) => [path, undefined]);
+  }
   const found: [string, string | undefined][] = [];
   for (const dir of (await readdir(resolve(root, "plugins"), { withFileTypes: true })).sort(
     (a, b) => (a.name < b.name ? -1 : 1),
