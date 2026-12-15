@@ -953,7 +953,10 @@ pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
         let claim = tokio::select! {
             biased;
             _ = drain.changed() => return,
-            result = queue::claim(&app) => result,
+            result = async {
+                queue::edits::sweep(&app).await?;
+                queue::claim(&app).await
+            } => result,
         };
         match claim {
             Ok(Some(job)) => {

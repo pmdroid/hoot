@@ -375,6 +375,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Outcome {
+    Expired,
     Cancelled,
     Changed,
     Failed,

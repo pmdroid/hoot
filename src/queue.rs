@@ -240,6 +240,7 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
             JOIN channel_workspace w USING (team_id, generation, channel, scope_revision)
             WHERE w.active AND r.team_id=$1 AND r.generation=$2
               AND r.stage IN ('read','send','reconcile') AND r.attempts < 5
+              AND r.edit_version IS DISTINCT FROM 1
               AND r.ready_at <= now() AND r.expires_at > now()
               AND (r.lease_until IS NULL OR r.lease_until <= now())
               AND (r.stage <> 'read' OR r.admitted OR NOT EXISTS (
@@ -416,16 +417,19 @@ pub(crate) async fn consume_proposal(
             WHERE r.id=$1 AND r.token=$2 AND r.stage='read' AND w.active
               AND r.team_id=$3 AND r.generation=$4
             FOR UPDATE OF r
+         ), locked AS MATERIALIZED (
+            SELECT id,proposal_until FROM queue_runs
+            WHERE id=$5 AND stage='sent' AND consumed_at IS NULL FOR UPDATE
          ), consumed AS (
          UPDATE queue_runs p SET consumed_at=clock_timestamp()
-         FROM owner o WHERE p.id=$5 AND p.stage='sent' AND p.consumed_at IS NULL
+         FROM owner o, locked l WHERE p.id=l.id AND p.stage='sent' AND p.consumed_at IS NULL
            AND p.reply_ts<>p.root AND p.expires_at>clock_timestamp()
            AND NOT EXISTS (SELECT FROM plugin_pins pin
               JOIN plugin_installations i USING(team_id,plugin_id)
               LEFT JOIN plugin_pins confirm ON confirm.run_id=o.id AND confirm.plugin_id=pin.plugin_id
               WHERE pin.run_id=p.id AND (i.state<>'enabled' OR i.revision<>pin.revision
                 OR confirm.revision IS DISTINCT FROM pin.revision))
-           AND p.proposal IS NOT NULL AND p.proposal_until>clock_timestamp()
+           AND p.proposal IS NOT NULL AND l.proposal_until>clock_timestamp()
            AND o.lease_until>clock_timestamp() AND o.expires_at>clock_timestamp()
            AND (p.actor,p.team_id,p.generation,p.channel,p.root,p.scope_revision)
              = (o.actor,o.team_id,o.generation,o.channel,o.root,o.scope_revision)

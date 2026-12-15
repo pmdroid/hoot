@@ -301,6 +301,7 @@ pub(crate) fn proposal_update(
     let mut title = None;
     let mut headline = match outcome {
         None => "⏳ Applying change…".into(),
+        Some(Expired) => "Approval expired".into(),
         Some(Cancelled) => format!("Cancelled by {actor}"),
         Some(Changed) => "Access or the proposal changed. Request a fresh proposal.".into(),
         Some(Failed) => "Could not apply this change.".into(),
@@ -339,7 +340,7 @@ pub(crate) fn proposal_update(
             result
         }
     };
-    if !matches!(outcome, None | Some(Cancelled)) {
+    if !matches!(outcome, None | Some(Cancelled | Expired)) {
         headline.push_str(&format!("\nApproved by {actor}"));
     }
     let mut blocks =
