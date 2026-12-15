@@ -5,7 +5,7 @@
 //! Connection state, option discovery, connection tests, saving and
 //! disconnecting are the shared settings host's (PAS-3916). Until it lands,
 //! every plugin reports no connection. The request and response contract is
-//! in packages/sdk/SETUP_MANIFEST.md and fixtures/setup/api.json.
+//! in packages/sdk/SETUP_MANIFEST.md and fixtures/setup/apps-api.json.
 use super::*;
 use std::sync::LazyLock;
 

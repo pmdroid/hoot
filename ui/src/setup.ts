@@ -100,7 +100,7 @@ export type SetupManifest = { version: number; plugins: PluginEntry[] };
 
 // ---------------------------------------------------------------------------
 // Host API (contract shared with the Rust settings host, PAS-3916).
-// Fixtures: packages/sdk/fixtures/setup/api.json.
+// Fixtures: packages/sdk/fixtures/setup/apps-api.json.
 
 /** A saved, non-secret value. Numbers stay numbers and multiple selects are arrays. */
 export type SavedValue = string | number | boolean | string[];

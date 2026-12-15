@@ -1,5 +1,5 @@
 // Generated Apps screens against the PAS-3915 setup fixtures and the host API
-// exchanges in packages/sdk/fixtures/setup/api.json. No plugin used here is
+// exchanges in packages/sdk/fixtures/setup/apps-api.json. No plugin used here is
 // registered anywhere in ui/src: every card and control comes from metadata.
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -8,7 +8,7 @@ import type { AppsResponse, Connection, PluginEntry, SetupManifest } from "../sr
 
 const fixtures = resolve(process.cwd(), "../packages/sdk/fixtures/setup");
 const manifest: SetupManifest = JSON.parse(readFileSync(fixtures + "/manifest.json", "utf8"));
-const contract = JSON.parse(readFileSync(fixtures + "/api.json", "utf8")) as {
+const contract = JSON.parse(readFileSync(fixtures + "/apps-api.json", "utf8")) as {
   connections: Record<string, Connection>;
   exchanges: {
     method: string;
