@@ -13,6 +13,8 @@ use std::{
 pub(crate) mod dashboard;
 pub(crate) mod npm;
 mod release;
+pub(crate) mod updates;
+pub use updates::scheduler;
 mod snapshot;
 pub use snapshot::listen;
 pub(crate) use snapshot::{Cache, Portable, load};

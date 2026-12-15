@@ -914,3 +914,84 @@ test("installed app shows worker lag, refused channel access and rollback change
   await button(page, "Approve rollback").click();
   await expect(page.getByText(/Committed revision 3/)).toBeVisible();
 });
+
+test("discover a release source and review cached changes without activating them", async ({
+  page,
+  api,
+}) => {
+  const m = JSON.parse(readFileSync(resolve(process.cwd(), "../src/registry/queue.hoot"), "utf8"))[
+    "manifest.json"
+  ];
+  const candidate = {
+    version: m.version,
+    access: m.access.plugins[0],
+    tools: m.tools.providers[0].tools,
+    skills: m.skills.skills,
+    bodies: m.skills.bodies,
+    sections: m.setup.plugins[0].sections,
+    auth: m.setup.plugins[0].auth,
+  };
+  const prior = {
+    ...candidate,
+    sections: [{ id: "legacy" }],
+    bodies: { "queue/overview": "Older guide" },
+  };
+  const source = "fixture:team/example";
+  const item = {
+    plugin: "queue",
+    source,
+    version: "0.9.0",
+    revision: 1,
+    channels: [],
+    state: "enabled",
+    update: { version: m.version, digest: "abc", notes: "Updated guide" },
+  };
+  await page.route("**/api/apps/installs", (route) =>
+    route.fulfill({
+      json: {
+        pending: [],
+        installed: [item],
+        workers: [],
+        sources: [{ id: "fixture", label: "Fixture releases", placeholder: "owner/repo" }],
+        discovery: [{ ...item, name: "Example queue", tools: 2, runtime: ">=1 <2", digest: "xyz" }],
+      },
+    }),
+  );
+  await page.goto("/");
+  await button(page, "Apps").click();
+  await page.getByText("Discover plugins").click();
+  const search = page.getByLabel("Search plugins");
+  await search.fill("unknown");
+  await expect(page.getByText("No matching plugins")).toBeVisible();
+  await search.fill("team/example");
+  await expect(page.getByText(/2 tools · Runtime/)).toBeVisible();
+  await button(page, "Install or update").click();
+  await page.getByLabel("Package source").selectOption("fixture");
+  await expect(page.getByPlaceholder("owner/repo")).toBeVisible();
+  await expect(page.getByText("Updated guide")).toBeVisible();
+  api.expect({
+    path: "apps/stage",
+    body: { kind: "update", plugin: "queue", revision: 1, digest: "abc" },
+    response: { id: "next" },
+  });
+  api.expect({
+    path: "apps/review",
+    body: { id: "next" },
+    response: {
+      id: "next",
+      plugin: "queue",
+      action: "update",
+      source,
+      digest: "abc",
+      candidate,
+      prior,
+      saved: true,
+    },
+  });
+  await button(page, "Review update").click();
+  await page.getByText("Setup fields and skill changes").click();
+  await expect(page.getByText(/Older guide/)).toBeVisible();
+  await expect(page.getByText(/Saved settings conflict/)).toBeVisible();
+  await page.getByLabel(/I approve these capabilities/).check();
+  await expect(button(page, "Approve update")).toBeDisabled();
+});
