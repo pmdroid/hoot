@@ -17,10 +17,10 @@ Connecting a new source leaves Hoot active. The new connection stays private unt
 Slack authenticates Hoot dashboard admins. One admin authorizes the shared Linear app for the workspace. Hoot requests the [app actor](https://linear.app/developers/oauth-2-0-authentication) so actions appear under the Linear app identity. Teammates do not need individual Linear tokens.
 
 1. In Linear, open **Settings → API** and create an OAuth application for Hoot. Register the exact HTTPS callback on the Hoot origin, for example `https://hoot.example.com/auth/linear/callback`. Limit app access to the intended teams.
-2. Set `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` in the Hoot runtime environment. Restart Hoot after changing these values. Keep the client secret out of Slack and the browser.
+2. In **Apps → Linear → Linear OAuth credentials**, enter the client ID and secret over HTTPS and save. Existing deployments can keep using `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` in the environment.
 3. In **Apps → Linear → Connect**, choose **Linear app · OAuth**. Leave confirmed changes unchecked for read-only access. Checking the option requests `read,write` for the shared app.
 4. Select **Connect with Linear**. Approve in the correct workspace within ten minutes in the same browser. Hoot checks workspace, project list and team list access, stores the access and refresh tokens encrypted in PostgreSQL and saves the connection.
-5. With a tool-capable model, try `@Hoot how is ENG-42 going?` with a real issue key. If access is revoked, use **Manage → Reconnect with Linear**. Hoot rotates the refresh token automatically before access expires. Disconnecting erases the local credentials. Revoke the app in Linear when retiring it.
+5. With a tool-capable model, try `@Hoot how is ENG-42 going?` with a real issue key. If access is revoked, use **Manage → Reconnect with Linear**. Hoot rotates the refresh token automatically before access expires. Disconnecting removes the local grant. Delete saved client credentials separately. Revoke the app in Linear when retiring it.
 
 ## Connect using API keys
 
