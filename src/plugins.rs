@@ -1,6 +1,36 @@
-//! Synchronous steps from trusted, embedded plugin bundles. Each call gets a
-//! fresh heap with no host functions, module loader, timers or credentials.
-//! QuickJS runs in process. These limits do not isolate hostile native code.
+//! One restricted process per registration, schema check or planner step.
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+#[cfg(all(
+    target_os = "linux",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod process;
+#[cfg(all(
+    target_os = "linux",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod sandbox;
+#[cfg(not(all(
+    target_os = "linux",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+mod process {
+    use super::*;
+    pub fn worker(_: u32) -> ! {
+        std::process::exit(1)
+    }
+    pub(super) fn invoke(_: &str, _: Option<&[u8]>, _: &AtomicBool) -> Result<String> {
+        anyhow::bail!("plugin isolation unavailable")
+    }
+}
+pub use process::worker as plugin_worker;
+
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -30,7 +60,24 @@ fn execute(source: &str, input: Vec<u8>) -> rquickjs::Result<Option<String>> {
 }
 
 pub(crate) fn check_registration(source: &str) -> Result<()> {
-    with_planner(source, |_, _| Ok(())).map_err(|_| anyhow::anyhow!("invalid plugin entry point"))
+    ensure!(
+        validate(source, None).as_deref() == Some("true"),
+        "invalid plugin entry point"
+    );
+    Ok(())
+}
+
+fn validate(source: &str, input: Option<&[u8]>) -> Option<String> {
+    let start = Instant::now();
+    loop {
+        if let Ok(_permit) = SLOTS.try_acquire() {
+            return process::invoke(source, input, &AtomicBool::new(false)).ok();
+        }
+        if start.elapsed() >= Duration::from_secs(3) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn with_planner<T>(
@@ -58,12 +105,30 @@ const PATTERNS: &str = r#"globalThis.hootRun = (checks) =>
 /// QuickJS heap. A `None` value only checks that the pattern compiles.
 /// Invalid patterns, exceptions and timeouts all count as a mismatch.
 pub(crate) fn patterns(checks: &[(&str, Option<&str>)]) -> bool {
-    checks.is_empty()
+    // Catalog reconstruction repeats identical compile-only checks across
+    // replicas and jobs. Never cache arguments, matches or execution state.
+    static COMPILED: Mutex<std::collections::BTreeSet<String>> =
+        Mutex::new(std::collections::BTreeSet::new());
+    let compile = match checks {
+        [(pattern, None)] if pattern.len() <= 1024 => Some(*pattern),
+        _ => None,
+    };
+    if compile.is_some_and(|p| COMPILED.lock().unwrap().contains(p)) {
+        return true;
+    }
+    let valid = checks.is_empty()
         || serde_json::to_vec(checks)
             .ok()
             .filter(|input| input.len() <= MAX_INPUT)
-            .and_then(|input| execute(PATTERNS, input).ok().flatten())
-            .is_some_and(|out| out == "true")
+            .and_then(|input| validate(PATTERNS, Some(&input)))
+            .is_some_and(|out| out == "true");
+    if valid && let Some(pattern) = compile {
+        let mut cache = COMPILED.lock().unwrap();
+        if cache.len() < 512 {
+            cache.insert(pattern.to_owned());
+        }
+    }
+    valid
 }
 
 const WHOLE: &str = r#"globalThis.hootRun = ([p, values]) => {
@@ -77,7 +142,7 @@ pub(crate) fn whole_matches(pattern: &str, values: &[&str]) -> Option<Vec<bool>>
     if input.len() > MAX_INPUT {
         return None;
     }
-    let out: Value = serde_json::from_str(&execute(WHOLE, input).ok()??).ok()?;
+    let out: Value = serde_json::from_str(&validate(WHOLE, Some(&input))?).ok()?;
     let matches: Vec<bool> = serde_json::from_value(out.get("matches")?.clone()).ok()?;
     (matches.len() == values.len()).then_some(matches)
 }
@@ -128,27 +193,18 @@ async fn step(source: std::sync::Arc<str>, input: Value) -> Result<Value> {
         input.len() <= MAX_INPUT,
         Fault::new(Class::TooLarge, "plugin input too large")
     );
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let slot = SLOTS.acquire().await?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _guard = Cancel(cancelled.clone());
     tokio::task::spawn_blocking(move || {
-        // Retain the slot even if the caller abandons this blocking task.
         let _slot = slot;
-        let started = Instant::now();
-        let output = match execute(&source, input) {
-            Ok(Some(output)) => output,
-            Ok(None) => anyhow::bail!(Fault::new(Class::PluginOutput, "plugin execution failed")),
-            Err(_) => {
-                let class = if started.elapsed() >= LIMIT {
-                    Class::PluginTimeout
-                } else {
-                    Class::PluginException
-                };
-                anyhow::bail!(Fault::new(class, "plugin execution failed"))
-            }
-        };
-        ensure!(
-            output.len() <= MAX_OUTPUT,
-            Fault::new(Class::PluginOutput, "plugin output too large")
-        );
+        let output = process::invoke(&source, Some(&input), &cancelled)?;
         let result: Value = serde_json::from_str(&output)
             .map_err(|_| Fault::new(Class::PluginOutput, "invalid plugin output"))?;
         ensure!(
@@ -175,8 +231,8 @@ impl Planner {
     }
     pub async fn run(&self, input: Value) -> Result<Value> {
         let result = step(self.source.clone(), input).await;
-        if result.is_err() {
-            tracing::warn!(event="plugin.run",plugin=%self.id,outcome="error","planner failed");
+        if let Err(error) = &result {
+            tracing::warn!(event="plugin.run",plugin=%self.id,outcome="error",reason=crate::diag::classify(error).0.label(),"planner failed");
         }
         result
     }

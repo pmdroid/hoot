@@ -14,6 +14,8 @@ pub(crate) mod diag;
 mod limits;
 mod notes;
 mod plugins;
+#[doc(hidden)]
+pub use plugins::plugin_worker;
 mod recall;
 pub mod registry;
 pub use agent::plugin::archive;

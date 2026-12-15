@@ -865,6 +865,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "jsonwebtoken",
+ "libc",
  "pulldown-cmark",
  "rand 0.8.8",
  "reqwest",

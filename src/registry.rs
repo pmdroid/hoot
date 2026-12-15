@@ -399,6 +399,10 @@ impl Dispatch {
                 crate::policy::allow(&self.app, &w, &request, &self.app.db).await?,
                 "revoked"
             );
+            sqlx::query("SELECT 1 FROM plugin_pins p JOIN plugin_installations i USING(team_id,plugin_id,epoch)
+                WHERE p.team_id=$1 AND p.run_id=$2 AND p.plugin_id=$3 AND p.digest=$4 AND p.revision=$5 AND i.state='enabled'")
+                .bind(&self.app.config.team_id).bind(job.id).bind(&self.id)
+                .bind(&self.plugin.digest).bind(self.plugin.revision).fetch_one(&self.app.db).await?;
             if *access == crate::Access::Read {
                 return Ok(());
             }

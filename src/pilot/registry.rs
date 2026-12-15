@@ -146,7 +146,10 @@ async fn replicas_pin_retries_and_revoke_without_notifications(db: PgPool) -> Re
     sqlx::query("INSERT INTO channel_grants(team_id,generation,channel,scope_revision,plugin_id,connection_id,operation,resource,capabilities,connection_revision,approved)
         SELECT team_id,generation,channel,scope_revision,'queue','shared','read','{}',ARRAY['queue'],1,true FROM channel_settings WHERE channel='C1'").execute(&db).await?;
     assert!(queue::admit(a, &question(1, "U1", "check items")).await?);
-    let job = queue::claim(&b).await?.unwrap();
+    let job = queue::claim(a).await?.unwrap();
+    let first = &start.installed["queue"];
+    let abandoned = first.broker(a, "queue", Some((&job, crate::Access::Read)));
+    abandoned.plan("queue", "items", json!({})).await?;
     let stable = skills(&b, &job, "queue").await?;
     let update = release("update", 1, true).to_string();
     let (x, y) = tokio::join!(apply(a, &update), apply(&b, &update));
@@ -164,6 +167,14 @@ async fn replicas_pin_retries_and_revoke_without_notifications(db: PgPool) -> Re
         .await?;
     let retry = queue::claim(&b).await?.unwrap();
     assert_eq!(retry.id, job.id);
+    assert!(abandoned.plan("queue", "items", json!({})).await.is_err());
+    assert!(
+        second
+            .broker(&b, "queue", Some((&retry, crate::Access::Read)))
+            .plan("queue", "items", json!({}))
+            .await
+            .is_err()
+    );
     assert_eq!(skills(&b, &retry, "queue").await?, stable);
     let mut pinned = load(&b, Some(&retry)).await?;
 
@@ -264,5 +275,31 @@ async fn rollback_to_another_publisher_needs_fresh_review(db: PgPool) -> Result<
         load(&a, None).await?.installed["queue"].digest,
         digest(FIRST)
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn replica_refuses_unsettled_write_after_parent_loss(db: PgPool) -> Result<()> {
+    use crate::{
+        broker::store::{Receipt, Store},
+        settings::grants::PgStore,
+    };
+    let p = Pilot::new(db.clone()).await?;
+    let b = fixtures::app(PgPool::connect_with((*db.connect_options()).clone()).await?).await;
+    let receipt = Receipt {
+        id: "confirmed-once",
+        plugin: "queue",
+        connection: "shared",
+        operation: "create",
+        digest: &digest(FIRST),
+    };
+    PgStore(p.app.clone()).begin_write(&receipt).await?;
+    drop(p);
+    assert!(PgStore(b).begin_write(&receipt).await.is_err());
+    let states: Vec<String> = sqlx::query_scalar("SELECT status FROM plugin_write_receipts")
+        .fetch_all(&db)
+        .await?;
+    assert_eq!(states, ["started"]);
     Ok(())
 }
