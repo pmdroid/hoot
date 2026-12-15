@@ -68,3 +68,9 @@ For planned rotation, create a replacement token. In **Apps → Sentry → Manag
 Ask `@Hoot find checkout errors in the last hour and show the in-app stack for the latest event`. Hoot can use event and issue IDs from the search to fetch issue details and verify the event environment. It shares up to 12 in-app frames with file names, functions and line numbers. Local variables, source context and raw exception messages are excluded.
 
 Event searches cover 1–1,440 minutes and return up to ten error events. Project release queries filter the first 25 releases by creation time over up to 30 days and return up to ten. Release versions apply across environments. Verify Discover and release access separately if the token can read issues but those queries fail.
+
+## Generated Apps screen
+
+The Sentry card and setup screen are declared in [plugins/sentry/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/sentry/setup.ts) and drawn by the shared Apps renderer. The screen asks for a token and **All accessible projects** by default. For one project and environment, Hoot lists organizations, projects and environments from the token, so no ID is typed. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
+
+Until this Hoot build can run the plugin's setup reads, the generated entry is listed as unavailable and Apps keeps the screen described above. The [parity matrix](https://github.com/pmdroid/hoot/blob/main/packages/sdk/SETUP_PARITY.md) lists what remains before the built-in screen is removed.
