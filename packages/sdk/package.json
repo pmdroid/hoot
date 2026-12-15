@@ -27,7 +27,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build",
-    "test": "bun test index.test.ts auth.test.ts"
+    "test": "bun test index.test.ts rest.test.ts auth.test.ts"
   },
   "devDependencies": {
     "typescript": "5.9.3"

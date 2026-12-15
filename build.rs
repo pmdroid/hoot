@@ -1,10 +1,29 @@
-use std::{env, process::Command};
+use std::{env, path::Path, process::Command};
+
+/// Reviewed planners bundled into the binary as `$OUT_DIR/<id>.js`. A provider
+/// PR adds its id here in the same change that adds `plugins/<id>/index.ts`
+/// and the `include_str!` in its Rust host module, so every commit builds.
+const PLUGINS: &[&str] = &["linear"];
+
+/// Test-only bundles: (id, entry). They exercise the SDK inside QuickJS and
+/// are never registered as providers.
+const FIXTURES: &[(&str, &str)] = &[("rest_fixture", "packages/sdk/fixtures/rest/index.ts")];
+
+fn bundle(id: &str, entry: Option<&str>, output: &Path) {
+    let status = Command::new("bun")
+        .arg("packages/sdk/build.ts")
+        .arg(id)
+        .arg(output.join(format!("{id}.js")))
+        .args(entry)
+        .status()
+        .expect("Building plugins requires Bun 1.3");
+    assert!(status.success(), "{id} plugin build failed");
+}
 
 fn main() {
     for path in [
         "packages/sdk",
-        "plugins/linear",
-        "plugins/github/auth.ts",
+        "plugins",
         "migrations",
         "docs",
         "ui/src",
@@ -24,12 +43,12 @@ fn main() {
         .expect("Building plugin authentication metadata requires Bun 1.3");
     assert!(auth.success(), "Plugin metadata build failed");
 
-    let plugin = Command::new("bun")
-        .args(["packages/sdk/build.ts", "linear"])
-        .arg(output.join("linear.js"))
-        .status()
-        .expect("Building the Linear plugin requires Bun 1.3");
-    assert!(plugin.success(), "Linear plugin build failed");
+    for id in PLUGINS {
+        bundle(id, None, &output);
+    }
+    for (id, entry) in FIXTURES {
+        bundle(id, Some(entry), &output);
+    }
 
     // Keep the frontend in Cargo's profile-specific build directory. No
     // source-tree assets are rewritten and no package installs occur here.
