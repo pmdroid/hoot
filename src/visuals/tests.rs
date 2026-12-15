@@ -44,6 +44,7 @@ pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
         stage: crate::Stage::Read,
         answer: None,
         attempts: 1,
+        grants: None,
     }
 }
 

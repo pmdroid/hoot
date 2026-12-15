@@ -47,6 +47,22 @@ pub(crate) fn patterns(checks: &[(&str, Option<&str>)]) -> bool {
             .is_some_and(|out| out == "true")
 }
 
+const WHOLE: &str = r#"globalThis.hootRun = ([p, values]) => {
+    const r = new RegExp(`^(?:${p})$`, "u"); return { matches: values.map((v) => r.test(v)) }; };"#;
+
+/// Which values a setup `pattern` or `value_pattern` matches in full. The SDK
+/// compiles these as `^(?:p)$` with the `u` flag; this uses the same engine.
+/// `None` if the pattern fails to compile or the check times out.
+pub(crate) fn whole_matches(pattern: &str, values: &[&str]) -> Option<Vec<bool>> {
+    let input = serde_json::to_vec(&(pattern, values)).ok()?;
+    if input.len() > MAX_INPUT {
+        return None;
+    }
+    let out: Value = serde_json::from_str(&execute(WHOLE, input).ok()??).ok()?;
+    let matches: Vec<bool> = serde_json::from_value(out.get("matches")?.clone()).ok()?;
+    (matches.len() == values.len()).then_some(matches)
+}
+
 /// Execute one step. Only the host can interpret its result and authorize I/O.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn run(source: &'static str, input: Value) -> Result<Value> {

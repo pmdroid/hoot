@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "plugin": "sample_agent",
+  "exchanges": [
+    {
+      "about": "First page of a dependent, searchable source. The host fills args from the saved or pending organization field, the search text and its own page size.",
+      "field": "repository",
+      "source": "repositories",
+      "args": { "organization": "acme", "query": "api", "limit": 25 },
+      "result": {
+        "items": [
+          { "full_name": "acme/api", "description": "Public API" },
+          { "full_name": "acme/api-docs", "description": "" }
+        ],
+        "cursor": "c2FtcGxlOjI1"
+      },
+      "options": [
+        { "value": "acme/api", "label": "acme/api", "detail": "Public API" },
+        { "value": "acme/api-docs", "label": "acme/api-docs" }
+      ]
+    },
+    {
+      "about": "The next page passes the opaque cursor back unchanged. No cursor in the result means the list is complete.",
+      "field": "repository",
+      "source": "repositories",
+      "args": { "organization": "acme", "query": "api", "limit": 25, "cursor": "c2FtcGxlOjI1" },
+      "result": { "items": [{ "full_name": "acme/api-gateway", "description": "Edge proxy" }] },
+      "options": [{ "value": "acme/api-gateway", "label": "acme/api-gateway", "detail": "Edge proxy" }]
+    },
+    {
+      "about": "An item whose value fails the source valuePattern is dropped, not shown.",
+      "field": "repository",
+      "source": "repositories",
+      "args": { "organization": "acme", "limit": 25 },
+      "result": { "items": [{ "full_name": "not a repository", "description": "" }] },
+      "options": []
+    },
+    {
+      "about": "A source without inputs or search.",
+      "field": "organization",
+      "source": "organizations",
+      "args": { "limit": 50 },
+      "result": { "items": [{ "id": "acme", "name": "Acme Inc" }] },
+      "options": [{ "value": "acme", "label": "Acme Inc" }]
+    }
+  ]
+}

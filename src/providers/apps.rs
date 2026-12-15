@@ -1,6 +1,5 @@
 //! Shared connection metadata and bounded JSON transport.
 use super::{datadog, linear};
-use crate::Operation;
 use anyhow::Result;
 use serde_json::Value;
 #[derive(Clone, Debug)]
@@ -21,13 +20,6 @@ impl Target {
             Self::Linear(_) => "linear",
             Self::Github(_) => "github",
             Self::Datadog(_) => "datadog",
-        }
-    }
-    pub fn operation(&self) -> Operation {
-        match self {
-            Self::Linear(_) => Operation::LinearRead,
-            Self::Github(_) => Operation::GithubRead,
-            Self::Datadog(_) => Operation::DatadogRead,
         }
     }
     pub fn id(&self) -> &str {

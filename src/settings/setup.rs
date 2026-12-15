@@ -1,0 +1,244 @@
+//! Generic Apps settings for plugin setup entries (PAS-3916). The reviewed
+//! `setup.json` decides which fields, sources and tests exist; this module
+//! has no provider-specific code. packages/sdk/SETTINGS_API.md is the contract.
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{ApiError, App, auth};
+
+mod host;
+pub(crate) mod manifest;
+pub(crate) mod store;
+#[cfg(test)]
+mod tests;
+pub(crate) mod values;
+
+use host::{Error, Host};
+pub use host::{Reads, Unavailable};
+
+/// Largest request: a 1 MiB file as base64 plus the form.
+const MAX_BODY: usize = 2 * 1024 * 1024;
+
+/// The setup registry and the reader for option discovery and tests.
+pub struct Setup {
+    pub(crate) registry: manifest::Registry,
+    pub reads: Arc<dyn Reads>,
+}
+
+impl Setup {
+    pub fn bundled() -> anyhow::Result<Self> {
+        Ok(Self {
+            registry: manifest::Registry::bundled()?,
+            reads: Arc::new(Unavailable),
+        })
+    }
+
+    /// The SDK sample entries and planner, for host tests.
+    #[cfg(test)]
+    pub(crate) fn fixtures(reads: Arc<dyn Reads>) -> Self {
+        Self {
+            registry: manifest::Registry::load(
+                include_str!(concat!(env!("OUT_DIR"), "/setup-fixtures.json")),
+                &[(
+                    "sample_agent",
+                    include_str!(concat!(env!("OUT_DIR"), "/sample_agent.js")),
+                )],
+            )
+            .expect("valid setup fixtures"),
+            reads,
+        }
+    }
+}
+
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/api/apps/setup", get(describe))
+        .route("/api/apps/setup/{plugin}", get(describe_plugin))
+        .route("/api/apps/setup/{plugin}/options", post(options))
+        .route("/api/apps/setup/{plugin}/test", post(test))
+        .route("/api/apps/setup/{plugin}/save", post(save))
+        .route("/api/apps/setup/{plugin}/disconnect", post(disconnect))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+}
+
+type Response = Result<Json<Value>, ApiError>;
+type Body<T> = Result<Json<T>, JsonRejection>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    #[serde(default = "shared")]
+    connection: String,
+}
+
+fn shared() -> String {
+    "shared".into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Disconnect {
+    revision: i64,
+}
+
+impl From<Error> for ApiError {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::NotFound => ApiError::new(StatusCode::NOT_FOUND, "Unknown app."),
+            Error::Inactive => ApiError::new(
+                StatusCode::CONFLICT,
+                "This app is not active in this Hoot version.",
+            ),
+            Error::Bad(m) => ApiError::bad(m),
+            Error::Stale => ApiError::new(
+                StatusCode::CONFLICT,
+                "These settings or the app changed. Refresh and try again.",
+            ),
+            Error::Forbidden => ApiError::forbidden(),
+            Error::Limited => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many requests. Wait a minute and try again.",
+            ),
+            Error::Unavailable => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "The service could not be reached or returned an unexpected result.",
+            ),
+            Error::Failed => ApiError::internal(),
+        }
+    }
+}
+
+// Never echo a rejected body: it may contain a secret.
+fn parse<T>(body: Body<T>) -> Result<T, ApiError> {
+    body.map(|Json(v)| v)
+        .map_err(|_| ApiError::bad("Invalid settings request."))
+}
+
+fn scope(query: Result<Query<Scope>, impl Sized>) -> Result<String, ApiError> {
+    query
+        .ok()
+        .map(|Query(s)| s.connection)
+        .filter(|c| host::connection_ok(c))
+        .ok_or_else(|| ApiError::bad("Invalid connection."))
+}
+
+fn host<'a>(app: &'a App, store: &'a store::Pg) -> Host<'a> {
+    Host {
+        registry: &app.setup.registry,
+        store,
+        reads: &*app.setup.reads,
+    }
+}
+
+fn who(session: &auth::Session) -> store::Who<'_> {
+    store::Who {
+        session_id: &session.id,
+        actor: &session.actor,
+        session: Some(session),
+    }
+}
+
+type ScopeQuery = Result<Query<Scope>, axum::extract::rejection::QueryRejection>;
+
+async fn describe(State(app): State<App>, headers: HeaderMap, query: ScopeQuery) -> Response {
+    auth::require(&app, &headers, false).await?;
+    let connection = scope(query)?;
+    let store = store::Pg(app.clone());
+    Ok(Json(host(&app, &store).describe(&connection).await?))
+}
+
+async fn describe_plugin(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    query: ScopeQuery,
+) -> Response {
+    auth::require(&app, &headers, false).await?;
+    let connection = scope(query)?;
+    let store = store::Pg(app.clone());
+    Ok(Json(
+        host(&app, &store)
+            .describe_plugin(&plugin, &connection)
+            .await?,
+    ))
+}
+
+async fn options(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    query: ScopeQuery,
+    body: Body<host::OptionsRequest>,
+) -> Response {
+    let session = auth::require(&app, &headers, true).await?;
+    let connection = scope(query)?;
+    let req = parse(body)?;
+    let store = store::Pg(app.clone());
+    Ok(Json(
+        host(&app, &store)
+            .options(&who(&session), &plugin, &connection, req)
+            .await?,
+    ))
+}
+
+async fn test(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    query: ScopeQuery,
+    body: Body<host::TestRequest>,
+) -> Response {
+    let session = auth::require(&app, &headers, true).await?;
+    let connection = scope(query)?;
+    let req = parse(body)?;
+    let store = store::Pg(app.clone());
+    Ok(Json(
+        host(&app, &store)
+            .test(&who(&session), &plugin, &connection, req)
+            .await?,
+    ))
+}
+
+async fn save(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    query: ScopeQuery,
+    body: Body<host::SaveRequest>,
+) -> Response {
+    let session = auth::require(&app, &headers, true).await?;
+    let connection = scope(query)?;
+    let req = parse(body)?;
+    let store = store::Pg(app.clone());
+    Ok(Json(
+        host(&app, &store)
+            .save(&who(&session), &plugin, &connection, req)
+            .await?,
+    ))
+}
+
+async fn disconnect(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    query: ScopeQuery,
+    body: Body<Disconnect>,
+) -> Response {
+    let session = auth::require(&app, &headers, true).await?;
+    let connection = scope(query)?;
+    let req = parse(body)?;
+    let store = store::Pg(app.clone());
+    Ok(Json(
+        host(&app, &store)
+            .disconnect(&who(&session), &plugin, &connection, req.revision)
+            .await?,
+    ))
+}

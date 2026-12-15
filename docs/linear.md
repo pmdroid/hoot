@@ -35,6 +35,8 @@ To remove this connection, choose **Manage → Disconnect** and confirm. Hoot de
 
 ## Search, change and follow issues
 
+The Linear tool names, descriptions, argument schemas and model guidance are declared in [plugins/linear/tools.ts](https://github.com/pmdroid/hoot/blob/main/plugins/linear/tools.ts) and built into the binary. Each tool runs an existing operation of the bundled Linear plugin. The Rust host still checks every call's arguments, the channel's current connection and writer access, and turns drafts and follows into proposals that the requester must confirm in the thread. Names and argument formats are unchanged from earlier releases, so stored proposals and approvals keep working.
+
 Choose a model with tool calling in Apps → OpenRouter. Ask `@Hoot which Linear teams and projects can you see?` Hoot can look up each independently. Rig can follow page cursors within its six-call budget. The tools are `linear_list_projects`, `linear_list_teams` and `linear_get_project`.
 
 Ask `@Hoot what’s still open for PAS?` or use a team name. Hoot can discover the team key and call `linear_list_open_issues` in the same turn. Each page contains up to ten issues in triage, backlog, unstarted or started states. Issues without a project are included. Try following up with `Can you create a test issue for that team?` A description is optional.
@@ -58,3 +60,9 @@ Migration 0010 preserves encrypted credentials, removes the previous single-proj
 Ask which teams and projects Hoot can see, then ask what is open for a specific team. An empty project list only describes the projects visible to this connection. Teams can own issues independently.
 
 For a systemd service named hoot, use `journalctl -u hoot -f` and look for `provider request`. Linear and Datadog record the provider, operation, elapsed milliseconds and success. Linear list requests include an empty flag. For example, `operation="projects" ok=true empty=true` means Linear returned an empty page. A GraphQL error, including a partial result with errors, produces `ok=false`. A missing log line means no completed request was recorded. The logs omit tokens, filters, response bodies and issue text.
+
+## Generated Apps screen
+
+The Linear card and setup screen are declared in [plugins/linear/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/linear/setup.ts) and drawn by the shared Apps renderer. The screen asks for the OAuth app (with an **Allow confirmed issue changes** switch) or a read API key with an optional write key. **List teams** tests the connection. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
+
+Until this Hoot build can run the plugin's setup reads, the generated entry is listed as unavailable and Apps keeps the screen described above. The [parity matrix](https://github.com/pmdroid/hoot/blob/main/packages/sdk/SETUP_PARITY.md) lists what remains before the built-in screen is removed.

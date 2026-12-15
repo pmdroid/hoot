@@ -2,7 +2,7 @@
 //! Network lookups and answering happen separately after durable admission.
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{
@@ -195,6 +195,16 @@ async fn button(app: &App, p: &Value) -> Result<()> {
          AND r.consumed_at IS NULL AND r.proposal_until>now()")
         .bind(id).bind(&cfg.team_id).bind(cfg.generation).bind(channel).bind(message).bind(actor)
         .fetch_optional(&app.db).await?;
+    if root.is_none() {
+        tracing::info!(
+            event = "slack.button",
+            outcome = "ignored",
+            reason = "no_pending_proposal",
+            run_id = %id,
+            channel,
+            "button click does not match a pending proposal"
+        );
+    }
     if let Some(root) = root {
         // Both buttons share an inbox key. The first accepted click wins even
         // before the worker has consumed the proposal.
@@ -253,6 +263,24 @@ pub(crate) async fn commit(app: &App, envelope: &Value) -> Result<Message> {
             }
             Some(Incoming::Human(event)) => {
                 queue::admit(app, &event).await?;
+            }
+            None if tracing::enabled!(tracing::Level::DEBUG) => {
+                let kind = envelope["payload"]["event"]["type"].as_str().unwrap_or("");
+                // Only Slack's fixed event type names, never message fields.
+                let kind = if kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    && kind.len() <= 40
+                {
+                    kind
+                } else {
+                    "other"
+                };
+                tracing::debug!(
+                    event = "slack.admission",
+                    outcome = "ignored",
+                    reason = "not_a_question",
+                    code = kind,
+                    "Slack event skipped"
+                );
             }
             Some(Incoming::Echo {
                 channel,
@@ -352,8 +380,13 @@ pub(super) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 async fn connect(app: &App) -> Result<()> {
-    app.slack.verify().await?;
-    let stream = open(&app.http, &app.config.app_token).await?;
+    app.slack
+        .verify()
+        .await
+        .context("Slack bot verification failed. Check SLACK_BOT_TOKEN and the app installation")?;
+    let stream = open(&app.http, &app.config.app_token)
+        .await
+        .context("Socket Mode connection failed. Check SLACK_APP_TOKEN and connections:write")?;
     session(app, stream).await
 }
 
@@ -362,6 +395,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     hello(&mut stream, &app.config.app_id).await?;
+    tracing::info!(
+        event = "slack.socket",
+        outcome = "connected",
+        "Slack Socket Mode connected"
+    );
     let mut pinged = false;
     loop {
         let wait = if pinged { 10 } else { 45 };
@@ -384,6 +422,19 @@ where
                 let msg: Value =
                     serde_json::from_str(&raw).map_err(|_| anyhow!("Invalid Slack JSON"))?;
                 if msg["type"] == "disconnect" {
+                    // Slack refreshes connections routinely. The reason is a fixed enum.
+                    let reason = match msg["reason"].as_str() {
+                        Some("warning") => "slack_warning",
+                        Some("refresh_requested") => "refresh_requested",
+                        Some("link_disabled") => "link_disabled",
+                        _ => "disconnect",
+                    };
+                    tracing::info!(
+                        event = "slack.socket",
+                        outcome = "disconnected",
+                        reason,
+                        "Slack asked Hoot to reconnect"
+                    );
                     return Ok(());
                 }
                 // On timeout or storage error, drop the connection
@@ -399,7 +450,15 @@ where
                 // tungstenite queues a Pong automatically.
                 timeout(Duration::from_secs(3), stream.flush()).await??;
             }
-            Message::Close(_) => return Ok(()),
+            Message::Close(_) => {
+                tracing::info!(
+                    event = "slack.socket",
+                    outcome = "disconnected",
+                    reason = "closed",
+                    "Slack closed the socket"
+                );
+                return Ok(());
+            }
             _ => {}
         }
     }
@@ -409,12 +468,39 @@ where
 /// planned refreshes as well as failures. Never log errors that may contain it.
 pub async fn run(app: App) -> Result<()> {
     let mut delay = 1;
+    let mut failures = 0u32;
     loop {
-        if connect(&app).await.is_err() {
-            tracing::warn!("Slack connection unavailable, reconnecting");
+        let started = std::time::Instant::now();
+        if let Err(e) = connect(&app).await {
+            failures += 1;
+            if let Some(suppressed) = crate::telemetry::NOISE.allow("slack.socket") {
+                let c = crate::telemetry::cause(&e);
+                tracing::warn!(
+                    event = "slack.socket",
+                    outcome = "failed",
+                    reason = c.reason,
+                    cause = c.detail,
+                    code = c.code.as_deref(),
+                    attempt = failures,
+                    delay_ms = delay * 1000,
+                    elapsed_ms = crate::telemetry::ms(started.elapsed()),
+                    suppressed,
+                    "Slack connection unavailable, reconnecting"
+                );
+            }
             sleep(Duration::from_secs(delay)).await;
             delay = (delay * 2).min(30);
         } else {
+            if failures > 0 {
+                tracing::info!(
+                    event = "slack.socket",
+                    outcome = "recovered",
+                    attempt = failures,
+                    "Slack connection recovered"
+                );
+            }
+            failures = 0;
+            crate::telemetry::NOISE.reset("slack.socket");
             delay = 1;
             sleep(Duration::from_millis(250)).await;
         }
@@ -456,8 +542,19 @@ pub(crate) async fn send_invitation(app: &App) -> Result<()> {
 
 pub async fn invitations(app: App) {
     loop {
-        if send_invitation(&app).await.is_err() {
-            tracing::warn!("Slack channel setup notice skipped or failed");
+        if let Err(e) = send_invitation(&app).await
+            && let Some(suppressed) = crate::telemetry::NOISE.allow("slack.invitation")
+        {
+            let c = crate::telemetry::cause(&e);
+            tracing::warn!(
+                event = "slack.invitation",
+                outcome = "failed",
+                reason = c.reason,
+                cause = c.detail,
+                code = c.code.as_deref(),
+                suppressed,
+                "Slack channel setup notice skipped or failed"
+            );
         }
         sleep(Duration::from_secs(1)).await;
     }

@@ -1,29 +1,14 @@
-use super::apps::Read;
+//! The standalone Linear issue lookup. `plugins/linear/tools.ts` declares the
+//! model-facing `linear_issue` tool and binds it to the planner's `issue`
+//! operation. The host keeps these argument types and its own key check for
+//! the binding, the explicit `@Hoot linear ENG-42` command and validation.
 use super::*;
+
+/// The advertised name. Only a declaration bound to `linear/issue` may use it.
+pub(super) const NAME: &str = "linear_issue";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct IssueArgs {
     pub(super) identifier: String,
-}
-pub(super) struct Linear(pub(super) Read);
-impl Tool for Linear {
-    const NAME: &'static str = "linear_issue";
-    type Args = IssueArgs;
-    type Error = Failure;
-    type Output = ToolOutput;
-    fn description(&self) -> String {
-        "Look up a Linear issue title and current status by issue key, such as ENG-42, in the connected workspace.".into()
-    }
-    fn parameters(&self) -> Value {
-        json!({"type":"object","properties":{"identifier":{"type":"string","pattern":"^[A-Z0-9]{1,32}-[1-9][0-9]*$"}},"required":["identifier"],"additionalProperties":false})
-    }
-    fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations {
-            read_only_hint: Some(true),
-            ..Default::default()
-        }
-    }
-    async fn call(&self, _: &mut ToolContext, args: IssueArgs) -> Result<ToolOutput, Failure> {
-        self.0.execute(Some(&args.identifier)).await
-    }
 }

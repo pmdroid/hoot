@@ -38,3 +38,9 @@ The tool names, descriptions, argument schemas and the short Datadog notes added
 Migration 0009 keeps the site and encrypted keys for existing connections. It removes saved monitor and tag restrictions and pauses affected workspaces. Review service account access before reactivating. Service and environment filters now apply per query.
 
 To rotate either key, select **Manage → Replace**, enter both current keys and repeat verification. To remove the connection, select **Disconnect** and confirm. Revoke unused keys at Datadog.
+
+## Generated Apps screen
+
+The Datadog card and setup screen are declared in [plugins/datadog/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/setup.ts) and drawn by the shared Apps renderer. The screen asks for the Datadog site, the API key and the application key. No monitor ID is asked for. **Test connection** validates the key pair. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
+
+Until this Hoot build can run the plugin's setup reads, the generated entry is listed as unavailable and Apps keeps the screen described above. The [parity matrix](https://github.com/pmdroid/hoot/blob/main/packages/sdk/SETUP_PARITY.md) lists what remains before the built-in screen is removed.

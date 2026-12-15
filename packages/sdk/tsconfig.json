@@ -8,5 +8,5 @@
     "types": [],
     "noEmitOnError": true
   },
-  "files": ["index.ts", "auth.ts", "tools.ts"]
+  "files": ["index.ts", "auth.ts", "tools.ts", "setup.ts", "identity.ts", "sha256.ts"]
 }

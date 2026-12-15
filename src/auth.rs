@@ -713,7 +713,7 @@ pub async fn fixture_session(app: &App, actor: &str) -> anyhow::Result<(String, 
 }
 
 #[cfg(test)]
-async fn test_headers(app: &App, actor: &str) -> HeaderMap {
+pub(crate) async fn test_headers(app: &App, actor: &str) -> HeaderMap {
     let (cookie, csrf) = fixture_session(app, actor).await.unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, cookie.parse().unwrap());

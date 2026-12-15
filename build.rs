@@ -7,7 +7,12 @@ const PLUGINS: &[&str] = &["linear", "datadog", "sentry", "github"];
 
 /// Test-only bundles: (id, entry). They exercise the SDK inside QuickJS and
 /// are never registered as providers.
-const FIXTURES: &[(&str, &str)] = &[("rest_fixture", "packages/sdk/fixtures/rest/index.ts")];
+const FIXTURES: &[(&str, &str)] = &[
+    ("rest_fixture", "packages/sdk/fixtures/rest/index.ts"),
+    // The Apps setup sample planner. Settings host tests replay its option
+    // sources and connection test through QuickJS.
+    ("sample_agent", "packages/sdk/fixtures/setup/index.ts"),
+];
 
 fn bundle(id: &str, entry: Option<&str>, output: &Path) {
     let status = Command::new("bun")
@@ -62,9 +67,34 @@ fn main() {
         );
     }
 
+    // Apps metadata from every `plugins/<id>/setup.ts`. Building it here makes
+    // an invalid declaration fail the build. The host loads `setup.json` in
+    // PAS-3916; the dashboard renders it in PAS-3917.
+    // `setup-fixtures.json` holds the SDK sample entries for host tests.
+    for (file, args) in [
+        ("setup.json", None),
+        ("setup-fixtures.json", Some("--fixtures")),
+    ] {
+        let setup = Command::new("bun")
+            .arg("packages/sdk/setup-build.ts")
+            .arg(output.join(file))
+            .args(args)
+            .status()
+            .expect("Building the Apps setup manifest requires Bun 1.3");
+        assert!(setup.success(), "Apps setup manifest build failed");
+    }
+
     for id in PLUGINS {
         bundle(id, None, &output);
     }
+    // Planner registry for the settings host: plugin id → reviewed bundle.
+    // A setup entry without a planner here is inactive.
+    let planners: String = PLUGINS
+        .iter()
+        .map(|id| format!("({id:?}, include_str!(concat!(env!(\"OUT_DIR\"), \"/{id}.js\"))),\n"))
+        .collect();
+    std::fs::write(output.join("planners.rs"), format!("&[\n{planners}]\n"))
+        .expect("write planner registry");
     for (id, entry) in FIXTURES {
         bundle(id, Some(entry), &output);
     }

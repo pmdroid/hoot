@@ -84,6 +84,28 @@ const detail = {
 };
 
 export default defineRestPlugin("github", {
+  // Apps setup (plugins/github/setup.ts): one page of repositories the saved
+  // installation or user grant reaches, in the option contract `{ items, cursor? }`.
+  setup_repositories: {
+    plan: (args) => ({
+      limit: Number.isSafeInteger(args.limit) ? Math.min(args.limit, 100) : 100,
+      ...(typeof args.cursor === "string" && /^[1-9][0-9]{0,3}$/.test(args.cursor)
+        ? { page: Number(args.cursor) }
+        : {}),
+    }),
+    project: (data, args) => {
+      const limit = Number.isSafeInteger(args.limit) ? Math.min(args.limit, 100) : 100;
+      const items = rows(data?.repositories, "repositories")
+        .map((row) => ({
+          full_name: text(row?.full_name, 140),
+          description: text(row?.description, 300),
+        }))
+        .filter((row) => row.full_name !== null)
+        .slice(0, limit);
+      const page = typeof args.cursor === "string" ? Number(args.cursor) : 1;
+      return items.length === limit && page < 100 ? { items, cursor: String(page + 1) } : { items };
+    },
+  },
   repositories: {
     plan: () => ({ limit: REPOSITORIES }),
     project: (data, args) => {

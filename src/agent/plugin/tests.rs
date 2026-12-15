@@ -1,6 +1,6 @@
 use super::fake::Host;
 use super::*;
-use crate::{App, Job, Stage, fixtures};
+use crate::{App, Job, Stage, fixtures, fixtures::granted};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -67,7 +67,7 @@ fn catalog(m: &Value) -> Arc<Catalog> {
 }
 
 fn workspace() -> Workspace {
-    Workspace {
+    granted(Workspace {
         team_id: "T1".into(),
         generation: 1,
         active: true,
@@ -88,7 +88,8 @@ fn workspace() -> Workspace {
         github_owner: String::new(),
         datadog_site: "datadoghq.eu".into(),
         pending_sources: vec![],
-    }
+        grants: Default::default(),
+    })
 }
 
 fn names(offer: &Offer) -> BTreeSet<&str> {
@@ -115,7 +116,7 @@ fn the_bundled_manifest_is_one_immutable_revision() {
     assert_eq!(a.revision(), b.revision());
     assert_eq!(a.revision().len(), 64);
     // Providers without plugins/<id>/tools.ts keep their legacy registration.
-    for p in PROVIDERS {
+    for p in ["datadog", "github", "linear", "sentry"] {
         assert_eq!(a.migrated(p), BUNDLED.contains(&format!("\"id\": \"{p}\"")));
     }
 }
@@ -221,19 +222,19 @@ fn disabled_providers_and_write_guidance_are_left_out() {
     none.linear_scope.clear();
     none.linear_writes = false;
     none.datadog_site.clear();
-    let offer = catalog.offer(&none);
+    let offer = catalog.offer(&granted(none));
     assert!(offer.names().is_empty() && offer.guidance().is_empty());
 
     // An unapproved pending source is not offered.
     let mut pending = workspace();
     pending.pending_sources = vec!["datadog".into()];
-    let offer = catalog.offer(&pending.for_channel());
+    let offer = catalog.offer(&granted(pending));
     assert!(names(&offer).iter().all(|n| n.starts_with("linear_")));
     assert!(!offer.guidance().contains("Datadog"));
 
     let mut read_only = workspace();
     read_only.linear_writes = false;
-    let offer = catalog.offer(&read_only);
+    let offer = catalog.offer(&granted(read_only));
     assert!(names(&offer).contains("linear_find_issues"));
     assert!(!names(&offer).contains("linear_draft_comment"));
     assert!(offer.guidance().contains("Linear: Search before answering"));
@@ -252,7 +253,7 @@ fn disabled_providers_and_write_guidance_are_left_out() {
 fn conflicting_or_unsupported_declarations_reject_the_manifest() {
     catalog(&manifest());
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit); 18] = [
+    let cases: [(&str, Edit); 19] = [
         ("unsupported version", |m| m["version"] = json!(2)),
         ("unknown manifest field", |m| m["code"] = json!("x")),
         ("unknown provider", |m| {
@@ -275,8 +276,11 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
         ("unknown operation", |m| {
             tool(m, "datadog_traces")["operation"] = json!("delete")
         }),
-        ("unknown capability", |m| {
-            tool(m, "datadog_traces")["capabilities"] = json!(["fixture"])
+        ("malformed capability", |m| {
+            tool(m, "datadog_traces")["capabilities"] = json!(["Fixture!"])
+        }),
+        ("capability that bypasses grants", |m| {
+            tool(m, "datadog_traces")["capabilities"] = json!(["always"])
         }),
         ("host-owned standalone name", |m| {
             let t = tool(m, "linear_find_issues");
@@ -318,12 +322,37 @@ fn conflicting_or_unsupported_declarations_reject_the_manifest() {
     }
 }
 
+#[test]
+fn a_capability_no_grant_names_keeps_the_tool_hidden() {
+    // Capabilities are not a host list. A tool needing one that no approved
+    // grant of its own plugin names is simply never offered.
+    let mut m = manifest();
+    tool(&mut m, "datadog_traces")["capabilities"] = json!(["datadog", "fixture"]);
+    let offer = catalog(&m).offer(&workspace());
+    assert!(!names(&offer).contains("datadog_traces"));
+    assert!(names(&offer).contains("datadog_search_logs"));
+
+    // Another plugin's grant never satisfies it either.
+    let mut w = workspace();
+    w.grants.0[0].capabilities.push("fixture".into());
+    assert_ne!(w.grants.0[0].plugin, "datadog");
+    assert!(!names(&catalog(&m).offer(&w)).contains("datadog_traces"));
+    let datadog = w
+        .grants
+        .0
+        .iter_mut()
+        .find(|g| g.plugin == "datadog")
+        .unwrap();
+    datadog.capabilities.push("fixture".into());
+    assert!(names(&catalog(&m).offer(&w)).contains("datadog_traces"));
+}
+
 #[tokio::test]
 async fn revoked_access_between_offer_and_call_is_terminal() {
     let offer = Arc::new(catalog(&manifest()).offer(&workspace()));
     let mut revoked = workspace();
     revoked.linear_writes = false;
-    let host = Host::new(revoked);
+    let host = Host::new(granted(revoked));
     let tools = offer.tools(&host);
     let draft = json!({"identifier":"ENG-7","body":"x"});
     assert!(call(&tools, "linear_draft_comment", draft).await.is_err());
@@ -338,7 +367,7 @@ async fn revoked_access_between_offer_and_call_is_terminal() {
 
     let mut disconnected = workspace();
     disconnected.datadog_site.clear();
-    let host = Host::new(disconnected);
+    let host = Host::new(granted(disconnected));
     let args = json!({"query":"x","minutes":5});
     assert!(
         call(&offer.tools(&host), "datadog_traces", args)
@@ -375,7 +404,7 @@ async fn two_instances_offer_the_same_tools_and_honor_revocation_between_them() 
     // instance B reclaims the job: the call is rejected against current scope.
     let mut revoked = workspace();
     revoked.linear_writes = false;
-    let reclaimed = Host::new(revoked.clone());
+    let reclaimed = Host::new(granted(revoked.clone()));
     let draft = json!({"identifier":"ENG-7","body":"x"});
     assert!(
         call(&offer_a.tools(&reclaimed), "linear_draft_comment", draft)
@@ -383,7 +412,7 @@ async fn two_instances_offer_the_same_tools_and_honor_revocation_between_them() 
             .is_err()
     );
     assert!(reclaimed.calls.lock().unwrap().is_empty());
-    let rebuilt = b.offer(&revoked);
+    let rebuilt = b.offer(&granted(revoked));
     assert!(!names(&rebuilt).contains("linear_draft_comment"));
     assert!(!rebuilt.guidance().contains("Draft a comment"));
 }
@@ -422,6 +451,7 @@ fn scope(tools: Arc<Catalog>) -> Arc<(App, Job)> {
         stage: Stage::Read,
         answer: None,
         attempts: 0,
+        grants: Some(workspace().grants),
     };
     Arc::new((app, job))
 }
@@ -449,19 +479,36 @@ async fn exchange(
     model_tools: bool,
     replies: Vec<Value>,
 ) -> (Vec<Value>, Result<Answer, Failure>) {
+    exchange_in(
+        workspace(),
+        "Investigate timeouts",
+        tools,
+        model_tools,
+        replies,
+    )
+    .await
+}
+
+async fn exchange_in(
+    live: Workspace,
+    question: &str,
+    tools: Arc<Catalog>,
+    model_tools: bool,
+    replies: Vec<Value>,
+) -> (Vec<Value>, Result<Answer, Failure>) {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     let input = Input {
         model: "google/flash",
         tools: model_tools,
-        question: "Investigate timeouts",
+        question,
         history: &[],
         explicit: None,
     };
     let result = crate::agent::execute(
         input,
         Some(scope(tools)),
-        Some(workspace()),
+        Some(live),
         move |request| {
             let mut seen = seen.lock().unwrap();
             let data = replies[seen.len()].clone();
@@ -486,7 +533,9 @@ fn offered(request: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Datadog has migrated metadata. Linear, GitHub and Sentry stay legacy.
+/// Datadog has migrated metadata. Sentry stays legacy. GitHub is not
+/// connected. Linear has no legacy Rig definitions, so a manifest without it
+/// offers no Linear tools.
 fn mixed() -> Arc<Catalog> {
     let mut m = manifest();
     m["providers"]
@@ -507,9 +556,6 @@ async fn mixed_legacy_and_sdk_runs_offer_each_name_once() {
         "datadog_recent_errors",
         "datadog_monitors",
         "datadog_list_monitors",
-        "linear_search_issues",
-        "linear_comment",
-        "linear_issue",
         "slack_read_channel",
         "artifact_html",
         "config_connections",
@@ -530,9 +576,9 @@ async fn mixed_legacy_and_sdk_runs_offer_each_name_once() {
             .contains("datadog_list_monitors")
     );
     assert!(
-        !unique
-            .iter()
-            .any(|n| n.starts_with("github_") || n.starts_with("sentry_"))
+        !unique.iter().any(|n| n.starts_with("github_")
+            || n.starts_with("sentry_")
+            || n.starts_with("linear_"))
     );
     // Guidance follows the core instructions in the system message, once.
     let system = &requests[0]["messages"][0];
@@ -593,7 +639,7 @@ fn datadog_only() -> Workspace {
     let mut w = workspace();
     w.linear_scope.clear();
     w.linear_writes = false;
-    w
+    granted(w)
 }
 
 const DATADOG: [&str; 5] = [
@@ -777,18 +823,18 @@ async fn disconnected_or_unapproved_datadog_is_neither_offered_nor_run() {
     let catalog = bundled();
     let mut disconnected = datadog_only();
     disconnected.datadog_site.clear();
-    let offer = catalog.offer(&disconnected);
+    let offer = catalog.offer(&granted(disconnected.clone()));
     assert!(offer.names().is_empty() && offer.guidance().is_empty());
 
     // Saved but not approved for this channel.
     let mut pending = datadog_only();
     pending.pending_sources = vec!["datadog".into()];
-    let offer = catalog.offer(&pending.clone().for_channel());
+    let offer = catalog.offer(&granted(pending.clone()));
     assert!(offer.names().is_empty() && !offer.guidance().contains("Datadog"));
 
     // Offered, then disconnected or unshared before the call: terminal, no read.
     let offer = Arc::new(catalog.offer(&datadog_only()));
-    for live in [disconnected, pending.for_channel()] {
+    for live in [granted(disconnected), granted(pending)] {
         for name in ["datadog_monitors", "datadog_list_monitors"] {
             let host = Host::new(live.clone());
             assert!(call(&offer.tools(&host), name, json!({})).await.is_err());
@@ -834,3 +880,7 @@ async fn natural_language_datadog_requests_reach_the_bound_tools() {
         assert_eq!(result.err(), Some(Failure::Revoked));
     }
 }
+
+mod linear;
+
+mod github;

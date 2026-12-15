@@ -338,7 +338,12 @@ pub(crate) async fn stored(app: &App, job: &Job) -> Result<Option<Stored>> {
 /// Post one threaded message with the image and both buttons. The private
 /// upload happens before the uncertainty marker and its file ID is kept, so
 /// a retry reuses the same bytes and an ambiguous post is only reconciled.
-pub(crate) async fn deliver(app: &App, job: &Job, v: Stored) -> Result<()> {
+pub(crate) async fn deliver(
+    app: &App,
+    job: &Job,
+    v: Stored,
+    started: std::time::Instant,
+) -> Result<()> {
     if worker::authorized(app, job, &[Operation::Deliver, Operation::Upload])
         .await
         .is_err()
@@ -394,7 +399,7 @@ pub(crate) async fn deliver(app: &App, job: &Job, v: Stored) -> Result<()> {
                 return Ok(());
             }
             let delivery = app.slack.post(job, text).await;
-            return worker::settle(app, job, delivery).await;
+            return worker::settle(app, job, delivery, started).await;
         }
     };
     if !queue::mark_sending(app, job).await? {
@@ -410,7 +415,7 @@ pub(crate) async fn deliver(app: &App, job: &Job, v: Stored) -> Result<()> {
     };
     let delivery = app.slack.post_visual(job, &post).await;
     tracing::info!(event = "visual.post", outcome = if matches!(delivery, Delivery::Sent(_)) { "sent" } else { "pending" }, run_id = %job.id, version = v.version, "visual post");
-    worker::settle(app, job, delivery).await
+    worker::settle(app, job, delivery, started).await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
