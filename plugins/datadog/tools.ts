@@ -1,3 +1,4 @@
+import { coverageSchema, absoluteFields, historicalTool, exampleRange } from "../window-schema";
 import { defineTools, tool, z } from "../../packages/sdk/tools";
 import { definePlugin, defineSkill } from "../../packages/sdk/index";
 import plugin from "./index";
@@ -91,6 +92,76 @@ const metricOutput = z.strictObject({
     .max(5),
 });
 
+const coverage = coverageSchema.extend({
+  retention: z.enum(["unknown", "limited"]),
+  sampling: z.enum(["possible", "unknown"]),
+});
+const telemetryTools = [
+  tool({
+    name: "search_logs",
+    operation: "logs",
+    output: eventOutput,
+    access: "read",
+    capabilities: read,
+    description:
+      "Find up to ten recent log events by phrase. Returns metadata only: time, status, service, trace ID, HTTP status and error kind. Message bodies are never returned. Use an empty query for all logs in the window. For APM spans or a trace ID lookup use datadog_search_traces.",
+    input: telemetry("Phrase to match in log events. Empty string for all"),
+    example: { query: "timeout", minutes: 30, service: "api" },
+  }),
+  tool({
+    name: "query_metrics",
+    operation: "metrics",
+    output: metricOutput,
+    access: "read",
+    capabilities: read,
+    description:
+      "Summarize one metric over a window: sample count, latest point, minimum and maximum for up to five series. Give a metric name and an aggregation, never raw query syntax such as avg:cpu{*}.",
+    input: z.strictObject({
+      metric: z
+        .string()
+        .regex(/^[A-Za-z0-9._]{1,100}$/)
+        .describe(
+          "Metric name such as system.cpu.user or trace.http.request.duration. Use 1–100 ASCII letters, digits, dots or underscores.",
+        ),
+      aggregation: z
+        .enum(["avg", "sum", "min", "max"])
+        .describe(
+          "How Datadog combines all matching series into one: avg for typical value, sum for totals such as request counts, min or max for extremes.",
+        ),
+      minutes,
+      service: tag("service", "checkout"),
+      environment: tag("environment", "prod"),
+    }),
+    example: { metric: "system.cpu.user", aggregation: "avg", minutes: 60 },
+  }),
+  tool({
+    name: "search_traces",
+    operation: "traces",
+    output: eventOutput,
+    access: "read",
+    capabilities: read,
+    description:
+      "Find up to ten indexed APM spans by phrase, or look up one trace by its hexadecimal APM trace ID of 16 or more characters. Returns span and trace IDs, timing, status, HTTP status and error kind. Use an empty query for recent spans. For log metadata use datadog_search_logs.",
+    input: telemetry(
+      "Phrase to match in spans, or a 16+ character hexadecimal trace ID. Empty string for all",
+    ),
+    example: { query: "checkout", minutes: 30 },
+  }),
+];
+const historical = telemetryTools.map((live) =>
+  historicalTool(
+    live,
+    "Historical " +
+      live.operation +
+      " only. Use explicit start and end within 24 hours and the original service and environment. " +
+      live.description.replace("recent ", ""),
+    live.operation === "metrics"
+      ? metricOutput
+          .omit({ minutes: true })
+          .extend({ coverage, metric: z.string().max(100), aggregation: z.string().max(3) })
+      : eventOutput.omit({ minutes: true }).extend({ coverage }),
+  ),
+);
 const tools = defineTools({
   plugin,
   legacy: { datadog_monitors: "list_alerting_monitors", datadog_traces: "search_traces" },
@@ -98,7 +169,7 @@ const tools = defineTools({
   description:
     "Alerting monitors, monitor search, log metadata, metric summaries and APM spans from the connected Datadog site.",
   instructions:
-    "For firing monitors use datadog_list_alerting_monitors. Use minutes ending now, 1 to 1440, with service and environment as separate tags. A 16+ hex trace ID belongs in datadog_search_traces. Metric aggregation combines every matching series.",
+    "For past alerts use datadog_search_events and the _range tools with start and end from the original event, never current status. For firing monitors use datadog_list_alerting_monitors. Use minutes ending now, 1 to 1440, with service and environment as separate tags. A 16+ hex trace ID belongs in datadog_search_traces. Metric aggregation combines every matching series.",
   tools: [
     tool({
       name: "list_alerting_monitors",
@@ -107,7 +178,7 @@ const tools = defineTools({
       access: "read",
       capabilities: read,
       description:
-        "Check which monitors are alerting now across the connected site. Takes no arguments and needs no monitor ID. Use first for incidents or 'is anything firing'. To browse monitors or find one by name use datadog_list_monitors.",
+        "Check which monitors are alerting now across the connected site. Takes no arguments and needs no monitor ID. Use first for live incidents or 'is anything firing'. To browse monitors or find one by name use datadog_list_monitors.",
       input: z.strictObject({}),
       example: {},
     }),
@@ -124,55 +195,42 @@ const tools = defineTools({
       }),
       example: { query: "checkout" },
     }),
+    ...telemetryTools,
+    ...historical,
     tool({
-      name: "search_logs",
-      operation: "logs",
-      output: eventOutput,
+      name: "search_events",
+      operation: "history",
       access: "read",
       capabilities: read,
       description:
-        "Find up to ten recent log events by phrase. Returns metadata only: time, status, service, trace ID, HTTP status and error kind. Message bodies are never returned. Use an empty query for all logs in the window. For APM spans or a trace ID lookup use datadog_search_traces.",
-      input: telemetry("Phrase to match in log events. Empty string for all"),
-      example: { query: "timeout", minutes: 30, service: "api" },
-    }),
-    tool({
-      name: "query_metrics",
-      operation: "metrics",
-      output: metricOutput,
-      access: "read",
-      capabilities: read,
-      description:
-        "Summarize one metric over a window: sample count, latest point, minimum and maximum for up to five series. Give a metric name and an aggregation, never raw query syntax such as avg:cpu{*}.",
+        "Search up to ten historical Datadog events, optionally for a monitor ID. Returns event IDs, monitor IDs, times, status and coverage. Requires event read access.",
       input: z.strictObject({
-        metric: z
+        ...absoluteFields(),
+        monitor_id: z
           .string()
-          .regex(/^[A-Za-z0-9._]{1,100}$/)
-          .describe(
-            "Metric name such as system.cpu.user or trace.http.request.duration. Use 1–100 ASCII letters, digits, dots or underscores.",
-          ),
-        aggregation: z
-          .enum(["avg", "sum", "min", "max"])
-          .describe(
-            "How Datadog combines all matching series into one: avg for typical value, sum for totals such as request counts, min or max for extremes.",
-          ),
-        minutes,
+          .regex(/^[1-9][0-9]{0,19}$/)
+          .optional()
+          .describe("Optional decimal monitor ID from the original alert."),
         service: tag("service", "checkout"),
         environment: tag("environment", "prod"),
       }),
-      example: { metric: "system.cpu.user", aggregation: "avg", minutes: 60 },
-    }),
-    tool({
-      name: "search_traces",
-      operation: "traces",
-      output: eventOutput,
-      access: "read",
-      capabilities: read,
-      description:
-        "Find up to ten indexed APM spans by phrase, or look up one trace by its hexadecimal APM trace ID of 16 or more characters. Returns span and trace IDs, timing, status, HTTP status and error kind. Use an empty query for recent spans. For log metadata use datadog_search_logs.",
-      input: telemetry(
-        "Phrase to match in spans, or a 16+ character hexadecimal trace ID. Empty string for all",
-      ),
-      example: { query: "checkout", minutes: 30 },
+      output: z.strictObject({
+        source: z.string(),
+        service: metadata,
+        environment: metadata,
+        coverage,
+        rows: z
+          .array(
+            z.strictObject({
+              id: z.string().max(256),
+              monitor_id: metadata,
+              time: z.string().max(32),
+              status: metadata,
+            }),
+          )
+          .max(10),
+      }),
+      example: { ...exampleRange, monitor_id: "81" },
     }),
   ],
 });
@@ -193,20 +251,36 @@ export default definePlugin({
         "datadog_query_metrics",
         "datadog_search_logs",
         "datadog_search_traces",
+        "datadog_search_events",
+        "datadog_query_metrics_range",
+        "datadog_search_logs_range",
+        "datadog_search_traces_range",
       ],
     }),
     defineSkill({
       name: "investigate_alert",
-      description: "Check which monitors are firing now and inspect log evidence around an alert.",
+      description:
+        "Investigate historical monitor events, logs and metric baselines or check live alerts.",
       instructions: "./skills/investigate-alert.md",
-      tools: ["datadog_list_alerting_monitors", "datadog_search_logs"],
+      tools: [
+        "datadog_list_alerting_monitors",
+        "datadog_search_logs",
+        "datadog_search_events",
+        "datadog_search_logs_range",
+        "datadog_query_metrics_range",
+      ],
     }),
     defineSkill({
       name: "analyze_latency",
       description:
         "Compare request duration with a baseline and isolate slow spans for a service or trace.",
       instructions: "./skills/analyze-latency.md",
-      tools: ["datadog_query_metrics", "datadog_search_traces"],
+      tools: [
+        "datadog_query_metrics",
+        "datadog_search_traces",
+        "datadog_query_metrics_range",
+        "datadog_search_traces_range",
+      ],
     }),
   ],
 });

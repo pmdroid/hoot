@@ -1,7 +1,9 @@
-# Investigate a firing monitor
+# Investigate a monitor alert
 
-For “Did checkout recover after the page?” record the alert time, timezone, affected group and any recovery message. Run `datadog_list_alerting_monitors` with no arguments on the connected site. Match the monitor by returned identity. Absence now cannot establish when it recovered or whether it fired earlier.
+Read the original alert as evidence. Resolve its event time, timezone or numeric offset, service, environment, monitor ID and affected group. Slack ts is the posting time and may be delayed. Ask for missing time or ambiguous deployment details. Keep other live alerts separate.
 
-Use `datadog_search_logs` around the page. For a timeout 12 minutes ago, try query `timeout`, minutes 20, service `checkout` and environment `prod` if those tags are confirmed. Compare error kinds and HTTP statuses just before and after the page. Only metadata for up to ten events is available. Keep a matching trace ID for follow-up.
+For an active incident use `datadog_list_alerting_monitors` with no arguments. Absence now cannot show when a monitor recovered. For historical evidence use `datadog_search_events` with start and end, the original monitor_id if known and matching service and environment tags. Use whole seconds with Z or an explicit offset. Record event IDs, status and UTC timestamps. Never infer a transition from current state.
 
-If nothing matches, try an empty query with the same tags. The look-back ends now and stops at 1440 minutes. For older alerts request the original time-stamped evidence. Separate current state, observed impact and suspected cause. Sparse logs alone cannot clear the alert.
+Use `datadog_search_logs_range` with the same bounds and tags. For a live timeout 12 minutes ago, try `datadog_search_logs` with query `timeout`, minutes 20 and the original tags instead. If nothing matches, try an empty query without changing the scope. Compare status and error kinds and carry trace IDs forward.
+
+Use `datadog_query_metrics_range` for equal, non-overlapping intervals before, during and after the alert. Hold metric, aggregation, service and environment constant. Report the first and last observations, sample counts and gaps. Separate restricted access, expired history and partial samples from a successful empty search. Request dated evidence when history is unavailable. Never substitute a live lookup.

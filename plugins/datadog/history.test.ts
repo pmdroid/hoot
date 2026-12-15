@@ -1,3 +1,6 @@
+import plugin from "./index";
+import tools from "./tools";
+
 import { expect, test } from "bun:test";
 import { resolveWindow } from "../window";
 import { boundedTelemetry, eventSearch, historicalEvents } from "./history";
@@ -83,6 +86,47 @@ test("indexed logs and spans exclude an unrelated current alert", () => {
     }));
     const result = boundedTelemetry(operation, range, { data });
     expect(result.data.data).toEqual([data[0]]);
+    expect(result.coverage.sampling).toBe("possible");
     expect(result.coverage.status).toBe("partial");
+  }
+});
+
+test("the broker clock is in seconds, historical logs and traces use absolute UTC", () => {
+  const args = {
+    query: "",
+    start: "2026-03-10T05:00:00-05:00",
+    end: "2026-03-10T10:15:00Z",
+    now: now / 1000,
+  };
+  for (const operation of ["logs", "traces"]) {
+    const input = { operation, args, results: [] };
+    expect(plugin.run(input)).toMatchObject({
+      call: { body: { filter: { from: "2026-03-10T10:00:00Z", to: "2026-03-10T10:14:59.999Z" } } },
+    });
+    expect(() => plugin.run({ ...input, args: { ...args, minutes: 1 } })).toThrow();
+  }
+  expect(
+    plugin.run({
+      operation: "metrics",
+      args: { ...args, metric: "cpu", aggregation: "avg" },
+      results: [],
+    }),
+  ).toMatchObject({ call: { query: { from: range.start / 1000, to: range.end / 1000 } } });
+});
+
+test("each history tool returns its strict evidence shape even for an empty result", () => {
+  for (const t of tools.tools.filter(
+    (t) => t.name.endsWith("_range") || t.operation === "history",
+  )) {
+    const response = t.operation === "metrics" ? { series: [] } : { data: [] };
+    const result = plugin.run({
+      operation: t.operation,
+      args: { ...t.example, now: now / 1000 },
+      results: [response],
+    });
+    if (!("done" in result)) throw new Error("expected evidence");
+    expect(t.output!.parse(result.done.data)).toMatchObject({
+      coverage: { mode: "absolute", status: "empty_result" },
+    });
   }
 });

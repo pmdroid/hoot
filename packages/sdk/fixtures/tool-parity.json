@@ -40,7 +40,11 @@
       "datadog_list_alerting_monitors": "alerts",
       "datadog_query_metrics": "metrics",
       "datadog_search_logs": "logs",
-      "datadog_search_traces": "traces"
+      "datadog_search_traces": "traces",
+      "datadog_search_logs_range": "logs",
+      "datadog_query_metrics_range": "metrics",
+      "datadog_search_traces_range": "traces",
+      "datadog_search_events": "history"
     },
     "github": {
       "github_list_checks": "checks",
@@ -73,7 +77,9 @@
       "sentry_list_project_issues": "issues",
       "sentry_list_releases": "releases",
       "sentry_search_events": "events",
-      "sentry_get_stack_trace": "stack"
+      "sentry_get_stack_trace": "stack",
+      "sentry_search_events_range": "events",
+      "sentry_list_releases_range": "releases"
     }
   }
 }

@@ -24,7 +24,13 @@ function monitorId(raw: unknown) {
   return /^[1-9][0-9]{0,19}$/.test(id) ? id : null;
 }
 
-export function evidence(window: Window, times: number[], response: any, partial = false) {
+function evidence(
+  window: Window,
+  times: number[],
+  response: any,
+  partial: boolean,
+  indexed = false,
+) {
   const warnings = response.meta?.warnings;
   const limited =
     Array.isArray(warnings) &&
@@ -36,6 +42,7 @@ export function evidence(window: Window, times: number[], response: any, partial
       partial || !!response.meta?.page?.after || !!response.links?.next || !!warnings?.length,
     ),
     retention: limited ? "limited" : "unknown",
+    sampling: indexed ? "possible" : "unknown",
   };
 }
 
@@ -125,5 +132,8 @@ export function boundedTelemetry(operation: string, window: Window, response: an
     const a = row?.attributes;
     return include(Date.parse(operation === "logs" ? a?.timestamp : a?.start_timestamp));
   });
-  return { data: { ...response, data }, coverage: evidence(window, times, response, partial) };
+  return {
+    data: { ...response, data },
+    coverage: evidence(window, times, response, partial, true),
+  };
 }

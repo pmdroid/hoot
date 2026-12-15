@@ -49,6 +49,10 @@ export default defineAccess({
       regions: regions("metric/explorer"),
       query: ["query", "from", "to"],
     }),
+    history: http.post("read", api, "/api/v2/events/search", {
+      clock: true,
+      regions: regions("event/explorer"),
+    }),
     logs: http.post("read", api, "/api/v2/logs/events/search", {
       clock: true,
       regions: regions("logs"),

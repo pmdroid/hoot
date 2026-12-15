@@ -7,18 +7,23 @@ const manifest = () => JSON.parse(toolManifest([datadog])).providers[0];
 const byName = () => new Map<string, any>(manifest().tools.map((t: any) => [t.name, t]));
 const schema = (name: string) => z.fromJSONSchema(byName().get(name).parameters);
 
-test("the five public Datadog tools and the Apps test bind to the reviewed planner operations", () => {
+test("the public Datadog tools and the Apps test bind to the reviewed planner operations", () => {
   expect(manifest().tools.map((t: any) => [t.name, t.operation, t.access, t.capabilities])).toEqual(
     [
       ["datadog_list_alerting_monitors", "alerts", "read", ["datadog"]],
       ["datadog_list_monitors", "monitors", "read", ["datadog"]],
       ["datadog_query_metrics", "metrics", "read", ["datadog"]],
+      ["datadog_query_metrics_range", "metrics", "read", ["datadog"]],
+      ["datadog_search_events", "history", "read", ["datadog"]],
       ["datadog_search_logs", "logs", "read", ["datadog"]],
+      ["datadog_search_logs_range", "logs", "read", ["datadog"]],
       ["datadog_search_traces", "traces", "read", ["datadog"]],
+      ["datadog_search_traces_range", "traces", "read", ["datadog"]],
     ],
   );
   expect([...plugin.operations!].sort()).toEqual([
     "alerts",
+    "history",
     "logs",
     "metrics",
     "monitors",
@@ -71,7 +76,11 @@ test("no Datadog tool needs a configured monitor ID", () => {
   for (const t of manifest().tools) {
     const fields = Object.keys(t.parameters.properties);
     expect(
-      fields.some((f) => /monitor|_id$|^id$/.test(f)),
+      fields.some(
+        (f) =>
+          /monitor|_id$|^id$/.test(f) &&
+          !(f === "monitor_id" && t.name === "datadog_search_events"),
+      ),
       t.name,
     ).toBe(false);
     expect(t.parameters.required ?? [], t.name).not.toContain("monitor_id");

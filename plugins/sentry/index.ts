@@ -1,3 +1,4 @@
+import { coverage, iso, resolveWindow } from "../window";
 import { definePlugin, defineRestPlugin, type Invocation, type Step } from "../../packages/sdk";
 const text = (value: unknown) => (typeof value === "string" ? value : null);
 const ID = /^[1-9][0-9]{0,19}$/;
@@ -131,7 +132,7 @@ function page(input: any, project: (rows: unknown) => { items: unknown[] }) {
     complete: result.items.length === input.rows.length,
   };
 }
-const pagination = (args: Record<string, any>) =>
+const pagination = (args: Record<string, any>): Record<string, string> =>
   typeof args.cursor === "string" ? { cursor: args.cursor } : {};
 
 function slugs(rows: unknown, what: string, args: Record<string, any>) {
@@ -412,6 +413,10 @@ function scoped({ resource, operation, args, results, now, links = [] }: Invocat
         environment !== "None" &&
         (!args.environment || args.environment === environment),
     );
+  const history =
+    operation === "events" || operation === "releases"
+      ? resolveWindow(args, now!, operation === "events" ? 1440 : 43200)
+      : undefined;
   let projectId = resource.project_id;
   if (all || operation === "verify") {
     const target = read("resolve", params);
@@ -426,9 +431,8 @@ function scoped({ resource, operation, args, results, now, links = [] }: Invocat
   const scopedSuffix = suffix + "&environment=" + environment;
   const issueLink = (id: string) => base + "issues/" + id + scopedSuffix;
   const minutes = operation === "verify" ? 1 : args.minutes;
-  const end = Math.floor(now! / 1000) * 1000;
-  const start = end - minutes * 60000;
-  const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+  const end = history?.end ?? Math.floor(now! / 1000) * 1000;
+  const start = history?.start ?? end - minutes * 60000;
   const window = () => ({ project: projectId, environment, start: iso(start), end: iso(end) });
   function identity(row: any) {
     check(
@@ -509,14 +513,70 @@ function scoped({ resource, operation, args, results, now, links = [] }: Invocat
           );
           return { ...row, "issue.id": decimal(row["issue.id"]) };
         });
-      return done(reduce({ data }), base + "issues" + scopedSuffix);
+      const matches = data.filter((row) => {
+        const ms = Date.parse(time(row.timestamp) ?? "");
+        return ms >= start && ms < end;
+      });
+      const partial =
+        matches.length !== data.length ||
+        data.length === 10 ||
+        !!nextCursor(links[index - 1] ?? "");
+      return done(
+        {
+          ...(reduce({ data: matches }) as object),
+          project: name,
+          environment,
+          source:
+            history!.mode === "absolute" ? "sentry_search_events_range" : "sentry_search_events",
+          coverage: coverage(
+            history!,
+            matches.map((row) => Date.parse(row.timestamp)),
+            partial,
+          ),
+        },
+        base + "issues" + scopedSuffix,
+      );
     }
     case "releases": {
-      const rows = list(read(operation, params, { per_page: 25 }), "releases").flatMap((row) => {
-        const date = Date.parse(time(row.dateCreated) ?? "");
-        return date >= start && date <= now! ? [{ ...row, dateCreated: iso(date) }] : [];
-      });
-      return done(reduce(rows), base + "releases" + suffix);
+      // Project releases have no absolute filter. Follow bounded pages by
+      // cursor only, never the URL supplied by the provider.
+      const rows = [];
+      let cursor = "";
+      let partial = false;
+      for (let page = 0; page < 4; page++) {
+        const query: Record<string, string | number> = { per_page: 25 };
+        if (cursor) query.cursor = cursor;
+        const batch = list(read(operation, params, query), "releases");
+        for (const row of batch) {
+          const date = Date.parse(time(row.dateCreated) ?? "");
+          if (!Number.isFinite(date)) partial = true;
+          else if (date >= start && date < end) rows.push({ ...row, dateCreated: iso(date) });
+        }
+        const next = nextCursor(links[index - 1] ?? "");
+        if (!next) {
+          if (batch.length >= 25 && !links[index - 1]) partial = true;
+          break;
+        }
+        if (rows.length >= 10 || page === 3 || history!.mode === "relative") {
+          partial = true;
+          break;
+        }
+        cursor = next;
+      }
+      return done(
+        {
+          ...(reduce(rows) as object),
+          project: name,
+          source:
+            history!.mode === "absolute" ? "sentry_list_releases_range" : "sentry_list_releases",
+          coverage: coverage(
+            history!,
+            rows.slice(0, 10).map((row) => Date.parse(row.dateCreated)),
+            partial || rows.length > 10,
+          ),
+        },
+        base + "releases" + suffix,
+      );
     }
     default:
       throw new Error("Unsupported operation");
