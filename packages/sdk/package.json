@@ -9,7 +9,9 @@
   },
   "type": "module",
   "files": [
-    "dist"
+    "dist",
+    "templates",
+    "fixtures/skills/manifest.json"
   ],
   "types": "./dist/index.d.ts",
   "exports": {
@@ -36,6 +38,11 @@
     "./identity": {
       "types": "./dist/identity.d.ts",
       "import": "./dist/identity.js"
+    },
+    "./fixtures/skills.json": "./fixtures/skills/manifest.json",
+    "./skill-build": {
+      "types": "./dist/skill-build.d.ts",
+      "import": "./dist/skill-build.js"
     }
   },
   "publishConfig": {
@@ -45,9 +52,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build",
-    "test": "bun test index.test.ts rest.test.ts auth.test.ts tools.test.ts setup.test.ts identity.test.ts access.test.ts"
+    "test": "bun test index.test.ts rest.test.ts auth.test.ts tools.test.ts setup.test.ts identity.test.ts access.test.ts skills.test.ts"
   },
   "devDependencies": {
+    "@types/node": "22.20.8",
     "typescript": "5.9.3"
   },
   "dependencies": {

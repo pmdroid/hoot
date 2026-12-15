@@ -1,3 +1,6 @@
+import { declareSkills, type SkillPlugin, type SkilledProvider } from "./skills.js";
+import type { ProviderTools } from "./tools.js";
+export { defineSkill, type Skill, type SkilledProvider } from "./skills.js";
 import { OPERATION, PLUGIN_ID } from "./identity.js";
 
 /** REST option keys. */
@@ -81,9 +84,16 @@ function operationList(value: unknown): readonly string[] {
   return Object.freeze([...value]);
 }
 
+export function definePlugin<const Id extends string, const Tools extends ProviderTools>(
+  plugin: SkillPlugin<Id, Tools>,
+): SkilledProvider;
 export function definePlugin<const Operation extends string = string>(
   plugin: Plugin<Operation>,
-): Plugin<Operation> {
+): Plugin<Operation>;
+export function definePlugin<Operation extends string>(
+  plugin: Plugin<Operation> | SkillPlugin,
+): Plugin<Operation> | SkilledProvider {
+  if (plugin && typeof plugin === "object" && "skills" in plugin) return declareSkills(plugin);
   if (!plain(plugin) || !PLUGIN_ID.test(plugin.id) || typeof plugin.run !== "function") {
     throw new Error("Invalid plugin registration");
   }

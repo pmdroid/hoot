@@ -45,19 +45,19 @@ The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/provide
 
 A plugin whose tools use `defineToolPlugin` (see [Tools without provider Rust](#tools-without-provider-rust)) needs nothing else. Providers that predate the generic path still load their bundle in their Rust module and declare a `rest::Spec` list until their migrations remove it. [Sentry](https://github.com/pmdroid/hoot/blob/main/src/providers/sentry.rs) is the reference REST provider. Add Bun tests beside the plugin and Rust tests that run the built bundle.
 
-## Declaring tools and provider instructions
+## Declaring tools and skills
 
 The model-facing metadata for a provider lives in `plugins/<id>/tools.ts`, next to the planner. Import it from `@pmdroid/hoot/tools`. This module uses Zod and runs only in Bun at build time. Never import it from `index.ts`, so neither Zod nor schema generation enters a QuickJS bundle.
 
 ```ts
+import { definePlugin, defineSkill } from "@pmdroid/hoot";
 import { defineTools, tool, z } from "@pmdroid/hoot/tools";
 import plugin from "./index";
 
-export default defineTools({
+const tools = defineTools({
   plugin,
   displayName: "Sample",
   description: "Open items from the sample service.",
-  instructions: "Prefer small limits and say when results are partial.",
   tools: [
     tool({
       name: "list_items",
@@ -73,7 +73,41 @@ export default defineTools({
   ],
   legacy: { sample_items: "list_items" },
 });
+
+export default definePlugin({
+  id: "sample",
+  name: "Sample",
+  tools,
+  skills: [
+    defineSkill({
+      name: "overview",
+      description: "Browse the open items in this account.",
+      instructions: "./SKILL.md",
+      tools: ["sample_list_items"],
+    }),
+    defineSkill({
+      name: "triage",
+      description: "Identify the next open item to handle.",
+      instructions: "./skills/triage.md",
+      tools: ["sample_list_items"],
+    }),
+  ],
+});
 ```
+
+The packaged `templates/sample` directory is a complete root-only starter for the authoring CLI. Copy the directory, rename its plugin ID and tool prefix together, and keep the planner in `index.ts`. The build-time overload of `definePlugin` takes the result of `defineTools`. It also accepts `auth` and `config` declarations. Those stay out of skill metadata. Leave tool names inferred so TypeScript checks the exact public names. Replay aliases and tools from other plugins are invalid.
+
+Write plain UTF-8 Markdown beside `tools.ts`. Only the declared files are read, as data. The path `./SKILL.md` marks the one default regardless of name or order. Each optional file is directly under `./skills/` with a lowercase slug ending in `.md`. Use a unique skill name starting with a lowercase letter followed by lowercase letters, digits or underscores (48 characters total). Give each skill a one-line description up to 256 characters and at least one public tool. No frontmatter is needed. The build rejects links, duplicate files, blank bodies, more than 16 skills, over 32 KiB per body or over 128 KiB per plugin. The combined skill manifest is limited to 2 MiB.
+
+### Migration and revision handling
+
+Keep short `instructions` and `writeInstructions` while supporting older hosts. Move general procedures to the default guide and separate write procedures into a specialist referencing the relevant write tool. Remove inline guidance when all hosts support on-demand loading. The four bundled providers can keep their existing declarations until PAS-3938 adds their guides. Remove each exemption in `tools-build.ts` with its guide. New tool providers must include a default.
+
+Cargo watches the plugin and SDK directories and generates `skills.json` alongside `tools.json`. For standalone builds call `buildSkills(provider, pluginDirectory)` from `@pmdroid/hoot/skill-build`. Keep that Node/Bun module out of QuickJS. Version 1 separates metadata from bodies keyed by `plugin/name`. The outer `tools_sha256` matches the host catalog. Each plugin revision hashes the version, plugin ID, single-provider tool manifest digest and sorted skill metadata including SHA-256 body digests. Pin this revision in the reviewed bundle and install, replace or roll back both manifests and the planner together. Never take the expected revision from an unverified download.
+
+Use `eligibleSkills(bundle, offered)` for descriptions and `loadSkill(bundle, pinnedRevision, id, offered)` for each selected body. Pass a fresh set of authorized public tool names each time. All referenced tools must be available. The host still checks live grants and requester confirmation on execution. PAS-3936 integrates selection with Rig.
+
+### Tool fields
 
 - `name` is local. The advertised name is `<provider>_<name>`, at most 64 characters.
 - `description` says when to use the tool and which tool to use instead, in up to 600 characters. Do not add an example yourself.

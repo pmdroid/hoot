@@ -8,8 +8,22 @@ version="$(node -p "require('./package.json').version")"
 cd "$consumer"
 echo '{"private":true,"type":"module"}' > package.json
 npm install --ignore-scripts --no-audit --no-fund "$sdk/pmdroid-hoot-$version.tgz"
+cp -R node_modules/@pmdroid/hoot/templates/sample ./sample
+node --input-type=module <<'JS'
+import fixture from "@pmdroid/hoot/fixtures/skills.json" with {type:"json"};
+import {eligibleSkills,loadSkill} from "@pmdroid/hoot/skill-build";
+const offered = new Set(fixture.skills.flatMap(s=>s.tools.map(t=>t.name)));
+const guides = eligibleSkills(fixture, offered).map(s=>loadSkill(fixture, fixture.revision,s.id,offered));
+if(new Set(guides).size!==3) throw Error("Missing packaged skills");
+JS
+mkdir skills
+echo "Read items." > SKILL.md
+echo "Check alerts." > skills/investigate-alert.md
 cat > consumer.ts <<'TS'
-import { definePlugin, defineRestPlugin } from "@pmdroid/hoot";
+import { buildSkills } from "@pmdroid/hoot/skill-build";
+import starter from "./sample/tools.js";
+if (!buildSkills(starter, "./sample").bodies["sample/overview"]) throw Error("Missing starter guide");
+import { defineSkill, definePlugin, defineRestPlugin } from "@pmdroid/hoot";
 import { auth } from "@pmdroid/hoot/auth";
 import { MANIFEST_VERSION, defineTools, tool, toolManifest, z } from "@pmdroid/hoot/tools";
 import { accessManifest, credential, defineAccess, http } from "@pmdroid/hoot/access";
@@ -41,6 +55,31 @@ const tools = defineTools({
     }),
   ],
 });
+const root = defineSkill({name:"overview",description:"Browse items.",instructions:"./SKILL.md",tools:["sample_rest_list_items"]});
+const sample = {id:"sample_rest",name:"Sample",tools} as const;
+const built = buildSkills(definePlugin({...sample,skills:[root]}),".");
+if (built.skills.length !== 1 || !built.skills[0].default || !built.bodies["sample_rest/overview"]) throw Error("Root skill missing");
+if(false) {
+  // @ts-expect-error unknown local tool
+  definePlugin({...sample,skills:[defineSkill({...root,tools:["sample_rest_missing"]})]});
+  // @ts-expect-error foreign tool
+  definePlugin({...sample,skills:[defineSkill({...root,tools:["foreign_list_items"]})]});
+}
+const datadogTools = defineTools({
+  plugin:{id:"datadog",operations:["read"]}, displayName:"Datadog",description:"Investigate telemetry.",
+  tools: (["list_alerting_monitors","search_logs","query_metrics","search_traces"] as const).map(name=>tool({
+    name,operation:"read",access:"read",capabilities:["datadog"],description:"Query telemetry.",input:z.strictObject({}),example:{}
+  })),
+});
+const names = ["datadog_list_alerting_monitors","datadog_search_logs","datadog_query_metrics","datadog_search_traces"] as const;
+const datadog = definePlugin({
+  id:"datadog",name:"Datadog",auth:form,config:{},tools:datadogTools,
+  skills:[
+    defineSkill({name:"datadog",description:"Investigate telemetry.",instructions:"./SKILL.md",tools:names}),
+    defineSkill({name:"investigate_alert",description:"Explain an alert.",instructions:"./skills/investigate-alert.md",tools:names})
+  ]
+});
+if(buildSkills(datadog,".").skills.length!==2) throw Error("Missing specialist");
 const manifest = JSON.parse(toolManifest([tools]));
 if (manifest.version !== MANIFEST_VERSION || MANIFEST_VERSION !== 2 || manifest.providers[0].tools[0].name !== "sample_rest_list_items")
   throw Error("SDK smoke test failed");

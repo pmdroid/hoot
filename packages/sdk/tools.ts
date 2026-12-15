@@ -163,9 +163,13 @@ function prose(value: unknown, max: number, what: string): string {
 }
 
 /** Declare one model-facing tool bound to a planner operation. */
-export function tool<Input extends z.ZodObject, const Operation extends string>(
-  options: ToolOptions<Input, Operation>,
-): ToolDeclaration<Operation> {
+export function tool<
+  Input extends z.ZodObject,
+  const Operation extends string,
+  const Name extends string = string,
+>(
+  options: ToolOptions<Input, Operation> & { name: Name },
+): ToolDeclaration<Operation> & { readonly name: Name } {
   if (!plain(options)) fail("expected an object");
   const { name, description, input, access, capabilities, operation, example, output } = options;
   if (typeof name !== "string" || !NAME.test(name)) fail(`name ${JSON.stringify(name)}`);
@@ -200,9 +204,9 @@ export function tool<Input extends z.ZodObject, const Operation extends string>(
 }
 
 /** Validate a provider's tools against its planner operations. */
-export function defineTools<const Operation extends string>(
-  options: ProviderOptions<Operation>,
-): ProviderTools {
+export function defineTools<const Operation extends string, const Name extends string = string>(
+  options: ProviderOptions<Operation> & { tools: readonly { readonly name: Name }[] },
+): ProviderTools & { readonly tools: readonly (ToolDeclaration & { readonly name: Name })[] } {
   if (!plain(options)) fail("expected an object");
   const {
     plugin,
@@ -268,7 +272,7 @@ export function defineTools<const Operation extends string>(
     ...(instructions === undefined ? {} : { instructions }),
     ...(writeInstructions === undefined ? {} : { writeInstructions }),
     operations: Object.freeze([...operations]),
-    tools: Object.freeze([...tools]),
+    tools: Object.freeze([...tools]) as readonly (ToolDeclaration & { readonly name: Name })[],
     legacy: Object.freeze({ ...legacy }),
   });
 }
