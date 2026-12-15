@@ -125,9 +125,42 @@ function githubApp(options: Identity) {
   };
 }
 
-export const auth = { oauth2, githubApp };
+interface ApiKeyOptions extends Identity {
+  /** Label of the single secret input. Defaults to "API key". */
+  keyLabel?: string;
+  /** Largest accepted key in bytes, 16 to 8192. Defaults to 4096. */
+  maxBytes?: number;
+}
 
-export type CredentialForm = ReturnType<typeof oauth2 | typeof githubApp>;
+/**
+ * A single write-only API key. The Rust host decides how the key is sent to
+ * the provider's approved endpoints. Plugins and browsers never read it back.
+ */
+function apiKey(options: ApiKeyOptions) {
+  const { keyLabel = "API key", maxBytes = 4096 } = options;
+  if (
+    typeof keyLabel !== "string" ||
+    !keyLabel.trim() ||
+    keyLabel.length > 80 ||
+    /\p{Cc}/u.test(keyLabel) ||
+    !Number.isSafeInteger(maxBytes) ||
+    maxBytes < 16 ||
+    maxBytes > 8192
+  ) {
+    throw new Error("Invalid API key options");
+  }
+  return {
+    ...identity(options),
+    fields: [
+      { name: "api_key", label: keyLabel, kind: "secret", max_bytes: maxBytes },
+    ] satisfies CredentialField[],
+    auth: { kind: "apiKey" as const },
+  };
+}
+
+export const auth = { oauth2, githubApp, apiKey };
+
+export type CredentialForm = ReturnType<typeof oauth2 | typeof githubApp | typeof apiKey>;
 
 export function authManifest(forms: CredentialForm[]) {
   if (new Set(forms.map((form) => form.id)).size !== forms.length) {
