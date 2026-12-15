@@ -119,6 +119,11 @@ export type SavedSettings = {
   credentials: Record<string, boolean>;
 };
 export type AppState = {
+  connected?: boolean;
+  forms?: import("./types").CredentialForm[];
+  account?: string;
+  problem?: string;
+  channels?: { name: string; approved: boolean; active: boolean }[];
   setup: PluginEntry;
   /** False: listed, but this Hoot server cannot configure it yet. */
   active: boolean;
@@ -137,7 +142,7 @@ export type OptionsRequest = {
   cursor?: string;
   candidate?: string;
 };
-export type OptionsResponse = { options: Option[]; cursor?: string | null };
+export type OptionsResponse = { complete?: boolean; options: Option[]; cursor?: string | null };
 export type TestRequest = {
   schema_revision: string;
   auth: string;
@@ -184,7 +189,7 @@ export type Connection = {
 
 export function connectionOf(state: AppState): Connection | undefined {
   const saved = state.settings;
-  if (!saved.revision) return undefined;
+  if (state.connected === false || (!saved.revision && !state.connected)) return undefined;
   const stored = Object.keys(saved.stored).filter((id) => saved.stored[id]);
   for (const choice of state.setup.auth ?? [])
     if (saved.credentials[choice.id]) stored.push(...choice.fields.map((f) => f.name));
@@ -193,7 +198,7 @@ export function connectionOf(state: AppState): Connection | undefined {
     auth: saved.auth ?? undefined,
     values: saved.values,
     stored,
-    needs_review: state.needs_review,
+    needs_review: state.needs_review || !!state.problem,
   };
 }
 

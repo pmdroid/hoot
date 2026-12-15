@@ -571,6 +571,55 @@ impl Broker {
         receive(req, planned.max_bytes, planned.timeout).await
     }
 
+    /// Admin discovery uses a session-bound candidate or a resolved workspace
+    /// grant. It never creates a channel principal or authorizes writes.
+    pub(crate) async fn setup_read(
+        &self,
+        plugin: &str,
+        operation: &str,
+        call: Value,
+        fields: &store::Fields,
+    ) -> Result<(Value, String)> {
+        let d = self.registry.get(plugin)?;
+        let op = d
+            .operations
+            .get(operation)
+            .context("unknown setup operation")?;
+        ensure!(
+            operation.starts_with("setup_") && op.access == Access::Read,
+            "not a setup read"
+        );
+        let plan = Self::validate(
+            d,
+            operation,
+            op,
+            json!({"call":call}),
+            Value::Null,
+            bundled_source(plugin).context("missing plugin")?,
+        )?;
+        let manifest::Credential::ApiKey { headers, .. } = &d.credential else {
+            bail!("unsupported placement")
+        };
+        let mut req = self
+            .http
+            .request(plan.method, self.wire(&plan.url))
+            .header("Accept", "application/json")
+            .header("User-Agent", "Hoot");
+        for h in headers {
+            let prefix = &h.prefix;
+            let raw = Zeroizing::new(format!("{prefix}{}", credential::text(fields, &h.field)?));
+            let mut value = reqwest::header::HeaderValue::from_str(&raw)?;
+            value.set_sensitive(true);
+            req = req.header(&h.name, value);
+        }
+        if let Some(body) = plan.body {
+            req = req.json(&body);
+        }
+        receive_page(req, plan.max_bytes, plan.timeout)
+            .await
+            .map_err(Into::into)
+    }
+
     /// POST a token request. Never retried: refresh tokens rotate.
     async fn token(&self, url: &str, form: &[(&str, &str)], auth: Option<&str>) -> Result<Value> {
         let url = Url::parse(url)?;
@@ -625,6 +674,16 @@ async fn receive(
     limit: usize,
     deadline: Duration,
 ) -> Result<Value, Failure> {
+    receive_page(req, limit, deadline)
+        .await
+        .map(|(body, _)| body)
+}
+
+async fn receive_page(
+    req: reqwest::RequestBuilder,
+    limit: usize,
+    deadline: Duration,
+) -> Result<(Value, String), Failure> {
     tokio::time::timeout(deadline, async {
         let mut response = req.send().await.map_err(|e| {
             if e.is_builder() {
@@ -647,6 +706,14 @@ async fn receive(
         if !status.is_success() {
             return Err(Failure::Rejected(anyhow!("provider rejected request")));
         }
+        let links = response
+            .headers()
+            .get_all("link")
+            .iter()
+            .map(|v| v.to_str())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Failure::Unknown(anyhow!("invalid pagination")))?
+            .join(",");
         let mut body = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -659,6 +726,7 @@ async fn receive(
             body.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&body)
+            .map(|value| (value, links))
             .map_err(|_| Failure::Unknown(anyhow!("invalid provider response")))
     })
     .await

@@ -76,7 +76,7 @@ pub(crate) async fn find(client: &Client, jwt: &str, login: &str) -> Result<u64>
         .context("installation unavailable")
 }
 
-pub(super) async fn authorize(
+pub(crate) async fn authorize(
     client: &Client,
     key: &str,
     login: &str,

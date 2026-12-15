@@ -18,15 +18,15 @@ GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/hoot-github.pem
 
 ## Connect in Apps
 
-1. As a Hoot admin, choose **Apps → GitHub → Log in with GitHub**. Select the configured account on GitHub, choose **Only select repositories**, pick repositories and install. For an existing installation choose **Configure**, update access and save. Organization approval may be required.
+1. As a Hoot admin, choose **Apps → GitHub → Install on GitHub**. Select the configured account on GitHub, choose **Only select repositories**, pick repositories and install. For an existing installation choose **Configure**, update access and save. Organization approval may be required.
 2. Return via GitHub's redirect within ten minutes. Hoot checks the session, installation ID, account and repository visibility. If authorization expires or the workspace settings changed, start again in Apps.
-3. Use a tool-capable model and approve GitHub separately for each channel under **Activation**. Replacing a shared connection pauses replies for review. Changes to repository selection on GitHub affect every channel sharing the installation.
+3. Use a tool-capable model and approve GitHub separately for each channel under **Activation**. Rotating the key for the same installation preserves channel choices. Changes to repository selection on GitHub affect every channel sharing the installation.
 
 PostgreSQL stores an encrypted installation binding for new connections. To rotate the key in Apps, save all four fields with the same ID and owner. Hoot checks the replacement against the bound installation. Verify repository access before revoking the old key. Older encrypted App credentials remain usable until reconnected. Disconnect in Apps before removing server configuration. Revoke access in GitHub to uninstall.
 
 ## Optional user OAuth
 
-Enter the ID and secret in **GitHub user OAuth credentials** to authorize a user for an installed app. Deployments using only `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` can still authorize a user for an installed app. Register the same path as an OAuth callback, enable expiring tokens and enter the installation owner in Apps. GitHub App installation credentials take precedence when configured.
+Enter the ID and secret in **GitHub user OAuth credentials** to authorize a user for an installed app. Deployments using only `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` can still authorize a user for an installed app. Register the same path as an OAuth callback, enable expiring tokens and enter the installation owner in Apps. Select the connection method in Apps even when both clients are configured.
 
 ## Ask Hoot
 

@@ -7,6 +7,19 @@
           "authorization_url": "https://github.com/login/oauth/authorize",
           "token_url": "https://github.com/login/oauth/access_token"
         }
+      },
+      "origins": [
+        "https://api.github.com"
+      ],
+      "operations": {
+        "setup_repositories": "read",
+        "setup_user_repositories": "read"
+      },
+      "credential": {
+        "kind": "api_key",
+        "headers": [
+          "Authorization"
+        ]
       }
     },
     "linear": {
@@ -24,6 +37,7 @@
         "resource": { "scope": "workspace" }
       },
       "operations": {
+        "setup_teams": "read",
         "access": "read",
         "issue": "read",
         "issueCreate": "write",
@@ -36,6 +50,47 @@
         "projects": "read",
         "teams": "read",
         "project": "read"
+      }
+    },
+    "sentry": {
+      "origins": [
+        "https://sentry.io"
+      ],
+      "operations": {
+        "setup_organizations": "read",
+        "setup_projects": "read",
+        "setup_environments": "read"
+      },
+      "credential": {
+        "kind": "api_key",
+        "headers": [
+          "Authorization"
+        ]
+      }
+    },
+    "datadog": {
+      "origins": [
+        "https://api.datadoghq.com",
+        "https://api.us3.datadoghq.com",
+        "https://api.us5.datadoghq.com",
+        "https://api.datadoghq.eu",
+        "https://api.ap1.datadoghq.com",
+        "https://api.ap2.datadoghq.com"
+      ],
+      "operations": {
+        "setup_validate0": "read",
+        "setup_validate1": "read",
+        "setup_validate2": "read",
+        "setup_validate3": "read",
+        "setup_validate4": "read",
+        "setup_validate5": "read"
+      },
+      "credential": {
+        "kind": "api_key",
+        "headers": [
+          "DD-API-KEY",
+          "DD-APPLICATION-KEY"
+        ]
       }
     }
   }

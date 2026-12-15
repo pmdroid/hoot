@@ -111,6 +111,37 @@ async fn send(
     result
 }
 
+impl Broker {
+    pub(crate) async fn setup_graphql(
+        &self,
+        plugin: &str,
+        operation: &str,
+        key: &str,
+        variables: Value,
+    ) -> Result<Value> {
+        ensure!(operation.starts_with("setup_"), "not a setup operation");
+        let request = plan(
+            self.registry.get(plugin)?,
+            super::bundled_source(plugin).context("missing plugin")?,
+            operation,
+            Access::Read,
+            0,
+            json!({"call":{"operation":operation,"params":{},"query":{},"body":variables}}),
+        )?;
+        #[cfg(test)]
+        let url = self.wire(&request.url);
+        send(
+            &self.http,
+            key,
+            request,
+            None,
+            #[cfg(test)]
+            Some(url.as_str()),
+        )
+        .await
+    }
+}
+
 pub(crate) async fn invoke(
     http: &reqwest::Client,
     plugin: &str,

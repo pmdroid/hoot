@@ -1,14 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Memory, description } from "./Memory";
-import { GitHub } from "./GitHub";
 import { Activation } from "./Activation";
 import { Admins } from "./Admins";
-import { Connection } from "./Connection";
+import { OpenRouter } from "./OpenRouter";
 import { Apps, Overview } from "./Overview";
 import { AppSetup } from "./AppSetup";
 import { client } from "./api";
 import { Brand, DashboardContext, Guide, Heading, Mark, Notice, Person } from "./shared";
-import type { AppPage, Dashboard as Actions, Page, Provider, Session, Settings } from "./types";
+import type { AppPage, Dashboard as Actions, Page, Session, Settings } from "./types";
 
 const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefined);
 
@@ -24,8 +23,8 @@ function content(page: Page) {
   const id = appId(page);
   if (id) return <AppSetup key={id} id={id} />;
   switch (page) {
-    case "github":
-      return <GitHub />;
+    case "openrouter":
+      return <OpenRouter />;
     case "home":
       return <Overview />;
     case "apps":
@@ -35,7 +34,7 @@ function content(page: Page) {
     case "admins":
       return <Admins />;
     default:
-      return <Connection provider={page as Provider} />;
+      return <AppSetup id={page} />;
   }
 }
 

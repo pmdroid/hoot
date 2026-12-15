@@ -69,8 +69,9 @@ export default defineSetup({
         field.dynamicSelect({
           id: "organization",
           label: "Organization",
-          help: "Optional for all projects. Hoot uses the only organization the token reaches.",
+          help: "Choose the organization that owns this project.",
           source: "organizations",
+          visibleWhen: { field: "scope", equals: "one" },
         }),
         field.dynamicSelect({
           id: "project",

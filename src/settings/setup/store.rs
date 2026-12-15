@@ -59,6 +59,7 @@ pub(crate) enum Change {
 
 #[derive(Debug)]
 pub(crate) enum Refused {
+    Invalid,
     Stale,
     Forbidden,
     /// Storage failed. Details stay out of responses.
@@ -118,6 +119,9 @@ impl Pg {
 impl Store for Pg {
     async fn load(&self, entry: &Entry, connection: &str) -> Result<Saved> {
         let app = &self.0;
+        if super::shared::bundled(entry) {
+            return super::shared::load(app, entry, connection).await;
+        }
         let row: Option<(i64, String, Option<String>, Value)> = sqlx::query_as(
             "SELECT p.revision,p.schema_revision,p.auth_choice,p.settings
              FROM plugin_settings p JOIN workspace w USING(team_id)
@@ -158,6 +162,9 @@ impl Store for Pg {
         expected: i64,
         change: Change,
     ) -> Result<i64, Refused> {
+        if super::shared::bundled(entry) {
+            return super::shared::commit(&self.0, who, entry, connection, expected, change).await;
+        }
         use super::super::vault::replace;
         let app = &self.0;
         let team = &app.config.team_id;

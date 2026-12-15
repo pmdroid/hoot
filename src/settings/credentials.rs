@@ -160,9 +160,9 @@ pub(super) async fn forms(app: &App) -> anyhow::Result<Vec<Value>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Update {
-    revision: i64,
-    id: String,
-    fields: BTreeMap<String, String>,
+    pub(super) revision: i64,
+    pub(super) id: String,
+    pub(super) fields: BTreeMap<String, String>,
 }
 
 fn validate(form: &Form, raw: BTreeMap<String, String>) -> anyhow::Result<Fields> {
