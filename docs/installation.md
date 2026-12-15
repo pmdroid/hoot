@@ -454,3 +454,7 @@ Apply migration 0028 before enabling handoffs and upgrade all workers together. 
 A preview parks its source run until a click or expiry. Before calling Slack the worker records `reconcile` in `handoff_destinations`. A successful response or verified bot echo records the reply timestamp. Only a definite rate limit permits another dispatch. If the result remains unknown, check the destination in Slack before starting a new request. Never reset a pending send manually. Keep message text, links and approval identifiers out of diagnostics.
 
 To roll back, stop workers, let outstanding approvals expire and run [the outbox rollback](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0028_handoff_outbox.sql) with `psql -1` before rolling back 0027. This removes pending previews and continuation summaries.
+
+## Multipart Slack replies
+
+Stop older workers before enabling multipart delivery. Apply migration 0029 with the migration role and restart all replicas on the same release. The existing queue_runs privileges cover the remaining rendered sections and per-part receipts. For rollback, drain pending multipart replies first, stop workers and run migrations/rollback/0029_slack_parts.sql with psql -1. The script refuses to discard pending parts.

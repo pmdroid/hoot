@@ -120,14 +120,23 @@ pub(super) fn sections(body: &str, links: Option<(&crate::Source, &str)>) -> Vec
                 .or_else(|| head.rfind(char::is_whitespace))
                 .filter(|i| *i > index / 2)
                 .unwrap_or(index);
+            // Raw angle brackets only survive rendering for approved links.
+            if let Some(i) = rest[..cut].rfind('<')
+                && i > 0
+                && !rest[i..cut].contains('>')
+            {
+                cut = i;
+            }
             if let Some(i) = rest[..cut].rfind('&')
+                && i > 0
                 && cut - i < 5
                 && !rest[i..cut].contains(';')
             {
                 cut = i
             }
-            if rest[cut..].starts_with('`') {
-                cut = rest[..cut].trim_end_matches('`').len().max(1)
+            if cut > 0 && rest[cut..].starts_with('`') {
+                let ticks = cut - rest[..cut].trim_end_matches('`').len();
+                cut -= ticks % 3;
             }
             cut
         } else {

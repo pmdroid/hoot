@@ -469,6 +469,8 @@ fn scope(tools: Arc<Catalog>, live: &Workspace) -> Arc<(App, Job)> {
         deadline: chrono::Utc::now() + chrono::Duration::seconds(90),
         watch_parent: None,
         proposal: None,
+        part_id: None,
+        slack_parts: None,
         recalled: Default::default(),
         id: uuid::Uuid::new_v4(),
         token: uuid::Uuid::new_v4(),

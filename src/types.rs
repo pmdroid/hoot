@@ -196,6 +196,8 @@ impl Stage {
 }
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
+    pub part_id: Option<uuid::Uuid>,
+    pub slack_parts: Option<sqlx::types::Json<Vec<Vec<String>>>>,
     #[sqlx(json)]
     pub recalled: std::sync::Arc<std::sync::Mutex<Vec<(uuid::Uuid, i64)>>>,
     pub deadline: chrono::DateTime<chrono::Utc>,
@@ -239,6 +241,8 @@ pub struct Turn {
 pub struct Model {
     #[serde(default, skip_serializing)]
     pub context_length: Option<usize>,
+    #[serde(default, skip_serializing)]
+    pub max_completion: Option<u64>,
     pub id: String,
     pub name: String,
     pub tools: bool,
@@ -306,7 +310,7 @@ pub trait Slack: Send + Sync {
     async fn channel(&self, id: &str, actor: Option<&str>) -> anyhow::Result<Channel>; // verify actor channel membership too if Some
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
     async fn acknowledge(&self, job: &Job) -> anyhow::Result<()>;
-    async fn working(&self, job: &Job, busy: bool) -> anyhow::Result<()>;
+    async fn working(&self, job: &Job, status: &str) -> anyhow::Result<()>;
     async fn post(&self, job: &Job, text: &str) -> Delivery;
     async fn reconcile(&self, job: &Job) -> anyhow::Result<Option<String>>; // Some(reply_ts) or leave uncertain
 }
@@ -320,8 +324,12 @@ pub trait Providers: Send + Sync {
         action: &crate::tools::Action,
         commit: Option<&serde_json::Value>,
     ) -> anyhow::Result<crate::providers::apps::Summary>;
-    async fn context_length(&self, _key: &str, _model: &str) -> anyhow::Result<Option<usize>> {
-        Ok(None)
+    async fn model_limits(
+        &self,
+        _key: &str,
+        _model: &str,
+    ) -> anyhow::Result<(Option<usize>, Option<u64>)> {
+        Ok((None, None))
     }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
     async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
