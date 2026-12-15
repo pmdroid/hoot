@@ -276,7 +276,7 @@ mod tool_manifest {
     #[test]
     fn every_example_passes_host_validation() {
         let mut checked = 0;
-        for (text, expected) in [(FIXTURES, 7), (MANIFEST, 5)] {
+        for (text, expected) in [(FIXTURES, 7), (MANIFEST, 15)] {
             let tools = tools(text);
             for tool in &tools {
                 let name = tool["name"].as_str().unwrap();
@@ -289,7 +289,7 @@ mod tool_manifest {
             assert_eq!(tools.len(), expected);
             checked += tools.len();
         }
-        assert_eq!(checked, 12);
+        assert_eq!(checked, 22);
     }
 
     #[test]
