@@ -17,7 +17,6 @@ use crate::{
 };
 mod budget;
 pub(crate) mod compact;
-#[allow(dead_code)] // Consumed by the Slack checkpoint integration (PAS-3995).
 pub(crate) mod history;
 mod repair;
 pub(crate) use budget::Budget;

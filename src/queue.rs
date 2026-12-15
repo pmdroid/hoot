@@ -328,6 +328,11 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
         "SELECT w.* FROM channel_workspace w
          JOIN queue_runs r USING (team_id, generation, channel, scope_revision)
          WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3 AND r.token=$4
+            AND (r.evidence_epoch IS NULL OR r.stage='sent' OR (
+                (r.evidence_until IS NULL OR r.evidence_until>clock_timestamp()) AND EXISTS(
+                 SELECT FROM queue_threads t WHERE t.evidence_epoch=r.evidence_epoch
+                 AND (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=
+                     (r.team_id,r.generation,r.channel,r.root,r.scope_revision))))
             AND r.stage=$5 AND r.channel=$6 AND r.scope_revision=$7
             AND r.actor=$8 AND r.root=$9 AND r.grants=$10
             AND (r.org,r.project,r.project_id,r.environment)=($11,$12,$13,$14)

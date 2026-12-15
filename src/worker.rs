@@ -14,9 +14,11 @@ use crate::{
 };
 
 mod learning;
+mod summary;
 #[cfg(test)]
 pub(crate) use learning::learn_one;
 pub use learning::run_learning;
+pub use summary::run_summaries;
 
 /// Only the maintenance worker can construct the capability for note writes.
 pub(crate) struct NoteMaintenance(());
@@ -162,7 +164,8 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
             http::current(app, &live, grant).await?;
         }
     }
-    let reading_thread = follow_up(job)
+    let reading_thread = job.stage != Stage::Sent
+        && follow_up(job)
         && (ops.contains(&Operation::History) || ops.contains(&Operation::ModelInput));
     if reading_thread {
         queue::check_thread(app, job).await?;
@@ -883,6 +886,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
             let delivery = queue::dispatch(app, job, app.slack.post(job, answer)).await?;
             settle(app, job, delivery, started).await
         }
+        Stage::Sent => anyhow::bail!("already delivered"),
         Stage::Reconcile => {
             // Never re-post after an ambiguous write. A verified Socket Mode
             // receipt also closes the run, even if the worker has restarted.

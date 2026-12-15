@@ -189,7 +189,7 @@ async fn preview(app: &App, job: &Job, client: &Client) -> Result<()> {
     let finding:Option<String>=sqlx::query_scalar("SELECT prior.answer FROM queue_runs r
         JOIN queue_runs prior USING(team_id,generation,channel,root,scope_revision)
         WHERE r.id=$1 AND prior.stage='sent' AND prior.reply_seq<r.cutoff AND prior.grants=r.grants
-        AND prior.handoff_evidence AND prior.recalled='[]' AND prior.proposal IS NULL AND prior.watch_parent IS NULL
+        AND prior.evidence_epoch IS NULL AND prior.handoff_evidence AND prior.recalled='[]' AND prior.proposal IS NULL AND prior.watch_parent IS NULL
         AND prior.ts NOT LIKE 'button:%' AND prior.expires_at>now()
         AND $2 ORDER BY prior.reply_seq DESC LIMIT 1")
         .bind(job.id).bind(target.equivalent).fetch_optional(&app.db).await?;

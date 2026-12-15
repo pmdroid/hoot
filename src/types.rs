@@ -192,6 +192,7 @@ pub enum Stage {
     Read,
     Send,
     Reconcile,
+    Sent,
 }
 impl Stage {
     pub fn as_str(self) -> &'static str {
@@ -199,6 +200,7 @@ impl Stage {
             Self::Read => "read",
             Self::Send => "send",
             Self::Reconcile => "reconcile",
+            Self::Sent => "sent",
         }
     }
 }
