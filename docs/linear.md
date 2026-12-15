@@ -2,6 +2,12 @@
 
 Hoot discovers teams and projects directly from Linear each time you ask. Everyone eligible in the activated Slack channel shares the access of the connected app or service account. Choose an identity whose data is safe to share with that audience and the selected OpenRouter route.
 
+## Upgrading an existing connection
+
+Linear operations now run in a bundled TypeScript plugin. Keep the same OAuth settings, callback URL, encryption key and database. Existing API keys, OAuth grants, write preferences and per-channel approvals stay in place. No installation or token upload is required for this change.
+
+Hoot handles OAuth refresh and adds the credential to the fixed Linear endpoint. The plugin receives only operation arguments and API results. The Rust host still gates writes on the original confirmation and prevents automatic mutation retries. Only reviewed plugins built into the binary are supported.
+
 ## Add to a live channel
 
 Connecting a new source leaves Hoot active. The new connection stays private until an admin selects **Apps → Review channel access** and adds it to the current channel. This starts fresh thread context and expires previous proposals and queued replies. Replacing a shared credential still pauses Hoot. Full activation after a pause shares all sources on the review screen.

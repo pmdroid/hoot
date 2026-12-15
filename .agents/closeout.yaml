@@ -18,6 +18,11 @@ items:
     gate: beforePR
     exec: ["make", "lint"]
     timeoutSeconds: 300
+  - id: plugin-tests
+    kind: command
+    gate: beforePR
+    exec: ["bun", "test", "packages/sdk", "plugins/linear"]
+    timeoutSeconds: 120
   - id: test
     kind: command
     gate: beforePR
