@@ -5,7 +5,8 @@ use serde_json::Value;
 use serde_json::json;
 use url::Url;
 
-use super::Client;
+use super::{Client, rest::Read};
+const PLUGIN: &str = include_str!(concat!(env!("OUT_DIR"), "/sentry.js"));
 use crate::{Evidence, Issue, Source};
 
 const API: &str = "https://sentry.io/api/0";
@@ -225,36 +226,20 @@ impl Client {
         let data = self
             .request("sentry.issues", self.http.get(url), key, MAX_BODY)
             .await?;
-        summarize(&data, source, minutes, end)
+        summarize(&data, source, minutes, end).await
     }
 }
 
-// Issue titles may embed arbitrary exception messages and user data. Project
-// only approved labels, without exposing even a prefix of the original text.
-fn safe_title(issue: &Value) -> &'static str {
-    let kind = issue["metadata"]["type"].as_str().or_else(|| {
-        issue["title"]
-            .as_str()
-            .and_then(|title| title.split(':').next())
-    });
-    match kind {
-        Some("TimeoutError" | "TimeoutException" | "ReadTimeout" | "ConnectTimeout") => "Timeout",
-        Some("ConnectionError" | "ConnectionRefusedError") => "Connection error",
-        Some("TypeError") => "Type error",
-        Some("ReferenceError") => "Reference error",
-        Some("ValueError") => "Value error",
-        Some("KeyError") => "Key error",
-        Some("PermissionError") => "Permission error",
-        Some("DatabaseError" | "OperationalError") => "Database error",
-        _ => "Sentry issue",
-    }
-}
-
-fn summarize(data: &Value, source: &Source, minutes: u32, end: DateTime<Utc>) -> Result<Evidence> {
+async fn summarize(
+    data: &Value,
+    source: &Source,
+    minutes: u32,
+    end: DateTime<Utc>,
+) -> Result<Evidence> {
     let rows = data
         .as_array()
         .ok_or_else(|| anyhow!("invalid Sentry response"))?;
-    let mut issues = Vec::new();
+    let mut checked = Vec::new();
     // Never follow pagination links or use vendor-supplied permalinks.
     for row in rows.iter().take(MAX_ISSUES) {
         let id = row["id"].as_str().unwrap_or_default();
@@ -273,10 +258,20 @@ fn summarize(data: &Value, source: &Source, minutes: u32, end: DateTime<Utc>) ->
             .as_u64()
             .or_else(|| row["count"].as_str()?.parse::<u64>().ok())
             .ok_or_else(|| anyhow!("missing Sentry count"))?;
+        // Keep 64-bit counts exact across the JavaScript number boundary.
+        checked.push(json!({"id":id,"count":count.to_string(),"title":row["title"],"metadata":{"type":row["metadata"]["type"]}}));
+    }
+    let output = Read::plan(PLUGIN, "issues", json!({}))
+        .await?
+        .finish(Value::Array(checked))
+        .await?;
+    let mut issues = Vec::new();
+    for item in output["issues"].as_array().context("missing issues")? {
+        let id = item["id"].as_str().context("id")?;
         issues.push(Issue {
             id: id.to_owned(),
-            title: safe_title(row).to_string(),
-            count,
+            title: item["category"].as_str().context("category")?.to_string(),
+            count: item["count"].as_str().context("count")?.parse()?,
             url: sentry_url(source, id)?,
         });
     }
@@ -287,53 +282,6 @@ fn summarize(data: &Value, source: &Source, minutes: u32, end: DateTime<Utc>) ->
         from,
         to,
     })
-}
-
-fn frames(data: &Value) -> Result<Value> {
-    let mut out = vec![];
-    for entry in data["entries"].as_array().context("missing entries")? {
-        if entry["type"] != "exception" {
-            continue;
-        }
-        for ex in entry["data"]["values"]
-            .as_array()
-            .context("missing exceptions")?
-            .iter()
-            .rev()
-        {
-            if let Some(frames) = ex["stacktrace"]["frames"].as_array() {
-                for f in frames.iter().rev().filter(|f| f["inApp"] == true).take(12) {
-                    let file = f["filename"]
-                        .as_str()
-                        .unwrap_or("")
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or("");
-                    out.push(json!({"file":symbol(file),"line":f["lineNo"].as_u64(),"function":symbol(f["function"].as_str().unwrap_or(""))}));
-                    if out.len() == 12 {
-                        break;
-                    }
-                }
-            }
-            if !out.is_empty() {
-                break;
-            }
-        }
-        if !out.is_empty() {
-            break;
-        }
-    }
-    Ok(json!(out))
-}
-fn symbol(s: &str) -> &str {
-    if s.len() <= 120
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-$: /".contains(&b))
-    {
-        s
-    } else {
-        "[redacted]"
-    }
 }
 
 fn project_parts(name: &str) -> Result<(&str, &str)> {
@@ -375,7 +323,7 @@ async fn list_projects(
     let query = d.query.as_deref().unwrap_or_default().to_ascii_lowercase();
     let mut projects = vec![];
     let mut next = None;
-    'outer: for (i, org) in orgs.iter().enumerate().skip(start) {
+    for (i, org) in orgs.iter().enumerate().skip(start) {
         if i - start >= 5 {
             next = Some(format!("{i}:0"));
             break;
@@ -385,20 +333,19 @@ async fn list_projects(
         } else {
             vec![w.project.clone()]
         };
-        for (j, project) in rows
-            .iter()
-            .enumerate()
-            .skip(if i == start { offset } else { 0 })
-        {
-            let name = format!("{org}/{project}");
-            if !name.to_ascii_lowercase().contains(&query) {
-                continue;
-            }
-            if projects.len() == 25 {
-                next = Some(format!("{i}:{j}"));
-                break 'outer;
-            }
-            projects.push(name);
+        let plan=Read::plan(PLUGIN,"projects",json!({"org":org,"query":query,"offset":if i==start{offset}else{0},"remaining":25-projects.len()})).await?;
+        let page = plan.finish(json!(rows)).await?;
+        projects.extend(
+            page["projects"]
+                .as_array()
+                .context("projects")?
+                .iter()
+                .cloned(),
+        );
+        ensure!(projects.len() <= 25, "oversized page");
+        if let Some(j) = page["next"].as_u64() {
+            next = Some(format!("{i}:{j}"));
+            break;
         }
     }
     Ok(json!({"projects":projects,"next_cursor":next}))
@@ -423,7 +370,10 @@ pub(crate) async fn discovery(
             } else {
                 vec![w.environment.clone()]
             };
-            json!({"project":d.project,"environments":environments})
+            Read::plan(PLUGIN, "environments", json!({"project":d.project}))
+                .await?
+                .finish(json!(environments))
+                .await?
         }
         _ => anyhow::bail!("not a directory request"),
     };
@@ -519,6 +469,17 @@ pub(super) async fn query(
     let base = format!("{API}/organizations/{org}");
     let mut link = format!("https://{org}.sentry.io/issues/?project={}", w.project_id);
     let now = Utc::now();
+    let (operation, args) = match action {
+        Details(_) => ("details", json!({})),
+        Stack(_) => ("stack", json!({})),
+        Events(_) => ("events", json!({})),
+        Releases(p) => (
+            "releases",
+            json!({"since":(now-chrono::Duration::minutes(p.minutes.into())).timestamp_millis()}),
+        ),
+        _ => anyhow::bail!("unsupported"),
+    };
+    let plan = Read::plan(PLUGIN, operation, args).await?;
     let mut url = match action {
         Details(d) => {
             link = sentry_url(&source, &d.issue_id)?;
@@ -541,8 +502,18 @@ pub(super) async fn query(
                 .append_pair("end", &to)
                 .append_pair("query", &e.query)
                 .append_pair("sort", "-timestamp")
-                .append_pair("per_page", "10");
-            for field in ["id", "issue.id", "timestamp", "error.type", "release"] {
+                .append_pair("per_page", &plan.limit(10)?);
+            let fields = plan.options["fields"].as_array().context("fields")?;
+            ensure!(fields.len() <= 5, "too many fields");
+            for value in fields {
+                let field = value.as_str().context("field")?;
+                ensure!(
+                    matches!(
+                        field,
+                        "id" | "issue.id" | "timestamp" | "error.type" | "release"
+                    ),
+                    "unsupported field"
+                );
                 url.query_pairs_mut().append_pair("field", field);
             }
             url
@@ -550,7 +521,8 @@ pub(super) async fn query(
         Releases(_) => {
             link = format!("https://{org}.sentry.io/releases/?project={}", w.project_id);
             let mut url = Url::parse(&format!("{API}/projects/{org}/{project}/releases/"))?;
-            url.query_pairs_mut().append_pair("per_page", "25");
+            url.query_pairs_mut()
+                .append_pair("per_page", &plan.limit(25)?);
             url
         }
         _ => anyhow::bail!("unsupported"),
@@ -559,9 +531,9 @@ pub(super) async fn query(
         url.query_pairs_mut()
             .append_pair("environment", &w.environment);
     }
-    let data =
+    let mut data =
         super::retry::read("sentry", client.http.get(url).bearer_auth(key), 256 * 1024).await?;
-    let projected = match action {
+    match action {
         Details(d) => {
             ensure!(
                 data["id"] == d.issue_id
@@ -569,7 +541,6 @@ pub(super) async fn query(
                     && data["project"]["slug"] == w.project,
                 "scope mismatch"
             );
-            json!({"issue":d.issue_id,"category":safe_title(&data),"level":data["level"].as_str(),"status":data["status"].as_str(),"first_seen":data["firstSeen"].as_str(),"last_seen":data["lastSeen"].as_str(),"count":data["count"].as_str()})
         }
         Stack(s) => {
             ensure!(
@@ -580,18 +551,19 @@ pub(super) async fn query(
                         .any(|t| t["key"] == "environment" && t["value"] == w.environment)),
                 "scope mismatch"
             );
-            json!({"event":s.event_id,"in_app_frames":frames(&data)?})
         }
         Events(_) => {
-            json!({"events":data["data"].as_array().context("events")?.iter().take(10).map(|row|json!({"event_id":row["id"].as_str(),"issue_id":row["issue.id"].as_str().map(String::from).or_else(||row["issue.id"].as_u64().map(|i|i.to_string())),"timestamp":row["timestamp"].as_str(),"type":symbol(row["error.type"].as_str().unwrap_or("")),"release":symbol(row["release"].as_str().unwrap_or(""))})).collect::<Vec<_>>()})
+            for row in data["data"].as_array_mut().context("events")? {
+                if let Some(id) = row["issue.id"].as_u64() {
+                    row["issue.id"] = json!(id.to_string());
+                }
+            }
         }
-        Releases(p) => {
-            json!({"project_releases":data.as_array().context("releases")?.iter().filter(|r|r["dateCreated"].as_str().and_then(|d|DateTime::parse_from_rfc3339(d).ok()).is_some_and(|t|t>=now-chrono::Duration::minutes(p.minutes.into()))).take(10).map(|r|json!({"version":r["version"].as_str().map(|s|s.chars().take(100).collect::<String>()),"created":r["dateCreated"].as_str()})).collect::<Vec<_>>()})
-        }
+        Releases(_) => ensure!(data.is_array(), "releases"),
         _ => unreachable!(),
-    };
+    }
     Ok(super::apps::Summary {
-        data: projected,
+        data: plan.finish(data).await?,
         link,
     })
 }
@@ -618,8 +590,8 @@ mod tests {
         })
     }
 
-    #[test]
-    fn first_page_only_and_safe_fields() {
+    #[tokio::test]
+    async fn first_page_only_and_safe_fields() {
         let mut rows = Vec::new();
         for i in 345..354 {
             let mut current = row();
@@ -627,7 +599,9 @@ mod tests {
             rows.push(current);
         }
         let end = "2026-12-01T15:30:00Z".parse().unwrap();
-        let result = summarize(&Value::Array(rows), &source(), 30, end).unwrap();
+        let result = summarize(&Value::Array(rows), &source(), 30, end)
+            .await
+            .unwrap();
         assert_eq!(result.from, "2026-12-01T15:00:00Z");
         assert_eq!(result.issues.len(), 5);
         let first = &result.issues[0];
@@ -642,13 +616,18 @@ mod tests {
             assert!(!summary.contains(forbidden));
         }
         assert_eq!(
-            safe_title(&json!({"title":"Visit evil.test"})),
+            Read::plan(PLUGIN, "details", json!({}))
+                .await
+                .unwrap()
+                .finish(json!({"title":"Visit evil.test"}))
+                .await
+                .unwrap()["category"],
             "Sentry issue"
         );
     }
 
-    #[test]
-    fn reject_wrong_targets_and_unknown_counts() {
+    #[tokio::test]
+    async fn reject_wrong_targets_and_unknown_counts() {
         let valid = json!({"organization":{"slug":"shops"},"slug":"checkout","id":"21"});
         assert_eq!(project_id(&valid, &source()).unwrap(), "21");
         assert!(
@@ -679,7 +658,11 @@ mod tests {
         ] {
             let mut issue = row();
             issue[field] = bad;
-            assert!(summarize(&json!([issue]), &source(), 10, Utc::now()).is_err());
+            assert!(
+                summarize(&json!([issue]), &source(), 10, Utc::now())
+                    .await
+                    .is_err()
+            );
         }
     }
 
@@ -742,11 +725,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stack_omits_private_context_and_dependencies() {
+    #[tokio::test]
+    async fn stack_omits_private_context_and_dependencies() {
         let event = json!({"entries":[{"type":"exception","data":{"values":[{"stacktrace":{"frames":[{"inApp":false,"filename":"remote"},{"inApp":true,"filename":"/private/service.rs","lineNo":7,"function":"checkout","vars":{"secret":"private"},"context":["private"]}]}}]}}]});
         assert_eq!(
-            frames(&event).unwrap(),
+            Read::plan(PLUGIN, "stack", json!({}))
+                .await
+                .unwrap()
+                .finish(event)
+                .await
+                .unwrap()["in_app_frames"],
             json!([{"file":"service.rs","line":7,"function":"checkout"}])
         );
     }
