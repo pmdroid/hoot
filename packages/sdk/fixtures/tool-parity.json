@@ -4,6 +4,7 @@
     "slack_read_thread",
     "slack_search_messages",
     "slack_set_response_mode",
+    "thread_project",
     "hoot_list_connections",
     "hoot_manage_connection",
     "memory_search",

@@ -321,7 +321,7 @@ async fn investigate_with_context(
     if !app.config.limits.accepts(&job.text) {
         return Ok(explain(job, Gap::Size, None));
     }
-    if initial.missing {
+    if initial.missing && !queue::history::project::direct(&job.text) {
         return Ok(Read::notice("I couldn't read the original Slack post. Could you paste the alert or share the incident time window?".into()));
     }
     let key = settings::run_secret(app, "openrouter", job.scope_revision).await?;
