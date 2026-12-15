@@ -36,7 +36,7 @@ Discovery checks the first 100 installations and up to ten pages of 30 repositor
 
 The nine tools run through the bundled [GitHub plugin](https://github.com/pmdroid/hoot/blob/main/plugins/github/index.ts). Hoot checks installation membership before every repository read and validates the repository, path and ref. It also decodes files, rejects binary and private key content and refreshes or signs credentials. The plugin chooses page sizes and keeps only shareable fields. Patches, check output, API links and private response fields are never returned. Excerpts stop at 120 lines, about 5000 bytes or 500 characters per line. Hoot removes patches and API links before the plugin sees a response. A read with more than 1 MiB remaining fails rather than returning a partial result. Check the GitHub App permissions, owner login and repository selection if data is missing. To remove access, disconnect GitHub in Apps and revoke the authorization in GitHub settings.
 
-Tool names, descriptions and input schemas stay in Hoot for now. Each tool calls one plugin handler with a stable ID:
+Tool names, descriptions, input schemas, examples and the GitHub agent instructions are declared in [`plugins/github/tools.ts`](https://github.com/pmdroid/hoot/blob/main/plugins/github/tools.ts) with the `@pmdroid/hoot` SDK and built into the bundled tool manifest. Hoot no longer has built-in definitions or core prompt text for these tools. Every tool is read-only. The instructions tell the model to discover repositories first, pass a branch, tag or SHA as `git_ref`, page excerpts with `start_line`, report partial lists, and use a pull request's `head_sha` for checks. Models only see the tools and instructions in channels where GitHub is connected and approved. Before each call Hoot still validates the arguments against its own limits, rechecks the live channel scope and installation membership, and refuses secret files. No earlier result, including one from another server, authorizes a later call. Each tool calls one plugin handler with a stable ID:
 
 | Tool | Handler |
 | --- | --- |
@@ -49,3 +49,9 @@ Tool names, descriptions and input schemas stay in Hoot for now. Each tool calls
 | `github_get_issue` | `issue` |
 | `github_pull_request_files` | `files` |
 | `github_checks` | `checks` |
+
+## Generated Apps screen
+
+The GitHub card and setup screen are declared in [plugins/github/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/github/setup.ts) and drawn by the shared Apps renderer. The screen asks for the GitHub App with its App ID, slug, owner and PEM file, or the App's user OAuth with an owner login. **Install on GitHub** starts the installation and **List repositories** tests it. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
+
+Until this Hoot build can run the plugin's setup reads, the generated entry is listed as unavailable and Apps keeps the screen described above. The [parity matrix](https://github.com/pmdroid/hoot/blob/main/packages/sdk/SETUP_PARITY.md) lists what remains before the built-in screen is removed.

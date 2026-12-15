@@ -16,6 +16,7 @@ pub mod providers;
 pub mod queue;
 pub mod settings;
 pub mod slack;
+pub mod telemetry;
 pub mod tools;
 mod types;
 pub mod web;
@@ -42,6 +43,8 @@ pub struct App {
     pub providers: Arc<dyn Providers>,
     pub policy: Arc<dyn AccessPolicy>,
     pub candidates: Arc<settings::Candidates>,
+    /// Reviewed Apps setup entries and the option reader.
+    pub setup: Arc<settings::setup::Setup>,
     /// The reviewed tool manifest compiled into this binary.
     pub(crate) tools: Arc<agent::Catalog>,
 }
@@ -59,7 +62,11 @@ impl App {
             .build()?;
         let config = Arc::new(config);
         let tools = Arc::new(agent::Catalog::bundled()?);
-        tracing::info!(revision = tools.revision(), "tool manifest");
+        tracing::info!(
+            event = "startup.tools",
+            revision = tools.revision(),
+            "tool manifest"
+        );
         Ok(Self {
             db,
             slack: Arc::new(slack::new(http.clone(), config.clone())),
@@ -68,6 +75,7 @@ impl App {
             http,
             policy: Arc::new(TeamPolicy),
             candidates: Arc::default(),
+            setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
         })
     }

@@ -4,6 +4,7 @@ import { client } from "./api";
 import { Dashboard } from "./Dashboard";
 import { SignIn } from "./SignIn";
 import { Mark } from "./shared";
+import { PLUGIN_ID } from "./setup";
 import type { Page, Settings, LoginSession } from "./types";
 
 const invited = new URLSearchParams(location.search).get("setup_channel");
@@ -12,34 +13,58 @@ if (invited && /^C[A-Z0-9]{1,63}$/.test(invited)) {
   history.replaceState(null, "", "/");
 }
 
+// `/?app=<id>` opens a generated setup screen. The host returns to it from an
+// OAuth redirect or App installation with `connect=connected|failed`.
+function appDestination(): { page: Page; message?: string } | undefined {
+  const query = new URLSearchParams(location.search);
+  const id = query.get("app");
+  if (!id || !PLUGIN_ID.test(id)) return undefined;
+  // Keep the address through a Slack sign-in, which returns to the root.
+  sessionStorage.setItem("hoot-app", id);
+  const result = query.get("connect");
+  return {
+    page: ("app:" + id) as Page,
+    message:
+      result === "connected"
+        ? "Connected. Saving did not share this app with any channel. Review channel access in Activation."
+        : result === "failed"
+          ? "The connection was not completed. Check the app's settings and try again."
+          : undefined,
+  };
+}
+
 type Destination = { page: Page; message?: string; failedLogin: boolean };
 type State = { session: LoginSession; settings?: Settings } | { error: unknown };
 function App() {
   const github = new URLSearchParams(location.search).get("github");
   const linear = new URLSearchParams(location.search).get("linear");
-  const [destination, setDestination] = useState<Destination>(() => ({
-    page:
-      github === "connected"
-        ? "apps"
-        : github === "failed"
-          ? "github"
-          : linear === "connected"
-            ? "apps"
-            : linear === "failed"
-              ? "linear"
-              : "home",
-    message:
-      github === "connected"
-        ? "GitHub connected. Review channel access in Apps."
-        : github === "failed"
-          ? "GitHub connection failed. Check the setup URL, installation owner and repository access, then try again."
-          : linear === "connected"
-            ? "Linear app connected. Review channel access in Apps."
-            : linear === "failed"
-              ? "Linear authorization failed. Check workspace access and try again."
-              : undefined,
-    failedLogin: new URLSearchParams(location.search).get("auth") === "denied",
-  }));
+  const [destination, setDestination] = useState<Destination>(() => {
+    const app = appDestination();
+    if (app) return { ...app, failedLogin: false };
+    return {
+      page:
+        github === "connected"
+          ? "apps"
+          : github === "failed"
+            ? "github"
+            : linear === "connected"
+              ? "apps"
+              : linear === "failed"
+                ? "linear"
+                : "home",
+      message:
+        github === "connected"
+          ? "GitHub connected. Review channel access in Apps."
+          : github === "failed"
+            ? "GitHub connection failed. Check the setup URL, installation owner and repository access, then try again."
+            : linear === "connected"
+              ? "Linear app connected. Review channel access in Apps."
+              : linear === "failed"
+                ? "Linear authorization failed. Check workspace access and try again."
+                : undefined,
+      failedLogin: new URLSearchParams(location.search).get("auth") === "denied",
+    };
+  });
   const [status, setStatus] = useState<State>();
   const [controller] = useState(() => new AbortController());
   useEffect(() => () => controller.abort(), [controller]);
@@ -47,6 +72,11 @@ function App() {
 
   useEffect(() => {
     if (failedLogin || linear || github) history.replaceState(null, "", "/");
+    else if (
+      destination.page.startsWith("app:") &&
+      new URLSearchParams(location.search).has("connect")
+    )
+      history.replaceState(null, "", location.pathname + "?app=" + destination.page.slice(4));
     const { signal } = controller;
     const request = client(signal);
     async function load() {
@@ -74,7 +104,14 @@ function App() {
       </main>
     );
   if ("session" in status && status.settings && status.session.role !== "anonymous") {
-    const safePage = page === "admins" && status.session.role !== "owner" ? "home" : page;
+    const saved = sessionStorage.getItem("hoot-app");
+    sessionStorage.removeItem("hoot-app");
+    const safePage =
+      page === "admins" && status.session.role !== "owner"
+        ? "home"
+        : page === "home" && saved && PLUGIN_ID.test(saved)
+          ? (("app:" + saved) as Page)
+          : page;
     return (
       <Dashboard
         initialMessage={message}

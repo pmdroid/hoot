@@ -120,6 +120,7 @@ pub fn router(app: App) -> Router {
         .route("/docs/{name}", get(guide))
         .merge(auth::routes())
         .merge(settings::routes())
+        .merge(settings::setup::routes())
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(secure))
         .with_state(app)

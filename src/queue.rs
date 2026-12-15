@@ -6,10 +6,85 @@ use uuid::Uuid;
 
 use crate::{App, Event, Job, Stage, Turn, Workspace, policy};
 
+/// Claims stop after this many attempts. The SQL below repeats the limit.
+pub const MAX_ATTEMPTS: i32 = 5;
+
+/// Why an event did or did not become a run. Reasons are stable log values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admission {
+    pub run: Option<Uuid>,
+    pub reason: &'static str,
+    pub reply_mode: Option<String>,
+}
+
+impl Admission {
+    fn ignored(reason: &'static str, reply_mode: Option<&str>) -> Result<Self> {
+        Ok(Self {
+            run: None,
+            reason,
+            reply_mode: reply_mode.map(Into::into),
+        })
+    }
+}
+
 /// Called before acknowledging an envelope. Smart and All accept new roots without a mention. Retries must not extend the follow-up window.
+/// Logs one `slack.admission` event per decision, including failures.
 pub async fn admit(app: &App, event: &Event) -> Result<bool> {
+    let started = std::time::Instant::now();
+    let result = admission(app, event).await;
+    let elapsed_ms = crate::telemetry::ms(started.elapsed());
+    let event_ref = event.event_id.as_str();
+    let channel = event.channel.as_str();
+    let ts = event.ts.as_str();
+    match &result {
+        Ok(a) if a.run.is_some() => tracing::info!(
+            event = "slack.admission",
+            outcome = "enqueued",
+            run_id = a.run.map(tracing::field::display),
+            reason = a.reason,
+            reply_mode = a.reply_mode.as_deref(),
+            mention = event.mention,
+            event_ref,
+            channel,
+            ts,
+            elapsed_ms,
+            "Slack message queued"
+        ),
+        Ok(a) => tracing::info!(
+            event = "slack.admission",
+            outcome = "ignored",
+            reason = a.reason,
+            reply_mode = a.reply_mode.as_deref(),
+            mention = event.mention,
+            event_ref,
+            channel,
+            ts,
+            elapsed_ms,
+            "Slack message not queued"
+        ),
+        Err(e) => {
+            let c = crate::telemetry::cause(e);
+            tracing::warn!(
+                event = "slack.admission",
+                outcome = "failed",
+                reason = c.reason,
+                cause = c.detail,
+                code = c.code.as_deref(),
+                mention = event.mention,
+                event_ref,
+                channel,
+                ts,
+                elapsed_ms,
+                "Slack message admission failed, Slack will redeliver"
+            )
+        }
+    }
+    Ok(result?.run.is_some())
+}
+
+async fn admission(app: &App, event: &Event) -> Result<Admission> {
     if event.team_id != app.config.team_id {
-        return Ok(false);
+        return Admission::ignored("other_workspace", None);
     }
 
     let mut tx = app.db.begin().await?;
@@ -27,17 +102,20 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
     .bind(&event.channel)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(ws) = ws else { return Ok(false) };
+    let Some(ws) = ws else {
+        return Admission::ignored("channel_not_active", None);
+    };
     let ws = ws.for_channel();
+    let mode = Some(ws.reply_mode.as_str());
 
     if !event.mention && ws.reply_mode == "mentions" {
-        return Ok(false);
+        return Admission::ignored("mentions_only", mode);
     }
     let opens_thread = event.mention
         || matches!(ws.reply_mode.as_str(), "all" | "smart")
         || crate::actions::stop_reading(&event.text);
     if !opens_thread && event.root == event.ts {
-        return Ok(false);
+        return Admission::ignored("not_in_thread", mode);
     }
     let inserted = sqlx::query(
         "INSERT INTO queue_inbox (team_id, generation, event_id, channel, ts)
@@ -51,14 +129,16 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
     .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 0 {
-        return Ok(false);
+        return Admission::ignored("duplicate", mode);
     }
 
     let id = Uuid::new_v4();
-    let request = policy::Request::admission(&ws, event, id);
+    // The run keeps exactly the grants this admission was decided on.
+    let snapshot: Vec<_> = ws.approved().cloned().collect();
+    let request = policy::Request::admission(&ws, event, id, &snapshot);
     if !policy::allow(app, &ws, &request, &mut *tx).await? {
         tx.commit().await?;
-        return Ok(false);
+        return Admission::ignored("policy_denied", mode);
     }
 
     // Reserve a position for overlapping turns. Only a verified speaker may
@@ -90,13 +170,13 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
         // Keep only the retry identifiers. A later mention must not turn a
         // replay of this ignored follow-up into a newly admitted question.
         tx.commit().await?;
-        return Ok(false);
+        return Admission::ignored("thread_inactive", mode);
     };
 
     sqlx::query(
         "INSERT INTO queue_runs (id, team_id, generation, channel, root, scope_revision,
-          actor, ts, text, cutoff, model_revision, model, tools, org, project, project_id, environment, mention)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
+          actor, ts, text, cutoff, model_revision, model, tools, org, project, project_id, environment, mention, grants)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
     )
     .bind(id)
     .bind(&event.team_id)
@@ -116,10 +196,24 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
     .bind(ws.project_id)
     .bind(ws.environment)
     .bind(event.mention)
+    .bind(sqlx::types::Json(&snapshot))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(true)
+    let reason = if event.event_id.starts_with("button:") {
+        "button"
+    } else if event.mention {
+        "mention"
+    } else if event.root == event.ts {
+        "ambient"
+    } else {
+        "follow_up"
+    };
+    Ok(Admission {
+        run: Some(id),
+        reason,
+        reply_mode: Some(ws.reply_mode),
+    })
 }
 
 /// One atomic claim, including recovery of expired leases. A run keeps the
@@ -154,11 +248,27 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
     .fetch_optional(&app.db)
     .await?;
     let Some(job) = job else { return Ok(None) };
-    if job.stage == Stage::Read
-        && (policy::verify_audience(app, &job).await.is_err() || !admit_speaker(app, &job).await?)
-    {
-        cancel(app, &job).await?;
-        return Ok(None);
+    if job.stage == Stage::Read {
+        let reason = if policy::verify_audience(app, &job).await.is_err() {
+            Some("audience_unverified")
+        } else if !admit_speaker(app, &job).await? {
+            Some("thread_closed")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            cancel(app, &job).await?;
+            tracing::info!(
+                event = "run.finish",
+                outcome = "cancelled",
+                reason,
+                run_id = %job.id,
+                stage = job.stage.as_str(),
+                attempt = job.attempts,
+                "run cancelled at claim"
+            );
+            return Ok(None);
+        }
     }
     Ok(Some(job))
 }
@@ -284,7 +394,15 @@ pub async fn confirm(app: &App, job: &Job, reply_ts: &str) -> Result<()> {
         (&job.team_id, job.generation, &job.channel, &job.root),
     )
     .await?;
-    if !changed {
+    if changed {
+        tracing::info!(
+            event = "slack.receipt",
+            outcome = "confirmed",
+            reason = "response",
+            ts = reply_ts,
+            "reply confirmed by the Slack response"
+        );
+    } else {
         // The echo and HTTP response describe a single Slack post. Whichever
         // arrives second is a no-op only when both receipts match exactly.
         let confirmed: bool = sqlx::query_scalar(
@@ -315,7 +433,23 @@ pub async fn confirm_echo(
     id: Uuid,
     ts: &str,
 ) -> Result<bool> {
-    record_receipt(db, id, ts, None, (team, generation, channel, root)).await
+    let changed = record_receipt(db, id, ts, None, (team, generation, channel, root)).await?;
+    // Echoes of replies already confirmed by the HTTP response are routine.
+    if changed {
+        tracing::info!(
+            event = "slack.receipt",
+            outcome = "confirmed",
+            reason = "echo",
+            run_id = %id,
+            channel,
+            ts,
+            "reply confirmed by the Socket Mode echo"
+        );
+        tracing::info!(event = "run.finish", outcome = "sent", run_id = %id, "run finished");
+    } else {
+        tracing::debug!(event = "slack.receipt", outcome = "ignored", run_id = %id, "echo for a settled run");
+    }
+    Ok(changed)
 }
 
 async fn record_receipt(
@@ -371,12 +505,7 @@ async fn record_receipt(
 
 /// Only for retryable reads and *definitive* Slack rejections (e.g. 429).
 pub async fn retry(app: &App, job: &Job) -> Result<()> {
-    let next = match job.stage {
-        Stage::Read => "read",
-        Stage::Send => "send",
-        Stage::Reconcile => "reconcile",
-    };
-    release(app, job, next).await
+    release(app, job, job.stage.as_str()).await
 }
 
 pub async fn cancel(app: &App, job: &Job) -> Result<()> {
@@ -408,16 +537,45 @@ async fn release(app: &App, job: &Job, next: &str) -> Result<()> {
 /// Conversation content has a shorter lifetime than delivery deduplication.
 pub async fn cleanup(app: &App) -> Result<()> {
     // Enqueue each due watch under a row lock, without holding it while calling Linear.
+    // A follow-up keeps its parent's grants and never gains newer ones.
     sqlx::query("WITH due AS (
       UPDATE queue_runs SET next_poll=now()+interval '5 minutes'
       WHERE id IN (SELECT r.id FROM queue_runs r JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
        WHERE w.active AND r.team_id=$1 AND r.generation=$2 AND r.stage='sent' AND r.next_poll<=now() AND r.expires_at>now()
        ORDER BY next_poll LIMIT 10 FOR UPDATE OF r SKIP LOCKED) RETURNING *)
-      INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,actor,ts,text,cutoff,model_revision,model,tools,org,project,project_id,environment,mention,admitted,watch_parent)
-      SELECT gen_random_uuid(),team_id,generation,channel,root,scope_revision,actor,'watch:'||gen_random_uuid()::text,'Linear follow-up',cutoff,model_revision,model,tools,org,project,project_id,environment,false,true,id FROM due")
+      INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,actor,ts,text,cutoff,model_revision,model,tools,org,project,project_id,environment,mention,admitted,watch_parent,grants)
+      SELECT gen_random_uuid(),team_id,generation,channel,root,scope_revision,actor,'watch:'||gen_random_uuid()::text,'Linear follow-up',cutoff,model_revision,model,tools,org,project,project_id,environment,false,true,id,COALESCE(grants,'[]') FROM due")
     .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await?;
+    // Runs that expire before a terminal stage are silent failures. Name them.
+    let expired: Vec<(Uuid, String, i32)> = sqlx::query_as(
+        "DELETE FROM queue_runs WHERE team_id=$1 AND expires_at <= now() RETURNING id, stage, attempts",
+    )
+    .bind(&app.config.team_id)
+    .fetch_all(&app.db)
+    .await?;
+    let unfinished = expired
+        .iter()
+        .filter(|(_, stage, _)| matches!(stage.as_str(), "read" | "send" | "reconcile"));
+    for (id, stage, attempts) in unfinished.clone().take(50) {
+        tracing::warn!(
+            event = "run.finish",
+            outcome = "expired",
+            reason = if *attempts >= MAX_ATTEMPTS { "attempts_exhausted" } else { "not_finished" },
+            run_id = %id,
+            stage = stage.as_str(),
+            attempt = attempts,
+            "run expired before it finished"
+        );
+    }
+    if unfinished.clone().count() > 50 {
+        tracing::warn!(
+            event = "queue.expire",
+            outcome = "expired",
+            count = unfinished.count(),
+            "more unfinished runs expired than were logged"
+        );
+    }
     for stmt in [
-        "DELETE FROM queue_runs WHERE team_id=$1 AND expires_at <= now()",
         "DELETE FROM queue_threads t WHERE team_id=$1 AND active_until < now() - interval '24 hours'
          AND NOT EXISTS (
             SELECT FROM queue_runs r WHERE r.team_id=t.team_id AND r.generation=t.generation

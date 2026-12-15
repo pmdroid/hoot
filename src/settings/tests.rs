@@ -453,3 +453,51 @@ async fn channel_upgrade_preserves_approvals_and_existing_scope(db: PgPool) -> a
     assert!(!channels[1].active && channels[1].reply_mode == "threads");
     Ok(())
 }
+
+async fn get_apps(app: &App, headers: &HeaderMap) -> (StatusCode, Value) {
+    let mut request = Request::get("/api/apps").body(HttpBody::empty()).unwrap();
+    request.headers_mut().extend(headers.clone());
+    let response = routes()
+        .with_state(app.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[test]
+fn bundled_apps_manifest_is_a_supported_version() {
+    assert_eq!(apps::MANIFEST["version"], apps::MANIFEST_VERSION);
+    let plugins = apps::MANIFEST["plugins"].as_array().unwrap();
+    // Every entry is discovered from plugins/<id>/setup.ts and carries its
+    // content revision, which option reads and saves must echo.
+    for plugin in plugins {
+        assert!(plugin["id"].is_string() && plugin["revision"].is_string());
+    }
+}
+
+#[tokio::test]
+async fn apps_metadata_needs_a_dashboard_session() {
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://hoot@127.0.0.1:1/unused")
+        .unwrap();
+    let app = App::new(db, config()).unwrap();
+    let (status, data) = get_apps(&app, &HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(data.get("manifest").is_none());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn apps_metadata_is_served_to_admins_only(db: PgPool) {
+    let app = fixtures::app(db).await;
+    let member = auth::test_headers(&app, "U2").await;
+    assert_eq!(get_apps(&app, &member).await.0, StatusCode::FORBIDDEN);
+    let admin = auth::admin_headers(&app).await;
+    let (status, data) = get_apps(&app, &admin).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["manifest"], *apps::MANIFEST);
+    assert_eq!(data["connections"], json!({}));
+}

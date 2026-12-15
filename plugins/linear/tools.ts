@@ -1,0 +1,186 @@
+// Model-facing Linear tools. Each binds to an operation the planner in
+// index.ts already runs, and every constraint mirrors the host's own check in
+// src/tools.rs (Action::valid) and src/providers/linear.rs (issue_key). The
+// host revalidates every call, gates it on the channel's live connection and
+// writer access, and turns writes and follows into confirmed proposals.
+// `access` and the intermediate GraphQL steps stay internal: no tool binds them.
+import { defineTools, tool, z } from "../../packages/sdk/tools";
+import plugin from "./index";
+
+/** Nonblank text without control characters except newlines, as the host checks. */
+const text = (max: number, what: string) =>
+  z
+    .string()
+    .min(1)
+    .max(max)
+    // oxlint-disable-next-line no-control-regex -- Rejects control characters like the host.
+    .regex(/^(?=[\s\S]*\S)[^\u0000-\u0009\u000B-\u001F\u007F-\u009F]*$/)
+    .describe(`${what} Nonblank, up to ${max} UTF-8 bytes, no control characters.`);
+
+const identifier = z
+  .string()
+  .regex(/^[A-Z0-9]{1,32}-[1-9][0-9]{0,9}$/)
+  .describe(
+    "Issue key such as ENG-42: the uppercase team key, a hyphen and the issue number without leading zeros.",
+  );
+
+const team = (what: string) =>
+  z
+    .string()
+    .regex(/^[A-Z0-9]{1,32}$/)
+    .describe(`${what} Uppercase team key such as ENG from linear_list_teams, not the team name.`);
+
+const after = text(
+  512,
+  "Cursor for the next page. Copy next_cursor from the previous result exactly. Omit for the first page.",
+);
+
+const directory = (what: string) =>
+  z.strictObject({
+    query: text(100, `Optional ${what} filter. Omit to list everything visible.`).optional(),
+    after: after.optional(),
+  });
+
+const project = (what: string) =>
+  text(256, `${what} Exact project name or project ID from linear_list_projects.`);
+
+const READ = ["linear"];
+const WRITE = ["linear", "writer"];
+
+export default defineTools({
+  plugin,
+  displayName: "Linear",
+  description:
+    "Linear teams, projects and issues in the connected workspace, with confirmed drafts for new issues, comments, status changes and follows.",
+  instructions: [
+    "Teams own issues and have short uppercase keys such as ENG. Projects are optional groupings that can span teams, so an issue can have no project.",
+    "An issue key such as ENG-42 names one issue: read it with linear_issue and never search for it.",
+    "For open, current or backlog work call linear_list_open_issues directly, for all teams or one team key. It needs no project or keyword and includes issues without a project, so an empty project or project list does not mean a team has no open work.",
+    "Use linear_search_issues only for words in titles.",
+    "Resolve team names with linear_list_teams and project names with linear_list_projects or linear_get_project. Never guess keys or IDs.",
+    "Lists are paged: pass next_cursor as after to continue and say when results are partial.",
+    "When several teams or projects match, or Hoot returns a clarification, ask the user one focused question.",
+    "An empty page is a real result, not missing access or an error.",
+  ].join(" "),
+  writeInstructions: [
+    "Follow and any offered issue, comment or status tools only draft a proposal. Use them only when the current speaker explicitly asks.",
+    "Hoot shows the exact preview and applies it only after the requester confirms in this thread, so never say a draft was applied.",
+    "Without those write tools the connection is read-only: say so instead of drafting.",
+    "For a new issue a team key alone is enough. A project is added only when requested, and the description is optional. For a test issue for a clear team, draft a short title.",
+    "For a status change use the exact workflow state name.",
+    "Omit unknown fields and ask about an unresolved material choice instead of guessing.",
+  ].join(" "),
+  tools: [
+    tool({
+      name: "issue",
+      operation: "issue",
+      access: "read",
+      capabilities: READ,
+      description:
+        "Read the title, current status and project of one Linear issue by its key, such as ENG-42. Works for issues without a project. For title words use linear_search_issues. To browse open work use linear_list_open_issues.",
+      input: z.strictObject({ identifier }),
+      example: { identifier: "ENG-42" },
+    }),
+    tool({
+      name: "list_projects",
+      operation: "Projects",
+      access: "read",
+      capabilities: READ,
+      description:
+        "Find visible Linear projects with IDs, status and team keys, up to 20 per page. Optional name filter. Pass next_cursor as after for more and report partial results. For one exact project use linear_get_project. A project with no issues does not mean its teams have no open work.",
+      input: directory("project name substring"),
+      example: { query: "Checkout" },
+    }),
+    tool({
+      name: "list_teams",
+      operation: "Teams",
+      access: "read",
+      capabilities: READ,
+      description:
+        "Find visible Linear teams and their keys by name or key, up to 30 per page. Use a key to list open issues or draft an issue for a team. Pass next_cursor as after for more. For project names use linear_list_projects.",
+      input: directory("team name substring or exact team key"),
+      example: { query: "Engineering" },
+    }),
+    tool({
+      name: "get_project",
+      operation: "GetProject",
+      access: "read",
+      capabilities: READ,
+      description:
+        "Read one Linear project by exact name or discovered ID: status, start and target dates, and team keys. For a partial name list projects first. When several projects match Hoot returns a clarification: ask which one.",
+      input: z.strictObject({ project: project("Project to read.") }),
+      example: { project: "Checkout" },
+    }),
+    tool({
+      name: "list_open_issues",
+      operation: "OpenIssues",
+      access: "read",
+      capabilities: READ,
+      description:
+        "Browse open Linear issues in triage, backlog, unstarted or started states, up to ten per page, including issues without a project. Needs no project or keyword. Omit team for all visible teams. Pass next_cursor as after to continue. For title words use linear_search_issues.",
+      input: z.strictObject({
+        team: team("Optional team to list.").optional(),
+        after: after.optional(),
+      }),
+      example: { team: "ENG" },
+    }),
+    tool({
+      name: "search_issues",
+      operation: "Search",
+      access: "read",
+      capabilities: READ,
+      description:
+        "Match a substring in Linear issue titles across visible teams, optionally within one project, and return up to ten issues in any state. Descriptions are not searched. For a known key use linear_issue. To browse open work use linear_list_open_issues.",
+      input: z.strictObject({
+        query: text(100, "Words to find in issue titles."),
+        project: project("Optional project to search in.").optional(),
+      }),
+      example: { query: "timeout" },
+    }),
+    tool({
+      name: "create_issue",
+      operation: "Create",
+      access: "write",
+      capabilities: WRITE,
+      description:
+        "Draft a new Linear issue for confirmation, only on explicit request. Summarize the request in the title. A team key alone creates an issue without a project. Include a project only when requested. The description is optional. Omit unknown fields and ask about ambiguous choices. Nothing is created until the requester confirms.",
+      input: z.strictObject({
+        team: team("Team that owns the issue. Required without a project.").optional(),
+        project: project("Optional project, only when requested.").optional(),
+        title: text(180, "Short issue title."),
+        description: text(1500, "Optional issue description in Markdown.").optional(),
+      }),
+      example: { team: "ENG", title: "Fix checkout timeout" },
+    }),
+    tool({
+      name: "comment",
+      operation: "Comment",
+      access: "write",
+      capabilities: WRITE,
+      description:
+        "Draft a comment on an existing Linear issue for confirmation, only on explicit request. Nothing is posted until the requester confirms in this thread. For a status change use linear_update_status.",
+      input: z.strictObject({ identifier, body: text(1500, "Comment text in Markdown.") }),
+      example: { identifier: "ENG-42", body: "Ready for review" },
+    }),
+    tool({
+      name: "update_status",
+      operation: "Status",
+      access: "write",
+      capabilities: WRITE,
+      description:
+        "Draft a workflow state change for one Linear issue for confirmation, only on explicit request. Use the exact state name from the request and never guess. Nothing changes until the requester confirms.",
+      input: z.strictObject({ identifier, status: text(80, "Exact workflow state name.") }),
+      example: { identifier: "ENG-42", status: "In Progress" },
+    }),
+    tool({
+      name: "follow_issue",
+      operation: "Follow",
+      access: "write",
+      capabilities: READ,
+      description:
+        "On explicit request, propose following one Linear issue's state and linked pull requests in this thread for 24 hours. The requester confirms before following starts. For a one-time check use linear_issue.",
+      input: z.strictObject({ identifier }),
+      example: { identifier: "ENG-42" },
+    }),
+  ],
+});

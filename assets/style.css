@@ -342,3 +342,36 @@ nav .guide-link { align-self: center; white-space: nowrap; font-weight: 500; col
   nav button { font-size: 12px }
   nav .guide-link svg { display: none }
 }
+
+/* Generated Apps setup screens. Only manifest text is drawn; no plugin styles. */
+.monogram {
+  display: inline-grid; place-items: center; flex-shrink: 0;
+  border-radius: 9px; background: var(--action); color: var(--paper); font-weight: 700;
+}
+textarea {
+  display: block; width: 100%; min-height: 96px; resize: vertical;
+  background: var(--paper); border-radius: 8px; border: 1px solid #d9d0e8;
+  padding: 10px 11px; color: var(--ink); font: inherit; font-weight: 400;
+}
+input[type=checkbox], input[type=radio] { display: inline-block; width: 18px; height: 18px; min-height: 0; padding: 0; margin: 2px 0 0; accent-color: var(--action); flex-shrink: 0 }
+input[type=file] { padding: 8px }
+[aria-invalid=true] { border-color: var(--warn) }
+.field-error { color: var(--warn); font-weight: 600 }
+.choice, .toggle { display: flex; align-items: flex-start; gap: 10px; font-weight: 600 }
+.choice small { font-weight: 400 }
+.toggle input[type=checkbox] { appearance: none; width: 36px; height: 20px; border-radius: 10px; background: var(--line); position: relative; cursor: pointer; transition: background .15s }
+.toggle input[type=checkbox]::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--paper); transition: transform .15s }
+.toggle input[type=checkbox]:checked { background: var(--action) }
+.toggle input[type=checkbox]:checked::after { transform: translateX(16px) }
+.guide { padding-left: 1.3em; display: grid; gap: 8px; color: var(--muted) }
+.guide li::marker { font-weight: 700; color: var(--accent) }
+.plain { list-style: none; padding: 0 }
+.chips .badge { cursor: pointer }
+.option { cursor: pointer }
+.option.active { background: var(--base); box-shadow: inset 3px 0 0 var(--accent) }
+.option[aria-selected=true] { color: var(--accent) }
+.option.more { justify-content: center; color: var(--accent); border-top: 1px solid var(--line) }
+.menu-note { padding: 10px 12px; border-top: 1px solid var(--line); justify-items: start }
+.menu-note small { color: var(--warn) }
+.menu .options { margin: 0; padding: 0; list-style: none }
+@media (prefers-reduced-motion: reduce) { .toggle input[type=checkbox], .toggle input[type=checkbox]::after { transition: none } }
