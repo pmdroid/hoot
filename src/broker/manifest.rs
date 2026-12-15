@@ -102,6 +102,8 @@ pub(crate) struct Connection {
     pub exchange_body: serde_json::Value,
     #[serde(default)]
     pub exchange_extra: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub exhausted_header: Option<String>,
     pub omit: Vec<String>,
     pub paths: BTreeMap<String, String>,
     pub citations: BTreeMap<String, String>,
@@ -546,6 +548,12 @@ impl Declaration {
                             && !c.prerequisites.contains(name)
                             && extra.is_object()
                             && merge_exchange_body(&c.exchange_body, extra).is_ok()
+                    })
+                    && c.exhausted_header.as_deref().is_none_or(|name| {
+                        name.len() <= 128
+                            && name.len() > 2
+                            && name.to_ascii_lowercase().starts_with("x-")
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                     })
                     && c.headers
                         .iter()

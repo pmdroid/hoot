@@ -34,6 +34,18 @@ impl Context {
                     }).to_string(),
                 ));
             }
+            Err(Failure::Read(reason)) => {
+                self.notes.lock().unwrap().unavailable.push("plugin");
+                return Ok(ToolOutput::text(
+                    json!({
+                        "provider":"plugin",
+                        "operation_failed":true,
+                        "reason":reason.reason(),
+                        "scope":reason.scope()
+                    })
+                    .to_string(),
+                ));
+            }
             Err(e) => {
                 let _ = self.failure.set(e);
                 return Err(e);

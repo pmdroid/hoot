@@ -113,6 +113,42 @@ test("connection exchange_extra adds per-operation token permissions only", () =
     expect(() => app(bad as any)).toThrow("exchange extra");
 });
 
+test("exhausted_header must be a private x- header name", () => {
+  const app = (exhausted_header?: string) =>
+    defineAccess({
+      plugin: "sample",
+      origins: [API],
+      credential: credential.privateKey({
+        issuerLabel: "App ID",
+        extraFields: [{ name: "installation", label: "Installation", kind: "text", max_bytes: 20 }],
+        exchange: {
+          origin: API,
+          route: "/app/installations/{installation}/access_tokens",
+          tokenField: "token",
+        },
+      }),
+      operations: { repo: http.get(API, "/repos/{owner}/{repo}") },
+      connection: {
+        resource: "owner",
+        oauth: "sample",
+        discovery: "repo",
+        prerequisites: [],
+        headers: {},
+        exchange_body: {},
+        ...(exhausted_header !== undefined && { exhausted_header }),
+        omit: [],
+        paths: {},
+        citations: {},
+        labels: {},
+        patterns: { owner: "[a-z0-9-]+" },
+      },
+    });
+  expect(app().connection?.exhausted_header).toBeUndefined();
+  expect(app("x-ratelimit-remaining").connection?.exhausted_header).toBe("x-ratelimit-remaining");
+  for (const bad of ["ratelimit-remaining", "x", "x-", "x bad", "x_header"])
+    expect(() => app(bad)).toThrow("shared connection");
+});
+
 test("the GitHub declaration requests only the optional permissions each operation needs", () => {
   const operations = Object.keys(githubAccess.operations!);
   const extra = githubAccess.connection!.exchange_extra!;
@@ -134,6 +170,7 @@ test("the GitHub declaration requests only the optional permissions each operati
   expect(githubAccess.connection!.exchange_body).toEqual({
     permissions: { contents: "read", issues: "read", pull_requests: "read", checks: "read" },
   });
+  expect(githubAccess.connection!.exhausted_header).toBe("x-ratelimit-remaining");
 });
 
 test("origins must be bare HTTPS origins and cover every operation", () => {

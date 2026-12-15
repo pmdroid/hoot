@@ -36,6 +36,7 @@ export default defineAccess({
       job: { permissions: { actions: "read" } },
       statuses: { permissions: { statuses: "read" } },
     },
+    exhausted_header: "x-ratelimit-remaining",
     omit: ["patch", "url", "_links", "*_url"],
     patterns: {
       owner: "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?",

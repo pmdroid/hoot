@@ -492,6 +492,7 @@ impl Budget {
                 None if state.results.is_empty() => return Err(failure.unwrap_or(Failure::Model)),
                 None => match failure {
                     Some(Failure::Unavailable | Failure::App(_)) => "provider_failed",
+                    Some(Failure::Read(reason)) => reason.reason(),
                     Some(Failure::Temporary(_)) => "model_temporary",
                     Some(Failure::Stopped(gap)) => gap.description().0,
                     _ => "investigation_failed",

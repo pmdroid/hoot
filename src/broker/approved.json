@@ -148,7 +148,8 @@
           "commit_pulls": "https://github.com/{owner}/{repo}/commit/{sha}",
           "statuses": "https://github.com/{owner}/{repo}",
           "annotations": "https://github.com/{owner}/{repo}"
-        }
+        },
+        "exhausted_header": "x-ratelimit-remaining"
       }
     },
     "linear": {

@@ -45,6 +45,7 @@ pub(crate) const FIXTURE_APPROVAL: &str = r#"{
           "repo": {"permissions": {"actions": "read"}},
           "extra": {"permissions": {"deployments": "read"}}
         },
+        "exhausted_header": "x-fixture-remaining",
         "omit": [],
         "paths": {},
         "citations": {},
@@ -368,6 +369,14 @@ fn host_rejects_declarations_the_sdk_would_reject() {
         ),
         ("/plugins/1/credential/headers/0/name", json!("Cookie")),
         ("/plugins/1/credential/headers/0/name", json!("Mcp-Method")),
+        (
+            "/plugins/2/connection/exhausted_header",
+            json!("ratelimit-remaining"),
+        ),
+        (
+            "/plugins/2/connection/exhausted_header",
+            json!("x bad header"),
+        ),
         ("/plugins/1/credential/headers/0/name", json!("MCP-NAME")),
     ] {
         let original = manifest.pointer(path).unwrap().clone();
@@ -964,16 +973,22 @@ async fn rejected_widened_exchange_fails_only_that_call() {
     let b = broker(&Memory::default(), &url);
     let resource = json!({"owner": "acme"});
     *service.reject_extra.lock().unwrap() = true;
-    assert!(
-        b.connected_read(
+    let rejected = match b
+        .connected_read(
             "app_fixture",
             "repo",
             json!({"repo": "hoot"}),
             &resource,
-            &key
+            &key,
         )
         .await
-        .is_err()
+    {
+        Err(error) => error,
+        Ok(_) => panic!("expected rejected exchange"),
+    };
+    assert_eq!(
+        rejected.downcast_ref::<ReadFailure>(),
+        Some(&ReadFailure::Denied)
     );
     assert_eq!(
         service.exchanges.lock().unwrap().as_slice(),
@@ -1050,6 +1065,112 @@ fn exchange_extras_are_validated_and_pinned_to_approval() {
     let registry = Registry::new(manifest::parse(&manifest.to_string()).unwrap(), &altered);
     assert_eq!(registry.rejected().len(), 1);
     assert!(registry.get("app_fixture").is_err());
+}
+
+#[tokio::test]
+async fn read_statuses_map_to_fixed_classes_and_never_echo_provider_bodies() {
+    use axum::http::{HeaderName, HeaderValue};
+    use std::collections::VecDeque;
+    type Script = (u16, Vec<(&'static str, &'static str)>);
+    let responses = Arc::new(Mutex::new(VecDeque::<Script>::new()));
+    let requests = Arc::new(Mutex::new(0usize));
+    let queued = responses.clone();
+    let seen = requests.clone();
+    let router = Router::new().fallback(any(move || {
+        let queued = queued.clone();
+        let seen = seen.clone();
+        async move {
+            *seen.lock().unwrap() += 1;
+            let (code, headers) = queued
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted status response");
+            let mut response = (
+                StatusCode::from_u16(code).unwrap(),
+                Json(json!({"message": "PLANTED"})),
+            )
+                .into_response();
+            for (name, value) in headers {
+                response.headers_mut().insert(
+                    HeaderName::from_static(name),
+                    HeaderValue::from_static(value),
+                );
+            }
+            response
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let b = broker(&Memory::default(), &url);
+    let resource = json!({"owner": "acme"});
+    let (capture, _guard) = crate::telemetry::capture::Capture::start();
+    let cases: [Script; 10] = [
+        (403, vec![]),
+        (401, vec![]),
+        (404, vec![]),
+        (410, vec![]),
+        (403, vec![("retry-after", "30")]),
+        (403, vec![("x-fixture-remaining", "0")]),
+        (403, vec![("x-fixture-remaining", "12")]),
+        (422, vec![]),
+        (429, vec![]),
+        (500, vec![]),
+    ];
+    let expected = [
+        (ReadFailure::Denied, 1),
+        (ReadFailure::Denied, 1),
+        (ReadFailure::NotFound, 1),
+        (ReadFailure::NotFound, 1),
+        (ReadFailure::RateLimited, 1),
+        (ReadFailure::RateLimited, 1),
+        (ReadFailure::Denied, 1),
+        (ReadFailure::ProviderFailed, 1),
+        (ReadFailure::RateLimited, 3),
+        (ReadFailure::ProviderFailed, 3),
+    ];
+    for ((code, headers), (reason, attempts)) in cases.into_iter().zip(expected) {
+        {
+            let mut queue = responses.lock().unwrap();
+            for _ in 0..attempts {
+                queue.push_back((code, headers.clone()));
+            }
+            queue.push_back((200, vec![]));
+        }
+        let before = *requests.lock().unwrap();
+        let error = match b
+            .connected_read(
+                "app_fixture",
+                "plain",
+                json!({}),
+                &resource,
+                "Bearer oauth-token",
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("expected classified failure for {code}"),
+        };
+        assert_eq!(error.downcast_ref::<ReadFailure>(), Some(&reason), "{code}");
+        assert_eq!(error.to_string(), reason.reason());
+        assert!(!error.to_string().contains("PLANTED"));
+        assert_eq!(*requests.lock().unwrap() - before, attempts, "{code}");
+        let next = b
+            .connected_read(
+                "app_fixture",
+                "plain",
+                json!({}),
+                &resource,
+                "Bearer oauth-token",
+            )
+            .await
+            .unwrap();
+        assert_eq!(next.data, json!({"ok": true}), "{code}");
+        assert_eq!(*requests.lock().unwrap() - before, attempts + 1, "{code}");
+    }
+    capture.assert_safe(&["PLANTED"]);
+    server.abort();
 }
 
 #[test]
