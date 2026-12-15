@@ -22,6 +22,20 @@ pub(super) fn text<'a>(fields: &'a Fields, name: &str) -> Result<&'a str> {
     Ok(value)
 }
 
+pub(super) fn api_headers(d: &Declaration, fields: &Fields) -> Result<Headers> {
+    let Credential::ApiKey { headers, .. } = &d.credential else {
+        anyhow::bail!("unexpected credentials")
+    };
+    headers
+        .iter()
+        .map(|h| {
+            let mut value = Zeroizing::new(h.prefix.clone());
+            value.push_str(text(fields, &h.field)?);
+            Ok((h.name.clone(), value))
+        })
+        .collect()
+}
+
 pub(super) async fn headers(
     broker: &Broker,
     declaration: &Declaration,
@@ -31,20 +45,13 @@ pub(super) async fn headers(
     let plugin = declaration.plugin.as_str();
     match &declaration.credential {
         Credential::HostAuthorization { .. } => anyhow::bail!("requires host connection"),
-        Credential::ApiKey { headers, .. } => {
+        Credential::ApiKey { .. } => {
             let fields = broker
                 .store
                 .fields(plugin, connection)
                 .await?
                 .context("credential is not configured")?;
-            headers
-                .iter()
-                .map(|h| {
-                    let mut value = Zeroizing::new(h.prefix.clone());
-                    value.push_str(text(&fields, &h.field)?);
-                    Ok((h.name.clone(), value))
-                })
-                .collect()
+            api_headers(declaration, &fields)
         }
         Credential::Oauth2 { .. } => {
             let header =

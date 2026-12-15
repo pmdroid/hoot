@@ -210,11 +210,11 @@ async fn replays_the_sdk_option_exchanges() {
         let source = entry.source(ex["source"].as_str().unwrap()).unwrap();
         // The planner turns the exchange args into these read options.
         let input = json!({"operation": source.operation, "args": ex["args"], "results": []});
-        let step = crate::plugins::run(&planner, input.clone()).await.unwrap();
+        let step = planner.run(input.clone()).await.unwrap();
         assert_eq!(step["read"]["options"], ex["args"], "{}", ex["about"]);
         let mut input = input;
         input["results"] = json!([ex["result"]]);
-        let done = crate::plugins::run(&planner, input).await.unwrap();
+        let done = planner.run(input).await.unwrap();
         let data = done["done"]["data"].as_object().unwrap().clone();
         let (options, cursor) = host::options(source, data).unwrap();
         assert_eq!(Value::Array(options), ex["options"], "{}", ex["about"]);

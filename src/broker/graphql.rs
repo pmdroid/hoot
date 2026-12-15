@@ -56,6 +56,7 @@ fn data(mut response: Value) -> Result<Value> {
 async fn send(
     http: &reqwest::Client,
     key: &str,
+    plugin: &'static str,
     plan: Planned,
     success_field: Option<&str>,
     #[cfg(test)] endpoint: Option<&str>,
@@ -94,20 +95,14 @@ async fn send(
         if read
             && let Err(e) = &response
             && let Some(delay) = e.downcast_ref::<retry::Temporary>()
-            && retry::wait(
-                plan.source.id,
-                attempt,
-                *delay,
-                crate::diag::classify(e).0.label(),
-            )
-            .await
+            && retry::wait(plugin, attempt, *delay, crate::diag::classify(e).0.label()).await
         {
             attempt += 1;
         } else {
             break response;
         }
     };
-    crate::diag::provider(plan.source.id, &plan.operation, start, &result, true, read);
+    crate::diag::provider(plugin, &plan.operation, start, &result, true, read);
     result
 }
 
@@ -120,9 +115,10 @@ impl Broker {
         variables: Value,
     ) -> Result<Value> {
         ensure!(operation.starts_with("setup_"), "not a setup operation");
+        let source = super::bundled_source(plugin).context("missing plugin")?;
         let request = plan(
             self.registry.get(plugin)?,
-            super::bundled_source(plugin).context("missing plugin")?,
+            source,
             operation,
             Access::Read,
             0,
@@ -133,6 +129,7 @@ impl Broker {
         send(
             &self.http,
             key,
+            source.id,
             request,
             None,
             #[cfg(test)]
@@ -183,6 +180,7 @@ pub(crate) async fn invoke(
             send(
                 http,
                 key,
+                source.id,
                 request,
                 success_field,
                 #[cfg(test)]

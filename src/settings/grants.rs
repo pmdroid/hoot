@@ -11,7 +11,6 @@ use axum::{
     response::Redirect,
 };
 use sqlx::{Postgres, Transaction};
-use std::sync::Arc;
 
 pub(crate) struct PgStore(pub App);
 
@@ -288,8 +287,10 @@ impl Store for PgStore {
     }
 }
 
-pub(crate) fn broker(app: &App) -> Broker {
-    Broker::bundled(app.http.clone(), Arc::new(PgStore(app.clone())))
+async fn broker(app: &App, plugin: &str) -> Result<Broker, ApiError> {
+    let snapshot = crate::registry::load(app, None).await?;
+    let release = snapshot.installed.get(plugin).ok_or_else(stale)?;
+    Ok(release.broker(app, plugin, None))
 }
 
 #[derive(Deserialize)]
@@ -323,7 +324,7 @@ pub(super) async fn start(
     let plugin = plugin_id(&plugin)?;
     let connection = req.connection.as_deref().unwrap_or(broker::SHARED);
     let url = broker::oauth::start(
-        &broker(&app),
+        &broker(&app, plugin).await?,
         plugin,
         connection,
         &session.id,
@@ -354,7 +355,7 @@ pub(super) async fn callback(
         let session = auth::require(&app, &headers, false).await?;
         let (state, code) = q.state.zip(q.code).ok_or_else(stale)?;
         broker::oauth::finish(
-            &broker(&app),
+            &broker(&app, plugin).await?,
             plugin,
             &session.id,
             &state,

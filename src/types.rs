@@ -237,6 +237,8 @@ pub struct Turn {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
+    #[serde(default, skip_serializing)]
+    pub context_length: Option<usize>,
     pub id: String,
     pub name: String,
     pub tools: bool,
@@ -318,6 +320,9 @@ pub trait Providers: Send + Sync {
         action: &crate::tools::Action,
         commit: Option<&serde_json::Value>,
     ) -> anyhow::Result<crate::providers::apps::Summary>;
+    async fn context_length(&self, _key: &str, _model: &str) -> anyhow::Result<Option<usize>> {
+        Ok(None)
+    }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
     async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
     async fn sentry_choices(

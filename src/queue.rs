@@ -108,6 +108,14 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     let Some(ws) = ws else {
         return Admission::ignored("channel_not_active", None);
     };
+    let mut ws = ws;
+    let active: Vec<String> = sqlx::query_scalar(
+        "SELECT plugin_id FROM plugin_installations WHERE team_id=$1 AND state='enabled'",
+    )
+    .bind(&event.team_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    ws.grants.retain(|g| active.contains(&g.plugin));
     let ws = ws.for_channel();
     let mode = Some(ws.reply_mode.as_str());
 
@@ -309,7 +317,7 @@ async fn admit_speaker(app: &App, job: &Job) -> Result<bool> {
 /// Recheck the attempt as well as the data scope before a worker uses the
 /// current settings. A lease can expire while an earlier call is in flight.
 pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
-    Ok(sqlx::query_as::<_, Workspace>(
+    let mut w = sqlx::query_as::<_, Workspace>(
         "SELECT w.* FROM channel_workspace w
          JOIN queue_runs r USING (team_id, generation, channel, scope_revision)
          WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3 AND r.token=$4
@@ -328,8 +336,20 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
     .bind(&job.root)
     .bind(&job.grants)
     .fetch_one(&app.db)
-    .await?
-    .for_channel())
+    .await?;
+    let active: Vec<String> = sqlx::query_scalar(
+        "SELECT p.plugin_id FROM plugin_pins p
+         JOIN plugin_installations i USING(team_id,plugin_id,epoch)
+         WHERE p.run_id=$1 AND p.team_id=$2 AND i.state='enabled'",
+    )
+    .bind(job.id)
+    .bind(&app.config.team_id)
+    .fetch_all(&app.db)
+    .await?;
+    w.grants.retain(|g| {
+        active.contains(&g.plugin) && job.grants.as_ref().is_some_and(|p| p.contains(g))
+    });
+    Ok(w.for_channel())
 }
 
 /// A late answer to an earlier question is still invisible at an earlier
@@ -381,6 +401,11 @@ pub(crate) async fn consume_proposal(
          )
          UPDATE queue_runs p SET consumed_at=clock_timestamp()
          FROM owner o WHERE p.id=$5 AND p.stage='sent' AND p.consumed_at IS NULL
+           AND NOT EXISTS (SELECT FROM plugin_pins pin
+              JOIN plugin_installations i USING(team_id,plugin_id)
+              LEFT JOIN plugin_pins confirm ON confirm.run_id=o.id AND confirm.plugin_id=pin.plugin_id
+              WHERE pin.run_id=p.id AND (i.state<>'enabled' OR i.revision<>pin.revision
+                OR confirm.revision IS DISTINCT FROM pin.revision))
            AND p.proposal IS NOT NULL AND p.proposal_until>clock_timestamp()
            AND o.lease_until>clock_timestamp() AND o.expires_at>clock_timestamp()
            AND (p.actor,p.team_id,p.generation,p.channel,p.root,p.scope_revision)

@@ -52,6 +52,12 @@ pub(crate) async fn query(
     if !action.valid() || (commit.is_some() && !action.writes()) {
         return Err(denied("invalid_action", "report the run_id"));
     }
+    queue::live_workspace(app, job)
+        .await
+        .map_err(|_| Failure::Revoked)?
+        .approved()
+        .find(|g| g.plugin == provider)
+        .ok_or(Failure::Revoked)?;
     let key = settings::run_secret(app, provider, job.scope_revision)
         .await
         .map_err(|_| {
@@ -225,23 +231,6 @@ fn explicit(text: &str) -> Option<u32> {
     ((1..=60).contains(&minutes) && words.next().is_none()).then_some(minutes)
 }
 
-// Keep bounded complete turns, newest first for selection, then chronological.
-fn trim_history(history: &mut Vec<crate::Turn>) {
-    let mut budget = 12_000usize;
-    let count = history
-        .iter()
-        .rev()
-        .take_while(|t| {
-            let Some(left) = budget.checked_sub(t.question.len() + t.answer.len()) else {
-                return false;
-            };
-            budget = left;
-            true
-        })
-        .count();
-    history.drain(..history.len() - count);
-}
-
 fn response(
     registry: &crate::broker::Registry,
     text: &str,
@@ -395,7 +384,7 @@ struct Initial {
 
 async fn initial(app: &App, job: &Job) -> Result<Initial> {
     let mut history = queue::history(app, job).await?;
-    trim_history(&mut history);
+    crate::providers::openrouter::compact::history(&mut history);
     let mut thread = None;
     if follow_up(job) {
         let snapshot = timeout(Duration::from_secs(12), app.slack.thread(job))
@@ -419,9 +408,10 @@ pub(crate) async fn investigate(
     app: &App,
     job: &Job,
     deadline: tokio::time::Instant,
+    limits: crate::limits::Limits,
 ) -> Result<Read> {
     let context = initial(app, job).await?;
-    investigate_with_context(app, job, deadline, &context).await
+    investigate_with_context(app, job, deadline, &context, limits).await
 }
 
 async fn investigate_with_context(
@@ -429,6 +419,7 @@ async fn investigate_with_context(
     job: &Job,
     deadline: tokio::time::Instant,
     initial: &Initial,
+    limits: crate::limits::Limits,
 ) -> Result<Read> {
     if let Some(reply) = crate::actions::handle(app, job).await? {
         return Ok(Read::notice(reply));
@@ -446,12 +437,29 @@ async fn investigate_with_context(
         None => job.text.clone(),
     };
     let key = settings::run_secret(app, "openrouter", job.scope_revision).await?;
+    let mut limits = limits;
+    authorized(app, job, &[Operation::ModelInput])
+        .await
+        .map_err(|_| anyhow::anyhow!("job authorization lost"))?;
+    match app.providers.context_length(&key, &job.model).await {
+        Ok(Some(window)) => limits.context = limits.context.min(window),
+        Ok(None) => (),
+        Err(_) => {
+            return Ok(Read::notice(failure_reply(
+                job,
+                "model_temporary",
+                "I couldn't verify the model's context window. Please try again in a moment."
+                    .into(),
+            )));
+        }
+    }
     // Rig owns the handlers for this run. Capture trusted scope here, never in tool arguments.
     let key = Arc::new(key);
     let scope = Arc::new((app.clone(), job.clone()));
     let model_scope = scope.clone();
-    let result = agent::run(
+    let result = Box::pin(agent::run(
         agent::Input {
+            limits,
             deadline: deadline - Duration::from_secs(2),
             model: &job.model,
             tools: job.tools,
@@ -491,7 +499,7 @@ async fn investigate_with_context(
                     .map_err(|e| e.downcast::<Failure>().unwrap_or(Failure::Revoked))
             }
         },
-    )
+    ))
     .await;
     let failed = |reason, text| Ok(Read::notice(failure_reply(job, reason, text)));
     match result {
@@ -596,7 +604,23 @@ impl Read {
 // Keep the status inside the read lease. A detached update could arrive
 // after delivery or clear another participant's next turn.
 async fn read_turn(app: &App, job: &Job) -> Result<Read> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut limits = app.config.limits.resolve(&job.text);
+    let remaining = (job.deadline - chrono::Utc::now())
+        .to_std()
+        .unwrap_or_default();
+    let deadline = tokio::time::Instant::now()
+        + limits
+            .duration
+            .min(remaining.saturating_sub(Duration::from_secs(2)));
+    tokio::time::timeout_at(deadline, read_with_limits(app, job, deadline, &mut limits)).await?
+}
+
+async fn read_with_limits(
+    app: &App,
+    job: &Job,
+    deadline: tokio::time::Instant,
+    limits: &mut crate::limits::Limits,
+) -> Result<Read> {
     tokio::time::timeout_at(
         deadline,
         authorized(
@@ -624,6 +648,7 @@ async fn read_turn(app: &App, job: &Job) -> Result<Read> {
                 job,
                 &initial.history,
                 initial.thread.as_ref(),
+                limits,
             ),
         )
         .await;
@@ -705,7 +730,7 @@ async fn read_turn(app: &App, job: &Job) -> Result<Read> {
     };
     let (_, answer) = tokio::join!(
         acknowledge,
-        investigate_with_status(app, job, deadline, &initial)
+        investigate_with_status(app, job, deadline, &initial, *limits)
     );
     answer
 }
@@ -715,10 +740,11 @@ async fn investigate_with_status(
     job: &Job,
     deadline: tokio::time::Instant,
     initial: &Initial,
+    limits: crate::limits::Limits,
 ) -> Result<Read> {
     let work = tokio::time::timeout_at(
         deadline,
-        investigate_with_context(app, job, deadline, initial),
+        investigate_with_context(app, job, deadline, initial, limits),
     );
     tokio::pin!(work);
     if job.watch_parent.is_some() {
@@ -787,7 +813,18 @@ fn retried(job: &Job, reason: &'static str, last: &'static str, started: std::ti
     }
 }
 
+async fn job_catalog(app: &App, job: &Job) -> Result<Arc<agent::Catalog>> {
+    #[cfg(test)]
+    if app.tools.revision() != agent::Catalog::bundled()?.revision() {
+        return Ok(app.tools.clone());
+    }
+    Ok(crate::registry::load(app, Some(job)).await?.tools.clone())
+}
+
 pub async fn process(app: &App, job: &Job) -> Result<()> {
+    let mut scoped = app.clone();
+    scoped.tools = job_catalog(app, job).await?;
+    let app = &scoped;
     let started = std::time::Instant::now();
     match job.stage {
         Stage::Read => {

@@ -65,7 +65,7 @@ pub(crate) fn approvals() -> &'static Approvals {
 /// Admitted declarations. A declaration the approval does not fully cover is
 /// left out, so the plugin has no network access at all.
 pub(crate) struct Registry {
-    declarations: BTreeMap<String, Declaration>,
+    declarations: BTreeMap<String, Arc<Declaration>>,
     rejected: Vec<(String, String)>,
 }
 
@@ -76,7 +76,7 @@ impl Registry {
         for d in manifest.plugins {
             match policy::admit(&d, approvals.get(&d.plugin)) {
                 Ok(()) if !declarations.contains_key(&d.plugin) => {
-                    declarations.insert(d.plugin.clone(), d);
+                    declarations.insert(d.plugin.clone(), Arc::new(d));
                 }
                 Ok(()) => rejected.push((d.plugin, "duplicate declaration".into())),
                 Err(e) => rejected.push((d.plugin, e.to_string())),
@@ -107,9 +107,36 @@ impl Registry {
         BUNDLED.clone()
     }
 
+    pub fn runtime(
+        active: impl Fn(&str) -> bool,
+        installed: &BTreeMap<String, Arc<crate::registry::Portable>>,
+    ) -> Result<Arc<Self>> {
+        let bundled = Self::bundled();
+        let mut declarations = bundled.declarations.clone();
+        declarations.retain(|id, _| active(id));
+        for (id, release) in installed {
+            let declaration = release
+                .access
+                .declarations
+                .get(id)
+                .context("missing approved declaration")?;
+            ensure!(
+                declarations
+                    .insert(id.clone(), declaration.clone())
+                    .is_none(),
+                "duplicate plugin identity"
+            );
+        }
+        Ok(Arc::new(Self {
+            declarations,
+            rejected: bundled.rejected.clone(),
+        }))
+    }
+
     pub fn get(&self, plugin: &str) -> Result<&Declaration> {
         self.declarations
             .get(plugin)
+            .map(Arc::as_ref)
             .context("plugin has no approved access")
     }
 
@@ -183,7 +210,7 @@ pub(crate) struct Planned {
     digest: String,
     params: Value,
     input: Value,
-    source: crate::plugins::Bundle,
+    source: crate::plugins::Planner,
 }
 
 impl Operation {
@@ -253,7 +280,7 @@ pub(crate) struct Broker {
     registry: Arc<Registry>,
     store: Arc<dyn Store>,
     http: reqwest::Client,
-    sources: fn(&str) -> Option<crate::plugins::Bundle>,
+    pub(crate) runtime: Option<crate::registry::Dispatch>,
     /// Tests send approved requests to a local mock after every check.
     #[cfg(test)]
     rewrite: Option<Url>,
@@ -280,19 +307,14 @@ pub(crate) fn connection_id(raw: &str) -> bool {
 }
 
 impl Broker {
-    /// The broker for bundled plugins. The caller's client must refuse
-    /// redirects; `App::new` builds such a client.
-    pub fn bundled(http: reqwest::Client, store: Arc<dyn Store>) -> Self {
-        Self::new(Registry::bundled(), store, http)
-    }
-
+    /// Callers must supply the approved revision and a client that refuses redirects.
     pub fn new(registry: Arc<Registry>, store: Arc<dyn Store>, http: reqwest::Client) -> Self {
         Self {
             guard: None,
             registry,
             store,
             http,
-            sources: bundled_source,
+            runtime: None,
             #[cfg(test)]
             rewrite: None,
         }
@@ -318,9 +340,17 @@ impl Broker {
             .get(operation)
             .context("undeclared operation")?;
         ensure!(args.is_object(), "invalid arguments");
-        let source = (self.sources)(plugin).context("plugin bundle unavailable")?;
+        let source = if let Some(r) = &self.runtime {
+            ensure!(r.id == plugin, "wrong planner");
+            r.check().await?;
+            r.plugin.planner.clone()
+        } else {
+            bundled_source(plugin)
+                .context("plugin bundle unavailable")?
+                .into()
+        };
         let input = json!({"operation": operation, "args": args, "results": []});
-        let step = crate::plugins::run(&source, input.clone()).await?;
+        let step = source.run(input.clone()).await?;
         Self::validate(declaration, operation, op, step, input, source)
     }
 
@@ -330,7 +360,7 @@ impl Broker {
         op: &Operation,
         mut step: Value,
         input: Value,
-        source: crate::plugins::Bundle,
+        source: impl Into<crate::plugins::Planner>,
     ) -> Result<Planned> {
         let call = step
             .as_object_mut()
@@ -392,7 +422,7 @@ impl Broker {
             digest,
             params: Value::Object(params),
             input,
-            source,
+            source: source.into(),
         })
     }
 
@@ -439,7 +469,7 @@ impl Broker {
             let pages = input["results"].as_array_mut().context("missing results")?;
             pages.push(response);
             let count = pages.len();
-            let step = crate::plugins::run(&planned.source, input.clone()).await?;
+            let step = planned.source.run(input.clone()).await?;
             if step.get("call").is_none() {
                 return finished(step);
             }
@@ -458,6 +488,27 @@ impl Broker {
             ensure!(planned.params == next.params, "page changed resource");
             planned = next;
         }
+    }
+
+    pub(crate) async fn setup_read(
+        &self,
+        plugin: &str,
+        connection: &str,
+        op: &str,
+        args: Value,
+        fields: Option<&store::Fields>,
+    ) -> Result<Value> {
+        let plan = self.plan(plugin, op, args).await?;
+        ensure!(plan.access == Access::Read, "setup requires read");
+        let d = self.registry.get(plugin)?;
+        let headers = match fields {
+            Some(fields) => credential::api_headers(d, fields)?,
+            None => credential::headers(self, d, connection, Access::Read).await?,
+        };
+        let response = self.read(&plan, &headers).await?;
+        let mut input = plan.input;
+        input["results"] = json!([response]);
+        finished(plan.source.run(input).await?)
     }
 
     /// Convenience for reads: plan and execute.
@@ -568,12 +619,15 @@ impl Broker {
         if let Some(body) = &planned.body {
             req = req.json(body);
         }
+        if let Some(r) = &self.runtime {
+            r.check().await.map_err(Failure::Rejected)?;
+        }
         receive(req, planned.max_bytes, planned.timeout).await
     }
 
     /// Admin discovery uses a session-bound candidate or a resolved workspace
     /// grant. It never creates a channel principal or authorizes writes.
-    pub(crate) async fn setup_read(
+    pub(crate) async fn bundled_setup_read(
         &self,
         plugin: &str,
         operation: &str,
@@ -637,6 +691,9 @@ impl Broker {
         } else {
             req.form(form)
         };
+        if let Some(r) = &self.runtime {
+            r.check().await?;
+        }
         receive(req, MAX_TOKEN_RESPONSE, Duration::from_secs(15))
             .await
             .map_err(|_| anyhow!("token request failed"))
