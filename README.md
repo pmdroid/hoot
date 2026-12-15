@@ -93,10 +93,10 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentr
 | Datadog | `datadog_monitors`, `datadog_list_monitors`, `datadog_search_logs`, `datadog_query_metrics`, `datadog_traces` |
 | Sentry | `sentry_issues`, `sentry_issue_details`, `sentry_search_events`, `sentry_stack_trace`, `sentry_releases` |
 | Slack | `slack_read_channel`, `slack_search_messages`, `response_behavior` |
-| Artifacts | `artifact_html`, `artifact_render`, `artifact_upload` |
+| Visuals | `artifact_html`, `artifact_render` |
 | Configuration | `config_connections`, `manage_connection` |
 
-Hoot previews one action per investigation. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management and file uploads.
+Requested mockups and diagrams are posted as images in the thread without a preview, with **Download HTML** and **Regenerate** buttons for the requester. Hoot previews one action per investigation. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management, mockups and diagrams.
 
 Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved project, environment and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
 

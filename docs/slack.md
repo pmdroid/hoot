@@ -18,8 +18,8 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 1. In [Your Apps](https://api.slack.com/apps), select **Create New App → From scratch**, name it **Hoot** and choose the intended workspace.
 2. Under **OAuth & Permissions → Redirect URLs**, add `https://hoot.example.com/auth/slack/callback` and select **Save URLs**. Hoot requests `openid profile` separately during [Sign in with Slack](https://docs.slack.dev/authentication/sign-in-with-slack/). Leave user token scopes empty.
 3. Enable [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/). Generate an app-level token with only `connections:write` when prompted or under **Basic Information → App-Level Tokens**. Save the token directly in your secret manager.
-4. Under **OAuth & Permissions → Bot Token Scopes**, add the six required scopes below. Include the optional file scope for mockups.
-5. Enable **Interactivity & Shortcuts → Interactivity** for proposal buttons. With Socket Mode enabled, interactions arrive over the same connection without a public request URL. Under **Event Subscriptions**, enable events. Under **Subscribe to bot events**, add [`app_mention`](https://docs.slack.dev/reference/events/app_mention/), [`message.channels`](https://docs.slack.dev/reference/events/message.channels/), `member_joined_channel` and `member_left_channel`. Save changes. Update existing apps too.
+4. Under **OAuth & Permissions → Bot Token Scopes**, add the six required scopes below. Add the two optional scopes to post mockups and diagrams.
+5. Enable **Interactivity & Shortcuts → Interactivity** for proposal and visual buttons. With Socket Mode enabled, interactions arrive over the same connection without a public request URL. Under **Event Subscriptions**, enable events. Under **Subscribe to bot events**, add [`app_mention`](https://docs.slack.dev/reference/events/app_mention/), [`message.channels`](https://docs.slack.dev/reference/events/message.channels/), `member_joined_channel` and `member_left_channel`. Save changes. Update existing apps too.
 6. Under **OAuth & Permissions**, select **Install to Workspace**, complete any approval step and authorize. Reinstall after changing scopes.
 7. In the chosen Slack channel, run `/invite @Hoot` or use **Channel details → Integrations → Add apps**. Limit the invitation to this channel. Slack can send public-channel message events from every channel the bot joins.
 
@@ -31,7 +31,8 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 | `users:read` | Verify bot identity, active members and workspace roles. |
 | `chat:write` | Show progress and post replies in the original thread. |
 | `reactions:write` | Mark each accepted message with 🦉. |
-| `files:write` | Optional. Upload confirmed HTML or PNG mockups. |
+| `files:write` | Optional. Post requested mockups and diagrams as images. |
+| `im:write` | Optional. Send **Download HTML** files to the requester's direct messages. |
 
 Hoot adds 🦉 to each message it starts reading, including follow-ups in active threads. The owl stays on that message after the reply. Existing installations should add `reactions:write` under **OAuth & Permissions → Bot Token Scopes** and reinstall the app. If Slack denies the reaction, Hoot still answers.
 
@@ -113,8 +114,15 @@ Hoot formats short headings, bold and italic text, lists, inline code and fenced
 - With a tool-capable model, ask `@Hoot only answer when tagged` to propose mentions only. An admin can ask `@Hoot keep an eye on this channel and jump in when useful`, `@Hoot respond to every message in this channel` (**All**) or `@Hoot switch back to thread follow-ups` (**Threads**, 30 minutes after each accepted question). Confirm the proposal in the same thread within ten minutes. Smart and All can increase costs. Review the mode before activation.
 - Ask `@Hoot which apps are connected?` to check status. Hoot admins can ask to test an existing connection, get setup instructions or disconnect a data source. Confirming disconnection deletes the credential and immediately pauses Hoot, including its confirmation reply. Review the dashboard and reactivate. Manage app credentials in Apps. Disconnecting leaves separately saved app configuration in place. Never paste them in Slack.
 
-## Share an HTML mockup
+## Mockups and diagrams
 
-Install Chromium at `/usr/bin/chromium` on Linux and run Hoot as a non-root user with the browser sandbox available. Give the service a writable temporary directory. Reinstall Slack with `files:write` and allow HTTPS to `files.slack.com`. Run `HOOT_TEST_RENDER=1 cargo test --lib artifacts::tests::screenshot` on the host to verify rendering.
+Install Chromium at `/usr/bin/chromium` on Linux and run Hoot as a non-root user with the browser sandbox available. Give the service a writable temporary directory. Reinstall Slack with `files:write` and `im:write` and allow HTTPS to `files.slack.com`. Run `HOOT_TEST_RENDER=1 cargo test --lib artifacts::tests::screenshot` on the host to verify rendering.
 
-Try `@Hoot create a checkout mockup and upload a PNG screenshot` or ask for the HTML file. Review the proposed HTML and filename. Select **Upload file** or **Cancel** in the preview within ten minutes. Only the requester can approve. Hoot accepts one static fragment up to 2,400 bytes with simple inline styles. It rejects scripts, external resources and file paths as inputs. PNG capture uses a fresh sandboxed Chromium profile at 1200 × 900. Hoot can upload only generated files to the originating thread. Uploaded files follow Slack retention.
+Try `@Hoot draw a diagram of the release pipeline` or `@Hoot mock up the checkout page`. Hoot renders the image once and posts it in the same thread with a short caption, alt text and two buttons. It needs no approval and sends no separate success message. The request must mention Hoot, or be a reply in a **Threads** follow-up, and must ask for a visual in words such as mockup, diagram, wireframe or draw. Posts Hoot only reads in **Smart** or **All** mode never produce a visual, and neither do tool results or quoted text.
+
+- **Download HTML** sends the static HTML source as a file to the requester's direct messages with Hoot. Nobody else gets a copy and there is no public link. The file has a restrictive content security policy and Slack doesn't run it.
+- **Regenerate** reruns the original request in the same thread and posts the next version. Earlier versions stay in the thread.
+
+Only the person who asked can use the buttons. Each click rechecks their channel membership, the channel's approved sources, the thread and the upload permission. A button stops working after 24 hours, after a newer version exists or when the channel's access changes. Hoot then explains why in a message only the person who clicked can see. Slack redeliveries and double clicks create one download per minute and one new version.
+
+Hoot accepts one static fragment up to 2,400 bytes with simple inline styles. It rejects scripts, external resources and file paths. PNG capture uses a fresh sandboxed Chromium profile at 1200 × 900. Hoot stores the request, HTML and PNG encrypted with the installation key for 24 hours. Slack only receives the PNG and an opaque button value. HTML never appears in Slack messages or logs. If rendering fails, or `files:write` is missing, Hoot replies with a short explanation instead. Uploaded images follow Slack retention.
