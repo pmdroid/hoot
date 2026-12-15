@@ -313,7 +313,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `slack.socket` | `connected`, `disconnected` (`refresh_requested`, `slack_warning`, `closed`), `failed` with `attempt` and `delay_ms`, `recovered`, `waiting` (`workspace_not_claimed`). |
 | `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`. `failed`: Slack redelivers the event. |
 | `queue.claim` | `claimed` by a worker. A failed claim names the database `reason`. |
-| `run.smart` | Smart mode: `engage` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`). |
+| `run.smart` | Smart mode: `engage`, `clarify` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`). |
 | `policy.deny` | The `operation` or `reason` (`audience_unverified`) that stopped the run. |
 | `run.read` | `answered` with `chars`, or `cancelled` with a `reason`. |
 | `run.investigate` | `failed` or `partial` with a fixed reason listed below. Failure replies end with `Reference: <first 8 characters of run_id>`. |

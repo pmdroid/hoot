@@ -509,14 +509,72 @@ impl Read {
     }
 }
 
-// Keep the status inside the read lease. A detached update could arrive
-// after delivery or clear another participant's next turn.
-async fn after_action(app: &App, job: &Job) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT coalesce((SELECT p.actor=r.actor AND p.grants=r.grants AND p.stage='sent' AND (p.proposal IS NOT NULL OR p.edit_of IS NOT NULL OR EXISTS(SELECT FROM channel_action_runs a WHERE a.run_id=p.id)) AND p.expires_at>now()
+async fn acknowledge_message(app: &App, job: &Job) {
+    if job.watch_parent.is_none()
+        && !job.ts.starts_with("button:")
+        && !matches!(
+            timeout(Duration::from_secs(2), app.slack.acknowledge(job)).await,
+            Ok(Ok(()))
+        )
+    {
+        tracing::warn!(
+            event = "slack.reaction",
+            outcome = "failed",
+            reason = "reaction_unavailable",
+            cause = "Check the reactions:write scope",
+            "Slack owl reaction unavailable"
+        );
+    }
+}
+
+fn pending_reply(answer: &str, reply: &str) -> bool {
+    let answer = answer.to_lowercase();
+    let reply = reply
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_lowercase();
+    answer.trim_end().ends_with('?')
+        || [
+            "draft",
+            "i can ",
+            "let me know",
+            "would you like",
+            "change applied",
+            "✅",
+        ]
+        .iter()
+        .any(|hint| answer.contains(hint))
+        || reply.starts_with("send ")
+        || reply.starts_with("sent the ")
+        || matches!(
+            reply.as_str(),
+            "yes" | "do it" | "go ahead" | "send it" | "sent it"
+        )
+}
+
+async fn addressed(app: &App, job: &Job, initial: &Initial) -> Result<bool> {
+    let text = job.text.trim().to_lowercase();
+    // Only route the request. Rig and the normal approval policy decide what can run.
+    if ["sent ", "send "]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+        && let Some((_, recipient)) = text.split_once(" to ")
+        && recipient
+            .split_whitespace()
+            .next()
+            .is_some_and(|s| s.contains('@'))
+    {
+        return Ok(true);
+    }
+    if !follow_up(job) || text.starts_with("<@") || text.starts_with('>') {
+        return Ok(false);
+    }
+    let previous = initial.pending(job);
+    Ok(sqlx::query_scalar("SELECT coalesce((SELECT p.actor=r.actor AND p.grants=r.grants AND p.stage='sent' AND (p.ts=$2 OR p.proposal IS NOT NULL OR p.edit_of IS NOT NULL OR EXISTS(SELECT FROM channel_action_runs a WHERE a.run_id=p.id)) AND p.expires_at>now()
     FROM queue_runs r JOIN queue_runs p USING(team_id,generation,channel,root,scope_revision)
     JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
     WHERE r.id=$1 AND p.cutoff<r.cutoff AND p.cutoff>t.forgotten_through
-    ORDER BY p.cutoff DESC LIMIT 1),false)").bind(job.id).fetch_one(&app.db).await?)
+    ORDER BY p.cutoff DESC LIMIT 1),false)").bind(job.id).bind(previous).fetch_one(&app.db).await?)
 }
 
 async fn read_turn(app: &App, job: &Job) -> Result<Read> {
@@ -573,7 +631,7 @@ async fn read_with_limits(
         && let Some(workspace) =
             Some(queue::live_workspace(app, job).await?).filter(|w| w.reply_mode == "smart")
         && !(follow_up(job) && initial.active() && requested_note(&job.text).is_some())
-        && !after_action(app, job).await?
+        && !addressed(app, job, &initial).await?
     {
         let started = std::time::Instant::now();
         let decision = timeout(
@@ -582,8 +640,22 @@ async fn read_with_limits(
         )
         .await;
         let elapsed_ms = telemetry::ms(started.elapsed());
+        use crate::providers::openrouter::Engagement;
         match decision {
-            Ok(Ok(true)) => {
+            Ok(Ok(Engagement::Clarify)) => {
+                authorized(app, job, &[Operation::Deliver]).await?;
+                tracing::info!(
+                    event = "run.smart",
+                    outcome = "clarify",
+                    elapsed_ms,
+                    "Smart mode needs clarification"
+                );
+                acknowledge_message(app, job).await;
+                return Ok(Read::notice(
+                    "Would you like me to take action on that? If so, what should I do?".into(),
+                ));
+            }
+            Ok(Ok(Engagement::Answer)) => {
                 tracing::info!(
                     event = "run.smart",
                     outcome = "engage",
@@ -592,7 +664,7 @@ async fn read_with_limits(
                 );
                 authorized(app, job, &[Operation::Deliver]).await?
             }
-            Ok(Ok(false)) => {
+            Ok(Ok(Engagement::Silent)) => {
                 tracing::info!(
                     event = "run.smart",
                     outcome = "silent",
@@ -644,23 +716,7 @@ async fn read_with_limits(
     };
     // Acknowledge the individual human message in parallel with the investigation.
     // The thread status delay must not include time spent waiting for reactions.add.
-    let acknowledge = async {
-        if job.watch_parent.is_none()
-            && !job.ts.starts_with("button:")
-            && !matches!(
-                timeout(Duration::from_secs(2), app.slack.acknowledge(job)).await,
-                Ok(Ok(()))
-            )
-        {
-            tracing::warn!(
-                event = "slack.reaction",
-                outcome = "failed",
-                reason = "reaction_unavailable",
-                cause = "Check the reactions:write scope",
-                "Slack owl reaction unavailable"
-            );
-        }
-    };
+    let acknowledge = acknowledge_message(app, job);
     if job.watch_parent.is_none() {
         progress("is working…");
     }

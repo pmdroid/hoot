@@ -1693,6 +1693,58 @@ fn smart_reply(text: &str) -> Value {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn smart_routes_requests_and_clarifies_without_running_a_tool(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    p.connected().await?;
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    for (n, text, answer) in [
+        (
+            1,
+            "sent a email to <mailto:a@example.org|a@example.org> with best christmas wishes",
+            "Here's the draft.",
+        ),
+        (2, "sent the emal", "✅ Change applied"),
+        (3, "what happened next", "Would you like details?"),
+        (4, "the second one", "I can look further."),
+        (5, "yes", "Would you like another update?"),
+    ] {
+        let mut e = question(n, "U1", text);
+        e.mention = false;
+        if n > 1 {
+            e.ts = format!("300.{n:06}");
+        }
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(smart_reply(answer));
+        assert!(queue::admit(&p.app, &e).await?);
+        p.step(Stage::Read).await?;
+        p.step(Stage::Send).await?;
+    }
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 5);
+    let mut e = question(6, "U2", "maybe send the update");
+    e.ts = "300.000006".into();
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("CLARIFY"));
+    assert!(queue::admit(&p.app, &e).await?);
+    p.step(Stage::Read).await?;
+    let send = p.take(Stage::Send).await?;
+    assert!(send.answer.as_deref().unwrap().contains("take action"));
+    assert!(send.proposal.is_none());
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 6);
+    assert!(prompts.last().unwrap().get("tools").is_none());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Result<()> {
     let p = Pilot::fresh(db).await?;
     sqlx::query("UPDATE channel_settings SET reply_mode='smart'")

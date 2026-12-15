@@ -264,6 +264,21 @@ async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
             .to_string()
             .contains("tracker returned")
     );
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    let mut reply = question(3, "U2", "and the link");
+    reply.ts = "300.000003".into();
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("The issue was ENG-42."));
+    assert!(queue::admit(&p.app, &reply).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(writes(&p), 1);
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     Ok(())
 }
 

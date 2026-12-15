@@ -79,6 +79,12 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
 }
 
 impl Initial {
+    pub(super) fn pending(&self, job: &Job) -> Option<&str> {
+        self.history
+            .last()
+            .filter(|t| t.actor == job.actor && pending_reply(&t.answer, &job.text))
+            .map(|t| t.ts.as_str())
+    }
     pub(super) fn active(&self) -> bool {
         !self.history.is_empty() || self.checkpoint.is_some()
     }
