@@ -1,4 +1,4 @@
-.PHONY: bootstrap ts-tools format format-check lint lint-ts test check test-db test-ui
+.PHONY: bootstrap ts-tools format format-check-ts format-check lint lint-ts test check test-db test-ui
 
 # TypeScript and JavaScript sources checked by Oxfmt and Oxlint. New plugins
 # under plugins/ are covered without changes here. Ignore files and
@@ -26,9 +26,17 @@ format: ts-tools
 	$(OXFMT) --write $(TS_SOURCES) $(FORMAT_EXTRA)
 	cargo fmt --all
 
-format-check: ts-tools
-	@$(OXFMT) --check $(TS_SOURCES) $(FORMAT_EXTRA) || \
-		(echo "Formatting check failed for the files above. Run make format to fix them." >&2; exit 1)
+# Check mode never writes files. On failure, print each file's required
+# change as a unified diff so the problem is visible in closeout and CI logs.
+format-check-ts: ts-tools
+	@$(OXFMT) --check $(TS_SOURCES) $(FORMAT_EXTRA) || { \
+		for file in $$($(OXFMT) --list-different $(TS_SOURCES) $(FORMAT_EXTRA)); do \
+			$(OXFMT) --stdin-filepath "$$file" < "$$file" | \
+				diff -u --label "$$file" --label "$$file (oxfmt)" "$$file" -; \
+		done; \
+		echo "Oxfmt check failed for the files above. Run make format to fix them." >&2; exit 1; }
+
+format-check: format-check-ts
 	cargo fmt --all --check
 
 lint-ts: ts-tools
