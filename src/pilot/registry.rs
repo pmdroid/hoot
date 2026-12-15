@@ -1262,12 +1262,9 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .await?
         );
     }
-    worker.config = Arc::new(Config {
-        mcp_reads: crate::broker::mcp::reads::policy(
-            r#"{"example":{"endpoint":"https://api.example.example/mcp/support"}}"#,
-        )?,
-        ..fixtures::config()
-    });
+    assert!(worker.config.mcp_reads.is_empty());
+    let receipts = "SELECT count(*) FROM plugin_write_receipts";
+    let before: i64 = sqlx::query_scalar(receipts).fetch_one(&db).await?;
     let mut event = question(50, "U1", "Check two remote lookups");
     event.mention = true;
     assert!(queue::admit(&worker, &event).await?);
@@ -1300,6 +1297,12 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         2
     );
     worker::process(&worker, &send).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(receipts)
+            .fetch_one(&db)
+            .await?,
+        before
+    );
     for mode in ["read", "disabled", "read"] {
         change["revision"] = json!(workspace(&p.app).await?.revision);
         change["plugin"]["access"] = json!(mode);
