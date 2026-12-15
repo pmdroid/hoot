@@ -93,7 +93,7 @@ async fn deliver(app: &App, n: i32, text: &str) -> Turn {
     assert!(claim(app).await.unwrap().is_none());
     queue::confirm(app, &out, "200.1").await.unwrap();
     assert!(
-        !queue::confirm_echo(&app.db, "T1", 1, "C1", &event.root, out.id, "200.1")
+        !queue::confirm_echo(app, "T1", 1, "C1", &event.root, out.id, "200.1")
             .await
             .unwrap()
     );

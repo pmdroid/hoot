@@ -90,6 +90,7 @@ async fn stop() {
 }
 
 async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()> {
+    hoot::queue::history::prepare(&app).await?;
     let address = app.config.bind;
     let service = web::router(app.clone()).into_make_service();
     let handle = axum_server::Handle::new();

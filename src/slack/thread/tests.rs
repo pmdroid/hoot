@@ -262,3 +262,22 @@ fn expansion_bounds_escaped_text_and_flags_missing_history() {
     assert_eq!(empty["gaps"], true);
     assert_eq!(empty["coverage"]["before"], job.ts);
 }
+
+#[test]
+fn confirmed_pairs_have_a_separate_limit_from_live_replies() {
+    let job = follow();
+    let page = json!({"messages":[{"ts":job.root,"bot_id":"B1","text":"alert"}]});
+    let turns: Vec<_> = (10..60)
+        .map(|i| Turn {
+            ts: format!("{i}.000001"),
+            reply_ts: format!("{i}.000002"),
+            actor: "U1".into(),
+            question: "question".into(),
+            answer: "answer".into(),
+        })
+        .collect();
+    let data = Thread::from_page(&job, &page, "UHOOT")
+        .context(&job, &turns)
+        .unwrap();
+    assert_eq!(data["replies"].as_array().unwrap().len(), 100);
+}

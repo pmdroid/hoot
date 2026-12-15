@@ -1,0 +1,411 @@
+//! Only a final Slack receipt can append. The queue thread row serializes
+//! confirmation, forgetting and checkpoint publication across replicas.
+use crate::{App, Job, Turn};
+use anyhow::{Result, anyhow, ensure};
+use chacha20poly1305::{
+    XChaCha20Poly1305, XNonce,
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
+};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::Value;
+use sqlx::{FromRow, PgConnection};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+macro_rules! authorized {
+    ($query:literal) => {
+        concat!(include_str!("access.sql"), " ", $query)
+    };
+}
+
+#[derive(Serialize, FromRow, PartialEq)]
+struct Scope {
+    team_id: String,
+    generation: i64,
+    channel: String,
+    root: String,
+    scope_revision: i64,
+    access_scope: Value,
+}
+
+impl Scope {
+    fn aad(&self, app: &App, identity: impl Serialize) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            "hoot/thread/v1",
+            &app.config.key_id,
+            self,
+            identity,
+        ))?)
+    }
+}
+
+fn seal(app: &App, aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let mut sealed = nonce.to_vec();
+    sealed.extend(
+        XChaCha20Poly1305::new((&app.config.key).into())
+            .encrypt(&nonce, Payload { msg, aad })
+            .map_err(|_| anyhow!("history encryption failed"))?,
+    );
+    Ok(sealed)
+}
+
+fn open(app: &App, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let (nonce, msg) = sealed
+        .split_at_checked(24)
+        .ok_or_else(|| anyhow!("invalid history"))?;
+    Ok(Zeroizing::new(
+        XChaCha20Poly1305::new((&app.config.key).into())
+            .decrypt(XNonce::from_slice(nonce), Payload { msg, aad })
+            .map_err(|_| anyhow!("history authentication failed"))?,
+    ))
+}
+
+#[derive(FromRow)]
+struct Source {
+    #[sqlx(flatten)]
+    scope: Scope,
+    reply_seq: i64,
+    actor: String,
+    ts: String,
+    reply_ts: String,
+    text: String,
+    answer: String,
+}
+
+pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result<()> {
+    let source = sqlx::query_as::<_, Source>(authorized!(
+        "SELECT r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.access_scope,
+                r.reply_seq,r.actor,r.ts,r.reply_ts,r.text,r.answer
+         FROM authorized_thread_runs r
+         JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
+         WHERE r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.stage='sent'
+           AND r.cutoff>t.forgotten_through AND r.admitted AND r.watch_parent IS NULL
+           AND r.proposal IS NULL AND r.edit_of IS NULL AND r.recalled='[]'
+           AND r.ts NOT LIKE 'button:%' AND coalesce(r.legacy_history_until,r.expires_at)>clock_timestamp()
+         FOR UPDATE OF t"))
+        .bind(id)
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .fetch_optional(&mut *db).await?;
+    let Some(row) = source else { return Ok(()) };
+    let turn = Turn {
+        ts: row.ts,
+        reply_ts: row.reply_ts,
+        actor: row.actor,
+        question: row.text,
+        answer: row.answer,
+    };
+    let aad = row.scope.aad(app, ("turn", id, row.reply_seq, &turn.ts))?;
+    let sealed = seal(app, &aad, &Zeroizing::new(serde_json::to_vec(&turn)?))?;
+    sqlx::query(
+        "INSERT INTO thread_turns(team_id,generation,channel,root,scope_revision,
+          seq,run_id,ts,access_scope,received_at,expires_at,legacy,sealed)
+        SELECT team_id,generation,channel,root,scope_revision,reply_seq,id,ts,$2,received_at,
+          CASE WHEN legacy_history_until IS NOT NULL THEN legacy_history_until
+               WHEN $3=1 THEN expires_at
+               ELSE received_at+nullif($3,0)*interval '24 hours' END,
+          legacy_history_until IS NOT NULL,$4 FROM queue_runs WHERE id=$1
+        ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(row.scope.access_scope)
+    .bind(app.config.threads.days)
+    .bind(sealed)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Finish migration under the installation key before starting any worker.
+/// Policy changes can shorten deadlines, never extend an existing promise.
+pub async fn prepare(app: &App) -> Result<()> {
+    loop {
+        let mut tx = app.db.begin().await?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM queue_runs WHERE team_id=$1 AND generation=$2
+            AND legacy_history_until IS NOT NULL ORDER BY id LIMIT 50 FOR UPDATE",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .fetch_all(&mut *tx)
+        .await?;
+        if ids.is_empty() {
+            break;
+        }
+        for id in &ids {
+            append(app, &mut tx, *id).await?;
+        }
+        sqlx::query("UPDATE queue_runs SET legacy_history_until=NULL WHERE id=ANY($1)")
+            .bind(ids)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    sqlx::query(
+        "UPDATE thread_turns SET expires_at=received_at+$2::int*interval '24 hours'
+       WHERE team_id=$1 AND NOT legacy AND $2>0 AND
+       (expires_at IS NULL OR expires_at>received_at+$2::int*interval '24 hours')",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.threads.days)
+    .execute(&app.db)
+    .await?;
+    purge(app).await
+}
+
+pub async fn purge(app: &App) -> Result<()> {
+    sqlx::query(authorized!("DELETE FROM thread_turns h WHERE h.team_id=$1 AND
+        (h.expires_at<=clock_timestamp() OR NOT EXISTS (
+          SELECT FROM thread_access a WHERE (a.team_id,a.generation,a.channel,a.scope_revision,a.access_scope)
+          =(h.team_id,h.generation,h.channel,h.scope_revision,h.access_scope)))"))
+        .bind(&app.config.team_id).execute(&app.db).await?;
+    Ok(())
+}
+
+#[derive(FromRow)]
+struct Live {
+    #[sqlx(flatten)]
+    scope: Scope,
+    cutoff: i64,
+    history_version: Uuid,
+    checkpoint_seq: Option<i64>,
+    checkpoint_format: Option<i32>,
+    checkpoint: Option<Vec<u8>>,
+    checkpoint_until: Option<DateTime<Utc>>,
+    checkpoint_scope: Option<Value>,
+}
+
+async fn live(app: &App, job: &Job, db: &mut PgConnection) -> Result<Live> {
+    ensure!(
+        job.team_id == app.config.team_id && job.generation == app.config.generation,
+        "wrong installation"
+    );
+    let query = authorized!("SELECT t.*,r.access_scope,r.cutoff
+        FROM authorized_thread_runs r JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
+        WHERE r.id=$1 AND r.token=$2 AND r.team_id=$3 AND r.generation=$4 AND r.channel=$5
+          AND r.root=$6 AND r.scope_revision=$7 AND r.grants=$8 AND r.actor=$9 AND r.ts=$10
+          AND r.admitted AND r.stage='read' AND (r.mention OR NOT t.muted)
+          AND r.cutoff>t.forgotten_through AND r.expires_at>clock_timestamp() AND r.lease_until>clock_timestamp()
+        FOR UPDATE OF t");
+    Ok(sqlx::query_as(query)
+        .bind(job.id)
+        .bind(job.token)
+        .bind(&job.team_id)
+        .bind(job.generation)
+        .bind(&job.channel)
+        .bind(&job.root)
+        .bind(job.scope_revision)
+        .bind(&job.grants)
+        .bind(&job.actor)
+        .bind(&job.ts)
+        .fetch_one(db)
+        .await?)
+}
+
+#[derive(FromRow)]
+struct Stored {
+    seq: i64,
+    run_id: Uuid,
+    ts: String,
+    sealed: Vec<u8>,
+}
+
+pub struct Checkpoint {
+    pub through: i64,
+    pub bytes: Vec<u8>,
+}
+
+/// A page is also an opaque compare-and-swap token. Fetch preceding pages
+/// with before=the first sequence. Never combine different versions.
+pub struct Page {
+    scope: Scope,
+    version: Uuid,
+    cutoff: i64,
+    boundary: Option<DateTime<Utc>>,
+    pub turns: Vec<(i64, Turn)>,
+    pub checkpoint: Option<Checkpoint>,
+}
+
+impl Page {
+    pub fn version(&self) -> Uuid {
+        self.version
+    }
+    pub fn cutoff(&self) -> i64 {
+        self.cutoff
+    }
+}
+
+pub(super) async fn recent(app: &App, job: &Job, limit: i64) -> Result<Vec<(i64, Turn)>> {
+    Ok(read(app, job, None, limit, None).await?.turns)
+}
+
+/// Request a positive checkpoint format to load a compatible checkpoint.
+pub async fn read(
+    app: &App,
+    job: &Job,
+    before: Option<i64>,
+    limit: i64,
+    format: Option<i32>,
+) -> Result<Page> {
+    ensure!(
+        (1..=50).contains(&limit) && format.is_none_or(|v| v > 0),
+        "invalid history window"
+    );
+    let mut tx = app.db.begin().await?;
+    let state = live(app, job, &mut tx).await?;
+    let s = &state.scope;
+    let end = before.unwrap_or(state.cutoff).min(state.cutoff);
+    let boundary: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT min(expires_at) FROM thread_turns
+         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5",
+    )
+    .bind(&s.team_id)
+    .bind(s.generation)
+    .bind(&s.channel)
+    .bind(&s.root)
+    .bind(s.scope_revision)
+    .fetch_one(&mut *tx)
+    .await?;
+    let rows = sqlx::query_as::<_, Stored>(
+        "SELECT seq,run_id,ts,sealed FROM thread_turns
+         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
+           AND access_scope=$6 AND seq<$7 AND (expires_at IS NULL OR expires_at>clock_timestamp())
+         ORDER BY seq DESC LIMIT $8",
+    )
+    .bind(&s.team_id)
+    .bind(s.generation)
+    .bind(&s.channel)
+    .bind(&s.root)
+    .bind(s.scope_revision)
+    .bind(&s.access_scope)
+    .bind(end)
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    let checkpoint = if let (Some(v), Some(through), Some(bytes)) =
+        (format, state.checkpoint_seq, state.checkpoint)
+        && state.checkpoint_format == Some(v)
+        && through < end
+        && state.checkpoint_scope.as_ref() == Some(&s.access_scope)
+        && sqlx::query_scalar::<_, bool>("SELECT coalesce($1::timestamptz>clock_timestamp(),true)")
+            .bind(state.checkpoint_until)
+            .fetch_one(&mut *tx)
+            .await?
+    {
+        let aad = s.aad(
+            app,
+            (
+                "checkpoint",
+                state.history_version,
+                v,
+                through,
+                state.checkpoint_until,
+            ),
+        )?;
+        Some(Checkpoint {
+            through,
+            bytes: open(app, &aad, &bytes)?.to_vec(),
+        })
+    } else {
+        None
+    };
+    tx.commit().await?;
+    let mut turns = Vec::new();
+    for row in rows.into_iter().rev() {
+        let aad = s.aad(app, ("turn", row.run_id, row.seq, row.ts))?;
+        let turn = serde_json::from_slice(&open(app, &aad, &row.sealed)?)
+            .map_err(|_| anyhow!("invalid turn"))?;
+        turns.push((row.seq, turn));
+    }
+    Ok(Page {
+        scope: state.scope,
+        version: state.history_version,
+        cutoff: state.cutoff,
+        boundary,
+        turns,
+        checkpoint,
+    })
+}
+
+/// Publish only while all evidence from the snapshot is still live.
+pub async fn publish(
+    app: &App,
+    job: &Job,
+    page: &Page,
+    through: i64,
+    format: i32,
+    bytes: &[u8],
+) -> Result<bool> {
+    ensure!(
+        format > 0 && (1..=16384).contains(&bytes.len()),
+        "invalid checkpoint"
+    );
+    let mut tx = app.db.begin().await?;
+    let state = live(app, job, &mut tx).await?;
+    if state.scope != page.scope
+        || state.history_version != page.version
+        || state.cutoff != page.cutoff
+        || through >= state.cutoff
+        || !page.turns.iter().any(|(seq, _)| *seq == through)
+        || state.checkpoint_seq.is_some_and(|seq| seq > through)
+        || state.checkpoint_format.is_some_and(|v| v > format)
+    {
+        return Ok(false);
+    }
+    let version = Uuid::new_v4();
+    let aad = page
+        .scope
+        .aad(app, ("checkpoint", version, format, through, page.boundary))?;
+    let sealed = seal(app, &aad, bytes)?;
+    let changed = sqlx::query(
+        "UPDATE queue_threads SET checkpoint=$2,checkpoint_format=$3,checkpoint_seq=$4,
+        checkpoint_scope=$5,checkpoint_until=$6,history_version=$7
+        WHERE history_version=$1 AND ($6 IS NULL OR $6>clock_timestamp())
+        AND EXISTS (SELECT FROM queue_runs r JOIN thread_turns h
+                    USING(team_id,generation,channel,root,scope_revision)
+                    WHERE r.id=$8 AND r.token=$9 AND r.lease_until>clock_timestamp()
+                      AND r.expires_at>clock_timestamp() AND h.seq=$4 AND h.access_scope=$5)",
+    )
+    .bind(page.version)
+    .bind(sealed)
+    .bind(format)
+    .bind(through)
+    .bind(&page.scope.access_scope)
+    .bind(page.boundary)
+    .bind(version)
+    .bind(job.id)
+    .bind(job.token)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(changed.rows_affected() == 1)
+}
+
+/// Fence even runs admitted before this operation whose receipt is still pending.
+pub async fn forget(app: &App, job: &Job) -> Result<()> {
+    let mut tx = app.db.begin().await?;
+    let state = live(app, job, &mut tx).await?;
+    let s = state.scope;
+    sqlx::query(
+        "UPDATE queue_threads SET forgotten_through=seq,history_version=gen_random_uuid()
+        WHERE history_version=$1",
+    )
+    .bind(state.history_version)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM thread_turns WHERE team_id=$1 AND generation=$2 AND channel=$3
+        AND root=$4 AND scope_revision=$5",
+    )
+    .bind(s.team_id)
+    .bind(s.generation)
+    .bind(s.channel)
+    .bind(s.root)
+    .bind(s.scope_revision)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}

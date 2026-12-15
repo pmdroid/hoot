@@ -302,16 +302,8 @@ pub(crate) async fn commit(app: &App, envelope: &Value) -> Result<Message> {
                 id,
                 ts,
             }) => {
-                queue::confirm_echo(
-                    &app.db,
-                    &cfg.team_id,
-                    cfg.generation,
-                    &channel,
-                    &root,
-                    id,
-                    &ts,
-                )
-                .await?;
+                queue::confirm_echo(app, &cfg.team_id, cfg.generation, &channel, &root, id, &ts)
+                    .await?;
             }
             None => {}
         }
