@@ -236,6 +236,8 @@ impl crate::artifacts::Renderer for FakeRenderer {
 #[derive(Default)]
 pub struct FakeProviders {
     pub slow_chat: AtomicBool,
+    pub next_cost: Mutex<Option<f64>>,
+    pub deny_chat: AtomicBool,
     pub grants: Mutex<Vec<String>>,
     pub choices: Mutex<std::collections::VecDeque<Value>>,
     pub calls: Mutex<Vec<(String, bool)>>,
@@ -450,6 +452,11 @@ impl Providers for FakeProviders {
         })
     }
     async fn chat(&self, _key: &str, request: &Value) -> Result<Value> {
+        if self.deny_chat.load(Ordering::Relaxed) {
+            return Err(
+                crate::diag::Fault::new(crate::diag::Class::Unauthorized, "PLANTED-ERROR").into(),
+            );
+        }
         if self.slow_chat.load(Ordering::Relaxed) {
             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
         }
@@ -477,7 +484,7 @@ impl Providers for FakeProviders {
         let cost = if request["response_format"]["type"] == "json_object" {
             0.00004
         } else {
-            0.001
+            self.next_cost.lock().unwrap().take().unwrap_or(0.001)
         };
         Ok(
             json!({"choices":[choice],"model":request["model"],"id":"simulated",

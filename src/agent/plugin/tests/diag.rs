@@ -221,7 +221,10 @@ async fn html_refusals_separate_unsupported_tags_from_oversize() {
 async fn unknown_tool_names_from_the_model_are_never_logged() {
     let call = batch(&[("PLANTED_TOOL", json!({}))]);
     let (log, result, _) = ask(vec![Ok(call)]).await;
-    assert_eq!(result.err(), Some(Failure::Model));
+    assert_eq!(
+        result.err(),
+        Some(Failure::Stopped(crate::agent::Gap::Arguments))
+    );
     let line = one(&log, "model.call");
     has(&line, &["outcome=rejected", "reason=unknown_tool"]);
     assert!(!line.contains("tool="), "{line}");

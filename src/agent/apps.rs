@@ -98,7 +98,7 @@ impl Read {
             .providers
             .read_external(&key, &self.target, id)
             .await
-            .map_err(|_| Failure::App(self.target.provider()))?;
+            .map_err(|e| Failure::provider_error(self.target.provider(), &e))?;
         Ok(self.citation.lock().unwrap().summary(summary))
     }
 }
@@ -114,7 +114,7 @@ pub(super) async fn explicit(
     let (target, id) = match words.as_slice() {
         [cmd, key] if cmd.eq_ignore_ascii_case("linear") && key.contains('-') => {
             let key = key.to_ascii_uppercase();
-            issue_key(&key).map_err(|_| Failure::App("linear"))?;
+            issue_key(&key).map_err(|_| Failure::Stopped(Gap::Arguments))?;
             let w = queue::live_workspace(app, job)
                 .await
                 .map_err(|_| Failure::Revoked)?;

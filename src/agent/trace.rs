@@ -129,6 +129,7 @@ impl Failure {
     /// A fixed label for logs. The provider ID is trusted host data.
     pub(crate) fn label(self) -> (&'static str, Option<&'static str>) {
         match self {
+            Self::Stopped(gap) => (gap.description().0, None),
             Self::Revoked => ("access_revoked", None),
             Self::Unavailable => ("unavailable", None),
             Self::Missing(p) => ("missing_connection", Some(p)),
@@ -157,7 +158,7 @@ fn result(text: Option<&str>) -> (&'static str, Option<&'static str>, Shape) {
             Shape::default(),
         );
     };
-    if value["unavailable"] == true {
+    if value["operation_failed"] == true {
         // A provider failure the model may explain. Never an empty result.
         return ("unavailable", Some("provider_failed"), Shape::default());
     }
@@ -279,8 +280,8 @@ pub(super) fn finish(
     match result {
         Ok(answer) => {
             let notes = &answer.notes;
-            let reason = if notes.clarification.is_some() {
-                "clarification"
+            let reason = if let Some(gap) = notes.gap {
+                gap.description().0
             } else if notes.draft.is_some() {
                 "drafted"
             } else if let Some(reason) = stats.partial.get() {
@@ -297,7 +298,9 @@ pub(super) fn finish(
             tracing::info!(
                 event = "agent.run",
                 model,
-                outcome = if notes.unavailable.is_empty() && stats.partial.get().is_none() {
+                outcome = if notes.gap.is_none_or(|g| g == super::Gap::Empty)
+                    && stats.partial.get().is_none()
+                {
                     "answered"
                 } else {
                     "partial"
@@ -385,7 +388,7 @@ mod tests {
             "partial"
         );
         assert_eq!(
-            result(Some(r#"{"provider":"linear","unavailable":true}"#)).0,
+            result(Some(r#"{"provider":"linear","operation_failed":true}"#)).0,
             "unavailable"
         );
         assert_eq!(
