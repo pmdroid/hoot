@@ -317,11 +317,17 @@ export interface AccessDeclaration<
   operations: Ops;
 }
 
+const ACCESS_KEYS = ["plugin", "origins", "credential", "operations"];
+
 /** Declare a plugin's network access. Every operation must use a listed origin. */
 export function defineAccess<const Ops extends Record<string, Operation>>(
   declaration: AccessDeclaration<Ops>,
 ) {
   const { plugin, origins, operations } = declaration;
+  // Access is pinned to these four keys. Skills, tools and setup live in
+  // other declarations and can never add origins, credentials or writes here.
+  const extra = Object.keys(declaration).filter((k) => !ACCESS_KEYS.includes(k));
+  if (extra.length) fail(`unknown access keys ${extra.join(", ")}`);
   if (!NAME.test(plugin)) fail("plugin id");
   if (!Array.isArray(origins) || !origins.length || new Set(origins).size !== origins.length)
     fail("origins");

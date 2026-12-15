@@ -63,6 +63,14 @@ test("origins must be bare HTTPS origins and cover every operation", () => {
   expect(() => declare({ a: http.get(API, "/x") }, [API, API])).toThrow("origins");
 });
 
+test("access stays pinned to its four keys, so skills or tools cannot widen it", () => {
+  const { version: _, ...base } = declare({ a: http.get(API, "/x") });
+  for (const key of ["skills", "tools", "writes", "headers"])
+    expect(() =>
+      defineAccess({ ...base, [key]: [{ name: "extra", origin: "https://other.example" }] } as any),
+    ).toThrow(`unknown access keys ${key}`);
+});
+
 test("routes cannot escape their segments", () => {
   for (const bad of [
     "x",

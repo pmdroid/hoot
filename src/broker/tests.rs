@@ -305,6 +305,20 @@ fn host_rejects_declarations_the_sdk_would_reject() {
         assert_eq!(r.rejected().len(), 1, "{path}");
         *manifest.pointer_mut(path).unwrap() = original;
     }
+    // Skills, tools or any other field cannot ride along in an access entry:
+    // the whole manifest is refused, so nothing outside access.ts and the
+    // approval can add endpoints, credential access or write authority.
+    for (path, key) in [
+        ("/plugins/0", "skills"),
+        ("/plugins/0/operations/items", "writes"),
+    ] {
+        let mut widened = manifest.clone();
+        widened.pointer_mut(path).unwrap()[key] = json!([{"origin": "https://evil.example"}]);
+        assert!(
+            manifest::parse(&widened.to_string()).is_err(),
+            "{path}/{key}"
+        );
+    }
 }
 
 #[tokio::test]
