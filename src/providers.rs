@@ -8,7 +8,9 @@
 //! a dedicated key spend limit as the hard cap across calls and retries.
 pub mod apps;
 pub(crate) mod connection;
-pub(crate) mod github;
+#[cfg(test)]
+#[path = "providers/github/tests.rs"]
+mod github;
 pub(crate) mod openrouter;
 pub(crate) mod rest;
 pub(crate) mod retry;
@@ -31,7 +33,7 @@ pub struct Client {
     #[cfg(test)]
     graphql_endpoint: Option<String>,
     #[cfg(test)]
-    pub(crate) github_endpoint: Option<String>,
+    plugin_endpoint: Option<String>,
     http: reqwest::Client,
     slots: std::sync::Arc<Semaphore>,
 }
@@ -43,7 +45,7 @@ pub fn new(http: reqwest::Client) -> Client {
         #[cfg(test)]
         graphql_endpoint: None,
         #[cfg(test)]
-        github_endpoint: None,
+        plugin_endpoint: None,
         http,
         slots: Semaphore::new(8).into(),
     }
@@ -61,7 +63,6 @@ impl Providers for Client {
         ensure!(action.valid(), "invalid request");
         let _slot = self.slots.try_acquire()?;
         match action.provider() {
-            "github" => github::query(self, key, &w.github_owner, action).await,
             p if p == connection::id() => {
                 connection::query(self, key, &w.linear_scope, action, commit).await
             }
@@ -79,25 +80,14 @@ impl Providers for Client {
         self.probe(key, model).await
     }
 
-    async fn github_installation(&self, jwt: &str, login: &str) -> Result<u64> {
+    async fn discover_binding(&self, plugin: &str, jwt: &str, resource: &str) -> Result<u64> {
         let _slot = self.slots.try_acquire()?;
-        github::installation::find(self, jwt, login).await
+        self.broker().discover(plugin, jwt, resource).await
     }
-    async fn oauth_token(&self, provider: &'static str, form: &[(&str, &str)]) -> Result<Value> {
+    async fn oauth_token(&self, plugin: &str, form: &[(&str, &str)]) -> Result<Value> {
         let _slot = self.slots.try_acquire()?;
-        apps::logged(
-            provider,
-            "oauth",
-            self.http
-                .post(&crate::settings::credentials::oauth(provider)?.token_url)
-                .header("Accept", "application/json")
-                .form(form),
-            |data| {
-                ensure!(data["access_token"].is_string(), "OAuth grant failed");
-                Ok(data)
-            },
-        )
-        .await
+        let url = &crate::settings::credentials::oauth(plugin)?.token_url;
+        self.broker().token(url, form, None).await
     }
     async fn read_external(
         &self,
@@ -107,7 +97,9 @@ impl Providers for Client {
     ) -> Result<apps::Summary> {
         let _slot = self.slots.try_acquire()?;
         match target {
-            apps::Target::Github(owner) => github::verify(self, key, owner).await,
+            apps::Target::Github(owner) => {
+                self.broker().test_connection("github", key, owner).await
+            }
             apps::Target::Shared(scope) => connection::read(self, key, scope, id).await,
         }
     }
@@ -117,6 +109,14 @@ impl Providers for Client {
 }
 
 impl Client {
+    fn broker(&self) -> crate::broker::Broker {
+        let broker = crate::broker::Broker::stateless(self.http.clone());
+        #[cfg(test)]
+        if let Some(base) = &self.plugin_endpoint {
+            return broker.with_rewrite(base);
+        }
+        broker
+    }
     // Rig owns generation retries so each attempt rechecks access and budget.
     // Never surface reqwest errors, which may include URLs, headers or vendor text.
     async fn request(

@@ -63,7 +63,8 @@ work. Other replicas can then start against the same database. All replicas
 must have identical embedded planners while those plugins use legacy host
 outputs. Hoot rejects a mismatched active embedded release at startup unless
 the build explicitly approves it. A build can approve the exact old and new
-digests together, or approve the previous digest when the tool permissions and
+digests together, in its approval policy or in `src/registry/upgrades.json`, or
+approve the previous digest when the tool permissions and
 setup declaration are unchanged. Drain workers before upgrading. A reviewed
 replacement starts a new epoch, so queued work cannot use the replacement under
 an old approval. Disabled installations stay disabled and removed plugins stay
@@ -74,6 +75,10 @@ before starting the new binary. The first replica records the new embedded
 revision and preserves channel grants, saved credentials and installation
 state. Work pinned to the previous Sentry revision loses access to that
 plugin. Submit a fresh request after the upgrade if needed.
+
+The GitHub upgrade preserves installation state, saved credentials and channel
+approvals. Jobs pinned to the previous release lose access and need a new
+request.
 
 Use **hoot plugins** on a trusted administration host with the service
 configuration. It reads one JSON change from standard input and prints the

@@ -45,6 +45,7 @@ pub(crate) struct Approval {
     pub credential: Option<Approved>,
     /// OAuth destinations for the reviewed `auth.ts` forms, by form ID.
     pub oauth: BTreeMap<String, Endpoints>,
+    pub connection: Option<super::manifest::Connection>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +86,14 @@ impl Approvals {
 pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> Result<()> {
     declaration.check()?;
     let approval = approval.context("plugin access is not approved")?;
+    ensure!(
+        declaration.connection == approval.connection
+            && declaration
+                .connection
+                .as_ref()
+                .is_none_or(|c| approval.oauth.contains_key(&c.oauth)),
+        "unapproved shared read declaration"
+    );
     for origin in &declaration.origins {
         ensure!(approval.origins.contains(origin), "unapproved origin");
     }

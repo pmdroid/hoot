@@ -143,7 +143,7 @@ async fn plugin_scope(
         return Err(Failure::Revoked);
     }
     let grant = w.grant(&call.plugin, access).ok_or(Failure::Revoked)?;
-    http::current(app, &w.channel, grant)
+    http::current(app, &w, grant)
         .await
         .map_err(|_| Failure::Revoked)?;
     Ok(w)
@@ -164,7 +164,7 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
     let live = queue::live_workspace(app, job).await?;
     if let Some(grants) = &job.grants {
         for grant in grants.iter() {
-            http::current(app, &live.channel, grant).await?;
+            http::current(app, &live, grant).await?;
         }
     }
     let reading_thread = follow_up(job)
@@ -327,7 +327,10 @@ pub(crate) async fn investigate(
     limits: crate::limits::Limits,
 ) -> Result<Read> {
     let context = initial(app, job).await?;
-    investigate_with_context(app, job, deadline, &context, limits).await
+    Box::pin(investigate_with_context(
+        app, job, deadline, &context, limits,
+    ))
+    .await
 }
 
 async fn investigate_with_context(

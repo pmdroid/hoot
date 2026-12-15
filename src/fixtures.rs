@@ -316,16 +316,7 @@ impl Providers for FakeProviders {
             });
         }
         use crate::tools::Action;
-        if let Action::Pull(pr) = a {
-            return Ok(crate::providers::apps::Summary {
-                data: json!({"number":pr.number,"state":"merged"}),
-                link: format!("https://github.com/acme/{}/pull/{}", pr.repo, pr.number),
-            });
-        }
         let data = match a {
-            Action::Repos(_) => {
-                Some(json!({"repositories":[{"repo":"unrelated"},{"repo":"hoot"}]}))
-            }
             Action::Projects(_) => {
                 Some(json!({"projects":[{"name":"Checkout","status":"Active"}],"next_cursor":null}))
             }
@@ -383,15 +374,15 @@ impl Providers for FakeProviders {
         ensure!(key != "bad" && model.chat, "invalid chat model");
         Ok(())
     }
-    async fn github_installation(&self, jwt: &str, login: &str) -> Result<u64> {
+    async fn discover_binding(&self, _plugin: &str, jwt: &str, login: &str) -> Result<u64> {
         ensure!(
             jwt.starts_with("Bearer ey") && login == "acme",
             "invalid installation"
         );
         Ok(7)
     }
-    async fn oauth_token(&self, provider: &'static str, form: &[(&str, &str)]) -> Result<Value> {
-        if provider == "github" {
+    async fn oauth_token(&self, plugin: &str, form: &[(&str, &str)]) -> Result<Value> {
+        if plugin == "github" {
             if form.contains(&("grant_type", "refresh_token")) {
                 ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
                 self.grants.lock().unwrap().push("github-refresh".into());
@@ -409,7 +400,7 @@ impl Providers for FakeProviders {
                 json!({"access_token":"original","refresh_token":"gh-refresh","expires_in":28800}),
             );
         }
-        ensure!(provider == "linear", "unknown provider");
+        ensure!(plugin == "linear", "unknown provider");
         let values: std::collections::HashMap<_, _> = form.iter().copied().collect();
         ensure!(
             values["client_id"] == "test-client" && values["client_secret"] == "test-secret",

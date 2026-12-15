@@ -345,10 +345,15 @@ pub trait Providers: Send + Sync {
     }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
     async fn test_model(&self, key: &str, model: &Model) -> anyhow::Result<()>;
-    async fn github_installation(&self, jwt: &str, login: &str) -> anyhow::Result<u64>;
+    async fn discover_binding(
+        &self,
+        plugin: &str,
+        jwt: &str,
+        resource: &str,
+    ) -> anyhow::Result<u64>;
     async fn oauth_token(
         &self,
-        provider: &'static str,
+        plugin: &str,
         form: &[(&str, &str)],
     ) -> anyhow::Result<serde_json::Value>;
     async fn read_external(

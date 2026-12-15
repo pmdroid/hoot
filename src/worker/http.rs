@@ -25,7 +25,7 @@ impl broker::Guard for Scope {
 
 /// The encrypted field set and the channel approval must refer to the same
 /// connection generation. Token refresh rotates the token, not the field set.
-pub(crate) async fn current(app: &App, channel: &str, grant: &Grant) -> Result<()> {
+pub(crate) async fn current(app: &App, w: &Workspace, grant: &Grant) -> Result<()> {
     let Ok(declaration) = app.tools.registry.get(&grant.plugin) else {
         return Ok(());
     };
@@ -37,6 +37,32 @@ pub(crate) async fn current(app: &App, channel: &str, grant: &Grant) -> Result<(
             grant.connection == broker::SHARED && &grant.resource == resource,
             "unsupported connection or grant"
         );
+        return Ok(());
+    }
+    if declaration.connection.is_some() {
+        ensure!(
+            grant.connection == broker::SHARED && grant.operation == Access::Read,
+            "unsupported connection"
+        );
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM connection_credentials c
+                JOIN channel_grants g ON g.team_id=c.team_id AND g.plugin_id=c.provider
+                    AND g.connection_revision=c.revision
+                WHERE c.team_id=$1 AND c.provider=$2 AND c.revision=$3
+                    AND g.generation=$4 AND g.channel=$5 AND g.scope_revision=$6
+                    AND g.origin='legacy_v1' AND g.approved AND g.operation='read'
+                    AND g.connection_id='shared' AND g.resource=$7)",
+        )
+        .bind(&app.config.team_id)
+        .bind(&grant.plugin)
+        .bind(grant.revision)
+        .bind(app.config.generation)
+        .bind(&w.channel)
+        .bind(w.scope_revision)
+        .bind(&grant.resource)
+        .fetch_one(&app.db)
+        .await?;
+        ensure!(current, "connection changed");
         return Ok(());
     }
     if !app.tools.has_generic_tools(&grant.plugin) {
@@ -66,7 +92,7 @@ pub(crate) async fn current(app: &App, channel: &str, grant: &Grant) -> Result<(
         .bind(grant.revision)
         .bind(&grant.resource)
         .bind(app.config.generation)
-        .bind(channel)
+        .bind(&w.channel)
         .fetch_one(&app.db)
         .await?;
         ensure!(current, "connection changed");
@@ -135,9 +161,16 @@ pub(super) async fn run(
         call: call.clone(),
     });
     #[cfg(test)]
-    let endpoint = match broker::scoped::scope(&call.plugin) {
-        Some(_) => app.tools.endpoint.as_ref(),
-        None => app.setup.endpoint.as_ref().or(app.broker_endpoint.as_ref()),
+    let endpoint = if broker::scoped::scope(&call.plugin).is_some()
+        || app
+            .tools
+            .registry
+            .get(&call.plugin)
+            .is_ok_and(|d| d.connection.is_some())
+    {
+        app.tools.endpoint.as_ref()
+    } else {
+        app.setup.endpoint.as_ref().or(app.broker_endpoint.as_ref())
     };
     #[cfg(test)]
     let broker = match endpoint {
@@ -153,6 +186,34 @@ pub(super) async fn run(
     } else {
         Failure::App("plugin")
     };
+    if app
+        .tools
+        .registry
+        .get(&call.plugin)
+        .map_err(|_| failed)?
+        .connection
+        .is_some()
+    {
+        if commit.is_some() || call.writes || principal.connection() != broker::SHARED {
+            return Err(Failure::Revoked);
+        }
+        let key = crate::settings::run_secret(app, principal.plugin(), job.scope_revision)
+            .await
+            .map_err(|_| Failure::Revoked)?;
+        let summary = broker
+            .connected_read(
+                principal.plugin(),
+                &call.operation,
+                call.args.clone(),
+                &grant.resource,
+                &key,
+            )
+            .await
+            .map_err(|e| e.downcast_ref::<Failure>().copied().unwrap_or(failed))?;
+        let live = super::plugin_scope(app, job, call).await?;
+        app.tools.verify_http(call, &live, Some(&summary.data))?;
+        return Ok(summary);
+    }
     if broker::scoped::scope(&call.plugin).is_some() {
         if commit.is_some() || call.writes || principal.connection() != broker::SHARED {
             return Err(Failure::Revoked);

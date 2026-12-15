@@ -1,8 +1,3 @@
-// Model-facing metadata for the bundled GitHub planner in index.ts. Build-time
-// only: Zod never enters the QuickJS bundle. Each tool binds to a handler ID
-// from index.ts. The Rust host still checks installation membership, the
-// repository, path and ref, and refuses secret files on every call. The
-// constraints below mirror Action::valid in src/tools.rs and never widen it.
 import { defineTools, tool, utf8, z } from "../../packages/sdk/tools";
 import { definePlugin, defineSkill } from "../../packages/sdk/index";
 import plugin from "./index";
@@ -41,6 +36,56 @@ const state = z
   .describe("open (default), closed or all. Choose all to include both.");
 const read = ["github"] as const;
 
+const string = z.string().nullable(),
+  int = z.number().int().nullable(),
+  bool = z.boolean().nullable();
+const brief = z.strictObject({
+  number: int,
+  title: z.string(),
+  state: string,
+  author: string,
+  updated: string,
+});
+const listing = z.strictObject({ items: z.array(brief).max(10), possibly_more: z.boolean() });
+const detail = z.strictObject({
+  summary: brief,
+  body: z.string(),
+  draft: bool,
+  merged: bool,
+  head_sha: string,
+  base: string,
+  changed_files: int,
+});
+const output = {
+  repositories: z.strictObject({
+    owner: z.string(),
+    page: z.number().int(),
+    possibly_more: z.boolean(),
+    repositories: z.array(z.strictObject({ repo: z.string(), default_branch: string })).max(30),
+  }),
+  search: z.strictObject({ paths: z.array(z.string()).max(10), total: int, incomplete: bool }),
+  contents: z.strictObject({
+    path: z.string(),
+    sha: string,
+    start_line: z.number().int(),
+    text: z.string(),
+    more: z.boolean(),
+    long_lines_clipped: z.boolean(),
+  }),
+  pulls: listing,
+  issues: listing,
+  pull: detail,
+  issue: detail,
+  files: z.strictObject({
+    files: z.array(z.strictObject({ path: string, status: string, changes: int })).max(20),
+    limit: z.number().int(),
+  }),
+  checks: z.strictObject({
+    total: int,
+    checks: z.array(z.strictObject({ name: string, status: string, conclusion: string })).max(20),
+  }),
+};
+
 const tools = defineTools({
   plugin,
   legacy: { github_checks: "list_checks", github_pull_request_files: "list_pull_request_files" },
@@ -53,6 +98,7 @@ const tools = defineTools({
     tool({
       name: "list_repositories",
       operation: "repositories",
+      output: output.repositories,
       access: "read",
       capabilities: read,
       description:
@@ -71,6 +117,7 @@ const tools = defineTools({
     tool({
       name: "search_code",
       operation: "search",
+      output: output.search,
       access: "read",
       capabilities: read,
       description:
@@ -91,6 +138,7 @@ const tools = defineTools({
     tool({
       name: "read_file",
       operation: "contents",
+      output: output.contents,
       access: "read",
       capabilities: read,
       description:
@@ -124,6 +172,7 @@ const tools = defineTools({
     tool({
       name: "list_pull_requests",
       operation: "pulls",
+      output: output.pulls,
       access: "read",
       capabilities: read,
       description:
@@ -134,6 +183,7 @@ const tools = defineTools({
     tool({
       name: "get_pull_request",
       operation: "pull",
+      output: output.pull,
       access: "read",
       capabilities: read,
       description:
@@ -144,6 +194,7 @@ const tools = defineTools({
     tool({
       name: "list_pull_request_files",
       operation: "files",
+      output: output.files,
       access: "read",
       capabilities: read,
       description:
@@ -154,6 +205,7 @@ const tools = defineTools({
     tool({
       name: "list_checks",
       operation: "checks",
+      output: output.checks,
       access: "read",
       capabilities: read,
       description:
@@ -169,6 +221,7 @@ const tools = defineTools({
     tool({
       name: "list_issues",
       operation: "issues",
+      output: output.issues,
       access: "read",
       capabilities: read,
       description:
@@ -179,6 +232,7 @@ const tools = defineTools({
     tool({
       name: "get_issue",
       operation: "issue",
+      output: output.issue,
       access: "read",
       capabilities: read,
       description:

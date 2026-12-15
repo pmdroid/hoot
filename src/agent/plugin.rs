@@ -555,6 +555,13 @@ impl Catalog {
         let grant = tool.grant(live)?;
         let declaration = self.registry.get(&tool.provider).ok()?;
         let operation = declaration.operations.get(&tool.operation)?;
+        if let Some(c) = &declaration.connection {
+            return (grant.connection == broker::SHARED
+                && !tool.writes
+                && tool.operation != c.discovery
+                && c.supports(&grant.resource))
+            .then_some(grant);
+        }
         broker::scoped::scope(&tool.provider)
             .map_or_else(
                 || operation.supports(&grant.resource),

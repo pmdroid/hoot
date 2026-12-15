@@ -157,7 +157,7 @@ impl TryFrom<String> for Provider {
 }
 
 impl Provider {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::OpenRouter => "openrouter",
             Self::Sentry => "sentry",
@@ -395,7 +395,7 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
             if provider == "github" && raw.starts_with("server:") {
                 drop(Zeroizing::new(github_key(app, &raw).await?));
             } else if provider == "github" && raw.starts_with("app:") {
-                crate::providers::github::installation::validate(&raw)?;
+                crate::broker::connection::validate(&raw)?;
             } else if provider == "github" || provider == connection::id() && w.linear_oauth {
                 oauth::decode(&raw)?;
             }
@@ -486,11 +486,7 @@ impl Selection {
                         .read_external(key, target, None)
                         .await
                         .map(|_| ())
-                        .map_err(|_| {
-                            ApiError::bad(
-                                "Check GitHub App installation, repository access and owner.",
-                            )
-                        });
+                        .map_err(|_| ApiError::bad("Check the installation and resource access."));
                 }
                 app.providers
                     .read_external(key, target, None)

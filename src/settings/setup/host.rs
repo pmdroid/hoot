@@ -40,6 +40,11 @@ const MAX_DETAIL: usize = 300;
 /// grant. Errors must not echo provider responses.
 #[async_trait]
 pub trait Reads: Send + Sync {
+    /// A shared connection can require several broker reads before projection.
+    async fn connected_test(&self, _plugin: &str, _account: &str) -> Result<Option<Value>> {
+        Ok(None)
+    }
+
     async fn read(
         &self,
         plugin: &str,
@@ -576,6 +581,7 @@ impl Host<'_> {
             ),
             None => None,
         };
+        let mut account = None;
         let mut credentials: Option<Fields> = match &unsaved {
             Some(f) => Some(f.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
             None => {
@@ -585,6 +591,11 @@ impl Host<'_> {
                 {
                     return Err(Error::Bad("Connect this account first."));
                 }
+                account = saved
+                    .details
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 Self::stored(entry, &saved, Some(&choice.id))
             }
         };
@@ -615,16 +626,29 @@ impl Host<'_> {
         if !self.store.allow_read(who).await? {
             return Err(Error::Limited);
         }
-        let result = self
-            .read(
-                entry,
-                planner,
-                operation,
-                Map::new(),
-                None,
-                credentials.as_ref(),
-            )
-            .await?;
+        let connected = if let (None, Some(account)) = (&credentials, account) {
+            tokio::time::timeout(READ_TIMEOUT, self.reads.connected_test(plugin, &account))
+                .await
+                .map_err(|_| Error::Unavailable)?
+                .map_err(|_| Error::Unavailable)?
+        } else {
+            None
+        };
+        let result = match connected {
+            Some(Value::Object(data)) => data,
+            Some(_) => return Err(Error::Unavailable),
+            None => {
+                self.read(
+                    entry,
+                    planner,
+                    operation,
+                    Map::new(),
+                    None,
+                    credentials.as_ref(),
+                )
+                .await?
+            }
+        };
         if result
             .get("items")
             .and_then(Value::as_array)

@@ -55,7 +55,7 @@ pub(super) async fn headers(
                 fields
             } else {
                 stored = broker
-                    .store
+                    .store()?
                     .fields(plugin, connection)
                     .await?
                     .context("credential is not configured")?;
@@ -70,7 +70,7 @@ pub(super) async fn headers(
         }
         Credential::PrivateKey { .. } => {
             let fields = broker
-                .store
+                .store()?
                 .fields(plugin, connection)
                 .await?
                 .context("credential is not configured")?;

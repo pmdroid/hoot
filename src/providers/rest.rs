@@ -6,6 +6,7 @@
 //! the approved operations, endpoint selection from the validated options,
 //! credentials, retries, the response ceiling and the evidence link. A plugin
 //! cannot add a read, choose a URL, see a credential or supply a link.
+#![cfg_attr(not(test), allow(dead_code))]
 use anyhow::{Context, Result, anyhow, ensure};
 #[cfg(test)]
 use reqwest::{Method, RequestBuilder};

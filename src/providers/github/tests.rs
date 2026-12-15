@@ -1,50 +1,29 @@
-use super::*;
-use crate::tools::*;
+use super::{Client, apps::Summary};
+use crate::broker::Broker;
+use anyhow::Result;
 use axum::{
     Json, Router,
     http::{HeaderMap, Method, Uri},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
 
-#[test]
-fn github_targets_stay_inside_the_selected_repo() {
-    for name in [
-        "..",
-        "../repo",
-        "org/repo",
-        "a#b",
-        "repo?x",
-        "https://other",
-    ] {
-        assert!(!repo(name))
-    }
-    for file in [
-        "../.env",
-        "src/../../foo",
-        "prod/.env.local",
-        "secret.key",
-        "/etc/passwd",
-        "key.pem",
-    ] {
-        assert!(!path(file))
-    }
-    assert!(path("src/main.rs"));
-    assert!(!git_ref("../main"));
-    assert!(
-        !Action::Code(GhSearch {
-            repo: "hoot".into(),
-            query: "test repo:elsewhere/private".into()
-        })
-        .valid()
-    );
-    assert!(excerpt(&json!({"type":"file","encoding":"base64","content":STANDARD.encode("-----BEGIN PRIVATE KEY-----")})).is_err());
+async fn query(client: &Client, key: &str, op: &str, args: Value) -> Result<Summary> {
+    client
+        .broker()
+        .connected_read("github", op, args, &json!({"owner":"acme"}), key)
+        .await
 }
+
 async fn fake(method: Method, uri: Uri, headers: HeaderMap) -> Json<Value> {
     assert_eq!(method, Method::GET);
     assert_eq!(headers["authorization"], "Bearer github-test");
     let row = json!({"number":42,"title":"Fix","state":"open","head":{"sha":"abcdef","repo":{"url":"omit"}},"body":"body","private":"omit","html_url":"omit","_links":{"self":"omit"}});
     Json(match uri.path() {
-        "/user/installations" => json!({"installations":[{"id":7,"account":{"login":"acme"}}]}),
-        "/user/installations/7/repositories" => {
+        "/user/installations" => {
+            json!({"installations":[{"id":u64::MAX,"account":{"login":"acme"}}]})
+        }
+        "/user/installations/18446744073709551615/repositories" => {
             json!({"repositories":[{"owner":{"login":"acme"},"name":"hoot","default_branch":"main"}]})
         }
         "/search/code" => {
@@ -68,93 +47,79 @@ async fn fake(method: Method, uri: Uri, headers: HeaderMap) -> Json<Value> {
 #[tokio::test]
 async fn github_tools_read_only_installed_repositories() -> Result<()> {
     let _guard = crate::providers::apps::LOG_TEST.lock().await;
-    use Action::*;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
-    client.github_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    client.plugin_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let server = tokio::spawn(async move {
         axum::serve(listener, Router::new().fallback(fake))
             .await
             .unwrap()
     });
     let key = "Bearer github-test";
-    verify(&client, key, "acme").await?;
-    assert!(verify(&client, key, "other").await.is_err());
-    let num = GhNumber {
-        repo: "hoot".into(),
-        number: 42,
-    };
-    let list = GhList {
-        repo: "hoot".into(),
-        state: None,
-    };
-    for (action, expected) in [
-        (Repos(GhRepos { page: None }), "hoot"),
+    client
+        .broker()
+        .test_connection("github", key, "acme")
+        .await?;
+    assert!(
+        client
+            .broker()
+            .test_connection("github", key, "other")
+            .await
+            .is_err()
+    );
+    let num = json!({"repo":"hoot","number":42});
+    let list = json!({"repo":"hoot"});
+    for (op, args, expected) in [
+        ("repositories", json!({}), "hoot"),
         (
-            Code(GhSearch {
-                repo: "hoot".into(),
-                query: "example".into(),
-            }),
+            "search",
+            json!({"repo":"hoot","query":"example"}),
             "src/lib.rs",
         ),
         (
-            ReadFile(GhFile {
-                repo: "hoot".into(),
-                path: "src/lib.rs".into(),
-                start_line: Some(2),
-                git_ref: None,
-            }),
+            "contents",
+            json!({"repo":"hoot","path":"src/lib.rs","start_line":2}),
             "two",
         ),
-        (Pulls(list.clone()), "Fix"),
-        (Pull(num.clone()), "abcdef"),
-        (PullFiles(num.clone()), "src/lib.rs"),
+        ("pulls", list.clone(), "Fix"),
+        ("pull", num.clone(), "abcdef"),
+        ("files", num.clone(), "src/lib.rs"),
         (
-            Checks(GhChecks {
-                repo: "hoot".into(),
-                git_ref: "abcdef".into(),
-            }),
+            "checks",
+            json!({"repo":"hoot","git_ref":"abcdef"}),
             "success",
         ),
-        (GhIssues(list), "Fix"),
-        (GhIssue(num.clone()), "body"),
+        ("issues", list, "Fix"),
+        ("issue", num.clone(), "body"),
     ] {
-        let result = query(&client, key, "acme", &action).await?.data.to_string();
+        let result = query(&client, key, op, args).await?.data.to_string();
         assert!(
             result.contains(expected) && !result.contains("omit"),
             "{result}"
         );
     }
     // The plugin keeps the shapes the native provider returned.
-    let pull = query(&client, key, "acme", &Pull(num.clone())).await?;
+    let pull = query(&client, key, "pull", num.clone()).await?;
     assert_eq!(pull.link, "https://github.com/acme/hoot/pull/42");
     assert_eq!(
         pull.data,
         json!({"summary":{"number":42,"title":"Fix","state":"open","author":null,"updated":null},
             "body":"body","draft":null,"merged":null,"head_sha":"abcdef","base":null,"changed_files":null})
     );
-    let files = query(&client, key, "acme", &PullFiles(num.clone())).await?;
+    let files = query(&client, key, "files", num.clone()).await?;
     assert_eq!(
         files.data,
         json!({"files":[{"path":"src/lib.rs","status":"modified","changes":5}],"limit":20})
     );
-    let repos = query(&client, key, "acme", &Repos(GhRepos { page: None })).await?;
+    let repos = query(&client, key, "repositories", json!({})).await?;
     assert_eq!(
         repos.data,
         json!({"owner":"acme","page":1,"possibly_more":false,"repositories":[{"repo":"hoot","default_branch":"main"}]})
     );
     assert!(
-        query(
-            &client,
-            key,
-            "acme",
-            &Pull(GhNumber {
-                repo: "other".into(),
-                number: 42
-            })
-        )
-        .await
-        .is_err()
+        query(&client, key, "pull", json!({"repo":"other","number":42}))
+            .await
+            .is_err()
     );
     server.abort();
     Ok(())
@@ -204,41 +169,40 @@ async fn app_installation_uses_jwt_and_read_only_tokens() -> Result<()> {
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
-    client.github_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    client.plugin_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let server = tokio::spawn(async move {
         axum::serve(listener, Router::new().fallback(endpoint))
             .await
             .unwrap()
     });
     assert!(
-        installation::prepare(&client, "missing", "123", &pem)
+        crate::broker::connection::prepare(&client, "github", "missing", "123", &pem)
             .await
             .is_err()
     );
-    let key = installation::prepare(&client, "acme", "123", &pem).await?;
-    verify(&client, &key, "acme").await?;
-    assert!(verify(&client, &key, "wrong").await.is_err());
-    let result = query(
-        &client,
-        &key,
-        "acme",
-        &Action::Repos(GhRepos { page: None }),
-    )
-    .await?;
+    let key = crate::broker::connection::prepare(&client, "github", "acme", "123", &pem).await?;
+    client
+        .broker()
+        .test_connection("github", &key, "acme")
+        .await?;
+    assert!(
+        client
+            .broker()
+            .test_connection("github", &key, "wrong")
+            .await
+            .is_err()
+    );
+    let result = query(&client, &key, "repositories", json!({})).await?;
     assert_eq!(result.data["repositories"][0]["repo"], "hoot");
-    let issue = Action::GhIssue(GhNumber {
-        repo: "hoot".into(),
-        number: 7,
-    });
-    let result = query(&client, &key, "acme", &issue).await?;
+    let result = query(&client, &key, "issue", json!({"repo":"hoot","number":7})).await?;
     assert_eq!(result.data["summary"]["author"], "octo");
     assert_eq!(result.data["body"], "Steps");
     assert_eq!(result.link, "https://github.com/acme/hoot/issues/7");
-    let other = Action::GhIssue(GhNumber {
-        repo: "private".into(),
-        number: 7,
-    });
-    assert!(query(&client, &key, "acme", &other).await.is_err());
+    assert!(
+        query(&client, &key, "issue", json!({"repo":"private","number":7}))
+            .await
+            .is_err()
+    );
     server.abort();
     Ok(())
 }
@@ -292,45 +256,40 @@ async fn large(seen: Seen, uri: Uri) -> Json<Value> {
 #[tokio::test]
 async fn github_plugin_handles_pages_excerpts_and_large_payloads() -> Result<()> {
     let _guard = crate::providers::apps::LOG_TEST.lock().await;
-    use Action::*;
     let seen = Seen::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
-    client.github_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    client.plugin_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let record = seen.clone();
     let app = Router::new().fallback(move |uri: Uri| large(record.clone(), uri));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let key = "Bearer github-test";
 
     // Discovery pages through the installation.
-    let first = query(&client, key, "acme", &Repos(GhRepos { page: Some(1) })).await?;
+    let first = query(&client, key, "repositories", json!({"page":1})).await?;
     assert_eq!(first.data["possibly_more"], true);
     assert_eq!(first.data["repositories"].as_array().unwrap().len(), 30);
-    let second = query(&client, key, "acme", &Repos(GhRepos { page: Some(2) })).await?;
+    let second = query(&client, key, "repositories", json!({"page":2})).await?;
     assert_eq!(second.data["possibly_more"], false);
     assert_eq!(second.data["repositories"][0]["repo"], "hoot");
 
     // A repository on neither page is refused before any repository read.
     seen.lock().unwrap().clear();
-    let unapproved = ReadFile(GhFile {
-        repo: "secret".into(),
-        path: "big.txt".into(),
-        start_line: None,
-        git_ref: None,
-    });
-    assert!(query(&client, key, "acme", &unapproved).await.is_err());
+    assert!(
+        query(
+            &client,
+            key,
+            "contents",
+            json!({"repo":"secret","path":"big.txt"})
+        )
+        .await
+        .is_err()
+    );
     assert!(seen.lock().unwrap().iter().all(|p| p.starts_with("/user/")));
 
     // Membership found on the second page; the excerpt is clipped.
-    let file = |start| {
-        ReadFile(GhFile {
-            repo: "hoot".into(),
-            path: "big.txt".into(),
-            start_line: Some(start),
-            git_ref: None,
-        })
-    };
-    let excerpt = query(&client, key, "acme", &file(1)).await?.data;
+    let file = |start| json!({"repo":"hoot","path":"big.txt","start_line":start});
+    let excerpt = query(&client, key, "contents", file(1)).await?.data;
     assert_eq!(excerpt["long_lines_clipped"], true);
     assert_eq!(excerpt["more"], true);
     assert_eq!(excerpt["sha"], "abc");
@@ -338,39 +297,35 @@ async fn github_plugin_handles_pages_excerpts_and_large_payloads() -> Result<()>
     assert!(text.starts_with(&format!("{}\n", "é".repeat(500))));
     assert_eq!(text.lines().count(), 120);
     assert!(text.ends_with("line 120\n"));
-    let tail = query(&client, key, "acme", &file(190)).await?.data;
+    let tail = query(&client, key, "contents", file(190)).await?.data;
     assert_eq!(tail["more"], false);
     assert_eq!(tail["long_lines_clipped"], false);
     assert_eq!(tail["text"].as_str().unwrap().lines().count(), 11);
 
     // Patches are removed in Rust, so a large diff still fits the plugin.
-    let num = GhNumber {
-        repo: "hoot".into(),
-        number: 42,
-    };
-    let files = query(&client, key, "acme", &PullFiles(num)).await?.data;
+    let files = query(&client, key, "files", json!({"repo":"hoot","number":42}))
+        .await?
+        .data;
     assert_eq!(files["files"].as_array().unwrap().len(), 20);
     assert!(!files.to_string().contains("+++"));
 
     // Near the bound the plugin projects; above it the read fails cleanly.
-    let list = GhList {
-        repo: "hoot".into(),
-        state: None,
-    };
-    let issues = query(&client, key, "acme", &GhIssues(list.clone())).await?;
+    let list = json!({"repo":"hoot"});
+    let issues = query(&client, key, "issues", list.clone()).await?;
     assert_eq!(issues.data["items"].as_array().unwrap().len(), 10);
     assert_eq!(issues.data["possibly_more"], true);
     assert!(issues.data.to_string().len() < 4096);
-    let Err(error) = query(&client, key, "acme", &Pulls(list)).await else {
+    let Err(error) = query(&client, key, "pulls", list).await else {
         panic!("oversized response accepted");
     };
-    assert_eq!(error.to_string(), "GitHub response too large");
+    assert_eq!(error.to_string(), "response too large");
     server.abort();
     Ok(())
 }
 
 #[tokio::test]
 async fn github_bundle_accepts_input_up_to_the_quickjs_limit() -> Result<()> {
+    let plugin = crate::broker::bundled_source("github").unwrap();
     let read = |padding: usize| {
         json!({"operation":"search","args":{},"results":[
             {"total_count":1,"incomplete_results":false,"items":[{"path":"src/lib.rs"}],"padding":"x".repeat(padding)}
@@ -378,47 +333,27 @@ async fn github_bundle_accepts_input_up_to_the_quickjs_limit() -> Result<()> {
     };
     let near = read(2 * 1024 * 1024 - 256);
     assert!(serde_json::to_vec(&near)?.len() <= 2 * 1024 * 1024);
-    let step = crate::plugins::run(&PLUGIN, near).await?;
+    let step = crate::plugins::run(&plugin, near).await?;
     assert_eq!(step["done"]["data"]["paths"], json!(["src/lib.rs"]));
     assert!(
-        crate::plugins::run(&PLUGIN, read(2 * 1024 * 1024))
+        crate::plugins::run(&plugin, read(2 * 1024 * 1024))
             .await
             .is_err()
     );
-    // The host refuses reads the plugin did not declare.
-    assert!(plan("contents_raw", json!({})).await.is_err());
+    assert!(broker_unknown().await.is_err());
     Ok(())
 }
-
-#[test]
-fn shrink_drops_hypermedia_and_patches() {
-    let mut v = json!([{"filename":"a","patch":"+x","blob_url":"u","url":"u",
-        "_links":{"self":"u"},"head":{"repo":{"name":"hoot","html_url":"u"}}}]);
-    shrink(&mut v);
-    assert_eq!(v, json!([{"filename":"a","head":{"repo":{"name":"hoot"}}}]));
+async fn broker_unknown() -> Result<Summary> {
+    Broker::stateless(reqwest::Client::new())
+        .connected_read(
+            "github",
+            "contents_raw",
+            json!({}),
+            &json!({"owner":"acme"}),
+            "Bearer test",
+        )
+        .await
 }
-
-#[test]
-fn github_handler_ids_stay_stable() {
-    // plugins/github/tools.ts binds the public tool names to these IDs.
-    // Renaming one breaks that mapping, so change both together.
-    let ids: Vec<_> = SPECS.iter().map(|s| s.operation).collect();
-    assert_eq!(
-        ids,
-        [
-            "repositories",
-            "search",
-            "contents",
-            "pulls",
-            "issues",
-            "pull",
-            "issue",
-            "files",
-            "checks"
-        ]
-    );
-}
-
 /// Every call rechecks installation membership with fresh credentials. Neither
 /// an earlier call nor another replica's result authorizes the next one, so a
 /// job resumed on a second server sees access revoked in between.
@@ -467,36 +402,36 @@ async fn access_revoked_between_calls_is_rechecked_in_both_modes() -> Result<()>
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
-    client.github_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    client.plugin_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let server = tokio::spawn(async move {
         axum::serve(listener, Router::new().fallback(handler))
             .await
             .unwrap()
     });
-    let issue = Action::GhIssue(GhNumber {
-        repo: "hoot".into(),
-        number: 7,
-    });
-    let app = installation::prepare(&client, "acme", "123", &pem).await?;
+    let issue = json!({"repo":"hoot","number":7});
+    let app = crate::broker::connection::prepare(&client, "github", "acme", "123", &pem).await?;
     for key in ["Bearer github-test", app.as_str()] {
         revoked.store(false, Ordering::SeqCst);
         let before = reads.load(Ordering::SeqCst);
         assert_eq!(
-            query(&client, key, "acme", &issue).await?.data["body"],
+            query(&client, key, "issue", issue.clone()).await?.data["body"],
             "Steps"
         );
         // The repository leaves the installation before the next call.
         revoked.store(true, Ordering::SeqCst);
-        assert!(query(&client, key, "acme", &issue).await.is_err());
+        assert!(query(&client, key, "issue", issue.clone()).await.is_err());
         assert_eq!(reads.load(Ordering::SeqCst), before + 1);
         // A restricted path is refused before any request.
-        let secret = Action::ReadFile(GhFile {
-            repo: "hoot".into(),
-            path: "config/.env".into(),
-            start_line: None,
-            git_ref: None,
-        });
-        assert!(query(&client, key, "acme", &secret).await.is_err());
+        assert!(
+            query(
+                &client,
+                key,
+                "contents",
+                json!({"repo":"hoot","path":"config/.env"})
+            )
+            .await
+            .is_err()
+        );
     }
     server.abort();
     Ok(())

@@ -31,11 +31,13 @@ pub(super) fn check(v: &Version, data: &Value) -> Result<Option<Arc<broker::Regi
     let approvals = broker::policy::parse(&v.approval.to_string())?;
     let manifest = broker::manifest::parse(&data["manifest.json"]["access"].to_string())?;
     let access = broker::Registry::new(manifest, &approvals);
+    let declaration = access.get(&v.plugin_id)?;
     ensure!(
-        !matches!(
-            access.get(&v.plugin_id)?.credential,
-            broker::manifest::Credential::HostAuthorization { .. }
-        ),
+        declaration.connection.is_none()
+            && !matches!(
+                declaration.credential,
+                broker::manifest::Credential::HostAuthorization { .. }
+            ),
         "host credentials require an embedded release"
     );
     plugins::check_registration(data["plugin.js"].as_str().context("missing planner")?)?;

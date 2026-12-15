@@ -1462,7 +1462,25 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
+    let mut p = Pilot::new(db).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut tools = agent::Catalog::bundled()?;
+    tools.endpoint = Some(format!("http://{}", listener.local_addr()?));
+    p.app.tools = Arc::new(tools);
+    p.app.http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let mock=axum::Router::new().fallback(|uri:axum::http::Uri,headers:HeaderMap|async move{
+      assert_eq!(headers["authorization"],"Bearer original");
+      axum::Json(match uri.path(){
+        "/user/installations"=>json!({"installations":[{"id":7,"account":{"login":"acme"}}]}),
+        "/user/installations/7/repositories"=>json!({"repositories":[{"name":"hoot","owner":{"login":"acme"},"default_branch":"main"}]}),
+        "/repos/acme/hoot/pulls/42"=>json!({"number":42,"merged":true}),
+        _=>panic!("unexpected route")
+      })
+    });
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let start = p
         .post(
             "/api/github/authorize",
@@ -1513,21 +1531,15 @@ async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPo
             .contains("github_list_repositories")
     );
     p.share("github").await?;
+    registry::upgrade_embedded(&p.app).await?;
     p.providers
         .choices
         .lock()
         .unwrap()
         .push_back(batch(&[("github_list_repositories", json!({}))]));
     p.ask(2, "U2", "Which repositories can you see?").await?;
-    assert!(
-        p.providers
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(name, commit)| name == "github" && !commit)
-    );
     let data = serde_json::to_string(&*p.providers.prompts.lock().unwrap())?;
+    assert!(data.contains("default_branch"));
     assert!(
         data.contains("github_list_repositories")
             && !data.contains("github_read_file")

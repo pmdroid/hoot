@@ -110,11 +110,15 @@ impl Version {
 
 pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
     let team = &app.config.team_id;
+    // Both hashes cover the plugin identity, planner, tools, setup and skills.
+    // Never auto-upgrade an archive or an unreviewed pair of builds.
+    let upgrades: BTreeMap<String, String> =
+        serde_json::from_str(include_str!("registry/upgrades.json"))?;
     for (id, payload) in DEFAULTS.iter() {
-        let installed: Option<(String, i64, String, String)> = sqlx::query_as(
-            "SELECT digest, revision, state, source FROM plugin_installations
-             JOIN plugin_versions USING(team_id,plugin_id,digest)
-             WHERE team_id=$1 AND plugin_id=$2",
+        let installed: Option<(String, i64, String, String, bool)> = sqlx::query_as(
+            "SELECT i.digest,i.revision,i.state,v.source,v.source='embedded' AND v.reviewed AND v.publisher='embedded'
+             FROM plugin_installations i JOIN plugin_versions v USING(team_id,plugin_id,digest)
+             WHERE i.team_id=$1 AND i.plugin_id=$2 FOR UPDATE OF i",
         )
         .bind(team)
         .bind(id)
@@ -124,14 +128,23 @@ pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
         let approval = broker::approvals().get(id);
         let (revision, state, action) = match installed {
             None => (1, "enabled".to_owned(), "seed"),
-            Some((old, revision, state, source))
+            Some((previous, revision, state, _, true))
+                if upgrades.get(&previous) == Some(&digest) =>
+            {
+                (
+                    revision.checked_add(1).context("revision overflow")?,
+                    state,
+                    "upgrade",
+                )
+            }
+            Some((old, revision, state, source, _))
                 if source == "embedded"
                     && state != "removed"
                     && approval.and_then(|a| a.embedded_upgrades.get(&old)) == Some(&digest) =>
             {
                 (revision + 1, state, "upgrade")
             }
-            Some((old, revision, state, _))
+            Some((old, revision, state, _, _))
                 if old != digest
                     && approval.and_then(|a| a.embedded_predecessor.as_ref()) == Some(&old) =>
             {

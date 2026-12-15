@@ -162,7 +162,12 @@ pub(super) fn sections(body: &str, links: Option<(&[crate::Grant], &str)>) -> Ve
 }
 
 pub(super) fn citation(line: &str) -> Option<String> {
-    use crate::providers::github::{owner, repo};
+    let owner = |s: &str| {
+        (1..=39).contains(&s.len())
+            && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            && !s.starts_with('-')
+            && !s.ends_with('-')
+    };
     let path = line.strip_prefix("https://")?;
     let parts: Vec<_> = path.split('/').collect();
     let label = match parts.as_slice() {
@@ -173,15 +178,6 @@ pub(super) fn citation(line: &str) -> Option<String> {
                 }) =>
         {
             "Slack message".into()
-        }
-        ["github.com", org, name] if owner(org) && repo(name) => format!("{org}/{name}"),
-        ["github.com", org, name, kind @ ("pull" | "issues"), id]
-            if owner(org)
-                && repo(name)
-                && id.parse::<u64>().is_ok_and(|n| n.to_string() == *id) =>
-        {
-            let kind = if *kind == "pull" { "PR" } else { "Issue" };
-            format!("{org}/{name} {kind} #{id}")
         }
         ["linear.app", team, "issue", id] if owner(team) && crate::tools::issue_key(id).is_ok() => {
             format!("Linear {id}")
