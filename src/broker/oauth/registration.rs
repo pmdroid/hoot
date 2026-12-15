@@ -121,3 +121,38 @@ fn validate<'a>(data: &'a Value, callback: &str) -> Result<&'a str> {
     }
     Ok(id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_rejects_changed_metadata_and_credential_confusion() {
+        let callback = "https://hoot.example/auth/plugins/test/callback";
+        let response = json!({
+            "client_id":"public",
+            "redirect_uris":[callback],
+            "response_types":["code"],
+            "grant_types":["refresh_token","authorization_code"],
+            "token_endpoint_auth_method":"none"
+        });
+        assert_eq!(validate(&response, callback).unwrap(), "public");
+        for (key, value) in [
+            ("client_id", json!("")),
+            ("client_id", json!("x".repeat(257))),
+            ("client_id", json!("client\n")),
+            ("redirect_uris", json!([callback, "https://other.example"])),
+            ("grant_types", json!(["authorization_code"])),
+            ("response_types", json!(["token"])),
+            ("token_endpoint_auth_method", json!("client_secret_post")),
+            ("client_secret", json!("public")),
+            ("registration_access_token", json!("public")),
+            ("client_secret_expires_at", json!(-1)),
+            ("error", json!("invalid_redirect_uri")),
+        ] {
+            let mut changed = response.clone();
+            changed[key] = value;
+            assert!(validate(&changed, callback).is_err(), "{key}");
+        }
+    }
+}

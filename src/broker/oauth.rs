@@ -198,7 +198,7 @@ async fn secrets(
         .fields(plugin, connection)
         .await?
         .context("configure the OAuth client first")?;
-    if fields.contains_key("registration_binding") {
+    let binding = if fields.contains_key("registration_binding") {
         let runtime = broker
             .runtime
             .as_ref()
@@ -208,7 +208,10 @@ async fn secrets(
             text(&fields, "registration_binding")? == request.binding,
             "OAuth client requires review"
         );
-    }
+        Some(request.binding)
+    } else {
+        None
+    };
     let resource = if let Some(template) = spec.resource {
         let params = broker.route_params(declaration, connection).await?;
         let op = declaration
@@ -224,10 +227,7 @@ async fn secrets(
         None
     };
     Ok(Credentials {
-        binding: fields
-            .contains_key("registration_binding")
-            .then(|| text(&fields, "registration_binding").map(str::to_owned))
-            .transpose()?,
+        binding,
         id: text(&fields, "client_id")?.to_owned(),
         secret: if spec.public_client {
             None

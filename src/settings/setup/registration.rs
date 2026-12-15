@@ -11,6 +11,15 @@ use std::time::Duration;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[derive(sqlx::FromRow)]
+struct Reservation {
+    binding: String,
+    key_id: Option<String>,
+    nonce: Option<Vec<u8>>,
+    ciphertext: Option<Vec<u8>>,
+    recent: bool,
+}
+
 pub(super) async fn prepare(
     app: &App,
     broker: &Broker,
@@ -62,12 +71,14 @@ pub(super) async fn prepare(
         // reservation blocks further POSTs even after the wait ends.
         let wait = async {
             loop {
-                let row: (String,Option<String>,Option<Vec<u8>>,Option<Vec<u8>>,bool) = sqlx::query_as(
-                    "SELECT binding,key_id,nonce,ciphertext,started_at > now()-interval '10 seconds'
+                let row: Reservation = sqlx::query_as(
+                    "SELECT binding,key_id,nonce,ciphertext,started_at > now()-interval '10 seconds' AS recent
                      FROM plugin_oauth_clients WHERE team_id=$1 AND generation=$2 AND plugin_id=$3 AND connection_id=$4")
                     .bind(team).bind(generation).bind(plugin).bind(connection).fetch_one(&app.db).await?;
-                ensure!(row.0 == request.binding, "review OAuth destination");
-                if let (Some(key_id), Some(nonce), Some(ciphertext)) = (row.1, row.2, row.3) {
+                ensure!(row.binding == request.binding, "review OAuth destination");
+                if let (Some(key_id), Some(nonce), Some(ciphertext)) =
+                    (row.key_id, row.nonce, row.ciphertext)
+                {
                     let sealed = Bundle {
                         revision: generation,
                         key_id,
@@ -80,7 +91,7 @@ pub(super) async fn prepare(
                         &purpose,
                     )?));
                 }
-                ensure!(row.4, "reconcile registration");
+                ensure!(row.recent, "reconcile registration");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
