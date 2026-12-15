@@ -1,6 +1,13 @@
-import { AGENT_LIMITS } from "../../agents";
+import { AGENT_LIMITS, STATUSES } from "../../agents";
 import { defineTools, tool, z } from "../../tools";
 import plugin from "./index";
+
+const projection = z.strictObject({
+  status: z.enum(STATUSES),
+  summary: z.string().max(AGENT_LIMITS.summary).optional(),
+  link: z.string().max(AGENT_LIMITS.link).optional(),
+});
+const id = z.string().min(1).max(128);
 
 export default defineTools({
   plugin,
@@ -26,6 +33,7 @@ export default defineTools({
           .regex(/^(?=[\s\S]*\S)[^\u0000-\u0009\u000B-\u001F\u007F-\u009F]*$/)
           .describe("The exact task for the agent, up to 4000 characters. No secrets."),
       }),
+      output: projection.extend({ ids: z.strictObject({ task: id, run: id }) }),
       example: { prompt: "Fix the failing checkout test and explain the change." },
     }),
     tool({
@@ -42,6 +50,7 @@ export default defineTools({
           .optional()
           .describe("Optional task ID returned by agent_fixture_start_task."),
       }),
+      output: projection,
       example: {},
     }),
   ],

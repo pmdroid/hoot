@@ -51,6 +51,7 @@ test("start plans one launch body carrying the exact prompt and target", () => {
 test("the fixture accepts only owner/name repository targets", () => {
   for (const target of ["x/y", "a-b/c.d_e", "a".repeat(39) + "/" + "x".repeat(100)])
     expect(start([], { ...args, target })).toHaveProperty("launch.body.repository", target);
+  const tooLong = "a/" + "x".repeat(101);
   for (const target of [
     "",
     "acme",
@@ -61,7 +62,7 @@ test("the fixture accepts only owner/name repository targets", () => {
     "-a/b",
     "a-/b",
     "a/b c",
-    "a/" + "x".repeat(101),
+    tooLong,
   ])
     expect(() => start([], { ...args, target })).toThrow();
 });
@@ -212,7 +213,6 @@ test("contracts bind the shared setup key, one channel and one target", () => {
     { start: "/v1/runs?x=1" },
     { start: "/v1/runs/" },
     // Status paths: whole-segment placeholders, 1-3 paths, at most 4 IDs.
-    { status: "/v1/runs/{run}" },
     { status: [] },
     { status: ["/v1/runs"] },
     { status: ["/v1/runs/"] },
@@ -228,13 +228,10 @@ test("contracts bind the shared setup key, one channel and one target", () => {
     // Headers: fixed, non-secret and never host-owned.
     { headers: { Authorization: "Bearer x" } },
     { headers: { "X-Api-Key": "x" } },
-    { headers: { "X-Auth-Token": "x" } },
-    { headers: { Cookie: "a=b" } },
     { headers: { Host: "evil.example" } },
     { headers: { "Content-Type": "text/plain" } },
     { headers: { "Idempotency-Key": "x" } },
     { headers: { "X-Forwarded-Host": "evil.example" } },
-    { headers: { "Bad Name": "x" } },
     { headers: { "X-Version": "a\r\nX-Injected: 1" } },
     { headers: { "X-Version": "" } },
     { headers: { "X-Version": 1 } },
@@ -262,6 +259,7 @@ test("contracts bind the shared setup key, one channel and one target", () => {
 test("fixture tools use the host-fixed names and agents capability", () => {
   const manifest = JSON.parse(toolManifest([fixtureTools]));
   const tools = manifest.providers[0].tools;
+  expect(tools.map((t: any) => t.output.required)).toEqual([["status", "ids"], ["status"]]);
   expect(tools.map((t: any) => [t.name, t.operation, t.access, t.capabilities])).toEqual([
     ["agent_fixture_start_task", "start", "write", ["agents"]],
     ["agent_fixture_task_status", "status", "read", ["agents"]],

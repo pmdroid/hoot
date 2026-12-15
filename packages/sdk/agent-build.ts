@@ -1,9 +1,4 @@
 // bun packages/sdk/agent-build.ts <output.json> [--fixtures]
-//
-// Writes the reviewed cloud agent contracts for the Rust host. It loads each
-// `plugins/<id>/agent.ts` in the repository, so a new adapter needs no change
-// here, in build.rs or in Rust. With --fixtures it writes the test fixture's
-// contract and, under "setup", the fixture's Apps setup manifest.
 import { readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { agentManifest, type AgentContract } from "./agents";

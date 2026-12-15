@@ -40,11 +40,7 @@ export interface Projection {
 export type RemoteIds = Record<string, string>;
 
 export interface Launched extends Projection {
-  /**
-   * Every ID the status paths need, such as `{ agent: "a1", run: "r1" }`.
-   * Each value is letters, digits, `_` and `-`, up to 128 characters. The
-   * host checks that the keys are exactly the contract's placeholders.
-   */
+  /** IDs must match the status path placeholders. */
   ids: RemoteIds;
 }
 
@@ -56,10 +52,7 @@ export interface AgentHandlers {
     project: (data: any, args: LaunchArgs) => Launched;
   };
   status: {
-    /**
-     * Reduce the status reads, one response per declared status path in
-     * order, such as a run and then its recent items.
-     */
+    /** One response per status path, in declaration order. */
     project: (responses: any[], args: { ids: RemoteIds }) => Projection;
   };
 }
@@ -373,8 +366,6 @@ export function defineAgent(options: AgentOptions): AgentContract {
   if (!setup || setup.id !== plugin.id || !plain(fields)) invalid();
   if (Object.keys(fields).some((k) => !["channel", "target", "expires"].includes(k))) invalid();
   const entry = setup.entry;
-  // Exactly one auth choice, a write-only API key. OAuth and App installs
-  // belong to read plugins and are never sent to an agent endpoint.
   if (!Array.isArray(entry.auth) || entry.auth.length !== 1 || entry.auth[0].kind !== "apiKey")
     invalid();
   const always = (f: any) => f.required === true && f.visible_when === undefined;

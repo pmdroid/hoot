@@ -170,6 +170,7 @@ import contract from "./agent/agent.js";
 if (JSON.parse(agentManifest([contract])).agents[0].auth !== "agent_fixture_key")
   throw Error("Invalid fixture contract");
 JS
+bun "$sdk/tools-build.ts" agent-tools.json --agent-fixture
 bun "$sdk/build.ts" agent_fixture agent.js packages/sdk/fixtures/agent/index.ts
 node --input-type=module <<'JS'
 import "./agent.js";

@@ -348,4 +348,4 @@ The [offline fixture](https://github.com/pmdroid/hoot/tree/main/packages/sdk/fix
 - In `agent.ts`, use `defineAgent` to bind those fields, choose `repository` (owner/name) or `slug`, and declare the API origin, launch path, up to three status paths, fixed headers, web prefix and side effects.
 - In `tools.ts`, declare `start_task` as a write and `task_status` as a read with the `agents` capability.
 
-Run `bun packages/sdk/agent-build.ts agents.json --fixtures` to generate the fixture contract and setup together. Omit `--fixtures` to discover declarations under `plugins/<id>/agent.ts`.
+Run `bun packages/sdk/agent-build.ts agents.json --fixtures` to generate the fixture contract and setup together. Omit `--fixtures` to discover declarations under `plugins/<id>/agent.ts`. Build the agent tools separately with `bun packages/sdk/tools-build.ts agent-tools.json --agent-fixture`.
