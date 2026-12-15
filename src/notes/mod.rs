@@ -38,7 +38,7 @@ pub(crate) enum Scope {
 }
 
 impl Scope {
-    fn key(&self, config: &Config) -> Result<Vec<u8>> {
+    pub(crate) fn key(&self, config: &Config) -> Result<Vec<u8>> {
         crypto::tag(config, ("scope", self))
     }
 }

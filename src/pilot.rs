@@ -15,6 +15,11 @@ mod approvals;
 mod checkpoints;
 mod projects;
 mod signals;
+pub(crate) async fn channel_fixture(db: PgPool) -> (App, Arc<FakeSlack>) {
+    let pilot = Pilot::new(db).await.unwrap();
+    (pilot.app, pilot.slack)
+}
+
 struct Pilot {
     app: App,
     slack: Arc<FakeSlack>,
@@ -2262,7 +2267,10 @@ async fn slack_answers_precede_automatic_repository_learning(db: PgPool) -> Resu
         assert_eq!(worker::learn_one(app).await, None);
         let prompts = pilot.providers.prompts.lock().unwrap();
         let prompt = prompts.last().unwrap();
-        assert_eq!(prompt["messages"][1]["content"], text);
+        let transcript = prompt["messages"][1]["content"].as_str().unwrap();
+        assert!(transcript.starts_with("Checkout lives in example/old."));
+        assert!(transcript.ends_with(text));
+        assert!(!transcript.contains("Thanks"));
         assert_eq!(prompt["messages"].as_array().unwrap().len(), 2);
         assert_eq!(prompt["tools"][0]["function"]["name"], "submit");
     }

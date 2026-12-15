@@ -135,3 +135,78 @@ fn statement(s: &str) -> bool {
     }
     true
 }
+
+/// Never truncate an assertion, strip negation or concatenate separate messages.
+pub(super) fn statements(text: &str) -> Vec<&str> {
+    if eligible(text) {
+        return vec![text];
+    }
+    if text.len() > 65536 || text.contains('`') {
+        return vec![];
+    }
+    let lower = text.to_lowercase();
+    let compact: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
+    if MARKERS
+        .split_whitespace()
+        .filter(|m| *m != "http")
+        .any(|m| compact.contains(m))
+        || lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            matches!(
+                word,
+                "dm" | "dms"
+                    | "sensitive"
+                    | "payroll"
+                    | "otp"
+                    | "jwt"
+                    | "ssh"
+                    | "key"
+                    | "pin"
+                    | "auth"
+                    | "pat"
+                    | "maybe"
+                    | "possibly"
+                    | "likely"
+                    | "might"
+                    | "could"
+                    | "uncertain"
+                    | "unconfirmed"
+                    | "hypothesis"
+                    | "suspected"
+                    | "not"
+                    | "never"
+                    | "false"
+                    | "wrong"
+                    | "if"
+                    | "speculation"
+                    | "probably"
+            )
+        })
+        || text.contains(['{', '}', '=', '@'])
+    {
+        return vec![];
+    }
+    text.lines()
+        .flat_map(|line| {
+            let line = line.trim();
+            let line = line
+                .strip_prefix("- ")
+                .or_else(|| line.strip_prefix("• "))
+                .unwrap_or(line);
+            let line = [
+                "Root cause:",
+                "Conclusion:",
+                "Fix:",
+                "Finding:",
+                "Resolution:",
+            ]
+            .iter()
+            .find_map(|label| line.trim_start_matches('*').strip_prefix(label))
+            .map(|rest| rest.trim_start_matches('*').trim())
+            .unwrap_or(line);
+            let line = line.trim_matches('*');
+            line.split_inclusive(['.', '。'])
+                .map(str::trim)
+                .filter(|s| eligible(s))
+        })
+        .collect()
+}
