@@ -209,12 +209,22 @@ available. Building, inspecting and installing bundles never register a client.
 
 ## Trusted MCP reads
 
-The operator can opt in an existing generic dispatcher without rebuilding its plugin. Set this JSON environment variable on each worker and restart Hoot.
+Hoot treats a generic MCP call as a read by default when the gateway lists that tool with `annotations.readOnlyHint: true` during the current run. Hoot counts the call against the read budget, uses read retries and includes its result as evidence. No approval or write receipt is required. The dispatcher still needs a channel write grant. Only connect gateways you trust to describe side effects accurately. A false annotation can cause a write to run without approval or be retried.
+
+For nested calls, automatic discovery requires one read-only selector whose output schema declares a string `query_id` and a `tools` array, and one dispatcher whose input schema declares string `tool_name` and `query_id` fields. The selector must return the matching tool in `result.structuredContent.tools` with `annotations.readOnlyHint: true`. Unverified calls follow the channel's normal approval rules.
+
+To restrict a plugin to a specific endpoint or explicitly pair a dispatcher with a selector, set this variable on each worker and restart Hoot.
 
 ```sh
 HOOT_MCP_READS='{"sample":{"endpoint":"https://api.example.com/mcp/sample","selectors":{"Example_UseTool":"Example_SelectTools"}}}'
 ```
 
-Only trust gateways that accurately label side effects. A false read annotation could authorize a write. Hoot requires the channel write grant, the exact plugin and endpoint, and a broker-observed `tools/list` response with `annotations.readOnlyHint: true` in this run. Use the remote name in `args.name`. Hoot checks the outgoing request again. Text in a prompt or tool description cannot authorize a read.
+Hoot checks the exact plugin, endpoint and connection against the broker’s own observation of `tools/list`. Use the remote name in `args.name`. Hoot checks the outgoing request again. Text in a prompt or tool description cannot authorize a read.
 
-The optional `selectors` map binds a nested dispatcher to its read-only recommendation tool. The latter must return `result.structuredContent` with a string `query_id` and a `tools` array. An item needs `name` or `tool_name` and explicit `read_only: true` or `annotations.readOnlyHint: true`. The call must match both the inner tool and query ID in `arguments`. Without this evidence normal approval rules apply, even to a name like `Gmail.ListEmails`.
+For a pinned gateway, the `selectors` map replaces automatic pairing and binds a nested dispatcher to its read-only recommendation tool. The latter must return `result.structuredContent` with a string `query_id` and a `tools` array. An item needs `name` or `tool_name` and explicit `read_only: true` or `annotations.readOnlyHint: true`. The call must match both the inner tool and query ID in `arguments`. Without this evidence normal approval rules apply, even to a name like `Gmail.ListEmails`.
+
+### Result length and discovery
+
+When a variable-length output string reaches its declared `maxLength`, Hoot conservatively flags the validated result with `truncated: true`. A string exactly at its limit can be complete. The warning `plugin.output` includes the tool and limit, never its output. If this happens frequently, paginate or project smaller, complete objects. Explicitly report clipping before serializing results. A plugin that clips below the declared limit without a flag cannot be detected reliably.
+
+Hoot caches a bounded summary of MCP listings and recognized structured recommendations for 45 minutes. Put descriptions and parameter names in the standard metadata fields. Never put user data into a schema or description. The cache conveys no authorization.

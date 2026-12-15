@@ -31,12 +31,12 @@ fn release(action: &str, expected: i64, new: bool) -> Value {
     r
 }
 
-pub(super) async fn upgrade_embedded(app: &App) -> Result<()> {
-    let db = &app.db;
-    let before = "SELECT jsonb_build_array(
-        (SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c),
-        (SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY channel,plugin_id,operation) FROM channel_grants g))";
-    let saved: Value = sqlx::query_scalar(before).fetch_one(db).await?;
+async fn rebuild_registry(db: &PgPool) -> Result<()> {
+    sqlx::raw_sql(include_str!(
+        "../../migrations/rollback/0040_mcp_discovery.sql"
+    ))
+    .execute(db)
+    .await?;
     sqlx::raw_sql(include_str!(
         "../../migrations/rollback/0031_plugin_updates.sql"
     ))
@@ -53,6 +53,19 @@ pub(super) async fn upgrade_embedded(app: &App) -> Result<()> {
     sqlx::raw_sql(include_str!("../../migrations/0031_plugin_updates.sql"))
         .execute(db)
         .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0040_mcp_discovery.sql"))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn upgrade_embedded(app: &App) -> Result<()> {
+    let db = &app.db;
+    let before = "SELECT jsonb_build_array(
+        (SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c),
+        (SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY channel,plugin_id,operation) FROM channel_grants g))";
+    let saved: Value = sqlx::query_scalar(before).fetch_one(db).await?;
+    rebuild_registry(db).await?;
     let old = include_bytes!("../../tests/fixtures/github-8ed7874.json");
     sqlx::query("INSERT INTO plugin_versions VALUES($1,'github',$2,$3,'embedded',$2,'embedded',true,'null')")
         .bind(&app.config.team_id).bind(digest(old)).bind(old.as_slice()).execute(db).await?;
@@ -81,22 +94,7 @@ async fn registry_upgrade_and_tombstones(db: PgPool) -> Result<()> {
         "SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c";
     let encrypted: Value = sqlx::query_scalar(credentials).fetch_one(&db).await?;
     assert!(queue::admit(&p.app, &question(1, "U1", "investigate")).await?);
-    sqlx::raw_sql(include_str!(
-        "../../migrations/rollback/0031_plugin_updates.sql"
-    ))
-    .execute(&db)
-    .await?;
-    sqlx::raw_sql(include_str!(
-        "../../migrations/rollback/0026_plugin_registry.sql"
-    ))
-    .execute(&db)
-    .await?;
-    sqlx::raw_sql(include_str!("../../migrations/0026_plugin_registry.sql"))
-        .execute(&db)
-        .await?;
-    sqlx::raw_sql(include_str!("../../migrations/0031_plugin_updates.sql"))
-        .execute(&db)
-        .await?;
+    rebuild_registry(&db).await?;
     initialize(&p.app).await?;
     assert_eq!(
         old,
@@ -826,22 +824,7 @@ async fn embedded_read_upgrade_keeps_grants_and_secrets(db: PgPool) -> Result<()
     let keys = "SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c";
     let before: Value = sqlx::query_scalar(grants).fetch_one(&db).await?;
     let encrypted: Value = sqlx::query_scalar(keys).fetch_one(&db).await?;
-    sqlx::raw_sql(include_str!(
-        "../../migrations/rollback/0031_plugin_updates.sql"
-    ))
-    .execute(&db)
-    .await?;
-    sqlx::raw_sql(include_str!(
-        "../../migrations/rollback/0026_plugin_registry.sql"
-    ))
-    .execute(&db)
-    .await?;
-    sqlx::raw_sql(include_str!("../../migrations/0026_plugin_registry.sql"))
-        .execute(&db)
-        .await?;
-    sqlx::raw_sql(include_str!("../../migrations/0031_plugin_updates.sql"))
-        .execute(&db)
-        .await?;
+    rebuild_registry(&db).await?;
     let payload = include_bytes!("../../tests/fixtures/sentry-8ed7874.json").as_slice();
     let old = digest(payload);
     sqlx::query("INSERT INTO plugin_versions VALUES ('T1','sentry',$1,$2,'embedded',$1,'embedded',true,'null')").bind(&old).bind(payload).execute(&db).await?;
@@ -1099,20 +1082,12 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .await
             .is_err()
     );
-    let mut login_call = call.clone();
-    login_call.args = json!({"name":"login"});
-    let draft = worker::plugin(&worker, &job, &login_call, None)
-        .await
-        .unwrap()
-        .data;
-    let proposal = crate::actions::stage(
-        &worker,
-        &job,
-        crate::tools::Action::Plugin(login_call),
-        draft,
-    )
-    .await?;
-    queue::complete(&worker, &job, &proposal).await?;
+    // Preserve a real encrypted Rig checkpoint through both pauses.
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("example_list", json!({}))]),
+        batch(&[("example_call", json!({"name":"login"}))]),
+    ]);
+    worker::process(&worker, &job).await?;
     let send = queue::claim(&worker).await?.unwrap();
     assert!(queue::mark_sending(&worker, &send).await?);
     queue::confirm(&worker, &send, "100.000002").await?;
@@ -1135,13 +1110,20 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         assert!(text.contains("https://api.example.example/authorize?token=login-secret"));
         assert!(!text.contains("sensitive-marker"));
     }
-    let mut click = json!({"type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U2"},
+    let mut click = json!({"response_url":"https://hooks.slack.com/actions/T1/A1/opaque","type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U2"},
         "container":{"type":"message","is_ephemeral":true,"channel_id":"C1","thread_ts":job.root},
         "actions":[{"type":"button","action_id":"hoot_mcp_resume","block_id":format!("mcp:{ticket}"),"value":ticket}]});
     crate::worker::resume::click(&worker, &click).await?;
     assert!(queue::claim(&worker).await?.is_none());
     click["user"]["id"] = json!("U1");
     crate::worker::resume::click(&worker, &click).await?;
+    let mut lookup = batch(&[("example_call", json!({"name":"lookup"}))]);
+    lookup["message"]["tool_calls"][0]["id"] = json!("after_login");
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([lookup, smart_reply("The authorized step finished.")]);
     let resumed = queue::claim(&worker).await?.unwrap();
     assert_eq!(resumed.id, confirm.id);
     worker::process(&worker, &resumed).await?;
@@ -1167,6 +1149,22 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     assert_eq!(delivery.stage, Stage::Send);
     worker::process(&worker, &delivery).await?;
     assert!(queue::claim(&worker).await?.is_none());
+    {
+        let edits = p.slack.updates.lock().unwrap();
+        assert!(
+            edits
+                .iter()
+                .any(|e| e.to_string().contains("authorized step finished")),
+            "missing Rig continuation"
+        );
+        assert_eq!(
+            edits
+                .iter()
+                .filter(|e| e["text"] == "Signed in, continuing…")
+                .count(),
+            1
+        );
+    }
     worker.config = Arc::new(Config {
         mcp_status: Some(crate::worker::resume::Status {
             plugin: "example".into(),
@@ -1262,12 +1260,19 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .await?
         );
     }
-    worker.config = Arc::new(Config {
-        mcp_reads: crate::broker::mcp::reads::policy(
-            r#"{"example":{"endpoint":"https://api.example.example/mcp/support"}}"#,
-        )?,
-        ..fixtures::config()
-    });
+    for text in ["Cancelled", "Expired"] {
+        assert!(
+            p.slack
+                .updates
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["text"] == text && e["blocks"] == json!([]))
+        );
+    }
+    assert!(worker.config.mcp_reads.is_empty());
+    let receipts = "SELECT count(*) FROM plugin_write_receipts";
+    let before: i64 = sqlx::query_scalar(receipts).fetch_one(&db).await?;
     let mut event = question(50, "U1", "Check two remote lookups");
     event.mention = true;
     assert!(queue::admit(&worker, &event).await?);
@@ -1300,6 +1305,57 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         2
     );
     worker::process(&worker, &send).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(receipts)
+            .fetch_one(&db)
+            .await?,
+        before
+    );
+    let blobs: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sealed FROM mcp_context WHERE run_id=$1")
+        .bind(job.id)
+        .fetch_all(&db)
+        .await?;
+    assert_eq!(blobs.len(), 3);
+    assert!(
+        blobs
+            .iter()
+            .all(|b| !String::from_utf8_lossy(b).contains("lookup"))
+    );
+    for (n, same_thread, known) in [(51, true, true), (52, false, true), (53, false, false)] {
+        if !known {
+            sqlx::query("UPDATE mcp_context SET expires_at=now() WHERE kind='catalog'")
+                .execute(&db)
+                .await?;
+        }
+        let mut follow = question(n, "U1", "Which tool should I use?");
+        follow.mention = true;
+        follow.ts = format!("300.{n:06}");
+        if !same_thread {
+            follow.root = follow.ts.clone();
+        }
+        assert!(queue::admit(&worker, &follow).await?);
+        let next = queue::claim(&worker).await?.unwrap();
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(smart_reply("Try the lookup."));
+        worker::process(&worker, &next).await?;
+        let prompt = p.providers.prompts.lock().unwrap().last().unwrap().clone();
+        let input = prompt["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .unwrap()["content"]
+            .to_string();
+        assert_eq!(input.contains("known_tools"), known);
+        assert_eq!(input.contains("example_call → search"), same_thread);
+        assert!(!input.contains("sensitive-marker"));
+        let send = queue::claim(&worker).await?.unwrap();
+        worker::process(&worker, &send).await?;
+    }
     for mode in ["read", "disabled", "read"] {
         change["revision"] = json!(workspace(&p.app).await?.revision);
         change["plugin"]["access"] = json!(mode);

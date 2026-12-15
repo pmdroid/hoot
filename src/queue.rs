@@ -760,6 +760,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
     }
     history::purge(app).await?;
     for stmt in [
+        "DELETE FROM mcp_context c USING queue_runs r WHERE r.id=c.run_id AND r.team_id=$1 AND c.expires_at<=now()",
         "DELETE FROM visual_artifacts WHERE team_id=$1 AND expires_at <= now()",
         "DELETE FROM queue_threads t WHERE team_id=$1 AND project_state IS NULL AND forgotten_through=0 AND active_until < now() - interval '24 hours'
          AND NOT EXISTS (SELECT FROM thread_turns h WHERE (h.team_id,h.generation,h.channel,h.root,h.scope_revision)=(t.team_id,t.generation,t.channel,t.root,t.scope_revision))

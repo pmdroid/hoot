@@ -311,6 +311,7 @@ pub trait Slack: Send + Sync {
     async fn expanded_thread(&self, job: &Job) -> Option<crate::slack::Thread> {
         self.thread(job).await
     }
+    async fn personal_reply(&self, channel: &str, text: &str) -> anyhow::Result<()>;
     async fn invite(&self, channel: &str, url: &str) -> anyhow::Result<()>;
     async fn recent(&self, channel: &str, query: &str) -> anyhow::Result<serde_json::Value>;
     /// Upload without sharing. The file only appears through a later post.
@@ -341,6 +342,7 @@ pub trait Slack: Send + Sync {
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
     async fn acknowledge(&self, job: &Job) -> anyhow::Result<()>;
     async fn working(&self, job: &Job, status: &str) -> anyhow::Result<()>;
+    async fn replace_login(&self, hook: &str, status: &str) -> bool;
     async fn update_private(
         &self,
         body: &serde_json::Value,

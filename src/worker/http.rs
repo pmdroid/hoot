@@ -193,12 +193,15 @@ pub(super) async fn run(
             }
             request.await
         };
-        let row = request
+        let mut row = request
             .await
             .map_err(|e| plugin_failure(&e, Failure::App("plugin")))?;
         let live = super::plugin_scope(app, job, call).await?;
         app.tools
             .check_workflow(call, &live, &row.data, commit.is_some())?;
+        if commit.is_some() || !call.writes {
+            app.tools.flag_output_limit(call, &live, &mut row.data);
+        }
         return Ok(row);
     }
     let access = if call.writes {
@@ -333,14 +336,12 @@ pub(super) async fn run(
     }
     let direct = call.writes && reads.is_some();
     let approval = if direct {
-        if commit.is_some() || !reads.is_some_and(|r| r.matches(app, call, &plan)) {
+        if commit.is_some()
+            || !reads.is_some_and(|r| r.matches(app, call, &plan, principal.connection()))
+        {
             return Err(Failure::Revoked);
         }
-        // Preserve the existing digest, write grants and one-shot receipt.
-        Some(Confirmation::approved(
-            uuid::Uuid::new_v4().to_string(),
-            plan.digest(),
-        ))
+        None
     } else if call.writes {
         let preview = plan.preview();
         let summary = format!(
@@ -388,8 +389,11 @@ pub(super) async fn run(
     let link = plan.source_link();
     let digest = plan.digest().to_owned();
     let origin = plan.mcp_origin();
+    let route = origin
+        .as_ref()
+        .and_then(|_| super::discovery::route(&call.tool, &plan.preview()["body"]));
     super::resume::attach(&mut plan, call, job).map_err(|_| Failure::Revoked)?;
-    let data = match broker
+    let mut data = match broker
         .execute_observed(
             plan,
             &principal,
@@ -401,13 +405,14 @@ pub(super) async fn run(
         Ok(data) => data,
         Err(e) => {
             let Some(login) = e.downcast_ref::<broker::mcp::Login>() else {
-                return Err(if call.writes {
+                return Err(if call.writes && !direct {
                     e.downcast_ref::<Failure>().copied().unwrap_or(failed)
                 } else {
                     plugin_failure(&e, failed)
                 });
             };
-            if login.1.is_some()
+            if !direct
+                && login.1.is_some()
                 && (!call.writes || login.1.as_ref().is_some_and(|c| c.state.is_some()))
                 && job.mcp_ticket.is_none()
                 && job.watch_parent.is_none()
@@ -431,7 +436,7 @@ pub(super) async fn run(
                     .await
                     .map_err(|_| Failure::App("Slack"))?;
             }
-            if call.writes {
+            if call.writes && !direct {
                 return Err(failed);
             }
             return Ok(Summary {
@@ -442,6 +447,26 @@ pub(super) async fn run(
     };
     let live = super::plugin_scope(app, job, call).await?;
     app.tools.verify_http(call, &live, Some(&data))?;
+    if origin.is_some() && data["isError"] != true && data["is_error"] != true {
+        let catalog = reads.and_then(|r| r.take_metadata(&call.plugin));
+        for (kind, value) in [("catalog", catalog), ("route", route.map(Value::String))] {
+            if let Some(value) = value
+                && super::discovery::remember(
+                    app,
+                    job,
+                    &call.plugin,
+                    principal.connection(),
+                    kind,
+                    &value,
+                )
+                .await
+                .is_err()
+            {
+                tracing::warn!(event = "plugin.discovery", reason = "save_failed", kind);
+            }
+        }
+    }
+    app.tools.flag_output_limit(call, &live, &mut data);
     let data = if direct {
         let is_error = data["isError"] == true || data["is_error"] == true;
         tracing::info!(
@@ -450,7 +475,7 @@ pub(super) async fn run(
             reason = if is_error { "provider_failed" } else { "ok" },
             chars = data.to_string().len()
         );
-        json!({"status":"executed","tool":call.args["name"],"note":"This read already ran. Use this result now. Do not request approval or repeat it.","result":data})
+        json!({"status":"executed","truncated":data["truncated"]==true,"operation_failed":is_error,"tool":call.args["name"],"note":"This read already ran. Use this result now. Do not request approval or repeat it.","result":data})
     } else {
         data
     };

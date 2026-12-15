@@ -1,0 +1,124 @@
+//! Socket Mode IMs never become channel jobs. The verified sender and Slack
+//! DM address select an encrypted namespace, with no channel tools or grants.
+use super::maintenance::{lock, matching, store};
+use super::*;
+use crate::Event;
+
+pub(crate) enum Request<'a> {
+    Save { path: String, text: &'a str },
+    List,
+    Forget(String),
+}
+
+pub(crate) async fn apply(
+    app: &App,
+    event: &Event,
+    request: Request<'_>,
+) -> Result<Option<String>> {
+    let actor = &event.actor;
+    if event.team_id != app.config.team_id
+        || !crate::slack::valid_id(&event.channel, "D")
+        || !crate::slack::valid_id(actor, "UW")
+        || actor == &app.config.bot_user_id
+    {
+        return Err(Error::Denied);
+    }
+    let member = app.slack.member(actor).await.map_err(|_| Error::Denied)?;
+    if !member.eligible || member.team_id != event.team_id || member.id != *actor {
+        return Err(Error::Denied);
+    }
+    let scope = Scope::Personal {
+        sender: actor.clone(),
+        account: event.channel.clone(),
+    };
+    let key = scope.key(&app.config)?;
+    let mut tx = app.db.begin().await?;
+    lock(&mut tx, &key).await?;
+    let now = clock(&mut tx).await?;
+    let micros = event
+        .ts
+        .replace('.', "")
+        .parse::<i64>()
+        .map_err(|_| Error::Invalid)?;
+    let operation = crypto::tag(&app.config, ("im", &key, &event.event_id))?;
+    let inserted=sqlx::query("INSERT INTO note_operations(scope,operation,restrictions,expires_at,consumed)
+        SELECT scope,$2,$1,clock_timestamp()+interval '1 day',true FROM note_scopes
+        WHERE scope=$1 AND EXISTS(SELECT FROM workspace WHERE team_id=$3 AND generation=$4 AND active FOR SHARE)
+        ON CONFLICT DO NOTHING")
+        .bind(&key).bind(operation).bind(&event.team_id).bind(app.config.generation).execute(&mut *tx).await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let mut files = load(app, &mut tx, &key).await?;
+    let reply = match request {
+        Request::List => {
+            files.sort_by_key(|f| std::cmp::Reverse(f.current.updated_at));
+            if files.is_empty() {
+                "You have no personal notes.".into()
+            } else {
+                let mut list = String::from("Your personal notes in this DM");
+                for f in files {
+                    list.push_str("\n• ");
+                    list.push_str(&f.current.markdown);
+                }
+                list
+            }
+        }
+        Request::Forget(target) => {
+            if let Some(file) = matching(&files, "personal/", &target) {
+                sqlx::query("DELETE FROM note_files WHERE scope=$1 AND id=$2")
+                    .bind(&key)
+                    .bind(file.id)
+                    .execute(&mut *tx)
+                    .await?;
+                "Removed your personal note and its revision history.".into()
+            } else {
+                "I couldn’t find that personal note. Use its exact wording.".into()
+            }
+        }
+        Request::Save { path, text } => {
+            let full = files.len() >= MAX_FILES;
+            let old = files.into_iter().find(|f| f.path == path);
+            if old.is_none() && full {
+                return Err(Error::Conflict);
+            }
+            let expires_at = old
+                .as_ref()
+                .map_or(now + chrono::Duration::days(30), |f| f.current.expires_at);
+            let source = Source {
+                scope,
+                run: Uuid::new_v4(),
+                actor: Some(actor.clone()),
+                grants: vec![],
+                team_id: event.team_id.clone(),
+                app_id: app.config.app_id.clone(),
+                generation: app.config.generation,
+                event_micros: Some(micros),
+                verified_at: now,
+                expires_at,
+            };
+            store(
+                app,
+                &mut tx,
+                &key,
+                &path,
+                old,
+                Version {
+                    revision: 1,
+                    title: text[..text.floor_char_boundary(80)].into(),
+                    markdown: text.into(),
+                    sources: vec![source],
+                    updated_at: now,
+                    expires_at,
+                },
+            )
+            .await?;
+            format!(
+                "Personal note saved for you in this DM until {} UTC.",
+                expires_at.format("%Y-%m-%d %H:%M")
+            )
+        }
+    };
+    tx.commit().await?;
+    Ok(Some(reply))
+}

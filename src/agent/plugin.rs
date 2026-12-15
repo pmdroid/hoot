@@ -564,6 +564,21 @@ impl Catalog {
             .then_some(grant)
     }
 
+    // Annotate only after strict result validation. Never change a proposal,
+    // its digest, or any request arguments.
+    pub(crate) fn flag_output_limit(&self, call: &Invocation, live: &Workspace, data: &mut Value) {
+        let Ok(tool) = self.verify(call, live) else {
+            return;
+        };
+        let (Host::Generic { output, .. } | Host::Workflow { output, .. }) = &tool.host else {
+            return;
+        };
+        if let Some(limit) = output.reached_limit(data) {
+            tracing::warn!(event="plugin.output",plugin=%call.plugin,tool=%call.tool,reason="max_length_reached",limit,"Plugin result may be truncated. Paginate or return a smaller projection");
+            data["truncated"] = json!(true);
+        }
+    }
+
     pub(crate) fn verify_http<'a>(
         &self,
         call: &Invocation,
@@ -1632,6 +1647,30 @@ mod schema {
             })
         }
 
+        pub(super) fn reached_limit(&self, value: &Value) -> Option<usize> {
+            match &self.kind {
+                Node::Object { fields, .. } => fields
+                    .iter()
+                    .find_map(|(key, shape)| shape.reached_limit(&value[key])),
+                Node::Array { items, .. } => value
+                    .as_array()?
+                    .iter()
+                    .find_map(|item| items.reached_limit(item)),
+                Node::Scalar(Kind::String {
+                    max: Some(max),
+                    min,
+                    choices: None,
+                    ..
+                }) if *max > 0 && min != &Some(*max) => {
+                    let text = value.as_str()?;
+                    // A JS projection can slice UTF-16 units before Rust checks Unicode scalars.
+                    (text.chars().count() == *max || text.encode_utf16().count() == *max)
+                        .then_some(*max)
+                }
+                _ => None,
+            }
+        }
+
         pub(super) fn check(&self, value: &Value) -> bool {
             if value.is_null() {
                 return self.nullable;
@@ -1712,3 +1751,15 @@ pub(super) mod fake {
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+#[test]
+fn nested_output_caps_detect_scalar_and_js_clipping() {
+    let shape=schema::Shape::compile(&json!({"type":"object","additionalProperties":false,
+        "properties":{"results":{"type":"array","maxItems":5,"items":{"type":"string","maxLength":6}}}})).unwrap();
+    for (text, limit) in [("abc", None), ("123456", Some(6)), ("🦉🦉🦉", Some(6))] {
+        let data = json!({"results":[text]});
+        assert!(shape.check(&data));
+        assert_eq!(shape.reached_limit(&data), limit);
+    }
+}

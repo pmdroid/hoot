@@ -1527,14 +1527,14 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
         }
         if verb == "cancel" {
             assert_eq!(updates.len(), 4);
-            assert_eq!(result["text"], "Cancelled by <@U2>");
+            assert_eq!(result["text"], "Cancelled by `@U2`");
         } else {
             assert_eq!(updates.len(), 3);
             assert_eq!(updates[1], updates[2]);
             assert_eq!(updates[0]["ts"], ts);
             assert_eq!(
                 result["text"],
-                "✅ Created Linear issue <https://linear.app/team/issue/ENG-42|ENG-42>\nApproved by <@U2>\nTest issue"
+                "✅ Created Linear issue <https://linear.app/team/issue/ENG-42|ENG-42>\nApproved by `@U2`\nTest issue"
             );
             assert_eq!(result["blocks"][1]["text"]["text"], "Test issue");
         }
@@ -1689,6 +1689,58 @@ async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPo
 
 fn smart_reply(text: &str) -> Value {
     json!({"finish_reason":"stop","message":{"role":"assistant","content":text}})
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn smart_routes_requests_and_clarifies_without_running_a_tool(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    p.connected().await?;
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    for (n, text, answer) in [
+        (
+            1,
+            "sent a email to <mailto:a@example.org|a@example.org> with best christmas wishes",
+            "Here's the draft.",
+        ),
+        (2, "sent the emal", "✅ Change applied"),
+        (3, "what happened next", "Would you like details?"),
+        (4, "the second one", "I can look further."),
+        (5, "yes", "Would you like another update?"),
+    ] {
+        let mut e = question(n, "U1", text);
+        e.mention = false;
+        if n > 1 {
+            e.ts = format!("300.{n:06}");
+        }
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(smart_reply(answer));
+        assert!(queue::admit(&p.app, &e).await?);
+        p.step(Stage::Read).await?;
+        p.step(Stage::Send).await?;
+    }
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 5);
+    let mut e = question(6, "U2", "maybe send the update");
+    e.ts = "300.000006".into();
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("CLARIFY"));
+    assert!(queue::admit(&p.app, &e).await?);
+    p.step(Stage::Read).await?;
+    let send = p.take(Stage::Send).await?;
+    assert!(send.answer.as_deref().unwrap().contains("take action"));
+    assert!(send.proposal.is_none());
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 6);
+    assert!(prompts.last().unwrap().get("tools").is_none());
+    Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]

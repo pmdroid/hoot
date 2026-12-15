@@ -162,7 +162,7 @@ async fn rig_loads_only_selected_guides_before_model_failure() {
     );
     assert!(initial.contains(ALERT) && initial.contains(MEMO));
     let next = requests[1].to_string();
-    assert!(next.contains("6 tool calls (6 reads, 4 local), 10 model requests"));
+    assert!(next.contains("6 tool calls (6 reads, 6 local), 10 model requests"));
     for marker in [
         "Check firing monitors",
         "Identify the affected service",

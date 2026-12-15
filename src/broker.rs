@@ -676,7 +676,13 @@ impl Broker {
         let connection = principal.connection();
         ensure!(connection_id(connection), "invalid connection");
         let declaration = self.registry.get(&planned.plugin)?;
-        if planned.access == Access::Write {
+        // A dynamic operation still requires the dispatcher grant. Only
+        // reclassify transport after checking the final wire request.
+        let observed_read = planned.access == Access::Write
+            && confirmation.is_none()
+            && observe
+                .is_some_and(|(reads, policy)| reads.permits_plan(policy, &planned, connection));
+        if planned.access == Access::Write && !observed_read {
             let c = confirmation.context("write requires confirmation")?;
             ensure!(
                 c.digest == planned.digest && !c.receipt.is_empty() && c.receipt.len() <= 128,
@@ -692,7 +698,11 @@ impl Broker {
             let headers =
                 credential::headers(self, declaration, connection, planned.access, &planned.url)
                     .await?;
-            let response = match planned.access {
+            let response = match if observed_read {
+                Access::Read
+            } else {
+                planned.access
+            } {
                 Access::Read => {
                     self.read(&planned, &headers)
                         .await
@@ -723,6 +733,7 @@ impl Broker {
                     policy,
                     &planned.plugin,
                     planned.url.as_str(),
+                    connection,
                     body,
                     &response,
                 );

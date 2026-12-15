@@ -20,6 +20,7 @@ pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
     pending: Option<rig::AgentRun>,
+    spare_time: Option<std::time::Duration>,
     pub checkpoint: Option<String>,
     reads: crate::broker::mcp::reads::Reads,
     allowed: Vec<crate::tools::Invocation>,
@@ -27,7 +28,7 @@ pub(crate) struct Notes {
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     pub setup: bool,
-    pub note_saved: Option<bool>,
+    pub note_saved: Option<Result<(), &'static str>>,
     pub gap: Option<Gap>,
     pub clarification: Option<String>,
     pub draft: Option<(crate::tools::Action, Value)>,
@@ -399,7 +400,12 @@ where
     let saved = match continuing {
         Some(saved) => Some(
             saved
-                .restore(&mut budget, &notes, &offer)
+                .restore(
+                    &mut budget,
+                    &notes,
+                    &offer,
+                    &scope.as_ref().ok_or(Failure::Revoked)?.0.config.mcp_reads,
+                )
                 .ok_or(Failure::Model)?,
         ),
         None => None,

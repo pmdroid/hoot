@@ -22,6 +22,7 @@ use crate::{App, Event, queue};
 
 pub(super) enum Incoming {
     Human(Event),
+    Personal(Event),
     Membership {
         channel: String,
         event_id: String,
@@ -70,12 +71,18 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
         Some(thread) => thread.as_str()?,
         None => ts,
     };
+    let dm = kind == "message"
+        && valid_id(channel, "D")
+        && event["channel_type"] == "im"
+        && actor != bot
+        && event["is_ephemeral"] != true
+        && event["response_type"] != "ephemeral";
     if !matches!(kind, "message" | "app_mention")
         || !valid_id(actor, "UW")
-        || !valid_id(channel, "C")
+        || (!dm && !valid_id(channel, "C"))
         || !timestamp(ts)
         || !timestamp(root)
-        || super::private_message(event)
+        || (!dm && super::private_message(event))
         || event["hidden"] == true
         || !event["edited"].is_null()
         || ["team", "source_team", "user_team"]
@@ -132,7 +139,7 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
     if question.trim().is_empty() || (kind == "app_mention" && !mention) {
         return None;
     }
-    Some(Incoming::Human(Event {
+    let event = Event {
         event_id: event_id.into(),
         team_id: team.into(),
         actor: actor.into(),
@@ -141,7 +148,12 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
         ts: ts.into(),
         text: question.trim().into(),
         mention,
-    }))
+    };
+    Some(if dm {
+        Incoming::Personal(event)
+    } else {
+        Incoming::Human(event)
+    })
 }
 
 // Only the socket authenticated for this app supplies the clicker's identity.
@@ -290,6 +302,18 @@ pub(crate) async fn commit(app: &App, envelope: &Value) -> Result<Message> {
                         .bind(&cfg.team_id).bind(cfg.generation).bind(channel).execute(&mut *tx).await?;
                 }
                 tx.commit().await?;
+            }
+            Some(Incoming::Personal(event)) => {
+                // Commit encrypted state before acknowledging the Socket Mode
+                // envelope. Never send private text through the channel queue.
+                if let Some(reply) = crate::worker::direct_message(app, &event).await {
+                    let slack = app.slack.clone();
+                    tokio::spawn(async move {
+                        if slack.personal_reply(&event.channel, &reply).await.is_err() {
+                            tracing::warn!(event = "notes.dm", outcome = "delivery_failed");
+                        }
+                    });
+                }
             }
             Some(Incoming::Human(event)) => {
                 queue::admit(app, &event).await?;

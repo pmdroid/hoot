@@ -159,6 +159,9 @@ fn result(text: Option<&str>) -> (&'static str, Option<&'static str>, Shape) {
             Shape::default(),
         );
     };
+    if value["saved"] == false {
+        return ("rejected", Some("note_rejected"), Shape::default());
+    }
     if value["operation_failed"] == true {
         // A provider failure the model may explain. Never an empty result.
         let reason = match value["reason"].as_str() {

@@ -151,6 +151,9 @@ impl Slack for FakeSlack {
             Delivery::Sent(format!("200.{:06}", sent.len()))
         }
     }
+    async fn personal_reply(&self, channel: &str, text: &str) -> Result<()> {
+        self.ephemeral(channel, "", None, text).await
+    }
     async fn ephemeral(
         &self,
         channel: &str,
@@ -231,6 +234,14 @@ impl Slack for FakeSlack {
             .push((j.channel.clone(), j.root.clone(), !status.is_empty()));
         ensure!(!self.reject_status.load(Ordering::Relaxed), "unsupported");
         Ok(())
+    }
+    async fn replace_login(&self, hook: &str, status: &str) -> bool {
+        assert!(crate::slack::response_hook(hook));
+        self.updates
+            .lock()
+            .unwrap()
+            .push(json!({"text":status,"blocks":[]}));
+        true
     }
     async fn update_private(
         &self,

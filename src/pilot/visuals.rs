@@ -119,7 +119,7 @@ async fn requested_diagram_posts_one_threaded_png_with_working_buttons(db: PgPoo
     );
     assert_eq!(
         first["blocks"][0]["text"]["text"],
-        "<@U1> Here is the Rulecheck pipeline."
+        "Here is the Rulecheck pipeline."
     );
     assert!(!crate::artifacts::has_markup(&first.to_string()));
     let (proposal, answer, stage): (Option<Value>, String, String) =

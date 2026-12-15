@@ -3,8 +3,8 @@
 mod extract;
 mod facts;
 mod privacy;
-mod requested;
-pub(crate) use requested::{promise, requested_note, save_requested_note};
+pub(super) mod requested;
+pub(crate) use requested::{guidance, note_request, promise, save_requested_note};
 mod thread;
 use super::NoteMaintenance;
 use crate::{
@@ -190,18 +190,23 @@ pub async fn run_learning(app: App, mut drain: tokio::sync::watch::Receiver<()>)
                 continue;
             }
             Err(_) => {
-                tracing::warn!(event = "notes.claim", outcome = "failed");
+                tracing::warn!(event = "notes.claim", outcome = "failed", error = "Storage");
                 sleep(Duration::from_secs(10)).await;
                 continue;
             }
         };
-        let outcome = match timeout(Duration::from_secs(20), process(&app, &turn)).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(Error::Denied)) => "denied",
-            Ok(Err(_)) => "failed",
-            Err(_) => "timeout",
-        };
-        tracing::info!(event="notes.learn",run_id=%turn.id,outcome);
+        match timeout(Duration::from_secs(20), process(&app, &turn)).await {
+            Ok(Ok(outcome)) => tracing::info!(event="notes.learn",run_id=%turn.id,outcome),
+            Ok(Err(error)) => {
+                let outcome = if error == Error::Denied {
+                    "denied"
+                } else {
+                    "failed"
+                };
+                tracing::warn!(event="notes.learn",run_id=%turn.id,?error,outcome);
+            }
+            Err(_) => tracing::warn!(event="notes.learn",run_id=%turn.id,outcome="timeout"),
+        }
         let _ = sqlx::query(
             "UPDATE queue_runs SET learn_pending=false,token=NULL,lease_until=NULL
             WHERE id=$1 AND token=$2 AND stage='sent'",

@@ -80,6 +80,9 @@ pub(super) fn evidence(text: &str, room: usize) -> String {
         return text.into();
     }
     if let Ok(mut data @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(text) {
+        if data.is_object() {
+            data["truncated"] = json!(true);
+        }
         let mut size = room / 2;
         while size >= 64 {
             shrink(&mut data, size);
@@ -92,13 +95,13 @@ pub(super) fn evidence(text: &str, room: usize) -> String {
     }
     let mut size = room;
     while size >= 32 {
-        let clipped = excerpt(text, size);
+        let clipped = json!({"truncated":true,"excerpt":excerpt(text,size)}).to_string();
         if json!(clipped).to_string().len() <= room {
             return clipped;
         }
         size = size * 3 / 4;
     }
-    "[truncated]".into()
+    r#"{"truncated":true}"#.into()
 }
 
 // Never detach a tool message from its call, rewrite an argument or
@@ -138,6 +141,10 @@ fn clipping_preserves_middle_metadata() {
     let padding = "⏱".repeat(9000);
     let data = json!({"start":padding,"evidence_id":"e34","from":"2026-01-01T10:00Z","access":"denied","contradictions":["no spike"],"title":padding});
     let short = evidence(&data.to_string(), 900);
+    assert_eq!(
+        serde_json::from_str::<Value>(&short).unwrap()["truncated"],
+        true
+    );
     for marker in ["e34", "10:00Z", "denied", "no spike", "[truncated]"] {
         assert!(short.contains(marker))
     }

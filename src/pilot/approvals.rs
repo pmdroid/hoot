@@ -264,6 +264,21 @@ async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
             .to_string()
             .contains("tracker returned")
     );
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    let mut reply = question(3, "U2", "and the link");
+    reply.ts = "300.000003".into();
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("The issue was ENG-42."));
+    assert!(queue::admit(&p.app, &reply).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(writes(&p), 1);
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     Ok(())
 }
 
@@ -415,7 +430,7 @@ async fn successive_plugin_writes_get_distinct_private_approvals(db: PgPool) -> 
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn rig_saves_real_notes_only_for_the_requester(db: PgPool) -> Result<()> {
+async fn rig_saves_notes_for_channel_members(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.providers
         .choices
@@ -453,7 +468,7 @@ async fn rig_saves_real_notes_only_for_the_requester(db: PgPool) -> Result<()> {
         p.step(Stage::Send).await?;
         let prompts = p.providers.prompts.lock().unwrap();
         let messages = prompts.last().unwrap()["messages"].to_string();
-        assert_eq!(messages.contains("Gmail"), actor == "U2");
+        assert!(messages.contains("Gmail"));
     }
     Ok(())
 }
@@ -470,6 +485,30 @@ async fn direct_note_fallback_and_privacy_rejection(db: PgPool) -> Result<()> {
     p.ask(1, "U2", "Remember that I use Gmail for email")
         .await?;
     p.ask(2, "U2", "Do not save this note").await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("memory_save", json!({}))]),
+        smart_reply("I couldn’t save that note."),
+    ]);
+    p.ask(
+        3,
+        "U2",
+        "remember that I send email with Gmail.SendEmail (recipient, subject, body)",
+    )
+    .await?;
+    let prompt = p.providers.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        prompt["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m.to_string().contains("action_word"))
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_operations WHERE NOT consumed")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM note_files")
         .fetch_one(&p.app.db)
         .await?;
@@ -477,5 +516,144 @@ async fn direct_note_fallback_and_privacy_rejection(db: PgPool) -> Result<()> {
     let posts = p.slack.sent.lock().unwrap();
     assert!(posts[0].3.contains("Note saved"));
     assert!(posts[1].3.contains("couldn’t save"));
+    assert!(posts[2].3.contains("I use Gmail for email"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn broken_checkpoint_reports_the_gap_privately(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let id = proposal(&p, 1).await?;
+    sqlx::query("UPDATE queue_runs SET proposal=jsonb_set(proposal,'{rig_run}',to_jsonb('invalid'::text)) WHERE id=$1").bind(id).execute(&p.app.db).await?;
+    let j = approve(&p, 2, id).await?;
+    worker::process(&p.app, &j).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(writes(&p), 1);
+    let edits = p.slack.updates.lock().unwrap();
+    let last = edits.last().unwrap();
+    assert_eq!(last["user"], "U2");
+    assert!(
+        last["blocks"]
+            .to_string()
+            .contains("continue after your approval")
+    );
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn channel_note_revisions_and_forget(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let count =
+        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files").fetch_one(&p.app.db);
+    for (n, text) in [
+        (1, "Remember that checkout uses Redis"),
+        (2, "Remember that checkout uses Postgres"),
+    ] {
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(smart_reply("Done."));
+        p.ask(n, "U2", text).await?;
+        let sent = p.slack.sent.lock().unwrap();
+        assert!(
+            sent.last().unwrap().3.contains("by @U2"),
+            "{:?}",
+            sent.last()
+        );
+    }
+    assert_eq!(count().await?, 1);
+    let rev: i64 = sqlx::query_scalar("SELECT revision FROM note_files")
+        .fetch_one(&p.app.db)
+        .await?;
+    assert_eq!(rev, 2);
+    let mut req = Request::get("/api/memory").body(Body::empty())?;
+    *req.headers_mut() = p.headers.clone();
+    let res = web::router(p.app.clone()).oneshot(req).await?;
+    let page: Value = serde_json::from_slice(&to_bytes(res.into_body(), 65536).await?)?;
+    assert_eq!(page["items"][0]["saved_by"], "U2");
+    assert_eq!(page["items"][0]["snippet"], "checkout uses Postgres");
+    let text = "Forget that checkout uses Postgres";
+    p.ask(3, "U3", text).await?;
+    assert_eq!(count().await?, 1);
+    p.ask(4, "U1", text).await?;
+    assert_eq!(count().await?, 0);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Done."));
+    p.ask(5, "U2", "Remember that checkout uses Postgres")
+        .await?;
+    assert_eq!(count().await?, 1);
+    p.ask(6, "U2", text).await?;
+    assert_eq!(count().await?, 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let dm = |n, actor: &str, text: &str| {
+        let mut e = question(n, actor, text);
+        e.channel = "D1".into();
+        e
+    };
+    let first = dm(1, "U2", "Remember that I use Gmail for email");
+    let list = "What do you remember about me?";
+    assert!(
+        worker::direct_message(&p.app, &first)
+            .await
+            .unwrap()
+            .contains("Personal note saved")
+    );
+    assert!(worker::direct_message(&p.app, &first).await.is_none());
+    assert!(
+        !worker::direct_message(&p.app, &dm(2, "U1", list))
+            .await
+            .unwrap()
+            .contains("Gmail")
+    );
+    assert!(
+        worker::direct_message(&p.app, &dm(3, "U2", list))
+            .await
+            .unwrap()
+            .contains("Gmail")
+    );
+    assert!(
+        worker::direct_message(
+            &p.app,
+            &dm(4, "U2", "Remember that I use Outlook for email")
+        )
+        .await
+        .unwrap()
+        .contains("saved")
+    );
+    let result = worker::direct_message(&p.app, &dm(5, "U2", list))
+        .await
+        .unwrap();
+    assert!(result.contains("Outlook") && !result.contains("Gmail"));
+    let mut req = Request::get("/api/memory").body(Body::empty())?;
+    *req.headers_mut() = p.headers.clone();
+    let res = web::router(p.app.clone()).oneshot(req).await?;
+    let page: Value = serde_json::from_slice(&to_bytes(res.into_body(), 65536).await?)?;
+    assert_eq!(page["total"], 0);
+    assert!(
+        worker::direct_message(&p.app, &dm(6, "U2", "Forget that I use Outlook for email"))
+            .await
+            .unwrap()
+            .contains("Removed")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
     Ok(())
 }

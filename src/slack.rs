@@ -216,35 +216,68 @@ fn unpostable(actor: &str, channel: &str, root: &str, text: &str) -> Option<&'st
     }
 }
 
+// Only a leading, fixed opt-in can request the verified speaker. The
+// model never supplies an ID, and Markdown still escapes all Slack markup.
+fn address(text: &str) -> (bool, &str) {
+    match text
+        .strip_prefix("@requester")
+        .and_then(|s| s.strip_prefix(char::is_whitespace))
+    {
+        Some(body) if !body.trim().is_empty() => (true, body.trim_start()),
+        _ => (false, text),
+    }
+}
+
+fn sections(
+    text: &str,
+    actor: &str,
+    channel: &str,
+    source: &[crate::Grant],
+    dashboard: &str,
+) -> Vec<String> {
+    let (mention, body) = address(text);
+    let mut parts = markdown::sections(body, Some((source, dashboard)));
+    if mention && valid_id(actor, "UW") && !parts.is_empty() {
+        parts.insert(0, format!("<@{actor}>"));
+    }
+    // Attribute receipts without generating an extra user notification.
+    for part in &mut parts {
+        *part = part.replace(
+            &format!("Note saved for #{channel} by @{actor} at "),
+            &format!("Note saved for <#{channel}> by `@{actor}` at "),
+        );
+    }
+    parts
+}
+
 pub(crate) fn multipart(job: &Job, text: &str, dashboard: &str) -> Option<Vec<Vec<String>>> {
     if text.starts_with("Proposed action\n") {
         return None;
     }
-    let sections = markdown::sections(text, Some((job.pinned_grants(), dashboard)));
-    // Four sections leave room for the mention and cap each post at 12k rendered characters.
+    let sections = sections(
+        text,
+        &job.actor,
+        &job.channel,
+        job.pinned_grants(),
+        dashboard,
+    );
     (sections.len() > 4 || text.chars().count() > 12_000)
         .then(|| sections.chunks(4).map(|s| s.to_vec()).collect())
 }
 
+fn section(part: &str) -> Value {
+    json!({"type":"section","expand":true,"text":{"type":"mrkdwn","verbatim":true,"text":part}})
+}
+
 fn part_message(job: &Job, sections: &[String]) -> Option<Value> {
-    let label = if job.part_id.is_none() {
-        format!("<@{}>", job.actor)
-    } else {
-        "_Continued_".into()
-    };
     if sections.is_empty()
         || sections.len() > 4
-        || unpostable(&job.actor, &job.channel, &job.root, &label).is_some()
+        || unpostable(&job.actor, &job.channel, &job.root, &sections[0]).is_some()
     {
         return None;
     }
-    let mut blocks = vec![
-        json!({"type":"section","block_id":format!("hoot:{}",job.part_id.unwrap_or(job.id)),
-        "text":{"type":"mrkdwn","verbatim":true,"text":label}}),
-    ];
-    for part in sections {
-        blocks.push(json!({"type":"section","expand":true,"text":{"type":"mrkdwn","verbatim":true,"text":part}}));
-    }
+    let mut blocks: Vec<_> = sections.iter().map(|part| section(part)).collect();
+    blocks[0]["block_id"] = json!(format!("hoot:{}", job.part_id.unwrap_or(job.id)));
     Some(
         json!({"channel":job.channel,"thread_ts":job.root,"blocks":blocks,
         "unfurl_links":false,"unfurl_media":false,"reply_broadcast":false}),
@@ -263,11 +296,7 @@ fn reply(
     if unpostable(actor, channel, root, text).is_some() {
         return None;
     }
-    // Keep the trusted requester mention and echo receipt separate from model text.
-    let mut blocks = vec![json!({
-        "type":"section", "block_id":format!("hoot:{id}"),
-        "text":{"type":"mrkdwn","verbatim":true,"text":format!("<@{actor}>")}
-    })];
+    let mut blocks = Vec::new();
     // Show the exact proposed payload, including literal Markdown punctuation.
     let literal = text.starts_with("Proposed action\n");
     if literal {
@@ -278,10 +307,13 @@ fn reply(
             );
         }
     } else {
-        for part in markdown::sections(text, Some((source, dashboard))) {
-            blocks.push(json!({"type":"section","expand":true,"text":{"type":"mrkdwn","verbatim":true,"text":part}}));
-        }
+        blocks.extend(
+            sections(text, actor, channel, source, dashboard)
+                .iter()
+                .map(|s| section(s)),
+        );
     }
+    blocks.first_mut()?["block_id"] = json!(format!("hoot:{id}"));
     Some(json!({
         "channel": channel, "thread_ts":root, "blocks":blocks,
         "unfurl_links":false, "unfurl_media":false, "reply_broadcast":false
@@ -302,7 +334,7 @@ pub(crate) fn proposal_update(
             && valid_id(&job.actor, "UW"),
         "invalid proposal target"
     );
-    let actor = format!("<@{}>", job.actor);
+    let actor = format!("`@{}`", job.actor);
     let mut title = None;
     let mut headline = match outcome {
         None => "⏳ Applying change…".into(),
@@ -367,7 +399,10 @@ pub(crate) fn proposal_update(
 // Buttons come only from persisted proposals. Model output cannot create controls.
 pub(crate) fn append_result(body: &mut Value, text: &str, job: &Job) {
     let blocks = body["blocks"].as_array_mut().unwrap();
-    for part in markdown::sections(text, None).into_iter().take(44) {
+    for part in markdown::sections(address(text).1, None)
+        .into_iter()
+        .take(44)
+    {
         blocks.push(json!({"type":"section","text":{"type":"mrkdwn","text":part,"verbatim":true}}));
     }
     if let Some(p) = &job.proposal {
@@ -397,7 +432,7 @@ fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
     }
 }
 
-/// One threaded message: requester mention and caption, the private PNG as an
+/// One threaded message: caption, the private PNG as an
 /// image block with alt text, the version and two buttons that carry only the
 /// opaque handle. No field can hold markup or a URL.
 pub(crate) fn visual_message(
@@ -426,13 +461,17 @@ pub(crate) fn visual_message(
     {
         return None;
     }
-    let caption = markdown::sections(&v.caption, None).join(" ");
+    let (mention, body) = address(&v.caption);
+    let mut caption = markdown::sections(body, None).join(" ");
+    if mention {
+        caption.insert_str(0, &format!("<@{actor}> "));
+    }
     Some(json!({
         "channel": channel, "thread_ts": root,
         "text": format!("{} (version {})", v.title, v.version),
         "blocks": [
             {"type":"section","block_id":format!("hoot:{id}"),
-             "text":{"type":"mrkdwn","verbatim":true,"text":format!("<@{actor}> {caption}")}},
+             "text":{"type":"mrkdwn","verbatim":true,"text":caption}},
             {"type":"image","slack_file":{"id":v.file_id},"alt_text":v.alt_text,
              "title":{"type":"plain_text","text":v.title}},
             {"type":"context","elements":[{"type":"plain_text",
@@ -525,6 +564,25 @@ impl Client {
             return api;
         }
         API
+    }
+
+    async fn replace_ephemeral(
+        &self,
+        url: &str,
+        body: &Value,
+    ) -> reqwest::Result<reqwest::Response> {
+        #[cfg(test)]
+        let url = self
+            .test_api
+            .as_ref()
+            .map_or_else(|| url.to_owned(), |api| format!("{api}/actions/replace"));
+        let replacement = json!({"replace_original":true,"response_type":"ephemeral","text":body["text"],"blocks":body["blocks"],"unfurl_links":false,"unfurl_media":false});
+        self.http
+            .post(url)
+            .json(&replacement)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
     }
 
     fn api_post(&self, method: &str) -> RequestBuilder {
@@ -655,6 +713,23 @@ impl Slack for Client {
     async fn expanded_thread(&self, job: &Job) -> Option<Thread> {
         self.read_thread(job, true).await
     }
+    async fn personal_reply(&self, channel: &str, text: &str) -> Result<()> {
+        ensure!(valid_id(channel, "D"), "invalid direct message");
+        let body = json!({"channel":channel,"text":text,"mrkdwn":false,"parse":"none","unfurl_links":false,"unfurl_media":false});
+        let (_, data) = request(
+            self.http
+                .post(format!("{}/chat.postMessage", self.api()))
+                .bearer_auth(&self.config.bot_token)
+                .json(&body),
+        )
+        .await?;
+        ensure!(
+            data["ok"] == true && data["channel"] == channel,
+            "direct message failed"
+        );
+        Ok(())
+    }
+
     async fn invite(&self, channel: &str, url: &str) -> Result<()> {
         let body = json!({"channel":channel,"text":format!("Thanks for inviting Hoot! A Hoot admin can <{url}|set up this channel>. I’ll wait for approval before answering questions."),"unfurl_links":false,"unfurl_media":false});
         let req = self
@@ -898,6 +973,10 @@ impl Slack for Client {
         Ok(())
     }
 
+    async fn replace_login(&self, hook: &str, status: &str) -> bool {
+        response_hook(hook) && self.replace_ephemeral(hook, &json!({"text":status,"blocks":[{"type":"section","text":{"type":"plain_text","text":status}}]})).await.is_ok_and(|r|r.status().is_success())
+    }
+
     async fn update_private(
         &self,
         body: &Value,
@@ -912,19 +991,7 @@ impl Slack for Client {
         // URL is a short-lived credential, so send only the replacement and
         // never attach our bot token.
         if let Some(url) = hook.filter(|s| response_hook(s)) {
-            #[cfg(test)]
-            let url = self
-                .test_api
-                .as_ref()
-                .map_or_else(|| url.to_owned(), |api| format!("{api}/actions/replace"));
-            let replacement = json!({"replace_original":true,"response_type":"ephemeral","text":body["text"],"blocks":body["blocks"],"unfurl_links":false,"unfurl_media":false});
-            let result = self
-                .http
-                .post(url)
-                .json(&replacement)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await;
+            let result = self.replace_ephemeral(url, body).await;
             match result {
                 Ok(r) if r.status().is_success() => return Applied(ts.into()),
                 Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => return RetryAfter(5),

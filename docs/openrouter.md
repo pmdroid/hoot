@@ -47,7 +47,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 ## Investigation limits
 
-For tool-enabled questions Hoot asks the selected model to choose Quick, Investigation or Deep dive. This tools-disabled classification has a five-second timeout and falls back to Quick. Smart mode decides whether to engage first. Classification, Smart decisions, retries, corrections and synthesis share the request allowance. Approving a plugin action resumes with the remaining budget. Waiting for a person does not consume active model time.
+For tool-enabled questions Hoot asks the selected model to choose Quick, Investigation or Deep dive. This tools-disabled classification has a five-second timeout and falls back to Quick. Smart mode decides whether to engage first. Classification, Smart decisions, retries, corrections and synthesis share the request allowance. On approval Hoot restores the spent budget and can extend the profile by up to three tool calls, three model requests and 30 seconds of active time per continuation. The global ceilings still apply across the chain. Token and cost reservations carry over. Human wait time does not consume active model time. The approval and sign-in tickets have separate expiry deadlines.
 
 | Effort | Calls | Seconds | Model requests | Serialized request |
 | --- | ---: | ---: | ---: | ---: |
@@ -70,7 +70,7 @@ Global limits below still apply. The run cost limit must cover at least two requ
 | --- | ---: | --- |
 | `HOOT_MAX_TOOL_CALLS` | 50 | 1–50 |
 | `HOOT_MAX_PROVIDER_READS` | Call ceiling | 1 to call ceiling |
-| `HOOT_MAX_LOCAL_CALLS` | Smaller of 8 and call ceiling | 1 to call ceiling |
+| `HOOT_MAX_LOCAL_CALLS` | Smaller of 20 and call ceiling | 1 to call ceiling |
 | `HOOT_RUN_DEADLINE_SECS` | 480 | 20–480 |
 | `HOOT_MAX_REQUEST_BYTES` | 524288 | 8192–524288 |
 | `HOOT_CONTEXT_TOKENS` | 1048576 | 4096–1048576 |

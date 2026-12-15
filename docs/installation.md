@@ -40,7 +40,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     queue_threads, queue_inbox, queue_runs, thread_turns, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, plugin_oauth_state, plugin_oauth_clients, plugin_grants, plugin_write_receipts,
-    note_scopes, note_files, note_operations, channel_action_policy, channel_action_runs TO hoot_app;
+    note_scopes, note_files, note_operations, channel_action_policy, channel_action_runs, mcp_context TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT SELECT,INSERT,UPDATE,DELETE ON plugin_workers TO hoot_app;
 GRANT SELECT,INSERT ON plugin_provenance,plugin_notices TO hoot_app;
@@ -179,6 +179,8 @@ Reapply the database grants above, which now include the three tables, before se
 
 Migration 0025 records opaque note IDs and revisions with queued answers so another worker can recheck them before posting. Existing queue grants apply. Drain pending deliveries and stop all replicas before running the rollback script in `migrations/rollback/0025_recall.sql`.
 
+Note publication locks the mutable installation row. The documented `SELECT, INSERT` privileges on `plugin_pins` are sufficient. After upgrading all workers, if you granted a column-level workaround solely for this issue, run `REVOKE UPDATE (run_id) ON plugin_pins FROM hoot_app;` as the grantor. Check `notes.save` and `notes.learn` for the error variant when troubleshooting. See [Slack notes setup](slack.md) for optional DM access.
+
 Migration 0023 adds encrypted Markdown files, privacy purge markers and work receipts. Reapply the grants above before restarting Hoot. Keep the installation key and key ID with your backups. Changing the key without migrating the notes makes them inaccessible. The migration leaves chat retention unchanged.
 
 To roll back, stop every newer replica and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0023_notes.sql) with `psql -1` as the migration role. This deletes all notes, revisions and work receipts.
@@ -313,7 +315,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `slack.socket` | `connected`, `disconnected` (`refresh_requested`, `slack_warning`, `closed`), `failed` with `attempt` and `delay_ms`, `recovered`, `waiting` (`workspace_not_claimed`). |
 | `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`. `failed`: Slack redelivers the event. |
 | `queue.claim` | `claimed` by a worker. A failed claim names the database `reason`. |
-| `run.smart` | Smart mode: `engage` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`). |
+| `run.smart` | Smart mode: `engage`, `clarify` or `silent` (`smart_declined`, `smart_unavailable`, `smart_timeout`). |
 | `policy.deny` | The `operation` or `reason` (`audience_unverified`) that stopped the run. |
 | `run.read` | `answered` with `chars`, or `cancelled` with a `reason`. |
 | `run.investigate` | `failed` or `partial` with a fixed reason listed below. Failure replies end with `Reference: <first 8 characters of run_id>`. |
@@ -644,3 +646,19 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON channel_action_policy, channel_action_ru
 ```
 
 Explicitly saved notes use the existing encrypted Notes tables and grants. They follow the 30-day Notes lifetime. Drain pending actions before rolling back migration 0039.
+
+### MCP discovery and thread routes (0040)
+
+Apply migration 0040 before starting the updated workers. Grant the runtime role access to the new table as the migration owner.
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON mcp_context TO hoot_app;
+```
+
+Hoot keeps encrypted discovery metadata for up to 45 minutes. The cache is shared by workers for the same workspace, channel, grants, connection and installed revision. A gateway sign-in invalidates older discovery for that plugin. The host stores only tool names, short descriptions, input field names, types, required flags and standard boolean annotations. It excludes result content, input values, examples, defaults and selection IDs.
+
+The separate encrypted route for a completed call contains only the dispatcher and remote tool names. Hoot loads up to six recent routes from that thread. Private receipts stay scoped to the requester. Expired or forgotten runs cannot supply context. Cached data helps the model select a route. A new run still needs fresh evidence for read-only passthrough and may need a new selection ID.
+
+Drain updated workers before applying `migrations/rollback/0040_mcp_discovery.sql`. Rolling back removes cached metadata and route history.
+
+For diagnostics, `plugin.discovery` reports failures to read or save metadata. `plugin.output` with `reason="max_length_reached"` indicates a possible clipped projection. `notes.save` reports a saved note or a fixed rejection reason without note content.
