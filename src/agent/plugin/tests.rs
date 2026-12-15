@@ -140,6 +140,10 @@ async fn a_fixture_adds_tools_for_approved_operations_without_rust_tools() {
             "datadog_list_monitors",
             "datadog_list_alerting_monitors",
             "datadog_query_metrics",
+            "datadog_query_metrics_range",
+            "datadog_search_events",
+            "datadog_search_logs_range",
+            "datadog_search_traces_range",
             "datadog_recent_errors",
             "datadog_search_logs",
             "datadog_search_traces",
@@ -740,10 +744,14 @@ fn datadog_only() -> Workspace {
     granted(w)
 }
 
-const DATADOG: [&str; 5] = [
+const DATADOG: [&str; 9] = [
     "datadog_list_monitors",
     "datadog_list_alerting_monitors",
     "datadog_query_metrics",
+    "datadog_query_metrics_range",
+    "datadog_search_events",
+    "datadog_search_logs_range",
+    "datadog_search_traces_range",
     "datadog_search_logs",
     "datadog_search_traces",
 ];
@@ -768,6 +776,10 @@ fn bundled_datadog_tools_and_instructions_are_what_the_model_receives() {
         assert_eq!(def.parameters["additionalProperties"], false, "{name}");
         assert!(def.description.contains(" Example arguments: {"), "{name}");
         // No tool needs a configured monitor ID.
+        if name == "datadog_search_events" {
+            assert_eq!(def.parameters["required"], json!(["start", "end"]));
+            continue;
+        }
         let fields = def.parameters["properties"].as_object().unwrap();
         assert!(
             fields
@@ -937,9 +949,16 @@ async fn disconnected_or_unapproved_datadog_is_neither_offered_nor_run() {
     // Offered, then disconnected or unshared before the call: terminal, no read.
     let offer = Arc::new(catalog.offer(&datadog_only()));
     for live in [granted(disconnected), granted(pending)] {
-        for name in ["datadog_list_alerting_monitors", "datadog_list_monitors"] {
+        for (name, args) in [
+            ("datadog_list_alerting_monitors", json!({})),
+            ("datadog_list_monitors", json!({})),
+            (
+                "datadog_search_events",
+                json!({"start":"2025-12-10T10:00:00Z","end":"2025-12-10T10:15:00Z"}),
+            ),
+        ] {
             let host = Host::new(live.clone());
-            assert!(call(&offer.tools(&host), name, json!({})).await.is_err());
+            assert!(call(&offer.tools(&host), name, args).await.is_err());
             assert_eq!(host.failure.get(), Some(&Failure::Revoked));
             assert!(host.calls.lock().unwrap().is_empty());
         }

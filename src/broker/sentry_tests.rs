@@ -416,7 +416,7 @@ async fn rig_tools_project_only_shareable_fields() -> Result<()> {
             json!({
                 "project": project,
                 "environment": prod,
-                "minutes": 1440,
+                "start":"2026-12-01T10:00:00-05:00","end":"2026-12-01T15:15:00Z",
                 "query": "TypeError",
             }),
         )
@@ -424,12 +424,13 @@ async fn rig_tools_project_only_shareable_fields() -> Result<()> {
     assert_eq!(
         summary.data["events"],
         json!([
-            {"event_id":EVENT,"issue_id":ISSUE,"timestamp":"2026-12-01T15:10:00+00:00","type":"TypeError","release":"web-1.2.3"},
-            {"event_id":null,"issue_id":null,"timestamp":null,"type":"[redacted]","release":"[redacted]"}
+            {"event_id":EVENT,"issue_id":ISSUE,"timestamp":"2026-12-01T15:10:00+00:00","type":"TypeError","release":"web-1.2.3"}
         ])
     );
     let events = named(&mock.log.lock().unwrap(), "/organizations/acme/events/").to_owned();
-    assert_eq!(window(&events), 1440);
+    assert_eq!(window(&events), 15);
+    assert_eq!(summary.data["coverage"]["start"], "2026-12-01T15:00:00Z");
+    assert_eq!(summary.data["coverage"]["status"], "partial");
     assert_eq!(events.matches("field=").count(), 5);
     assert!(events.contains("per_page=10") && events.contains("environment=prod"));
     assert!(events.contains(&format!("project={PROJECT}")));

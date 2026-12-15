@@ -302,7 +302,7 @@ async fn large_catalog_expands_only_selected_schemas_across_turns() {
     assert!(names.iter().any(|n| n == "datadog_list_monitors"));
     assert!(!names.iter().any(|n| n == "datadog_search_traces"));
     let names = offered(&requests[2]);
-    assert_eq!(names.len(), 8);
+    assert_eq!(names.len(), DATADOG.len() + 3);
     for name in DATADOG.into_iter().chain(["memo_fixture_count_words"]) {
         assert_eq!(names.iter().filter(|n| *n == name).count(), 1);
     }
