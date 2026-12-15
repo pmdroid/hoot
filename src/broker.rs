@@ -1,0 +1,611 @@
+//! Provider-independent HTTP, credential and signing broker for plugins.
+//!
+//! A plugin declares its origins, operations and credential placement in
+//! `plugins/<id>/access.ts` (access manifest v1). The host admits a
+//! declaration only when the independently reviewed `broker/approved.json`
+//! covers it. On every request the broker:
+//!
+//! - lets QuickJS name a declared operation and supply parameters, never a URL,
+//!   header or credential;
+//! - builds the URL from the declared origin and route, encoding parameters as
+//!   whole path segments, and checks the final origin again;
+//! - places API keys, OAuth access tokens or host-signed JWTs (optionally
+//!   exchanged for installation tokens) into headers itself;
+//! - enforces method, read/write class, response ceiling and deadline, and
+//!   refuses redirects;
+//! - retries only reads, and runs a write only with a host-issued confirmation
+//!   bound to the exact request, recorded as a durable single-use receipt.
+//!   An uncertain write is reported for reconciliation, never retried.
+//!
+//! No provider-specific code lives here. A new provider adds an access
+//! declaration, a planner and an approval entry.
+#![cfg_attr(not(test), allow(dead_code))]
+
+mod credential;
+pub(crate) mod manifest;
+pub(crate) mod oauth;
+pub(crate) mod policy;
+pub(crate) mod store;
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use reqwest::Method;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::providers::retry;
+use manifest::{Access, Declaration, MAX_BODY, Manifest, Operation};
+use policy::Approvals;
+use store::{Outcome, Receipt, Store};
+
+/// The connection every plugin starts with. Named connections follow PAS-3875.
+pub(crate) const SHARED: &str = "shared";
+const MAX_TEXT: usize = 256;
+const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
+
+static APPROVALS: LazyLock<Approvals> = LazyLock::new(|| {
+    policy::parse(include_str!("broker/approved.json")).expect("invalid reviewed approvals")
+});
+
+mod bundles {
+    include!(concat!(env!("OUT_DIR"), "/bundles.rs"));
+}
+
+/// The reviewed approvals compiled into this binary.
+pub(crate) fn approvals() -> &'static Approvals {
+    &APPROVALS
+}
+
+/// Admitted declarations. A declaration the approval does not fully cover is
+/// left out, so the plugin has no network access at all.
+pub(crate) struct Registry {
+    declarations: BTreeMap<String, Declaration>,
+    rejected: Vec<(String, String)>,
+}
+
+impl Registry {
+    pub fn new(manifest: Manifest, approvals: &Approvals) -> Self {
+        let mut declarations = BTreeMap::new();
+        let mut rejected = Vec::new();
+        for d in manifest.plugins {
+            match policy::admit(&d, approvals.get(&d.plugin)) {
+                Ok(()) if !declarations.contains_key(&d.plugin) => {
+                    declarations.insert(d.plugin.clone(), d);
+                }
+                Ok(()) => rejected.push((d.plugin, "duplicate declaration".into())),
+                Err(e) => rejected.push((d.plugin, e.to_string())),
+            }
+        }
+        Self {
+            declarations,
+            rejected,
+        }
+    }
+
+    pub fn bundled() -> Arc<Self> {
+        static BUNDLED: LazyLock<Arc<Registry>> = LazyLock::new(|| {
+            let manifest = manifest::parse(include_str!(concat!(env!("OUT_DIR"), "/access.json")))
+                .expect("invalid bundled access manifest");
+            let registry = Registry::new(manifest, approvals());
+            for (plugin, reason) in &registry.rejected {
+                tracing::error!(plugin, reason, "plugin access declaration rejected");
+            }
+            Arc::new(registry)
+        });
+        BUNDLED.clone()
+    }
+
+    pub fn get(&self, plugin: &str) -> Result<&Declaration> {
+        self.declarations
+            .get(plugin)
+            .context("plugin has no approved access")
+    }
+
+    pub fn rejected(&self) -> &[(String, String)] {
+        &self.rejected
+    }
+}
+
+/// A host-issued approval for exactly one write. Only the confirmation flow
+/// creates it, after a person approved the request with this digest; plugin
+/// output can never produce one.
+pub(crate) struct Confirmation {
+    receipt: String,
+    digest: String,
+}
+
+impl Confirmation {
+    pub(crate) fn approved(receipt: impl Into<String>, digest: impl Into<String>) -> Self {
+        Self {
+            receipt: receipt.into(),
+            digest: digest.into(),
+        }
+    }
+}
+
+/// A validated request planned by a plugin, not yet sent.
+pub(crate) struct Planned {
+    plugin: String,
+    operation: String,
+    access: Access,
+    method: Method,
+    url: Url,
+    body: Option<Value>,
+    max_bytes: usize,
+    timeout: Duration,
+    digest: String,
+    input: Value,
+    source: &'static str,
+}
+
+impl Planned {
+    pub fn access(&self) -> Access {
+        self.access
+    }
+    /// Binds a confirmation to this plugin, operation, URL and body.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    /// What a person reviews before confirming a write. Contains no secret.
+    pub fn preview(&self) -> Value {
+        json!({"plugin": self.plugin, "operation": self.operation,
+               "method": self.method.as_str(), "url": self.url.as_str(), "body": self.body})
+    }
+}
+
+/// The write was not confirmed, or its outcome is unknown. Callers surface
+/// this for reconciliation and never retry.
+#[derive(Debug)]
+pub(crate) struct Uncertain;
+impl std::fmt::Display for Uncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("write outcome is uncertain and needs reconciliation")
+    }
+}
+impl std::error::Error for Uncertain {}
+
+pub(crate) struct Broker {
+    registry: Arc<Registry>,
+    store: Arc<dyn Store>,
+    http: reqwest::Client,
+    sources: fn(&str) -> Option<&'static str>,
+    /// Tests send approved requests to a local mock after every check.
+    #[cfg(test)]
+    rewrite: Option<Url>,
+}
+
+fn bundled_source(plugin: &str) -> Option<&'static str> {
+    bundles::BUNDLES
+        .iter()
+        .find(|(id, _)| *id == plugin)
+        .map(|(_, source)| *source)
+}
+
+pub(crate) fn connection_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+impl Broker {
+    /// The broker for bundled plugins. The caller's client must refuse
+    /// redirects; `App::new` builds such a client.
+    pub fn bundled(http: reqwest::Client, store: Arc<dyn Store>) -> Self {
+        Self::new(Registry::bundled(), store, http)
+    }
+
+    pub fn new(registry: Arc<Registry>, store: Arc<dyn Store>, http: reqwest::Client) -> Self {
+        Self {
+            registry,
+            store,
+            http,
+            sources: bundled_source,
+            #[cfg(test)]
+            rewrite: None,
+        }
+    }
+
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// Run the plugin's planner and validate the single call it asks for.
+    pub async fn plan(&self, plugin: &str, operation: &str, args: Value) -> Result<Planned> {
+        let declaration = self.registry.get(plugin)?;
+        let op = declaration
+            .operations
+            .get(operation)
+            .context("undeclared operation")?;
+        ensure!(args.is_object(), "invalid arguments");
+        let source = (self.sources)(plugin).context("plugin bundle unavailable")?;
+        let input = json!({"operation": operation, "args": args, "results": []});
+        let step = crate::plugins::run(source, input.clone()).await?;
+        self.validate(declaration, operation, op, step, input, source)
+    }
+
+    fn validate(
+        &self,
+        declaration: &Declaration,
+        operation: &str,
+        op: &Operation,
+        mut step: Value,
+        input: Value,
+        source: &'static str,
+    ) -> Result<Planned> {
+        let call = step
+            .as_object_mut()
+            .filter(|o| o.len() == 1)
+            .and_then(|o| o.get_mut("call"))
+            .and_then(Value::as_object_mut)
+            .context("unexpected plugin step")?;
+        ensure!(
+            call.len() == 4
+                && call.get("operation").and_then(Value::as_str) == Some(operation),
+            "mismatched call"
+        );
+        let params = take_object(call, "params")?;
+        let query = take_object(call, "query")?;
+        let body = match call.remove("body") {
+            Some(Value::Null) => None,
+            Some(Value::Object(o)) => Some(o),
+            _ => bail!("invalid call body"),
+        };
+        let url = build_url(op, &params, &query)?;
+        ensure!(
+            url.origin().ascii_serialization() == op.origin
+                && declaration.origins.contains(&op.origin),
+            "unapproved destination"
+        );
+        let body = match (&op.graphql, body) {
+            (Some(document), variables) => {
+                Some(json!({"query": document, "variables": variables.unwrap_or_default()}))
+            }
+            (None, Some(body)) => {
+                ensure!(op.body, "operation takes no body");
+                Some(Value::Object(body))
+            }
+            (None, None) => None,
+        };
+        if let Some(body) = &body {
+            ensure!(
+                serde_json::to_vec(body)?.len() <= MAX_BODY,
+                "request body too large"
+            );
+        }
+        let method = Method::from_bytes(op.method.as_bytes())?;
+        let digest = hex(&Sha256::digest(serde_json::to_vec(&json!([
+            "hoot/plugin-call/v1",
+            declaration.plugin,
+            operation,
+            op.method,
+            url.as_str(),
+            body
+        ]))?));
+        Ok(Planned {
+            plugin: declaration.plugin.clone(),
+            operation: operation.into(),
+            access: op.access,
+            method,
+            url,
+            body,
+            max_bytes: op.max_bytes,
+            timeout: Duration::from_millis(op.timeout_ms),
+            digest,
+            input,
+            source,
+        })
+    }
+
+    /// Send a planned request and let the plugin project the response.
+    pub async fn execute(
+        &self,
+        planned: Planned,
+        connection: &str,
+        confirmation: Option<&Confirmation>,
+    ) -> Result<Value> {
+        ensure!(connection_id(connection), "invalid connection");
+        let declaration = self.registry.get(&planned.plugin)?;
+        if planned.access == Access::Write {
+            let c = confirmation.context("write requires confirmation")?;
+            ensure!(
+                c.digest == planned.digest && !c.receipt.is_empty() && c.receipt.len() <= 128,
+                "confirmation does not match this write"
+            );
+        }
+        let headers =
+            credential::headers(self, declaration, connection, planned.access).await?;
+        let response = match planned.access {
+            Access::Read => self.read(&planned, &headers).await?,
+            Access::Write => {
+                let receipt = &confirmation.expect("checked above").receipt;
+                self.write(&planned, connection, receipt, &headers).await?
+            }
+        };
+        let mut input = planned.input;
+        input["results"] = json!([response]);
+        let step = crate::plugins::run(planned.source, input).await?;
+        finished(step)
+    }
+
+    /// Convenience for reads: plan and execute.
+    pub async fn read_operation(
+        &self,
+        plugin: &str,
+        operation: &str,
+        connection: &str,
+        args: Value,
+    ) -> Result<Value> {
+        let planned = self.plan(plugin, operation, args).await?;
+        ensure!(planned.access == Access::Read, "write requires confirmation");
+        self.execute(planned, connection, None).await
+    }
+
+    async fn read(&self, planned: &Planned, headers: &[(String, Zeroizing<String>)]) -> Result<Value> {
+        let mut attempt = 1;
+        loop {
+            match self.send(planned, headers).await {
+                Ok(value) => return Ok(value),
+                Err(Failure::Temporary(t)) if retry::wait("plugin", attempt, t).await => {
+                    attempt += 1
+                }
+                Err(f) => return Err(f.into()),
+            }
+        }
+    }
+
+    async fn write(
+        &self,
+        planned: &Planned,
+        connection: &str,
+        receipt: &str,
+        headers: &[(String, Zeroizing<String>)],
+    ) -> Result<Value> {
+        self.store
+            .begin_write(&Receipt {
+                id: receipt,
+                plugin: &planned.plugin,
+                connection,
+                operation: &planned.operation,
+                digest: &planned.digest,
+            })
+            .await?;
+        let result = self.send(planned, headers).await;
+        let outcome = match &result {
+            Ok(_) => Outcome::Succeeded,
+            Err(Failure::Rejected(_)) => Outcome::Failed,
+            Err(_) => Outcome::Uncertain,
+        };
+        self.store.finish_write(receipt, outcome).await?;
+        tracing::info!(
+            plugin = planned.plugin,
+            operation = planned.operation,
+            outcome = outcome.as_str(),
+            "plugin write"
+        );
+        match result {
+            Ok(value) => Ok(value),
+            Err(Failure::Rejected(e)) => Err(e),
+            Err(_) => Err(Uncertain.into()),
+        }
+    }
+
+    fn wire(&self, url: &Url) -> Url {
+        #[cfg(test)]
+        if let Some(base) = &self.rewrite {
+            let mut wired = base.clone();
+            wired.set_path(url.path());
+            wired.set_query(url.query());
+            return wired;
+        }
+        url.clone()
+    }
+
+    async fn send(
+        &self,
+        planned: &Planned,
+        headers: &[(String, Zeroizing<String>)],
+    ) -> Result<Value, Failure> {
+        let mut req = self
+            .http
+            .request(planned.method.clone(), self.wire(&planned.url))
+            .header("Accept", "application/json");
+        for (name, value) in headers {
+            let mut value = reqwest::header::HeaderValue::from_str(value)
+                .map_err(|_| Failure::Rejected(anyhow!("invalid credential")))?;
+            value.set_sensitive(true);
+            req = req.header(name.as_str(), value);
+        }
+        if let Some(body) = &planned.body {
+            req = req.json(body);
+        }
+        receive(req, planned.max_bytes, planned.timeout).await
+    }
+
+    /// POST a token request. Never retried: refresh tokens rotate.
+    async fn token(&self, url: &str, form: &[(&str, &str)], auth: Option<&str>) -> Result<Value> {
+        let url = Url::parse(url)?;
+        let mut req = self
+            .http
+            .post(self.wire(&url))
+            .header("Accept", "application/json");
+        if let Some(auth) = auth {
+            let mut value = reqwest::header::HeaderValue::from_str(auth)?;
+            value.set_sensitive(true);
+            req = req.header("Authorization", value);
+        }
+        req = if form.is_empty() {
+            req.json(&json!({}))
+        } else {
+            req.form(form)
+        };
+        receive(req, MAX_TOKEN_RESPONSE, Duration::from_secs(15))
+            .await
+            .map_err(|_| anyhow!("token request failed"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_rewrite(mut self, base: &str) -> Self {
+        self.rewrite = Some(Url::parse(base).unwrap());
+        self
+    }
+}
+
+enum Failure {
+    /// Retryable for reads. For writes the outcome is unknown.
+    Temporary(retry::Temporary),
+    /// The service definitely refused the request.
+    Rejected(anyhow::Error),
+    /// The request may or may not have reached the service.
+    Unknown(anyhow::Error),
+}
+
+impl From<Failure> for anyhow::Error {
+    fn from(f: Failure) -> Self {
+        match f {
+            Failure::Temporary(t) => t.into(),
+            Failure::Rejected(e) | Failure::Unknown(e) => e,
+        }
+    }
+}
+
+// Never surface reqwest errors or bodies: they may contain URLs, headers or
+// vendor text.
+async fn receive(
+    req: reqwest::RequestBuilder,
+    limit: usize,
+    deadline: Duration,
+) -> Result<Value, Failure> {
+    tokio::time::timeout(deadline, async {
+        let mut response = req.send().await.map_err(|e| {
+            if e.is_builder() {
+                Failure::Rejected(anyhow!("invalid request"))
+            } else if e.is_connect() {
+                Failure::Temporary(retry::Temporary(Duration::ZERO))
+            } else {
+                Failure::Unknown(anyhow!("provider request failed"))
+            }
+        })?;
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(Failure::Unknown(anyhow!("unauthorized redirect")));
+        }
+        if retry::status(status.as_u16().into()) {
+            return Err(Failure::Temporary(retry::Temporary(retry::after(&response))));
+        }
+        if !status.is_success() {
+            return Err(Failure::Rejected(anyhow!("provider rejected request")));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| Failure::Unknown(anyhow!("provider response interrupted")))?
+        {
+            if chunk.len() > limit - body.len() {
+                return Err(Failure::Unknown(anyhow!("provider body too large")));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body)
+            .map_err(|_| Failure::Unknown(anyhow!("invalid provider response")))
+    })
+    .await
+    .map_err(|_| Failure::Unknown(anyhow!("provider timeout")))?
+}
+
+fn take_object(call: &mut Map<String, Value>, key: &str) -> Result<Map<String, Value>> {
+    match call.remove(key) {
+        Some(Value::Object(o)) => Ok(o),
+        _ => bail!("invalid call {key}"),
+    }
+}
+
+fn scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) if n.is_i64() => Some(n.to_string()),
+        Value::String(s)
+            if !s.is_empty() && s.len() <= MAX_TEXT && !s.chars().any(char::is_control) =>
+        {
+            Some(s.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Fill route placeholders with whole, percent-encoded segments.
+pub(crate) fn fill(base: &str, route: &str, value: impl Fn(&str) -> Option<String>) -> Result<Url> {
+    manifest::placeholders(route)?;
+    let mut url = Url::parse(base)?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow!("invalid origin"))?;
+        segments.clear();
+        for segment in route.split('/').skip(1) {
+            match segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                Some(name) => {
+                    let v = value(name).context("missing route parameter")?;
+                    ensure!(v != "." && v != "..", "invalid route parameter");
+                    segments.push(&v);
+                }
+                None => {
+                    segments.push(segment);
+                }
+            }
+        }
+    }
+    Ok(url)
+}
+
+fn build_url(op: &Operation, params: &Map<String, Value>, query: &Map<String, Value>) -> Result<Url> {
+    let names = manifest::placeholders(&op.route)?;
+    ensure!(
+        params.len() == names.len() && params.keys().all(|k| names.contains(&k.as_str())),
+        "route parameters do not match the declaration"
+    );
+    let mut url = fill(&op.origin, &op.route, |name| params.get(name).and_then(scalar))?;
+    if !query.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (name, value) in query {
+            ensure!(op.query.contains(name), "undeclared query parameter");
+            pairs.append_pair(name, &scalar(value).context("invalid query value")?);
+        }
+    }
+    Ok(url)
+}
+
+// Exactly {"done": {"data": {..}, "link": ""}}.
+fn finished(mut step: Value) -> Result<Value> {
+    let done = step
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("done"))
+        .and_then(Value::as_object)
+        .context("unexpected plugin step")?;
+    ensure!(
+        done.len() == 2 && done.get("link") == Some(&json!("")) && done["data"].is_object(),
+        "invalid plugin result"
+    );
+    Ok(step["done"]["data"].take())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn state_digest(state: &str) -> String {
+    hex(&Sha256::digest(state.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests;

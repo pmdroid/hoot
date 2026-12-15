@@ -7,7 +7,10 @@ const PLUGINS: &[&str] = &["linear", "datadog", "sentry", "github"];
 
 /// Test-only bundles: (id, entry). They exercise the SDK inside QuickJS and
 /// are never registered as providers.
-const FIXTURES: &[(&str, &str)] = &[("rest_fixture", "packages/sdk/fixtures/rest/index.ts")];
+const FIXTURES: &[(&str, &str)] = &[
+    ("rest_fixture", "packages/sdk/fixtures/rest/index.ts"),
+    ("http_fixture", "packages/sdk/fixtures/http/index.ts"),
+];
 
 fn bundle(id: &str, entry: Option<&str>, output: &Path) {
     let status = Command::new("bun")
@@ -62,12 +65,37 @@ fn main() {
         );
     }
 
+    // Network and credential declarations. access-build.ts loads every
+    // `plugins/<id>/access.ts`; the host admits only approved declarations.
+    for (file, args) in [
+        ("access.json", None),
+        ("access-fixtures.json", Some("--fixtures")),
+    ] {
+        let status = Command::new("bun")
+            .arg("packages/sdk/access-build.ts")
+            .arg(output.join(file))
+            .args(args)
+            .status()
+            .expect("Building the access manifest requires Bun 1.3");
+        assert!(status.success(), "Access manifest build failed");
+    }
+
+    // Bundle lookup for the broker by plugin id. Fixtures exist in tests only.
+    let mut bundles = String::from("pub(crate) static BUNDLES: &[(&str, &str)] = &[\n");
     for id in PLUGINS {
         bundle(id, None, &output);
+        bundles.push_str(&format!(
+            "    ({id:?}, include_str!(concat!(env!(\"OUT_DIR\"), \"/{id}.js\"))),\n"
+        ));
     }
     for (id, entry) in FIXTURES {
         bundle(id, Some(entry), &output);
+        bundles.push_str(&format!(
+            "    #[cfg(test)]\n    ({id:?}, include_str!(concat!(env!(\"OUT_DIR\"), \"/{id}.js\"))),\n"
+        ));
     }
+    bundles.push_str("];\n");
+    std::fs::write(output.join("bundles.rs"), bundles).expect("write bundles.rs");
 
     // Keep the frontend in Cargo's profile-specific build directory. No
     // source-tree assets are rewritten and no package installs occur here.

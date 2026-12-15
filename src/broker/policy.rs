@@ -1,0 +1,118 @@
+//! Independently reviewed access approvals. `approved.json` lives in host
+//! code, outside `plugins/`, so a plugin cannot widen its own access by editing
+//! its declaration: anything the approval does not cover disables the plugin.
+//! Installed plugins will store the same shape per version in PostgreSQL once
+//! an admin reviews them (PAS-3898).
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+
+use super::manifest::{Access, Credential, Declaration};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Approvals {
+    pub version: u32,
+    pub plugins: BTreeMap<String, Approval>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Endpoints {
+    pub authorization_url: String,
+    pub token_url: String,
+}
+
+/// The ceiling for one plugin.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct Approval {
+    /// HTTPS origins the plugin may call.
+    pub origins: Vec<String>,
+    /// Every operation by name with its reviewed read/write class.
+    pub operations: BTreeMap<String, Access>,
+    /// The credential kind and its fixed destinations.
+    pub credential: Option<Approved>,
+    /// OAuth destinations for the reviewed `auth.ts` forms, by form ID.
+    pub oauth: BTreeMap<String, Endpoints>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Approved {
+    /// Header names the credential may fill, compared case-insensitively.
+    ApiKey { headers: Vec<String> },
+    Oauth2 {
+        authorization_url: String,
+        token_url: String,
+    },
+    /// `exchange` is the full origin plus route template, or absent when the
+    /// signed JWT itself is the credential.
+    PrivateKey { exchange: Option<String> },
+}
+
+pub(crate) fn parse(raw: &str) -> Result<Approvals> {
+    let approvals: Approvals = serde_json::from_str(raw).context("invalid access approvals")?;
+    ensure!(
+        approvals.version == super::manifest::VERSION,
+        "unsupported approvals"
+    );
+    Ok(approvals)
+}
+
+impl Approvals {
+    pub fn get(&self, plugin: &str) -> Option<&Approval> {
+        self.plugins.get(plugin)
+    }
+}
+
+/// Accept a structurally valid declaration only if the approval covers every
+/// origin, operation, access class and credential destination.
+pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> Result<()> {
+    declaration.check()?;
+    let approval = approval.context("plugin access is not approved")?;
+    for origin in &declaration.origins {
+        ensure!(approval.origins.contains(origin), "unapproved origin");
+    }
+    for (name, op) in &declaration.operations {
+        ensure!(
+            approval.operations.get(name) == Some(&op.access),
+            "unapproved operation or access class"
+        );
+    }
+    let approved = approval
+        .credential
+        .as_ref()
+        .context("unapproved credential")?;
+    match (&declaration.credential, approved) {
+        (Credential::ApiKey { headers, .. }, Approved::ApiKey { headers: allowed }) => {
+            for h in headers {
+                ensure!(
+                    allowed.iter().any(|a| a.eq_ignore_ascii_case(&h.name)),
+                    "unapproved credential header"
+                );
+            }
+        }
+        (
+            Credential::Oauth2 {
+                authorization_url,
+                token_url,
+                ..
+            },
+            Approved::Oauth2 {
+                authorization_url: a,
+                token_url: t,
+            },
+        ) => ensure!(
+            authorization_url == a && token_url == t,
+            "unapproved OAuth destination"
+        ),
+        (Credential::PrivateKey { exchange, .. }, Approved::PrivateKey { exchange: allowed }) => {
+            let declared = exchange.as_ref().map(|x| format!("{}{}", x.origin, x.route));
+            ensure!(declared == *allowed, "unapproved token exchange");
+        }
+        _ => anyhow::bail!("unapproved credential kind"),
+    }
+    Ok(())
+}

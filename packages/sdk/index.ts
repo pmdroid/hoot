@@ -11,6 +11,7 @@ export type ReadOption = string | number | boolean;
 export type Step =
   | { request: { operation: string; query: string; variables?: Record<string, unknown> } }
   | { read: { operation: string; options: Record<string, ReadOption> } }
+  | { call: Call }
   | { done: { data: unknown; link: string } };
 
 export interface Plugin<Operation extends string = string> {
@@ -117,6 +118,80 @@ export function defineRestPlugin<Handlers extends Record<string, RestHandler>>(
         return { read: { operation, options: options(handler.plan ? handler.plan(args) : {}) } };
       const data = handler.project(results[0], args);
       if (!plain(data)) throw new Error("Invalid REST result");
+      return { done: { data, link: "" } };
+    },
+  });
+}
+
+/**
+ * One request planned against an operation from the plugin's access
+ * declaration (`access.ts`). The host fills `params` into the declared route,
+ * accepts only declared `query` names, places the credential and performs
+ * the request. For GraphQL operations `body` holds the variables only.
+ */
+export interface Call {
+  operation: string;
+  params: Record<string, string | number>;
+  query: Record<string, ReadOption>;
+  body: Record<string, unknown> | null;
+}
+
+/** One declared HTTP operation: plan a single call, then project its response. */
+export interface HttpHandler {
+  plan?: (args: Invocation["args"]) => Partial<Omit<Call, "operation">>;
+  project: (data: any, args: Invocation["args"]) => Record<string, unknown>;
+}
+
+function call(operation: string, value: unknown): Call {
+  if (!plain(value)) throw new Error("Invalid HTTP call");
+  const { params = {}, query = {}, body = null, ...rest } = value as Record<string, unknown>;
+  if (Object.keys(rest).length || !plain(params) || (body !== null && !plain(body)))
+    throw new Error("Invalid HTTP call");
+  for (const [key, param] of Object.entries(params)) {
+    const ok =
+      (typeof param === "string" && param.length > 0 && param.length <= 256) ||
+      (typeof param === "number" && Number.isSafeInteger(param));
+    if (!NAME.test(key) || !ok) throw new Error("Invalid HTTP call");
+  }
+  return {
+    operation,
+    params: params as Call["params"],
+    query: options(query),
+    body: body as Call["body"],
+  };
+}
+
+/**
+ * A plugin whose operations are each one declared HTTP call followed by a
+ * summary. Writes are confirmed and receipted by the host before they run.
+ * Handler names must match the operations in the plugin's access declaration.
+ */
+export function defineHttpPlugin<Handlers extends Record<string, HttpHandler>>(
+  id: string,
+  handlers: Handlers,
+): Plugin<Extract<keyof Handlers, string>> {
+  if (!plain(handlers)) throw new Error("Invalid plugin registration");
+  for (const [operation, handler] of Object.entries(handlers)) {
+    if (
+      !OPERATION.test(operation) ||
+      !plain(handler) ||
+      typeof handler.project !== "function" ||
+      (handler.plan !== undefined && typeof handler.plan !== "function")
+    )
+      throw new Error("Invalid plugin registration");
+  }
+  return definePlugin({
+    id,
+    operations: Object.keys(handlers) as Extract<keyof Handlers, string>[],
+    run({ operation, args, results }) {
+      if (typeof operation !== "string" || !has(handlers, operation))
+        throw new Error("Unknown HTTP operation");
+      if (!plain(args) || !Array.isArray(results) || results.length > 1)
+        throw new Error("Invalid HTTP step");
+      const handler = handlers[operation];
+      if (!results.length) return { call: call(operation, handler.plan ? handler.plan(args) : {}) };
+      const data = handler.project(results[0], args);
+      if (!plain(data)) throw new Error("Invalid HTTP result");
       return { done: { data, link: "" } };
     },
   });

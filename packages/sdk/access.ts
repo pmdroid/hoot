@@ -1,0 +1,304 @@
+// Build-time network and credential declarations (access manifest v1).
+//
+// A plugin declares which HTTPS origins it talks to, the exact operations it
+// may perform there, and where the host places its credential. The Rust host
+// accepts a declaration only when an independently reviewed approval covers
+// it, so editing this file can never widen a plugin's access. Plugin code in
+// QuickJS never sees keys, tokens or URLs: it names an operation and supplies
+// validated parameters, and the host performs the request.
+import type { CredentialField } from "./auth";
+
+export const ACCESS_VERSION = 1;
+
+const NAME = /^[a-z][a-z0-9_]{0,47}$/;
+const OPERATION = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
+const HEADER = /^[A-Za-z][A-Za-z0-9-]{0,63}$/;
+const PLACEHOLDER = /\{([a-z][a-z0-9_]{0,47})\}/g;
+// Headers the host owns. A credential can never be placed into them.
+const RESERVED = new Set([
+  "host",
+  "content-length",
+  "content-type",
+  "transfer-encoding",
+  "connection",
+  "cookie",
+  "proxy-authorization",
+  "user-agent",
+  "accept-encoding",
+]);
+/** Largest response the host hands to a plugin, and largest request body. */
+export const MAX_RESPONSE = 1024 * 1024;
+export const MAX_BODY = 64 * 1024;
+export const MAX_TIMEOUT_MS = 30_000;
+
+export type Access = "read" | "write";
+
+export interface OperationOptions {
+  /** Query parameter names the plan may set. Values are scalars. */
+  query?: string[];
+  /** Largest accepted response in bytes. Defaults to 256 KiB. */
+  maxBytes?: number;
+  /** Whole-request deadline. Defaults to 12 seconds. */
+  timeoutMs?: number;
+}
+
+function fail(message: string): never {
+  throw new Error(`Invalid access declaration: ${message}`);
+}
+
+function origin(raw: string) {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    fail(`origin ${raw}`);
+  }
+  if (url.protocol !== "https:" || url.origin !== raw || url.username || url.password)
+    fail(`origin ${raw} must be https://host[:port] without a path`);
+  return raw;
+}
+
+function route(raw: string) {
+  if (
+    typeof raw !== "string" ||
+    !raw.startsWith("/") ||
+    raw.length > 256 ||
+    raw.includes("//") ||
+    raw.split("/").some((part) => part === "." || part === "..") ||
+    !/^[A-Za-z0-9/_.~{}-]+$/.test(raw)
+  )
+    fail(`route ${raw}`);
+  const names = [...raw.matchAll(PLACEHOLDER)].map((m) => m[1]);
+  // Each placeholder must fill a whole path segment, never part of the origin.
+  const segments = raw.split("/").filter((s) => s.includes("{") || s.includes("}"));
+  if (segments.some((s) => !/^\{[a-z][a-z0-9_]{0,47}\}$/.test(s)) || new Set(names).size !== names.length)
+    fail(`route ${raw} placeholders must be whole segments`);
+  return raw;
+}
+
+function limits({ query = [], maxBytes = 256 * 1024, timeoutMs = 12_000 }: OperationOptions) {
+  if (
+    !Array.isArray(query) ||
+    query.some((q) => typeof q !== "string" || !NAME.test(q)) ||
+    new Set(query).size !== query.length ||
+    !Number.isSafeInteger(maxBytes) ||
+    maxBytes < 1 ||
+    maxBytes > MAX_RESPONSE ||
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 100 ||
+    timeoutMs > MAX_TIMEOUT_MS
+  )
+    fail("operation options");
+  return { query: [...query], max_bytes: maxBytes, timeout_ms: timeoutMs };
+}
+
+type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+function rest(method: Method, access: Access, base: string, path: string, options: OperationOptions) {
+  return {
+    access,
+    method,
+    origin: origin(base),
+    route: route(path),
+    body: method !== "GET" && method !== "DELETE",
+    graphql: null as string | null,
+    ...limits(options),
+  };
+}
+
+/** Classify a fixed GraphQL document. Reads hold one query and no mutation. */
+function document(raw: string): Access {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 8192 || /\p{Cc}/u.test(raw.replace(/[\n\t]/g, "")))
+    fail("GraphQL document");
+  const text = raw.trim();
+  const words = text.match(/\b(query|mutation|subscription)\b/g) ?? [];
+  if (words.includes("subscription") || words.length !== 1) fail("GraphQL document must hold one query or mutation");
+  if (text.startsWith("query")) return "read";
+  if (text.startsWith("mutation")) return "write";
+  return fail("GraphQL document must start with query or mutation");
+}
+
+/**
+ * Operation builders. `get` and `del` take no body. `post` and the other
+ * body methods state whether they read or write: a read-only search API that
+ * only accepts POST is declared `http.post("read", ...)`. GraphQL operations
+ * carry a fixed, reviewed document; plans only supply variables.
+ */
+export const http = {
+  get: (base: string, path: string, options: OperationOptions = {}) =>
+    rest("GET", "read", base, path, options),
+  post: (access: Access, base: string, path: string, options: OperationOptions = {}) =>
+    rest("POST", access, base, path, options),
+  put: (base: string, path: string, options: OperationOptions = {}) =>
+    rest("PUT", "write", base, path, options),
+  patch: (base: string, path: string, options: OperationOptions = {}) =>
+    rest("PATCH", "write", base, path, options),
+  del: (base: string, path: string, options: OperationOptions = {}) =>
+    rest("DELETE", "write", base, path, options),
+  graphql: (base: string, path: string, query: string, options: Omit<OperationOptions, "query"> = {}) => ({
+    ...rest("POST", document(query), base, path, { ...options, query: [] }),
+    graphql: query.trim(),
+  }),
+};
+
+export type Operation = ReturnType<typeof rest>;
+
+function field(spec: CredentialField): CredentialField {
+  if (
+    !NAME.test(spec.name) ||
+    typeof spec.label !== "string" ||
+    !spec.label.trim() ||
+    spec.label.length > 80 ||
+    !Number.isSafeInteger(spec.max_bytes) ||
+    spec.max_bytes < 1 ||
+    spec.max_bytes > 8192 ||
+    !["text", "secret", "file"].includes(spec.kind)
+  )
+    fail(`field ${spec.name}`);
+  return { ...spec };
+}
+
+export interface HeaderPlacement {
+  /** Header name, for example `DD-API-KEY` or `Authorization`. */
+  name: string;
+  /** Credential field whose value fills the header. */
+  field: string;
+  /** Optional fixed prefix such as `Bearer ` or `Token `. */
+  prefix?: "" | "Bearer " | "Token " | "Basic ";
+}
+
+function placement(headers: HeaderPlacement[], fields: CredentialField[]) {
+  if (!Array.isArray(headers) || !headers.length || headers.length > 4) fail("credential headers");
+  const names = headers.map((h) => h.name.toLowerCase());
+  if (new Set(names).size !== names.length) fail("duplicate credential header");
+  return headers.map(({ name, field: source, prefix = "" }) => {
+    const target = fields.find((f) => f.name === source);
+    if (
+      !HEADER.test(name) ||
+      RESERVED.has(name.toLowerCase()) ||
+      !target ||
+      target.kind === "file" ||
+      !["", "Bearer ", "Token ", "Basic "].includes(prefix)
+    )
+      fail(`credential header ${name}`);
+    return { name, field: source, prefix };
+  });
+}
+
+function endpoint(raw: string) {
+  const url = new URL(raw);
+  if (url.protocol !== "https:" || url.username || url.password || raw !== url.origin + url.pathname)
+    fail(`endpoint ${raw}`);
+  return raw;
+}
+
+const SCOPE = /^[\x21-\x7e]+$/;
+
+/** Credential kinds the host knows how to broker. */
+export const credential = {
+  /** One or more static secrets placed into request headers. */
+  apiKey(options: { fields: CredentialField[]; headers: HeaderPlacement[] }) {
+    const fields = options.fields.map(field);
+    if (!fields.length || new Set(fields.map((f) => f.name)).size !== fields.length) fail("fields");
+    return { kind: "api_key" as const, fields, headers: placement(options.headers, fields) };
+  },
+  /**
+   * Authorization-code OAuth with refresh. The host owns state, PKCE, the
+   * redirect URI and token storage, and sends `Authorization: Bearer`.
+   */
+  oauth2(options: {
+    authorizationUrl: string;
+    tokenUrl: string;
+    scopes: string[];
+    writeScopes?: string[];
+    pkce?: boolean;
+    separator?: " " | ",";
+  }) {
+    const { scopes, writeScopes = [], pkce = true, separator = " " } = options;
+    const all = [...scopes, ...writeScopes];
+    if (
+      all.some((s) => typeof s !== "string" || !SCOPE.test(s) || /[,"\\]/.test(s)) ||
+      new Set(all).size !== all.length ||
+      ![" ", ","].includes(separator)
+    )
+      fail("OAuth scopes");
+    return {
+      kind: "oauth2" as const,
+      fields: [
+        { name: "client_id", label: "Client ID", kind: "text", max_bytes: 256 },
+        { name: "client_secret", label: "Client secret", kind: "secret", max_bytes: 4096 },
+      ] satisfies CredentialField[],
+      authorization_url: endpoint(options.authorizationUrl),
+      token_url: endpoint(options.tokenUrl),
+      scopes: [...scopes],
+      write_scopes: [...writeScopes],
+      pkce,
+      separator,
+    };
+  },
+  /**
+   * A private key the host keeps and signs with (RS256 JWT, `iss` from
+   * `issuer`). With `exchange`, the host trades the JWT for a short-lived
+   * token at a declared route, filling placeholders from text fields such as
+   * an installation ID. The key and both tokens never reach plugin code.
+   */
+  privateKey(options: {
+    issuerLabel: string;
+    extraFields?: CredentialField[];
+    lifetimeSeconds?: number;
+    exchange?: { origin: string; route: string; tokenField: string };
+  }) {
+    const { lifetimeSeconds = 540 } = options;
+    const extra = (options.extraFields ?? []).map(field);
+    const fields = [
+      { name: "issuer", label: options.issuerLabel, kind: "text", max_bytes: 256 },
+      { name: "private_key", label: "Private key", kind: "file", accept: ".pem", max_bytes: 8192 },
+      ...extra,
+    ] as CredentialField[];
+    if (new Set(fields.map((f) => f.name)).size !== fields.length) fail("fields");
+    if (!Number.isSafeInteger(lifetimeSeconds) || lifetimeSeconds < 60 || lifetimeSeconds > 600)
+      fail("signature lifetime");
+    let exchange = null;
+    if (options.exchange) {
+      const path = route(options.exchange.route);
+      for (const [, name] of path.matchAll(PLACEHOLDER))
+        if (!extra.some((f) => f.name === name && f.kind === "text")) fail(`exchange placeholder ${name}`);
+      if (!NAME.test(options.exchange.tokenField)) fail("exchange token field");
+      exchange = { origin: origin(options.exchange.origin), route: path, token_field: options.exchange.tokenField };
+    }
+    return { kind: "private_key" as const, fields, algorithm: "RS256" as const, lifetime_seconds: lifetimeSeconds, exchange };
+  },
+};
+
+export type Credential = ReturnType<(typeof credential)[keyof typeof credential]>;
+
+export interface AccessDeclaration<Ops extends Record<string, Operation> = Record<string, Operation>> {
+  plugin: string;
+  origins: string[];
+  credential: Credential;
+  operations: Ops;
+}
+
+/** Declare a plugin's network access. Every operation must use a listed origin. */
+export function defineAccess<const Ops extends Record<string, Operation>>(declaration: AccessDeclaration<Ops>) {
+  const { plugin, origins, operations } = declaration;
+  if (!NAME.test(plugin)) fail("plugin id");
+  if (!Array.isArray(origins) || !origins.length || new Set(origins).size !== origins.length) fail("origins");
+  origins.forEach(origin);
+  const names = Object.keys(operations);
+  if (!names.length || names.some((n) => !OPERATION.test(n))) fail("operation names");
+  for (const op of Object.values(operations))
+    if (!origins.includes(op.origin)) fail(`operation origin ${op.origin} is not listed`);
+  const exchange = declaration.credential.kind === "private_key" ? declaration.credential.exchange : null;
+  if (exchange && !origins.includes(exchange.origin)) fail("exchange origin is not listed");
+  return Object.freeze({ version: ACCESS_VERSION, ...declaration, origins: [...origins] });
+}
+
+export type AccessManifest = ReturnType<typeof defineAccess>;
+
+/** Deterministic JSON consumed by the Rust host. */
+export function accessManifest(declarations: AccessManifest[]) {
+  const ids = declarations.map((d) => d.plugin);
+  if (new Set(ids).size !== ids.length) throw new Error("Duplicate access declaration");
+  return JSON.stringify({ version: ACCESS_VERSION, plugins: declarations }, null, 2) + "\n";
+}
