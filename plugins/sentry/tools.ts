@@ -4,6 +4,7 @@
 // resolves the approved scope, checks identity and builds links. Constraints
 // mirror Action::valid in src/tools.rs. The host checks both on every call.
 import { decimalPattern, defineTools, tool, utf8, z } from "../../packages/sdk/tools";
+import { definePlugin, defineSkill } from "../../packages/sdk/index";
 import plugin from "./index";
 
 const PROJECT = /^[A-Za-z0-9-]{1,64}\/[A-Za-z0-9._-]{1,64}$/;
@@ -42,7 +43,7 @@ const issueId = z
 
 const read = ["sentry"] as const;
 
-export default defineTools({
+const tools = defineTools({
   plugin,
   legacy: {
     sentry_issues: "list_issues",
@@ -54,15 +55,8 @@ export default defineTools({
   displayName: "Sentry",
   description:
     "Sentry projects, environments, issue summaries, error events, sanitized in-app stack frames and project releases visible to the channel's approved Sentry connection.",
-  instructions: [
-    "Sentry reads cover only the channel's approved scope.",
-    "In a fixed channel, list issues with minutes only and omit project and environment elsewhere.",
-    "In an all-project channel, discover names with sentry_list_projects, resolve the exact environment with sentry_list_environments, then pass project as org/project and environment on each scoped read.",
-    "Match the service and deployment in the question, ask when several fit and name the projects you checked.",
-    "Issue IDs are numeric groups. Event IDs are 32 hex characters. For a stack trace use the issue_id and event_id pair from the same sentry_search_events row.",
-    "Issue lookups cover 1 to 60 minutes, event searches 1 to 1440 and releases up to 43200. Releases apply to the whole project, not one environment.",
-    "Titles are generic categories and stacks keep only in-app frames. Five issues are a sample, and an empty window does not prove a healthy service.",
-  ].join(" "),
+  instructions:
+    "For all-project reads resolve org/project via sentry_list_projects and environment via sentry_list_environments. Omit both in fixed scope. Issue lists cover 1 to 60 minutes. Event IDs are 32 hex characters paired with numeric issue IDs. Releases apply to the whole project.",
   tools: [
     tool({
       name: "list_projects",
@@ -213,6 +207,41 @@ export default defineTools({
           ),
       }),
       example: { minutes: 1440 },
+    }),
+  ],
+});
+
+export default definePlugin({
+  id: "sentry",
+  name: "Sentry",
+  tools,
+  skills: [
+    defineSkill({
+      name: "sentry",
+      description:
+        "Investigate a specific error group, event, release or in-app stack within the approved scope.",
+      instructions: "./SKILL.md",
+      tools: [
+        "sentry_list_projects",
+        "sentry_list_environments",
+        "sentry_get_issue",
+        "sentry_search_events",
+        "sentry_get_stack_trace",
+        "sentry_list_releases",
+      ],
+    }),
+    defineSkill({
+      name: "fixed",
+      description: "List recent issues in the channel’s fixed project and environment.",
+      instructions: "./skills/fixed.md",
+      tools: ["sentry_list_issues"],
+    }),
+    defineSkill({
+      name: "by_project",
+      description:
+        "Discover a project and environment and list their recent issues in an all-project channel.",
+      instructions: "./skills/by-project.md",
+      tools: ["sentry_list_projects", "sentry_list_environments", "sentry_list_project_issues"],
     }),
   ],
 });

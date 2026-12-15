@@ -5,6 +5,7 @@
 // writer access, and turns writes and follows into confirmed proposals.
 // `access` and the intermediate GraphQL steps stay internal: no tool binds them.
 import { decimalPattern, defineTools, tool, utf8, z } from "../../packages/sdk/tools";
+import { definePlugin, defineSkill } from "../../packages/sdk/index";
 import plugin from "./index";
 
 /** Nonblank text without control characters except newlines, as the host checks. */
@@ -50,7 +51,7 @@ const project = (what: string) =>
 const READ = ["linear"];
 const WRITE = ["linear", "writer"];
 
-export default defineTools({
+const tools = defineTools({
   plugin,
   legacy: {
     linear_issue: "get_issue",
@@ -60,16 +61,8 @@ export default defineTools({
   displayName: "Linear",
   description:
     "Linear teams, projects and issues in the connected workspace, with confirmed drafts for new issues, comments, status changes and follows.",
-  instructions: [
-    "Teams own issues and have short uppercase keys such as ENG. Projects are optional groupings that can span teams, so an issue can have no project.",
-    "An issue key such as ENG-42 names one issue: read it with linear_get_issue and never search for it.",
-    "For open, current or backlog work call linear_list_open_issues directly, for all teams or one team key. It needs no project or keyword and includes issues without a project, so an empty project or project list does not mean a team has no open work.",
-    "Use linear_search_issue_titles only for words in titles.",
-    "Resolve team names with linear_list_teams and project names with linear_list_projects or linear_get_project. Never guess keys or IDs.",
-    "Lists are paged: pass next_cursor as after to continue and say when results are partial.",
-    "When several teams or projects match, or Hoot returns a clarification, ask the user one focused question.",
-    "An empty page is a real result, not missing access or an error.",
-  ].join(" "),
+  instructions:
+    "Teams own issues and an issue can have no project. For a key read it with linear_get_issue and never search for it. For open work call linear_list_open_issues directly because an empty project or project list does not mean a team has no open work. Use linear_search_issue_titles only for words in titles. For paging pass next_cursor as after. If ambiguous ask the user one focused question.",
   writeInstructions: [
     "Follow and any offered issue, comment or status tools only draft a proposal. Use them only when the current speaker explicitly asks.",
     "Hoot shows the exact preview and applies it only after the requester confirms in this thread, so never say a draft was applied.",
@@ -188,6 +181,49 @@ export default defineTools({
         "On explicit request, propose following one Linear issue's state and linked pull requests in this thread for 24 hours. The requester confirms before following starts. For a one-time check use linear_get_issue.",
       input: z.strictObject({ identifier }),
       example: { identifier: "ENG-42" },
+    }),
+  ],
+});
+
+export default definePlugin({
+  id: "linear",
+  name: "Linear",
+  tools,
+  skills: [
+    defineSkill({
+      name: "linear",
+      description:
+        "Resolve teams, projects and issue keys, browse open work and check for duplicates.",
+      instructions: "./SKILL.md",
+      tools: [
+        "linear_list_teams",
+        "linear_list_projects",
+        "linear_get_project",
+        "linear_list_open_issues",
+        "linear_search_issue_titles",
+        "linear_get_issue",
+      ],
+    }),
+    defineSkill({
+      name: "draft_change",
+      description:
+        "Prepare a requested issue, comment or status change for requester confirmation.",
+      instructions: "./skills/draft-change.md",
+      tools: [
+        "linear_list_teams",
+        "linear_list_projects",
+        "linear_search_issue_titles",
+        "linear_get_issue",
+        "linear_create_issue",
+        "linear_add_comment",
+        "linear_update_status",
+      ],
+    }),
+    defineSkill({
+      name: "follow",
+      description: "Propose tracking an existing issue in this thread for 24 hours.",
+      instructions: "./skills/follow.md",
+      tools: ["linear_get_issue", "linear_follow_issue"],
     }),
   ],
 });
