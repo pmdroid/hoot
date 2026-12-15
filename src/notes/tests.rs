@@ -1,0 +1,332 @@
+use super::maintenance::{Draft, purge};
+use super::*;
+use crate::{fixtures, worker::TEST_MAINTENANCE as WORKER};
+use chrono::Duration;
+
+const PATH: &str = "services/goembed.md";
+
+fn scope(channel: &str, revision: i64) -> Scope {
+    Scope::Channel {
+        channel: channel.into(),
+        revision,
+    }
+}
+fn audience(scope: &Scope) -> Audience<'_> {
+    Audience {
+        scope,
+        actor: "U2",
+        pinned: None,
+    }
+}
+fn draft(expected: Option<(Uuid, i64)>) -> Draft {
+    Draft {
+        expected,
+        title: "Checkout ownership".into(),
+        markdown: "**Checkout** belongs to the synthetic team.".into(),
+        expires_at: Utc::now() + Duration::days(7),
+    }
+}
+async fn setup(db: PgPool) -> (App, Source) {
+    let app = fixtures::app(db).await;
+    sqlx::raw_sql("UPDATE workspace SET active=true,channel='C1',scope_revision=1,linear_scope='workspace',project_id='42',tools=true;
+        INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
+        VALUES ('T1',1,'C1','one',true,1,'mentions','{}'),('T1',1,'C3','three',true,2,'mentions','{}')")
+        .execute(&app.db).await.unwrap();
+    let w: Workspace = sqlx::query_as("SELECT * FROM channel_workspace WHERE channel='C1'")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let source = Source {
+        scope: scope("C1", 1),
+        run: Uuid::new_v4(),
+        grants: vec![w.grant("linear", Access::Read).unwrap().clone()],
+        team_id: "T1".into(),
+        app_id: "A1".into(),
+        generation: 1,
+        verified_at: Utc::now(),
+        expires_at: Utc::now() + Duration::days(2),
+    };
+    (app, source)
+}
+async fn write(app: &App, s: &Source, expected: Option<(Uuid, i64)>) -> (Uuid, i64) {
+    let a = audience(&s.scope);
+    let t = WORKER.admit(app, &a, PATH, s.clone()).await.unwrap();
+    WORKER.publish(app, &a, &t, draft(expected)).await.unwrap()
+}
+
+#[test]
+fn logical_paths_and_namespaces() {
+    for p in [
+        PATH,
+        "architecture/repositories.md",
+        "incidents/latency.md",
+        "decisions/database.md",
+        "runbooks/staging.md",
+    ] {
+        assert!(valid_path(p))
+    }
+    for p in [
+        "MEMORY.md",
+        "SKILL.md",
+        "../x.md",
+        "/a/b.md",
+        "a//b.md",
+        "a/../b.md",
+        "a/b%20.md",
+        "a/b.md#x",
+        "a/b.md\n",
+        "a/b\\c.md",
+        "a/SKILL.md",
+        "https://x/y.md",
+    ] {
+        assert!(!valid_path(p))
+    }
+    let mut keys = std::collections::HashSet::new();
+    for s in [
+        scope("C1", 1),
+        scope("C1", 2),
+        scope("C3", 1),
+        Scope::Personal {
+            sender: "U1".into(),
+            account: "a".into(),
+        },
+        Scope::Personal {
+            sender: "U1".into(),
+            account: "b".into(),
+        },
+        Scope::Personal {
+            sender: "U2".into(),
+            account: "a".into(),
+        },
+    ] {
+        assert!(keys.insert(s.key(&fixtures::config()).unwrap()));
+    }
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn index_history_and_live_restrictions(db: PgPool) {
+    let (app, mut s) = setup(db).await;
+    let channel = s.scope.clone();
+    let a = audience(&channel);
+    let mut head = write(&app, &s, None).await;
+    for _ in 0..MAX_HISTORY + 1 {
+        s.run = Uuid::new_v4();
+        head = write(&app, &s, Some(head)).await;
+    }
+    let file = a.read(&app, PATH).await.unwrap().unwrap();
+    assert_eq!(file.history.len(), MAX_HISTORY);
+    assert_eq!(file.current.revision, head.1);
+    assert_eq!(file.current.sources.len(), MAX_HISTORY + 2);
+    assert_eq!(file.history[0].revision, head.1 - 1);
+    assert_eq!(
+        a.index(&app).await.unwrap(),
+        "# MEMORY.md\n- [Checkout ownership](services/goembed.md)\n"
+    );
+    assert_eq!(a.search(&app, "SYNTHETIC").await.unwrap().len(), 1);
+    let other = scope("C3", 2);
+    assert!(audience(&other).search(&app, "").await.unwrap().is_empty());
+    assert!(matches!(
+        WORKER.admit(&app, &audience(&other), PATH, s.clone()).await,
+        Err(Error::Denied)
+    ));
+    let dm = Scope::Personal {
+        sender: "U2".into(),
+        account: "a".into(),
+    };
+    assert_eq!(audience(&dm).index(&app).await, Err(Error::Denied));
+    assert_eq!(
+        Audience { actor: "U9", ..a }.index(&app).await,
+        Err(Error::Denied)
+    );
+    s.run = Uuid::new_v4();
+    let pending = WORKER.admit(&app, &a, PATH, s.clone()).await.unwrap();
+    sqlx::query("UPDATE channel_grants SET approved=false WHERE plugin_id='linear'")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(a.index(&app).await.unwrap(), "# MEMORY.md\n");
+    assert!(a.read(&app, PATH).await.unwrap().is_none());
+    assert!(a.search(&app, "checkout").await.unwrap().is_empty());
+    assert_eq!(
+        WORKER.publish(&app, &a, &pending, draft(Some(head))).await,
+        Err(Error::Denied)
+    );
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn race_restart_rollback_and_purge(db: PgPool) {
+    let (app, mut s) = setup(db).await;
+    let channel = s.scope.clone();
+    let a = audience(&channel);
+    let first = write(&app, &s, None).await;
+    assert!(matches!(
+        WORKER.admit(&app, &a, PATH, s.clone()).await,
+        Err(Error::Conflict)
+    ));
+    s.run = Uuid::new_v4();
+    let one = WORKER.admit(&app, &a, PATH, s.clone()).await.unwrap();
+    s.run = Uuid::new_v4();
+    let two = WORKER.admit(&app, &a, PATH, s.clone()).await.unwrap();
+    let replica = fixtures::app(app.db.clone()).await;
+    let (x, y) = tokio::join!(
+        WORKER.publish(&app, &a, &one, draft(Some(first))),
+        WORKER.publish(&replica, &a, &two, draft(Some(first)))
+    );
+    assert!(matches!(
+        (&x, &y),
+        (Ok((_, 2)), Err(Error::Conflict)) | (Err(Error::Conflict), Ok((_, 2)))
+    ));
+    let current = a.read(&replica, PATH).await.unwrap().unwrap();
+    assert_eq!(current.id, first.0);
+    assert_eq!(current.history.len(), 1);
+    let loser = if x.is_err() { &one } else { &two };
+    // A failed CAS must roll back consumption of the pending receipt.
+    let third = WORKER
+        .publish(&replica, &a, loser, draft(Some((first.0, 2))))
+        .await
+        .unwrap();
+    assert_eq!(third.1, 3);
+    assert_eq!(
+        WORKER.publish(&app, &a, loser, draft(Some(third))).await,
+        Err(Error::Conflict)
+    );
+    s.run = Uuid::new_v4();
+    let pending = WORKER.admit(&app, &a, PATH, s.clone()).await.unwrap();
+    purge(&replica, &channel).await.unwrap();
+    assert_eq!(
+        WORKER.publish(&app, &a, &pending, draft(None)).await,
+        Err(Error::Conflict)
+    );
+    assert!(matches!(
+        WORKER.admit(&app, &a, PATH, s).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(a.index(&app).await.unwrap(), "# MEMORY.md\n");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_operations")
+            .fetch_one(&app.db)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn tampering_fails_closed_and_rollback_removes_storage(db: PgPool) {
+    let (app, s) = setup(db).await;
+    write(&app, &s, None).await;
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT sealed FROM note_files")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    for marker in [PATH, "synthetic", "Checkout", "workspace"] {
+        assert!(!String::from_utf8_lossy(&sealed).contains(marker))
+    }
+    sqlx::query("UPDATE note_files SET sealed=set_byte(sealed,30,get_byte(sealed,30)#1)")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(audience(&s.scope).index(&app).await, Err(Error::Storage));
+    sqlx::raw_sql(include_str!("../../migrations/rollback/0023_notes.sql"))
+        .execute(&app.db)
+        .await
+        .unwrap();
+    crate::MIGRATIONS.run(&app.db).await.unwrap();
+    assert_eq!(
+        audience(&s.scope).index(&app).await.unwrap(),
+        "# MEMORY.md\n"
+    );
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn source_expiry_removes_every_copy(db: PgPool) {
+    let (app, mut s) = setup(db).await;
+    s.expires_at = Utc::now() + Duration::seconds(1);
+    let head = write(&app, &s, None).await;
+    s.run = Uuid::new_v4();
+    write(&app, &s, Some(head)).await;
+    let a = audience(&s.scope);
+    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+    assert!(a.read(&app, PATH).await.unwrap().is_none());
+    assert!(matches!(
+        WORKER.admit(&app, &a, PATH, s.clone()).await,
+        Err(Error::Denied)
+    ));
+    cleanup(&app.db).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM note_files)+(SELECT count(*) FROM note_operations)"
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn rejects_transcripts_credentials_and_markdown_in_index_titles() {
+    for markdown in [
+        "User: a question\nAssistant: a response",
+        "Bearer synthetic",
+        "xoxb-synthetic",
+        "-----BEGIN PRIVATE KEY-----",
+    ] {
+        assert!(
+            !Draft {
+                markdown: markdown.into(),
+                ..draft(None)
+            }
+            .valid()
+        );
+    }
+    assert!(
+        !Draft {
+            title: "title](private/file.md)".into(),
+            ..draft(None)
+        }
+        .valid()
+    );
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn pending_work_survives_restart_without_widening_its_sources(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let a = audience(&s.scope);
+    WORKER.admit(&app, &a, PATH, s.clone()).await.unwrap();
+    let replica = fixtures::app(app.db.clone()).await;
+    let mut changed = s.clone();
+    changed.expires_at += Duration::hours(1);
+    assert!(matches!(
+        WORKER.admit(&replica, &a, PATH, changed).await,
+        Err(Error::Conflict)
+    ));
+    let ticket = WORKER.admit(&replica, &a, PATH, s.clone()).await.unwrap();
+    sqlx::query("ALTER TABLE note_files ADD CONSTRAINT force_failure CHECK(false)")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        WORKER.publish(&replica, &a, &ticket, draft(None)).await,
+        Err(Error::Storage)
+    );
+    assert_eq!(a.index(&app).await.unwrap(), "# MEMORY.md\n");
+    sqlx::query("ALTER TABLE note_files DROP CONSTRAINT force_failure")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    WORKER
+        .publish(&replica, &a, &ticket, draft(None))
+        .await
+        .unwrap();
+    let pinned = Audience {
+        pinned: Some(&[]),
+        ..a
+    };
+    assert_eq!(pinned.index(&app).await.unwrap(), "# MEMORY.md\n");
+}

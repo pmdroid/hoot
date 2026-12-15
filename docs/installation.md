@@ -39,7 +39,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
     queue_threads, queue_inbox, queue_runs, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
-    visual_artifacts, plugin_oauth_state, plugin_grants, plugin_write_receipts TO hoot_app;
+    visual_artifacts, plugin_oauth_state, plugin_grants, plugin_write_receipts,
+    note_scopes, note_files, note_operations TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT INSERT ON audit_log TO hoot_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
@@ -73,6 +74,12 @@ Reapply the database grants above, which now include visual_artifacts, before se
 Migration 0021 adds three tables for plugins that declare their network access and credentials in `access.ts`: single-use OAuth state (`plugin_oauth_state`, stored only as a SHA-256 digest), encrypted OAuth grants (`plugin_grants`) and write receipts (`plugin_write_receipts`). It changes no existing table. Linear and GitHub OAuth callbacks, refresh tokens, GitHub App installations, channel grants and environment fallbacks keep working, and nobody needs to reconnect.
 
 Reapply the database grants above, which now include the three tables, before serving traffic. To roll back, stop every replica of the newer build and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0021_plugin_broker.sql) with `psql -1` as the migration role. Bundled providers do not use these tables yet, so no access is lost. Receipts with status `started` or `uncertain` describe writes whose outcome is unknown. Review them before you drop the table.
+
+### Upgrading note storage
+
+Migration 0023 adds encrypted Markdown files, privacy purge markers and work receipts. Reapply the grants above before restarting Hoot. Keep the installation key and key ID with your backups. Changing the key without migrating the notes makes them inaccessible. The migration leaves chat retention unchanged.
+
+To roll back, stop every newer replica and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0023_notes.sql) with `psql -1` as the migration role. This deletes all notes, revisions and work receipts.
 
 ### Upgrading app credentials
 
