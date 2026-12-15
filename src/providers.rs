@@ -98,7 +98,7 @@ impl Providers for Client {
             "github",
             "oauth",
             self.http
-                .post("https://github.com/login/oauth/access_token")
+                .post(&crate::settings::credentials::oauth("github")?.token_url)
                 .header("Accept", "application/json")
                 .form(form),
             |data| {
@@ -114,7 +114,7 @@ impl Providers for Client {
             "linear",
             "oauth",
             self.http
-                .post("https://api.linear.app/oauth/token")
+                .post(&crate::settings::credentials::oauth("linear")?.token_url)
                 .form(form),
             |data| {
                 anyhow::ensure!(data["access_token"].is_string(), "invalid token response");

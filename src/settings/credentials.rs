@@ -18,7 +18,7 @@ struct Field {
     accept: Option<String>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Auth {
     kind: String,
@@ -91,6 +91,20 @@ fn field<'a>(fields: &'a Fields, name: &str) -> anyhow::Result<&'a str> {
     Ok(std::str::from_utf8(
         fields.get(name).context("missing credential field")?,
     )?)
+}
+
+pub(super) async fn client(
+    app: &App,
+    provider: &str,
+) -> anyhow::Result<Option<(String, Zeroizing<String>)>> {
+    let id = oauth_id(provider)?;
+    if let Some(record) = vault::load(app, id, SHARED).await? {
+        return Ok(Some((
+            field(&record.fields, "client_id")?.into(),
+            Zeroizing::new(field(&record.fields, "client_secret")?.into()),
+        )));
+    }
+    Ok(env_client(app, provider).map(|(id, key)| (id.clone(), Zeroizing::new(key.clone()))))
 }
 
 fn app_config(fields: &Fields) -> anyhow::Result<GithubApp> {

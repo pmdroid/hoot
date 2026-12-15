@@ -18,8 +18,72 @@ pub(super) struct Callback {
     setup_action: Option<String>,
 }
 
-fn redirect_uri(app: &App) -> String {
-    format!("{}/auth/linear/callback", app.config.public_url)
+// Only host-registered providers can select a transport or callback. Metadata
+// comes from the reviewed plugin build and never from the running JavaScript.
+type Client = (String, Zeroizing<String>);
+
+async fn client(app: &App, provider: &str) -> Result<Client, ApiError> {
+    credentials::client(app, provider)
+        .await?
+        .ok_or_else(|| ApiError::bad("Configure the OAuth client in Apps first."))
+}
+
+fn redirect_uri(app: &App, provider: &str) -> String {
+    // Keep registered callback URIs stable for all existing installations.
+    format!("{}/auth/{provider}/callback", app.config.public_url)
+}
+
+fn consent(
+    app: &App,
+    provider: &str,
+    client_id: &str,
+    state: &str,
+    pending: &mut Value,
+) -> anyhow::Result<Url> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+
+    let spec = credentials::oauth(provider)?;
+    let mut url = Url::parse(&spec.authorization_url)?;
+    ensure!(
+        url.scheme() == "https" && url.query().is_none() && url.fragment().is_none(),
+        "invalid authorization URL"
+    );
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", &redirect_uri(app, provider))
+            .append_pair("response_type", "code")
+            .append_pair("state", state);
+        for (key, value) in &spec.params {
+            ensure!(
+                matches!(
+                    key.as_str(),
+                    "actor" | "prompt" | "access_type" | "audience"
+                ),
+                "unsupported authorization parameter"
+            );
+            query.append_pair(key, value);
+        }
+        let mut scopes = spec.scopes.clone();
+        if pending["writes"] == true {
+            ensure!(!spec.write_scopes.is_empty(), "missing write scope");
+            scopes.extend_from_slice(&spec.write_scopes);
+        }
+        if !scopes.is_empty() {
+            query.append_pair("scope", &scopes.join(&spec.separator));
+        }
+        if spec.pkce {
+            let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+            query
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256");
+            pending["verifier"] = json!(verifier);
+        }
+    }
+    Ok(url)
 }
 
 pub(super) async fn start(
@@ -29,26 +93,15 @@ pub(super) async fn start(
 ) -> Response {
     let session = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
-    let (client, _) = app
-        .config
-        .linear_client
-        .as_ref()
-        .ok_or_else(|| ApiError::bad("Linear OAuth is disabled."))?;
+    let (client, _) = client(&app, "linear").await?;
     let state = Uuid::new_v4().to_string();
-    let pending = json!({"state":state,"writes":req.writes,"revision":req.revision,"expires":Utc::now().timestamp()+600});
+    let mut pending = json!({"state":state,"writes":req.writes,"revision":req.revision,"expires":Utc::now().timestamp()+600});
+    let url = consent(&app, "linear", &client, &state, &mut pending)?;
     let saved=sqlx::query("UPDATE dashboard_session s SET linear_authorization=$1 FROM workspace w WHERE s.id=$2 AND s.team_id=w.team_id AND s.generation=w.generation AND w.revision=$3")
  .bind(pending).bind(session.id).bind(req.revision).execute(&app.db).await?;
     if saved.rows_affected() != 1 {
         return Err(stale());
     }
-    let mut url = Url::parse("https://linear.app/oauth/authorize").expect("fixed Linear URL");
-    url.query_pairs_mut()
-        .append_pair("client_id", client)
-        .append_pair("redirect_uri", &redirect_uri(&app))
-        .append_pair("response_type", "code")
-        .append_pair("actor", "app")
-        .append_pair("scope", if req.writes { "read,write" } else { "read" })
-        .append_pair("state", &state);
     Ok(Json(json!({"url":url.as_str()})))
 }
 
@@ -70,17 +123,13 @@ async fn finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<(), ApiEr
     let pending:Value=sqlx::query_scalar("WITH pending AS (SELECT id,linear_authorization AS data FROM dashboard_session
  WHERE id=$1 AND linear_authorization->>'state'=$2 AND (linear_authorization->>'expires')::bigint>extract(epoch from now()) FOR UPDATE)
  UPDATE dashboard_session s SET linear_authorization=NULL FROM pending WHERE s.id=pending.id RETURNING pending.data")
- .bind(&session.id).bind(q.state).fetch_optional(&app.db).await?.ok_or_else(stale)?;
+ .bind(&session.id).bind(&q.state).fetch_optional(&app.db).await?.ok_or_else(stale)?;
     let w = workspace(app).await?;
     if pending["revision"] != w.revision {
         return Err(stale());
     }
 
-    let code = q
-        .code
-        .filter(|s| !s.is_empty() && s.len() <= 4096)
-        .ok_or_else(stale)?;
-    let token = exchange(app, Grant::Code(&code), pending["writes"] == true).await?;
+    let token = redeem(app, "linear", q, &pending).await?;
     let id = Uuid::new_v4();
     let candidate = Candidate {
         session_id: session.id,
@@ -155,31 +204,73 @@ pub(super) fn decode(raw: &str) -> anyhow::Result<Token> {
 }
 
 enum Grant<'a> {
-    Code(&'a str),
+    Code {
+        code: &'a str,
+        verifier: Option<&'a str>,
+    },
     Refresh(&'a str),
 }
-async fn exchange(app: &App, grant: Grant<'_>, writes: bool) -> anyhow::Result<Token> {
-    let (client, secret) = app
-        .config
-        .linear_client
-        .as_ref()
-        .context("Linear OAuth unavailable")?;
-    let uri = redirect_uri(app);
+
+async fn redeem(
+    app: &App,
+    provider: &str,
+    callback: Callback,
+    pending: &Value,
+) -> Result<Token, ApiError> {
+    let code = callback
+        .code
+        .filter(|s| !s.is_empty() && s.len() <= 4096)
+        .ok_or_else(stale)?;
+    let verifier = pending["verifier"].as_str();
+    if credentials::oauth(provider)?.pkce != verifier.is_some() {
+        return Err(stale());
+    }
+    let creds = client(app, provider).await?;
+    Ok(exchange(
+        app,
+        provider,
+        &creds,
+        Grant::Code {
+            code: &code,
+            verifier,
+        },
+        pending["writes"] == true,
+    )
+    .await?)
+}
+
+async fn exchange(
+    app: &App,
+    provider: &str,
+    (client, secret): &Client,
+    grant: Grant<'_>,
+    writes: bool,
+) -> anyhow::Result<Token> {
+    let uri = redirect_uri(app, provider);
     let mut form = vec![
         ("client_id", client.as_str()),
         ("client_secret", secret.as_str()),
     ];
     match grant {
-        Grant::Code(code) => form.extend([
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", &uri),
-        ]),
+        Grant::Code { code, verifier } => {
+            form.extend([
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", &uri),
+            ]);
+            if let Some(verifier) = verifier {
+                form.push(("code_verifier", verifier));
+            }
+        }
         Grant::Refresh(refresh) => {
             form.extend([("grant_type", "refresh_token"), ("refresh_token", refresh)])
         }
     }
-    let data = app.providers.linear_token(&form).await?;
+    let data = match provider {
+        "linear" => app.providers.linear_token(&form).await?,
+        "github" => app.providers.github_token(&form).await?,
+        _ => anyhow::bail!("unknown OAuth transport"),
+    };
     Token::parse(&data, writes)
 }
 
@@ -193,6 +284,10 @@ pub(super) async fn authorization(
     if token.expires > Utc::now().timestamp() + 120 {
         return Ok(token.header());
     }
+    // Never acquire another database connection while holding the refresh lock.
+    let creds = credentials::client(app, provider)
+        .await?
+        .context("OAuth client unavailable")?;
     // Refresh tokens rotate. Serialize only near expiry and reread after locking
     // so a concurrent worker can use the already refreshed pair.
     let mut tx = app.db.begin().await?;
@@ -206,18 +301,14 @@ pub(super) async fn authorization(
     if current.expires > Utc::now().timestamp() + 120 {
         return Ok(current.header());
     }
-    let next = if provider == "github" {
-        github_exchange(
-            app,
-            &[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", &current.refresh),
-            ],
-        )
-        .await?
-    } else {
-        exchange(app, Grant::Refresh(&current.refresh), current.writes).await?
-    };
+    let next = exchange(
+        app,
+        provider,
+        &creds,
+        Grant::Refresh(&current.refresh),
+        current.writes,
+    )
+    .await?;
     let sealed = Bundle::seal(&app.config, provider, revision, "active", &next.encode()?)?;
     sqlx::query("UPDATE connection_credentials SET key_id=$1,nonce=$2,ciphertext=$3 WHERE team_id=$4 AND provider=$6 AND revision=$5")
  .bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).bind(&app.config.team_id).bind(revision).bind(provider).execute(&mut *tx).await?;
@@ -228,6 +319,96 @@ pub(super) async fn authorization(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn database_clients_refresh_prior_grants_without_environment(
+        db: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        use std::sync::Arc;
+        let mut app = crate::fixtures::app(db.clone()).await;
+        let config = Arc::get_mut(&mut app.config).unwrap();
+        config.linear_client = None;
+        config.github_client = None;
+        let fake = Arc::new(crate::fixtures::FakeProviders::default());
+        app.providers = fake.clone();
+        let fields = std::collections::BTreeMap::from([
+            ("client_id".into(), Zeroizing::new(b"test-client".to_vec())),
+            (
+                "client_secret".into(),
+                Zeroizing::new(b"test-secret".to_vec()),
+            ),
+        ]);
+        for (provider, plugin, refresh) in [
+            ("linear", "linear", "refresh1"),
+            ("github", "github_oauth", "gh-refresh"),
+        ] {
+            let old = Token {
+                access: "expired".into(),
+                refresh: refresh.into(),
+                expires: 0,
+                writes: false,
+            };
+            let sealed = Bundle::seal(&app.config, provider, 1, "active", &old.encode()?)?;
+            sqlx::query(
+                "INSERT INTO connection_credentials(team_id,provider,revision,key_id,nonce,ciphertext)
+                 VALUES('T1',$1,1,$2,$3,$4)",
+            )
+            .bind(provider)
+            .bind(sealed.key_id)
+            .bind(sealed.nonce)
+            .bind(sealed.ciphertext)
+            .execute(&db)
+            .await?;
+            let mut tx = db.begin().await?;
+            vault::replace(&app, &mut tx, plugin, "shared", 2, &fields).await?;
+            tx.commit().await?;
+            let refreshed = authorization(&app, provider, 1, &old.encode()?).await?;
+            assert_eq!(refreshed, "Bearer rotated");
+        }
+        assert_eq!(
+            *fake.grants.lock().unwrap(),
+            ["refresh_token", "github-refresh"]
+        );
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn consent_preserves_registered_redirects_scopes_and_pkce(
+        db: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use sha2::{Digest, Sha256};
+        let app = crate::fixtures::app(db).await;
+        let mut pending = json!({"writes":false});
+        let linear = consent(&app, "linear", "client", "state", &mut pending)?;
+        let params: HashMap<_, _> = linear.query_pairs().collect();
+        assert_eq!(params["scope"], "read");
+        assert_eq!(params["actor"], "app");
+        assert_eq!(
+            params["redirect_uri"],
+            "https://hoot.example/auth/linear/callback"
+        );
+        assert!(pending["verifier"].is_null());
+        let github = consent(&app, "github", "client", "state", &mut pending)?;
+        let params: HashMap<_, _> = github.query_pairs().collect();
+        assert_eq!(
+            params["redirect_uri"],
+            "https://hoot.example/auth/github/callback"
+        );
+        assert!(!params.contains_key("scope"));
+        let verifier = pending["verifier"].as_str().unwrap();
+        assert!(!github.as_str().contains(verifier));
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(
+            params["code_challenge"],
+            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+        );
+        assert!(consent(&app, "unknown", "client", "state", &mut pending).is_err());
+        Ok(())
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires disposable PostgreSQL"]
     async fn github_refresh_is_serialized_and_stored_encrypted(
@@ -299,17 +480,11 @@ pub(super) struct GithubStart {
     owner: Option<String>,
 }
 
-fn github_uri(app: &App) -> String {
-    format!("{}/auth/github/callback", app.config.public_url)
-}
-
 pub(super) async fn github_start(
     State(app): State<App>,
     headers: HeaderMap,
     body: Body<GithubStart>,
 ) -> Response {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sha2::{Digest, Sha256};
     let session = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
     let state = Uuid::new_v4().to_string();
@@ -326,21 +501,10 @@ pub(super) async fn github_start(
             .owner
             .filter(|o| crate::providers::github::owner(o))
             .ok_or_else(|| ApiError::bad("Enter a GitHub organization or user login."))?;
-        let (client, _) = app
-            .config
-            .github_client
-            .as_ref()
-            .ok_or_else(|| ApiError::bad("GitHub OAuth is disabled."))?;
-        let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let mut url = Url::parse("https://github.com/login/oauth/authorize").unwrap();
-        url.query_pairs_mut()
-            .append_pair("client_id", client)
-            .append_pair("redirect_uri", &github_uri(&app))
-            .append_pair("state", &state)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256");
-        (url, json!({"owner":owner,"verifier":verifier}))
+        let (client, _) = client(&app, "github").await?;
+        let mut pending = json!({"owner":owner});
+        let url = consent(&app, "github", &client, &state, &mut pending)?;
+        (url, pending)
     };
     pending["state"] = json!(state);
     pending["revision"] = json!(req.revision);
@@ -351,20 +515,6 @@ pub(super) async fn github_start(
         return Err(stale());
     }
     Ok(Json(json!({"url":url.as_str()})))
-}
-
-async fn github_exchange(app: &App, params: &[(&str, &str)]) -> anyhow::Result<Token> {
-    let (client, secret) = app
-        .config
-        .github_client
-        .as_ref()
-        .context("missing GitHub client")?;
-    let mut form = vec![
-        ("client_id", client.as_str()),
-        ("client_secret", secret.as_str()),
-    ];
-    form.extend_from_slice(params);
-    Token::parse(&app.providers.github_token(&form).await?, false)
 }
 
 pub(super) async fn github_callback(
@@ -384,7 +534,7 @@ async fn github_finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<()
     let pending:Value=sqlx::query_scalar("WITH pending AS (SELECT id,github_authorization AS data FROM dashboard_session
  WHERE id=$1 AND github_authorization->>'state'=$2 AND (github_authorization->>'expires')::bigint>extract(epoch from now()) FOR UPDATE)
  UPDATE dashboard_session s SET github_authorization=NULL FROM pending WHERE s.id=pending.id RETURNING pending.data")
-    .bind(&session.id).bind(q.state).fetch_optional(&app.db).await?.ok_or_else(stale)?;
+    .bind(&session.id).bind(&q.state).fetch_optional(&app.db).await?.ok_or_else(stale)?;
     let w = workspace(app).await?;
     if pending["revision"] != w.revision {
         return Err(stale());
@@ -409,21 +559,7 @@ async fn github_finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<()
         }
         Zeroizing::new(format!("server:{id}:{owner}:{install}"))
     } else {
-        let verifier = pending["verifier"].as_str().ok_or_else(stale)?;
-        let code = q
-            .code
-            .filter(|s| !s.is_empty() && s.len() <= 4096)
-            .ok_or_else(stale)?;
-        let token = github_exchange(
-            app,
-            &[
-                ("code", &code),
-                ("redirect_uri", &github_uri(app)),
-                ("code_verifier", verifier),
-            ],
-        )
-        .await?;
-        token.encode()?
+        redeem(app, "github", q, &pending).await?.encode()?
     };
     let id = Uuid::new_v4();
     let candidate = Candidate {
