@@ -93,6 +93,20 @@ Keep access logs, analytics and proxy traces free of query strings, cookies and 
 
 See the [synthetic Memory responses](https://github.com/pmdroid/hoot/blob/main/tests/fixtures/memory.json) for page, file, revision, empty and missing results.
 
+### Automatic learning after Slack delivery
+
+Apply migration 0024 before upgrading the workers. It adds a pending flag and partial index to queue_runs. Existing delivered runs are skipped. Every replica starts one independent consumer. A confirmed response or verified Slack echo queues the admitted channel turn. No approval, command or extra Slack post is involved.
+
+The worker considers one short engineering statement from the requester. For example, “Actually, the checkout repo moved from example/old to example/payments” updates services/checkout.md. It also recognizes team ownership, technology decisions, fixes and troubleshooting relationships expressed with short identifiers. Ambiguous or compound messages may be skipped. Threads, model replies, tool output, DMs and personal connections are excluded.
+
+Hoot uses the configured OpenRouter key for at most one tool-free google/gemini-2.5-flash-lite call per eligible run. The worker limits evidence to 384 ASCII bytes and output to 96 tokens. Routes must deny data collection, charge no fixed fee and cost at most $0.20 per million input tokens and $0.80 per million output tokens. Responses over 1,024 input tokens or $0.0003 are discarded. Set the account spending limit separately. The call expires after six seconds and the whole job after twenty.
+
+Inspect notes.claim and notes.learn events for failures and fixed outcomes. Pending jobs can resume within chat retention after a worker outage. A 30-second lease protects a claim. Once the model call is reserved, failures leave a gap to avoid double billing. The original Slack delivery stays confirmed. No automatic learning occurs for expired runs or revoked sources.
+
+Reported facts carry encrypted requester and source IDs. Only an exact approved service and repository resource mapping verifies a repository claim. Conflicting reports retain uncertainty. A newer explicit move can replace a reported location. The authorized MEMORY.md index reflects each committed file version. Files expire within 30 days of the earliest contributing statement. Purging a scope fences older pending work.
+
+To roll back, stop newer replicas and run [the learning rollback](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0024_learning.sql) with `psql -1` as the migration role. This drops pending work and keeps existing notes.
+
 ### Upgrading app credentials
 
 1. Back up PostgreSQL and separately secure the original HOOT_ENCRYPTION_KEY and HOOT_ENCRYPTION_KEY_ID. Retain the existing environment and key mounts. Keep request bodies out of proxy logs.

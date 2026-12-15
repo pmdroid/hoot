@@ -2043,3 +2043,58 @@ async fn journal_traces_success_denial_retry_and_silence_without_content(db: PgP
 mod grants;
 
 mod visuals;
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn slack_answers_precede_automatic_repository_learning(db: PgPool) -> Result<()> {
+    let pilot = Pilot::new(db).await?;
+    let app = &pilot.app;
+    for (n, text, value) in [
+        (1, "Checkout lives in example/old.", "example/old"),
+        (
+            2,
+            "Actually, checkout moved to example/payments.",
+            "example/payments",
+        ),
+    ] {
+        assert!(queue::admit(app, &question(n, "U1", text)).await?);
+        pilot
+            .providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(json!({"finish_reason":"stop",
+            "message":{"role":"assistant","content":"Thanks for the update."}}));
+        pilot.step(Stage::Read).await?;
+        assert_eq!(worker::learn_one(app).await, None);
+        pilot.step(Stage::Send).await?;
+        assert_eq!(pilot.slack.sent.lock().unwrap().len(), n as usize);
+        pilot.providers.choices.lock().unwrap().push_back(json!({"finish_reason":"stop",
+            "message":{"role":"assistant","content":json!({"kind":"repository","subject":"checkout","value":value}).to_string()}}));
+        assert_eq!(worker::learn_one(app).await, Some("published"));
+        assert_eq!(worker::learn_one(app).await, None);
+        let prompts = pilot.providers.prompts.lock().unwrap();
+        let prompt = prompts.last().unwrap();
+        assert_eq!(prompt["messages"][1]["content"], text);
+        assert_eq!(prompt["messages"].as_array().unwrap().len(), 2);
+        assert!(prompt.get("tools").is_none());
+    }
+    let scope = notes::Scope::Channel {
+        channel: "C1".into(),
+        revision: workspace(app).await?.scope_revision,
+    };
+    let audience = notes::Audience {
+        scope: &scope,
+        actor: "U2",
+        pinned: None,
+    };
+    let file = audience
+        .read(app, "services/checkout.md")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(file.current.markdown, "Reported move: example/payments");
+    assert_eq!(file.current.revision, 2);
+    assert_eq!(pilot.slack.sent.lock().unwrap().len(), 2);
+    Ok(())
+}

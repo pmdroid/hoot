@@ -391,11 +391,22 @@ pub(crate) async fn consume_proposal(
 
 /// Save the answer and enqueue exactly one delivery in the same update.
 pub async fn complete(app: &App, job: &Job, answer: &str) -> Result<()> {
+    complete_turn(app, job, answer, true).await
+}
+
+// Only a successful investigation can become learnable upon confirmation.
+// Carry that distinction across delivery retries without inspecting reply prose.
+pub(crate) async fn complete_turn(
+    app: &App,
+    job: &Job,
+    answer: &str,
+    eligible: bool,
+) -> Result<()> {
     let updated = sqlx::query(
         "WITH owned AS MATERIALIZED (
             SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
          )
-         UPDATE queue_runs r SET stage='send', answer=$3, token=NULL, lease_until=NULL,
+         UPDATE queue_runs r SET stage='send', answer=$3, learn_pending=$4, token=NULL, lease_until=NULL,
             attempts=0, ready_at=now()
          FROM owned, channel_workspace w WHERE r.id=owned.id AND r.token=$2 AND r.stage='read'
             AND owned.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
@@ -405,6 +416,7 @@ pub async fn complete(app: &App, job: &Job, answer: &str) -> Result<()> {
     .bind(job.id)
     .bind(job.token)
     .bind(answer)
+    .bind(eligible)
     .execute(&app.db)
     .await?;
     ensure!(updated.rows_affected() == 1, "read lease or scope lost");
@@ -549,7 +561,10 @@ async fn record_receipt(
     .fetch_one(&mut *tx)
     .await?;
     let result = sqlx::query(
-        "UPDATE queue_runs SET stage='sent', reply_seq=$2, reply_ts=$3, token=NULL, lease_until=NULL
+        "UPDATE queue_runs SET stage='sent', reply_seq=$2, reply_ts=$3, token=NULL, lease_until=NULL,
+            learn_pending=(learn_pending AND admitted AND channel LIKE 'C%' AND watch_parent IS NULL
+             AND proposal IS NULL AND ts NOT LIKE 'button:%' AND grants IS NOT NULL
+             AND btrim(answer)<>'' AND btrim($3)<>'' AND octet_length(text) BETWEEN 1 AND 384)
          WHERE id=$1 AND ($4::uuid IS NULL OR (token=$4 AND lease_until > clock_timestamp()))",
     )
     .bind(id)

@@ -1,0 +1,181 @@
+//! The receipt transaction queues a bit, never a copy of a conversation.
+//! The sent stage has no delivery owner, so its lease belongs to maintenance.
+mod facts;
+use super::NoteMaintenance;
+use crate::{
+    Access, App, Grant, broker,
+    notes::{Audience, Error, Scope, Source, maintenance::Draft},
+    settings,
+};
+use chrono::{DateTime, Utc};
+use facts::Fact;
+use std::time::Duration;
+use tokio::time::{sleep, timeout};
+use uuid::Uuid;
+
+#[derive(sqlx::FromRow)]
+struct Turn {
+    id: Uuid,
+    token: Uuid,
+    channel: String,
+    root: String,
+    scope_revision: i64,
+    actor: String,
+    text: String,
+    received_at: DateTime<Utc>,
+    grants: sqlx::types::Json<Vec<Grant>>,
+}
+
+async fn claim(app: &App) -> sqlx::Result<Option<Turn>> {
+    sqlx::query_as(
+        "WITH candidate AS (
+        SELECT id FROM queue_runs WHERE team_id=$1 AND generation=$2
+        AND stage='sent' AND learn_pending AND admitted AND expires_at>clock_timestamp()
+        AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+        ORDER BY received_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
+        UPDATE queue_runs r SET token=$3,
+            lease_until=least(expires_at,clock_timestamp()+interval '30 seconds')
+        FROM candidate c WHERE r.id=c.id
+        RETURNING r.id,token,channel,root,scope_revision,actor,text,received_at,grants",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(Uuid::new_v4())
+    .fetch_optional(&app.db)
+    .await
+}
+
+impl Turn {
+    fn source(&self, app: &App) -> Result<Source, Error> {
+        if !self.channel.starts_with('C')
+            || self
+                .grants
+                .iter()
+                .any(|g| !g.approved || g.connection != broker::SHARED)
+        {
+            return Err(Error::Denied);
+        }
+        Ok(Source {
+            scope: Scope::Channel {
+                channel: self.channel.clone(),
+                revision: self.scope_revision,
+            },
+            run: self.id,
+            actor: Some(self.actor.clone()),
+            grants: self
+                .grants
+                .iter()
+                .filter(|g| g.operation == Access::Read)
+                .cloned()
+                .collect(),
+            team_id: app.config.team_id.clone(),
+            app_id: app.config.app_id.clone(),
+            generation: app.config.generation,
+            verified_at: self.received_at,
+            expires_at: self.received_at + chrono::Duration::days(30),
+        })
+    }
+
+    async fn learn(
+        &self,
+        app: &App,
+        extract: impl AsyncFnOnce(&Fact) -> Result<bool, Error>,
+    ) -> Result<&'static str, Error> {
+        let Some(fact) = Fact::parse(&self.text) else {
+            return Ok("skipped");
+        };
+        let source = self.source(app)?;
+        let audience = Audience {
+            scope: &source.scope,
+            actor: &self.actor,
+            pinned: Some(&self.grants),
+        };
+        let worker = NoteMaintenance(());
+        let path = fact.path();
+        let mut ticket = worker.admit(app, &audience, &path, source.clone()).await?;
+        worker
+            .reserve_call(app, &audience, &mut ticket, self.token, &self.root)
+            .await?;
+        if !extract(&fact).await? {
+            return Ok("skipped");
+        }
+        for _ in 0..3 {
+            let old = audience.read(app, &path).await?;
+            let Some(markdown) = fact.merge(&source, old.as_ref().map(|f| &f.current)) else {
+                return Ok("unchanged");
+            };
+            let draft = Draft {
+                title: fact.title(),
+                markdown,
+                expected: old.map(|f| (f.id, f.current.revision)),
+                expires_at: source.expires_at,
+            };
+            match worker.publish(app, &audience, &ticket, draft).await {
+                Ok(_) => return Ok("published"),
+                Err(Error::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict)
+    }
+}
+
+async fn process(app: &App, turn: &Turn) -> Result<&'static str, Error> {
+    turn.learn(app, async |fact| {
+        let key = settings::run_secret(app, "openrouter", turn.scope_revision)
+            .await
+            .map_err(|_| Error::Denied)?;
+        let body = facts::request(&turn.text);
+        let reply = timeout(Duration::from_secs(6), app.providers.chat(&key, &body))
+            .await
+            .map_err(|_| Error::Storage)?
+            .map_err(|_| Error::Storage)?;
+        Ok(fact.accepts(&reply))
+    })
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn learn_one(app: &App) -> Option<&'static str> {
+    let turn = claim(app).await.unwrap()?;
+    Some(process(app, &turn).await.unwrap())
+}
+
+pub async fn run_learning(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
+    loop {
+        let result = tokio::select! {
+            _=drain.changed()=>return,
+            result=claim(&app)=>result,
+        };
+        let turn = match result {
+            Ok(Some(turn)) => turn,
+            Ok(None) => {
+                sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!(event = "notes.claim", outcome = "failed");
+                sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+        };
+        let outcome = match timeout(Duration::from_secs(20), process(&app, &turn)).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(Error::Denied)) => "denied",
+            Ok(Err(_)) => "failed",
+            Err(_) => "timeout",
+        };
+        tracing::info!(event="notes.learn",run_id=%turn.id,outcome);
+        let _ = sqlx::query(
+            "UPDATE queue_runs SET learn_pending=false,token=NULL,lease_until=NULL
+            WHERE id=$1 AND token=$2 AND stage='sent'",
+        )
+        .bind(turn.id)
+        .bind(turn.token)
+        .execute(&app.db)
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -10,6 +10,7 @@ pub(crate) struct Ticket {
     operation: Vec<u8>,
     path: String,
     source: Source,
+    lease: Option<Uuid>,
 }
 
 /// The worker supplies distilled facts only. Never pass a conversation,
@@ -115,7 +116,53 @@ impl NoteMaintenance {
             operation,
             path: path.into(),
             source,
+            lease: None,
         })
+    }
+
+    pub(crate) async fn reserve_call(
+        &self,
+        app: &App,
+        audience: &Audience<'_>,
+        ticket: &mut Ticket,
+        token: Uuid,
+        root: &str,
+    ) -> Result<()> {
+        let mut tx = app.db.begin().await?;
+        lock(&mut tx, &ticket.key).await?;
+        let w = audience.live(app, &mut tx).await?;
+        let request = policy::Request {
+            operation: Operation::ModelInput,
+            root,
+            pinned: audience.pinned,
+            run_id: Some(ticket.source.run),
+            ..policy::Request::activation(&w, audience.actor, &w.channel)
+        };
+        let decision = app.policy.decide(&w, &request);
+        if !decision.allowed || decision.revision != w.scope_revision {
+            return Err(Error::Denied);
+        }
+        // Spend the single model call durably. A crash after this point must
+        // never replay a possibly billed request, even for a different path.
+        let reserved = sqlx::query(
+            "UPDATE queue_runs SET learn_pending=false
+            WHERE id=$1 AND token=$2 AND stage='sent' AND learn_pending
+              AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()
+              AND EXISTS (SELECT 1 FROM note_operations WHERE scope=$3 AND operation=$4
+                  AND NOT consumed AND expires_at>clock_timestamp())",
+        )
+        .bind(ticket.source.run)
+        .bind(token)
+        .bind(&ticket.key)
+        .bind(&ticket.operation)
+        .execute(&mut *tx)
+        .await?;
+        if reserved.rows_affected() != 1 {
+            return Err(Error::Denied);
+        }
+        tx.commit().await?;
+        ticket.lease = Some(token);
+        Ok(())
     }
 
     pub(crate) async fn publish(
@@ -210,6 +257,20 @@ impl NoteMaintenance {
             .bind(&key).bind(id).bind(revision).bind(expires_at).bind(row.sealed).execute(&mut *tx).await?;
         if written.rows_affected() != 1 {
             return Err(Error::Conflict);
+        }
+        if let Some(token) = ticket.lease {
+            let owned = sqlx::query(
+                "UPDATE queue_runs SET token=NULL, lease_until=NULL
+                WHERE id=$1 AND token=$2 AND stage='sent' AND NOT learn_pending
+                  AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()",
+            )
+            .bind(ticket.source.run)
+            .bind(token)
+            .execute(&mut *tx)
+            .await?;
+            if owned.rows_affected() != 1 {
+                return Err(Error::Denied);
+            }
         }
         tx.commit().await?;
         Ok((id, revision))

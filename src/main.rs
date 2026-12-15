@@ -124,6 +124,10 @@ async fn serve(app: App, tls: Option<RustlsConfig>) -> Result<()> {
     );
     let (drain, _) = tokio::sync::watch::channel(());
     let mut workers = JoinSet::new();
+    // Keep the interactive provider semaphore entirely available for answers.
+    let mut learning = app.clone();
+    learning.providers = std::sync::Arc::new(hoot::providers::new(app.http.clone()));
+    workers.spawn(worker::run_learning(learning, drain.subscribe()).in_current_span());
     for _ in 0..WORKERS {
         workers.spawn(worker::run(app.clone(), drain.subscribe()).in_current_span());
     }
