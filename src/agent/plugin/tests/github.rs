@@ -60,7 +60,7 @@ fn the_manifest_replaces_the_built_in_github_definitions() {
             "{name}"
         );
         // Every example passes the host's own checks for the same name.
-        assert!(valid_arguments(name, &example), "{name}");
+        assert!(offer.valid(name, &example), "{name}");
     }
     let description = |name: &str| {
         offer
@@ -105,8 +105,7 @@ fn shared_cases_match_the_declared_schema_and_the_host() {
         assert!(NAMES.contains(&name), "{name}");
         // The declared schema and binding together, as the run validates.
         assert_eq!(offer.valid(name, &args), valid, "{name} {args}");
-        // Host policy alone: a schema never widens it.
-        assert_eq!(valid_arguments(name, &args), valid, "{name} {args}");
+        assert!(!valid_arguments(name, &args));
     }
     for name in NAMES {
         assert!(cases.iter().any(|c| c["tool"] == name), "{name}");
@@ -115,9 +114,9 @@ fn shared_cases_match_the_declared_schema_and_the_host() {
 
 /// "What changed in PR 42 and which checks failed?" as the model would
 /// resolve it: discover, read the PR, list files, check its head SHA and read
-/// one file at that SHA. Each call dispatches the reviewed host action.
+/// one file at that SHA. Each call dispatches a generic invocation.
 #[tokio::test]
-async fn a_pull_request_investigation_dispatches_the_bound_host_actions() {
+async fn a_pull_request_investigation_dispatches_generic_invocations() {
     let offer = Arc::new(bundled().offer(&connected()));
     let host = Host::new(connected());
     let tools = offer.tools(&host);
@@ -147,18 +146,36 @@ async fn a_pull_request_investigation_dispatches_the_bound_host_actions() {
         call(&tools, name, args).await.unwrap();
     }
     assert!(host.failure.get().is_none());
+    let calls = host.calls.lock().unwrap();
+    let invocations: Vec<Invocation> = calls
+        .iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    for i in &invocations {
+        assert_eq!(i.plugin, "github");
+        assert_eq!(i.connection.as_deref(), Some("shared"));
+        assert!(!i.writes);
+        assert!(
+            binding("github", &i.operation, &i.capabilities)
+                .unwrap()
+                .is_none()
+        );
+    }
     assert_eq!(
-        *host.calls.lock().unwrap(),
+        invocations
+            .iter()
+            .map(|i| i.operation.as_str())
+            .collect::<Vec<_>>(),
         [
-            r#"{"Repos":{"page":null}}"#,
-            r#"{"Pull":{"repo":"hoot","number":42}}"#,
-            r#"{"PullFiles":{"repo":"hoot","number":42}}"#,
-            r#"{"Checks":{"repo":"hoot","git_ref":"abcdef1"}}"#,
-            r#"{"ReadFile":{"repo":"hoot","path":"src/lib.rs","start_line":121,"git_ref":"abcdef1"}}"#,
-            r#"{"Code":{"repo":"hoot","query":"retry"}}"#,
-            r#"{"Pulls":{"repo":"hoot","state":null}}"#,
-            r#"{"GhIssues":{"repo":"hoot","state":"all"}}"#,
-            r#"{"GhIssue":{"repo":"hoot","number":17}}"#,
+            "repositories",
+            "pull",
+            "files",
+            "checks",
+            "contents",
+            "search",
+            "pulls",
+            "issues",
+            "issue"
         ]
     );
 }
@@ -309,4 +326,33 @@ async fn a_github_batch_is_validated_before_any_dispatch() {
         result.err(),
         Some(Failure::Stopped(crate::agent::Gap::Arguments))
     );
+}
+
+#[test]
+fn unsupported_grants_and_absent_bundle_never_offer_source_access() {
+    let mut w = connected();
+    let grant = w
+        .grants
+        .0
+        .iter_mut()
+        .find(|g| g.plugin == "github")
+        .unwrap();
+    grant.resource = json!({"owner":"acme","path":"src"});
+    assert!(github(&bundled().offer(&w)).is_empty());
+    let mut w = connected();
+    w.grants
+        .0
+        .iter_mut()
+        .find(|g| g.plugin == "github")
+        .unwrap()
+        .connection = "personal".into();
+    assert!(github(&bundled().offer(&w)).is_empty());
+    let mut manifest: Value = serde_json::from_str(BUNDLED).unwrap();
+    manifest["providers"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["id"] != "github");
+    let offer = catalog(&manifest).offer(&connected());
+    assert!(github(&offer).is_empty());
+    assert!(!offer.guidance().contains("GitHub"));
 }

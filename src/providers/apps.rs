@@ -6,7 +6,7 @@ use serde_json::Value;
 pub enum Target {
     Linear(String),
     Datadog(String),
-    Github(String),
+    Shared(crate::settings::Provider, String),
 }
 
 pub struct Summary {
@@ -18,20 +18,22 @@ impl Target {
     pub fn provider(&self) -> &'static str {
         match self {
             Self::Linear(_) => "linear",
-            Self::Github(_) => "github",
+            Self::Shared(plugin, _) => plugin.name(),
             Self::Datadog(_) => "datadog",
         }
     }
     pub fn id(&self) -> &str {
         match self {
             Self::Linear(id) | Self::Datadog(id) => id,
-            Self::Github(id) => id,
+            Self::Shared(_, id) => id,
         }
     }
     pub fn valid(&self) -> bool {
         match self {
             Self::Linear(id) => id == linear::WORKSPACE,
-            Self::Github(id) => super::github::owner(id),
+            Self::Shared(plugin, id) => {
+                crate::broker::connection::valid_resource(plugin.name(), id)
+            }
             Self::Datadog(id) => datadog::valid(id),
         }
     }
@@ -50,20 +52,10 @@ pub(super) async fn logged(
     let safe = match provider {
         // Investigation reads use the REST plugin host. Only key validation remains.
         "datadog" => operation == "validate",
-        "github" => !matches!(operation, "oauth" | "installation_token"),
         _ => false,
     };
     let result = if safe {
-        super::retry::read(
-            provider,
-            req,
-            if provider == "github" {
-                2 * 1024 * 1024
-            } else {
-                256 * 1024
-            },
-        )
-        .await
+        super::retry::read(provider, req, 256 * 1024).await
     } else {
         send(req).await
     }

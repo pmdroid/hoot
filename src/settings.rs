@@ -111,9 +111,9 @@ async fn settings(State(app): State<App>, headers: HeaderMap) -> Response {
     response(&app, &workspace(&app).await?).await
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Provider {
+pub enum Provider {
     OpenRouter,
     Sentry,
     Linear,
@@ -122,7 +122,7 @@ enum Provider {
 }
 
 impl Provider {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::OpenRouter => "openrouter",
             Self::Sentry => "sentry",
@@ -314,7 +314,7 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
             if provider == "github" && raw.starts_with("server:") {
                 drop(Zeroizing::new(github_key(app, &raw).await?));
             } else if provider == "github" && raw.starts_with("app:") {
-                crate::providers::github::installation::validate(&raw)?;
+                crate::broker::connection::validate(&raw)?;
             } else if provider == "github" || provider == "linear" && w.linear_oauth {
                 oauth::decode(&raw)?;
             }
@@ -382,7 +382,7 @@ impl Selection {
             Self::Model { .. } => Provider::OpenRouter,
             Self::Source(_) => Provider::Sentry,
             Self::App(Target::Linear(_)) => Provider::Linear,
-            Self::App(Target::Github(_)) => Provider::Github,
+            Self::App(Target::Shared(plugin, _)) => *plugin,
             Self::App(Target::Datadog(_)) => Provider::Datadog,
         }
     }
@@ -393,17 +393,13 @@ impl Selection {
                 if !target.valid() {
                     return Err(ApiError::bad("Check the connection scope or Datadog site."));
                 }
-                if matches!(target, Target::Github(_)) {
+                if matches!(target, Target::Shared(..)) {
                     return app
                         .providers
                         .read_external(key, target, None)
                         .await
                         .map(|_| ())
-                        .map_err(|_| {
-                            ApiError::bad(
-                                "Check GitHub App installation, repository access and owner.",
-                            )
-                        });
+                        .map_err(|_| ApiError::bad("Check the installation and resource access."));
                 }
                 if let Target::Datadog(site) = target {
                     return app.providers.verify_datadog(key, site).await.map_err(|_| {
@@ -755,7 +751,7 @@ async fn persist_checked(
                 || s.org != w.org
                 || s.project != w.project
         }
-        Selection::App(Target::Github(owner)) => owner != &w.github_owner,
+        Selection::App(Target::Shared(_, owner)) => owner != &w.github_owner,
         Selection::App(Target::Datadog(site)) => site != &w.datadog_site,
         Selection::App(Target::Linear(scope)) => {
             scope != &w.linear_scope || (linear_writes && !w.linear_writes)
@@ -1009,7 +1005,10 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         }));
     }
     if !w.github_owner.is_empty() {
-        connections.push(Selection::App(Target::Github(w.github_owner)));
+        connections.push(Selection::App(Target::Shared(
+            Provider::Github,
+            w.github_owner,
+        )));
     }
     if !w.linear_scope.is_empty() {
         connections.push(Selection::App(Target::Linear(w.linear_scope)));
@@ -1250,7 +1249,7 @@ pub(crate) async fn test_saved(app: &App, w: &Workspace, provider: &str) -> bool
             project_id: w.project_id.clone(),
             environment: w.environment.clone(),
         }),
-        "github" => Selection::App(Target::Github(w.github_owner.clone())),
+        "github" => Selection::App(Target::Shared(Provider::Github, w.github_owner.clone())),
         "linear" => Selection::App(Target::Linear(w.linear_scope.clone())),
         "datadog" => Selection::App(Target::Datadog(w.datadog_site.clone())),
         _ => return false,

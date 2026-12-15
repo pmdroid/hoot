@@ -349,7 +349,7 @@ impl Offer {
             for access in [Access::Read, Access::Write] {
                 if s.tools.iter().any(|r| r.access == access) {
                     let grant = w.grant(&guide.plugin, access).ok_or_else(denied)?;
-                    crate::worker::current_connection(app, grant)
+                    crate::worker::current_connection(app, job, grant)
                         .await
                         .map_err(|_| denied())?;
                     let request = policy::Request::plugin(job, &guide.plugin, access);

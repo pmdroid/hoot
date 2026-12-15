@@ -47,7 +47,7 @@ pub(super) async fn headers(
         Credential::HostAuthorization { .. } => anyhow::bail!("requires host connection"),
         Credential::ApiKey { .. } => {
             let fields = broker
-                .store
+                .store()?
                 .fields(plugin, connection)
                 .await?
                 .context("credential is not configured")?;
@@ -64,7 +64,7 @@ pub(super) async fn headers(
             ..
         } => {
             let fields = broker
-                .store
+                .store()?
                 .fields(plugin, connection)
                 .await?
                 .context("credential is not configured")?;

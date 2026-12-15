@@ -105,18 +105,32 @@ impl Version {
 
 pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
     let team = &app.config.team_id;
+    // Both hashes cover the plugin identity, planner, tools, setup and skills.
+    // Never auto-upgrade an archive or an unreviewed pair of builds.
+    let upgrades: BTreeMap<String, String> =
+        serde_json::from_str(include_str!("registry/upgrades.json"))?;
     for (id, payload) in DEFAULTS.iter() {
-        if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2)",
+        let installed: Option<(String, i64, String, bool)> = sqlx::query_as(
+            "SELECT i.digest,i.revision,i.state,v.source='embedded' AND v.reviewed AND v.publisher='embedded'
+             FROM plugin_installations i JOIN plugin_versions v USING(team_id,plugin_id,digest)
+             WHERE i.team_id=$1 AND i.plugin_id=$2 FOR UPDATE OF i",
         )
         .bind(team)
         .bind(id)
-        .fetch_one(&mut **tx)
-        .await?
-        {
-            continue;
-        }
+        .fetch_optional(&mut **tx)
+        .await?;
         let digest = hash(payload);
+        let (revision, state, action) = match installed {
+            None => (1, "enabled".to_owned(), "seed"),
+            Some((previous, revision, state, true)) if upgrades.get(&previous) == Some(&digest) => {
+                (
+                    revision.checked_add(1).context("revision overflow")?,
+                    state,
+                    "upgrade",
+                )
+            }
+            Some(_) => continue,
+        };
         let v = Version {
             plugin_id: id.clone(),
             release: digest.clone(),
@@ -133,15 +147,19 @@ pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
             team,
             &v,
             Change {
-                revision: 1,
-                epoch: 1,
-                state: "enabled",
-                action: "seed",
+                revision,
+                epoch: revision,
+                state: &state,
+                action,
                 actor: "system",
                 reviewed: true,
             },
         )
         .await?;
+        // Only initial seeding can adopt unpinned jobs. Preserve earlier pins.
+        if revision != 1 {
+            continue;
+        }
         sqlx::query("INSERT INTO plugin_pins SELECT id,team_id,$2,$3,1,1 FROM queue_runs WHERE team_id=$1 AND grants @> jsonb_build_array(jsonb_build_object('plugin',$2::text)) ON CONFLICT DO NOTHING")
         .bind(team).bind(id).bind(&v.digest).execute(&mut **tx).await?;
     }

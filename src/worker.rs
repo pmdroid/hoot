@@ -152,7 +152,7 @@ async fn plugin_scope(
         return Err(Failure::Revoked);
     }
     let grant = w.grant(&call.plugin, access).ok_or(Failure::Revoked)?;
-    http::current(app, grant)
+    http::current(app, job, grant)
         .await
         .map_err(|_| Failure::Revoked)?;
     Ok(w)
@@ -182,7 +182,7 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
     let live = queue::live_workspace(app, job).await?;
     if let Some(grants) = &job.grants {
         for grant in grants.iter() {
-            http::current(app, grant).await?;
+            http::current(app, job, grant).await?;
         }
     }
     let reading_thread = follow_up(job)
@@ -411,7 +411,10 @@ pub(crate) async fn investigate(
     limits: crate::limits::Limits,
 ) -> Result<Read> {
     let context = initial(app, job).await?;
-    investigate_with_context(app, job, deadline, &context, limits).await
+    Box::pin(investigate_with_context(
+        app, job, deadline, &context, limits,
+    ))
+    .await
 }
 
 async fn investigate_with_context(
@@ -828,7 +831,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
     let started = std::time::Instant::now();
     match job.stage {
         Stage::Read => {
-            let Ok(read) = queue::guard(app, job, read_turn(app, job)).await else {
+            let Ok(read) = queue::guard(app, job, Box::pin(read_turn(app, job))).await else {
                 // A failed heartbeat already logged the reason. Leave the row
                 // for its current owner or for recovery after expiry.
                 return Ok(());

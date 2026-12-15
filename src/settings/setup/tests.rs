@@ -1138,7 +1138,7 @@ mod pg {
             "/api/0/projects/northstar/checkout/environments/" => json!([{"name":"production"}]),
             "/app/installations/7/access_tokens" => json!({"token":"installation-token"}),
             "/installation/repositories" => {
-                json!({"repositories":[{"owner":{"login":"acme"},"full_name":"acme/api","description":"API"}]})
+                json!({"repositories":[{"owner":{"login":"acme"},"name":"api","full_name":"acme/api","description":"API"}]})
             }
             _ => return StatusCode::NOT_FOUND.into_response(),
         };

@@ -331,16 +331,31 @@ export interface AccessDeclaration<
   origins: string[];
   credential: Credential;
   operations: Ops;
+  /** Reviewed sequence for an existing shared connection. The host supplies
+   * the resource and authorization mode, never the secret. */
+  connection?: {
+    resource: string;
+    oauth: string;
+    discovery: string;
+    prerequisites: string[];
+    headers: Record<string, string>;
+    exchange_body: Record<string, unknown>;
+    omit: string[];
+    paths: Record<string, string>;
+    citations: Record<string, string>;
+    labels: Record<string, string>;
+    patterns: Record<string, string>;
+  };
 }
 
-const ACCESS_KEYS = ["plugin", "origins", "credential", "operations"];
+const ACCESS_KEYS = ["plugin", "origins", "credential", "operations", "connection"];
 
 /** Declare a plugin's network access. Every operation must use a listed origin. */
 export function defineAccess<const Ops extends Record<string, Operation>>(
   declaration: AccessDeclaration<Ops>,
 ) {
   const { plugin, origins, operations } = declaration;
-  // Access is pinned to these four keys. Skills, tools and setup live in
+  // Access is pinned to these keys. Skills, tools and setup live in
   // other declarations and can never add origins, credentials or writes here.
   const extra = Object.keys(declaration).filter((k) => !ACCESS_KEYS.includes(k));
   if (extra.length) fail(`unknown access keys ${extra.join(", ")}`);
@@ -352,6 +367,23 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
   if (!names.length || names.some((n) => !OPERATION.test(n))) fail("operation names");
   for (const op of Object.values(operations))
     if (!origins.includes(op.origin)) fail(`operation origin ${op.origin} is not listed`);
+  const c = declaration.connection;
+  if (
+    c &&
+    (!NAME.test(c.resource) ||
+      !NAME.test(c.oauth) ||
+      declaration.credential.kind !== "private_key" ||
+      !declaration.credential.exchange ||
+      ![
+        c.discovery,
+        ...c.prerequisites,
+        ...Object.keys(c.paths),
+        ...Object.keys(c.citations),
+      ].every((id) => names.includes(id)) ||
+      Object.values(operations).some((op) => op.method !== "GET") ||
+      Object.keys(c.headers).some((key) => !/^x-[a-z0-9-]+$/i.test(key)))
+  )
+    fail("shared connection");
   const exchange =
     declaration.credential.kind === "private_key" ? declaration.credential.exchange : null;
   if (exchange && !origins.includes(exchange.origin)) fail("exchange origin is not listed");

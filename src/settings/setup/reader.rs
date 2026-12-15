@@ -17,11 +17,46 @@ pub(super) fn field<'a>(fields: &'a Fields, name: &str) -> Result<&'a str> {
     Ok(s)
 }
 
+async fn setup_broker(app: &crate::App, plugin: &str) -> Result<broker::Broker> {
+    ensure!(
+        !crate::registry::disabled(app, plugin).await?,
+        "inactive plugin"
+    );
+    let broker = broker::Broker::new(
+        app.tools.registry.clone(),
+        std::sync::Arc::new(settings::grants::PgStore(app.clone())),
+        app.http.clone(),
+    );
+    #[cfg(test)]
+    let broker = match &app.setup.endpoint {
+        Some(base) => broker.with_rewrite(base),
+        None => broker,
+    };
+    Ok(broker)
+}
+
 #[async_trait]
 impl Reads for Pg {
     fn serves(&self, plugin: &str) -> bool {
-        matches!(plugin, "linear" | "github" | "sentry" | "datadog")
-            && broker::Registry::bundled().get(plugin).is_ok()
+        broker::Registry::bundled().get(plugin).is_ok_and(|d| {
+            d.connection.is_some() || matches!(plugin, "linear" | "sentry" | "datadog")
+        })
+    }
+
+    async fn connected_test(&self, plugin: &str, account: &str) -> Result<Option<Value>> {
+        if broker::Registry::bundled()
+            .get(plugin)?
+            .connection
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let app = &self.0;
+        let broker = setup_broker(app, plugin).await?;
+        let key = Zeroizing::new(settings::secret(app, plugin).await?);
+        Ok(Some(
+            broker.test_connection(plugin, &key, account).await?.data,
+        ))
     }
 
     async fn read(
@@ -32,26 +67,12 @@ impl Reads for Pg {
         credentials: Option<&Fields>,
     ) -> Result<Value> {
         let app = &self.0;
-        ensure!(
-            !crate::registry::disabled(app, plugin).await?,
-            "inactive plugin"
-        );
-        let broker = broker::Broker::new(
-            app.tools.registry.clone(),
-            std::sync::Arc::new(settings::grants::PgStore(app.clone())),
-            app.http.clone(),
-        );
-        #[cfg(test)]
-        let broker = match &app.setup.endpoint {
-            Some(base) => broker.with_rewrite(base),
-            None => broker,
-        };
+        let broker = setup_broker(app, plugin).await?;
         let mut fields = Fields::new();
         let mut params = json!({});
         let mut query = json!({});
         let body = Value::Null;
         let mut op = operation.to_owned();
-        let mut owner = None;
         let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(50);
         ensure!((1..=100).contains(&limit), "invalid limit");
         match (plugin, operation) {
@@ -71,30 +92,6 @@ impl Reads for Pg {
                         json!({"limit":limit,"after":options.get("after")}),
                     )
                     .await;
-            }
-            ("github", "setup_repositories") => {
-                let w = settings::workspace(app).await?;
-                let key = Zeroizing::new(settings::secret(app, plugin).await?);
-                let client = providers::new(app.http.clone());
-                #[cfg(test)]
-                let client = {
-                    let mut c = client;
-                    c.github_endpoint = app.setup.endpoint.clone();
-                    c
-                };
-                let (header, installation) =
-                    providers::github::installation::authorize(&client, &key, &w.github_owner)
-                        .await?;
-                if let Some(id) = installation {
-                    op = "setup_user_repositories".into();
-                    params = json!({"installation":id});
-                }
-                owner = Some(w.github_owner);
-                fields.insert(
-                    "api_key".into(),
-                    bytes(header.strip_prefix("Bearer ").context("missing token")?),
-                );
-                query = json!({"per_page":limit,"page":options.get("page").and_then(Value::as_u64).unwrap_or(1)});
             }
             ("datadog", "setup_validate") => {
                 let keys = credentials.context("missing keys")?;
@@ -135,20 +132,6 @@ impl Reads for Pg {
             .bundled_setup_read(plugin, &op, call, &fields)
             .await?;
         match plugin {
-            "github" => {
-                let login = owner.context("missing owner")?;
-                ensure!(
-                    data["repositories"]
-                        .as_array()
-                        .context("missing repositories")?
-                        .iter()
-                        .all(|r| r["owner"]["login"]
-                            .as_str()
-                            .is_some_and(|o| o.eq_ignore_ascii_case(&login))),
-                    "unexpected repository"
-                );
-                Ok(data)
-            }
             "sentry" => {
                 let cursor = providers::sentry::next_cursor(&links)?;
                 ensure!(

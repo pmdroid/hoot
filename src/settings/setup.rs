@@ -273,6 +273,14 @@ impl Reads for HttpReads {
     fn serves(&self, plugin: &str) -> bool {
         self.plugins.contains_key(plugin) || store::Pg(self.app.clone()).serves(plugin)
     }
+    async fn connected_test(&self, plugin: &str, account: &str) -> anyhow::Result<Option<Value>> {
+        if self.uses_http(plugin) {
+            return Ok(None);
+        }
+        store::Pg(self.app.clone())
+            .connected_test(plugin, account)
+            .await
+    }
     async fn read(
         &self,
         plugin: &str,

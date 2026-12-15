@@ -517,6 +517,13 @@ impl Catalog {
         let grant = tool.grant(live)?;
         let declaration = self.registry.get(&tool.provider).ok()?;
         let operation = declaration.operations.get(&tool.operation)?;
+        if let Some(c) = &declaration.connection {
+            return (grant.connection == broker::SHARED
+                && !tool.writes
+                && tool.operation != c.discovery
+                && c.supports(&grant.resource))
+            .then_some(grant);
+        }
         operation.supports(&grant.resource).then_some(grant)
     }
 
@@ -1123,6 +1130,10 @@ impl Dispatch {
                 // Generic calls really run the fixture bundle in QuickJS.
                 if let (Call::Plugin(i), Some(catalog)) = (call, &offer.catalog) {
                     let live = live.ok_or(Failure::Revoked)?;
+                    if catalog.registry.get(&i.plugin).is_ok() {
+                        catalog.verify_http(&i, live, None)?;
+                        return Ok(ToolOutput::text("{}"));
+                    }
                     let summary = catalog.execute(&i, live, None).await?;
                     return Ok(ToolOutput::text(summary.data.to_string()));
                 }

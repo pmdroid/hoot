@@ -322,6 +322,15 @@ const OUTPUT_KEYS: Record<string, readonly string[]> = {
 /** Check one output schema node against the subset the Rust host enforces. */
 function outputNode(name: string, node: any, depth: number) {
   if (!plain(node) || depth > 6) fail(`${name} output schema is too deep or invalid`);
+  // Zod emits nullable scalars as anyOf. Canonicalize just this pair
+  // to the host's supported nullable type, retaining every constraint.
+  if (Object.keys(node).length === 1 && Array.isArray(node.anyOf) && node.anyOf.length === 2) {
+    const [value, nil] = node.anyOf;
+    if (typeof value?.type === "string" && nil?.type === "null" && Object.keys(nil).length === 1) {
+      delete node.anyOf;
+      Object.assign(node, value, { type: [value.type, "null"] });
+    }
+  }
   const types = Array.isArray(node.type) ? node.type : [node.type];
   const kinds = types.filter((t: unknown) => t !== "null");
   if (kinds.length !== 1 || types.length > 2 || !(kinds[0] in OUTPUT_KEYS))

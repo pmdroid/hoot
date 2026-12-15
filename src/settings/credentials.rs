@@ -194,7 +194,7 @@ fn validate(form: &Form, raw: BTreeMap<String, String>) -> anyhow::Result<Fields
     if form.auth.kind == "githubApp" {
         let cfg = app_config(&fields)?;
         ensure!(
-            crate::providers::github::owner(&cfg.owner)
+            crate::broker::connection::valid_resource("github", &cfg.owner)
                 && cfg
                     .slug
                     .bytes()
@@ -210,7 +210,7 @@ fn validate(form: &Form, raw: BTreeMap<String, String>) -> anyhow::Result<Fields
                 && pem.matches("-----BEGIN").count() == 1,
             "invalid PEM"
         );
-        crate::providers::github::installation::validate_config(&cfg.id, pem)?;
+        crate::broker::connection::validate_config(&cfg.id, pem)?;
     } else {
         oauth(&form.provider)?;
     }
@@ -263,8 +263,9 @@ async fn verify_rotation(app: &App, revision: i64, fields: &Fields) -> Result<()
     let installation = binding.strip_prefix(&prefix).ok_or_else(|| {
         ApiError::bad("Disconnect GitHub before changing the app or installation owner.")
     })?;
-    let prepared = crate::providers::github::installation::prepare(
+    let prepared = crate::broker::connection::prepare(
         &*app.providers,
+        "github",
         &cfg.owner,
         &cfg.id,
         &cfg.pem,

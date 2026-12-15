@@ -31,6 +31,37 @@ fn release(action: &str, expected: i64, new: bool) -> Value {
     r
 }
 
+pub(super) async fn upgrade_embedded(app: &App) -> Result<()> {
+    let db = &app.db;
+    let before = "SELECT jsonb_build_array(
+        (SELECT jsonb_agg(to_jsonb(c) ORDER BY provider) FROM connection_credentials c),
+        (SELECT jsonb_agg(to_jsonb(g)-'updated_at' ORDER BY channel,plugin_id,operation) FROM channel_grants g))";
+    let saved: Value = sqlx::query_scalar(before).fetch_one(db).await?;
+    sqlx::raw_sql(include_str!(
+        "../../migrations/rollback/0026_plugin_registry.sql"
+    ))
+    .execute(db)
+    .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0026_plugin_registry.sql"))
+        .execute(db)
+        .await?;
+    let old = include_bytes!("../../tests/fixtures/github-8ed7874.json");
+    sqlx::query("INSERT INTO plugin_versions VALUES($1,'github',$2,$3,'embedded',$2,'embedded',true,'null')")
+        .bind(&app.config.team_id).bind(digest(old)).bind(old.as_slice()).execute(db).await?;
+    sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM plugin_versions")
+        .execute(db).await?;
+    initialize(app).await?;
+    initialize(app).await?;
+    let upgraded: bool = sqlx::query_scalar("SELECT state='enabled' AND revision=2 AND epoch=2 AND digest<>$1 FROM plugin_installations WHERE plugin_id='github'")
+        .bind(digest(old)).fetch_one(db).await?;
+    assert!(upgraded);
+    assert_eq!(
+        saved,
+        sqlx::query_scalar::<_, Value>(before).fetch_one(db).await?
+    );
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn registry_upgrade_and_tombstones(db: PgPool) -> Result<()> {

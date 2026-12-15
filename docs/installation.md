@@ -57,7 +57,11 @@ older workers before the first upgrade so they cannot bypass registry checks.
 Start one replica first to seed the bundled defaults and pin existing queued
 work. Other replicas can then start against the same database. All replicas
 must have identical embedded planners while those plugins use legacy host
-outputs. Hoot rejects a mismatched embedded release at startup.
+outputs. Stop older workers before upgrading an embedded release. Hoot accepts
+only reviewed digest pairs in `src/registry/upgrades.json`. The GitHub upgrade
+preserves installation state, saved credentials and channel approvals. Jobs
+pinned to the previous release lose access and need a new request. Hoot rejects
+other mismatched enabled releases at startup.
 
 Use **hoot plugins** on a trusted administration host with the service
 configuration. It reads one JSON change from standard input and prints the

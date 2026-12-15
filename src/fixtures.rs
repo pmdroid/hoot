@@ -296,16 +296,7 @@ impl Providers for FakeProviders {
         if matches!(a, Action::Logs(_)) && self.fail_logs.load(Ordering::Relaxed) {
             anyhow::bail!("synthetic read failure");
         }
-        if let Action::Pull(pr) = a {
-            return Ok(crate::providers::apps::Summary {
-                data: json!({"number":pr.number,"state":"merged"}),
-                link: format!("https://github.com/acme/{}/pull/{}", pr.repo, pr.number),
-            });
-        }
         let data = match a {
-            Action::Repos(_) => {
-                Some(json!({"repositories":[{"repo":"unrelated"},{"repo":"hoot"}]}))
-            }
             Action::Projects(_) => {
                 Some(json!({"projects":[{"name":"Checkout","status":"Active"}],"next_cursor":null}))
             }
@@ -407,28 +398,33 @@ impl Providers for FakeProviders {
             }],
         })
     }
-    async fn github_installation(&self, jwt: &str, login: &str) -> Result<u64> {
+    async fn discover_binding(&self, _plugin: &str, jwt: &str, login: &str) -> Result<u64> {
         ensure!(
             jwt.starts_with("Bearer ey") && login == "acme",
             "invalid installation"
         );
         Ok(7)
     }
-    async fn github_token(&self, form: &[(&str, &str)]) -> Result<Value> {
-        if form.contains(&("grant_type", "refresh_token")) {
-            ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
-            self.grants.lock().unwrap().push("github-refresh".into());
-            return Ok(json!({"access_token":"rotated","refresh_token":"next","expires_in":28800}));
+    async fn oauth_token(&self, plugin: &str, form: &[(&str, &str)]) -> Result<Value> {
+        if plugin == "github" {
+            if form.contains(&("grant_type", "refresh_token")) {
+                ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
+                self.grants.lock().unwrap().push("github-refresh".into());
+                return Ok(
+                    json!({"access_token":"rotated","refresh_token":"next","expires_in":28800}),
+                );
+            }
+            ensure!(
+                form.iter()
+                    .any(|(k, v)| *k == "code_verifier" && v.len() >= 43),
+                "pkce"
+            );
+            self.grants.lock().unwrap().push("github".into());
+            return Ok(
+                json!({"access_token":"original","refresh_token":"gh-refresh","expires_in":28800}),
+            );
         }
-        ensure!(
-            form.iter()
-                .any(|(k, v)| *k == "code_verifier" && v.len() >= 43),
-            "pkce"
-        );
-        self.grants.lock().unwrap().push("github".into());
-        Ok(json!({"access_token":"original","refresh_token":"gh-refresh","expires_in":28800}))
-    }
-    async fn linear_token(&self, form: &[(&str, &str)]) -> Result<Value> {
+        ensure!(plugin == "linear", "unknown OAuth plugin");
         let values: std::collections::HashMap<_, _> = form.iter().copied().collect();
         ensure!(
             values["client_id"] == "test-client" && values["client_secret"] == "test-secret",

@@ -271,11 +271,7 @@ async fn exchange(
             form.extend([("grant_type", "refresh_token"), ("refresh_token", refresh)])
         }
     }
-    let data = match provider {
-        "linear" => app.providers.linear_token(&form).await?,
-        "github" => app.providers.github_token(&form).await?,
-        _ => anyhow::bail!("unknown OAuth transport"),
-    };
+    let data = app.providers.oauth_token(provider, &form).await?;
     Token::parse(&data, writes)
 }
 
@@ -651,7 +647,7 @@ pub(super) async fn begin_github(
     } else {
         let owner = req
             .owner
-            .filter(|o| crate::providers::github::owner(o))
+            .filter(|o| crate::broker::connection::valid_resource("github", o))
             .ok_or_else(|| ApiError::bad("Enter a GitHub organization or user login."))?;
         let (client, _) = client(&app, "github").await?;
         let mut pending = json!({"owner":owner});
@@ -707,7 +703,7 @@ async fn github_finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<()
             return Err(stale());
         }
         let key =
-            crate::providers::github::installation::prepare(&*app.providers, owner, id, &cfg.pem)
+            crate::broker::connection::prepare(&*app.providers, "github", owner, id, &cfg.pem)
                 .await?;
         if !key.starts_with(&format!("app:{id}:{install}:")) {
             return Err(stale());
@@ -720,7 +716,7 @@ async fn github_finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<()
     let candidate = Candidate {
         session_id: session.id,
         generation: w.generation,
-        selection: Selection::App(Target::Github(owner.into())),
+        selection: Selection::App(Target::Shared(Provider::Github, owner.into())),
         key: Bundle::seal(&app.config, "github", w.revision, &id.to_string(), &binding)?,
         expires: Instant::now() + TEST_TTL,
         supplied: true,

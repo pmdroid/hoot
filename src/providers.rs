@@ -8,7 +8,9 @@
 //! a dedicated key spend limit as the hard cap across calls and retries.
 pub mod apps;
 pub(crate) mod datadog;
-pub(crate) mod github;
+#[cfg(test)]
+#[path = "providers/github/tests.rs"]
+mod github;
 pub(crate) mod linear;
 pub(crate) mod openrouter;
 pub(crate) mod rest;
@@ -35,7 +37,7 @@ pub struct Client {
     #[cfg(test)]
     linear_endpoint: Option<String>,
     #[cfg(test)]
-    pub(crate) github_endpoint: Option<String>,
+    plugin_endpoint: Option<String>,
     #[cfg(test)]
     datadog_endpoint: Option<String>,
     #[cfg(test)]
@@ -51,7 +53,7 @@ pub fn new(http: reqwest::Client) -> Client {
         #[cfg(test)]
         linear_endpoint: None,
         #[cfg(test)]
-        github_endpoint: None,
+        plugin_endpoint: None,
         #[cfg(test)]
         datadog_endpoint: None,
         #[cfg(test)]
@@ -73,7 +75,6 @@ impl Providers for Client {
         ensure!(action.valid(), "invalid request");
         let _slot = self.slots.try_acquire()?;
         match action.provider() {
-            "github" => github::query(self, key, &w.github_owner, action).await,
             "linear" => linear::query(self, key, &w.linear_scope, action, commit).await,
             "datadog" => datadog::query(self, key, &w.datadog_site, action).await,
             _ => sentry::query(self, key, w, action).await,
@@ -107,40 +108,14 @@ impl Providers for Client {
         self.read_issues(key, source, minutes).await
     }
 
-    async fn github_installation(&self, jwt: &str, login: &str) -> Result<u64> {
+    async fn discover_binding(&self, plugin: &str, jwt: &str, resource: &str) -> Result<u64> {
         let _slot = self.slots.try_acquire()?;
-        github::installation::find(self, jwt, login).await
+        self.broker().discover(plugin, jwt, resource).await
     }
-    async fn github_token(&self, form: &[(&str, &str)]) -> Result<Value> {
+    async fn oauth_token(&self, plugin: &str, form: &[(&str, &str)]) -> Result<Value> {
         let _slot = self.slots.try_acquire()?;
-        apps::logged(
-            "github",
-            "oauth",
-            self.http
-                .post(&crate::settings::credentials::oauth("github")?.token_url)
-                .header("Accept", "application/json")
-                .form(form),
-            |data| {
-                ensure!(data["access_token"].is_string(), "GitHub grant failed");
-                Ok(data)
-            },
-        )
-        .await
-    }
-    async fn linear_token(&self, form: &[(&str, &str)]) -> Result<Value> {
-        let _slot = self.slots.try_acquire()?;
-        apps::logged(
-            "linear",
-            "oauth",
-            self.http
-                .post(&crate::settings::credentials::oauth("linear")?.token_url)
-                .form(form),
-            |data| {
-                anyhow::ensure!(data["access_token"].is_string(), "invalid token response");
-                Ok(data)
-            },
-        )
-        .await
+        let url = &crate::settings::credentials::oauth(plugin)?.token_url;
+        self.broker().token(url, form, None).await
     }
     async fn verify_datadog(&self, key: &str, site: &str) -> Result<()> {
         let _slot = self.slots.try_acquire()?;
@@ -154,7 +129,11 @@ impl Providers for Client {
     ) -> Result<apps::Summary> {
         let _slot = self.slots.try_acquire()?;
         match target {
-            apps::Target::Github(owner) => github::verify(self, key, owner).await,
+            apps::Target::Shared(plugin, resource) => {
+                self.broker()
+                    .test_connection(plugin.name(), key, resource)
+                    .await
+            }
             apps::Target::Linear(project) => linear::read(self, key, project, id).await,
             apps::Target::Datadog(value) => datadog::read(self, key, value).await,
         }
@@ -165,6 +144,14 @@ impl Providers for Client {
 }
 
 impl Client {
+    fn broker(&self) -> crate::broker::Broker {
+        let broker = crate::broker::Broker::stateless(self.http.clone());
+        #[cfg(test)]
+        if let Some(base) = &self.plugin_endpoint {
+            return broker.with_rewrite(base);
+        }
+        broker
+    }
     // Rig owns generation retries so each attempt rechecks access and budget.
     // Never surface reqwest errors, which may include URLs, headers or vendor text.
     async fn request(

@@ -314,7 +314,7 @@ It returns `{ call: { operation, params, query, body } }`, then `{ done: { data,
 
 The broker admits a declaration only if [approved.json](https://github.com/pmdroid/hoot/blob/main/src/broker/approved.json) covers it. That file is host code, kept outside `plugins/` and reviewed separately. Every origin, every operation with its read or write class, the credential kind, approved header names, OAuth endpoints and the token exchange URL must be listed. If any part is not covered, the plugin gets no network access, so editing `access.ts` cannot widen it. Bundled declarations are checked in `cargo test`. Installed plugins will store the same approval shape per version (PAS-3898).
 
-An access declaration has exactly four keys: `plugin`, `origins`, `credential` and `operations`. The SDK and the host both refuse any other key. Tools, setup and plugin skills are separate declarations, so selecting or loading a skill cannot add endpoints, credential access or write authority. A skill's tool list can only narrow what the approved declaration already allows.
+An access declaration requires `plugin`, `origins`, `credential` and `operations`. Only the optional `connection` field may extend it. Tools, setup and plugin skills are separate declarations, so selecting or loading a skill cannot add endpoints, credential access or write authority. A skill's tool list can only narrow what the approved declaration already allows.
 
 On every request the host rebuilds the URL from the declaration and checks the final origin. It adds the credential itself, enforces the deadline and response ceiling, and refuses 3xx responses instead of following them. Reads are retried with the shared backoff. A write runs only with a host-issued confirmation bound to the request digest (plugin, operation, method, URL and body). That confirmation creates a durable single-use receipt in `plugin_write_receipts` before sending. A timeout, interrupted response or 5xx is recorded as `uncertain` and is never retried automatically. An OAuth grant without write consent cannot write.
 
@@ -322,8 +322,15 @@ Every request runs as a host-resolved principal. The host builds it from the ver
 
 OAuth state is stored only as a SHA-256 digest in `plugin_oauth_state`. It is bound to the plugin and dashboard session and consumed by `DELETE … RETURNING`, so consent can start on one replica and finish on another. Grants in `plugin_grants` are encrypted with the workspace key and bound to the plugin and connection. Refresh locks the grant row and rereads it, so replicas racing near expiry rotate the refresh token once. See the [fixture declarations](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/http/access.ts) and the [host acceptance tests](https://github.com/pmdroid/hoot/blob/main/src/broker/tests.rs).
 
+### Existing shared connections
+
+For an existing encrypted connection that supports OAuth or a signed exchange, see [GitHub access](https://github.com/pmdroid/hoot/blob/main/plugins/github/access.ts) and its [read sequence](https://github.com/pmdroid/hoot/blob/main/plugins/github/reads.ts). The reviewed `connection` declaration pins the resource field, OAuth form, signed discovery operation, prerequisite reads, headers, exchange body, path parameters and citation templates. The broker supplies the authorized resource and mode separately from tool arguments. The planner receives neither keys nor tokens.
+
+A sequence can request up to twelve GETs, including its prerequisites. Each request rechecks the channel and credential revision. Only declared path fields may expand into multiple segments. The wire ceiling is twice the projected input limit to allow removal of declared fields before replay. QuickJS still enforces a 2 MiB limit on the combined input. Unsigned integers above the safe JavaScript range cross this boundary as decimal strings.
+
 ### Migration notes
 
 - Migration `0021_plugin_broker.sql` only adds tables. Existing `connection_credentials`, `plugin_credentials` and the Linear and GitHub OAuth state columns are unchanged, and existing grants, callbacks (`/auth/linear/callback` and `/auth/github/callback`), GitHub App installations, channel grants and environment fallbacks keep working without reconnecting.
 - The Linear and GitHub OAuth destinations used to be hardcoded in `settings/credentials.rs`. They now come from the `oauth` entries in `approved.json`. The values are the same.
-- Bundled providers still use their own host modules until each one moves to `access.ts`. Those conversions are tracked separately.
+- GitHub uses the existing nine tool names, skill and shared read grant. OAuth discovery selects the active installation for the approved account. App credentials keep the saved installation ID. Each repository lookup checks membership again, including public repositories. Unknown scopes fail closed.
+- The migration leaves the Apps forms, environment variables, callback routes, encrypted credential formats and rotation checks in place. No database changes or reconnection are required. The setup test uses the operation declared in `plugins/github/setup.ts`.

@@ -11,6 +11,7 @@ export interface Invocation {
   operation: string;
   args: Record<string, any>;
   results: any[];
+  connection?: { resource: Record<string, string>; mode: "oauth" | "exchange" | "discovery" };
   /**
    * Set by the generic tool dispatcher only. `read` answers a read tool,
    * `preview` drafts a write for confirmation and `commit` applies the

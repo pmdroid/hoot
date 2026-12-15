@@ -11,15 +11,75 @@
       "origins": [
         "https://api.github.com"
       ],
-      "operations": {
-        "setup_repositories": "read",
-        "setup_user_repositories": "read"
-      },
       "credential": {
-        "kind": "api_key",
-        "headers": [
-          "Authorization"
-        ]
+        "kind": "private_key",
+        "exchange": "https://api.github.com/app/installations/{installation}/access_tokens"
+      },
+      "operations": {
+        "setup_installations": "read",
+        "installations": "read",
+        "user_repositories": "read",
+        "repositories": "read",
+        "setup_repositories": "read",
+        "search": "read",
+        "contents": "read",
+        "pulls": "read",
+        "issues": "read",
+        "pull": "read",
+        "issue": "read",
+        "files": "read",
+        "checks": "read"
+      },
+      "connection": {
+        "resource": "owner",
+        "oauth": "github_oauth",
+        "discovery": "setup_installations",
+        "prerequisites": [
+          "installations",
+          "repositories",
+          "user_repositories"
+        ],
+        "headers": {
+          "X-GitHub-Api-Version": "2022-11-28"
+        },
+        "exchange_body": {
+          "permissions": {
+            "contents": "read",
+            "issues": "read",
+            "pull_requests": "read",
+            "checks": "read"
+          }
+        },
+        "omit": [
+          "patch",
+          "url",
+          "_links",
+          "*_url"
+        ],
+        "patterns": {
+          "owner": "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?",
+          "repo": "[a-zA-Z0-9._-]{1,100}",
+          "number": "[1-9][0-9]{0,9}"
+        },
+        "labels": {
+          "default": "{owner}/{repo}",
+          "pull": "{owner}/{repo} PR #{number}",
+          "issue": "{owner}/{repo} Issue #{number}"
+        },
+        "paths": {
+          "contents": "path",
+          "checks": "ref"
+        },
+        "citations": {
+          "search": "https://github.com/{owner}/{repo}",
+          "contents": "https://github.com/{owner}/{repo}",
+          "pulls": "https://github.com/{owner}/{repo}",
+          "pull": "https://github.com/{owner}/{repo}/pull/{number}",
+          "issues": "https://github.com/{owner}/{repo}",
+          "issue": "https://github.com/{owner}/{repo}/issues/{number}",
+          "files": "https://github.com/{owner}/{repo}",
+          "checks": "https://github.com/{owner}/{repo}"
+        }
       }
     },
     "linear": {
