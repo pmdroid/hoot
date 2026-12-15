@@ -15,6 +15,7 @@ pub mod providers;
 pub mod queue;
 pub mod settings;
 pub mod slack;
+pub mod telemetry;
 pub mod tools;
 mod types;
 pub mod web;

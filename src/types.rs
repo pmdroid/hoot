@@ -85,6 +85,15 @@ pub enum Stage {
     Send,
     Reconcile,
 }
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Send => "send",
+            Self::Reconcile => "reconcile",
+        }
+    }
+}
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
     pub mention: bool,

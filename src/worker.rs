@@ -3,13 +3,14 @@
 use anyhow::{Result, ensure};
 use std::{fmt::Write, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
+use tracing::Instrument;
 
 use crate::{
     App, Delivery, Evidence, Job, Operation, Source, Stage, Turn,
     agent::{self, Failure},
     policy,
     providers::sentry_url,
-    queue, settings,
+    queue, settings, telemetry,
 };
 
 pub(crate) async fn query(
@@ -63,6 +64,12 @@ pub(crate) async fn query(
         .await
         .unwrap_or(false)
     {
+        tracing::info!(
+            event = "policy.deny",
+            operation = ?request.operation,
+            reason = "tool_scope",
+            "tool access denied"
+        );
         return Err(Failure::Revoked);
     }
     if matches!(
@@ -88,11 +95,26 @@ fn source(job: &Job) -> Source {
 }
 
 pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Result<()> {
-    policy::verify_audience(app, job).await?;
+    if let Err(e) = policy::verify_audience(app, job).await {
+        let c = telemetry::cause(&e);
+        tracing::info!(
+            event = "policy.deny",
+            reason = "audience_unverified",
+            cause = c.detail,
+            code = c.code.as_deref(),
+            "requester or channel no longer verified"
+        );
+        return Err(e);
+    }
     let live = queue::live_workspace(app, job).await?;
     for &op in ops {
         if !policy::allow(app, &live, &policy::Request::job(job, op), &app.db).await? {
-            tracing::info!(run=%job.id,operation=?op,"access denied");
+            tracing::info!(
+                event = "policy.deny",
+                operation = ?op,
+                reason = "policy",
+                "access denied"
+            );
             anyhow::bail!("access denied")
         }
     }
@@ -272,6 +294,12 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
         },
     )
     .await;
+    // Failure replies carry a run reference so an operator can find the run.
+    let reference = telemetry::reference(job.id);
+    let failed = |reason: &'static str, text: String| {
+        tracing::warn!(event = "run.investigate", outcome = "failed", reason, "investigation failed");
+        Ok(format!("{text}\nReference: {reference}"))
+    };
     match result {
         Ok(answer) => {
             let notes = answer.notes;
@@ -309,24 +337,32 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
             }
             Ok(text)
         }
-        Err(Failure::Missing(provider)) => Ok(format!(
-            "The {provider} connection is missing. Ask a Hoot admin to connect it in Apps."
-        )),
-        Err(Failure::App(provider)) => Ok(format!(
-            "I couldn't verify the {provider} result in this channel's approved scope."
-        )),
-        Err(Failure::Temporary(_)) => {
-            Ok("The model is temporarily unavailable. Please try again in a moment.".into())
-        }
-        Err(Failure::Model) => Ok(NO_MODEL.into()),
-        Err(Failure::Unavailable) => Ok(NO_DATA.into()),
+        Err(Failure::Missing(provider)) => failed(
+            "connection_missing",
+            format!("The {provider} connection is missing. Ask a Hoot admin to connect it in Apps."),
+        ),
+        Err(Failure::App(provider)) => failed(
+            "provider_unverified",
+            format!("I couldn't verify the {provider} result in this channel's approved scope."),
+        ),
+        Err(Failure::Temporary(_)) => failed(
+            "model_temporary",
+            "The model is temporarily unavailable. Please try again in a moment.".into(),
+        ),
+        Err(Failure::Model) => failed("model_failed", NO_MODEL.into()),
+        Err(Failure::Unavailable) => failed("evidence_unavailable", NO_DATA.into()),
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),
     }
 }
 
+enum Read {
+    Answer(String),
+    Silent(&'static str),
+}
+
 // Keep the status inside the read lease. A detached update could arrive
 // after delivery or clear another participant's next turn.
-async fn read_turn(app: &App, job: &Job) -> Result<Option<String>> {
+async fn read_turn(app: &App, job: &Job) -> Result<Read> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     tokio::time::timeout_at(
         deadline,
@@ -346,17 +382,30 @@ async fn read_turn(app: &App, job: &Job) -> Result<Option<String>> {
         && !crate::actions::stop_reading(&job.text)
         && queue::live_workspace(app, job).await?.reply_mode == "smart"
     {
-        match timeout(
+        let started = std::time::Instant::now();
+        let decision = timeout(
             Duration::from_secs(12),
             crate::providers::openrouter::should_engage(app, job),
         )
-        .await
-        {
-            Ok(Ok(true)) => authorized(app, job, &[Operation::Deliver]).await?,
-            Ok(Ok(false)) => return Ok(None),
-            _ => {
-                tracing::warn!(run=%job.id, "Smart decision unavailable, staying silent");
-                return Ok(None);
+        .await;
+        let elapsed_ms = telemetry::ms(started.elapsed());
+        match decision {
+            Ok(Ok(true)) => {
+                tracing::info!(event = "run.smart", outcome = "engage", elapsed_ms, "Smart mode will answer");
+                authorized(app, job, &[Operation::Deliver]).await?
+            }
+            Ok(Ok(false)) => {
+                tracing::info!(event = "run.smart", outcome = "silent", reason = "smart_declined", elapsed_ms, "Smart mode stays silent");
+                return Ok(Read::Silent("smart_declined"));
+            }
+            Ok(Err(e)) => {
+                let c = telemetry::cause(&e);
+                tracing::warn!(event = "run.smart", outcome = "silent", reason = "smart_unavailable", cause = c.detail, code = c.code.as_deref(), elapsed_ms, "Smart decision unavailable, staying silent");
+                return Ok(Read::Silent("smart_unavailable"));
+            }
+            Err(_) => {
+                tracing::warn!(event = "run.smart", outcome = "silent", reason = "smart_timeout", elapsed_ms, "Smart decision timed out, staying silent");
+                return Ok(Read::Silent("smart_timeout"));
             }
         }
     }
@@ -370,11 +419,17 @@ async fn read_turn(app: &App, job: &Job) -> Result<Option<String>> {
                 Ok(Ok(()))
             )
         {
-            tracing::warn!(run=%job.id,"Slack owl reaction unavailable. Check reactions:write");
+            tracing::warn!(
+                event = "slack.reaction",
+                outcome = "failed",
+                reason = "reaction_unavailable",
+                cause = "Check the reactions:write scope",
+                "Slack owl reaction unavailable"
+            );
         }
     };
     let (_, answer) = tokio::join!(acknowledge, investigate_with_status(app, job, deadline));
-    answer.map(Some)
+    answer.map(Read::Answer)
 }
 
 async fn investigate_with_status(
@@ -399,46 +454,140 @@ async fn investigate_with_status(
     // Cosmetic calls have a short independent deadline. Even on a network
     // timeout the first request may have reached Slack, so always clear it.
     let status = |busy| timeout(Duration::from_secs(1), app.slack.working(job, busy));
-    let (_, answer) = tokio::join!(status(true), work);
+    let (shown, answer) = tokio::join!(status(true), work);
+    if !matches!(shown, Ok(Ok(()))) {
+        tracing::debug!(event = "slack.status", outcome = "failed", "thread status unavailable");
+    }
     let _ = status(false).await;
     answer?
 }
 
+fn finish(outcome: &'static str, reason: &'static str, started: std::time::Instant) {
+    let elapsed_ms = telemetry::ms(started.elapsed());
+    match outcome {
+        "sent" | "silent" => {
+            tracing::info!(event = "run.finish", outcome, reason, elapsed_ms, "run finished")
+        }
+        _ => tracing::warn!(event = "run.finish", outcome, reason, elapsed_ms, "run finished"),
+    }
+}
+
+/// Report a released delivery: another attempt, or the final outcome when
+/// claims have stopped. A late Socket Mode echo can still confirm the reply.
+fn retried(job: &Job, reason: &'static str, last: &'static str, started: std::time::Instant) {
+    if job.attempts >= queue::MAX_ATTEMPTS {
+        finish(last, reason, started);
+    } else {
+        tracing::info!(
+            event = "queue.retry",
+            outcome = "scheduled",
+            reason,
+            delay_ms = 1000u64 << job.attempts.clamp(0, 20),
+            elapsed_ms = telemetry::ms(started.elapsed()),
+            "run scheduled for another attempt"
+        );
+    }
+}
+
 pub async fn process(app: &App, job: &Job) -> Result<()> {
+    let started = std::time::Instant::now();
     match job.stage {
         Stage::Read => {
             match read_turn(app, job).await {
-                Ok(Some(answer)) => queue::complete(app, job, &answer).await,
+                Ok(Read::Answer(answer)) => {
+                    queue::complete(app, job, &answer).await?;
+                    tracing::info!(
+                        event = "run.read",
+                        outcome = "answered",
+                        chars = answer.chars().count(),
+                        elapsed_ms = telemetry::ms(started.elapsed()),
+                        "answer ready for delivery"
+                    );
+                    Ok(())
+                }
+                Ok(Read::Silent(reason)) => {
+                    queue::cancel(app, job).await?;
+                    finish("silent", reason, started);
+                    Ok(())
+                }
                 // A new lease is needed after a worker crash. A denied or unverifiable
                 // actor must never receive a fallback message or enter shared history.
-                _ => queue::cancel(app, job).await,
+                Err(e) => {
+                    let c = telemetry::cause(&e);
+                    queue::cancel(app, job).await?;
+                    let reason = if e.is::<tokio::time::error::Elapsed>() {
+                        "read_timeout"
+                    } else if c.detail == Some("access denied") {
+                        "policy_denied"
+                    } else {
+                        c.reason
+                    };
+                    tracing::warn!(
+                        event = "run.read",
+                        outcome = "cancelled",
+                        reason,
+                        cause = c.detail,
+                        code = c.code.as_deref(),
+                        "run cancelled without a reply"
+                    );
+                    finish("cancelled", reason, started);
+                    Ok(())
+                }
             }
         }
         Stage::Send => {
             let Some(answer) = job.answer.as_deref() else {
-                return queue::cancel(app, job).await;
+                queue::cancel(app, job).await?;
+                finish("cancelled", "answer_missing", started);
+                return Ok(());
             };
             if authorized(app, job, &[Operation::Deliver]).await.is_err() {
-                return queue::cancel(app, job).await;
+                queue::cancel(app, job).await?;
+                finish("cancelled", "delivery_denied", started);
+                return Ok(());
             }
             if !queue::mark_sending(app, job).await? {
+                tracing::warn!(event = "queue.lease", outcome = "lost", reason = "send_lease_lost", "another attempt owns this delivery");
                 return Ok(());
             }
             match app.slack.post(job, answer).await {
-                Delivery::Sent(ts) => queue::confirm(app, job, &ts).await,
-                Delivery::Rejected => queue::cancel(app, job).await,
-                Delivery::Retry => queue::retry(app, job).await,
-                Delivery::Uncertain => queue::uncertain(app, job).await,
+                Delivery::Sent(ts) => {
+                    queue::confirm(app, job, &ts).await?;
+                    finish("sent", "delivered", started);
+                    Ok(())
+                }
+                Delivery::Rejected => {
+                    queue::cancel(app, job).await?;
+                    finish("failed", "slack_rejected", started);
+                    Ok(())
+                }
+                Delivery::Retry => {
+                    queue::retry(app, job).await?;
+                    retried(job, "slack_rate_limited", "exhausted", started);
+                    Ok(())
+                }
+                Delivery::Uncertain => {
+                    queue::uncertain(app, job).await?;
+                    retried(job, "delivery_uncertain", "unconfirmed", started);
+                    Ok(())
+                }
             }
         }
         Stage::Reconcile => {
             // Never re-post after an ambiguous write. A verified Socket Mode
             // receipt also closes the run, even if the worker has restarted.
             if let Ok(Some(ts)) = app.slack.reconcile(job).await {
-                queue::confirm(app, job, &ts).await
+                queue::confirm(app, job, &ts).await?;
+                finish("sent", "reconciled", started);
             } else {
-                queue::uncertain(app, job).await
+                queue::uncertain(app, job).await?;
+                if job.attempts >= queue::MAX_ATTEMPTS {
+                    finish("unconfirmed", "no_slack_receipt", started);
+                } else {
+                    tracing::info!(event = "queue.retry", outcome = "waiting", reason = "awaiting_receipt", "waiting for the Slack echo; never re-posting");
+                }
             }
+            Ok(())
         }
     }
 }
@@ -447,13 +596,39 @@ pub async fn run(app: App) {
     loop {
         match queue::claim(&app).await {
             Ok(Some(job)) => {
-                if process(&app, &job).await.is_err() {
-                    tracing::warn!(run=%job.id,stage=?job.stage,"work interrupted or lease invalidated");
+                let span = telemetry::run_span(&job);
+                async {
+                    tracing::info!(event = "queue.claim", outcome = "claimed", "run claimed");
+                    if let Err(e) = process(&app, &job).await {
+                        let c = telemetry::cause(&e);
+                        tracing::warn!(
+                            event = "run.interrupted",
+                            outcome = "lease_lost",
+                            reason = c.reason,
+                            cause = c.detail,
+                            code = c.code.as_deref(),
+                            "work interrupted or lease invalidated, the run will be retried or expire"
+                        );
+                    }
                 }
+                .instrument(span)
+                .await;
+                telemetry::NOISE.reset("queue.claim");
             }
             Ok(None) => sleep(Duration::from_millis(400)).await,
-            Err(_) => {
-                tracing::error!("queue unavailable");
+            Err(e) => {
+                if let Some(suppressed) = telemetry::NOISE.allow("queue.claim") {
+                    let c = telemetry::cause(&e);
+                    tracing::error!(
+                        event = "queue.claim",
+                        outcome = "failed",
+                        reason = c.reason,
+                        cause = c.detail,
+                        code = c.code.as_deref(),
+                        suppressed,
+                        "queue unavailable"
+                    );
+                }
                 sleep(Duration::from_secs(3)).await;
             }
         }
