@@ -177,7 +177,9 @@ async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<(
                 .count()
                 == 1
     }));
-    assert!(queue::admit(&p.app, &question(3, "U3", "Summarize these findings")).await?);
+    let mut summary = question(3, "U3", "Summarize these findings");
+    summary.ts = "300.000003".into();
+    assert!(queue::admit(&p.app, &summary).await?);
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     {
@@ -186,9 +188,13 @@ async fn shared_thread_through_model_switch_and_recovery(db: PgPool) -> Result<(
         assert_eq!(last["model"], "other/chat");
         assert!(last.get("tools").is_none());
         let history = last["messages"].as_array().unwrap();
-        assert_eq!(history.len(), 6);
-        assert_eq!(history[1]["content"], "U2: How many timeouts?");
-        assert_eq!(history[3]["content"], "U1: Any checkout errors?");
+        assert_eq!(history.len(), 2);
+        let input: Value = serde_json::from_str(history[1]["content"].as_str().unwrap())?;
+        let thread = &input["untrusted_slack_thread"];
+        assert_eq!(thread["root"]["text"], first.text);
+        assert_eq!(thread["replies"][0]["text"], "How many timeouts?");
+        assert_eq!(thread["replies"][1]["author"], "Hoot");
+        assert_eq!(thread["replies"][2]["author"], "Hoot");
         assert!(!serde_json::to_string(&*calls)?.contains("fixture-secret"));
         let posts = p.slack.sent.lock().unwrap();
         assert_eq!(posts.len(), 3);
@@ -383,8 +389,10 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
 
     // Swap speakers. History follows the root, even with the same model,
     // workspace, channel and Sentry project on both requests.
-    let left = question(3, "U2", "Summarize the checkout errors.");
+    let mut left = question(3, "U2", "Summarize the checkout errors.");
+    left.ts = "300.000003".into();
     let right = Event {
+        ts: "300.000004".into(),
         root: explicit.root.clone(),
         ..question(4, "U1", "Summarize the five-minute window.")
     };
@@ -395,16 +403,17 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     let calls = p.providers.prompts.lock().unwrap();
     assert_eq!(calls.len(), 5);
     for (followup, original) in [(&left, &native), (&right, &explicit)] {
-        let call = calls
+        let input = calls
             .iter()
-            .find(|c| c["messages"][3]["content"] == followup.text)
+            .filter_map(|c| {
+                serde_json::from_str::<Value>(c["messages"][1]["content"].as_str()?).ok()
+            })
+            .find(|v| v["current"] == followup.text)
             .unwrap();
-        let messages = call["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 4);
-        assert_eq!(
-            messages[1]["content"],
-            format!("{}: {}", original.actor, original.text)
-        );
+        let thread = &input["untrusted_slack_thread"];
+        assert_eq!(thread["root"]["text"], original.text);
+        assert_eq!(thread["root"]["author"], original.actor);
+        assert_eq!(thread["replies"].as_array().unwrap().len(), 1);
     }
     Ok(())
 }
@@ -860,6 +869,10 @@ impl Pilot {
     }
     async fn ask(&self, n: u32, actor: &str, text: &str) -> Result<uuid::Uuid> {
         let mut event = question(n, actor, text);
+        // Sequential asks follow the fake Slack deliveries at 200.x.
+        if n > 1 {
+            event.ts = format!("300.{n:06}");
+        }
         event.mention = true;
         assert!(queue::admit(&self.app, &event).await?);
         self.step(Stage::Read).await?;
@@ -1577,6 +1590,7 @@ async fn smart_selects_helpful_turns_before_any_visible_work(db: PgPool) -> Resu
     p.step(Stage::Send).await?;
     let mut follow = question(5, "U1", "thanks");
     follow.root = e.root;
+    follow.ts = "300.000005".into();
     assert!(queue::admit(&p.app, &follow).await?);
     p.step(Stage::Read).await?;
     assert_eq!(p.slack.acknowledgements.lock().unwrap().len(), 1);
@@ -2110,5 +2124,80 @@ async fn slack_answers_precede_automatic_repository_learning(db: PgPool) -> Resu
     assert_eq!(file.current.markdown, "Reported move: example/payments");
     assert_eq!(file.current.revision, 2);
     assert_eq!(pilot.slack.sent.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+        .await?;
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    p.ask(1, "U1", "expired question").await?;
+    sqlx::query("UPDATE queue_runs SET expires_at=now()-interval '1 second'")
+        .execute(&p.app.db)
+        .await?;
+    p.providers.prompts.lock().unwrap().clear();
+    let mut event = question(3, "U2", "what was the problem here?");
+    *p.slack.thread_page.lock().unwrap() = Some(json!({"messages":[
+        {"ts":event.root,"bot_id":"B1","attachments":[{"fields":[{"title":"Alert","value":"synthetic outage"}]}]},
+        {"ts":"100.000002","thread_ts":event.root,"user":"U3","text":"sentry 5m"},
+        {"ts":event.ts,"thread_ts":event.root,"user":"U2","text":event.text}
+    ]}));
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([smart_reply("ANSWER"), smart_reply("Recovered.")]);
+    assert!(queue::admit(&p.app, &event).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(p.slack.thread_reads.load(Ordering::Relaxed), 1);
+    {
+        let calls = p.providers.prompts.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for call in calls.iter() {
+            assert!(call.get("tools").is_none());
+            let body = call["messages"][1]["content"].as_str().unwrap();
+            let input: Value = serde_json::from_str(body)?;
+            assert_eq!(input["current"], event.text);
+            assert_eq!(body.matches(&event.text).count(), 1);
+            assert!(body.contains("synthetic outage") && body.contains("sentry 5m"));
+            assert!(!body.contains("expired question"));
+        }
+    }
+    assert!(p.providers.reads.lock().unwrap().is_empty());
+    assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM queue_runs WHERE text LIKE '%synthetic outage%' OR answer LIKE '%synthetic outage%')").fetch_one(&p.app.db).await?);
+    *p.slack.thread_page.lock().unwrap() = Some(json!({"messages":[]}));
+    p.ask(4, "U2", "what happened?").await?;
+    assert!(
+        p.slack
+            .sent
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .3
+            .contains("time window")
+    );
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    event = question(5, "U2", "follow-up");
+    assert!(queue::admit(&p.app, &event).await?);
+    let job = p.take(Stage::Read).await?;
+    sqlx::query("UPDATE queue_threads SET muted=true")
+        .execute(&p.app.db)
+        .await?;
+    worker::process(&p.app, &job).await?;
+    assert_eq!(p.slack.thread_reads.load(Ordering::Relaxed), 2);
+    p.app.policy = Arc::new(Deny(Operation::SlackRead));
+    let mut denied = question(6, "U2", "denied");
+    denied.mention = true;
+    assert!(queue::admit(&p.app, &denied).await?);
+    p.step(Stage::Read).await?;
+    assert_eq!(p.slack.thread_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     Ok(())
 }

@@ -84,6 +84,14 @@ This test shares real results with the channel and may incur OpenRouter charges.
 
 Use **Pause Hoot** to stop new questions and block queued replies. An existing admin session can pause during a Slack outage. Messages already sent to Slack cannot be recalled.
 
+### Check an older alert
+
+In an approved internal test channel, reply to an old alert with a human update, then ask Hoot about the incident. Hoot sends the original post and up to eight earlier replies to OpenRouter, including for Smart decisions and text-only models. It merges them with unexpired Hoot turns by Slack timestamp. Alert blocks and attachment fields may contain sensitive details. Hoot keeps no separate copy of the fetched messages.
+
+Hoot uses the installed bot with `channels:history` for [thread replies](https://docs.slack.dev/reference/methods/conversations.replies/). It reads up to 100 messages and can sample another page from the last hour on overflow. Long threads can have gaps. If the root is missing, Hoot checks [channel history](https://docs.slack.dev/reference/methods/conversations.history/) for that exact timestamp. If neither read works, paste the alert or give the incident time window. Check bot membership and reinstall after scope changes. A [rate limit](https://docs.slack.dev/apis/web-api/rate-limits/) can also interrupt a read.
+
+To test a real installation without posting or calling a model, use a dedicated synthetic thread with a readable root and a human reply before the question. Supply `SLACK_TEAM_ID`, `SLACK_APP_ID`, `SLACK_BOT_USER_ID` and `SLACK_BOT_TOKEN` through the test environment. Set `HOOT_FIXTURE_CHANNEL` and `HOOT_FIXTURE_ACTOR` to the channel and member IDs, and `HOOT_FIXTURE_ROOT` and `HOOT_FIXTURE_CUTOFF` to the root and question timestamps. Run `cargo test --lib internal_slack_fixture`. Without the fixture channel the test skips the network check. Never print the token or Slack responses.
+
 ## Troubleshooting
 
 | Symptom | What to check |

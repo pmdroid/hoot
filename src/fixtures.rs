@@ -46,6 +46,9 @@ pub async fn activate_channel(app: &App) {
 #[derive(Default)]
 pub struct FakeSlack {
     pub channel_members: Mutex<Option<Vec<(String, String)>>>,
+    pub roots: Mutex<std::collections::HashMap<String, Value>>,
+    pub thread_page: Mutex<Option<Value>>,
+    pub thread_reads: AtomicUsize,
     pub invitations: Mutex<Vec<(String, String)>>,
     pub acknowledgements: Mutex<Vec<(String, String)>>,
     pub reject_reaction: AtomicBool,
@@ -71,6 +74,20 @@ pub struct FakeSlack {
 
 #[async_trait]
 impl Slack for FakeSlack {
+    async fn thread(&self, job: &Job) -> Option<slack::Thread> {
+        self.thread_reads.fetch_add(1, Ordering::Relaxed);
+        let page = self.thread_page.lock().unwrap().clone().unwrap_or_else(|| {
+            self.roots
+                .lock()
+                .unwrap()
+                .get(&job.root)
+                .cloned()
+                .unwrap_or_else(
+                    || json!({"messages":[{"ts":job.root,"user":"U1","text":"Synthetic alert"}]}),
+                )
+        });
+        Some(slack::Thread::from_page(job, &page, "UHOOT"))
+    }
     async fn invite(&self, channel: &str, url: &str) -> Result<()> {
         self.invitations
             .lock()
@@ -177,6 +194,12 @@ impl Slack for FakeSlack {
         Ok(vec![self.channel("C1", None).await?])
     }
     async fn acknowledge(&self, j: &Job) -> Result<()> {
+        if j.root == j.ts {
+            self.roots.lock().unwrap().insert(
+                j.root.clone(),
+                json!({"messages":[{"ts":j.root,"user":j.actor,"text":j.text}]}),
+            );
+        }
         self.acknowledgements
             .lock()
             .unwrap()
@@ -463,14 +486,23 @@ impl Providers for FakeProviders {
         }
         self.prompts.lock().unwrap().push(request.clone());
         let messages = request["messages"].as_array().unwrap();
-        let prior = messages.iter().filter(|m| m["role"] == "user").count() - 1;
+        let content = messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap_or_default();
+        let envelope = serde_json::from_str::<Value>(content).unwrap_or_default();
+        let prior = envelope["untrusted_slack_thread"]["replies"]
+            .as_array()
+            .map_or_else(
+                || messages.iter().filter(|m| m["role"] == "user").count() - 1,
+                |replies| replies.iter().filter(|m| m["author"] == "Hoot").count(),
+            );
         let choice = if let Some(choice) = self.choices.lock().unwrap().pop_front() {
             choice
         } else if request.get("tools").is_some()
             && messages.last().unwrap()["role"] == "user"
             && prior == 0
         {
-            let (name, args) = match messages.last().unwrap()["content"].as_str().unwrap() {
+            let (name, args) = match envelope["current"].as_str().unwrap_or(content) {
                 "Linear status" => ("linear_get_issue", r#"{"identifier":"ENG-42"}"#),
                 "Datadog status" => ("datadog_list_alerting_monitors", "{}"),
                 _ => ("sentry_list_issues", r#"{"minutes":30}"#),

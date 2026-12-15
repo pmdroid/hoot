@@ -229,6 +229,8 @@ pub struct Job {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
+    pub ts: String,
+    pub reply_ts: String,
     pub actor: String,
     pub question: String,
     pub answer: String,
@@ -276,6 +278,7 @@ pub struct Evidence {
 }
 #[async_trait::async_trait]
 pub trait Slack: Send + Sync {
+    async fn thread(&self, job: &Job) -> Option<crate::slack::Thread>;
     async fn invite(&self, channel: &str, url: &str) -> anyhow::Result<()>;
     async fn recent(&self, channel: &str, query: &str) -> anyhow::Result<serde_json::Value>;
     /// Upload without sharing. The file only appears through a later post.

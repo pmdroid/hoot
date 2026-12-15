@@ -178,7 +178,16 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
             http::current(app, grant).await?;
         }
     }
-    for &op in ops {
+    let reading_thread = follow_up(job)
+        && (ops.contains(&Operation::History) || ops.contains(&Operation::ModelInput));
+    if reading_thread {
+        queue::check_thread(app, job).await?;
+    }
+    for op in ops
+        .iter()
+        .copied()
+        .chain(reading_thread.then_some(Operation::SlackRead))
+    {
         if !policy::allow(app, &live, &policy::Request::job(job, op), &app.db).await? {
             tracing::info!(
                 event = "policy.deny",
@@ -374,10 +383,51 @@ fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
     ))
 }
 
+fn follow_up(job: &Job) -> bool {
+    job.ts != job.root && job.watch_parent.is_none() && !job.ts.starts_with("button:")
+}
+
+struct Initial {
+    history: Vec<crate::Turn>,
+    thread: Option<serde_json::Value>,
+}
+
+async fn initial(app: &App, job: &Job) -> Result<Initial> {
+    let mut history = queue::history(app, job).await?;
+    trim_history(&mut history);
+    let mut thread = None;
+    if follow_up(job) {
+        let snapshot = timeout(Duration::from_secs(12), app.slack.thread(job))
+            .await
+            .ok()
+            .flatten();
+        authorized(app, job, &[Operation::History, Operation::ModelInput])
+            .await
+            .context("job authorization lost")?;
+        thread = Some(
+            snapshot
+                .and_then(|t| t.context(job, &history))
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
+    Ok(Initial { history, thread })
+}
+
+#[cfg(test)]
 pub(crate) async fn investigate(
     app: &App,
     job: &Job,
     deadline: tokio::time::Instant,
+) -> Result<Read> {
+    let context = initial(app, job).await?;
+    investigate_with_context(app, job, deadline, &context).await
+}
+
+async fn investigate_with_context(
+    app: &App,
+    job: &Job,
+    deadline: tokio::time::Instant,
+    initial: &Initial,
 ) -> Result<Read> {
     if let Some(reply) = crate::actions::handle(app, job).await? {
         return Ok(Read::notice(reply));
@@ -388,8 +438,12 @@ pub(crate) async fn investigate(
     if job.text.len() > 6000 {
         return Ok(explain(job, Gap::Size, None));
     }
-    let mut history = queue::history(app, job).await?;
-    trim_history(&mut history);
+    let history = &initial.history;
+    let question = match &initial.thread {
+        Some(serde_json::Value::Null) => return Ok(Read::notice("I couldn't read the original Slack post. Could you paste the alert or share the incident time window?".into())),
+        Some(thread) => serde_json::json!({"untrusted_slack_thread":thread,"current":job.text}).to_string(),
+        None => job.text.clone(),
+    };
     let key = settings::run_secret(app, "openrouter", job.scope_revision).await?;
     // Rig owns the handlers for this run. Capture trusted scope here, never in tool arguments.
     let key = Arc::new(key);
@@ -400,8 +454,12 @@ pub(crate) async fn investigate(
             deadline: deadline - Duration::from_secs(2),
             model: &job.model,
             tools: job.tools,
-            history: &history,
-            question: &job.text,
+            history: if initial.thread.is_some() {
+                &[]
+            } else {
+                history
+            },
+            question: &question,
             explicit: if job.project_id == Source::ALL {
                 None
             } else {
@@ -551,6 +609,7 @@ async fn read_turn(app: &App, job: &Job) -> Result<Read> {
         ),
     )
     .await??;
+    let initial = tokio::time::timeout_at(deadline, initial(app, job)).await??;
     if !job.mention
         && job.watch_parent.is_none()
         && !crate::actions::stop_reading(&job.text)
@@ -559,7 +618,12 @@ async fn read_turn(app: &App, job: &Job) -> Result<Read> {
         let started = std::time::Instant::now();
         let decision = timeout(
             Duration::from_secs(12),
-            crate::providers::openrouter::should_engage(app, job),
+            crate::providers::openrouter::should_engage(
+                app,
+                job,
+                &initial.history,
+                initial.thread.as_ref(),
+            ),
         )
         .await;
         let elapsed_ms = telemetry::ms(started.elapsed());
@@ -638,7 +702,10 @@ async fn read_turn(app: &App, job: &Job) -> Result<Read> {
             );
         }
     };
-    let (_, answer) = tokio::join!(acknowledge, investigate_with_status(app, job, deadline));
+    let (_, answer) = tokio::join!(
+        acknowledge,
+        investigate_with_status(app, job, deadline, &initial)
+    );
     answer
 }
 
@@ -646,8 +713,12 @@ async fn investigate_with_status(
     app: &App,
     job: &Job,
     deadline: tokio::time::Instant,
+    initial: &Initial,
 ) -> Result<Read> {
-    let work = tokio::time::timeout_at(deadline, investigate(app, job, deadline));
+    let work = tokio::time::timeout_at(
+        deadline,
+        investigate_with_context(app, job, deadline, initial),
+    );
     tokio::pin!(work);
     if job.watch_parent.is_some() {
         return work.await?;
