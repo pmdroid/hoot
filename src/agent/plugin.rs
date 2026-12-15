@@ -1,6 +1,5 @@
-//! SDK-declared plugin tools. `build.rs` compiles the reviewed `tools.json`
-//! manifest into the binary, so every replica of a build offers tools from the
-//! same immutable revision.
+//! SDK-declared tools for one immutable registry snapshot. The build-time
+//! catalog seeds first-party defaults and supports offline probes.
 //!
 //! A declaration runs in one of two ways. Providers that predate the generic
 //! path still bind to a reviewed host operation in `extra.rs`, `apps.rs` or
@@ -184,7 +183,7 @@ enum Host {
     },
     /// The plugin's own bundle, with its result checked against `output`.
     Generic {
-        source: crate::plugins::Bundle,
+        source: Option<crate::plugins::Bundle>,
         output: schema::Shape,
     },
 }
@@ -304,6 +303,7 @@ struct Provider {
 /// The reviewed tool manifest loaded once per process.
 pub(crate) struct Catalog {
     pub(crate) registry: Arc<broker::Registry>,
+    pub(crate) installed: std::collections::BTreeMap<String, Arc<crate::registry::Portable>>,
     #[cfg(test)]
     pub(crate) endpoint: Option<String>,
     revision: String,
@@ -352,6 +352,14 @@ impl Catalog {
     }
 
     pub(crate) fn with_registry(text: &str, registry: Arc<broker::Registry>) -> Result<Self> {
+        Self::build(text, registry, &Default::default())
+    }
+
+    pub(crate) fn build(
+        text: &str,
+        registry: Arc<broker::Registry>,
+        installed: &std::collections::BTreeMap<String, Arc<crate::registry::Portable>>,
+    ) -> Result<Self> {
         let raw: RawManifest = serde_json::from_str(text).context("invalid tool manifest")?;
         ensure!(raw.version == VERSION, "unsupported tool manifest version");
         let revision = format!("{:x}", Sha256::digest(text.as_bytes()));
@@ -389,7 +397,9 @@ impl Catalog {
                     "{} binds an operation its planner does not list",
                     t.name
                 );
-                let tool = declare(&p.id, &revision, t, &mut names, &registry)?;
+                let portable = installed.get(&p.id);
+                let digest = portable.map_or(revision.as_str(), |v| v.digest.as_str());
+                let tool = declare(&p.id, digest, t, &mut names, &registry, portable.is_some())?;
                 if matches!(tool.host, Host::Generic { .. }) {
                     ensure!(
                         !registry.rejected().iter().any(|(id, _)| id == &p.id),
@@ -415,7 +425,9 @@ impl Catalog {
             );
             for l in p.legacy {
                 ensure!(
-                    tool_name(&l.name) && !legacy.contains_key(&l.name),
+                    tool_name(&l.name)
+                        && !legacy.contains_key(&l.name)
+                        && (!installed.contains_key(&p.id) || !super::extra::host_owned(&l.name)),
                     "legacy name {}",
                     l.name
                 );
@@ -441,6 +453,7 @@ impl Catalog {
         providers.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Self {
             registry,
+            installed: installed.clone(),
             #[cfg(test)]
             endpoint: None,
             revision,
@@ -454,7 +467,12 @@ impl Catalog {
     /// Anything that no longer matches exactly is refused, so a proposal made
     /// under another manifest revision or with revoked access cannot run.
     fn verify(&self, call: &Invocation, live: &Workspace) -> Result<&Declared, Failure> {
-        if !call.valid() || call.revision != self.revision {
+        if !call.valid() {
+            return Err(Failure::Revoked);
+        }
+        if !self.providers.iter().any(|p| {
+            p.id == call.plugin && p.tools.first().is_some_and(|t| t.revision == call.revision)
+        }) {
             return Err(Failure::Revoked);
         }
         let name = self.legacy.get(&call.tool).unwrap_or(&call.tool);
@@ -528,7 +546,11 @@ impl Catalog {
         commit: Option<&Value>,
     ) -> Result<Summary, Failure> {
         let tool = self.verify(call, live)?;
-        let Host::Generic { source, output } = &tool.host else {
+        let Host::Generic {
+            source: Some(source),
+            output,
+        } = &tool.host
+        else {
             return Err(Failure::Revoked);
         };
         let phase = match (tool.writes, commit) {
@@ -573,7 +595,7 @@ impl Catalog {
 
     /// The tools and guidance for one run, from the channel's live workspace.
     #[cfg(test)]
-    pub(super) fn offer(self: &Arc<Self>, w: &Workspace) -> Offer {
+    pub(crate) fn offer(self: &Arc<Self>, w: &Workspace) -> Offer {
         self.scoped_offer(w, |_, _| true)
     }
 
@@ -724,6 +746,7 @@ fn declare(
     t: RawTool,
     names: &mut HashSet<String>,
     registry: &broker::Registry,
+    portable: bool,
 ) -> Result<Declared> {
     let schema = validate_tool(provider, &t, names)?;
     let name = t.name;
@@ -736,9 +759,13 @@ fn declare(
         _ => bail!("{name} access mode"),
     };
     let mut recent = false;
-    let (host, writes) = match binding(provider, &t.operation, &capabilities)
-        .with_context(|| format!("{name} binds operation {}", t.operation))?
-    {
+    let bound = if portable {
+        None
+    } else {
+        binding(provider, &t.operation, &capabilities)
+            .with_context(|| format!("{name} binds operation {}", t.operation))?
+    };
+    let (host, writes) = match bound {
         // A provider operation reviewed in Rust. The host decides whether it
         // writes, and a declaration that disagrees in either direction is a
         // conflict.
@@ -756,12 +783,13 @@ fn declare(
             recent = matches!(call, Call::Recent(_));
             (Host::Bound(binding), declared)
         }
-        None if registry.get(provider).is_ok_and(|d| {
-            matches!(
-                d.credential,
-                broker::manifest::Credential::HostAuthorization { .. }
-            )
-        }) =>
+        None if !portable
+            && registry.get(provider).is_ok_and(|d| {
+                matches!(
+                    d.credential,
+                    broker::manifest::Credential::HostAuthorization { .. }
+                )
+            }) =>
         {
             let d = registry.get(provider)?;
             let mut lookup = None;
@@ -820,8 +848,14 @@ fn declare(
         // The manifest's access mode decides confirmation, and every result
         // must match the declared output schema.
         None => {
-            let source = bundle(provider)
-                .with_context(|| format!("{name} has no host binding or plugin bundle"))?;
+            let source = if portable {
+                None
+            } else {
+                Some(
+                    bundle(provider)
+                        .with_context(|| format!("{name} has no host binding or plugin bundle"))?,
+                )
+            };
             let output = t
                 .output
                 .as_ref()
@@ -871,7 +905,10 @@ impl Offer {
     /// is never valid. Only host tools can bypass manifest lookup.
     pub(super) fn validate(&self, name: &str, raw: &str) -> Option<Effect> {
         if name == skills::NAME {
-            return self.skills.valid(raw).then_some(Effect::Read);
+            return self
+                .skills
+                .valid(raw)
+                .then_some(Effect::BoundedLocal(self.load_limit()));
         }
         if let Some(tool) = self.get(name) {
             let call = tool.accept(raw)?;
@@ -882,7 +919,7 @@ impl Offer {
             });
         }
         if super::memory::valid(name, raw) {
-            return Some(Effect::Read);
+            return Some(Effect::Local);
         }
         if !extra::host_owned(name) || !raw.trim_start().starts_with('{') {
             return None;
@@ -891,6 +928,7 @@ impl Offer {
             Action::Mockup(_) => Effect::Stage,
             Action::Render(_) => Effect::Render,
             action if action.preview() => Effect::Draft,
+            action if action.provider() == "local" => Effect::Local,
             _ => Effect::Read,
         })
     }

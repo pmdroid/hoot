@@ -2336,3 +2336,4 @@ async fn second_speaker_cannot_recover_restricted_turns(db: PgPool) -> Result<()
     }
     Ok(())
 }
+mod registry;

@@ -37,16 +37,81 @@ GRANT USAGE ON SCHEMA public TO hoot_app;
 GRANT SELECT ON _sqlx_migrations TO hoot_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
-    queue_threads, queue_inbox, queue_runs, channel_settings, channel_invitations, plugin_credentials, channel_grants,
+    queue_threads, queue_inbox, queue_runs, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, plugin_oauth_state, plugin_grants, plugin_write_receipts,
     note_scopes, note_files, note_operations TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
+GRANT SELECT, INSERT ON plugin_versions, plugin_history, plugin_pins TO hoot_app;
+GRANT SELECT, INSERT, UPDATE ON plugin_installations TO hoot_app;
 GRANT INSERT ON audit_log TO hoot_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
 ```
 
 Migration 0015 adds the plugin_credentials table. Reapply the grants above before serving traffic. Existing grants stay in connection_credentials.
+
+### Upgrading to the runtime registry
+
+Apply migration 0026 and the runtime grants above before starting Hoot. Drain
+older workers before the first upgrade so they cannot bypass registry checks.
+Start one replica first to seed the bundled defaults and pin existing queued
+work. Other replicas can then start against the same database. All replicas
+must have identical embedded planners while those plugins use legacy host
+outputs. Hoot rejects a mismatched embedded release at startup.
+
+Use **hoot plugins** on a trusted administration host with the service
+configuration. It reads one JSON change from standard input and prints the
+committed installation revision. Inspect the current state with
+`SELECT plugin_id, revision, state, digest FROM plugin_installations`
+and check previous digests in `plugin_history`. Use expected revision zero
+for a new plugin. Concurrent changes with the same revision cannot both win.
+
+For example, after independently reviewing the SDK queue example and its
+publisher, replace the digest and actor below and run
+`hoot plugins < change.json`.
+
+```json
+{
+  "action": "install",
+  "plugin": "queue",
+  "actor": "operator",
+  "expected": 0,
+  "publisher": "sdk-fixture",
+  "file": "plugin.hoot",
+  "reviewed_digest": "<reviewed SHA-256>",
+  "approval": {
+    "version": 1,
+    "plugins": {
+      "queue": {
+        "origins": ["https://api.queue.example"],
+        "operations": {"alerts": "read", "items": "read"},
+        "credential": {"kind": "api_key", "headers": ["X-Api-Key"]}
+      }
+    }
+  }
+}
+```
+
+Only pin code trusted to run in the server process. An install without a
+reviewed digest stays disabled and cannot be enabled. Use a new release
+with **update** for a reviewed replacement. Updates require the same
+fields as installs. Review destinations, operations, setup, capability
+changes and any publisher change before supplying the pin. The approval
+ceiling follows the broker approval format. Existing channel grants remain
+necessary. A plugin cannot grant itself access by declaring a tool.
+
+For **disable**, **enable** or **remove**, send only action, plugin, actor
+and expected. Removal keeps a tombstone, encrypted settings and history.
+Use **enable** to restore a reviewed release. For **rollback**, also set
+target to a previously installed digest. Supply reviewed_digest equal to
+target when the publisher or permissions differ. Incompatible saved setup
+fields prevent activation. History and pinned versions are retained.
+Replicas reconcile on notification and every 30 seconds. Access checks
+read PostgreSQL even when the listener is disconnected.
+
+To revert the schema, stop every replica and back up the registry first.
+The rollback script drops version history and job pins. An older binary
+will use its bundled defaults again, including previously disabled ones.
 
 ### Upgrading to channel grants
 
@@ -216,7 +281,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 
 Repeated failures in background loops (`slack.socket`, `queue.claim`, `queue.cleanup`, `slack.invitation`) are logged once a minute at most, with the number of `suppressed` repeats.
 
-**Worker recovery.** PostgreSQL grants a 30-second lease. Workers renew every 10 seconds during long calls. Each attempt has an eight-minute ceiling and ends earlier if the job expires. The normal investigation budget remains 90 seconds. On shutdown workers stop taking new jobs and have up to eight seconds to finish active work.
+**Worker recovery.** PostgreSQL grants a 30-second lease. Workers renew every 10 seconds during long calls. Each attempt has an eight-minute ceiling and ends earlier if the job expires. The [OpenRouter limits](openrouter.md) can shorten an attempt. Restart after changing them. Invalid combinations prevent startup. On shutdown workers stop taking new jobs and have up to eight seconds to finish active work.
 
 If renewal takes longer than five seconds or fails, check PostgreSQL connectivity and lock contention. After a crash another worker can claim eligible work when the last lease expires. Hoot records delivery uncertainty before contacting Slack. Leave those runs in `reconcile` so a verified echo can confirm the post. Never reset a consumed confirmation or resend an uncertain action.
 
@@ -375,3 +440,9 @@ INFO …:agent: investigation finished event="agent.run" model="google/flash" ou
 ```
 
 A reply cut off by the output token limit shows `reason="truncated_reply" finish="length"` instead, and no `agent.budget` line. A mockup refused for a tag outside the allowed list shows `reason="invalid_arguments" cause="unsupported_tag" tool="artifact_create_html"`. One refused for length shows `cause="oversize"`.
+
+## Slack handoff storage
+
+Apply migration 0027 and reapply the table grants above before deploying. All replicas need access to both handoff tables. Selections and random destination references expire after five minutes. Rows contain Slack identifiers, a selected permalink or a message fingerprint, and are deleted with the source run. They contain no destination transcript.
+
+To remove the tables, stop newer replicas and run [the handoff rollback](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0027_handoff.sql) with `psql -1` as the migration role. Outstanding references will stop working.

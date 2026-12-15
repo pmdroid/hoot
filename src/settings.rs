@@ -263,6 +263,7 @@ async fn stored_bundle(app: &App, provider: &str, scope: Option<i64>) -> anyhow:
         "SELECT c.revision, c.nonce, c.ciphertext, c.key_id
            FROM connection_credentials c JOIN workspace w USING (team_id)
           WHERE w.team_id = $1 AND w.generation = $2 AND c.provider = $3
+            AND NOT EXISTS(SELECT FROM plugin_installations i WHERE i.team_id=w.team_id AND i.plugin_id=c.provider AND i.state<>'enabled')
             AND ($4::bigint IS NULL OR (w.active AND EXISTS (
                 SELECT 1 FROM channel_settings s WHERE s.team_id=w.team_id AND s.generation=w.generation
                 AND s.active AND s.scope_revision=$4
@@ -307,7 +308,7 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
         .fetch_one(&app.db)
         .await?;
         ensure!(exists == configured, "inconsistent credential state");
-        if configured {
+        if configured && !crate::registry::disabled(app, provider).await? {
             let bundle = stored_bundle(app, provider, None).await?;
             let raw = Zeroizing::new(bundle.open(&app.config, provider, "active")?);
             if provider == "github" && raw.starts_with("server:") {
@@ -525,6 +526,9 @@ async fn test(State(app): State<App>, headers: HeaderMap, body: Body<TestRequest
     let session = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
     let provider = req.provider.name();
+    if crate::registry::disabled(&app, provider).await? {
+        return Err(stale());
+    }
     let start = std::time::Instant::now();
     let span = tracing::info_span!("connection", provider);
     let result = tracing::Instrument::instrument(test_connection(&app, session, req), span).await;
@@ -699,6 +703,9 @@ async fn persist_checked(
         return Err(stale());
     }
     let provider = candidate.selection.provider().name();
+    if crate::registry::disabled(app, provider).await? {
+        return Err(stale());
+    }
     let key = Zeroizing::new(candidate.key.open(&app.config, provider, &id.to_string())?);
     let oauth = matches!(provider, "github" | "linear") && key.starts_with("oauth:");
     let token = if oauth {

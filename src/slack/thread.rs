@@ -344,3 +344,9 @@ impl Client {
         Some(result)
     }
 }
+
+impl Thread {
+    pub(super) fn exact(mut self, ts: &str) -> Option<Value> {
+        self.messages.remove(&time(ts)?).filter(|m| m["ts"] == ts)
+    }
+}
