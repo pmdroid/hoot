@@ -28,9 +28,29 @@ pub(crate) const FIXTURE_APPROVAL: &str = r#"{
     },
     "app_fixture": {
       "origins": ["https://api.fixture.example"],
-      "operations": {"repo": "read"},
+      "operations": {"setup": "read", "members": "read", "repo": "read", "extra": "read", "plain": "read"},
       "credential": {"kind": "private_key",
-        "exchange": "https://api.fixture.example/app/installations/{installation}/access_tokens"}
+        "exchange": "https://api.fixture.example/app/installations/{installation}/access_tokens"},
+      "oauth": {"fixture_oauth": {
+        "authorization_url": "https://auth.fixture.example/oauth/authorize",
+        "token_url": "https://auth.fixture.example/oauth/token"}},
+      "connection": {
+        "resource": "owner",
+        "oauth": "fixture_oauth",
+        "discovery": "setup",
+        "prerequisites": ["members"],
+        "headers": {"X-Fixture": "yes"},
+        "exchange_body": {"permissions": {"contents": "read"}},
+        "exchange_extra": {
+          "repo": {"permissions": {"actions": "read"}},
+          "extra": {"permissions": {"deployments": "read"}}
+        },
+        "omit": [],
+        "paths": {},
+        "citations": {},
+        "labels": {},
+        "patterns": {"owner": "[a-z0-9-]+"}
+      }
     }
   }
 }"#;
@@ -51,6 +71,8 @@ struct Service {
     refresh: Mutex<String>,
     rotations: Mutex<usize>,
     creates: Mutex<usize>,
+    exchanges: Mutex<Vec<Value>>,
+    reject_extra: Mutex<bool>,
     public_key: Mutex<Option<jsonwebtoken::DecodingKey>>,
 }
 
@@ -167,7 +189,27 @@ async fn handle(
                 .unwrap()
                 .claims;
             assert_eq!(claims["iss"], "123");
+            let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let rejected = *service.reject_extra.lock().unwrap()
+                && request["permissions"]["actions"] == "read";
+            service.exchanges.lock().unwrap().push(request);
+            if rejected {
+                return json(403, json!({"error": "missing permission"}));
+            }
             json(201, json!({"token": "installation-token"}))
+        }
+        ("GET", "/app/installations") => {
+            assert_eq!(auth, "Bearer discovery-jwt");
+            json(200, json!([{"id": 42}]))
+        }
+        ("GET", "/members/acme") => json(200, json!({"ok": true})),
+        ("GET", "/plain/acme") => {
+            assert!(auth == "Bearer installation-token" || auth == "Bearer oauth-token");
+            json(200, json!({"ok": true}))
+        }
+        ("GET", "/extra/acme") => {
+            assert_eq!(auth, "Bearer installation-token");
+            json(200, json!({"ok": true}))
         }
         ("GET", "/repos/acme/hoot") => {
             assert_eq!(auth, "Bearer installation-token");
@@ -821,6 +863,193 @@ async fn private_keys_sign_on_the_host_and_exchange_for_installation_tokens() {
         .is_err()
     );
     server.abort();
+}
+
+async fn app_fixture_key(service: &Arc<Service>) -> String {
+    use rsa::{
+        RsaPrivateKey,
+        pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey, LineEnding},
+    };
+    let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();
+    let public = key.to_public_key().to_pkcs1_pem(LineEnding::LF).unwrap();
+    *service.public_key.lock().unwrap() =
+        Some(jsonwebtoken::DecodingKey::from_rsa_pem(public.as_bytes()).unwrap());
+    format!("app:123:42:{}", pem.as_str())
+}
+
+#[tokio::test]
+async fn token_exchanges_merge_operation_extras_and_share_prerequisite_tokens() {
+    let (service, url, server) = serve().await;
+    let key = app_fixture_key(&service).await;
+    let b = broker(&Memory::default(), &url);
+    let resource = json!({"owner": "acme"});
+    let repo = b
+        .connected_read(
+            "app_fixture",
+            "repo",
+            json!({"repo": "hoot"}),
+            &resource,
+            &key,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repo.data, json!({"name": "hoot"}));
+    assert_eq!(
+        service.log.lock().unwrap().as_slice(),
+        [
+            "POST /app/installations/42/access_tokens",
+            "GET /members/acme",
+            "GET /repos/acme/hoot"
+        ]
+    );
+    assert_eq!(
+        service.exchanges.lock().unwrap().as_slice(),
+        [json!({"permissions": {"contents": "read", "actions": "read"}})]
+    );
+    service.log.lock().unwrap().clear();
+    let plain = b
+        .connected_read("app_fixture", "plain", json!({}), &resource, &key)
+        .await
+        .unwrap();
+    assert_eq!(plain.data, json!({"ok": true}));
+    assert_eq!(
+        service.log.lock().unwrap().as_slice(),
+        [
+            "POST /app/installations/42/access_tokens",
+            "GET /plain/acme"
+        ]
+    );
+    assert_eq!(
+        service.exchanges.lock().unwrap().as_slice(),
+        [
+            json!({"permissions": {"contents": "read", "actions": "read"}}),
+            json!({"permissions": {"contents": "read"}})
+        ]
+    );
+    let extra = b
+        .connected_read("app_fixture", "extra", json!({}), &resource, &key)
+        .await
+        .unwrap();
+    assert_eq!(extra.data, json!({"ok": true}));
+    assert_eq!(
+        service.exchanges.lock().unwrap().last().unwrap(),
+        &json!({"permissions": {"contents": "read", "deployments": "read"}})
+    );
+    // Discovery uses the signed key directly and requests no exchange.
+    service.log.lock().unwrap().clear();
+    let discovery = b
+        .connected_read(
+            "app_fixture",
+            "setup",
+            json!({}),
+            &resource,
+            "Bearer discovery-jwt",
+        )
+        .await
+        .unwrap();
+    assert_eq!(discovery.data, json!({"id": "42"}));
+    assert_eq!(service.exchanges.lock().unwrap().len(), 3);
+    assert_eq!(
+        service.log.lock().unwrap().as_slice(),
+        ["GET /app/installations"]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn rejected_widened_exchange_fails_only_that_call() {
+    let (service, url, server) = serve().await;
+    let key = app_fixture_key(&service).await;
+    let b = broker(&Memory::default(), &url);
+    let resource = json!({"owner": "acme"});
+    *service.reject_extra.lock().unwrap() = true;
+    assert!(
+        b.connected_read(
+            "app_fixture",
+            "repo",
+            json!({"repo": "hoot"}),
+            &resource,
+            &key
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        service.exchanges.lock().unwrap().as_slice(),
+        [json!({"permissions": {"contents": "read", "actions": "read"}})]
+    );
+    service.log.lock().unwrap().clear();
+    let plain = b
+        .connected_read("app_fixture", "plain", json!({}), &resource, &key)
+        .await
+        .unwrap();
+    assert_eq!(plain.data, json!({"ok": true}));
+    assert_eq!(
+        service.exchanges.lock().unwrap().last().unwrap(),
+        &json!({"permissions": {"contents": "read"}})
+    );
+    assert_eq!(
+        service.log.lock().unwrap().as_slice(),
+        [
+            "POST /app/installations/42/access_tokens",
+            "GET /plain/acme"
+        ]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn oauth_connections_make_no_exchange_request() {
+    let (service, url, server) = serve().await;
+    let b = broker(&Memory::default(), &url);
+    let resource = json!({"owner": "acme"});
+    let plain = b
+        .connected_read(
+            "app_fixture",
+            "plain",
+            json!({}),
+            &resource,
+            "Bearer oauth-token",
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain.data, json!({"ok": true}));
+    assert!(service.exchanges.lock().unwrap().is_empty());
+    assert_eq!(service.log.lock().unwrap().as_slice(), ["GET /plain/acme"]);
+    server.abort();
+}
+
+#[test]
+fn exchange_extras_are_validated_and_pinned_to_approval() {
+    let approvals = policy::parse(FIXTURE_APPROVAL).unwrap();
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let registry = Registry::new(manifest::parse(&manifest.to_string()).unwrap(), &approvals);
+    assert!(registry.rejected().is_empty(), "{:?}", registry.rejected());
+    assert!(registry.get("app_fixture").is_ok());
+    let path = "/plugins/2/connection/exchange_extra";
+    for value in [
+        json!({"missing": {"x": 1}}),
+        json!({"members": {"x": 1}}),
+        json!({"setup": {"x": 1}}),
+        json!({"repo": "not-an-object"}),
+        json!({"repo": {"permissions": {"contents": "write"}}}),
+        json!({"repo": {"permissions": "read"}}),
+    ] {
+        let mut bad = manifest.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        let registry = Registry::new(manifest::parse(&bad.to_string()).unwrap(), &approvals);
+        assert_eq!(registry.rejected().len(), 1, "{bad}");
+        assert!(registry.get("app_fixture").is_err());
+    }
+    let mut approval: Value = serde_json::from_str(FIXTURE_APPROVAL).unwrap();
+    *approval
+        .pointer_mut("/plugins/app_fixture/connection/exchange_extra/repo")
+        .unwrap() = json!({"permissions": {"deployments": "read"}});
+    let altered = policy::parse(&approval.to_string()).unwrap();
+    let registry = Registry::new(manifest::parse(&manifest.to_string()).unwrap(), &altered);
+    assert_eq!(registry.rejected().len(), 1);
+    assert!(registry.get("app_fixture").is_err());
 }
 
 #[test]

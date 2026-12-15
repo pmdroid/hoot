@@ -58,6 +58,38 @@
             "checks": "read"
           }
         },
+        "exchange_extra": {
+          "workflows": {
+            "permissions": {
+              "actions": "read"
+            }
+          },
+          "runs": {
+            "permissions": {
+              "actions": "read"
+            }
+          },
+          "run": {
+            "permissions": {
+              "actions": "read"
+            }
+          },
+          "attempt": {
+            "permissions": {
+              "actions": "read"
+            }
+          },
+          "jobs": {
+            "permissions": {
+              "actions": "read"
+            }
+          },
+          "job": {
+            "permissions": {
+              "actions": "read"
+            }
+          }
+        },
         "omit": [
           "patch",
           "url",
