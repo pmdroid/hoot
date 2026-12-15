@@ -3,6 +3,7 @@
 bootstrap:
 	bun --version
 	npm --prefix ui ci --ignore-scripts --no-audit --no-fund
+	npm --prefix packages/sdk ci --ignore-scripts --no-audit --no-fund
 	cargo fmt --version
 	cargo clippy --version
 	cargo build --locked

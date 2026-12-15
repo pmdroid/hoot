@@ -17,7 +17,7 @@ A synchronous run receives the operation, JSON arguments and previously fetched 
 
 From the Hoot repository root, use Bun 1.3 to run `bun test packages/sdk` and build with `bun packages/sdk/build.ts <id> <output.js> [entry.ts]`. The entry defaults to `plugins/<id>/index.ts` and must be inside the repository. The output is a single script defining `globalThis.hootRun`. Only build reviewed source. Bundling does not type-check TypeScript or guarantee QuickJS compatibility. Exercise the final bundle in the Rust tests.
 
-A new service needs an explicit host operation policy and Rig registration. This contract does not allow arbitrary uploads, network destinations, self-declared write approval or access to OAuth tokens.
+A new service needs an explicit host operation policy. Rig registration from the tool manifest below is in progress; until it lands, the host also lists each tool in Rust. This contract does not allow arbitrary uploads, network destinations, self-declared write approval or access to OAuth tokens.
 
 ## REST reads
 
@@ -49,6 +49,52 @@ The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/provide
 4. Add Bun tests beside the plugin and Rust tests that run the built bundle.
 
 Each pull request then builds without waiting for other providers. Test-only bundles go in `FIXTURES` with an explicit entry path.
+
+## Declaring tools and provider instructions
+
+The model-facing metadata for a provider lives in `plugins/<id>/tools.ts`, next to the planner. Import it from `@pmdroid/hoot/tools`. This module uses Zod and runs only in Bun at build time. Never import it from `index.ts`, so neither Zod nor schema generation enters a QuickJS bundle.
+
+```ts
+import { defineTools, tool, z } from "@pmdroid/hoot/tools";
+import plugin from "./index";
+
+export default defineTools({
+  plugin,
+  displayName: "Sample",
+  description: "Open items from the sample service.",
+  instructions: "Prefer small limits and say when results are partial.",
+  tools: [
+    tool({
+      name: "list_items",
+      operation: "items",
+      access: "read",
+      capabilities: ["sample"],
+      description: "List open items. Use sample_account for the connected account instead.",
+      input: z.strictObject({
+        limit: z.number().int().min(1).max(10).optional().describe("Items to return, 1 to 10."),
+      }),
+      example: { limit: 3 },
+    }),
+  ],
+  legacy: { sample_items: "list_items" },
+});
+```
+
+- `name` is local. The advertised name is `<provider>_<name>`, at most 64 characters.
+- `description` says when to use the tool and which tool to use instead, in up to 600 characters. Do not add an example yourself.
+- `input` must be a `z.strictObject`. Every field needs `.describe()` and the constraints the host enforces: ranges, patterns, choices and which fields are optional. Transforms, defaults, dates and other values JSON Schema cannot express are rejected.
+- `example` is checked against the schema. The manifest appends `Example arguments: {...}` to the description Rig sends, because models often ignore JSON Schema `examples`.
+- `access` is `read` or `write`. A write still needs the host's confirmation and receipt. Declaring it does not grant it.
+- `capabilities` names the host connections or permissions that enable the tool, such as `datadog` or `writer`.
+- `operation` binds the tool to a planner operation. It stays stable when the advertised name changes. `defineRestPlugin` lists its operations automatically. A GraphQL plugin passes `operations` to `definePlugin`.
+- `legacy` maps former advertised names to a current local name. The host accepts them from stored proposals and replays but never advertises them.
+- `instructions` are optional, at most 1,500 characters, and are meant for the model only when this provider's tools are enabled.
+
+`defineTools` throws on duplicate or reserved names, host-owned provider ids such as `slack`, unknown operations, invalid schemas, unsupported access modes, missing descriptions, mismatched examples and oversized text. A plugin without `tools.ts` keeps building unchanged.
+
+`build.rs` runs [tools-build.ts](https://github.com/pmdroid/hoot/blob/main/packages/sdk/tools-build.ts), which loads every `plugins/<id>/tools.ts` and writes `$OUT_DIR/tools.json`. Adding or changing a tool does not require editing a list in Rust. The provider id must match the directory. The manifest is versioned and deterministic. It contains ids, prose, JSON Schemas, examples, bindings and legacy names. It never contains credentials, runtime data or code. Inspect it with `bun packages/sdk/tools-build.ts /tmp/hoot-tools.json`.
+
+The [Datadog REST](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/datadog/tools.ts) and [GraphQL](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/graphql/tools.ts) fixtures show complete declarations. [tool-cases.json](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/tool-cases.json) lists arguments that the Bun tests check against the generated schemas and the Rust tests check against host validation. Add cases there when you change a constraint.
 
 ## Declaring app authentication
 

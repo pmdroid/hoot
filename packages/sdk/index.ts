@@ -13,8 +13,13 @@ export type Step =
   | { read: { operation: string; options: Record<string, ReadOption> } }
   | { done: { data: unknown; link: string } };
 
-export interface Plugin {
+export interface Plugin<Operation extends string = string> {
   id: string;
+  /**
+   * Operations this planner handles. Optional for GraphQL plugins during
+   * migration. Tool declarations can bind only to listed operations.
+   */
+  operations?: readonly Operation[];
   run(input: Invocation): Step;
 }
 
@@ -28,11 +33,24 @@ function plain(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-export function definePlugin(plugin: Plugin): Plugin {
-  if (!NAME.test(plugin.id) || typeof plugin.run !== "function") {
+function operationList(value: unknown): readonly string[] {
+  if (
+    !Array.isArray(value) ||
+    value.some((op) => typeof op !== "string" || !OPERATION.test(op)) ||
+    new Set(value).size !== value.length
+  )
+    throw new Error("Invalid plugin registration");
+  return Object.freeze([...value]);
+}
+
+export function definePlugin<const Operation extends string = string>(
+  plugin: Plugin<Operation>,
+): Plugin<Operation> {
+  if (!plain(plugin) || !NAME.test(plugin.id) || typeof plugin.run !== "function") {
     throw new Error("Invalid plugin registration");
   }
-  return Object.freeze(plugin);
+  if (plugin.operations === undefined) return Object.freeze({ ...plugin });
+  return Object.freeze({ ...plugin, operations: operationList(plugin.operations) as readonly Operation[] });
 }
 
 export function register(plugin: Plugin, expectedId: string) {
@@ -69,7 +87,10 @@ function options(value: unknown): Record<string, ReadOption> {
  * The host owns endpoints, credentials, retries, response limits and links,
  * and rejects any operation or option it has not approved.
  */
-export function defineRestPlugin(id: string, handlers: Record<string, RestHandler>): Plugin {
+export function defineRestPlugin<Handlers extends Record<string, RestHandler>>(
+  id: string,
+  handlers: Handlers,
+): Plugin<Extract<keyof Handlers, string>> {
   if (!plain(handlers)) throw new Error("Invalid plugin registration");
   for (const [operation, handler] of Object.entries(handlers)) {
     if (
@@ -82,6 +103,7 @@ export function defineRestPlugin(id: string, handlers: Record<string, RestHandle
   }
   return definePlugin({
     id,
+    operations: Object.keys(handlers) as Extract<keyof Handlers, string>[],
     run({ operation, args, results }) {
       if (typeof operation !== "string" || !has(handlers, operation))
         throw new Error("Unknown REST operation");

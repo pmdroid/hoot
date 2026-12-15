@@ -43,6 +43,25 @@ fn main() {
         .expect("Building plugin authentication metadata requires Bun 1.3");
     assert!(auth.success(), "Plugin metadata build failed");
 
+    // Model-facing tool metadata. tools-build.ts loads every
+    // `plugins/<id>/tools.ts`, so adding tools needs no change here. Zod and
+    // schema generation stay in Bun and never enter a QuickJS bundle.
+    for (file, args) in [
+        ("tools.json", None),
+        ("tool-fixtures.json", Some("--fixtures")),
+    ] {
+        let status = Command::new("bun")
+            .arg("packages/sdk/tools-build.ts")
+            .arg(output.join(file))
+            .args(args)
+            .status()
+            .expect("Building the tool manifest requires Bun 1.3");
+        assert!(
+            status.success(),
+            "Tool manifest build failed. Run make bootstrap to install the SDK dependencies"
+        );
+    }
+
     for id in PLUGINS {
         bundle(id, None, &output);
     }
