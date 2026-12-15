@@ -17,7 +17,22 @@ export default defineHttpPlugin("http_fixture", {
       params: { project: text(args.project) },
       query: { limit: 5, state: "open" },
     }),
-    project: items,
+    next: (pages, args) =>
+      pages.at(-1)?.next
+        ? {
+            params: { project: text(args.project) },
+            query: { limit: 5, state: text(pages.at(-1).next) },
+          }
+        : null,
+    project: (_, _args, pages) => ({ items: pages.flatMap((page) => items(page).items) }),
+  },
+  detail: {
+    plan: (args) => ({ params: { project: text(args.project) }, query: { id: text(args.id) } }),
+    next: (pages, args) =>
+      pages.at(-1)?.next
+        ? { params: { project: text(args.project) }, query: { id: text(pages.at(-1).next) } }
+        : null,
+    project: (_, _args, pages) => ({ title: text(pages.at(-1).title) }),
   },
   search: { plan: (args) => ({ body: { query: text(args.query) } }), project: items },
   graph: {

@@ -272,6 +272,10 @@ pub(super) async fn authorization(
     let (client_id, secret) = secrets(broker, plugin, connection).await?;
     let lock = broker.store.lock_grant(plugin, connection).await?;
     let current = Token::decode(lock.current().context("connection has no grant")?)?;
+    ensure!(
+        access == Access::Read || current.writes,
+        "write consent changed"
+    );
     if current.fresh() {
         return Ok(current.header());
     }

@@ -17,6 +17,11 @@ export const oauth = defineAccess({
   }),
   operations: {
     items: http.get(API, "/v1/projects/{project}/items", { query: ["limit", "state"] }),
+    detail: http.get(API, "/v1/projects/{project}/detail", {
+      query: ["id"],
+      timeoutMs: 500,
+      maxBytes: 1024,
+    }),
     search: http.post("read", API, "/v1/search", { maxBytes: 65536 }),
     graph: http.graphql(
       API,

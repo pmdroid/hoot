@@ -198,7 +198,42 @@ impl Store for PgStore {
 
     async fn save_grant(&self, plugin: &str, connection: &str, value: &str) -> anyhow::Result<()> {
         let mut tx = self.0.db.begin().await?;
+        // A new consent can select a different account. Advance the vault
+        // generation with the grants so even reapproval cannot revive old jobs.
+        // Token refresh uses Held::replace and keeps the generation.
+        let fields = vault::load_in(&self.0, &mut tx, plugin, connection).await?;
         let previous = self.locked(&mut tx, plugin, connection).await?;
+        if let Some(fields) = fields {
+            let revision: Option<i64> = sqlx::query_scalar(
+                "UPDATE workspace SET revision=GREATEST(revision,$3)+1
+                 WHERE team_id=$1 AND generation=$2 AND EXISTS (
+                     SELECT FROM channel_grants WHERE team_id=$1 AND generation=$2
+                     AND plugin_id=$4 AND connection_id=$5 AND origin='plugin')
+                 RETURNING revision",
+            )
+            .bind(&self.0.config.team_id)
+            .bind(self.0.config.generation)
+            .bind(fields.revision)
+            .bind(plugin)
+            .bind(connection)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(revision) = revision {
+                vault::replace(
+                    &self.0,
+                    &mut tx,
+                    plugin,
+                    connection,
+                    revision,
+                    &fields.fields,
+                )
+                .await?;
+                sqlx::query("UPDATE channel_grants SET approved=false, connection_revision=$5
+                            WHERE team_id=$1 AND generation=$2 AND plugin_id=$3 AND connection_id=$4 AND origin='plugin'")
+                    .bind(&self.0.config.team_id).bind(self.0.config.generation).bind(plugin).bind(connection).bind(revision)
+                    .execute(&mut *tx).await?;
+            }
+        }
         self.upsert(&mut tx, plugin, connection, previous.map(|(r, _)| r), value)
             .await?;
         tx.commit().await?;
@@ -344,6 +379,18 @@ pub(super) async fn callback(
     } else {
         Redirect::to(&format!("/?plugin={plugin}&plugin_oauth=failed"))
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture_fields(app: &App, plugin: &str, revision: i64) -> anyhow::Result<()> {
+    let mut tx = app.db.begin().await?;
+    let fields = Fields::from([(
+        "client_secret".into(),
+        Zeroizing::new(b"client-canary".to_vec()),
+    )]);
+    vault::replace(app, &mut tx, plugin, "shared", revision, &fields).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 #[cfg(test)]

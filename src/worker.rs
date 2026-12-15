@@ -1,5 +1,6 @@
 //! A claimed job is a snapshot, never an authorization grant. Recheck the live
 //! audience and scope at provider and delivery boundaries without holding locks.
+mod http;
 use anyhow::{Context as _, Result, ensure};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
@@ -30,7 +31,10 @@ pub(crate) async fn query(
     commit: Option<&serde_json::Value>,
 ) -> Result<crate::providers::apps::Summary, Failure> {
     if let crate::tools::Action::Plugin(call) = action {
-        return plugin(app, job, call, commit).await;
+        if commit.is_some() {
+            return Err(Failure::Revoked);
+        }
+        return plugin(app, job, call, None).await;
     }
     let provider = action.provider();
     // Each denial ends the run as revoked. Log which check refused it.
@@ -100,12 +104,27 @@ pub(crate) async fn query(
 /// plugin's read or write grant here, then the invocation against this
 /// build's manifest, its connection and capabilities on the live grants, and
 /// the plugin's result.
-async fn plugin(
+pub(crate) async fn plugin(
     app: &App,
     job: &Job,
     call: &crate::tools::Invocation,
-    commit: Option<&serde_json::Value>,
+    commit: Option<(&serde_json::Value, uuid::Uuid)>,
 ) -> Result<crate::providers::apps::Summary, Failure> {
+    let live = plugin_scope(app, job, call).await?;
+    if app.tools.registry.get(&call.plugin).is_ok() {
+        http::run(app, job, &live, call, commit).await
+    } else {
+        app.tools
+            .execute(call, &live, commit.map(|(target, _)| target))
+            .await
+    }
+}
+
+async fn plugin_scope(
+    app: &App,
+    job: &Job,
+    call: &crate::tools::Invocation,
+) -> Result<crate::Workspace, Failure> {
     let access = if call.writes {
         Access::Write
     } else {
@@ -125,7 +144,11 @@ async fn plugin(
         tracing::info!(event = "policy.deny", plugin = %call.plugin, reason = "policy", "plugin call denied");
         return Err(Failure::Revoked);
     }
-    app.tools.execute(call, &w, commit).await
+    let grant = w.grant(&call.plugin, access).ok_or(Failure::Revoked)?;
+    http::current(app, grant)
+        .await
+        .map_err(|_| Failure::Revoked)?;
+    Ok(w)
 }
 
 fn source(job: &Job) -> Source {
@@ -150,6 +173,11 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
         return Err(e);
     }
     let live = queue::live_workspace(app, job).await?;
+    if let Some(grants) = &job.grants {
+        for grant in grants.iter() {
+            http::current(app, grant).await?;
+        }
+    }
     for &op in ops {
         if !policy::allow(app, &live, &policy::Request::job(job, op), &app.db).await? {
             tracing::info!(
@@ -205,6 +233,7 @@ fn trim_history(history: &mut Vec<crate::Turn>) {
 }
 
 fn response(
+    registry: &crate::broker::Registry,
     text: &str,
     links: &std::collections::BTreeMap<String, String>,
     source: &Source,
@@ -249,7 +278,7 @@ fn response(
             break;
         };
         if let Some(url) = links.get(id)
-            && crate::slack::citation(url, source).is_some()
+            && (registry.citation(url).is_some() || crate::slack::citation(url, source).is_some())
         {
             answer.push_str(&format!("<{url}>"));
         }
@@ -412,7 +441,12 @@ async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Re
             {
                 return Ok(Read::notice(crate::visuals::NO_MARKUP.into()));
             }
-            let mut text = response(&answer.text, &notes.links, &source(job))?;
+            let mut text = response(
+                &app.tools.registry,
+                &answer.text,
+                &notes.links,
+                &source(job),
+            )?;
             if notes.setup {
                 text.push_str(&format!(
                     " Open <{}> to manage connections.",
@@ -904,7 +938,13 @@ mod tests {
             "Intro ".repeat(100).trim()
         );
         assert_eq!(
-            response(&body, &Default::default(), &Source::all_projects()).unwrap(),
+            response(
+                &crate::broker::Registry::bundled(),
+                &body,
+                &Default::default(),
+                &Source::all_projects()
+            )
+            .unwrap(),
             body.replace(" <@U1>", "")
         );
     }
@@ -924,9 +964,18 @@ mod tests {
             ("bad".into(), "https://example.invalid".into()),
         ]);
         let plain = "42 timeouts between 10:00 and 10:30 UTC.";
-        assert_eq!(response(plain, &links, &source).unwrap(), plain);
         assert_eq!(
-            response("See [[ref:issue]].", &links, &source).unwrap(),
+            response(&crate::broker::Registry::bundled(), plain, &links, &source).unwrap(),
+            plain
+        );
+        assert_eq!(
+            response(
+                &crate::broker::Registry::bundled(),
+                "See [[ref:issue]].",
+                &links,
+                &source
+            )
+            .unwrap(),
             format!("See <{url}>.")
         );
         for token in [
@@ -938,7 +987,13 @@ mod tests {
             "WWW.bad.test",
         ] {
             assert_eq!(
-                response(&format!("Result. {token}"), &links, &source).unwrap(),
+                response(
+                    &crate::broker::Registry::bundled(),
+                    &format!("Result. {token}"),
+                    &links,
+                    &source
+                )
+                .unwrap(),
                 "Result."
             );
         }

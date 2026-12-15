@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use super::{extra::Context, *};
 use crate::{
     Workspace,
+    broker::{self, bundled_source as bundle},
     providers::apps::Summary,
     queue,
     tools::{Action, INVOCATION_VERSION, Invocation},
@@ -84,19 +85,6 @@ impl Call {
             Self::Lookup(_) | Self::Recent(_) => false,
         }
     }
-}
-
-/// The reviewed QuickJS bundle of `plugin`, as registered by `build.rs`.
-fn bundle(plugin: &str) -> Option<crate::plugins::Bundle> {
-    let find = |list: &[(&'static str, &'static str)]| {
-        list.iter()
-            .find(|(id, _)| *id == plugin)
-            .map(|&(id, source)| crate::plugins::Bundle { id, source })
-    };
-    let found = find(crate::plugins::BUNDLES);
-    #[cfg(test)]
-    let found = found.or_else(|| find(crate::plugins::FIXTURE_BUNDLES));
-    found
 }
 
 /// A host operation a manifest tool may bind to. `parse` deserializes the raw
@@ -217,12 +205,16 @@ impl Declared {
     /// named by an approved live grant of this tool's own plugin. A plugin can
     /// narrow access with capabilities but never widen it.
     fn enabled(&self, w: &Workspace) -> bool {
-        let enabled = |gate| w.capable(&self.provider, gate);
-        let base = match &self.host {
-            Host::Bound(b) => enabled(b.gate),
+        match &self.host {
+            Host::Bound(b) => {
+                w.capable(&self.provider, b.gate)
+                    && self
+                        .capabilities
+                        .iter()
+                        .all(|c| w.capable(&self.provider, c))
+            }
             Host::Generic { .. } => self.grant(w).is_some(),
-        };
-        base && self.capabilities.iter().all(|c| enabled(c))
+        }
     }
 
     /// The approved live grant a generic call runs through: the plugin's read
@@ -233,7 +225,16 @@ impl Declared {
         } else {
             crate::Access::Read
         };
-        w.grant(&self.provider, access)
+        let mut grants = w
+            .approved()
+            .filter(|g| g.plugin == self.provider && g.operation == access);
+        let grant = grants.next()?;
+        (grants.next().is_none()
+            && self
+                .capabilities
+                .iter()
+                .all(|c| grant.capabilities.contains(c)))
+        .then_some(grant)
     }
 
     /// Check raw model arguments against the declared schema, then the host
@@ -278,6 +279,9 @@ struct Provider {
 
 /// The reviewed tool manifest loaded once per process.
 pub(crate) struct Catalog {
+    pub(crate) registry: Arc<broker::Registry>,
+    #[cfg(test)]
+    pub(crate) endpoint: Option<String>,
     revision: String,
     providers: Vec<Provider>,
     /// Approved former names mapped to their current advertised name.
@@ -317,6 +321,10 @@ impl Catalog {
     /// conflicting declaration rejects the whole manifest, so replicas of one
     /// build either all offer the same tools or all refuse to start.
     pub(crate) fn parse(text: &str) -> Result<Self> {
+        Self::with_registry(text, broker::Registry::bundled())
+    }
+
+    pub(crate) fn with_registry(text: &str, registry: Arc<broker::Registry>) -> Result<Self> {
         let raw: RawManifest = serde_json::from_str(text).context("invalid tool manifest")?;
         ensure!(raw.version == VERSION, "unsupported tool manifest version");
         let revision = format!("{:x}", Sha256::digest(text.as_bytes()));
@@ -354,7 +362,24 @@ impl Catalog {
                     "{} binds an operation its planner does not list",
                     t.name
                 );
-                tools.push(declare(&p.id, &revision, t, &mut names)?);
+                let tool = declare(&p.id, &revision, t, &mut names)?;
+                if matches!(tool.host, Host::Generic { .. }) {
+                    ensure!(
+                        !registry.rejected().iter().any(|(id, _)| id == &p.id),
+                        "unapproved plugin access"
+                    );
+                    if let Ok(declaration) = registry.get(&p.id) {
+                        let op = declaration
+                            .operations
+                            .get(&tool.operation)
+                            .context("missing broker operation")?;
+                        ensure!(
+                            tool.writes == (op.access == broker::manifest::Access::Write),
+                            "conflicting broker access"
+                        );
+                    }
+                }
+                tools.push(tool);
             }
             ensure!(
                 p.write_instructions.is_none() || tools.iter().any(|t| t.writes),
@@ -387,6 +412,9 @@ impl Catalog {
         }
         providers.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Self {
+            registry,
+            #[cfg(test)]
+            endpoint: None,
             revision,
             providers,
             legacy,
@@ -425,6 +453,29 @@ impl Catalog {
             return Err(Failure::Revoked);
         }
         Ok(tool)
+    }
+
+    fn http_grant<'a>(&self, tool: &Declared, live: &'a Workspace) -> Option<&'a crate::Grant> {
+        let grant = tool.grant(live)?;
+        let declaration = self.registry.get(&tool.provider).ok()?;
+        let operation = declaration.operations.get(&tool.operation)?;
+        operation.supports(&grant.resource).then_some(grant)
+    }
+
+    pub(crate) fn verify_http<'a>(
+        &self,
+        call: &Invocation,
+        live: &'a Workspace,
+        result: Option<&Value>,
+    ) -> Result<&'a crate::Grant, Failure> {
+        let tool = self.verify(call, live)?;
+        let Host::Generic { output, .. } = &tool.host else {
+            return Err(Failure::Revoked);
+        };
+        if result.is_some_and(|data| !output.check(data)) {
+            return Err(Failure::App("plugin"));
+        }
+        self.http_grant(tool, live).ok_or(Failure::Revoked)
     }
 
     /// Run one verified generic invocation. Reads return their checked
@@ -482,7 +533,12 @@ impl Catalog {
 
     /// The tools and guidance for one run, from the channel's live workspace.
     pub(super) fn offer(self: &Arc<Self>, w: &Workspace) -> Offer {
-        self.select(|t| t.enabled(w))
+        self.select(|tool| match &tool.host {
+            Host::Generic { .. } if self.registry.get(&tool.provider).is_ok() => {
+                self.http_grant(tool, w).is_some()
+            }
+            _ => tool.enabled(w),
+        })
     }
 
     /// The OpenRouter model check: only the fixed-channel Sentry lookup,

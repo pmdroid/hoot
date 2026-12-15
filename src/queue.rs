@@ -314,6 +314,7 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
          JOIN queue_runs r USING (team_id, generation, channel, scope_revision)
          WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3 AND r.token=$4
             AND r.stage=$5 AND r.channel=$6 AND r.scope_revision=$7
+            AND r.actor=$8 AND r.root=$9 AND r.grants=$10
             AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
     )
     .bind(&app.config.team_id)
@@ -323,6 +324,9 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
     .bind(job.stage.as_str())
     .bind(&job.channel)
     .bind(job.scope_revision)
+    .bind(&job.actor)
+    .bind(&job.root)
+    .bind(&job.grants)
     .fetch_one(&app.db)
     .await?
     .for_channel())
