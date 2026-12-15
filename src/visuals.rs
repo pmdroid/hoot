@@ -1,0 +1,710 @@
+//! Requested visuals. The current speaker asks for a mockup or diagram, the
+//! model writes a static fragment and Hoot renders it once. The validated PNG
+//! is posted inline in the same thread with Download HTML and Regenerate.
+//!
+//! The request, HTML source and PNG are sealed with the installation key and
+//! expire with the queue run. Slack only ever sees an opaque handle. Markup
+//! never reaches Slack text, fallback text, logs or errors.
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chacha20poly1305::{
+    XChaCha20Poly1305, XNonce,
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
+};
+use rand::RngCore;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    App, Config, Delivery, Event, FileError, Job, Operation, VisualPost,
+    agent::{Failure, Notes},
+    artifacts::{self, Renderer},
+    queue, worker,
+};
+
+pub const MAX_VERSIONS: i32 = 20;
+pub const DOWNLOAD: &str = "hoot_visual_download";
+pub const REGENERATE: &str = "hoot_visual_regenerate";
+pub const BLOCK: &str = "hoot_visual";
+
+pub const RENDER_FAILED: &str = "I couldn’t render the visual this time. Try again in a moment.";
+pub const NO_MARKUP: &str = "I prepared a visual but can’t show its markup here. Ask me to draw it again and I’ll post it as an image.";
+const UPLOAD_SCOPE: &str = "I rendered the visual but couldn’t upload it to Slack. Ask a Slack admin to add the files:write scope to Hoot, then ask again.";
+const UPLOAD_FAILED: &str =
+    "I rendered the visual but Slack didn’t accept the upload. Try again in a moment.";
+const STALE: &str =
+    "This visual expired or this channel’s access changed. Mention @Hoot to ask for a new one.";
+const REQUESTER: &str = "Only the person who asked for this visual can use these buttons.";
+const THREAD: &str = "That button doesn’t belong to this thread.";
+const SUPERSEDED: &str = "A newer version of this visual exists or is being made. Use the buttons on the latest version.";
+const LIMIT: &str = "This visual reached its version limit. Mention @Hoot to ask for a new one.";
+const DOWNLOAD_SCOPE: &str = "I couldn’t send the HTML file. Ask a Slack admin to add the files:write and im:write scopes to Hoot.";
+const DOWNLOAD_FAILED: &str = "I couldn’t send the HTML file. Try again in a moment.";
+
+/// A rendered version held for the rest of this run.
+pub(crate) struct Visual {
+    pub html: String,
+    pub png: Vec<u8>,
+}
+
+/// Words that name a visual result. Only checked on the current human message.
+pub(crate) fn requested(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.split(|c: char| !c.is_alphanumeric() && c != '-')
+        .any(|word| {
+            [
+                "mockup",
+                "mock-up",
+                "mockups",
+                "diagram",
+                "diagrams",
+                "wireframe",
+                "wireframes",
+                "visual",
+                "visualize",
+                "visualise",
+                "visualization",
+                "visualisation",
+                "sketch",
+                "draw",
+                "render",
+                "image",
+                "picture",
+                "png",
+                "chart",
+                "flowchart",
+                "illustrate",
+                "illustration",
+            ]
+            .contains(&word)
+        })
+        || text.contains("mock up")
+}
+
+/// A visual is only made for someone talking to Hoot. Ambient posts in Smart
+/// or All mode, follow-up polls and other people's quotes never qualify.
+pub(crate) fn directed(job: &Job, reply_mode: &str) -> bool {
+    job.watch_parent.is_none()
+        && (job.mention || (reply_mode == "threads" && job.root != job.ts))
+        && requested(&job.text)
+}
+
+/// Record the model's fragment. One visual per message.
+pub(crate) fn stage_html(notes: &Mutex<Notes>, html: &str) -> Value {
+    let mut n = notes.lock().unwrap();
+    if n.visual.is_some() {
+        return json!({"generated":false,"reason":"This message already has a rendered visual. Hoot posts one visual per request."});
+    }
+    n.html = Some(html.to_owned());
+    json!({"generated":true,"next":"Call artifact_render once."})
+}
+
+/// Render the staged fragment at most once per run and keep the validated
+/// PNG. `allowed` comes from the human message, never from tool data.
+pub(crate) async fn render_once(
+    renderer: &dyn Renderer,
+    notes: &Mutex<Notes>,
+    allowed: bool,
+) -> Result<Value, Failure> {
+    if !allowed {
+        return Ok(
+            json!({"rendered":false,"reason":"Render only when the current speaker explicitly asks Hoot for a mockup, diagram or other visual."}),
+        );
+    }
+    let html = {
+        let n = notes.lock().unwrap();
+        if n.visual.is_some() {
+            return Ok(
+                json!({"rendered":true,"note":"Already rendered. Hoot posts it once. Reply with one short caption."}),
+            );
+        }
+        if n.draft.is_some() {
+            return Ok(
+                json!({"rendered":false,"reason":"A proposal is already pending in this message. Ask for the visual in a separate message."}),
+            );
+        }
+        n.html.clone().ok_or(Failure::App("HTML mockup"))?
+    };
+    match renderer.render(&html).await {
+        Ok(png) if artifacts::png(&png) => {
+            let bytes = png.len();
+            notes.lock().unwrap().visual = Some(Visual { html, png });
+            Ok(json!({"rendered":true,"png_bytes":bytes,
+                "posting":"Hoot posts the PNG in this thread with Download HTML and Regenerate buttons. No approval is needed. Reply with one short caption sentence and never repeat the HTML."}))
+        }
+        _ => {
+            notes.lock().unwrap().render_failed = true;
+            Err(Failure::App("visual renderer"))
+        }
+    }
+}
+
+/// The first short line of the model's reply, or the fragment's title.
+fn caption(model_text: &str, title: &str) -> String {
+    let line = model_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    if !line.is_empty()
+        && line.chars().count() <= 200
+        && !line.contains(['<', '>'])
+        && !line.contains("://")
+    {
+        line.to_owned()
+    } else {
+        title.to_owned()
+    }
+}
+
+fn aad(config: &Config, id: Uuid, field: &str) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        "hoot/visual/v1",
+        &config.team_id,
+        config.generation,
+        id,
+        field,
+        &config.key_id,
+    ))?)
+}
+
+/// Nonce followed by ciphertext, bound to this installation, row and field.
+pub(crate) fn seal(config: &Config, id: Uuid, field: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let aad = aad(config, id, field)?;
+    let mut out = nonce.to_vec();
+    out.extend(
+        XChaCha20Poly1305::new((&config.key).into())
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: bytes,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("visual encryption failed"))?,
+    );
+    Ok(out)
+}
+
+pub(crate) fn open(
+    config: &Config,
+    key_id: &str,
+    id: Uuid,
+    field: &str,
+    sealed: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(key_id == config.key_id, "wrong visual key version");
+    ensure!(sealed.len() > 24, "invalid sealed visual");
+    let (nonce, ciphertext) = sealed.split_at(24);
+    let aad = aad(config, id, field)?;
+    XChaCha20Poly1305::new((&config.key).into())
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("visual authentication failed"))
+}
+
+/// 192 random bits. Unrelated to the row, the run or the Slack message.
+pub(crate) fn handle() -> String {
+    let mut bytes = [0u8; 24];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub(crate) fn valid_handle(handle: &str) -> bool {
+    handle.len() == 32
+        && handle
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Source {
+    request: String,
+    html: String,
+}
+
+/// The regeneration a button run continues, from its trusted queue key.
+fn parent(job: &Job) -> Option<Uuid> {
+    let rest = job.ts.strip_prefix("button:regen:")?;
+    Uuid::parse_str(rest.split(':').next()?).ok()
+}
+
+/// Seal this run's visual inside its read lease. Returns the short caption
+/// that becomes the run's answer and shared history.
+pub(crate) async fn save(app: &App, job: &Job, visual: Visual, model_text: &str) -> Result<String> {
+    ensure!(artifacts::png(&visual.png), "invalid PNG");
+    let outline = artifacts::outline(&visual.html);
+    let caption = caption(model_text, &outline.title);
+    let mut tx = app.db.begin().await?;
+    let (parent, version) = match parent(job) {
+        Some(parent) => {
+            let version: i32 = sqlx::query_scalar(
+                "SELECT version FROM visual_artifacts WHERE id=$1 AND team_id=$2 AND generation=$3
+                 AND channel=$4 AND root=$5 AND actor=$6 AND regen_run=$7",
+            )
+            .bind(parent)
+            .bind(&job.team_id)
+            .bind(job.generation)
+            .bind(&job.channel)
+            .bind(&job.root)
+            .bind(&job.actor)
+            .bind(job.id)
+            .fetch_one(&mut *tx)
+            .await?;
+            (Some(parent), version + 1)
+        }
+        None => (None, 1),
+    };
+    ensure!(version <= MAX_VERSIONS, "version limit");
+    let id = Uuid::new_v4();
+    let source = serde_json::to_vec(&Source {
+        request: job.text.clone(),
+        html: visual.html,
+    })?;
+    let sealed_source = seal(&app.config, id, "source", &source)?;
+    let sealed_png = seal(&app.config, id, "png", &visual.png)?;
+    // A recovered read lease renders again and replaces its own earlier row.
+    sqlx::query("DELETE FROM visual_artifacts WHERE run_id=$1")
+        .bind(job.id)
+        .execute(&mut *tx)
+        .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO visual_artifacts(id,handle,run_id,parent,team_id,generation,channel,root,
+           scope_revision,actor,version,key_id,source,png,title,caption,alt_text)
+         SELECT $1,$2,r.id,$3,r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.actor,
+           $4,$5,$6,$7,$8,$9,$10
+         FROM queue_runs r WHERE r.id=$11 AND r.token=$12 AND r.stage='read'
+           AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
+    )
+    .bind(id)
+    .bind(handle())
+    .bind(parent)
+    .bind(version)
+    .bind(&app.config.key_id)
+    .bind(sealed_source)
+    .bind(sealed_png)
+    .bind(&outline.title)
+    .bind(&caption)
+    .bind(&outline.alt)
+    .bind(job.id)
+    .bind(job.token)
+    .execute(&mut *tx)
+    .await?;
+    ensure!(inserted.rows_affected() == 1, "read lease lost");
+    tx.commit().await?;
+    tracing::info!(run=%job.id, version, png_bytes = visual.png.len(), "visual rendered");
+    Ok(caption)
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct Stored {
+    id: Uuid,
+    handle: String,
+    version: i32,
+    key_id: String,
+    png: Vec<u8>,
+    title: String,
+    caption: String,
+    alt_text: String,
+    file_id: Option<String>,
+}
+
+/// The visual this send-stage run delivers, if any.
+pub(crate) async fn stored(app: &App, job: &Job) -> Result<Option<Stored>> {
+    Ok(sqlx::query_as(
+        "SELECT id,handle,version,key_id,png,title,caption,alt_text,file_id FROM visual_artifacts
+         WHERE run_id=$1 AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5
+           AND actor=$6 AND scope_revision=$7 AND expires_at > now()",
+    )
+    .bind(job.id)
+    .bind(&job.team_id)
+    .bind(job.generation)
+    .bind(&job.channel)
+    .bind(&job.root)
+    .bind(&job.actor)
+    .bind(job.scope_revision)
+    .fetch_optional(&app.db)
+    .await?)
+}
+
+/// Post one threaded message with the image and both buttons. The private
+/// upload happens before the uncertainty marker and its file ID is kept, so
+/// a retry reuses the same bytes and an ambiguous post is only reconciled.
+pub(crate) async fn deliver(app: &App, job: &Job, v: Stored) -> Result<()> {
+    if worker::authorized(app, job, &[Operation::Deliver, Operation::Upload])
+        .await
+        .is_err()
+    {
+        return queue::cancel(app, job).await;
+    }
+    let file = match v.file_id.clone() {
+        Some(file) => Ok(file),
+        None => {
+            let png = open(&app.config, &v.key_id, v.id, "png", &v.png)?;
+            ensure!(artifacts::png(&png), "invalid PNG");
+            let name = format!("visual-v{}.png", v.version);
+            match app.slack.upload_private(&name, &v.title, png).await {
+                Ok(file) => {
+                    sqlx::query(
+                        "UPDATE visual_artifacts SET file_id=$2 WHERE id=$1 AND file_id IS NULL",
+                    )
+                    .bind(v.id)
+                    .bind(&file)
+                    .execute(&app.db)
+                    .await?;
+                    Ok(file)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    };
+    let file = match file {
+        Ok(file) => file,
+        Err(FileError::Retry) => return queue::retry(app, job).await,
+        Err(e) => {
+            tracing::warn!(run=%job.id, reason=%e, "visual upload unavailable");
+            let text = if e == FileError::MissingScope {
+                UPLOAD_SCOPE
+            } else {
+                UPLOAD_FAILED
+            };
+            // Keep the shared history truthful about what the thread shows.
+            sqlx::query("UPDATE queue_runs SET answer=$3 WHERE id=$1 AND token=$2")
+                .bind(job.id)
+                .bind(job.token)
+                .bind(text)
+                .execute(&app.db)
+                .await?;
+            if !queue::mark_sending(app, job).await? {
+                return Ok(());
+            }
+            let delivery = app.slack.post(job, text).await;
+            return worker::settle(app, job, delivery).await;
+        }
+    };
+    if !queue::mark_sending(app, job).await? {
+        return Ok(());
+    }
+    let post = VisualPost {
+        file_id: file,
+        handle: v.handle,
+        title: v.title,
+        caption: v.caption,
+        alt_text: v.alt_text,
+        version: v.version,
+    };
+    let delivery = app.slack.post_visual(job, &post).await;
+    tracing::info!(run=%job.id, version=v.version, sent=matches!(delivery, Delivery::Sent(_)), "visual post");
+    worker::settle(app, job, delivery).await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Download,
+    Regenerate,
+}
+
+/// A visual button click from the authenticated Socket Mode stream.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Click {
+    pub kind: Kind,
+    pub handle: String,
+    pub actor: String,
+    pub channel: String,
+    pub message: String,
+    pub thread: Option<String>,
+    pub trigger: String,
+}
+
+/// Parse only what Slack authenticated. Never trust button text.
+pub(crate) fn click(p: &Value, team: &str, app_id: &str) -> Option<Click> {
+    use crate::slack::{timestamp, valid_id};
+    let [action] = p["actions"].as_array()?.as_slice() else {
+        return None;
+    };
+    let kind = match action["action_id"].as_str()? {
+        DOWNLOAD => Kind::Download,
+        REGENERATE => Kind::Regenerate,
+        _ => return None,
+    };
+    let handle = action["value"].as_str()?;
+    let actor = p["user"]["id"].as_str()?;
+    let channel = p["container"]["channel_id"].as_str()?;
+    let message = p["container"]["message_ts"].as_str()?;
+    let thread = match p["container"].get("thread_ts") {
+        Some(t) => Some(t.as_str().filter(|t| timestamp(t))?.to_owned()),
+        None => None,
+    };
+    let trigger = p["trigger_id"].as_str()?;
+    if p["type"] != "block_actions"
+        || p["team"]["id"] != team
+        || p["api_app_id"] != app_id
+        || p["container"]["type"] != "message"
+        || p["container"]["is_ephemeral"] == true
+        || action["type"] != "button"
+        || action["block_id"] != BLOCK
+        || !valid_handle(handle)
+        || !valid_id(actor, "UW")
+        || !valid_id(channel, "C")
+        || !timestamp(message)
+        || !(1..=80).contains(&trigger.len())
+        || !trigger
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+    {
+        return None;
+    }
+    Some(Click {
+        kind,
+        handle: handle.into(),
+        actor: actor.into(),
+        channel: channel.into(),
+        message: message.into(),
+        thread,
+        trigger: trigger.into(),
+    })
+}
+
+/// The stored version behind a handle, as seen at click time.
+#[derive(sqlx::FromRow, Debug, Clone)]
+pub(crate) struct Target {
+    pub id: Uuid,
+    pub channel: String,
+    pub root: String,
+    pub actor: String,
+    pub version: i32,
+    pub reply_ts: Option<String>,
+    /// The channel is active with the same source grants as at creation.
+    pub live: bool,
+    /// A newer version exists or is being made.
+    pub superseded: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// Durable inbox key and root of the queued button run.
+    Admit {
+        key: String,
+        root: String,
+    },
+    Deny(&'static str),
+}
+
+/// Stale before cross-thread before requester, so a replay elsewhere never
+/// learns more than that the button no longer applies.
+pub(crate) fn decide(click: &Click, target: Option<&Target>, minute: i64) -> Decision {
+    let Some(t) = target.filter(|t| t.live) else {
+        return Decision::Deny(STALE);
+    };
+    if t.channel != click.channel
+        || t.reply_ts.as_deref() != Some(click.message.as_str())
+        || click
+            .thread
+            .as_ref()
+            .is_some_and(|thread| *thread != t.root)
+    {
+        return Decision::Deny(THREAD);
+    }
+    if t.actor != click.actor {
+        return Decision::Deny(REQUESTER);
+    }
+    match click.kind {
+        // One private download per version per minute absorbs double clicks.
+        Kind::Download => Decision::Admit {
+            key: format!("button:download:{}:{minute}", t.id),
+            root: t.root.clone(),
+        },
+        Kind::Regenerate if t.superseded => Decision::Deny(SUPERSEDED),
+        Kind::Regenerate if t.version >= MAX_VERSIONS => Decision::Deny(LIMIT),
+        Kind::Regenerate => Decision::Admit {
+            key: format!("button:regen:{}:{}", t.id, click.trigger),
+            root: t.root.clone(),
+        },
+    }
+}
+
+/// Socket acknowledgement path: database work only, then a durable queue
+/// entry. Slack redeliveries and double clicks share the inbox key.
+pub(crate) async fn admit(app: &App, click: Click) -> Result<()> {
+    let cfg = &app.config;
+    let (target, minute): (Option<Target>, i64) = {
+        let target = sqlx::query_as::<_, Target>(
+            "SELECT v.id,v.channel,v.root,v.actor,v.version,r.reply_ts,
+               COALESCE(w.active AND w.scope_revision=v.scope_revision,false) AS live,
+               (v.regen_run IS NOT NULL AND EXISTS(SELECT FROM queue_runs q WHERE q.id=v.regen_run
+                  AND q.stage IN ('read','send','reconcile')))
+                 OR EXISTS(SELECT FROM visual_artifacts c WHERE c.parent=v.id) AS superseded
+             FROM visual_artifacts v JOIN queue_runs r ON r.id=v.run_id
+             LEFT JOIN channel_workspace w ON (w.team_id,w.generation,w.channel)=(v.team_id,v.generation,v.channel)
+             WHERE v.handle=$1 AND v.team_id=$2 AND v.generation=$3 AND v.expires_at > now()",
+        )
+        .bind(&click.handle)
+        .bind(&cfg.team_id)
+        .bind(cfg.generation)
+        .fetch_optional(&app.db)
+        .await?;
+        let minute: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM now())/60)::bigint")
+            .fetch_one(&app.db)
+            .await?;
+        (target, minute)
+    };
+    match decide(&click, target.as_ref(), minute) {
+        Decision::Admit { key, root } => {
+            let verb = match click.kind {
+                Kind::Download => "download",
+                Kind::Regenerate => "regenerate",
+            };
+            queue::admit(
+                app,
+                &Event {
+                    team_id: cfg.team_id.clone(),
+                    channel: click.channel,
+                    actor: click.actor,
+                    root,
+                    ts: key.clone(),
+                    event_id: key,
+                    text: format!("visual {verb} {}", click.handle),
+                    mention: true,
+                },
+            )
+            .await?;
+        }
+        Decision::Deny(text) => {
+            // Acknowledge first. The short notice is cosmetic and best effort.
+            let slack = app.slack.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    slack.ephemeral(&click.channel, &click.actor, click.thread.as_deref(), text),
+                )
+                .await;
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) enum Prepared {
+    /// Continue as a normal investigation of the original request.
+    Investigate(Box<Job>),
+    /// Handled privately. Nothing is posted to the thread.
+    Done,
+}
+
+/// Button runs only. Recheck the live actor, grants, channel and root
+/// against the stored version before anything leaves Hoot.
+pub(crate) async fn prepare(app: &App, job: &Job) -> Result<Option<Prepared>> {
+    let kind = if job.ts.starts_with("button:download:") {
+        Kind::Download
+    } else if job.ts.starts_with("button:regen:") {
+        Kind::Regenerate
+    } else {
+        return Ok(None);
+    };
+    let Some(handle) = job
+        .text
+        .strip_prefix(match kind {
+            Kind::Download => "visual download ",
+            Kind::Regenerate => "visual regenerate ",
+        })
+        .filter(|h| valid_handle(h))
+    else {
+        return Ok(Some(Prepared::Done));
+    };
+    let notify = |text: &'static str| async move {
+        let _ = app
+            .slack
+            .ephemeral(&job.channel, &job.actor, Some(&job.root), text)
+            .await;
+    };
+    let row: Option<(Uuid, i32, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT id,version,key_id,source FROM visual_artifacts WHERE handle=$1 AND team_id=$2
+         AND generation=$3 AND channel=$4 AND root=$5 AND actor=$6 AND scope_revision=$7
+         AND expires_at > now()",
+    )
+    .bind(handle)
+    .bind(&job.team_id)
+    .bind(job.generation)
+    .bind(&job.channel)
+    .bind(&job.root)
+    .bind(&job.actor)
+    .bind(job.scope_revision)
+    .fetch_optional(&app.db)
+    .await?;
+    let Some((id, version, key_id, sealed)) = row else {
+        notify(STALE).await;
+        return Ok(Some(Prepared::Done));
+    };
+    if worker::authorized(app, job, &[Operation::Upload])
+        .await
+        .is_err()
+    {
+        anyhow::bail!("visual access denied");
+    }
+    let source: Source =
+        serde_json::from_slice(&open(&app.config, &key_id, id, "source", &sealed)?)
+            .context("visual source")?;
+    match kind {
+        Kind::Download => {
+            let doc = artifacts::document(&source.html)?;
+            let name = format!("visual-v{version}.html");
+            let text = match app
+                .slack
+                .send_private(&job.actor, &name, doc.into_bytes())
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(run=%job.id, version, "visual source sent privately");
+                    return Ok(Some(Prepared::Done));
+                }
+                Err(FileError::MissingScope) => DOWNLOAD_SCOPE,
+                Err(_) => DOWNLOAD_FAILED,
+            };
+            notify(text).await;
+            Ok(Some(Prepared::Done))
+        }
+        Kind::Regenerate => {
+            if version >= MAX_VERSIONS {
+                notify(LIMIT).await;
+                return Ok(Some(Prepared::Done));
+            }
+            // One regeneration in flight per version, and none after a newer
+            // version exists. A failed attempt frees the version again.
+            let claimed = sqlx::query(
+                "UPDATE visual_artifacts v SET regen_run=$2 WHERE v.id=$1
+                 AND NOT EXISTS(SELECT FROM visual_artifacts c WHERE c.parent=v.id)
+                 AND (v.regen_run IS NULL OR v.regen_run=$2 OR NOT EXISTS(
+                   SELECT FROM queue_runs q WHERE q.id=v.regen_run AND q.stage IN ('read','send','reconcile')))",
+            )
+            .bind(id)
+            .bind(job.id)
+            .execute(&app.db)
+            .await?;
+            if claimed.rows_affected() != 1 {
+                notify(SUPERSEDED).await;
+                return Ok(Some(Prepared::Done));
+            }
+            // Shared history shows the original request, never the handle.
+            sqlx::query("UPDATE queue_runs SET text=$3 WHERE id=$1 AND token=$2 AND stage='read'")
+                .bind(job.id)
+                .bind(job.token)
+                .bind(&source.request)
+                .execute(&app.db)
+                .await?;
+            let mut original = job.clone();
+            original.text = source.request;
+            Ok(Some(Prepared::Investigate(Box::new(original))))
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

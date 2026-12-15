@@ -1,0 +1,405 @@
+//! Offline checks for requested visuals. The PostgreSQL path is covered by
+//! `pilot::visuals`, which runs with `make test-db`.
+use super::*;
+use crate::fixtures::FakeRenderer;
+use std::sync::atomic::Ordering;
+
+/// A multi-section Rulecheck-like diagram, as a model would write it.
+pub(crate) const RULECHECK: &str = concat!(
+    "<main style=\"padding:24px;background:#f7f5ff;font-family:system-ui\">",
+    "<h1>Rulecheck pipeline</h1>",
+    "<section style=\"border:1px solid #c9c2e8;border-radius:8px;padding:12px;margin:8px 0\">",
+    "<h2>Load rules</h2><p>TypeScript rules compile to one reviewed bundle.</p></section>",
+    "<section style=\"border:1px solid #c9c2e8;border-radius:8px;padding:12px;margin:8px 0\">",
+    "<h2>Scan repository</h2><ul><li>Text and path rules</li><li>Config and import rules</li></ul></section>",
+    "<section style=\"border:1px solid #c9c2e8;border-radius:8px;padding:12px;margin:8px 0\">",
+    "<h2>Cross-file checks</h2><p>Join facts across files with <strong>fixtures</strong>.</p></section>",
+    "<section style=\"border:1px solid #c9c2e8;border-radius:8px;padding:12px;margin:8px 0\">",
+    "<h2>Report</h2><p>Same deterministic output locally and in CI.</p></section>",
+    "</main>"
+);
+
+pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
+    Job {
+        mention,
+        watch_parent: None,
+        proposal: None,
+        id: Uuid::new_v4(),
+        token: Uuid::new_v4(),
+        team_id: "T1".into(),
+        generation: 1,
+        channel: "C1".into(),
+        root: "100.000001".into(),
+        actor: "U1".into(),
+        ts: ts.into(),
+        text: text.into(),
+        scope_revision: 1,
+        model_revision: 1,
+        model: "google/flash".into(),
+        tools: true,
+        org: String::new(),
+        project: String::new(),
+        project_id: String::new(),
+        environment: String::new(),
+        stage: crate::Stage::Read,
+        answer: None,
+        attempts: 1,
+    }
+}
+
+#[test]
+fn rulecheck_diagram_is_a_valid_static_fragment_with_a_text_outline() {
+    assert!(RULECHECK.len() <= 2400, "{}", RULECHECK.len());
+    assert!(artifacts::valid(RULECHECK));
+    let outline = artifacts::outline(RULECHECK);
+    assert_eq!(outline.title, "Rulecheck pipeline");
+    assert_eq!(
+        outline.alt,
+        "Rulecheck pipeline. 4 sections: Load rules, Scan repository, Cross-file checks, Report."
+    );
+    for text in [&outline.title, &outline.alt] {
+        assert!(!text.contains(['<', '>']));
+        assert!(!artifacts::has_markup(text));
+    }
+    let plain = artifacts::outline("<div><p>Checkout <strong>button</strong> states</p></div>");
+    assert_eq!(plain.title, "Requested visual");
+    assert_eq!(plain.alt, "Requested visual. Checkout button states");
+}
+
+#[test]
+fn markup_is_detected_without_flagging_links_or_mentions() {
+    assert!(artifacts::has_markup(RULECHECK));
+    assert!(artifacts::has_markup("Here you go:\n<section style=\"x\">"));
+    assert!(artifacts::has_markup("</div>"));
+    assert!(artifacts::has_markup("<SCRIPT>"));
+    for text in [
+        "Rulecheck pipeline diagram.",
+        "<@U1> see <https://example.org|docs>",
+        "a < b and c > d",
+        "Use `Vec<String>` here",
+        "<!here>",
+    ] {
+        assert!(!artifacts::has_markup(text), "{text}");
+    }
+}
+
+#[test]
+fn only_an_explicit_request_addressed_to_hoot_can_render() {
+    for text in [
+        "Draw a diagram of the Rulecheck pipeline",
+        "can you mock up the settings page?",
+        "Make a mockup of checkout",
+        "Please render a wireframe",
+        "visualize the release flow",
+    ] {
+        assert!(requested(text), "{text}");
+        assert!(directed(&job(text, true, "100.000001"), "mentions"));
+    }
+    for text in [
+        "What changed in rulecheck?",
+        "investigate checkout timeouts",
+        "the drawer animation is broken",
+        "renderer crashed again",
+    ] {
+        assert!(!requested(text), "{text}");
+    }
+    let ask = "Draw a diagram of the Rulecheck pipeline";
+    // Ambient posts in Smart and All mode are never addressed to Hoot.
+    for mode in ["smart", "all"] {
+        assert!(!directed(&job(ask, false, "100.000002"), mode));
+        assert!(!directed(&job(ask, false, "100.000001"), mode));
+    }
+    // A thread follow-up is part of Hoot's conversation in Threads mode.
+    assert!(directed(&job(ask, false, "100.000002"), "threads"));
+    assert!(!directed(&job(ask, false, "100.000001"), "threads"));
+    let mut poll = job(ask, true, "watch:1");
+    poll.watch_parent = Some(Uuid::new_v4());
+    assert!(!directed(&poll, "threads"));
+}
+
+#[tokio::test]
+async fn renders_once_and_keeps_the_validated_png() {
+    let renderer = FakeRenderer::default();
+    let notes = Mutex::new(Notes::default());
+    // Not requested: nothing renders, nothing is kept.
+    assert_eq!(stage_html(&notes, RULECHECK)["generated"], true);
+    let denied = render_once(&renderer, &notes, false).await.unwrap();
+    assert_eq!(denied["rendered"], false);
+    assert_eq!(renderer.calls.load(Ordering::Relaxed), 0);
+    assert!(notes.lock().unwrap().visual.is_none());
+
+    let first = render_once(&renderer, &notes, true).await.unwrap();
+    assert_eq!(first["rendered"], true);
+    assert!(!first.to_string().contains("<h1>"));
+    let again = render_once(&renderer, &notes, true).await.unwrap();
+    assert_eq!(again["rendered"], true);
+    assert_eq!(renderer.calls.load(Ordering::Relaxed), 1);
+    // A second fragment cannot replace the rendered version.
+    assert_eq!(stage_html(&notes, "<h1>Other</h1>")["generated"], false);
+    let n = notes.lock().unwrap();
+    let visual = n.visual.as_ref().unwrap();
+    assert_eq!(visual.html, RULECHECK);
+    assert!(artifacts::png(&visual.png));
+}
+
+#[tokio::test]
+async fn renderer_failure_and_pending_proposals_stop_safely() {
+    let renderer = FakeRenderer::default();
+    renderer.fail.store(true, Ordering::Relaxed);
+    let notes = Mutex::new(Notes::default());
+    stage_html(&notes, RULECHECK);
+    let error = render_once(&renderer, &notes, true).await.unwrap_err();
+    assert_eq!(error, Failure::App("visual renderer"));
+    assert!(notes.lock().unwrap().render_failed);
+    assert!(notes.lock().unwrap().visual.is_none());
+    assert!(!RENDER_FAILED.contains('<'));
+
+    // Without a fragment there is nothing to render.
+    let empty = Mutex::new(Notes::default());
+    assert!(render_once(&renderer, &empty, true).await.is_err());
+
+    // An external write stays a proposal. The visual waits for a new message.
+    let renderer = FakeRenderer::default();
+    let drafted = Mutex::new(Notes::default());
+    stage_html(&drafted, RULECHECK);
+    drafted.lock().unwrap().draft = Some((
+        crate::tools::Action::Follow(crate::tools::Issue {
+            identifier: "ENG-1".into(),
+        }),
+        json!({}),
+    ));
+    let held = render_once(&renderer, &drafted, true).await.unwrap();
+    assert_eq!(held["rendered"], false);
+    assert_eq!(renderer.calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn caption_is_one_short_plain_line() {
+    assert_eq!(
+        caption("Here is the Rulecheck pipeline.\n\nMore detail", "T"),
+        "Here is the Rulecheck pipeline."
+    );
+    for unsafe_text in [
+        "<main><h1>Rulecheck</h1></main>",
+        "See https://example.org",
+        &"long ".repeat(60),
+        "",
+    ] {
+        assert_eq!(
+            caption(unsafe_text, "Rulecheck pipeline"),
+            "Rulecheck pipeline"
+        );
+    }
+}
+
+#[test]
+fn sealed_fields_are_bound_to_the_row_field_and_key() {
+    let config = crate::fixtures::config();
+    let id = Uuid::new_v4();
+    let sealed = seal(&config, id, "source", RULECHECK.as_bytes()).unwrap();
+    assert!(!sealed.windows(9).any(|w| w == b"Rulecheck"));
+    assert_eq!(
+        open(&config, "key1", id, "source", &sealed).unwrap(),
+        RULECHECK.as_bytes()
+    );
+    assert!(open(&config, "key1", id, "png", &sealed).is_err());
+    assert!(open(&config, "key1", Uuid::new_v4(), "source", &sealed).is_err());
+    assert!(open(&config, "key0", id, "source", &sealed).is_err());
+    let mut tampered = sealed.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(open(&config, "key1", id, "source", &tampered).is_err());
+    let mut other = crate::fixtures::config();
+    other.generation = 2;
+    assert!(open(&other, "key1", id, "source", &sealed).is_err());
+    assert!(open(&config, "key1", id, "source", &sealed[..10]).is_err());
+}
+
+#[test]
+fn handles_are_opaque_and_unique() {
+    let a = handle();
+    let b = handle();
+    assert_ne!(a, b);
+    assert!(valid_handle(&a) && valid_handle(&b));
+    for bad in ["", "short", &format!("{a}x"), &a.replace(&a[..1], "/")] {
+        assert!(!valid_handle(bad), "{bad}");
+    }
+}
+
+pub(crate) fn payload(action: &str, handle: &str, user: &str, message: &str) -> Value {
+    json!({
+        "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":user},
+        "trigger_id":"1337.4242.abcdef",
+        "container":{"type":"message","is_ephemeral":false,"channel_id":"C1","message_ts":message,"thread_ts":"100.000001"},
+        "actions":[{"type":"button","action_id":action,"block_id":BLOCK,"value":handle}]
+    })
+}
+
+#[test]
+fn clicks_accept_only_authenticated_visual_buttons() {
+    let h = handle();
+    let parsed = click(&payload(DOWNLOAD, &h, "U1", "200.000001"), "T1", "A1").unwrap();
+    assert_eq!(
+        parsed,
+        Click {
+            kind: Kind::Download,
+            handle: h.clone(),
+            actor: "U1".into(),
+            channel: "C1".into(),
+            message: "200.000001".into(),
+            thread: Some("100.000001".into()),
+            trigger: "1337.4242.abcdef".into(),
+        }
+    );
+    assert_eq!(
+        click(&payload(REGENERATE, &h, "U1", "200.000001"), "T1", "A1")
+            .unwrap()
+            .kind,
+        Kind::Regenerate
+    );
+    assert!(click(&payload(DOWNLOAD, &h, "U1", "200.000001"), "T2", "A1").is_none());
+    assert!(click(&payload(DOWNLOAD, &h, "U1", "200.000001"), "T1", "A2").is_none());
+    let edits: [(&str, Value); 11] = [
+        ("/actions/0/action_id", json!("hoot_confirm")),
+        ("/actions/0/block_id", json!("proposal:1")),
+        ("/actions/0/type", json!("static_select")),
+        ("/actions/0/value", json!("<main>")),
+        ("/container/is_ephemeral", json!(true)),
+        ("/container/type", json!("view")),
+        ("/container/channel_id", json!("D1")),
+        ("/container/thread_ts", json!("not-a-ts")),
+        ("/user/id", json!("B1")),
+        ("/trigger_id", json!("../x")),
+        ("/type", json!("view_submission")),
+    ];
+    for (pointer, value) in edits {
+        let mut p = payload(DOWNLOAD, &h, "U1", "200.000001");
+        *p.pointer_mut(pointer).unwrap() = value;
+        assert!(click(&p, "T1", "A1").is_none(), "{pointer}");
+    }
+    let mut two = payload(DOWNLOAD, &h, "U1", "200.000001");
+    let first = two["actions"][0].clone();
+    two["actions"].as_array_mut().unwrap().push(first);
+    assert!(click(&two, "T1", "A1").is_none());
+}
+
+fn target() -> Target {
+    Target {
+        id: Uuid::nil(),
+        channel: "C1".into(),
+        root: "100.000001".into(),
+        actor: "U1".into(),
+        version: 1,
+        reply_ts: Some("200.000001".into()),
+        live: true,
+        superseded: false,
+    }
+}
+
+#[test]
+fn decisions_bind_buttons_to_requester_thread_grants_and_version() {
+    let h = handle();
+    let at = |kind: &str, user: &str, message: &str| {
+        click(&payload(kind, &h, user, message), "T1", "A1").unwrap()
+    };
+    let download = at(DOWNLOAD, "U1", "200.000001");
+    let regenerate = at(REGENERATE, "U1", "200.000001");
+    let t = target();
+    let Decision::Admit { key, root } = decide(&download, Some(&t), 7) else {
+        panic!()
+    };
+    assert_eq!(root, "100.000001");
+    // Repeated callbacks for one version share a key within the minute.
+    assert_eq!(key, format!("button:download:{}:7", Uuid::nil()));
+    assert_eq!(
+        decide(&download, Some(&t), 7),
+        decide(&download, Some(&t), 7)
+    );
+    let Decision::Admit { key, .. } = decide(&regenerate, Some(&t), 7) else {
+        panic!()
+    };
+    assert_eq!(
+        key,
+        format!("button:regen:{}:1337.4242.abcdef", Uuid::nil())
+    );
+    // The key is opaque to Slack: neither the handle nor the run appears.
+    assert!(!key.contains(&h));
+
+    assert_eq!(decide(&download, None, 7), Decision::Deny(STALE));
+    let revoked = Target {
+        live: false,
+        ..target()
+    };
+    assert_eq!(decide(&download, Some(&revoked), 7), Decision::Deny(STALE));
+    // A replay from another message, channel or thread.
+    assert_eq!(
+        decide(&at(DOWNLOAD, "U1", "200.000009"), Some(&t), 7),
+        Decision::Deny(THREAD)
+    );
+    let mut elsewhere = download_in_thread(&h, "300.000001");
+    assert_eq!(decide(&elsewhere, Some(&t), 7), Decision::Deny(THREAD));
+    elsewhere.thread = None;
+    assert!(matches!(
+        decide(&elsewhere, Some(&t), 7),
+        Decision::Admit { .. }
+    ));
+    let foreign = Target {
+        channel: "C3".into(),
+        ..target()
+    };
+    assert_eq!(decide(&download, Some(&foreign), 7), Decision::Deny(THREAD));
+    let unsent = Target {
+        reply_ts: None,
+        ..target()
+    };
+    assert_eq!(decide(&download, Some(&unsent), 7), Decision::Deny(THREAD));
+    // Only the requester can download or regenerate.
+    for kind in [DOWNLOAD, REGENERATE] {
+        assert_eq!(
+            decide(&at(kind, "U2", "200.000001"), Some(&t), 7),
+            Decision::Deny(REQUESTER)
+        );
+    }
+    let newer = Target {
+        superseded: true,
+        ..target()
+    };
+    assert_eq!(
+        decide(&regenerate, Some(&newer), 7),
+        Decision::Deny(SUPERSEDED)
+    );
+    // Earlier versions stay downloadable.
+    assert!(matches!(
+        decide(&download, Some(&newer), 7),
+        Decision::Admit { .. }
+    ));
+    let last = Target {
+        version: MAX_VERSIONS,
+        ..target()
+    };
+    assert_eq!(decide(&regenerate, Some(&last), 7), Decision::Deny(LIMIT));
+    for text in [STALE, THREAD, REQUESTER, SUPERSEDED, LIMIT] {
+        assert!(!text.contains(['<', '>']) && text.len() < 120);
+    }
+}
+
+fn download_in_thread(h: &str, thread: &str) -> Click {
+    let mut p = payload(DOWNLOAD, h, "U1", "200.000001");
+    p["container"]["thread_ts"] = json!(thread);
+    click(&p, "T1", "A1").unwrap()
+}
+
+#[test]
+fn button_queue_keys_are_recognised_and_carry_the_parent() {
+    let parent_id = Uuid::new_v4();
+    let regen = job(
+        "visual regenerate x",
+        true,
+        &format!("button:regen:{parent_id}:1.2.a"),
+    );
+    assert_eq!(parent(&regen), Some(parent_id));
+    assert_eq!(parent(&job("draw", true, "100.000001")), None);
+    assert_eq!(
+        parent(&job("x", true, &format!("button:download:{parent_id}:7"))),
+        None
+    );
+}

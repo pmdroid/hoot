@@ -67,6 +67,36 @@ pub enum Delivery {
     Rejected,
     Uncertain,
 }
+/// One inline visual. Every field is plain text or an opaque Slack or Hoot ID.
+/// The HTML source never travels with a post.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualPost {
+    pub file_id: String,
+    pub handle: String,
+    pub title: String,
+    pub caption: String,
+    pub alt_text: String,
+    pub version: i32,
+}
+/// Why a Slack file call failed, without any Slack response body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileError {
+    /// The bot token lacks files:write (or im:write for direct messages).
+    MissingScope,
+    /// Rate limited or interrupted before Slack confirmed anything.
+    Retry,
+    Failed,
+}
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MissingScope => "Slack file scope missing",
+            Self::Retry => "Slack file upload interrupted",
+            Self::Failed => "Slack file upload failed",
+        })
+    }
+}
+impl std::error::Error for FileError {}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub event_id: String,
@@ -162,7 +192,23 @@ pub struct Evidence {
 pub trait Slack: Send + Sync {
     async fn invite(&self, channel: &str, url: &str) -> anyhow::Result<()>;
     async fn recent(&self, channel: &str, query: &str) -> anyhow::Result<serde_json::Value>;
-    async fn upload(&self, j: &Job, name: &str, data: Vec<u8>) -> anyhow::Result<()>;
+    /// Upload without sharing. The file only appears through a later post.
+    async fn upload_private(
+        &self,
+        name: &str,
+        title: &str,
+        data: Vec<u8>,
+    ) -> Result<String, FileError>;
+    /// Send a file to the user's direct message with the bot.
+    async fn send_private(&self, user: &str, name: &str, data: Vec<u8>) -> Result<(), FileError>;
+    async fn post_visual(&self, job: &Job, visual: &VisualPost) -> Delivery;
+    async fn ephemeral(
+        &self,
+        channel: &str,
+        user: &str,
+        thread: Option<&str>,
+        text: &str,
+    ) -> anyhow::Result<()>;
     async fn verify(&self) -> anyhow::Result<()>;
     async fn verify_socket(&self) -> anyhow::Result<()>;
     async fn member(&self, id: &str) -> anyhow::Result<Member>;

@@ -17,6 +17,7 @@ pub mod settings;
 pub mod slack;
 pub mod tools;
 mod types;
+mod visuals;
 pub mod web;
 pub mod worker;
 
@@ -41,6 +42,8 @@ pub struct App {
     pub providers: Arc<dyn Providers>,
     pub policy: Arc<dyn AccessPolicy>,
     pub candidates: Arc<settings::Candidates>,
+    /// Renders requested visuals. Replaceable in tests.
+    pub(crate) renderer: Arc<dyn artifacts::Renderer>,
     /// The reviewed tool manifest compiled into this binary.
     pub(crate) tools: Arc<agent::Catalog>,
 }
@@ -67,6 +70,7 @@ impl App {
             http,
             policy: Arc::new(TeamPolicy),
             candidates: Arc::default(),
+            renderer: Arc::new(artifacts::Chromium),
             tools,
         })
     }

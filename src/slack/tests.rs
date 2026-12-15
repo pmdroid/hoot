@@ -523,3 +523,223 @@ fn markdown_investigation_and_verified_github_footer() {
     );
     assert_eq!(code.concat().matches('🦉').count(), 8000);
 }
+
+fn visual(file: &str, handle: &str) -> VisualPost {
+    VisualPost {
+        file_id: file.into(),
+        handle: handle.into(),
+        title: "Rulecheck pipeline".into(),
+        caption: "Here is the Rulecheck pipeline.".into(),
+        alt_text:
+            "Rulecheck pipeline. 4 sections: Load rules, Scan repository, Cross-file checks, Report."
+                .into(),
+        version: 1,
+    }
+}
+
+#[test]
+fn visual_message_posts_image_caption_alt_text_and_two_buttons_only() {
+    let id = Uuid::nil();
+    let handle = "q8U3Sd7Yb0xk1lZ2aV9mHcR4tW6pNe5J";
+    let body = visual_message(id, "U2", "C1", ROOT, &visual("F0VISUAL", handle)).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "channel":"C1","thread_ts":ROOT,"text":"Rulecheck pipeline (version 1)",
+            "blocks":[
+                {"type":"section","block_id":format!("hoot:{id}"),
+                 "text":{"type":"mrkdwn","verbatim":true,"text":"<@U2> Here is the Rulecheck pipeline."}},
+                {"type":"image","slack_file":{"id":"F0VISUAL"},
+                 "alt_text":"Rulecheck pipeline. 4 sections: Load rules, Scan repository, Cross-file checks, Report.",
+                 "title":{"type":"plain_text","text":"Rulecheck pipeline"}},
+                {"type":"context","elements":[{"type":"plain_text","text":"Version 1 · PNG rendered from static HTML"}]},
+                {"type":"actions","block_id":"hoot_visual","elements":[
+                    {"type":"button","action_id":"hoot_visual_download","value":handle,
+                     "text":{"type":"plain_text","text":"Download HTML"}},
+                    {"type":"button","action_id":"hoot_visual_regenerate","value":handle,
+                     "text":{"type":"plain_text","text":"Regenerate"}}
+                ]}
+            ],
+            "unfurl_links":false,"unfurl_media":false,"reply_broadcast":false
+        })
+    );
+    // The echo of this post is a receipt for the same run.
+    let mut payload = human();
+    let mut event = body.clone();
+    event.as_object_mut().unwrap().extend(
+        json!({"type":"message","ts":TS,"user":"UHOOT","app_id":"A1","bot_id":"B1"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    payload["event"] = event;
+    assert!(matches!(incoming(&payload), Some(Incoming::Echo { id: echoed, .. }) if echoed == id));
+    // Markup, links and bad identifiers never become a post.
+    for broken in [
+        VisualPost {
+            caption: "<main><h1>Rulecheck</h1></main>".into(),
+            ..visual("F0VISUAL", handle)
+        },
+        VisualPost {
+            alt_text: "see https://example.org".into(),
+            ..visual("F0VISUAL", handle)
+        },
+        VisualPost {
+            title: "x\u{7}".into(),
+            ..visual("F0VISUAL", handle)
+        },
+        visual("https://files.slack.com/x", handle),
+        visual("F0VISUAL", "not-a-handle"),
+        VisualPost {
+            version: 0,
+            ..visual("F0VISUAL", handle)
+        },
+    ] {
+        assert!(visual_message(id, "U2", "C1", ROOT, &broken).is_none());
+    }
+    assert!(visual_message(id, "U2", "C1", "not-a-ts", &visual("F0VISUAL", handle)).is_none());
+}
+
+#[tokio::test]
+async fn web_api_uploads_privately_posts_inline_and_downloads_by_direct_message() -> Result<()> {
+    use axum::{Json, Router, body::Bytes, extract::State, http::Uri};
+    use std::sync::{Arc, Mutex};
+    type Log = Arc<Mutex<Vec<(String, Value)>>>;
+    #[derive(Clone)]
+    struct Mock {
+        base: String,
+        log: Log,
+    }
+    async fn slack(State(m): State<Mock>, uri: Uri, body: Bytes) -> Json<Value> {
+        let path = uri.path().to_owned();
+        let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| {
+            if path.starts_with("/upload/") {
+                json!({"bytes":body.len(),"png":body.starts_with(b"\x89PNG")})
+            } else {
+                json!(String::from_utf8_lossy(&body))
+            }
+        });
+        m.log.lock().unwrap().push((path.clone(), parsed.clone()));
+        Json(match path.as_str() {
+            "/files.getUploadURLExternal" if parsed.as_str().unwrap().contains("noscope") => {
+                json!({"ok":false,"error":"missing_scope","needed":"files:write"})
+            }
+            "/files.getUploadURLExternal" => {
+                json!({"ok":true,"upload_url":format!("{}/upload/v1/ticket",m.base),"file_id":"F0VISUAL"})
+            }
+            p if p.starts_with("/upload/") => json!({}),
+            "/files.completeUploadExternal" => json!({"ok":true,"files":[{"id":"F0VISUAL"}]}),
+            "/conversations.open" => json!({"ok":true,"channel":{"id":"D0DIRECT"}}),
+            "/chat.postMessage" if parsed["blocks"][1]["slack_file"]["id"] == "F0PENDING" => {
+                json!({"ok":false,"error":"invalid_blocks"})
+            }
+            "/chat.postMessage" => json!({"ok":true,"channel":"C1","ts":TS}),
+            "/chat.postEphemeral" => json!({"ok":true}),
+            _ => json!({"ok":false,"error":"unknown_method"}),
+        })
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let log: Log = Arc::default();
+    let mock = Mock {
+        base: base.clone(),
+        log: log.clone(),
+    };
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(slack).with_state(mock)).await
+    });
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(base);
+    let job = crate::visuals::tests::job("Draw the Rulecheck pipeline", true, ROOT);
+    let job = Job {
+        root: ROOT.into(),
+        actor: "U2".into(),
+        ..job
+    };
+    let png = b"\x89PNG\r\n\x1a\nfixture".to_vec();
+    let handle = crate::visuals::handle();
+
+    // 1. Private upload (no channel) and one threaded post with the image.
+    let file = client
+        .upload_private("visual-v1.png", "Rulecheck pipeline", png.clone())
+        .await
+        .unwrap();
+    assert_eq!(file, "F0VISUAL");
+    let sent = client.post_visual(&job, &visual(&file, &handle)).await;
+    assert!(matches!(sent, Delivery::Sent(ts) if ts == TS));
+    // 2. A file Slack is still processing is retried, never rejected.
+    let pending = client
+        .post_visual(&job, &visual("F0PENDING", &handle))
+        .await;
+    assert!(matches!(pending, Delivery::Retry));
+    // 3. Download HTML goes to the requester's direct message only.
+    client
+        .send_private("U2", "visual-v1.html", b"<!doctype html>".to_vec())
+        .await
+        .unwrap();
+    // 4. Missing files:write is reported as such, without the Slack body.
+    assert_eq!(
+        client.upload_private("noscope.png", "t", png).await,
+        Err(FileError::MissingScope)
+    );
+    client
+        .ephemeral(
+            "C1",
+            "U2",
+            Some(ROOT),
+            "Only the person who asked can use these buttons.",
+        )
+        .await?;
+    server.abort();
+
+    let log = log.lock().unwrap().clone();
+    let calls: Vec<_> = log.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(
+        calls,
+        [
+            "/files.getUploadURLExternal",
+            "/upload/v1/ticket",
+            "/files.completeUploadExternal",
+            "/chat.postMessage",
+            "/chat.postMessage",
+            "/conversations.open",
+            "/files.getUploadURLExternal",
+            "/upload/v1/ticket",
+            "/files.completeUploadExternal",
+            "/files.getUploadURLExternal",
+            "/chat.postEphemeral",
+        ]
+    );
+    // The PNG upload is never shared to a channel by itself.
+    assert_eq!(
+        log[2].1,
+        json!({"files":[{"id":"F0VISUAL","title":"Rulecheck pipeline"}]})
+    );
+    assert_eq!(log[1].1, json!({"bytes":15,"png":true}));
+    assert_eq!(log[3].1["thread_ts"], ROOT);
+    assert_eq!(log[3].1["blocks"][1]["slack_file"]["id"], "F0VISUAL");
+    assert_eq!(log[5].1, json!({"users":"U2"}));
+    assert_eq!(
+        log[8].1,
+        json!({"files":[{"id":"F0VISUAL","title":"visual-v1.html"}],"channel_id":"D0DIRECT"})
+    );
+    assert_eq!(
+        log[10].1,
+        json!({"channel":"C1","user":"U2","thread_ts":ROOT,"text":"Only the person who asked can use these buttons."})
+    );
+    // No request to a public channel carries markup.
+    for (path, body) in &log {
+        if path.starts_with("/chat.") {
+            assert!(!crate::artifacts::has_markup(&body.to_string()), "{path}");
+        }
+    }
+    if std::env::var_os("HOOT_SLACK_EVIDENCE").is_some() {
+        for (path, body) in &log {
+            println!("{path} {body}");
+        }
+    }
+    Ok(())
+}

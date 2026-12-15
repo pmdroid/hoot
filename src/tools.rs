@@ -39,7 +39,6 @@ args!(Manage {
     operation: String
 });
 args!(Html { html: String });
-args!(File { format: String });
 args!(Search { query: String });
 args!(Directory {query:Option<String>,after:Option<String>});
 args!(Project { project: String });
@@ -106,7 +105,6 @@ pub enum Action {
     Manage(Manage),
     Mockup(Html),
     Render(Empty),
-    Upload(File),
     Projects(Directory),
     Teams(Directory),
     GetProject(Project),
@@ -166,8 +164,7 @@ impl Action {
             | Self::Connections(_)
             | Self::Manage(_)
             | Self::Mockup(_)
-            | Self::Render(_)
-            | Self::Upload(_) => "local",
+            | Self::Render(_) => "local",
             _ => "linear",
         }
     }
@@ -177,7 +174,7 @@ impl Action {
     pub fn preview(&self) -> bool {
         matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || self.writes()
-            || matches!(self, Self::Follow(_) | Self::Behavior(_) | Self::Upload(_))
+            || matches!(self, Self::Follow(_) | Self::Behavior(_))
     }
     pub fn valid(&self) -> bool {
         let text = |v: &str, max: usize| {
@@ -223,7 +220,6 @@ impl Action {
             Self::Status(a) => key(&a.identifier) && text(&a.status, 80),
             Self::Follow(a) => key(&a.identifier),
             Self::Connections(_) | Self::Render(_) | Self::SlackHistory(_) => true,
-            Self::Upload(f) => matches!(f.format.as_str(), "html" | "png"),
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
             Self::Behavior(m) => MODES.contains(&m.mode.as_str()),
             Self::Manage(m) => {

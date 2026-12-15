@@ -15,8 +15,11 @@ pub(crate) struct Notes {
     pub draft: Option<(crate::tools::Action, Value)>,
     pub unavailable: Vec<&'static str>,
     pub evidence: Vec<Evidence>,
+    /// The model's latest fragment, before rendering.
     pub html: Option<String>,
-    pub rendered: bool,
+    /// The one rendered version this run posts.
+    pub visual: Option<crate::visuals::Visual>,
+    pub render_failed: bool,
 }
 type Shared = Arc<Mutex<Notes>>;
 pub const MAX_CALLS: usize = 6;

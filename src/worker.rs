@@ -275,11 +275,23 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
     match result {
         Ok(answer) => {
             let notes = answer.notes;
+            if notes.render_failed {
+                return Ok(crate::visuals::RENDER_FAILED.into());
+            }
             if let Some(question) = notes.clarification {
                 return Ok(question);
             }
             if let Some((action, target)) = notes.draft {
                 return crate::actions::stage(app, job, action, target).await;
+            }
+            if let Some(visual) = notes.visual {
+                return crate::visuals::save(app, job, visual, &answer.text).await;
+            }
+            // Generated markup never reaches Slack, even if the model pasted it.
+            if (notes.html.is_some() || crate::visuals::requested(&job.text))
+                && crate::artifacts::has_markup(&answer.text)
+            {
+                return Ok(crate::visuals::NO_MARKUP.into());
             }
             let mut text = response(
                 &answer.text,
@@ -360,6 +372,17 @@ async fn read_turn(app: &App, job: &Job) -> Result<Option<String>> {
             }
         }
     }
+    // Visual buttons: a private download finishes here without a thread post.
+    // Regenerate continues as the original request with the same checks.
+    let original;
+    let job = match crate::visuals::prepare(app, job).await? {
+        None => job,
+        Some(crate::visuals::Prepared::Done) => return Ok(None),
+        Some(crate::visuals::Prepared::Investigate(j)) => {
+            original = j;
+            &*original
+        }
+    };
     // Acknowledge the individual human message in parallel with the investigation.
     // The thread status delay must not include time spent waiting for reactions.add.
     let acknowledge = async {
@@ -421,15 +444,14 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
             if authorized(app, job, &[Operation::Deliver]).await.is_err() {
                 return queue::cancel(app, job).await;
             }
+            if let Some(visual) = crate::visuals::stored(app, job).await? {
+                return crate::visuals::deliver(app, job, visual).await;
+            }
             if !queue::mark_sending(app, job).await? {
                 return Ok(());
             }
-            match app.slack.post(job, answer).await {
-                Delivery::Sent(ts) => queue::confirm(app, job, &ts).await,
-                Delivery::Rejected => queue::cancel(app, job).await,
-                Delivery::Retry => queue::retry(app, job).await,
-                Delivery::Uncertain => queue::uncertain(app, job).await,
-            }
+            let delivery = app.slack.post(job, answer).await;
+            settle(app, job, delivery).await
         }
         Stage::Reconcile => {
             // Never re-post after an ambiguous write. A verified Socket Mode
@@ -440,6 +462,16 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 queue::uncertain(app, job).await
             }
         }
+    }
+}
+
+/// Record the outcome of one marked Slack post.
+pub(crate) async fn settle(app: &App, job: &Job, delivery: Delivery) -> Result<()> {
+    match delivery {
+        Delivery::Sent(ts) => queue::confirm(app, job, &ts).await,
+        Delivery::Rejected => queue::cancel(app, job).await,
+        Delivery::Retry => queue::retry(app, job).await,
+        Delivery::Uncertain => queue::uncertain(app, job).await,
     }
 }
 

@@ -417,6 +417,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
       SELECT gen_random_uuid(),team_id,generation,channel,root,scope_revision,actor,'watch:'||gen_random_uuid()::text,'Linear follow-up',cutoff,model_revision,model,tools,org,project,project_id,environment,false,true,id FROM due")
     .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await?;
     for stmt in [
+        "DELETE FROM visual_artifacts WHERE team_id=$1 AND expires_at <= now()",
         "DELETE FROM queue_runs WHERE team_id=$1 AND expires_at <= now()",
         "DELETE FROM queue_threads t WHERE team_id=$1 AND active_until < now() - interval '24 hours'
          AND NOT EXISTS (
