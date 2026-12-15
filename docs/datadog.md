@@ -15,7 +15,9 @@ Connecting a new source leaves Hoot active. The new connection stays private unt
 
 With any chat model, use `@Hoot datadog` to check for alerting monitors. Hoot returns up to ten results and links to Datadog. A tool-capable model can also search monitors by name and query telemetry with optional service and environment filters. Try `@Hoot compare checkout timeout logs and traces in prod over the last 30 minutes`.
 
-Log and trace searches return metadata for up to ten matches. Monitor messages, notification lists and raw log bodies stay in Datadog. Metrics return sample counts, latest values and ranges for up to five series. Time windows cover 1–1,440 minutes. Missing results may reflect sampling or tag coverage.
+Log and trace searches return metadata for up to ten matches: IDs, timestamps, status, service, span and trace IDs, HTTP status and error kind. A trace search for 16 or more hexadecimal characters looks up that trace ID. Other text is a quoted phrase. Monitor queries, messages, notification lists, tags, raw log bodies and custom attributes stay in Datadog. Metrics return sample counts, latest values and ranges for up to five series. Time windows cover 1–1,440 minutes. Missing results may reflect sampling or tag coverage.
+
+A reviewed TypeScript plugin in [plugins/datadog](https://github.com/pmdroid/hoot/tree/main/plugins/datadog) chooses the search term and reduces each response to these fields. The Rust service keeps the regional site, both keys, the approved endpoints and the read-only methods. It also adds the service and environment tags and sets the time window. Hoot rejects a response with an event or series outside the requested service or environment, as well as errors, timeouts and partial results. The plugin never sees the keys. Saved connections need no changes after an upgrade.
 
 ## Upgrade or rotate
 
