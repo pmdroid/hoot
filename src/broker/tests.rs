@@ -220,6 +220,29 @@ async fn consent(b: &Broker, writes: bool) -> String {
     params["state"].clone()
 }
 
+fn read() -> Principal {
+    Principal::shared("http_fixture", Access::Read)
+}
+
+fn write() -> Principal {
+    Principal::shared("http_fixture", Access::Write)
+}
+
+fn grant(plugin: &str, connection: &str, operation: Access, approved: bool) -> crate::Grant {
+    crate::Grant {
+        plugin: plugin.into(),
+        connection: connection.into(),
+        operation: match operation {
+            Access::Read => crate::Access::Read,
+            Access::Write => crate::Access::Write,
+        },
+        resource: json!({}),
+        capabilities: vec![plugin.into()],
+        revision: 1,
+        approved,
+    }
+}
+
 async fn expire(store: &Memory) {
     let raw = store.grant("http_fixture", SHARED).await.unwrap().unwrap();
     let mut token: Value = serde_json::from_str(&raw).unwrap();
@@ -358,29 +381,21 @@ async fn consent_refresh_rotation_and_reads_use_only_declarations() {
 
     // Reads, a POST-based search and a scoped GraphQL query.
     let items = b
-        .read_operation("http_fixture", "items", SHARED, json!({"project": "p1"}))
+        .read_operation(&read(), "items", json!({"project": "p1"}))
         .await
         .unwrap();
     assert_eq!(items, json!({"items": [{"id": "a1"}]}));
     let found = b
-        .read_operation(
-            "http_fixture",
-            "search",
-            SHARED,
-            json!({"query": "checkout"}),
-        )
+        .read_operation(&read(), "search", json!({"query": "checkout"}))
         .await
         .unwrap();
     assert_eq!(found, json!({"items": [{"id": "s1"}]}));
-    let graph = b
-        .read_operation("http_fixture", "graph", SHARED, json!({}))
-        .await
-        .unwrap();
+    let graph = b.read_operation(&read(), "graph", json!({})).await.unwrap();
     assert_eq!(graph, json!({"items": [{"id": "g1"}]}));
 
     // Refresh near expiry rotates the pair. The old refresh token is gone.
     expire(&store).await;
-    b.read_operation("http_fixture", "items", SHARED, json!({"project": "p1"}))
+    b.read_operation(&read(), "items", json!({"project": "p1"}))
         .await
         .unwrap();
     assert_eq!(*service.rotations.lock().unwrap(), 1);
@@ -400,9 +415,10 @@ async fn consent_on_one_server_finishes_on_another_and_refresh_races_rotate_once
         .unwrap();
     expire(&store).await;
     let args = json!({"project": "p1"});
+    let principal = read();
     let (one, two) = tokio::join!(
-        a.read_operation("http_fixture", "items", SHARED, args.clone()),
-        b.read_operation("http_fixture", "items", SHARED, args.clone()),
+        a.read_operation(&principal, "items", args.clone()),
+        b.read_operation(&principal, "items", args.clone()),
     );
     one.unwrap();
     two.unwrap();
@@ -493,7 +509,7 @@ async fn writes_need_a_matching_confirmation_and_run_once() {
         .await
         .unwrap();
     let ok = Confirmation::approved("r0", planned.digest());
-    assert!(b.execute(planned, SHARED, Some(&ok)).await.is_err());
+    assert!(b.execute(planned, &write(), Some(&ok)).await.is_err());
 
     let state = consent(&b, true).await;
     oauth::finish(&b, "http_fixture", "session-a", &state, "good-code", PUBLIC)
@@ -510,7 +526,7 @@ async fn writes_need_a_matching_confirmation_and_run_once() {
         planned.preview()["url"],
         "https://api.fixture.example/v1/projects/p1/items"
     );
-    assert!(b.execute(planned, SHARED, None).await.is_err());
+    assert!(b.execute(planned, &write(), None).await.is_err());
     let other = b
         .plan(
             "http_fixture",
@@ -524,9 +540,9 @@ async fn writes_need_a_matching_confirmation_and_run_once() {
         .await
         .unwrap();
     let wrong = Confirmation::approved("r1", other.digest());
-    assert!(b.execute(planned, SHARED, Some(&wrong)).await.is_err());
+    assert!(b.execute(planned, &write(), Some(&wrong)).await.is_err());
     assert!(
-        b.read_operation("http_fixture", "create", SHARED, args.clone())
+        b.read_operation(&write(), "create", args.clone())
             .await
             .is_err()
     );
@@ -539,7 +555,9 @@ async fn writes_need_a_matching_confirmation_and_run_once() {
         .unwrap();
     let confirmed = Confirmation::approved("r2", planned.digest());
     assert_eq!(
-        b.execute(planned, SHARED, Some(&confirmed)).await.unwrap(),
+        b.execute(planned, &write(), Some(&confirmed))
+            .await
+            .unwrap(),
         json!({"id": "new-1"})
     );
     assert_eq!(
@@ -551,7 +569,11 @@ async fn writes_need_a_matching_confirmation_and_run_once() {
         .plan("http_fixture", "create", args.clone())
         .await
         .unwrap();
-    assert!(b.execute(planned, SHARED, Some(&confirmed)).await.is_err());
+    assert!(
+        b.execute(planned, &write(), Some(&confirmed))
+            .await
+            .is_err()
+    );
     assert_eq!(*service.creates.lock().unwrap(), 1);
 
     // A write that times out is uncertain: recorded, reported, never retried.
@@ -564,7 +586,7 @@ async fn writes_need_a_matching_confirmation_and_run_once() {
         .await
         .unwrap();
     let c = Confirmation::approved("r3", slow.digest());
-    let error = b.execute(slow, SHARED, Some(&c)).await.unwrap_err();
+    let error = b.execute(slow, &write(), Some(&c)).await.unwrap_err();
     assert!(error.is::<Uncertain>());
     assert_eq!(
         store.receipts.lock().unwrap()["r3"].1,
@@ -640,7 +662,7 @@ async fn off_scope_requests_and_redirects_are_rejected() {
 
     // A redirect is refused, not followed.
     let error = b
-        .read_operation("http_fixture", "items", SHARED, json!({"project": "moved"}))
+        .read_operation(&read(), "items", json!({"project": "moved"}))
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "unauthorized redirect");
@@ -766,4 +788,98 @@ fn production_approvals_pin_existing_oauth_destinations() {
         github.authorization_url,
         "https://github.com/login/oauth/authorize"
     );
+}
+
+#[test]
+fn principals_come_only_from_the_verified_channel_grant() {
+    use principal::Mode;
+    let grants = [
+        grant("http_fixture", "team-a", Access::Read, true),
+        grant("http_fixture", "team-b", Access::Write, false),
+        grant("key_fixture", "ops", Access::Read, true),
+    ];
+    let p = Principal::resolve(Mode::Channel, "C1", &grants, "http_fixture", Access::Read).unwrap();
+    assert_eq!(
+        (p.plugin(), p.connection(), p.access(), p.channel()),
+        ("http_fixture", "team-a", Access::Read, "C1")
+    );
+    // Unapproved grants, the other access class, other plugins, unverified
+    // channels and personal mode (PAS-3960) all fail closed.
+    for (mode, channel, plugin, access) in [
+        (Mode::Channel, "C1", "http_fixture", Access::Write),
+        (Mode::Channel, "C1", "app_fixture", Access::Read),
+        (Mode::Channel, "", "http_fixture", Access::Read),
+        (Mode::Channel, "U123", "http_fixture", Access::Read),
+        (Mode::Channel, "c1", "http_fixture", Access::Read),
+        (Mode::Personal, "C1", "http_fixture", Access::Read),
+    ] {
+        assert!(Principal::resolve(mode, channel, &grants, plugin, access).is_err());
+    }
+    let odd = [grant("http_fixture", "../shared", Access::Read, true)];
+    assert!(Principal::resolve(Mode::Channel, "C1", &odd, "http_fixture", Access::Read).is_err());
+}
+
+#[tokio::test]
+async fn the_principal_alone_selects_the_credential() {
+    let (service, url, server) = serve().await;
+    let store = configured();
+    let b = broker(&store, &url);
+    let state = consent(&b, true).await;
+    oauth::finish(&b, "http_fixture", "session-a", &state, "good-code", PUBLIC)
+        .await
+        .unwrap();
+    // Arguments naming another connection or principal change nothing: the
+    // request still runs as the channel's own principal.
+    let smuggled = json!({"project": "p1", "connection": "other", "principal": "U1"});
+    assert_eq!(
+        b.read_operation(&read(), "items", smuggled).await.unwrap(),
+        json!({"items": [{"id": "a1"}]})
+    );
+    assert!(
+        store
+            .grant("http_fixture", "other")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let before = service.log.lock().unwrap().len();
+
+    // The shared grant exists, but a channel granted another connection
+    // gets no credential from it.
+    let grants = [grant("http_fixture", "team-b", Access::Read, true)];
+    let other = Principal::resolve(
+        principal::Mode::Channel,
+        "C2",
+        &grants,
+        "http_fixture",
+        Access::Read,
+    )
+    .unwrap();
+    let args = json!({"project": "p1"});
+    assert!(
+        b.read_operation(&other, "items", args.clone())
+            .await
+            .is_err()
+    );
+
+    // A principal for another plugin or access class covers no request.
+    let planned = b.plan("http_fixture", "items", args.clone()).await.unwrap();
+    let key = Principal::shared("key_fixture", Access::Read);
+    assert!(b.execute(planned, &key, None).await.is_err());
+    let planned = b
+        .plan(
+            "http_fixture",
+            "create",
+            json!({"project": "p1", "title": "Ship"}),
+        )
+        .await
+        .unwrap();
+    let c = Confirmation::approved("r9", planned.digest());
+    assert!(b.execute(planned, &read(), Some(&c)).await.is_err());
+    assert_eq!(service.log.lock().unwrap().len(), before);
+    assert_eq!(*service.creates.lock().unwrap(), 0);
+
+    // The channel's own principal reads normally.
+    b.read_operation(&read(), "items", args).await.unwrap();
+    server.abort();
 }
