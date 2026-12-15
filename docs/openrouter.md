@@ -45,6 +45,14 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 | Save expired or another admin changed settings | Reload Apps, check the current selection and repeat the test. A failed test or stale save leaves the prior selection in place. |
 | The saved model stops answering | Check [OpenRouter activity](https://openrouter.ai/activity) and retest in **Manage**. If the route was retired, explicitly choose and save a replacement. |
 
+## Investigation limits
+
+Hoot allows six distinct tool calls across at most seven model requests, including retries. A parallel batch consumes one request and one call per tool. If the batch exceeds the remaining calls, Hoot skips the whole batch. A repeated lookup also stops further tool use.
+
+Hoot sets aside one request and 13 seconds within the worker deadline to answer with tools disabled. It budgets USD 0.72 per attempt, including attempts with missing usage, and reserves space for the answer by removing tool schemas and clipping oversized evidence with a truncation marker. These local estimates do not replace the OpenRouter key limit. Hoot rechecks access before sending the final request. If the model cannot finish, Hoot reports a partial result with available references.
+
+Check `model.synthesis` for the reason and remaining requests and calls. Compare `model.call` and `agent.run` to distinguish a skipped batch from an upstream failure. Reaching a local limit alone requires no model setup change.
+
 ## Automatic retries
 
-Hoot retries a temporary failure twice with increasing, randomized delays. It respects Retry-After and stops if the server requests more than five seconds. A model retry resends only the current step, rechecks authorization and counts against the seven-request limit. Timed-out requests can still incur charges. Hoot uses the selected route throughout. Invalid credentials, access denials and unsafe tool calls stop immediately. Provider reads can also retry. Hoot never blindly replays mutations, OAuth exchanges or uploads.
+Hoot retries a temporary failure up to twice with increasing, randomized delays. It respects Retry-After and stops if the server requests more than five seconds. A model retry resends only the current step, rechecks authorization and counts against the seven-request limit. The reserved final request runs once. Timed-out requests can still incur charges. Hoot uses the selected route throughout. Invalid credentials, access denials and unsafe tool calls stop immediately. Provider reads can also retry. Hoot never blindly replays mutations, OAuth exchanges or uploads.
