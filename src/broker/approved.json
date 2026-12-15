@@ -158,9 +158,6 @@
           "DD-APPLICATION-KEY"
         ]
       },
-      "embedded_upgrades": {
-        "3f93f699a515eb3165469ce7c422415e1d7702ba69b89735bb9425362f80d2fe": "933d17b98afd7570a8fa6472ab1c96e8be9aaf2f81fc0855a342746eedd560bd"
-      },
       "legacy_fields": [
         "api_key",
         "application_key"
@@ -176,7 +173,6 @@
       }
     },
     "sentry": {
-      "embedded_predecessor": "f9373e6f54e90858f5c424d59b9e81724d1fbd781f7588c25078ab1d4bce0ece",
       "origins": [
         "https://sentry.io"
       ],

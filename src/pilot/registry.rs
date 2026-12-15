@@ -1057,3 +1057,36 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     Ok(())
 }
 mod registration;
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn embedded_upgrade_rejects_unknown_planner_atomically(db: PgPool) -> Result<()> {
+    let app = App::new(db.clone(), fixtures::config())?;
+    let team = &app.config.team_id;
+    sqlx::query("INSERT INTO workspace(team_id,generation) VALUES ($1,$2)")
+        .bind(team)
+        .bind(app.config.generation)
+        .execute(&db)
+        .await?;
+
+    // Keep the entire reviewed manifest, changing only planner bytes.
+    let mut old: Value =
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/sentry-8ed7874.json"))?;
+    old["plugin.js"] = json!("/* unknown build */");
+    let payload = serde_json::to_vec(&old)?;
+    let previous = digest(&payload);
+    sqlx::query("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
+        VALUES ($1,'sentry',$2,$3,'embedded',$2,'embedded',true,'null')")
+        .bind(team).bind(&previous).bind(payload).execute(&db).await?;
+    sqlx::query("INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM plugin_versions")
+        .execute(&db).await?;
+
+    let error = initialize(&app).await.unwrap_err().to_string();
+    assert!(error.contains("unapproved embedded upgrade") && error.contains(&previous));
+    let installed: Vec<(String, i64, String)> =
+        sqlx::query_as("SELECT digest,revision,state FROM plugin_installations")
+            .fetch_all(&db)
+            .await?;
+    assert_eq!(installed, vec![(previous, 1, "enabled".into())]);
+    Ok(())
+}

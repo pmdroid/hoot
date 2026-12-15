@@ -16,6 +16,7 @@ mod release;
 pub(crate) mod updates;
 pub use updates::scheduler;
 mod snapshot;
+mod upgrades;
 pub use snapshot::listen;
 pub(crate) use snapshot::{Cache, Portable, load};
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -112,11 +113,10 @@ pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
     let team = &app.config.team_id;
     // Both hashes cover the plugin identity, planner, tools, setup and skills.
     // Never auto-upgrade an archive or an unreviewed pair of builds.
-    let upgrades: BTreeMap<String, String> =
-        serde_json::from_str(include_str!("registry/upgrades.json"))?;
+    let upgrades = upgrades::reviewed()?;
     for (id, payload) in DEFAULTS.iter() {
-        let installed: Option<(String, i64, String, String, bool)> = sqlx::query_as(
-            "SELECT i.digest,i.revision,i.state,v.source,v.source='embedded' AND v.reviewed AND v.publisher='embedded'
+        let installed: Option<(String, i64, String, bool)> = sqlx::query_as(
+            "SELECT i.digest,i.revision,i.state,v.source='embedded' AND v.reviewed AND v.publisher='embedded'
              FROM plugin_installations i JOIN plugin_versions v USING(team_id,plugin_id,digest)
              WHERE i.team_id=$1 AND i.plugin_id=$2 FOR UPDATE OF i",
         )
@@ -125,40 +125,24 @@ pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
         .fetch_optional(&mut **tx)
         .await?;
         let digest = hash(payload);
-        let approval = broker::approvals().get(id);
         let (revision, state, action) = match installed {
             None => (1, "enabled".to_owned(), "seed"),
-            Some((previous, revision, state, _, true))
-                if upgrades.get(&previous) == Some(&digest) =>
-            {
+            Some((previous, revision, state, true)) if previous != digest => {
+                if !upgrades
+                    .get(id)
+                    .is_some_and(|policy| policy.allows(&previous, &digest))
+                {
+                    ensure!(
+                        state != "enabled",
+                        "unapproved embedded upgrade for {id} from {previous} to {digest}. Check the build and src/registry/upgrades.json"
+                    );
+                    continue;
+                }
                 (
                     revision.checked_add(1).context("revision overflow")?,
                     state,
                     "upgrade",
                 )
-            }
-            Some((old, revision, state, source, _))
-                if source == "embedded"
-                    && state != "removed"
-                    && approval.and_then(|a| a.embedded_upgrades.get(&old)) == Some(&digest) =>
-            {
-                (revision + 1, state, "upgrade")
-            }
-            Some((old, revision, state, _, _))
-                if old != digest
-                    && approval.and_then(|a| a.embedded_predecessor.as_ref()) == Some(&old) =>
-            {
-                let previous: Vec<u8> = sqlx::query_scalar(
-                    "SELECT payload FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2 AND digest=$3 AND source='embedded' AND publisher='embedded' AND reviewed",
-                ).bind(team).bind(id).bind(old).fetch_one(&mut **tx).await?;
-                let before: Value = serde_json::from_slice(&previous)?;
-                let after: Value = serde_json::from_slice(payload)?;
-                ensure!(
-                    permissions(&before) == permissions(&after)
-                        && before["manifest.json"]["setup"] == after["manifest.json"]["setup"],
-                    "incompatible embedded upgrade"
-                );
-                (revision + 1, state, "update")
             }
             _ => continue,
         };
