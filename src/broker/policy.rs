@@ -66,6 +66,7 @@ pub(crate) enum Approved {
         token_url: String,
         #[serde(default)]
         public_client: bool,
+        registration_review: Option<super::manifest::RegistrationReview>,
         #[serde(default)]
         allow_write_without_scope: bool,
         resource: Option<String>,
@@ -182,6 +183,7 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
                 authorization_url,
                 token_url,
                 public_client,
+                registration,
                 allow_write_without_scope,
                 resource,
                 ..
@@ -190,6 +192,7 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
                 authorization_url: a,
                 token_url: t,
                 public_client: public,
+                registration_review,
                 allow_write_without_scope: same_scope,
                 resource: approved_resource,
             },
@@ -197,6 +200,10 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
             authorization_url == a
                 && token_url == t
                 && public_client == public
+                && registration_review.as_ref().map_or_else(
+                    || registration.is_none(),
+                    |review| review.matches(&declaration.credential)
+                )
                 && allow_write_without_scope == same_scope
                 && resource == approved_resource,
             "unapproved OAuth destination"

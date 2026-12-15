@@ -184,7 +184,19 @@ impl Manifest {
                 "route fields require public text settings"
             );
         }
-        let fields = &self.access["plugins"][0]["credential"]["fields"];
+        let credential = &self.access["plugins"][0]["credential"];
+        let fields = &credential["fields"];
+        if credential.get("registration").is_some() || setup.auth.iter().any(|a| a.oauth.is_some())
+        {
+            ensure!(
+                setup.auth.len() == 1
+                    && setup.auth[0]
+                        .oauth
+                        .as_ref()
+                        .is_some_and(|review| review.matches(&network.credential)),
+                "registration differs from setup"
+            );
+        }
         for choice in setup.raw["auth"].as_array().context("missing auth")? {
             ensure!(fields == &choice["fields"], "credential fields");
         }

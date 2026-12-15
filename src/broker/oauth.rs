@@ -381,3 +381,67 @@ pub(super) async fn authorization(
     lock.replace(&next.encode()?).await?;
     Ok(next.header())
 }
+
+impl super::manifest::Registration {
+    fn metadata_url(&self) -> Result<String> {
+        let issuer = Url::parse(&self.issuer)?;
+        Ok(format!(
+            "{}{}{}",
+            issuer.origin().ascii_serialization(),
+            "/.well-known/oauth-authorization-server",
+            issuer.path().strip_suffix('/').unwrap_or(issuer.path())
+        ))
+    }
+
+    fn verify_metadata(&self, document: &Value) -> Result<()> {
+        ensure!(
+            document["issuer"] == self.issuer
+                && document["registration_endpoint"] == self.registration_endpoint,
+            "OAuth registration metadata requires review"
+        );
+        Ok(())
+    }
+
+    /// Resolve only after admission. Discovery can confirm a pin, never replace it.
+    pub(crate) async fn verified_endpoint(&self, http: &reqwest::Client) -> Result<&str> {
+        if self.source == super::manifest::RegistrationSource::Metadata {
+            let metadata = super::receive(
+                http.get(self.metadata_url()?),
+                64 * 1024,
+                std::time::Duration::from_secs(8),
+            )
+            .await?;
+            self.verify_metadata(&metadata)?;
+        }
+        Ok(&self.registration_endpoint)
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn issuer_metadata_confirms_the_exact_reviewed_destination() -> Result<()> {
+        let issuer = "https://auth.example/org/";
+        let endpoint = "https://api.example/register";
+        let r: super::super::manifest::Registration = serde_json::from_value(json!({
+            "source":"metadata","issuer":issuer,"registration_endpoint":endpoint,"token_endpoint_auth_method":"none"
+        }))?;
+        assert_eq!(
+            r.metadata_url()?,
+            "https://auth.example/.well-known/oauth-authorization-server/org"
+        );
+        r.verify_metadata(&json!({"issuer":issuer,"registration_endpoint":endpoint}))?;
+        for document in [
+            json!({"issuer":issuer}),
+            json!({"issuer":"https://auth.example/org","registration_endpoint":endpoint}),
+            json!({"issuer":issuer,"registration_endpoint":"https://api.example/new"}),
+            json!({"issuer":issuer,"registration_endpoint":"https://other.example/register"}),
+        ] {
+            assert!(r.verify_metadata(&document).is_err());
+        }
+        Ok(())
+    }
+}

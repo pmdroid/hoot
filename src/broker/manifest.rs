@@ -135,6 +135,51 @@ pub(crate) struct Exchange {
     pub token_field: String,
 }
 
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RegistrationSource {
+    Explicit,
+    Metadata,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum PublicAuth {
+    None,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Registration {
+    pub source: RegistrationSource,
+    pub issuer: String,
+    pub registration_endpoint: String,
+    token_endpoint_auth_method: PublicAuth,
+}
+
+impl Registration {
+    pub fn check(&self) -> Result<()> {
+        origin(&self.issuer).or_else(|_| endpoint(&self.issuer).map(|_| ()))?;
+        endpoint(&self.registration_endpoint)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RegistrationReview {
+    pub registration: Registration,
+    pub scopes: Vec<String>,
+    pub write_scopes: Vec<String>,
+}
+
+impl RegistrationReview {
+    pub fn matches(&self, credential: &Credential) -> bool {
+        matches!(credential, Credential::Oauth2 {registration: Some(r), scopes, write_scopes, ..}
+            if r == &self.registration && scopes == &self.scopes && write_scopes == &self.write_scopes)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Credential {
@@ -155,6 +200,7 @@ pub(crate) enum Credential {
         write_scopes: Vec<String>,
         #[serde(default)]
         public_client: bool,
+        registration: Option<Registration>,
         #[serde(default)]
         allow_write_without_scope: bool,
         resource: Option<String>,
@@ -529,12 +575,27 @@ impl Declaration {
                 write_scopes,
                 separator,
                 public_client,
+                registration,
                 allow_write_without_scope,
                 pkce,
                 resource,
             } => {
                 endpoint(authorization_url)?;
                 endpoint(token_url)?;
+                if let Some(r) = registration {
+                    ensure!(
+                        *public_client && *pkce,
+                        "registration requires a public PKCE client"
+                    );
+                    r.check()?;
+                    for url in [&r.issuer, &r.registration_endpoint] {
+                        ensure!(
+                            self.origins
+                                .contains(&Url::parse(url)?.origin().ascii_serialization()),
+                            "unapproved registration origin"
+                        );
+                    }
+                }
                 let names: Vec<_> = fields.iter().map(|f| f.name.as_str()).collect();
                 ensure!(
                     if *public_client {
