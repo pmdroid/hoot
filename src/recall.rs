@@ -206,7 +206,7 @@ mod tests {
             current: Version {
                 revision: 1,
                 title: name.into(),
-                markdown: "repository lives in arcade-api".into(),
+                markdown: "repository lives in sample-api".into(),
                 sources: vec![],
                 updated_at: now,
                 expires_at: now,

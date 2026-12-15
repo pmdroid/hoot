@@ -624,8 +624,8 @@ When a gateway sends a structured URL challenge, the requester sees private sign
 For automatic completion checks, configure these three environment variables together on each worker. The first value is the actual installed plugin ID. This release supports one polling endpoint per installation.
 
 ```sh
-HOOT_MCP_STATUS_PLUGIN=arcade
-HOOT_MCP_STATUS_URL=https://api.arcade.dev/v1/auth/status
+HOOT_MCP_STATUS_PLUGIN=sample
+HOOT_MCP_STATUS_URL=https://api.example.com/v1/auth/status
 HOOT_MCP_STATUS_TOKEN=<server-side API key for the gateway's project>
 ```
 

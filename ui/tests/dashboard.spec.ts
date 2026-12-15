@@ -414,8 +414,8 @@ test("a setup link survives Slack login and still waits for activation", async (
 });
 
 const installed = {
-  name: "Arcade",
-  plugin: "arcade",
+  name: "Sample",
+  plugin: "sample",
   revision: 2,
   connection: 3,
   channels: [],
@@ -438,7 +438,7 @@ test("activate a channel with just installed plugins and explicit access", async
       revision: 3,
       sources: [],
       plugins: [
-        { id: "arcade", revision: 2, connection: 3, access: "write" },
+        { id: "sample", revision: 2, connection: 3, access: "write" },
         { id: "queue", revision: 2, connection: 3, access: "read" },
       ],
     },
@@ -446,9 +446,9 @@ test("activate a channel with just installed plugins and explicit access", async
   );
   await page.goto("/?setup_channel=C123");
   const share = page.getByRole("group", { name: "Share with this channel" });
-  await expect(share.getByLabel("Arcade access")).toHaveValue("disabled");
+  await expect(share.getByLabel("Sample access")).toHaveValue("disabled");
   await expect(button(page, /Activate Hoot →/)).toBeDisabled();
-  await share.getByLabel("Arcade access").selectOption("write");
+  await share.getByLabel("Sample access").selectOption("write");
   await expect(share.getByText(/Authorize writes in Apps/)).toBeVisible();
   await expect(share.getByLabel("Queue access").locator("option")).toHaveCount(2);
   await share.getByLabel("Queue access").selectOption("read");
@@ -465,17 +465,17 @@ test("change installed plugin grants on an active channel", async ({ page, api }
     {
       revision: 4,
       channel: channel.id,
-      plugin: { id: "arcade", revision: 2, connection: 3, access: "read" },
+      plugin: { id: "sample", revision: 2, connection: 3, access: "read" },
     },
     { ...api.settings, plugins: [{ ...shared, write_channels: [] }], revision: 5 },
   );
   api.expectPost("channel", { channel: channel.id }, channel);
   await page.goto("/?setup_channel=C123");
-  await expect(page.getByLabel("Arcade access")).toHaveValue("write");
-  await page.getByLabel("Arcade access").selectOption("read");
-  await button(page, /Save Arcade access/).click();
-  await expect(page.getByText(/Arcade access updated for #engineering/)).toBeVisible();
-  await expect(page.getByLabel("Arcade access")).toHaveValue("read");
+  await expect(page.getByLabel("Sample access")).toHaveValue("write");
+  await page.getByLabel("Sample access").selectOption("read");
+  await button(page, /Save Sample access/).click();
+  await expect(page.getByText(/Sample access updated for #engineering/)).toBeVisible();
+  await expect(page.getByLabel("Sample access")).toHaveValue("read");
 });
 
 test("review and revoke channel write exceptions", async ({ page, api }) => {
