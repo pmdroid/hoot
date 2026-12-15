@@ -1056,3 +1056,4 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     server.abort();
     Ok(())
 }
+mod registration;

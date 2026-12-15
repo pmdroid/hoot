@@ -454,6 +454,10 @@ impl Portable {
 }
 
 impl Dispatch {
+    pub(crate) fn public_url(&self) -> &str {
+        &self.app.config.public_url
+    }
+
     pub async fn check(&self) -> Result<()> {
         if let Some((job, access)) = &self.run {
             let w = crate::queue::live_workspace(&self.app, job).await?;

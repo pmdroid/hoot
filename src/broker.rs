@@ -816,7 +816,7 @@ impl Broker {
             req,
             planned.max_bytes,
             planned.timeout,
-            planned.mcp.is_some(),
+            ResponseKind::operation(planned.mcp.is_some()),
         )
         .await
     }
@@ -866,9 +866,14 @@ impl Broker {
         if let Some(body) = plan.body {
             req = req.json(&body);
         }
-        receive_page(req, plan.max_bytes, plan.timeout, plan.mcp.is_some())
-            .await
-            .map_err(Into::into)
+        receive_page(
+            req,
+            plan.max_bytes,
+            plan.timeout,
+            ResponseKind::operation(plan.mcp.is_some()),
+        )
+        .await
+        .map_err(Into::into)
     }
 
     /// POST a token request. Never retried: refresh tokens rotate.
@@ -933,16 +938,28 @@ async fn receive(
     limit: usize,
     deadline: Duration,
 ) -> Result<Value, Failure> {
-    receive_page(req, limit, deadline, false)
+    receive_page(req, limit, deadline, ResponseKind::Json)
         .await
         .map(|(body, _)| body)
+}
+
+enum ResponseKind {
+    Json,
+    Mcp,
+    Registration,
+}
+
+impl ResponseKind {
+    fn operation(mcp: bool) -> Self {
+        if mcp { Self::Mcp } else { Self::Json }
+    }
 }
 
 async fn receive_page(
     req: reqwest::RequestBuilder,
     limit: usize,
     deadline: Duration,
-    mcp: bool,
+    kind: ResponseKind,
 ) -> Result<(Value, String), Failure> {
     tokio::time::timeout(deadline, async {
         let mut response = req.send().await.map_err(|e| {
@@ -965,6 +982,22 @@ async fn receive_page(
         }
         if !status.is_success() {
             return Err(Failure::Rejected(anyhow!("provider rejected request")));
+        }
+        if matches!(kind, ResponseKind::Registration)
+            && (status != reqwest::StatusCode::CREATED
+                || !response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| {
+                        v.split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .eq_ignore_ascii_case("application/json")
+                    }))
+        {
+            return Err(Failure::Unknown(anyhow!("invalid registration response")));
         }
         let links = response
             .headers()
@@ -992,7 +1025,9 @@ async fn receive_page(
             .and_then(|v| v.split(';').next())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
         let value = if event_stream {
-            mcp.then(|| mcp::single_event(&body)).flatten()
+            matches!(kind, ResponseKind::Mcp)
+                .then(|| mcp::single_event(&body))
+                .flatten()
         } else {
             serde_json::from_slice(&body).ok()
         };

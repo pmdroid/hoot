@@ -222,7 +222,7 @@ function SetupForm({
   const [pending, setPending] = useState<Pending>(() => ({
     secrets: {},
     cleared: [],
-    credentials: connection || configured ? undefined : {},
+    credentials: connection || configured || auth?.oauth ? undefined : {},
   }));
   const [draft, setDraft] = useState<string>();
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -380,6 +380,7 @@ function SetupForm({
     if (!auth) return;
     const result = await request<ConnectResponse>(appPath(entry.id, "connect"), {
       revision: settingsRevision,
+      ...(auth.oauth ? { callback: state.callback, reviewed_client: editing } : {}),
       schema_revision: revision,
       auth: auth.id,
       ...(shared
@@ -395,6 +396,14 @@ function SetupForm({
     if (busy || !auth) return;
     if (showErrors(validate(entry, auth, values, pending, stored))) return;
     setNotice({});
+    if (
+      auth.oauth &&
+      editing &&
+      !window.confirm(
+        "Have you verified this public client and callback with the issuer? Continuing replaces any saved client, removes its OAuth grant and requires new channel approvals.",
+      )
+    )
+      return;
     const redirect = auth.kind !== "apiKey" && !!action(entry, "connect");
     try {
       const updated = await write(async () => {
@@ -513,6 +522,23 @@ function SetupForm({
           {auth?.oauth && (
             <>
               <RegistrationDetails review={auth.oauth} callback={state.callback} />
+              <small>
+                {editing
+                  ? "Check the issuer for an existing public client with this callback before creating another."
+                  : "Connect uses the saved client or registers a public client with this callback. Channel access requires separate approval."}
+              </small>
+              <button
+                type="button"
+                className="link"
+                disabled={busy}
+                onClick={() => {
+                  setPending((current) => ({ ...current, credentials: editing ? undefined : {} }));
+                  setErrors({});
+                  setNotice({});
+                }}
+              >
+                {editing ? "Use saved or automatic setup" : "Use manual setup"}
+              </button>
               {auth.oauth.registration.source === "metadata" && (
                 <button
                   type="button"
@@ -549,7 +575,7 @@ function SetupForm({
                       setPending({
                         secrets: {},
                         cleared: [],
-                        credentials: savedForm ? undefined : {},
+                        credentials: savedForm || choice.oauth ? undefined : {},
                       });
                       setErrors({});
                     }}
@@ -584,7 +610,7 @@ function SetupForm({
               ))}
             </fieldset>
           )}
-          {auth && !editing && (
+          {auth && !editing && (!auth.oauth || connection) && (
             <div className="selection stack">
               <strong>{auth.label}</strong>
               {auth.fields.map((input) => (
@@ -605,7 +631,7 @@ function SetupForm({
                   Delete saved credentials
                 </button>
               )}
-              {rotateAction && (
+              {rotateAction && !auth.oauth && (
                 <button type="button" className="link" disabled={busy} onClick={rotate}>
                   {rotateAction.label}
                 </button>
@@ -681,11 +707,13 @@ function SetupForm({
         <Notice message={notice.message} error={notice.error} good={!!notice.message} />
         <div className="actions">
           <button type="submit" className="button primary" disabled={busy || !auth}>
-            {connection
-              ? "Save changes"
-              : auth && auth.kind !== "apiKey" && connectAction
-                ? "Save and " + connectAction.label.toLowerCase()
-                : (connectAction?.label ?? "Save")}
+            {auth?.oauth
+              ? "Connect"
+              : connection
+                ? "Save changes"
+                : auth && auth.kind !== "apiKey" && connectAction
+                  ? "Save and " + connectAction.label.toLowerCase()
+                  : (connectAction?.label ?? "Save")}
           </button>
           <button type="button" className="button" disabled={busy} onClick={() => navigate("apps")}>
             Cancel
