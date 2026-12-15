@@ -40,7 +40,18 @@ export default defineAccess({
     },
     paths: { contents: "path", checks: "ref" },
     citations: Object.fromEntries(
-      ["search", "contents", "pulls", "pull", "issues", "issue", "files", "checks"].map((op) => [
+      [
+        "commit",
+        "compare",
+        "search",
+        "contents",
+        "pulls",
+        "pull",
+        "issues",
+        "issue",
+        "files",
+        "checks",
+      ].map((op) => [
         op,
         "https://github.com/{owner}/{repo}" +
           (op === "pull" ? "/pull/{number}" : op === "issue" ? "/issues/{number}" : ""),
@@ -60,6 +71,8 @@ export default defineAccess({
     pull: get(repo + "/pulls/{number}"),
     issue: get(repo + "/issues/{number}"),
     files: get(repo + "/pulls/{number}/files", "per_page"),
+    commit: get(repo + "/commits/{sha}"),
+    compare: get(repo + "/compare/{range}"),
     checks: get(repo + "/commits/{ref}/check-runs", "per_page"),
   },
 });

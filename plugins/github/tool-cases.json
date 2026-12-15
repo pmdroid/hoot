@@ -1,6 +1,11 @@
 {
   "comment": "GitHub tool arguments checked by the Zod schemas (plugins/github/tools.test.ts) and by the Rust host's declared schema and binding (src/agent/plugin/tests/github.rs). Both must agree.",
   "cases": [
+    { "tool": "github_get_commit", "args": { "repo": "api", "sha": "main" }, "valid": false },
+    { "tool": "github_get_commit", "args": { "repo": "api", "sha": "abc1234" }, "valid": true },
+    { "tool": "github_compare_commits", "args": { "repo": "api", "base": "../x", "head": "abc1234" }, "valid": false },
+    { "tool": "github_compare_commits", "args": { "repo": "api", "base": "abc1234", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, "valid": false },
+    { "tool": "github_compare_commits", "args": { "repo": "api", "base": "abc1234", "head": "def5678" }, "valid": true },
     { "tool": "github_read_file", "args": { "repo": "api", "path": "docs/.EnV.local" }, "valid": false },
     { "tool": "github_read_file", "args": { "repo": "api", "path": "docs/.github/workflows/test.yml" }, "valid": true },
     { "tool": "github_read_file", "args": { "repo": "api", "path": "docs/KEY.PEM/info" }, "valid": false },

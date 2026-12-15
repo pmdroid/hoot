@@ -3,6 +3,7 @@ import { project } from "./projection";
 
 const segment = (s: unknown): s is string =>
   typeof s === "string" && /^[a-zA-Z0-9._-]{1,100}$/.test(s) && s !== "." && s !== "..";
+const revision = (value: unknown) => typeof value === "string" && /^[0-9a-f]{7,40}$/.test(value);
 function path(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -112,6 +113,8 @@ export function read({ operation: op, args, results, connection }: Invocation): 
   }
   const listing = op === "repositories" || op === "setup_repositories";
   const { repo, number, git_ref: ref } = args;
+  if (op === "commit") requireValue(revision(args.sha));
+  if (op === "compare") requireValue(revision(args.base) && revision(args.head));
   if (!listing) requireValue(segment(repo));
   if (op === "contents") requireValue(path(args.path));
   if (ref !== undefined || op === "checks")
@@ -158,6 +161,10 @@ export function read({ operation: op, args, results, connection }: Invocation): 
       full = owner + "/" + repo;
     if (i === results.length) {
       switch (op) {
+        case "commit":
+          return call(op, { ...base, sha: args.sha });
+        case "compare":
+          return call(op, { ...base, range: args.base + "..." + args.head });
         case "search":
           return call(op, {}, { q: args.query + " repo:" + full, per_page: 10 });
         case "contents":
@@ -185,6 +192,10 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           data.items.every((r: any) => same(r?.repository?.full_name, full)),
       );
       data.items = data.items.filter((r: any) => path(r.path));
+    }
+    if (op === "commit" || op === "compare") {
+      requireValue(Array.isArray(data?.files));
+      data = { ...data, files: data.files.filter((row: any) => path(row?.filename)) };
     }
     if (op === "contents") data = excerpt(data, args);
     return project(op, data, { ...args, start: args.start_line ?? 1 });

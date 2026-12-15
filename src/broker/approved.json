@@ -23,6 +23,8 @@
         "setup_repositories": "read",
         "search": "read",
         "contents": "read",
+        "commit": "read",
+        "compare": "read",
         "pulls": "read",
         "issues": "read",
         "pull": "read",
@@ -73,6 +75,8 @@
         "citations": {
           "search": "https://github.com/{owner}/{repo}",
           "contents": "https://github.com/{owner}/{repo}",
+          "commit": "https://github.com/{owner}/{repo}",
+          "compare": "https://github.com/{owner}/{repo}",
           "pulls": "https://github.com/{owner}/{repo}",
           "pull": "https://github.com/{owner}/{repo}/pull/{number}",
           "issues": "https://github.com/{owner}/{repo}",
