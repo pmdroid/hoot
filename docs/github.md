@@ -93,6 +93,10 @@ Tool names, descriptions, input schemas, examples and the GitHub agent instructi
 | `github_list_deployments` | `deployments` |
 | `github_list_deployment_statuses` | `deployment_statuses` |
 
+## Line history questions
+
+For “When did this line change?”, use the GitHub plugin's `change_history` skill. It starts from a full commit SHA, lists commits touching the path with `github_list_commits`, reads the line range at each commit and its first parent with `github_read_file`, and resolves the first differing commit to pull requests with `github_list_commit_pull_requests`. The result is “last changed in” a candidate commit, capped at 5 commits, not exact blame and not a root cause; path history does not follow renames. Exact blame is unavailable because GitHub's REST API exposes blame only through GraphQL and shared GitHub connections allow only GET reads. `github_read_file` refuses secret paths at every revision, including parents.
+
 ## CI history questions
 
 For “Did CI fail in a repository on main in the last 24 hours?”, use the GitHub plugin's `investigate_ci` skill (guide at [`plugins/github/skills/investigate-ci.md`](https://github.com/pmdroid/hoot/blob/main/plugins/github/skills/investigate-ci.md)). It keeps the default `github` skill for frame-to-change tracing and lists the CI workflow tools separately.
