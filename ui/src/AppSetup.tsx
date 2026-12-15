@@ -64,23 +64,27 @@ export function useApps() {
   return { ...state, retry, loading: !state.data && !state.error };
 }
 
+function Details({ state }: { state: AppState }) {
+  return (
+    <>
+      {state.account && <strong>{state.account}</strong>}
+      {state.problem && <p role="alert">{state.problem}</p>}
+      {state.channels?.map((c) => (
+        <small key={c.name}>
+          #{c.name} · {c.approved ? "Approved" : "Pending review"}
+          {!c.active ? " · Paused" : ""}
+        </small>
+      ))}
+    </>
+  );
+}
+
 function status(connection?: Connection): [string, boolean] {
   if (!connection) return ["Set up", false];
   return connection.needs_review ? ["Needs attention", false] : ["Connected", true];
 }
 
-/**
- * One card per reviewed plugin in the manifest. An inactive entry, which this
- * server cannot configure yet, is skipped when `hide` says the dashboard
- * still has another way to set that app up.
- */
-export function AppCards({
-  apps,
-  hide = new Set(),
-}: {
-  apps: ReturnType<typeof useApps>;
-  hide?: ReadonlySet<string>;
-}) {
+export function AppCards({ apps }: { apps: ReturnType<typeof useApps> }) {
   const { navigate, busy } = useDashboard();
   if (apps.error)
     return (
@@ -94,7 +98,6 @@ export function AppCards({
   if (!apps.data) return <p role="status">Loading apps…</p>;
   return apps.data.plugins.map((state) => {
     const entry = state.setup;
-    if (!state.active && hide.has(entry.id)) return null;
     const problem = state.active ? unsupported(entry) : "not available on this Hoot server yet";
     const connection = connectionOf(state);
     const [label, on] = status(connection);
@@ -112,6 +115,22 @@ export function AppCards({
               ? "This app needs a newer Hoot dashboard (" + problem + ")."
               : entry.summary}
         </p>
+        <Details state={state} />
+        {state.channels?.some((c) => !c.approved) && (
+          <button className="button" disabled={busy} onClick={() => navigate("activation")}>
+            Review channel access
+          </button>
+        )}
+        {state.connected !== undefined && (
+          <a
+            className="guide-link"
+            target="_blank"
+            rel="noopener noreferrer"
+            href={"/docs/" + entry.id}
+          >
+            {entry.display_name} setup guide
+          </a>
+        )}
         <small>{CATEGORY_LABELS[entry.category] ?? CATEGORY_LABELS.other}</small>
         {!problem && (
           <button
@@ -173,17 +192,28 @@ export function AppSetup({ id }: { id: string }) {
         </button>
       </div>
     );
-  return <SetupForm entry={entry} connection={connectionOf(state!)} />;
+  return <SetupForm state={state!} entry={entry} connection={connectionOf(state!)} />;
 }
 
 const domId = (field: string) => "app-field-" + field;
 
-function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Connection }) {
+function SetupForm({
+  state,
+  entry,
+  connection,
+}: {
+  state: AppState;
+  entry: PluginEntry;
+  connection?: Connection;
+}) {
   const { request, write, busy, navigate, signal, settings } = useDashboard();
   // Display labels of options picked in this view. Saved values show as stored.
   const [auth, setAuth] = useState<AuthChoice | undefined>(
     () => entry.auth.find((a) => a.id === connection?.auth) ?? entry.auth[0],
   );
+  const shared = state.connected !== undefined;
+  const config = state.forms?.find((f) => f.id === auth?.id);
+  const configured = !!config && config.source !== "none";
   const [values, setValues] = useState<Draft>(() => initialValues(entry, connection));
   const [labels, setLabels] = useState<Record<string, Record<string, string>>>({});
   // Write-only input lives only in this component. Navigation remounts the
@@ -191,12 +221,15 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
   const [pending, setPending] = useState<Pending>(() => ({
     secrets: {},
     cleared: [],
-    credentials: connection ? undefined : {},
+    credentials: connection || configured ? undefined : {},
   }));
   const [draft, setDraft] = useState<string>();
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<{ message?: string; error?: unknown }>({});
-  const stored = connection?.stored ?? [];
+  const stored = [
+    ...(connection?.stored ?? []),
+    ...(configured ? config.fields.map((f) => f.name) : []),
+  ];
   const editing = !!pending.credentials;
   const revision = entry.revision;
   const outdated = connection?.needs_review;
@@ -241,6 +274,17 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
 
   function credential(name: string, value: string | File | undefined) {
     setDraft(undefined);
+    if (shared && !connection) {
+      const dynamic = entry.sections
+        .flatMap((s) => s.fields)
+        .filter((f) => f.kind === "dynamicSelect" && !f.host);
+      setValues((current) => {
+        const next = { ...current };
+        for (const f of dynamic) delete next[f.id];
+        return next;
+      });
+      setLabels({});
+    }
     setPending((current) => {
       const credentials = { ...current.credentials };
       if (value === undefined) delete credentials[name];
@@ -279,6 +323,17 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
     return out;
   }
 
+  async function privateChanges() {
+    const changes: Record<string, PrivateChange> = {};
+    for (const name of pending.cleared) changes[name] = { action: "clear" };
+    for (const [name, value] of Object.entries(pending.secrets))
+      changes[name] = {
+        action: "replace",
+        value: await encode(value),
+        ...(typeof value === "string" ? {} : { name: value.name }),
+      };
+    return changes;
+  }
   async function test() {
     if (!auth || busy) return;
     const found = editing ? validate({ ...entry, sections: [] }, auth, {}, pending, stored) : {};
@@ -290,6 +345,9 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
           schema_revision: revision,
           auth: auth.id,
           fields: await encodedCredentials(),
+          ...(shared
+            ? { values: serialize(entry, values, auth.id), private: await privateChanges() }
+            : {}),
         }),
       );
       if (signal.aborted) return;
@@ -312,6 +370,9 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
       revision: settingsRevision,
       schema_revision: revision,
       auth: auth.id,
+      ...(shared
+        ? { values: serialize(entry, values, auth.id), fields: await encodedCredentials() }
+        : {}),
     });
     const location = safeLocation(result.location);
     if (!location) throw new ApiError(502, "Hoot returned an invalid connection address.");
@@ -322,19 +383,13 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
     if (busy || !auth) return;
     if (showErrors(validate(entry, auth, values, pending, stored))) return;
     setNotice({});
-    const redirect = !connection && auth.kind !== "apiKey" && !!action(entry, "connect");
+    const redirect = auth.kind !== "apiKey" && !!action(entry, "connect");
     try {
-      await write(async () => {
-        const changes: Record<string, PrivateChange> = {};
-        for (const name of pending.cleared) changes[name] = { action: "clear" };
-        for (const [name, value] of Object.entries(pending.secrets))
-          changes[name] = {
-            action: "replace",
-            value: await encode(value),
-            ...(typeof value === "string" ? {} : { name: value.name }),
-          };
+      const updated = await write(async () => {
+        if (redirect) return connect(state.settings.revision);
+        const changes = await privateChanges();
         const body: SaveRequest = {
-          revision: connection?.revision ?? 0,
+          revision: state.settings.revision,
           schema_revision: revision,
           auth: auth.id,
           values: serialize(entry, values, auth.id),
@@ -344,15 +399,14 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
         if (draft) body.candidate = draft;
         else if (pending.credentials)
           body.credentials = { action: "replace", fields: (await encodedCredentials())! };
-        const result = await request<AppState>(appPath(entry.id, "save"), body);
-        if (redirect) await connect(result.settings.revision);
-        return result;
+        await request<AppState>(appPath(entry.id, "save"), body);
+        return request<typeof settings>("settings");
       });
       if (redirect || signal.aborted) return;
       navigate(
         ("app:" + entry.id) as `app:${string}`,
-        entry.display_name +
-          " settings saved. Channel access is unchanged. Approve it for each channel in Activation.",
+        entry.display_name + " settings saved. Review channel access in Activation.",
+        updated || undefined,
       );
     } catch (error) {
       fail(error);
@@ -360,7 +414,7 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
   }
 
   async function reconnect() {
-    if (busy || !connection) return;
+    if (busy || !connection || showErrors(validate(entry, auth, values, pending, stored))) return;
     setNotice({});
     try {
       await write(() => connect(connection.revision));
@@ -375,14 +429,33 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
     if (!window.confirm(confirm.confirm ?? confirm.label + "?")) return;
     setNotice({});
     try {
-      await write(() =>
-        request(appPath(entry.id, "disconnect"), { revision: connection.revision }),
-      );
+      const updated = await write(async () => {
+        await request(appPath(entry.id, "disconnect"), { revision: connection.revision });
+        return request<typeof settings>("settings");
+      });
       if (!signal.aborted)
         navigate(
           ("app:" + entry.id) as `app:${string}`,
-          entry.display_name + " disconnected. Its saved credentials and settings were deleted.",
+          entry.display_name + " disconnected. Review activation before resuming channel access.",
+          updated,
         );
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  async function removeClient() {
+    if (!config || busy || !window.confirm("Delete saved " + config.label + " credentials?"))
+      return;
+    try {
+      const updated = await write(() =>
+        request<typeof settings>("settings/credentials", {
+          id: config.id,
+          revision: state.settings.revision,
+          fields: {},
+        }),
+      );
+      navigate(`app:${entry.id}`, config.label + " credentials deleted.", updated);
     } catch (error) {
       fail(error);
     }
@@ -399,7 +472,7 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
   const connectAction = action(entry, "connect");
   const rotateAction = action(entry, "rotate");
   const disconnectAction = action(entry, "disconnect");
-  const canLoad = !!connection || !!draft;
+  const canLoad = (!!connection && !editing) || !!draft;
   const [badge, on] = status(connection);
 
   return (
@@ -424,6 +497,9 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
             </div>
             <Badge on={on}>{badge}</Badge>
           </div>
+          <Details state={state} />
+          {config && <small>Callback URL · {config.callback}</small>}
+          {config?.source === "environment" && <small>Using server credentials</small>}
           {outdated && (
             <Notice message="This app's settings changed since they were saved. Review them and save again." />
           )}
@@ -440,7 +516,14 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
                     onChange={() => {
                       setAuth(choice);
                       setDraft(undefined);
-                      setPending((current) => ({ ...current, credentials: {} }));
+                      const savedForm = state.forms?.some(
+                        (f) => f.id === choice.id && f.source !== "none",
+                      );
+                      setPending({
+                        secrets: {},
+                        cleared: [],
+                        credentials: savedForm ? undefined : {},
+                      });
                       setErrors({});
                     }}
                   />
@@ -485,6 +568,16 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
                   </Badge>
                 </div>
               ))}
+              {!connection && config?.source === "database" && (
+                <button
+                  type="button"
+                  className="link"
+                  disabled={busy}
+                  onClick={() => void removeClient()}
+                >
+                  Delete saved credentials
+                </button>
+              )}
               {rotateAction && (
                 <button type="button" className="link" disabled={busy} onClick={rotate}>
                   {rotateAction.label}
@@ -493,12 +586,12 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
             </div>
           )}
           <div className="actions">
-            {testAction && auth && (
+            {testAction && auth && (auth.kind === "apiKey" || (connection && !editing)) && (
               <button type="button" className="button" disabled={busy} onClick={() => void test()}>
                 {testAction.label}
               </button>
             )}
-            {connection && connectAction && auth && auth.kind !== "apiKey" && (
+            {connection && !editing && connectAction && auth && auth.kind !== "apiKey" && (
               <button
                 type="button"
                 className="button"
@@ -536,6 +629,7 @@ function SetupForm({ entry, connection }: { entry: PluginEntry; connection?: Con
                     cleared={pending.cleared.includes(field.id)}
                     values={values}
                     draft={draft}
+                    autoSelect={shared}
                     canLoad={canLoad}
                     disabled={busy}
                     onChange={(value, nextLabels) => change(field.id, value, nextLabels)}
@@ -620,6 +714,7 @@ type FieldProps = {
   stored: boolean;
   cleared: boolean;
   draft?: string;
+  autoSelect: boolean;
   canLoad: boolean;
   disabled: boolean;
   onChange: (value: Draft[string] | undefined, labels?: Record<string, string>) => void;
@@ -851,6 +946,7 @@ function Dynamic(props: FieldProps & { field: DynamicField; id: string; describe
       : [];
   return (
     <OptionPicker
+      autoSelect={props.autoSelect && !field.host}
       key={signature}
       id={props.id}
       label={field.label}

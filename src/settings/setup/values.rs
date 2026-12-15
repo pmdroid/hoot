@@ -47,6 +47,7 @@ pub(crate) enum Credentials {
 /// The stored state for one plugin connection.
 #[derive(Default)]
 pub(crate) struct Saved {
+    pub details: Map<String, Value>,
     pub revision: i64,
     pub schema_revision: String,
     pub choice: Option<String>,

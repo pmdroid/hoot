@@ -5,11 +5,11 @@ Hoot needs a Datadog site, an organization API key and a service account applica
 1. In Datadog **Organization Settings**, create a dedicated service account. Give it monitor read access (`monitors_read`) and read permissions for the logs, metrics and indexed APM spans that you want Hoot to query. Restrict the account to data suitable for the channel.
 2. Create an organization API key and a [service account application key](https://docs.datadoghq.com/account_management/api-app-keys/). Allow a few seconds for new keys to propagate.
 3. In **Apps → Datadog → Connect**, select your [Datadog site](https://docs.datadoghq.com/getting_started/site/) and paste both keys. **Test connection** calls the regional `/api/v2/validate_keys` endpoint. This verifies the key pair. Check individual permissions with known queries after activation.
-4. **Save connection** retests and encrypts both keys in PostgreSQL. Review channel access under **Activation**.
+4. **Connect** retests and encrypts both keys in PostgreSQL. Review channel access under **Activation**.
 
 ## Add to a live channel
 
-Connecting a new source leaves Hoot active. The new connection stays private until an admin selects **Apps → Review channel access** and adds it to the current channel. This starts fresh thread context and expires previous proposals and queued replies. Replacing a shared credential still pauses Hoot. Full activation after a pause shares all sources on the review screen.
+Connecting a new source leaves Hoot active. The new connection stays private until an admin selects **Apps → Review channel access** and adds it to the current channel. This starts fresh thread context and expires previous proposals and queued replies. Rotating a credential for the same scope preserves existing channel choices. A change to an approved scope requires another activation review.
 
 ## Investigate in Slack
 
@@ -37,7 +37,7 @@ The tool names, descriptions, argument schemas and the short Datadog notes added
 
 Migration 0009 keeps the site and encrypted keys for existing connections. It removes saved monitor and tag restrictions and pauses affected workspaces. Review service account access before reactivating. Service and environment filters now apply per query.
 
-To rotate either key, select **Manage → Replace**, enter both current keys and repeat verification. To remove the connection, select **Disconnect** and confirm. Revoke unused keys at Datadog.
+To rotate either key, select **Manage → Rotate credentials**, enter both current keys and repeat verification. To remove the connection, select **Disconnect** and confirm. Revoke unused keys at Datadog.
 
 ## Generated Apps screen
 

@@ -49,16 +49,13 @@ pub trait Reads: Send + Sync {
     ) -> Result<Value>;
 
     /// Whether this reader can perform `plugin`'s approved reads and owns
-    /// its credential flows. An entry it cannot serve is listed as inactive,
-    /// so the dashboard keeps whatever setup screen the plugin had before
-    /// instead of offering a form that could never test or save.
+    /// its credential flows. Unserved entries are shown as unavailable.
     fn serves(&self, _plugin: &str) -> bool {
         true
     }
 }
 
-/// The reader until the plugin broker lands: option reads and tests report
-/// that the service cannot be reached, and nothing leaves the host.
+/// Explicitly disabled reader used in fixture tests.
 pub struct Unavailable;
 
 #[async_trait]
@@ -100,6 +97,7 @@ impl From<anyhow::Error> for Error {
 impl From<Refused> for Error {
     fn from(r: Refused) -> Self {
         match r {
+            Refused::Invalid => Self::Bad("Check the credentials and selected account access."),
             Refused::Stale => Self::Stale,
             Refused::Forbidden => Self::Forbidden,
             Refused::Failed => Self::Failed,
@@ -140,6 +138,10 @@ pub(crate) struct OptionsRequest {
 pub(crate) struct TestRequest {
     pub schema_revision: String,
     pub auth: String,
+    #[serde(default)]
+    pub values: Map<String, Value>,
+    #[serde(default)]
+    pub private: BTreeMap<String, Private>,
     /// Unsaved API key fields. Omit to test the stored credentials.
     #[serde(default)]
     pub fields: Option<BTreeMap<String, Zeroizing<String>>>,
@@ -286,7 +288,7 @@ pub(crate) fn options(
 }
 
 impl Host<'_> {
-    fn entry(&self, plugin: &str) -> Outcome<(&Entry, crate::plugins::Bundle)> {
+    pub(super) fn entry(&self, plugin: &str) -> Outcome<(&Entry, crate::plugins::Bundle)> {
         let entry = self.registry.entry(plugin).ok_or(Error::NotFound)?;
         let planner = self
             .registry
@@ -296,7 +298,7 @@ impl Host<'_> {
         Ok((entry, planner))
     }
 
-    fn current(entry: &Entry, schema_revision: &str) -> Outcome<()> {
+    pub(super) fn current(entry: &Entry, schema_revision: &str) -> Outcome<()> {
         if entry.revision == schema_revision {
             Ok(())
         } else {
@@ -341,7 +343,7 @@ impl Host<'_> {
         query: Option<&str>,
         cursor: Option<&str>,
         credentials: Option<&Fields>,
-    ) -> Outcome<(Vec<Value>, Option<String>)> {
+    ) -> Outcome<(Vec<Value>, Option<String>, bool)> {
         let mut args: Map<String, Value> =
             inputs.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         args.insert("limit".into(), json!(source.page_size));
@@ -361,7 +363,15 @@ impl Host<'_> {
                 credentials,
             )
             .await?;
-        options(source, data).map_err(|_| Error::Unavailable)
+        let complete = data.get("complete") != Some(&Value::Bool(false));
+        let count = data
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or(Error::Unavailable)?
+            .len();
+        let (rows, cursor) = options(source, data).map_err(|_| Error::Unavailable)?;
+        let complete = complete && count == rows.len() && cursor.is_none();
+        Ok((rows, cursor, complete))
     }
 
     /// Credentials the reader should use for this choice, if the host holds them.
@@ -421,13 +431,15 @@ impl Host<'_> {
 
     async fn describe_one(&self, entry: &Entry, connection: &str) -> Outcome<Value> {
         let saved = self.store.load(entry, connection).await?;
-        Ok(json!({
+        let mut result = json!({
             "setup": entry.raw,
             "active": self.registry.planner(&entry.id).is_some() && self.reads.serves(&entry.id),
             "settings": values::redacted(entry, &saved),
             // Values saved against an older entry must be validated again.
             "needs_review": saved.revision > 0 && saved.schema_revision != entry.revision,
-        }))
+        });
+        result.as_object_mut().unwrap().extend(saved.details);
+        Ok(result)
     }
 
     pub async fn options(
@@ -438,6 +450,9 @@ impl Host<'_> {
         req: OptionsRequest,
     ) -> Outcome<Value> {
         let (entry, planner) = self.entry(plugin)?;
+        if super::shared::bundled(entry) && connection != "shared" {
+            return Err(Error::Forbidden);
+        }
         Self::current(entry, &req.schema_revision)?;
         let field = entry
             .field(&req.field)
@@ -480,7 +495,7 @@ impl Host<'_> {
         if !self.store.allow_read(who).await? {
             return Err(Error::Limited);
         }
-        let (options, cursor) = self
+        let (options, cursor, complete) = self
             .page(
                 entry,
                 planner,
@@ -491,7 +506,11 @@ impl Host<'_> {
                 credentials.as_ref(),
             )
             .await?;
-        Ok(json!({"options": options, "cursor": cursor}))
+        let mut result = json!({"options":options,"cursor":cursor});
+        if !complete && cursor.is_none() {
+            result["complete"] = json!(false);
+        }
+        Ok(result)
     }
 
     async fn candidate(
@@ -523,6 +542,9 @@ impl Host<'_> {
         req: TestRequest,
     ) -> Outcome<Value> {
         let (entry, planner) = self.entry(plugin)?;
+        if super::shared::bundled(entry) && connection != "shared" {
+            return Err(Error::Forbidden);
+        }
         Self::current(entry, &req.schema_revision)?;
         let operation = entry
             .test_operation()
@@ -537,28 +559,63 @@ impl Host<'_> {
             ),
             None => None,
         };
-        let credentials = match &unsaved {
+        let mut credentials: Option<Fields> = match &unsaved {
             Some(f) => Some(f.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
             None => {
                 let saved = self.store.load(entry, connection).await?;
+                if super::shared::bundled(entry)
+                    && saved.choice.as_deref() != Some(choice.id.as_str())
+                {
+                    return Err(Error::Bad("Connect this account first."));
+                }
                 Self::stored(entry, &saved, Some(&choice.id))
             }
         };
+        if choice.kind == AuthKind::ApiKey
+            && entry.fields.iter().any(|f| f.private())
+            && super::shared::bundled(entry)
+        {
+            let saved = self.store.load(entry, connection).await?;
+            let checked = values::validate(
+                entry,
+                &saved,
+                Some(&choice.id),
+                if req.values.is_empty() {
+                    saved.values.clone()
+                } else {
+                    req.values
+                },
+                req.private,
+            )
+            .map_err(|_| Error::Bad("Check the connection fields."))?;
+            if let Some(keys) = credentials.as_mut() {
+                super::reader::supplement(keys, &checked);
+            }
+        }
         if choice.kind == AuthKind::ApiKey && credentials.is_none() {
             return Err(Error::Bad("Enter credentials to test."));
         }
         if !self.store.allow_read(who).await? {
             return Err(Error::Limited);
         }
-        self.read(
-            entry,
-            planner,
-            operation,
-            Map::new(),
-            None,
-            credentials.as_ref(),
-        )
-        .await?;
+        let result = self
+            .read(
+                entry,
+                planner,
+                operation,
+                Map::new(),
+                None,
+                credentials.as_ref(),
+            )
+            .await?;
+        if result
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+            && !result.contains_key("cursor")
+        {
+            return Err(Error::Bad("No accessible resources were found."));
+        }
         let Some(fields) = unsaved else {
             return Ok(json!({"ok": true}));
         };
@@ -643,7 +700,7 @@ impl Host<'_> {
                             "Too many selections to check. Choose fewer options.",
                         ));
                     }
-                    let (options, next) = self
+                    let (options, next, _) = self
                         .page(
                             entry,
                             planner,
@@ -682,6 +739,9 @@ impl Host<'_> {
         req: SaveRequest,
     ) -> Outcome<Value> {
         let (entry, planner) = self.entry(plugin)?;
+        if super::shared::bundled(entry) && connection != "shared" {
+            return Err(Error::Forbidden);
+        }
         Self::current(entry, &req.schema_revision)?;
         let saved = self.store.load(entry, connection).await?;
         if saved.revision != req.revision {
@@ -738,6 +798,24 @@ impl Host<'_> {
         if api_key.is_some() && credentials.is_none() && reads {
             return Err(Error::Bad("Connect before choosing options."));
         }
+        if super::shared::bundled(entry) {
+            let mut keys = credentials
+                .clone()
+                .ok_or(Error::Bad("Enter the keys or use the connect action."))?;
+            super::reader::supplement(&mut keys, &validated);
+            if !self.store.allow_read(who).await? {
+                return Err(Error::Limited);
+            }
+            self.read(
+                entry,
+                planner,
+                entry.test_operation().ok_or(Error::Inactive)?,
+                Map::new(),
+                None,
+                Some(&keys),
+            )
+            .await?;
+        }
         self.revalidate(entry, planner, &validated, credentials.as_ref())
             .await?;
         self.store
@@ -768,7 +846,7 @@ impl Host<'_> {
         connection: &str,
         revision: i64,
     ) -> Outcome<Value> {
-        let entry = self.registry.entry(plugin).ok_or(Error::NotFound)?;
+        let (entry, _) = self.entry(plugin)?;
         self.store
             .commit(who, entry, connection, revision, Change::Delete)
             .await?;

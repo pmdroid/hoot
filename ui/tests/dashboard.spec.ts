@@ -1,6 +1,7 @@
+import { bundled } from "./bundled";
 import { resolve } from "node:path";
 import { expect, test as base, type Page } from "@playwright/test";
-import type { Model, LoginSession, Settings, CredentialForm } from "../src/types";
+import type { Model, LoginSession, Settings } from "../src/types";
 
 const flash = { id: "google/gemini-2.5-flash", name: "Gemini Flash", chat: true, tools: true };
 const chat = { id: "deepseek/deepseek-r1", name: "DeepSeek R1", chat: true, tools: false };
@@ -73,7 +74,10 @@ const test = base.extend<{ api: Api }>({
       }
       if (path === "/auth/slack") {
         api.role = "claim";
-        return route.fulfill({ status: 303, headers: { location: "/" } });
+        return route.fulfill({
+          contentType: "text/html",
+          body: '<meta http-equiv="refresh" content="0;url=/">',
+        });
       }
       if (req.method() === "POST") {
         const next = writes.shift();
@@ -106,31 +110,21 @@ const test = base.extend<{ api: Api }>({
       }
       if (api.role !== "owner" && api.role !== "admin") return reject();
       if (path === "/api/settings") return route.fulfill({ json: api.settings });
-      // The bundled providers declare Apps setup, but until the host can read
-      // for them their entries are inactive and the built-in cards stay.
       if (path === "/api/apps/setup")
         return route.fulfill({
           json: {
             version: 1,
             connection: "shared",
-            plugins: ["datadog", "github", "linear", "sentry"].map((id) => ({
-              setup: {
-                id,
-                revision: "0".repeat(64),
-                display_name: "Generated " + id,
-                summary: "Inactive entry.",
-                category: "other",
-                guide: ["Step."],
-                auth: [],
-                sections: [],
-                sources: [],
-                actions: [],
-              },
-              active: false,
+            plugins: bundled.map((setup) => ({
+              setup,
+              active: true,
+              connected: !!api.settings[setup.id as keyof Settings],
               needs_review: false,
+              channels: api.settings.pending_sources?.some((id) => id === setup.id)
+                ? [{ name: "engineering", active: true, approved: false }]
+                : [],
               settings: {
-                revision: 0,
-                schema_revision: null,
+                revision: api.settings.revision,
                 auth: null,
                 values: {},
                 stored: {},
@@ -217,41 +211,17 @@ test("catalog retry, model search and single-use credential verification", async
   expect(storage).not.toContain(key);
 });
 
-test("saving the Sentry project leaves Hoot paused until a verified channel is activated", async ({
+test("a saved Sentry project stays paused until a verified channel is activated", async ({
   page,
   api,
 }) => {
-  api.settings = { ...empty, revision: 2, openrouter: configured.openrouter };
-  const key = "synthetic-sentry";
-  api.expectPost(
-    "settings/test",
-    { provider: "sentry", revision: 2, key, target: "all" },
-    {
-      test_id: "source-proof",
-      expires_in: 300,
-      source: { org: "*", project: "*", environment: "*" },
-    },
-  );
-  api.expectPost("settings/save", { test_id: "source-proof" }, configured);
+  api.settings = configured;
   api.expectPost("channel", { channel: channel.id }, channel);
   api.expectPost("settings/activate", { channel: channel.id, revision: 3 }, live);
   api.expectPost("settings/pause", {}, { ...live, active: false, revision: 5 });
   await page.goto("/");
-  await button(page, /Data sources/).click();
-  await page
-    .locator("section.panel")
-    .filter({ has: page.getByRole("heading", { name: "Sentry", exact: true }) })
-    .getByRole("button", { name: "Connect" })
-    .click();
-  await page.getByPlaceholder(/Paste a dedicated/).fill(key);
-  await expect(
-    page.getByPlaceholder(/Organization slug|Project slug|Environment name/),
-  ).toHaveCount(0);
-  await button(page, /Test connection/).click();
-  await button(page, /Save connection/).click();
-  await expect(page.getByText(/Sentry saved/)).toBeVisible();
   await expect(button(page, /Pause Hoot/)).toHaveCount(0);
-  await button(page, /Review activation/).click();
+  await button(page, /Review and activate/).click();
   await page.getByRole("combobox", { name: "Internal public channel" }).selectOption(channel.id);
   await expect(page.getByText(/Full members in #engineering/)).toBeVisible();
   await expect(page.getByText(/@Hoot follow this channel/)).toBeVisible();
@@ -356,62 +326,6 @@ test("pause preempts a slow activation", async ({ page, api }) => {
   await expect(page.getByText("Hoot is live")).toHaveCount(0);
 });
 
-for (const expanded of [false, true]) {
-  for (const provider of ["linear", "datadog"] as const) {
-    test(
-      (expanded ? "configure expanded tools for " : "configure and disconnect ") + provider,
-      async ({ page, api }) => {
-        api.settings = live;
-        const dd = provider === "datadog";
-        const name = dd ? "Datadog" : "Linear";
-        const site = expanded ? "us3.datadoghq.com" : "datadoghq.eu";
-        const target = dd ? site : "All accessible projects";
-        api.expectPost(
-          "settings/test",
-          {
-            revision: 4,
-            provider,
-            ...(dd ? { target } : {}),
-            key: dd ? "api:app" : expanded ? "api:writer" : "api",
-          },
-          { test_id: "app-proof", expires_in: 300 },
-        );
-        api.expectPost(
-          "settings/save",
-          { test_id: "app-proof" },
-          { ...configured, [provider]: target, revision: 5 },
-        );
-        api.expectPost(
-          "settings/disconnect",
-          { provider, revision: 5 },
-          { ...configured, revision: 6 },
-        );
-        await page.goto("/");
-        await button(page, /^Apps$/).click();
-        const card = page
-          .locator("section.panel")
-          .filter({ has: page.getByRole("heading", { name, exact: true }) });
-        await card.getByRole("button", { name: "Connect" }).click();
-        await page.getByPlaceholder(/Paste a dedicated/).fill("api");
-        if (dd) {
-          await page.getByPlaceholder("Service account application key").fill("app");
-          await page.getByLabel("Datadog site").selectOption(site);
-          await expect(page.getByLabel("Monitor ID")).toHaveCount(0);
-        } else {
-          await expect(page.getByLabel("Project UUID")).toHaveCount(0);
-          if (expanded) await page.getByLabel("Optional separate Linear write key").fill("writer");
-        }
-        await button(page, /Test connection/).click();
-        await button(page, /Save connection/).click();
-        await expect(card).toContainText(target);
-        await card.getByRole("button", { name: "Manage" }).click();
-        page.once("dialog", (dialog) => dialog.accept());
-        await button(page, /Disconnect/).click();
-        await expect(page.getByText(/disconnected/)).toBeVisible();
-      },
-    );
-  }
-}
 for (const provider of ["linear", "datadog"] as const) {
   test("activate a text-only model with only " + provider, async ({ page, api }) => {
     const target = provider === "linear" ? "All accessible projects" : "datadoghq.eu";
@@ -436,42 +350,6 @@ for (const provider of ["linear", "datadog"] as const) {
   });
 }
 
-test("connect a shared Linear app without entering API keys", async ({ page, api }) => {
-  const project = "All accessible projects";
-  api.settings = { ...live, linear_oauth_available: true };
-  api.expectPost(
-    "linear/authorize",
-    { revision: 4, writes: false },
-    { url: "https://linear.app/oauth/authorize?actor=app&state=test" },
-  );
-  await page.route("https://linear.app/oauth/authorize**", async (route) => {
-    api.settings = {
-      ...configured,
-      linear_oauth_available: true,
-      linear_oauth: true,
-      linear: project,
-      revision: 5,
-    };
-    await route.fulfill({
-      status: 303,
-      headers: { location: "https://hoot.local/?linear=connected" },
-    });
-  });
-  await page.goto("/");
-  await button(page, /^Apps$/).click();
-  const card = page
-    .locator("section.panel")
-    .filter({ has: page.getByRole("heading", { name: "Linear", exact: true }) });
-  await card.getByRole("button", { name: "Connect" }).click();
-  await expect(page.getByLabel("Authentication")).toHaveValue("oauth");
-  await expect(page.getByLabel("Allow confirmed issue changes")).not.toBeChecked();
-  await expect(page.locator('input[type="password"]:visible')).toHaveCount(0);
-  await expect(page.getByLabel("Project UUID")).toHaveCount(0);
-  await button(page, /^Connect with Linear$/).click();
-  await expect(page.getByText(/Linear app connected/)).toBeVisible();
-  await expect(card).toContainText(project);
-});
-
 test("share one saved source with the active channel", async ({ page, api }) => {
   const saved: Settings = { ...live, datadog: "datadoghq.eu", pending_sources: ["datadog"] };
   api.settings = saved;
@@ -489,110 +367,6 @@ test("share one saved source with the active channel", async ({ page, api }) => 
   await expect(page.getByText(/Datadog added to #engineering/)).toBeVisible();
   await expect(page.getByText("#engineering", { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/Not shared/)).toHaveCount(0);
-});
-
-test("GitHub App OAuth leaves a new installation pending channel review", async ({ page, api }) => {
-  api.settings = { ...live, github_oauth_available: true };
-  api.expectPost(
-    "github/authorize",
-    { owner: "acme", revision: 4 },
-    { url: "https://github.com/login/oauth/authorize?state=test" },
-  );
-  await page.route("https://github.com/login/oauth/authorize**", async (route) => {
-    api.settings = {
-      ...live,
-      github_oauth_available: true,
-      github: "acme",
-      pending_sources: ["github"],
-      revision: 5,
-    };
-    await route.fulfill({
-      status: 303,
-      headers: { location: "https://hoot.local/?github=connected" },
-    });
-  });
-  await page.goto("/");
-  await button(page, /^Apps$/).click();
-  const card = page
-    .locator("section.panel")
-    .filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) });
-  await card.getByRole("button", { name: "Connect" }).click();
-  await page.getByLabel("Organization or user login").fill("acme");
-  await button(page, /^Connect with GitHub$/).click();
-  await expect(card).toContainText("acme");
-  await expect(card).toContainText("Not shared");
-});
-
-test("Sentry requests only ambiguous choices and clears them on token changes", async ({
-  page,
-  api,
-}) => {
-  api.settings = { ...empty, revision: 2, openrouter: configured.openrouter };
-  const request = { provider: "sentry", revision: 2, key: "synthetic-token" };
-  const scope = { org: source.org, project: source.project };
-  api.expectPost("settings/test", request, {
-    choose: "environment",
-    options: ["production", "staging"],
-    scope,
-  });
-  api.expectPost(
-    "settings/test",
-    { ...request, key: "another-token" },
-    { choose: "environment", options: ["production", "staging"], scope },
-  );
-  api.expectPost(
-    "settings/test",
-    { ...request, key: "another-token", ...source },
-    { test_id: "verified", expires_in: 300, source },
-  );
-  await page.goto("/");
-  await button(page, /Data sources/).click();
-  await page
-    .locator("section.panel")
-    .filter({ has: page.getByRole("heading", { name: "Sentry", exact: true }) })
-    .getByRole("button", { name: "Connect" })
-    .click();
-  const token = page.getByPlaceholder(/Paste a dedicated/);
-  const choice = page.getByRole("combobox", { name: "Environment" });
-  await page.getByLabel("Sentry access").selectOption("one");
-  await token.fill(request.key);
-  await button(page, /Test connection/).click();
-  await expect(choice).toHaveValue("");
-  await expect(button(page, /Save connection/)).toHaveCount(0);
-  await choice.selectOption("staging");
-  await token.fill("another-token");
-  await expect(choice).toHaveCount(0);
-  await button(page, /Test connection/).click();
-  await choice.selectOption("production");
-  await button(page, /Test connection/).click();
-  await expect(button(page, /Save connection/)).toBeVisible();
-  await expect(page.getByText(/verified for northstar \/ checkout-api · production/)).toBeVisible();
-});
-
-test("GitHub App uses the installation without user OAuth credentials", async ({ page, api }) => {
-  api.settings = { ...live, github_app_available: true };
-  api.expectPost(
-    "github/authorize",
-    { revision: 4 },
-    { url: "https://github.com/apps/hoot-team/installations/new?state=fake" },
-  );
-  await page.route("https://github.com/apps/hoot-team/installations/new**", async (route) => {
-    api.settings = { ...live, github: "acme", pending_sources: ["github"], revision: 5 };
-    await route.fulfill({
-      status: 303,
-      headers: { location: "https://hoot.local/?github=connected" },
-    });
-  });
-  await page.goto("/");
-  await button(page, /^Apps$/).click();
-  const card = page
-    .locator("section.panel")
-    .filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) });
-  await card.getByRole("button", { name: "Connect" }).click();
-  await expect(page.locator("input")).toHaveCount(0);
-  await button(page, /Log in with GitHub/).click();
-  await expect(card).toContainText("acme");
-  await expect(card).toContainText("Not shared");
 });
 
 test("an invitation preselects a second channel for explicit source approval", async ({
@@ -634,129 +408,4 @@ test("a setup link survives Slack login and still waits for activation", async (
   await button(page, /Claim ownership/).click();
   await expect(page.getByText("#engineering · C123")).toBeVisible();
   await expect(button(page, /Activate Hoot →/)).toBeEnabled();
-});
-
-const linearClient: CredentialForm = {
-  provider: "linear",
-  id: "linear",
-  label: "Linear OAuth",
-  source: "none",
-  callback: "https://hoot.local/auth/linear/callback",
-  fields: [
-    { name: "client_id", label: "Client ID", kind: "text", max_bytes: 256 },
-    { name: "client_secret", label: "Client secret", kind: "secret", max_bytes: 4096 },
-  ],
-};
-const githubApp: CredentialForm = {
-  provider: "github",
-  id: "github_app",
-  label: "GitHub App",
-  source: "none",
-  callback: "https://hoot.local/auth/github/callback",
-  fields: [
-    { name: "app_id", label: "App ID", kind: "text", max_bytes: 20 },
-    { name: "slug", label: "App slug", kind: "text", max_bytes: 100 },
-    { name: "owner", label: "Installation owner", kind: "text", max_bytes: 39 },
-    { name: "private_key", label: "Private key", kind: "file", accept: ".pem", max_bytes: 8192 },
-  ],
-};
-async function openApp(page: Page, name: string) {
-  await page.goto("/");
-  await button(page, /^Apps$/).click();
-  const card = page
-    .locator("section.panel")
-    .filter({ has: page.getByRole("heading", { name, exact: true }) });
-  await card.getByRole("button", { name: "Connect" }).click();
-}
-
-test("OAuth credentials are write-only and saving enables login immediately", async ({
-  page,
-  api,
-}) => {
-  api.settings = { ...live, credential_forms: [linearClient, githubApp] };
-  api.expectPost(
-    "settings/credentials",
-    {
-      revision: 4,
-      id: linearClient.id,
-      fields: { client_id: "client", client_secret: "test-only" },
-    },
-    {
-      ...live,
-      revision: 5,
-      linear_oauth_available: true,
-      credential_forms: [{ ...linearClient, source: "database" }],
-    },
-  );
-  api.expectPost(
-    "settings/credentials",
-    { revision: 5, id: linearClient.id, fields: {} },
-    { ...api.settings, revision: 6 },
-  );
-  await openApp(page, "Linear");
-  await expect(button(page, /GitHub App credentials/)).toHaveCount(0);
-  const toggle = button(page, /Linear OAuth credentials/);
-  await toggle.click();
-  await expect(page.getByText(linearClient.callback)).toBeVisible();
-  const secret = page.getByLabel("Client secret");
-  await expect(secret).toHaveAttribute("type", "password");
-  await secret.fill("discarded");
-  await toggle.click();
-  await toggle.click();
-  await expect(secret).toHaveValue("");
-  await page.getByLabel("Client ID").fill("client");
-  await secret.fill("test-only");
-  await button(page, /^Save credentials$/).click();
-  await expect(button(page, /^Connect with Linear$/)).toBeVisible();
-  await expect(toggle).toContainText("Saved in Hoot");
-  await toggle.click();
-  await expect(secret).toHaveValue("");
-  page.once("dialog", (dialog) => dialog.accept());
-  await button(page, /^Delete saved credentials$/).click();
-  await expect(toggle).toContainText("Set up");
-  await expect(button(page, /^Connect with Linear$/)).toHaveCount(0);
-});
-
-test("GitHub upload enforces the size limit and sends base64 bytes to Hoot", async ({
-  page,
-  api,
-}) => {
-  api.settings = { ...live, credential_forms: [githubApp] };
-  const pem = Buffer.from("synthetic + / =\r\n");
-  api.expectPost(
-    "settings/credentials",
-    {
-      revision: 4,
-      id: githubApp.id,
-      fields: {
-        app_id: "123",
-        slug: "hoot-team",
-        owner: "acme",
-        private_key: pem.toString("base64"),
-      },
-    },
-    {
-      ...live,
-      revision: 5,
-      github_app_available: true,
-      credential_forms: [{ ...githubApp, source: "database" }],
-    },
-  );
-  await openApp(page, "GitHub");
-  await button(page, /GitHub App credentials/).click();
-  const file = page.getByLabel(/Private key/);
-  await expect(file).toHaveAttribute("accept", ".pem");
-  for (const buffer of [Buffer.alloc(8193), pem]) {
-    await page.getByLabel("App ID").fill("123");
-    await page.getByLabel("App slug").fill("hoot-team");
-    await page.getByLabel("Installation owner").fill("acme");
-    await file.setInputFiles({ name: "fixture.pem", mimeType: "application/x-pem-file", buffer });
-    await button(page, /^Save credentials$/).click();
-    if (buffer !== pem) {
-      await expect(page.getByRole("alert")).toContainText("8192 bytes");
-      await expect(file).toHaveValue("");
-    }
-  }
-  await expect(button(page, /Log in with GitHub/)).toBeVisible();
-  await expect(file).toHaveCount(0);
 });

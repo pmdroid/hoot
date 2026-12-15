@@ -39,6 +39,9 @@ pub(crate) async fn current(app: &App, grant: &Grant) -> Result<()> {
         );
         return Ok(());
     }
+    if !app.tools.has_generic_tools(&grant.plugin) {
+        return Ok(());
+    }
     let oauth = matches!(
         declaration.credential,
         broker::manifest::Credential::Oauth2 { .. }

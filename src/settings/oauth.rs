@@ -7,8 +7,8 @@ use url::Url;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Start {
-    revision: i64,
-    writes: bool,
+    pub(super) revision: i64,
+    pub(super) writes: bool,
 }
 #[derive(Deserialize)]
 pub(super) struct Callback {
@@ -97,6 +97,7 @@ pub(super) async fn start(
     let state = Uuid::new_v4().to_string();
     let mut pending = json!({"state":state,"writes":req.writes,"revision":req.revision,"expires":Utc::now().timestamp()+600});
     let url = consent(&app, "linear", &client, &state, &mut pending)?;
+    pending["url"] = json!(url.as_str());
     let saved=sqlx::query("UPDATE dashboard_session s SET linear_authorization=$1 FROM workspace w WHERE s.id=$2 AND s.team_id=w.team_id AND s.generation=w.generation AND w.revision=$3")
  .bind(pending).bind(session.id).bind(req.revision).execute(&app.db).await?;
     if saved.rows_affected() != 1 {
@@ -615,8 +616,8 @@ mod tests {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GithubStart {
-    revision: i64,
-    owner: Option<String>,
+    pub(super) revision: i64,
+    pub(super) owner: Option<String>,
 }
 
 pub(super) async fn github_start(
@@ -624,10 +625,22 @@ pub(super) async fn github_start(
     headers: HeaderMap,
     body: Body<GithubStart>,
 ) -> Response {
+    begin_github(app, headers, parse(body)?, None).await
+}
+
+pub(super) async fn begin_github(
+    app: App,
+    headers: HeaderMap,
+    req: GithubStart,
+    installation: Option<bool>,
+) -> Response {
     let session = auth::require(&app, &headers, true).await?;
-    let req = parse(body)?;
     let state = Uuid::new_v4().to_string();
-    let (url, mut pending) = if let Some(cfg) = credentials::github_app(&app).await? {
+    let cfg = credentials::github_app(&app).await?;
+    if installation == Some(true) && cfg.is_none() {
+        return Err(ApiError::bad("Configure the GitHub App first."));
+    }
+    let (url, mut pending) = if let Some(cfg) = cfg.filter(|_| installation != Some(false)) {
         let mut url = Url::parse(&format!(
             "https://github.com/apps/{}/installations/new",
             cfg.slug
@@ -648,6 +661,7 @@ pub(super) async fn github_start(
     pending["state"] = json!(state);
     pending["revision"] = json!(req.revision);
     pending["expires"] = json!(Utc::now().timestamp() + 600);
+    pending["url"] = json!(url.as_str());
     let saved=sqlx::query("UPDATE dashboard_session s SET github_authorization=$1 FROM workspace w WHERE s.id=$2 AND s.team_id=w.team_id AND s.generation=w.generation AND w.revision=$3")
     .bind(pending).bind(session.id).bind(req.revision).execute(&app.db).await?;
     if saved.rows_affected() != 1 {

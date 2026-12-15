@@ -33,7 +33,7 @@ pub struct Client {
     #[cfg(test)]
     linear_endpoint: Option<String>,
     #[cfg(test)]
-    github_endpoint: Option<String>,
+    pub(crate) github_endpoint: Option<String>,
     #[cfg(test)]
     datadog_endpoint: Option<String>,
     #[cfg(test)]

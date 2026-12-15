@@ -13,6 +13,14 @@ All routes need a dashboard session of a Hoot admin or the owner. `POST` routes 
 | `POST /api/apps/setup/{plugin}/save`       | Validate and save the whole form                   |
 | `POST /api/apps/setup/{plugin}/disconnect` | Delete this connection's settings and API keys     |
 
+## Bundled shared connections
+
+Linear, GitHub, Datadog and Sentry use the existing workspace revision and encrypted connection records. Only `shared` is available. Read `connected` independently of the revision. An entry may include `account`, `problem`, redacted client `forms` and `channels` with name, approved and active flags. A new connection always needs channel review. Rotating credentials for the same scope preserves channel choices.
+
+Send `values` and `private` with a test to include the selected site and additional key fields. The API key candidate and the submitted private changes are rechecked on save. A page with `complete: false` has filtered or incomplete results. Never automatically select from a search, a partial result or a later page.
+
+`POST /api/apps/setup/{plugin}/connect` takes `revision`, `schema_revision`, `auth`, `values` and optional credential `fields`. Omit fields to use an existing client. Encode PEM bytes as base64. Navigate to the same-origin `location` returned by the host. It checks the session and pending authorization before redirecting to the provider. The registered callback URLs remain unchanged. Disconnect removes the shared grant or installation binding. Client configuration can be deleted separately.
+
 ## Reading settings
 
 `GET /api/apps/setup` returns `{ version: 1, connection, plugins: [Plugin] }`. `GET /api/apps/setup/{plugin}` returns one `Plugin`:
@@ -72,7 +80,7 @@ The response is `{ options: [{ value, label, detail? }], cursor: string | null }
 
 ## Disconnect
 
-`POST …/disconnect` with `{ revision }` deletes the connection's values, secret and file fields, and API keys. OAuth grants and GitHub App installations are untouched. They keep their own disconnect flow.
+`POST …/disconnect` with `{ revision }` deletes the connection's values, secret and file fields, and API keys. Bundled shared connections also revoke the local binding as described above.
 
 ## Errors
 
@@ -91,4 +99,4 @@ On 409, reload and show the new state. Do not resubmit automatically.
 
 ## Host reads
 
-Option sources and connection tests run the plugin's planner in QuickJS for the plan and the projection only. The plugin never sees credentials. A host reader performs the read: the broker from PAS-3896 maps each approved read-only operation to its destination and attaches the credential. Until the broker is wired in, the reader refuses every read with a 502. Only operations that the reviewed setup entry names as a source or as the test action can be run.
+Option sources and connection tests run the plugin's planner in QuickJS for the plan and the projection only. The plugin never sees credentials. A host reader performs the read: the broker from PAS-3896 maps each approved read-only operation to its destination and attaches the credential. Only operations that the reviewed setup entry names as a source or as the test action can be run.
