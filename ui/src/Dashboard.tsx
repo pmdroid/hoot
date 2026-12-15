@@ -4,11 +4,23 @@ import { Activation } from "./Activation";
 import { Admins } from "./Admins";
 import { Connection } from "./Connection";
 import { Apps, Overview } from "./Overview";
+import { AppSetup } from "./AppSetup";
 import { client } from "./api";
 import { Brand, DashboardContext, Guide, Heading, Mark, Notice, Person } from "./shared";
-import type { Dashboard as Actions, Page, Session, Settings } from "./types";
+import type { AppPage, Dashboard as Actions, Page, Provider, Session, Settings } from "./types";
+
+const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefined);
+
+// Generated app screens keep a shareable address. Other pages use the root.
+function address(page: Page) {
+  const id = appId(page);
+  const next = id ? "/?app=" + encodeURIComponent(id) : "/";
+  if (location.pathname + location.search !== next) history.replaceState(null, "", next);
+}
 
 function content(page: Page) {
+  const id = appId(page);
+  if (id) return <AppSetup key={id} id={id} />;
   switch (page) {
     case "github":
       return <GitHub />;
@@ -21,7 +33,7 @@ function content(page: Page) {
     case "admins":
       return <Admins />;
     default:
-      return <Connection provider={page} />;
+      return <Connection provider={page as Provider} />;
   }
 }
 
@@ -55,7 +67,8 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     page === "openrouter" ||
     page === "sentry" ||
     page === "linear" ||
-    page === "datadog"
+    page === "datadog" ||
+    appId(page)
       ? "apps"
       : page;
   const pages: [Page, string][] = [
@@ -64,7 +77,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     ["activation", "Activation"],
   ];
   if (session.role === "owner") pages.push(["admins", "Admins"]);
-  const headings: Record<Page, [string, string]> = {
+  const headings: Record<Exclude<Page, AppPage>, [string, string]> = {
     home: active
       ? ["Hoot is live", "Your team can ask @Hoot in Slack."]
       : ["Welcome, " + session.name.split(" ")[0], "Set up Hoot for " + session.team + "."],
@@ -77,7 +90,10 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     datadog: ["Datadog", session.team + " · Service telemetry"],
     sentry: ["Sentry", session.team + " · Issue summaries"],
   };
-  const [heading, subtitle] = headings[page];
+  const [heading, subtitle] = appId(page)
+    ? ["App setup", session.team + " · Shared workspace connection"]
+    : headings[page as Exclude<Page, AppPage>];
+  useEffect(() => address(page), [page]);
 
   // Retire the previous page's requests and secrets together. A pause can
   // preempt any write, including an activation waiting on provider checks.
@@ -160,7 +176,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
       <main key={view.key}>
         <div className="banner">
           <div className="row">
-            {selected !== page && <Mark name={page} size={42} />}
+            {selected !== page && !appId(page) && <Mark name={page} size={42} />}
             <Heading>{heading}</Heading>
           </div>
           <p>{subtitle}</p>

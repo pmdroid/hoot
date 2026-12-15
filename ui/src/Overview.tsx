@@ -1,3 +1,4 @@
+import { AppCards, useApps } from "./AppSetup";
 import { Badge, Guide, Mark, Preview, names, sourceName, useDashboard } from "./shared";
 import type { Page, Provider } from "./types";
 
@@ -106,7 +107,11 @@ export function Overview() {
 }
 export function Apps() {
   const { settings, navigate, busy } = useDashboard();
-  const providers: ConnectionInfo[] = [
+  const apps = useApps();
+  // A plugin with an Apps manifest entry replaces the built-in card of the
+  // same id. Its migration PR removes the built-in screen.
+  const generated = new Set(apps.data?.manifest.plugins.map((p) => p.id));
+  const builtIn: ConnectionInfo[] = [
     ...useConnections(),
     {
       id: "github",
@@ -130,6 +135,7 @@ export function Apps() {
       detail: settings.datadog || "Optional · Investigate monitors, logs, metrics and traces.",
     },
   ];
+  const providers = builtIn.filter((item) => !generated.has(item.id));
   return (
     <div className="stack">
       <div className="cards">
@@ -164,6 +170,7 @@ export function Apps() {
             </button>
           </section>
         ))}
+        <AppCards apps={apps} />
       </div>
       <div className="between divider">
         <p>{settings.active ? "Hoot is active." : "Saving credentials leaves Hoot paused."}</p>

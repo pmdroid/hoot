@@ -1,0 +1,212 @@
+{
+  "version": 1,
+  "about": "Apps host API exchanges between the generic dashboard renderer (PAS-3917) and the Rust settings host (PAS-3916). Plugins come from manifest.json. Every POST carries the dashboard CSRF header, every route requires a Hoot owner or admin, and error bodies are { error, field? } with plain text only. ui/tests/apps.spec.ts replays these exchanges.",
+  "connections": {
+    "sample_agent": {
+      "status": "connected",
+      "setup_revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
+      "settings_revision": 7,
+      "auth": "sample_agent_key",
+      "account": "Acme Inc",
+      "values": {
+        "organization": "acme",
+        "repository": "acme/api",
+        "branch": "main",
+        "model": "default",
+        "autoCreatePR": false,
+        "maxMinutes": 30,
+        "channel": "C123"
+      },
+      "labels": {
+        "organization": { "acme": "Acme Inc" },
+        "repository": { "acme/api": "acme/api" },
+        "channel": { "C123": "#engineering" }
+      },
+      "stored": ["api_key", "webhookSecret"],
+      "channels": [
+        { "id": "C123", "name": "engineering", "access": "approved" },
+        { "id": "C456", "name": "incidents", "access": "pending" }
+      ]
+    }
+  },
+  "exchanges": [
+    {
+      "about": "Admins load the manifest and redacted connection state. A plugin without a connection entry is not set up. Values never include secret or file fields; `stored` lists which have a value.",
+      "method": "GET",
+      "path": "/api/apps",
+      "response": { "manifest": "<manifest.json>", "connections": "<connections>" }
+    },
+    {
+      "about": "Test unsaved credentials. The host runs the test action's operation and keeps the credentials in short-lived shared state behind `draft`, so dropdowns can load before the first save.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/test",
+      "request": {
+        "revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
+        "auth": "sample_agent_key",
+        "credentials": { "api_key": "sk-fixture-unsaved" }
+      },
+      "response": { "message": "Connected to Acme Inc.", "draft": "draft-7f3a" }
+    },
+    {
+      "about": "Test the stored credentials by omitting `credentials`.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/test",
+      "request": {
+        "revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
+        "auth": "sample_agent_key"
+      },
+      "response": { "message": "Connected to Acme Inc." }
+    },
+    {
+      "about": "A source without inputs, using tested but unsaved credentials.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/options",
+      "request": {
+        "revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
+        "field": "organization",
+        "inputs": {},
+        "draft": "draft-7f3a"
+      },
+      "response": { "options": [{ "value": "acme", "label": "Acme Inc" }] }
+    },
+    {
+      "about": "A dependent, searchable source. Inputs are field values keyed by source input name. The host maps items as options.json describes and returns an opaque cursor while more pages exist.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/options",
+      "request": {
+        "revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
+        "field": "repository",
+        "inputs": { "organization": "acme" },
+        "query": "api",
+        "draft": "draft-7f3a"
+      },
+      "response": {
+        "options": [
+          { "value": "acme/api", "label": "acme/api", "detail": "Public API" },
+          { "value": "acme/api-docs", "label": "acme/api-docs" }
+        ],
+        "cursor": "c2FtcGxlOjI1"
+      }
+    },
+    {
+      "about": "The next page passes the cursor back unchanged. No cursor ends the list.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/options",
+      "request": {
+        "revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
+        "field": "repository",
+        "inputs": { "organization": "acme" },
+        "query": "api",
+        "cursor": "c2FtcGxlOjI1",
+        "draft": "draft-7f3a"
+      },
+      "response": {
+        "options": [{ "value": "acme/api-gateway", "label": "acme/api-gateway", "detail": "Edge proxy" }]
+      }
+    },
+    {
+      "about": "Host sources use the same route. slack_channels lists the host's approved Slack channels and ignores credentials.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/options",
+      "request": {
+        "revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
+        "field": "channel",
+        "inputs": {},
+        "draft": "draft-7f3a"
+      },
+      "response": { "options": [{ "value": "C123", "label": "#engineering" }] }
+    },
+    {
+      "about": "The connection cannot read the source. The renderer shows an inaccessible state with Retry.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/options",
+      "status": 403,
+      "request": {
+        "revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
+        "field": "organization",
+        "inputs": {}
+      },
+      "response": { "error": "Sample Agent denied access to organizations." }
+    },
+    {
+      "about": "Initial setup. settings_revision is null, credentials replace every field of the chosen auth, and secrets lists only section secret and file fields being replaced or cleared. Hidden fields are omitted. Saving never approves a channel.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/save",
+      "request": {
+        "revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
+        "settings_revision": null,
+        "auth": "sample_agent_key",
+        "values": {
+          "organization": "acme",
+          "repository": "acme/api-gateway",
+          "branch": "main",
+          "model": "default",
+          "autoCreatePR": true,
+          "prTitlePrefix": "[hoot]",
+          "maxMinutes": 45,
+          "channel": "C123"
+        },
+        "credentials": { "api_key": "sk-fixture-unsaved" },
+        "secrets": {}
+      },
+      "response": { "connection": "<connections.sample_agent with settings_revision 1>" }
+    },
+    {
+      "about": "Edit with rotation: new credentials, one secret cleared. An omitted secret keeps its stored value.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/save",
+      "request": {
+        "revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
+        "settings_revision": 7,
+        "auth": "sample_agent_key",
+        "values": {
+          "organization": "acme",
+          "repository": "acme/api",
+          "branch": "main",
+          "model": "default",
+          "autoCreatePR": false,
+          "maxMinutes": 30,
+          "channel": "C123"
+        },
+        "credentials": { "api_key": "sk-fixture-rotated" },
+        "secrets": { "webhookSecret": { "clear": true } }
+      },
+      "response": { "connection": "<connections.sample_agent with settings_revision 8>" }
+    },
+    {
+      "about": "Server validation names the field, so the renderer marks it inline.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/save",
+      "status": 400,
+      "response": { "error": "acme/api is no longer reachable with this key.", "field": "repository" }
+    },
+    {
+      "about": "Another admin saved first, or the setup revision changed.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/save",
+      "status": 409,
+      "response": { "error": "Settings changed or the test expired. Refresh and test again." }
+    },
+    {
+      "about": "OAuth and GitHub App installs are generic host actions. After saving, connect returns a same-origin path that redirects to the provider. The callback returns to /?app=<id>&connect=connected|failed.",
+      "method": "POST",
+      "path": "/api/apps/github/connect",
+      "request": {
+        "revision": "37c4a38036964c4fa7028f5921f779ce7f873a9381d25cc5649329f273746b3b",
+        "settings_revision": 1,
+        "auth": "github_app"
+      },
+      "response": { "location": "/auth/apps/github/start?state=fixture" }
+    },
+    {
+      "about": "Disconnect deletes stored credentials and settings for the plugin and its channel grants.",
+      "method": "POST",
+      "path": "/api/apps/sample_agent/disconnect",
+      "status": 204,
+      "request": {
+        "revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
+        "settings_revision": 7
+      }
+    }
+  ]
+}
