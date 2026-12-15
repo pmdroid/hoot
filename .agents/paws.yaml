@@ -2,3 +2,9 @@ version: 1
 closeout:
   test: runner
   check_results: notify
+vm:
+  packages:
+    - build-essential
+    - binutils
+    - pkg-config
+    - ca-certificates

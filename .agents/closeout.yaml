@@ -5,8 +5,25 @@ retry:
   scope: task
 setup:
   - id: bootstrap
-    exec: ["make", "bootstrap"]
-    timeoutSeconds: 600
+    # Runner package installation can overlap the first job after checkout.
+    exec:
+      - sh
+      - -ec
+      - |
+        tries=0
+        for tool in make cc ld ar pkg-config; do
+          until command -v "$tool" >/dev/null; do
+            if [ "$tries" -ge 36 ]; then
+              echo "Missing $tool. Check Paws runner packages in .agents/paws.yaml." >&2
+              exit 1
+            fi
+            echo "Waiting for Paws to install $tool"
+            sleep 5
+            tries=$((tries + 1))
+          done
+        done
+        exec make bootstrap
+    timeoutSeconds: 780
 items:
   - id: format
     kind: command
