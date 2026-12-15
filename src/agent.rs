@@ -12,7 +12,7 @@ mod trace;
 pub(crate) use plugin::tests::manifest as fixture_manifest;
 pub(crate) use plugin::{
     Catalog, Offer,
-    skills::{DISCOVER, MAX_LOADS, NAME as LOAD_SKILL},
+    skills::{DISCOVER, NAME as LOAD_SKILL},
 };
 use std::sync::Mutex;
 pub(crate) use trace::Stats;
@@ -55,7 +55,6 @@ impl Notes {
     }
 }
 type Shared = Arc<Mutex<Notes>>;
-pub const MAX_CALLS: usize = 6;
 
 mod datadog;
 
@@ -75,6 +74,7 @@ use serde_json::{Value, json};
 use crate::{Evidence, Turn, providers::openrouter};
 
 pub(crate) struct Input<'a> {
+    pub limits: crate::limits::Limits,
     pub deadline: tokio::time::Instant,
     pub model: &'a str,
     pub tools: bool,
@@ -130,6 +130,8 @@ impl std::error::Error for Failure {}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Effect {
+    BoundedLocal(usize),
+    Local,
     Read,
     Draft,
     Stage,
@@ -342,7 +344,7 @@ where
         let offer = offer.clone();
         Arc::new(move |name: &str, raw: &str| offer.validate(name, raw))
     };
-    let mut budget = openrouter::Budget::new(input.deadline, tools, stats.clone());
+    let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
     budget.recall = recall_scope;
     let budget = Arc::new(budget);
     let complete = Arc::new(complete);
@@ -387,7 +389,7 @@ where
             started: Default::default(),
         })
         .add_hook(StopOnToolFailure(budget.clone()))
-        .max_turns(if tools { MAX_CALLS + 1 } else { 1 })
+        .max_turns(if tools { input.limits.attempts } else { 1 })
         .tool_concurrency(1)
         .max_invalid_tool_call_retries(0)
         .max_consecutive_malformed_tool_calls(0)

@@ -37,7 +37,7 @@ GRANT USAGE ON SCHEMA public TO hoot_app;
 GRANT SELECT ON _sqlx_migrations TO hoot_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
-    queue_threads, queue_inbox, queue_runs, channel_settings, channel_invitations, plugin_credentials, channel_grants,
+    queue_threads, queue_inbox, queue_runs, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, plugin_oauth_state, plugin_grants, plugin_write_receipts,
     note_scopes, note_files, note_operations TO hoot_app;
@@ -216,7 +216,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 
 Repeated failures in background loops (`slack.socket`, `queue.claim`, `queue.cleanup`, `slack.invitation`) are logged once a minute at most, with the number of `suppressed` repeats.
 
-**Worker recovery.** PostgreSQL grants a 30-second lease. Workers renew every 10 seconds during long calls. Each attempt has an eight-minute ceiling and ends earlier if the job expires. The normal investigation budget remains 90 seconds. On shutdown workers stop taking new jobs and have up to eight seconds to finish active work.
+**Worker recovery.** PostgreSQL grants a 30-second lease. Workers renew every 10 seconds during long calls. Each attempt has an eight-minute ceiling and ends earlier if the job expires. The [OpenRouter limits](openrouter.md) can shorten an attempt. Restart after changing them. Invalid combinations prevent startup. On shutdown workers stop taking new jobs and have up to eight seconds to finish active work.
 
 If renewal takes longer than five seconds or fails, check PostgreSQL connectivity and lock contention. After a crash another worker can claim eligible work when the last lease expires. Hoot records delivery uncertainty before contacting Slack. Leave those runs in `reconcile` so a verified echo can confirm the post. Never reset a consumed confirmation or resend an uncertain action.
 
@@ -375,3 +375,9 @@ INFO …:agent: investigation finished event="agent.run" model="google/flash" ou
 ```
 
 A reply cut off by the output token limit shows `reason="truncated_reply" finish="length"` instead, and no `agent.budget` line. A mockup refused for a tag outside the allowed list shows `reason="invalid_arguments" cause="unsupported_tag" tool="artifact_create_html"`. One refused for length shows `cause="oversize"`.
+
+## Slack handoff storage
+
+Apply migration 0027 and reapply the table grants above before deploying. All replicas need access to both handoff tables. Selections and random destination references expire after five minutes. Rows contain Slack identifiers, a selected permalink or a message fingerprint, and are deleted with the source run. They contain no destination transcript.
+
+To remove the tables, stop newer replicas and run [the handoff rollback](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0027_handoff.sql) with `psql -1` as the migration role. Outstanding references will stop working.

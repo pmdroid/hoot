@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::{Channel, Config, Delivery, FileError, Job, Member, Slack, Source, VisualPost};
 
+pub mod handoff;
 mod markdown;
 mod thread;
 pub use thread::Thread;

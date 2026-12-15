@@ -9,6 +9,7 @@ use std::sync::{
 
 pub fn config() -> Config {
     Config {
+        limits: Default::default(),
         team_id: "T1".into(),
         app_id: "A1".into(),
         bot_user_id: "UHOOT".into(),
@@ -349,6 +350,7 @@ impl Providers for FakeProviders {
         Ok(["google/flash", "other/chat", "bad/model"]
             .into_iter()
             .map(|id| Model {
+                context_length: None,
                 id: id.into(),
                 name: id.into(),
                 tools: id == "google/flash",

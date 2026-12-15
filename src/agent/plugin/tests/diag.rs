@@ -19,6 +19,7 @@ async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, F
     let requests = Arc::new(std::sync::Mutex::new(0));
     let seen = requests.clone();
     let input = Input {
+        limits: crate::limits::Policy::default().resolve("quick"),
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: true,
@@ -117,8 +118,8 @@ async fn linear_projects_rejected_for_invalid_arguments() {
             "cause=schema",
             "tool=linear_list_projects",
             "tool_calls=1",
-            "requests_left=6",
-            "calls_left=5",
+            "requests_left=10",
+            "calls_left=9",
         ],
     );
     assert!(log.lines("tool.call").is_empty());
@@ -138,8 +139,8 @@ async fn linear_projects_rejected_for_invalid_arguments() {
 }
 
 #[tokio::test]
-async fn a_seventh_call_is_a_call_limit_not_a_model_error() {
-    let calls: Vec<_> = (0..7)
+async fn an_eleventh_call_is_a_call_limit_not_a_model_error() {
+    let calls: Vec<_> = (0..11)
         .map(|i| {
             (
                 "linear_list_projects",
@@ -162,7 +163,7 @@ async fn a_seventh_call_is_a_call_limit_not_a_model_error() {
             "outcome=rejected",
             "reason=tool_budget",
             "finish=tool_calls",
-            "tool_calls=7",
+            "tool_calls=11",
             "calls_left=0",
         ],
     );
@@ -171,8 +172,8 @@ async fn a_seventh_call_is_a_call_limit_not_a_model_error() {
         &one(&log, "agent.budget"),
         &[
             "limit=tool_calls",
-            "used=7",
-            "max=6",
+            "used=11",
+            "max=10",
             "outcome=synthesizing",
             "requests=1",
         ],
@@ -328,6 +329,7 @@ async fn linear_projects_called_and_returned_zero_projects() {
     let agent = crate::providers::openrouter::builder(
         "google/flash",
         Arc::new(crate::providers::openrouter::Budget::new(
+            crate::limits::Policy::default().resolve("quick"),
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             true,
             stats.clone(),

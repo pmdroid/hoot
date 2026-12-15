@@ -17,10 +17,14 @@ pub(super) async fn check(
     let (log, _guard) = telemetry::capture::Capture::start();
     let span = telemetry::run_span(&job);
     if reason == "deadline" {
-        let worker::Read::Answer { text, eligible } =
-            worker::investigate(&p.app, &job, tokio::time::Instant::now())
-                .instrument(span)
-                .await?
+        let worker::Read::Answer { text, eligible } = worker::investigate(
+            &p.app,
+            &job,
+            tokio::time::Instant::now(),
+            p.app.config.limits.resolve(&job.text),
+        )
+        .instrument(span)
+        .await?
         else {
             anyhow::bail!("expected deadline notice")
         };
@@ -91,7 +95,10 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     replies(vec![smart_reply("PLANTED")]);
     check(&p, 5, question, "cost_limit", "cost").await?;
     replies(vec![
-        batch(&vec![("sentry_list_issues", json!({"minutes":5})); 7]),
+        batch(&vec![
+            ("sentry_list_issues", json!({"minutes":5}));
+            p.app.config.limits.resolve(question).calls + 1
+        ]),
         cut.clone(),
     ]);
     check(&p, 6, question, "call_limit", "call limit").await?;

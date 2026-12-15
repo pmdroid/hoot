@@ -116,6 +116,7 @@ async fn rig_loads_only_selected_guides_before_model_failure() {
     let builder = openrouter::builder(
         "google/flash",
         Arc::new(openrouter::Budget::new(
+            crate::limits::Policy::default().resolve("quick"),
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             true,
             Arc::default(),
@@ -161,7 +162,7 @@ async fn rig_loads_only_selected_guides_before_model_failure() {
     );
     assert!(initial.contains(ALERT) && initial.contains(MEMO));
     let next = requests[1].to_string();
-    assert!(next.contains("6 tool calls, 2 separate discovery or skill loads, 6 model requests"));
+    assert!(next.contains("6 tool calls (6 reads, 4 local), 10 model requests"));
     for marker in [
         "Check firing monitors",
         "Identify the affected service",
@@ -212,7 +213,7 @@ async fn read_only_guidance_omits_protected_references_and_bounds_total_input() 
             .unwrap()
             .contains("exceeds")
     );
-    for _ in 1..MAX_LOADS {
+    for _ in 1..skills::MAX_LOADS {
         assert!(load(ALERT).await.is_ok());
     }
     assert!(load(ALERT).await.is_err());
@@ -247,6 +248,7 @@ async fn large_catalog_expands_only_selected_schemas_across_turns() {
     let builder = openrouter::builder(
         "google/flash",
         Arc::new(openrouter::Budget::new(
+            crate::limits::Policy::default().resolve("quick"),
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             true,
             Arc::default(),

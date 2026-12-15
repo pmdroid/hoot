@@ -11,6 +11,7 @@ pub mod auth;
 pub(crate) mod broker;
 pub mod config;
 pub(crate) mod diag;
+mod limits;
 mod notes;
 mod plugins;
 mod recall;
@@ -77,7 +78,11 @@ impl App {
         Ok(Self {
             db,
             slack: Arc::new(slack::new(http.clone(), config.clone())),
-            providers: Arc::new(providers::new(http.clone())),
+            providers: Arc::new({
+                let mut client = providers::new(http.clone());
+                client.limits = config.limits;
+                client
+            }),
             config,
             http,
             policy: Arc::new(TeamPolicy),

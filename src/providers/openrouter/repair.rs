@@ -20,11 +20,13 @@ pub(super) const MAX_REPAIRS: usize = 2;
 #[derive(Default)]
 pub(super) struct Ledger {
     pub(super) calls: usize,
-    pub(super) loads: usize,
+    bounded: std::collections::HashMap<String, usize>,
     ids: HashSet<String>,
     reads: HashSet<(String, Value)>,
     effects: HashSet<Effect>,
     repairs: usize,
+    pub provider_reads: usize,
+    pub local_calls: usize,
     turns: Vec<Turn>,
 }
 
@@ -69,27 +71,21 @@ impl Ledger {
         offered: &[&str],
         check: &dyn Fn(&str, &str) -> Option<Effect>,
         messages: &mut Value,
+        limits: Limits,
     ) -> Result<Decision, Rejection> {
-        let loads = batch.iter().filter(|call| is_load(call)).count();
-        let used = self.calls + batch.len() - loads;
-        if self.loads + loads > agent::MAX_LOADS {
-            return Err(limit(
-                "tool_budget",
-                "skill_loads",
-                (self.loads + loads) as u64,
-                agent::MAX_LOADS as u64,
-            ));
-        }
-        if used > agent::MAX_CALLS {
+        let used = self.calls + batch.len();
+        if used > limits.calls {
             return Err(limit(
                 "tool_budget",
                 "tool_calls",
                 used as u64,
-                agent::MAX_CALLS as u64,
+                limits.calls as u64,
             ));
         }
         self.calls = used;
-        self.loads += loads;
+        let mut bounded = self.bounded.clone();
+        let mut provider_reads = self.provider_reads;
+        let mut local_calls = self.local_calls;
         let mut reads = HashSet::new();
         let mut effects = HashSet::new();
         let mut fresh = Vec::new();
@@ -130,13 +126,24 @@ impl Ledger {
                 continue;
             };
             causes.push(None);
-            // Repeated loads must reach the live scope check before the
-            // per-run cache can acknowledge an earlier delivery.
-            if is_load(call) {
-                fresh.push(call.clone());
-                continue;
-            }
-            if effect == Effect::Read {
+            if let Effect::BoundedLocal(max) = effect {
+                // Repeated local operations must recheck authorization before cache access.
+                let key = if name == agent::DISCOVER {
+                    agent::LOAD_SKILL.into()
+                } else {
+                    name
+                };
+                let count = bounded.entry(key).or_default();
+                *count += 1;
+                if *count > max {
+                    return Err(limit(
+                        "tool_budget",
+                        "local_calls",
+                        *count as u64,
+                        max as u64,
+                    ));
+                }
+            } else if matches!(effect, Effect::Read | Effect::Local) {
                 let args = serde_json::from_str(&raw).map_err(|_| refuse("malformed_call"))?;
                 let key = (name, args);
                 if self.reads.contains(&key) || !reads.insert(key) {
@@ -144,6 +151,11 @@ impl Ledger {
                 }
             } else if self.effects.contains(&effect) || !effects.insert(effect) {
                 return Err(refuse("repeated_call"));
+            }
+            if effect == Effect::Read {
+                provider_reads += 1;
+            } else {
+                local_calls += 1;
             }
             fresh.push(call.clone());
         }
@@ -161,6 +173,17 @@ impl Ledger {
             feedback(messages, batch, causes)?;
             return Ok(Decision::Reuse);
         }
+        for (name, used, max) in [
+            ("provider_reads", provider_reads, limits.reads),
+            ("local_calls", local_calls, limits.local),
+        ] {
+            if used > max {
+                return Err(limit("tool_budget", name, used as u64, max as u64));
+            }
+        }
+        self.bounded = bounded;
+        self.provider_reads = provider_reads;
+        self.local_calls = local_calls;
         self.turns.push(Turn {
             offered: offered.iter().map(|n| (*n).to_owned()).collect(),
             calls: fresh
@@ -221,11 +244,12 @@ mod tests {
         let mut ledger = Ledger::default();
         let mut messages = json!([]);
         let check = |_: &str, _: &str| Some(Effect::Read);
+        let limits = crate::limits::Policy::default().resolve("quick");
         for (id, name) in [("a", agent::DISCOVER), ("b", "selected")] {
             let mut batch =
                 vec![json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}})];
             assert!(matches!(
-                ledger.prepare(&mut batch, &[name], &check, &mut messages),
+                ledger.prepare(&mut batch, &[name], &check, &mut messages, limits),
                 Ok(Decision::Dispatch)
             ));
             messages
@@ -237,7 +261,13 @@ mod tests {
         let mut stale = messages[0]["tool_calls"].as_array().unwrap().clone();
         assert!(
             ledger
-                .prepare(&mut stale, &[agent::DISCOVER], &check, &mut messages)
+                .prepare(
+                    &mut stale,
+                    &[agent::DISCOVER],
+                    &check,
+                    &mut messages,
+                    limits
+                )
                 .is_err()
         );
         for (key, value) in [("name", "selected"), ("arguments", r#"{"changed":true}"#)] {
@@ -253,41 +283,34 @@ mod tests {
         let mut ledger = Ledger::default();
         let mut messages = json!([]);
         let call = |id: usize, name: &str| json!({"id":format!("call-{id}"),"type":"function","function":{"name":name,"arguments":"{}"}});
-        let offered = ["read", agent::LOAD_SKILL];
-        let mut invalid = vec![call(0, "read"), call(1, agent::LOAD_SKILL)];
+        let limits = crate::limits::Policy::default().resolve("quick");
+        let offered = ["read", "guide"];
+        let check = |name: &str, _: &str| match name {
+            "guide" => Some(Effect::BoundedLocal(2)),
+            "read" => Some(Effect::Read),
+            _ => None,
+        };
+        let mut invalid = vec![call(0, "read"), call(1, "guide")];
         assert!(matches!(
-            ledger.prepare(&mut invalid, &offered, &|_, _| None, &mut messages),
+            ledger.prepare(&mut invalid, &offered, &|_, _| None, &mut messages, limits),
             Ok(Decision::Retry(_))
         ));
-        assert_eq!((ledger.calls, ledger.loads), (1, 1));
-        let check = |_: &str, _: &str| Some(Effect::Read);
-        let mut batch: Vec<_> = (1..agent::MAX_LOADS)
-            .map(|i| call(i + 1, agent::LOAD_SKILL))
-            .collect();
+        assert_eq!((ledger.calls, ledger.local_calls), (2, 0));
+        let mut batch = vec![call(2, "guide"), call(3, "guide")];
         assert!(matches!(
-            ledger.prepare(&mut batch, &offered, &check, &mut messages),
+            ledger.prepare(&mut batch, &offered, &check, &mut messages, limits),
             Ok(Decision::Dispatch)
         ));
-        assert_eq!(batch.len(), agent::MAX_LOADS - 1);
+        assert_eq!(batch.len(), 2);
+        let mut over = vec![call(4, "read"), call(5, "guide")];
         assert!(
             ledger
-                .prepare(
-                    &mut vec![call(99, agent::LOAD_SKILL)],
-                    &offered,
-                    &check,
-                    &mut messages
-                )
+                .prepare(&mut over, &offered, &check, &mut messages, limits)
                 .is_err()
         );
-        assert!(matches!(
-            ledger.prepare(
-                &mut vec![call(100, "read")],
-                &offered,
-                &check,
-                &mut messages
-            ),
-            Ok(Decision::Dispatch)
-        ));
-        assert_eq!((ledger.calls, ledger.loads), (2, agent::MAX_LOADS));
+        assert_eq!(
+            (ledger.calls, ledger.local_calls, ledger.provider_reads),
+            (6, 2, 0)
+        );
     }
 }

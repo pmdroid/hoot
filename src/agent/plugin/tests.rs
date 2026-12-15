@@ -557,6 +557,7 @@ async fn exchange_in(
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     let input = Input {
+        limits: crate::limits::Policy::default().resolve("quick"),
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: model_tools,
@@ -993,4 +994,14 @@ async fn corrected_sdk_enum_still_requires_live_access() {
     let replay = requests[1]["messages"].to_string();
     assert!(replay.contains("schema"));
     assert!(!replay.contains("PLANTED-ENUM"));
+}
+
+#[test]
+fn memory_reads_use_the_local_budget() {
+    let offer = Offer::default();
+    assert!(matches!(
+        offer.validate("memory_search", r#"{"query":"billing"}"#),
+        Some(Effect::Local)
+    ));
+    assert!(offer.validate("memory_search", "{}").is_none());
 }
