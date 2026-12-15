@@ -110,6 +110,8 @@ const test = base.extend<{ api: Api }>({
       }
       if (api.role !== "owner" && api.role !== "admin") return reject();
       if (path === "/api/settings") return route.fulfill({ json: api.settings });
+      if (path === "/api/apps/installs")
+        return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
       if (path === "/api/apps/setup")
         return route.fulfill({
           json: {
