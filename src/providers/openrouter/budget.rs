@@ -1,4 +1,5 @@
 use super::*;
+use agent::Gap;
 use std::{sync::Mutex, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
@@ -20,6 +21,8 @@ struct State {
     calls: usize,
     spent_micros: u64,
     results: Vec<(String, String)>,
+    failed_reads: Vec<String>,
+    empty: bool,
     gap: Option<&'static str>,
 }
 
@@ -51,11 +54,28 @@ impl Budget {
     }
 
     pub fn record(&self, name: &str, result: String) {
-        self.state
-            .lock()
-            .unwrap()
-            .results
-            .push((name.into(), result));
+        let mut state = self.state.lock().unwrap();
+        let Ok(data) = serde_json::from_str::<Value>(&result) else {
+            // Plain-text notices (including drafts) are not observations.
+            return;
+        };
+        if data["operation_failed"] == true {
+            state.failed_reads.push(name.to_owned());
+            return;
+        }
+        if name.starts_with("artifact_") || data.get("clarification").is_some() {
+            return;
+        }
+        state.empty |= crate::diag::Shape::of(&data).outcome() == "empty";
+        state.results.push((name.into(), result));
+    }
+
+    pub fn gap(&self) -> Option<Gap> {
+        let state = self.state.lock().unwrap();
+        state
+            .gap
+            .map(Gap::stopped)
+            .or_else(|| state.empty.then_some(Gap::Empty))
     }
 
     pub fn stop(&self, reason: &'static str) {
@@ -298,7 +318,7 @@ impl Budget {
                         {
                             self.stop(r.reason);
                         }
-                        return Err(Failure::Model);
+                        return Err(Failure::Stopped(Gap::stopped(r.reason)));
                     }
                 },
                 Err(err) => {
@@ -353,12 +373,20 @@ impl Budget {
         if failure == Some(Failure::Revoked) {
             return Err(Failure::Revoked);
         }
-        let (gap, results) = {
+        let (gap, results, failed_reads) = {
             let mut state = self.state.lock().unwrap();
             let gap = match state.gap {
                 Some(gap) => gap,
+                None if state.results.is_empty() && !state.failed_reads.is_empty() => {
+                    return Err(Failure::Stopped(Gap::Operation));
+                }
                 None if state.results.is_empty() => return Err(failure.unwrap_or(Failure::Model)),
-                None => "upstream_failure",
+                None => match failure {
+                    Some(Failure::Unavailable | Failure::App(_)) => "provider_failed",
+                    Some(Failure::Temporary(_)) => "model_temporary",
+                    Some(Failure::Stopped(gap)) => gap.description().0,
+                    _ => "investigation_failed",
+                },
             };
             tracing::info!(
                 event = "model.synthesis",
@@ -368,9 +396,14 @@ impl Budget {
                 turn = state.batches,
                 "ending investigation"
             );
-            (gap, std::mem::take(&mut state.results))
+            state.gap = Some(gap);
+            (
+                gap,
+                std::mem::take(&mut state.results),
+                std::mem::take(&mut state.failed_reads),
+            )
         };
-        let body = synthesis(input, question, &results, gap);
+        let body = synthesis(input, question, &results, gap, &failed_reads);
         let final_call = self.exchange(body, input.model.into(), send, &|_, _| None, true);
         match timeout_at(self.deadline, final_call).await {
             Ok(Err(Failure::Revoked)) => return Err(Failure::Revoked),
@@ -383,19 +416,18 @@ impl Budget {
             _ => {}
         }
         self.stats.partial(gap);
-        let reason = match gap {
-            "upstream_failure" => "A request failed.",
-            "truncated_reply" | "incomplete_reply" => "The model returned an incomplete answer.",
-            "repair_limit" => "I could not validate the requested tool inputs.",
-            "repeated_call" => "I skipped a repeated lookup.",
-            _ => "I reached the investigation limit.",
-        };
+        let reason = Gap::stopped(gap).description().1;
         let detail = if results.is_empty() {
             "I couldn't verify any new results.".to_owned()
         } else {
             let names = results
                 .iter()
-                .map(|(name, _)| name.as_str())
+                .map(|(name, result)| {
+                    let count = serde_json::from_str::<Value>(result)
+                        .ok()
+                        .and_then(|v| crate::diag::Shape::of(&v).count);
+                    count.map_or_else(|| name.clone(), |n| format!("{name} ({n} returned)"))
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
@@ -404,7 +436,15 @@ impl Budget {
                 names.chars().take(400).collect::<String>()
             )
         };
-        Ok(format!("Partial answer. {reason} {detail}"))
+        let missing = if failed_reads.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " I couldn't verify results from {}.",
+                failed_reads.join(", ")
+            )
+        };
+        Ok(format!("Partial answer. {reason} {detail}{missing}"))
     }
 }
 
@@ -413,12 +453,13 @@ fn synthesis(
     question: &str,
     results: &[(String, String)],
     gap: &str,
+    failed_reads: &[String],
 ) -> Value {
     let mut body = routing();
     body["model"] = json!(input.model);
     body["max_tokens"] = json!(MAX_OUTPUT);
     let system = format!(
-        "{INSTRUCTIONS}\nAnswer now. No tools are available. Investigation stopped ({gap}). Use only supplied evidence. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied."
+        "{INSTRUCTIONS}\nAnswer now. No tools are available. Investigation stopped ({gap}). Failed operations: {failed_reads:?}. Explain material gaps alongside the affected finding. Never infer an outage. Use only supplied evidence. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied."
     );
     body["messages"] =
         json!([{"role":"system","content":system},{"role":"user","content":question}]);

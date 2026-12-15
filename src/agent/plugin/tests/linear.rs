@@ -292,6 +292,10 @@ async fn natural_language_workflows_dispatch_through_the_live_scope_check() {
     ] {
         let (requests, result) = exchange(bundled(), true, vec![batch(&[(name, args)])]).await;
         assert_eq!(requests.len(), 1, "{name}");
-        assert_eq!(result.err(), Some(Failure::Model), "{name}");
+        assert_eq!(
+            result.err(),
+            Some(Failure::Stopped(crate::agent::Gap::Arguments)),
+            "{name}"
+        );
     }
 }

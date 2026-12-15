@@ -289,7 +289,10 @@ async fn a_github_batch_is_validated_before_any_dispatch() {
 
     let renamed = batch(&[("github_checks", json!({"repo":"hoot","git_ref":"main"}))]);
     let (_, result) = exchange_in(connected(), question, bundled(), true, vec![renamed]).await;
-    assert_eq!(result.err(), Some(Failure::Model));
+    assert_eq!(
+        result.err(),
+        Some(Failure::Stopped(crate::agent::Gap::Arguments))
+    );
 
     // A valid call reaches the dispatcher, whose live scope check fails offline.
     let valid = batch(&[(
@@ -309,5 +312,8 @@ async fn a_github_batch_is_validated_before_any_dispatch() {
             .iter()
             .any(|n| n.starts_with("github_"))
     );
-    assert_eq!(result.err(), Some(Failure::Model));
+    assert_eq!(
+        result.err(),
+        Some(Failure::Stopped(crate::agent::Gap::Arguments))
+    );
 }

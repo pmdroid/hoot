@@ -8,7 +8,7 @@ use tracing::Instrument;
 
 use crate::{
     Access, App, Delivery, Evidence, Job, Operation, Source, Stage,
-    agent::{self, Failure},
+    agent::{self, Failure, Gap},
     policy,
     providers::sentry_url,
     queue, settings, telemetry,
@@ -92,12 +92,12 @@ pub(crate) async fn query(
     ) {
         return crate::providers::sentry::discovery(&*app.providers, &key, &w, action)
             .await
-            .map_err(|_| Failure::App("sentry"));
+            .map_err(|e| Failure::provider_error("sentry", &e));
     }
     app.providers
         .query(&key, &w, action, commit)
         .await
-        .map_err(|_| Failure::App(provider))
+        .map_err(|e| Failure::provider_error(provider, &e))
 }
 /// A manifest tool without a provider binding. The same checks run for a Rig
 /// call, a replayed preview and a confirmed commit: the live audience and the
@@ -293,7 +293,7 @@ fn response(
     Ok(answer)
 }
 
-async fn lookup(app: &App, job: &Job, minutes: u32) -> Result<Option<Evidence>> {
+async fn lookup(app: &App, job: &Job, minutes: u32) -> Result<Evidence> {
     ensure!((1..=60).contains(&minutes), "invalid window");
     let key = settings::run_secret(app, "sentry", job.scope_revision).await?;
     authorized_plugin(app, job, "sentry").await?;
@@ -322,9 +322,14 @@ async fn lookup(app: &App, job: &Job, minutes: u32) -> Result<Option<Evidence>> 
         ),
         "access denied"
     );
-    let Ok(evidence) = app.providers.issues(&key, &target, minutes).await else {
-        return Ok(None);
-    };
+    let evidence = app
+        .providers
+        .issues(&key, &target, minutes)
+        .await
+        .map_err(|error| match Failure::provider_error("sentry", &error) {
+            Failure::App(_) => Failure::Unavailable,
+            other => other,
+        })?;
     ensure!(
         evidence.minutes == minutes && evidence.issues.len() <= 5,
         "invalid evidence"
@@ -335,7 +340,7 @@ async fn lookup(app: &App, job: &Job, minutes: u32) -> Result<Option<Evidence>> 
             "invalid evidence link"
         );
     }
-    Ok(Some(evidence))
+    Ok(evidence)
 }
 
 /// Failure replies carry a run reference, a prefix of the run ID, so an
@@ -350,19 +355,38 @@ fn failure_reply(job: &Job, reason: &'static str, text: String) -> String {
     format!("{text}\nReference: {}", telemetry::reference(job.id))
 }
 
-const NO_DATA: &str =
-    "I couldn't verify the Sentry results. Try again or ask an admin to check the connection.";
-const NO_MODEL: &str =
-    "The selected OpenRouter model couldn't answer. Ask an admin to test it in Apps.";
+const NO_DATA: &str = "I couldn't verify the Sentry results. Try this lookup again later.";
 
-async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Result<Read> {
+fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
+    let (reason, message) = gap.description();
+    let Some(text) = answer else {
+        return Read::notice(failure_reply(job, reason, message.into()));
+    };
+    tracing::info!(
+        event = "run.investigate",
+        outcome = "partial",
+        reason,
+        "investigation result"
+    );
+    Read::notice(format!(
+        "{text}\nReference: {}",
+        telemetry::reference(job.id)
+    ))
+}
+
+pub(crate) async fn investigate(
+    app: &App,
+    job: &Job,
+    deadline: tokio::time::Instant,
+) -> Result<Read> {
     if let Some(reply) = crate::actions::handle(app, job).await? {
         return Ok(Read::notice(reply));
     }
+    if job.text.trim().is_empty() {
+        return Ok(explain(job, Gap::Context, None));
+    }
     if job.text.len() > 6000 {
-        return Ok(Read::notice(
-            "Please shorten the question and try again.".into(),
-        ));
+        return Ok(explain(job, Gap::Size, None));
     }
     let mut history = queue::history(app, job).await?;
     trim_history(&mut history);
@@ -405,8 +429,7 @@ async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Re
                 let (app, job) = &*scope;
                 lookup(app, job, minutes)
                     .await
-                    .map_err(|_| Failure::Revoked)?
-                    .ok_or(Failure::Unavailable)
+                    .map_err(|e| e.downcast::<Failure>().unwrap_or(Failure::Revoked))
             }
         },
     )
@@ -416,14 +439,18 @@ async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Re
         Ok(answer) => {
             let notes = answer.notes;
             if notes.render_failed {
-                return Ok(Read::notice(crate::visuals::fallback(
-                    notes.html.as_deref().unwrap_or_default(),
-                    &answer.text,
-                    crate::visuals::RENDER_FAILED,
-                )));
+                return Ok(explain(
+                    job,
+                    Gap::Renderer,
+                    Some(crate::visuals::fallback(
+                        notes.html.as_deref().unwrap_or_default(),
+                        &answer.text,
+                        crate::visuals::RENDER_FAILED,
+                    )),
+                ));
             }
             if let Some(question) = notes.clarification {
-                return Ok(Read::notice(question));
+                return Ok(explain(job, Gap::Context, Some(question)));
             }
             if let Some((action, target)) = notes.draft {
                 return crate::actions::stage(app, job, action, target)
@@ -441,23 +468,41 @@ async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Re
             {
                 return Ok(Read::notice(crate::visuals::NO_MARKUP.into()));
             }
-            let mut text = response(
+            let Ok(mut text) = response(
                 &app.tools.registry,
                 &answer.text,
                 &notes.links,
                 &source(job),
-            )?;
+            ) else {
+                return Ok(explain(job, Gap::Incomplete, None));
+            };
             if notes.setup {
                 text.push_str(&format!(
                     " Open <{}> to manage connections.",
                     app.config.public_url
                 ));
             }
-            Ok(Read::Answer {
-                text,
-                eligible: !notes.setup,
+            Ok(match notes.gap {
+                Some(Gap::Empty) => {
+                    tracing::info!(
+                        event = "run.investigate",
+                        outcome = "answered",
+                        reason = Gap::Empty.description().0,
+                        "investigation result"
+                    );
+                    Read::Answer {
+                        text,
+                        eligible: !notes.setup,
+                    }
+                }
+                Some(gap) => explain(job, gap, Some(text)),
+                None => Read::Answer {
+                    text,
+                    eligible: !notes.setup,
+                },
             })
         }
+        Err(Failure::Stopped(gap)) => Ok(explain(job, gap, None)),
         Err(Failure::Missing(provider)) => failed(
             "connection_missing",
             format!(
@@ -465,20 +510,17 @@ async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Re
             ),
         ),
         Err(Failure::App(provider)) => failed(
-            "provider_unverified",
+            "provider_failed",
             format!("I couldn't verify the {provider} result in this channel's approved scope."),
         ),
-        Err(Failure::Temporary(_)) => failed(
-            "model_temporary",
-            "The model is temporarily unavailable. Please try again in a moment.".into(),
-        ),
-        Err(Failure::Model) => failed("model_failed", NO_MODEL.into()),
-        Err(Failure::Unavailable) => failed("evidence_unavailable", NO_DATA.into()),
+        Err(Failure::Temporary(_)) => Ok(explain(job, Gap::Upstream, None)),
+        Err(Failure::Model) => Ok(explain(job, Gap::Unknown, None)),
+        Err(Failure::Unavailable) => failed("provider_failed", NO_DATA.into()),
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),
     }
 }
 
-enum Read {
+pub(crate) enum Read {
     Answer { text: String, eligible: bool },
     Silent(&'static str),
 }
@@ -859,11 +901,23 @@ mod tests {
     async fn failure_retry_and_finish_events_correlate_without_content() {
         let (log, _guard) = Capture::start();
         let mut job = crate::fixtures::job("100.000001");
-        let reply = async { failure_reply(&job, "model_failed", NO_MODEL.into()) }
+        let Read::Answer {
+            text: reply,
+            eligible: false,
+        } = (async { explain(&job, Gap::Incomplete, None) })
             .instrument(telemetry::run_span(&job))
-            .await;
+            .await
+        else {
+            panic!("expected a failure notice")
+        };
         let reference = telemetry::reference(job.id);
-        assert_eq!(reply, format!("{NO_MODEL}\nReference: {reference}"));
+        assert_eq!(
+            reply,
+            format!(
+                "{}\nReference: {reference}",
+                Gap::Incomplete.description().1
+            )
+        );
         let started = std::time::Instant::now();
         async {
             retried(&job, "slack_rate_limited", "exhausted", started);
@@ -883,7 +937,7 @@ mod tests {
             assert!(e["span.run_id"].starts_with(&reference));
         }
         assert_eq!(events[0]["event"], "run.investigate");
-        assert_eq!(events[0]["reason"], "model_failed");
+        assert_eq!(events[0]["reason"], "incomplete_reply");
         assert_eq!(events[1]["event"], "queue.retry");
         assert_eq!(events[1]["delay_ms"], "2000");
         assert_eq!(events[1]["span.attempt"], "1");

@@ -948,19 +948,30 @@ async fn a_failed_logs_read_preserves_the_monitor_finding_and_relevant_gap(
     p.providers.fail_logs.store(true, Ordering::Relaxed);
     let narrative =
         "The monitor fired in the last 30 minutes. I couldn't verify the cause in logs.";
+    *p.providers.next_result.lock().unwrap() =
+        Some(json!({"monitors":[{"name":"Checkout","state":"Alert"}]}));
     p.providers.choices.lock().unwrap().extend([
-        batch(&[
-            ("datadog_list_monitors", json!({})),
-            (
-                "datadog_search_logs",
-                json!({"query":"timeout","minutes":30}),
-            ),
-        ]),
+        batch(&[("datadog_list_monitors", json!({}))]),
+        batch(&[(
+            "datadog_search_logs",
+            json!({"query":"timeout","minutes":30}),
+        )]),
         smart_reply(narrative),
     ]);
-    p.ask(1, "U1", "Why did the monitor fire?").await?;
+    failures::check(
+        &p,
+        1,
+        "Why did the monitor fire?",
+        "provider_failed",
+        narrative,
+    )
+    .await?;
     assert_eq!(p.providers.calls.lock().unwrap().len(), 2);
-    assert_eq!(p.slack.sent.lock().unwrap()[0].3, narrative);
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    let final_input = prompts[2]["messages"].to_string();
+    assert!(final_input.contains("Checkout") && final_input.contains("provider_failed"));
+    assert!(!final_input.contains("synthetic read failure"));
     Ok(())
 }
 
@@ -1940,6 +1951,7 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
 
 mod credentials;
 
+mod failures;
 mod http;
 mod plugin_tools;
 

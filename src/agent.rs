@@ -2,7 +2,9 @@
 //! thread and scoped callbacks. Neither credentials nor routing come from the model.
 mod apps;
 mod extra;
+mod gap;
 mod memory;
+pub(crate) use gap::Gap;
 pub(crate) mod plugin;
 mod trace;
 pub(crate) use plugin::Catalog;
@@ -16,6 +18,7 @@ pub(crate) struct Notes {
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     pub setup: bool,
+    pub gap: Option<Gap>,
     pub clarification: Option<String>,
     pub draft: Option<(crate::tools::Action, Value)>,
     pub unavailable: Vec<&'static str>,
@@ -86,6 +89,7 @@ pub(crate) struct Answer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
+    Stopped(Gap),
     Revoked,
     Unavailable,
     Missing(&'static str),
@@ -95,7 +99,18 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
+    pub fn provider_error(provider: &'static str, e: &anyhow::Error) -> Self {
+        match crate::diag::classify(e).0 {
+            crate::diag::Class::Unauthorized => Self::Stopped(Gap::Denied),
+            crate::diag::Class::Credential => Self::Missing(provider),
+            _ => Self::App(provider),
+        }
+    }
+
     pub fn model_error(e: anyhow::Error) -> Self {
+        if crate::diag::classify(&e).0 == crate::diag::Class::Unauthorized {
+            return Self::Stopped(Gap::Denied);
+        }
         e.downcast_ref::<crate::providers::retry::Temporary>()
             .copied()
             .map(Self::Temporary)
@@ -368,12 +383,34 @@ where
             if result.is_err() {
                 budget.stop("deadline");
             }
-            budget
+            match budget
                 .finish(&input, &question, &*complete, failure.get().copied())
-                .await?
+                .await
+            {
+                Ok(text) => text,
+                Err(Failure::Revoked) => return Err(Failure::Revoked),
+                Err(err) => {
+                    // Host clarification and a validated text outline remain usable
+                    // even if the caption request failed.
+                    let notes = notes.lock().unwrap();
+                    if !notes.render_failed && notes.clarification.is_none() {
+                        return Err(err);
+                    }
+                    String::new()
+                }
+            }
         }
     };
-    let collected = std::mem::take(&mut *notes.lock().unwrap());
+    let mut collected = std::mem::take(&mut *notes.lock().unwrap());
+    collected.gap = if collected.render_failed {
+        Some(Gap::Renderer)
+    } else if collected.clarification.is_some() {
+        Some(Gap::Context)
+    } else if !collected.unavailable.is_empty() {
+        Some(Gap::Operation)
+    } else {
+        budget.gap()
+    };
     Ok(Answer {
         text,
         evidence: collected.evidence.first().cloned(),

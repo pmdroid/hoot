@@ -28,7 +28,12 @@ impl Context {
             Err(Failure::App(provider)) => {
                 self.notes.lock().unwrap().unavailable.push(provider);
                 return Ok(ToolOutput::text(
-                    json!({"provider":provider,"unavailable":true}).to_string(),
+                    json!({
+                        "provider":provider,
+                        "operation_failed":true,
+                        "reason":"provider_failed",
+                        "scope":"Only this operation failed. Keep verified findings and explain any material gap inline."
+                    }).to_string(),
                 ));
             }
             Err(e) => {
