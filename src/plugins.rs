@@ -21,7 +21,22 @@ const LIMIT: Duration = Duration::from_secs(1);
 static SLOTS: Semaphore = Semaphore::const_new(4);
 
 // No JavaScript exception, input or source text may enter host diagnostics.
-fn execute(source: &'static str, input: Vec<u8>) -> rquickjs::Result<Option<String>> {
+fn execute(source: &str, input: Vec<u8>) -> rquickjs::Result<Option<String>> {
+    with_planner(source, |ctx, run| {
+        let result: rquickjs::Value = run.call((ctx.json_parse(input)?,))?;
+        let json = ctx.json_stringify(result)?;
+        json.map(|s| s.to_string()).transpose()
+    })
+}
+
+pub(crate) fn check_registration(source: &str) -> Result<()> {
+    with_planner(source, |_, _| Ok(())).map_err(|_| anyhow::anyhow!("invalid plugin entry point"))
+}
+
+fn with_planner<T>(
+    source: &str,
+    f: impl for<'js> FnOnce(rquickjs::Ctx<'js>, Function<'js>) -> rquickjs::Result<T>,
+) -> rquickjs::Result<T> {
     let deadline = Instant::now() + LIMIT;
     let runtime = Runtime::new()?;
     runtime.set_memory_limit(HEAP);
@@ -31,9 +46,7 @@ fn execute(source: &'static str, input: Vec<u8>) -> rquickjs::Result<Option<Stri
     context.with(|ctx| {
         ctx.eval::<(), _>(source)?;
         let run: Function = ctx.globals().get("hootRun")?;
-        let result: rquickjs::Value = run.call((ctx.json_parse(input)?,))?;
-        let json = ctx.json_stringify(result)?;
-        json.map(|s| s.to_string()).transpose()
+        f(ctx, run)
     })
 }
 

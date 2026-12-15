@@ -2,7 +2,7 @@
 //! thread and scoped callbacks. Neither credentials nor routing come from the model.
 mod apps;
 mod extra;
-mod plugin;
+pub(crate) mod plugin;
 mod trace;
 pub(crate) use plugin::Catalog;
 /// SDK fixture declarations bound to host operations, for database tests.

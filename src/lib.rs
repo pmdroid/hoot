@@ -12,6 +12,7 @@ pub(crate) mod broker;
 pub mod config;
 pub(crate) mod diag;
 mod plugins;
+pub use agent::plugin::archive;
 pub mod policy;
 pub mod providers;
 pub mod queue;
