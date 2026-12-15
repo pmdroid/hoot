@@ -3,11 +3,12 @@
 use super::*;
 
 const CASES: &str = include_str!("../../../../plugins/github/tool-cases.json");
-const NAMES: [&str; 28] = [
+const NAMES: [&str; 34] = [
     "github_compare_commits",
     "github_get_commit",
     "github_get_issue",
     "github_get_pull_request",
+    "github_get_release",
     "github_get_workflow_job",
     "github_get_workflow_run",
     "github_get_workflow_run_attempt",
@@ -16,6 +17,9 @@ const NAMES: [&str; 28] = [
     "github_list_commit_pull_requests",
     "github_list_commit_statuses",
     "github_list_commits",
+    "github_list_deployment_statuses",
+    "github_list_deployments",
+    "github_list_environments",
     "github_list_issue_comments",
     "github_list_issues",
     "github_list_labels",
@@ -23,12 +27,14 @@ const NAMES: [&str; 28] = [
     "github_list_pull_request_files",
     "github_list_pull_request_reviews",
     "github_list_pull_requests",
+    "github_list_releases",
     "github_list_repositories",
     "github_list_review_threads",
     "github_list_workflow_jobs",
     "github_list_workflow_runs",
     "github_list_workflows",
     "github_read_file",
+    "github_resolve_tag",
     "github_search_code",
     "github_search_issues",
     "github_search_pull_requests",
@@ -271,6 +277,7 @@ async fn the_model_receives_manifest_tools_and_github_notes_once() {
     let unique: BTreeSet<_> = names.iter().map(String::as_str).collect();
     assert_eq!(unique.len(), names.len(), "duplicate tool names");
     let history = [
+        "github_get_release",
         "github_get_workflow_job",
         "github_get_workflow_run",
         "github_get_workflow_run_attempt",
@@ -278,14 +285,19 @@ async fn the_model_receives_manifest_tools_and_github_notes_once() {
         "github_list_commit_pull_requests",
         "github_list_commit_statuses",
         "github_list_commits",
+        "github_list_deployment_statuses",
+        "github_list_deployments",
+        "github_list_environments",
         "github_list_issue_comments",
         "github_list_labels",
         "github_list_milestones",
         "github_list_pull_request_reviews",
+        "github_list_releases",
         "github_list_review_threads",
         "github_list_workflow_jobs",
         "github_list_workflow_runs",
         "github_list_workflows",
+        "github_resolve_tag",
         "github_search_issues",
         "github_search_pull_requests",
     ];

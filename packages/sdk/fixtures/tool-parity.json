@@ -75,7 +75,13 @@
       "github_list_milestones": "milestones",
       "github_search_pull_requests": "search_issues",
       "github_list_pull_request_reviews": "reviews",
-      "github_list_review_threads": "review_comments"
+      "github_list_review_threads": "review_comments",
+      "github_list_releases": "releases",
+      "github_get_release": "release_tag",
+      "github_resolve_tag": "tag_commit",
+      "github_list_environments": "environments",
+      "github_list_deployments": "deployments",
+      "github_list_deployment_statuses": "deployment_statuses"
     },
     "linear": {
       "linear_add_comment": "Comment",

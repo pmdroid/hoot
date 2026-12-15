@@ -154,6 +154,9 @@ test("the GitHub declaration requests only the optional permissions each operati
   const extra = githubAccess.connection!.exchange_extra!;
   expect(Object.keys(extra).sort()).toEqual([
     "attempt",
+    "deployment_statuses",
+    "deployments",
+    "environments",
     "job",
     "jobs",
     "run",
@@ -163,9 +166,13 @@ test("the GitHub declaration requests only the optional permissions each operati
   ]);
   for (const name of Object.keys(extra)) {
     expect(operations).toContain(name);
-    expect(extra[name]).toEqual({
-      permissions: name === "statuses" ? { statuses: "read" } : { actions: "read" },
-    });
+    const permission =
+      name === "statuses"
+        ? "statuses"
+        : name === "deployments" || name === "deployment_statuses"
+          ? "deployments"
+          : "actions";
+    expect(extra[name]).toEqual({ permissions: { [permission]: "read" } });
   }
   expect(githubAccess.connection!.exchange_body).toEqual({
     permissions: { contents: "read", issues: "read", pull_requests: "read", checks: "read" },

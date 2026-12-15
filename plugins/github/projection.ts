@@ -25,8 +25,26 @@ const COMMENTS = 20;
 const COMMENT_EXCERPT = 500;
 const LABELS = 100;
 const MILESTONES = 30;
+const RELEASES = 30;
+const DEPLOYMENTS = 30;
+const DEPLOYMENT_STATUSES = 20;
+const DEPLOYMENT_STATUS_PAGE = 100;
 const same = (a: unknown, b: string) =>
   typeof a === "string" && a.toLowerCase() === b.toLowerCase();
+const when = (value: unknown) => {
+  const ms = Date.parse(typeof value === "string" ? value : "");
+  return Number.isFinite(ms) ? ms : -Infinity;
+};
+const newest = (
+  a: { id?: string | null; created: string | null },
+  b: { id?: string | null; created: string | null },
+) => {
+  const byTime = when(b.created) - when(a.created);
+  if (byTime !== 0) return byTime;
+  if (!a.id || !b.id) return 0;
+  const [ai, bi] = [BigInt(a.id), BigInt(b.id)];
+  return bi > ai ? 1 : bi < ai ? -1 : 0;
+};
 const EXCERPT_LINES = 120;
 const EXCERPT_BYTES = 5000;
 const LINE = 500;
@@ -103,6 +121,16 @@ const brief = (row: any) => ({
   state: text(row?.state),
   author: text(row?.user?.login),
   updated: text(row?.updated_at),
+});
+const releaseRow = (row: any) => ({
+  id: decimalId(row?.id),
+  tag: text(row?.tag_name, 100),
+  name: text(row?.name, 200),
+  draft: flag(row?.draft),
+  prerelease: flag(row?.prerelease),
+  created: text(row?.created_at),
+  published: text(row?.published_at),
+  target: text(row?.target_commitish),
 });
 
 function list(pulls: boolean) {
@@ -721,6 +749,137 @@ export const projections = defineRestPlugin("github", {
           open_issues: int(row?.open_issues),
           closed_issues: int(row?.closed_issues),
         })),
+      };
+    },
+  },
+  releases: {
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 10) throw new Error("Invalid page");
+      const raw = rows(data, "releases");
+      const reason: CoverageReason | null =
+        raw.length > RELEASES ? "row_cap" : raw.length === RELEASES ? "more_pages" : null;
+      const scope = clip(
+        `releases in ${clip(args.owner, 60)}/${clip(args.repo, 60)}${page > 1 ? `, page ${page}` : ""}`,
+        300,
+      );
+      return {
+        page,
+        ...coverage({ scope, pages: 1, seen: raw.length, total: null, reason }),
+        releases: raw.slice(0, RELEASES).map(releaseRow),
+      };
+    },
+  },
+  release_tag: {
+    project: (row, args) => {
+      const tag = text(args.tag, 100);
+      if (tag === null) throw new Error("Invalid tag");
+      const notes = redact(typeof row?.body === "string" ? row.body : "");
+      return { ...releaseRow(row), notes: clip(notes.text, 1000) };
+    },
+  },
+  tag_commit: {
+    project: (row, args) => {
+      const tag = text(args.tag, 100);
+      if (tag === null) throw new Error("Invalid tag");
+      return {
+        tag,
+        sha: text(row?.sha, 40),
+        committed: text(row?.commit?.committer?.date),
+      };
+    },
+  },
+  environments: {
+    project: (data, args) => {
+      const raw = rows(data?.environments, "environments");
+      const names: string[] = [];
+      for (const row of raw) {
+        const name = text(row?.name, 100);
+        if (name !== null && names.length < 30) names.push(name);
+      }
+      const rawTotal = int(data?.total_count);
+      const total = rawTotal !== null && rawTotal >= 0 ? rawTotal : null;
+      const reason: CoverageReason | null =
+        raw.length > 30
+          ? "row_cap"
+          : total === null
+            ? raw.length >= 30
+              ? "more_pages"
+              : null
+            : raw.length < total
+              ? "more_pages"
+              : null;
+      const scope = clip(`environments in ${clip(args.owner, 60)}/${clip(args.repo, 60)}`, 300);
+      return {
+        ...coverage({ scope, pages: 1, seen: raw.length, total, reason }),
+        environments: names,
+      };
+    },
+  },
+  deployments: {
+    project: (data, args) => {
+      const page = args.page ?? 1;
+      if (!Number.isInteger(page) || page < 1 || page > 20) throw new Error("Invalid page");
+      const raw = rows(data, "deployments");
+      const mapped = raw
+        .map((row) => ({
+          id: decimalId(row?.id),
+          environment: text(row?.environment),
+          sha: text(row?.sha, 40),
+          ref: text(row?.ref, 200),
+          created: text(row?.created_at),
+          updated: text(row?.updated_at),
+        }))
+        .sort(newest);
+      const reason: CoverageReason | null =
+        raw.length > DEPLOYMENTS ? "row_cap" : raw.length === DEPLOYMENTS ? "more_pages" : null;
+      const parts = [`deployments in ${clip(args.owner, 60)}/${clip(args.repo, 60)}`];
+      if (typeof args.environment === "string")
+        parts.push(`environment ${clip(args.environment, 50)}`);
+      if (typeof args.sha === "string") parts.push(`sha ${clip(args.sha, 40)}`);
+      if (page > 1) parts.push(`page ${page}`);
+      return {
+        page,
+        ...coverage({
+          scope: clip(parts.join(", "), 300),
+          pages: 1,
+          seen: raw.length,
+          total: null,
+          reason,
+        }),
+        deployments: mapped.slice(0, DEPLOYMENTS),
+      };
+    },
+  },
+  deployment_statuses: {
+    project: (data, args) => {
+      const raw = rows(data, "statuses");
+      if (typeof args.deployment_id !== "string" || !/^[1-9][0-9]{0,19}$/.test(args.deployment_id))
+        throw new Error("Invalid deployment ID");
+      const mapped = raw
+        .map((row, index) => ({
+          index,
+          state: text(row?.state, 40),
+          created: text(row?.created_at),
+          environment: text(row?.environment),
+        }))
+        .sort((a, b) => when(b.created) - when(a.created) || a.index - b.index)
+        .slice(0, DEPLOYMENT_STATUSES)
+        .map(({ state, created, environment }) => ({ state, created, environment }));
+      const reason: CoverageReason | null =
+        raw.length >= DEPLOYMENT_STATUS_PAGE
+          ? "more_pages"
+          : raw.length > DEPLOYMENT_STATUSES
+            ? "row_cap"
+            : null;
+      const scope = clip(
+        `deployment statuses for ${args.deployment_id} in ${clip(args.owner, 60)}/${clip(args.repo, 60)}`,
+        300,
+      );
+      return {
+        deployment_id: args.deployment_id,
+        ...coverage({ scope, pages: 1, seen: raw.length, total: null, reason }),
+        statuses: mapped,
       };
     },
   },

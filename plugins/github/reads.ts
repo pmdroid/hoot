@@ -8,6 +8,8 @@ const RUN_STATUS_SET = new Set<string>(RUN_STATUSES);
 const segment = (s: unknown): s is string =>
   typeof s === "string" && /^[a-zA-Z0-9._-]{1,100}$/.test(s) && s !== "." && s !== "..";
 const revision = (value: unknown) => typeof value === "string" && /^[0-9a-f]{7,40}$/.test(value);
+const tagName = (value: unknown) =>
+  typeof value === "string" && /^(?!\.$)(?!.*\.\.)[A-Za-z0-9._-]{1,100}$/.test(value);
 function requireValue(ok: unknown): asserts ok {
   if (!ok) throw new Error("Invalid or unavailable resource");
 }
@@ -253,6 +255,29 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     statusesPage = args.page ?? 1;
     requireValue(Number.isInteger(statusesPage) && statusesPage >= 1 && statusesPage <= 5);
   }
+  let releasesPage = 1,
+    deploymentsPage = 1;
+  if (op === "releases") {
+    releasesPage = args.page ?? 1;
+    requireValue(Number.isInteger(releasesPage) && releasesPage >= 1 && releasesPage <= 10);
+  }
+  if (op === "release_tag" || op === "tag_commit") requireValue(tagName(args.tag));
+  if (op === "deployments") {
+    deploymentsPage = args.page ?? 1;
+    requireValue(
+      Number.isInteger(deploymentsPage) && deploymentsPage >= 1 && deploymentsPage <= 20,
+    );
+    if (args.environment !== undefined)
+      requireValue(
+        typeof args.environment === "string" &&
+          args.environment.length >= 1 &&
+          args.environment.length <= 100 &&
+          !/[\p{Cc}]/u.test(args.environment),
+      );
+    if (args.sha !== undefined) requireValue(revision(args.sha));
+  }
+  if (op === "deployment_statuses")
+    requireValue(typeof args.deployment_id === "string" && decimalId(args.deployment_id));
   if (op === "commits") {
     requireValue((args.since === undefined) === (args.until === undefined));
     if (args.since !== undefined) {
@@ -470,6 +495,22 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           return call(op, { ...base, number }, { per_page: 30, page: reviewsPage });
         case "review_comments":
           return call(op, { ...base, number }, { per_page: 100, page: threadsPage });
+        case "releases":
+          return call(op, base, { per_page: 30, page: releasesPage });
+        case "release_tag":
+          return call(op, { ...base, tag: args.tag });
+        case "tag_commit":
+          return call(op, { ...base, ref: "tags/" + args.tag });
+        case "environments":
+          return call(op, base, { per_page: 30 });
+        case "deployments": {
+          const query: Record<string, unknown> = { per_page: 30, page: deploymentsPage };
+          if (args.environment !== undefined) query.environment = args.environment;
+          if (args.sha !== undefined) query.sha = args.sha;
+          return call(op, base, query);
+        }
+        case "deployment_statuses":
+          return call(op, { ...base, deployment_id: args.deployment_id }, { per_page: 100 });
         case "pulls":
         case "issues":
           return call(op, base, { state: args.state ?? "open", sort: "updated", per_page: 20 });
@@ -511,11 +552,18 @@ export function read({ operation: op, args, results, connection }: Invocation): 
         "milestones",
         "reviews",
         "review_comments",
+        "releases",
+        "deployments",
+        "deployment_statuses",
       ].includes(op)
     )
       requireValue(Array.isArray(data));
     if (op === "search_issues")
       requireValue(data !== null && typeof data === "object" && Array.isArray(data.items));
+    if (op === "environments")
+      requireValue(data !== null && typeof data === "object" && Array.isArray(data.environments));
+    if (op === "release_tag" || op === "tag_commit")
+      requireValue(data !== null && typeof data === "object" && !Array.isArray(data));
     const outArgs: Record<string, unknown> = { ...args, owner };
     if (op === "contents") outArgs.start = args.start_line ?? 1;
     if (op === "search_issues") {
@@ -532,6 +580,8 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     if (op === "milestones") outArgs.state = milestonesState;
     if (op === "reviews") outArgs.page = reviewsPage;
     if (op === "review_comments") outArgs.page = threadsPage;
+    if (op === "releases") outArgs.page = releasesPage;
+    if (op === "deployments") outArgs.page = deploymentsPage;
     return project(op, data, outArgs);
   }
   throw new Error("Repository unavailable");

@@ -46,7 +46,13 @@
         "labels": "read",
         "milestones": "read",
         "reviews": "read",
-        "review_comments": "read"
+        "review_comments": "read",
+        "releases": "read",
+        "release_tag": "read",
+        "tag_commit": "read",
+        "environments": "read",
+        "deployments": "read",
+        "deployment_statuses": "read"
       },
       "connection": {
         "resource": "owner",
@@ -103,6 +109,21 @@
             "permissions": {
               "statuses": "read"
             }
+          },
+          "environments": {
+            "permissions": {
+              "actions": "read"
+            }
+          },
+          "deployments": {
+            "permissions": {
+              "deployments": "read"
+            }
+          },
+          "deployment_statuses": {
+            "permissions": {
+              "deployments": "read"
+            }
           }
         },
         "omit": [
@@ -119,7 +140,9 @@
           "attempt": "(?:[1-9]|[1-4][0-9]|50)",
           "job_id": "[1-9][0-9]{0,19}",
           "sha": "[0-9a-f]{7,40}",
-          "check_run_id": "[1-9][0-9]{0,19}"
+          "check_run_id": "[1-9][0-9]{0,19}",
+          "tag": "(?!\\.$)(?!.*\\.\\.)[A-Za-z0-9._-]{1,100}",
+          "deployment_id": "[1-9][0-9]{0,19}"
         },
         "labels": {
           "default": "{owner}/{repo}",
@@ -131,7 +154,8 @@
         },
         "paths": {
           "contents": "path",
-          "checks": "ref"
+          "checks": "ref",
+          "tag_commit": "ref"
         },
         "citations": {
           "search": "https://github.com/{owner}/{repo}",
@@ -159,7 +183,13 @@
           "labels": "https://github.com/{owner}/{repo}",
           "milestones": "https://github.com/{owner}/{repo}",
           "reviews": "https://github.com/{owner}/{repo}/pull/{number}",
-          "review_comments": "https://github.com/{owner}/{repo}/pull/{number}"
+          "review_comments": "https://github.com/{owner}/{repo}/pull/{number}",
+          "releases": "https://github.com/{owner}/{repo}",
+          "release_tag": "https://github.com/{owner}/{repo}",
+          "tag_commit": "https://github.com/{owner}/{repo}",
+          "environments": "https://github.com/{owner}/{repo}",
+          "deployments": "https://github.com/{owner}/{repo}",
+          "deployment_statuses": "https://github.com/{owner}/{repo}"
         },
         "exhausted_header": "x-ratelimit-remaining"
       }
