@@ -20,6 +20,7 @@ test("the public GitHub tools keep their names and bind to the execution handler
     ["github_get_commit", "commit"],
     ["github_get_issue", "issue"],
     ["github_get_pull_request", "pull"],
+    ["github_get_release", "release_tag"],
     ["github_get_workflow_job", "job"],
     ["github_get_workflow_run", "run"],
     ["github_get_workflow_run_attempt", "attempt"],
@@ -28,6 +29,9 @@ test("the public GitHub tools keep their names and bind to the execution handler
     ["github_list_commit_pull_requests", "commit_pulls"],
     ["github_list_commit_statuses", "statuses"],
     ["github_list_commits", "commits"],
+    ["github_list_deployment_statuses", "deployment_statuses"],
+    ["github_list_deployments", "deployments"],
+    ["github_list_environments", "environments"],
     ["github_list_issue_comments", "comments"],
     ["github_list_issues", "issues"],
     ["github_list_labels", "labels"],
@@ -35,12 +39,14 @@ test("the public GitHub tools keep their names and bind to the execution handler
     ["github_list_pull_request_files", "files"],
     ["github_list_pull_request_reviews", "reviews"],
     ["github_list_pull_requests", "pulls"],
+    ["github_list_releases", "releases"],
     ["github_list_repositories", "repositories"],
     ["github_list_review_threads", "review_comments"],
     ["github_list_workflow_jobs", "jobs"],
     ["github_list_workflow_runs", "runs"],
     ["github_list_workflows", "workflows"],
     ["github_read_file", "contents"],
+    ["github_resolve_tag", "tag_commit"],
     ["github_search_code", "search"],
     ["github_search_issues", "search_issues"],
     ["github_search_pull_requests", "search_issues"],
@@ -207,6 +213,28 @@ test("review_pull_requests is declared with PR search, review and thread tools",
   expect(guide).toContain("approved an earlier commit");
   expect(guide).toContain("resolution unknown");
   expect(guide).toContain("Green checks do not prove approval");
+});
+
+test("investigate_deployment is declared with release, tag and deployment tools", () => {
+  const skill = github.skills.find((s) => s.name === "investigate_deployment")!;
+  expect(skill.instructions).toBe("./skills/investigate-deployment.md");
+  expect(skill.tools).toEqual([
+    "github_list_releases",
+    "github_get_release",
+    "github_resolve_tag",
+    "github_list_environments",
+    "github_list_deployments",
+    "github_list_deployment_statuses",
+    "github_compare_commits",
+  ]);
+  for (const name of skill.tools) expect(byName().has(name), name).toBe(true);
+  const guide = readFileSync(join(import.meta.dir, "skills/investigate-deployment.md"), "utf8");
+  expect(guide).toContain("not a verified commit");
+  expect(guide).toContain(
+    "A published release, merged PR or green workflow does not prove a rollout",
+  );
+  expect(guide).toContain("was live only if it has a `success` status");
+  expect(guide).toContain("GitHub cannot see");
 });
 
 test("provider instructions cover discovery, refs, paging, excerpts and PRs versus issues and checks", () => {

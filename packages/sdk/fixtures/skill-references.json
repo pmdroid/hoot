@@ -106,6 +106,19 @@
         "github_get_commit",
         "github_compare_commits"
       ]
+    },
+    {
+      "name": "investigate_deployment",
+      "instructions": "./skills/investigate-deployment.md",
+      "tools": [
+        "github_list_releases",
+        "github_get_release",
+        "github_resolve_tag",
+        "github_list_environments",
+        "github_list_deployments",
+        "github_list_deployment_statuses",
+        "github_compare_commits"
+      ]
     }
   ],
   "linear": [

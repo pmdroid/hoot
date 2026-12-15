@@ -35,6 +35,9 @@ export default defineAccess({
       jobs: { permissions: { actions: "read" } },
       job: { permissions: { actions: "read" } },
       statuses: { permissions: { statuses: "read" } },
+      environments: { permissions: { actions: "read" } },
+      deployments: { permissions: { deployments: "read" } },
+      deployment_statuses: { permissions: { deployments: "read" } },
     },
     exhausted_header: "x-ratelimit-remaining",
     omit: ["patch", "url", "_links", "*_url"],
@@ -47,6 +50,8 @@ export default defineAccess({
       job_id: "[1-9][0-9]{0,19}",
       check_run_id: "[1-9][0-9]{0,19}",
       sha: "[0-9a-f]{7,40}",
+      tag: "(?!\\.$)(?!.*\\.\\.)[A-Za-z0-9._-]{1,100}",
+      deployment_id: "[1-9][0-9]{0,19}",
     },
     labels: {
       default: "{owner}/{repo}",
@@ -56,7 +61,7 @@ export default defineAccess({
       attempt: "{owner}/{repo} Run #{run_id} Attempt {attempt}",
       jobs: "{owner}/{repo} Run #{run_id} Attempt {attempt}",
     },
-    paths: { contents: "path", checks: "ref" },
+    paths: { contents: "path", checks: "ref", tag_commit: "ref" },
     citations: Object.fromEntries(
       [
         "commit",
@@ -85,6 +90,12 @@ export default defineAccess({
         "milestones",
         "reviews",
         "review_comments",
+        "releases",
+        "release_tag",
+        "tag_commit",
+        "environments",
+        "deployments",
+        "deployment_statuses",
       ].map((op) => [
         op,
         "https://github.com/{owner}/{repo}" +
@@ -141,5 +152,11 @@ export default defineAccess({
     milestones: get(repo + "/milestones", "state", "per_page"),
     reviews: get(repo + "/pulls/{number}/reviews", "per_page", "page"),
     review_comments: get(repo + "/pulls/{number}/comments", "per_page", "page"),
+    releases: get(repo + "/releases", "per_page", "page"),
+    release_tag: get(repo + "/releases/tags/{tag}"),
+    tag_commit: get(repo + "/commits/{ref}"),
+    environments: get(repo + "/environments", "per_page"),
+    deployments: get(repo + "/deployments", "environment", "sha", "per_page", "page"),
+    deployment_statuses: get(repo + "/deployments/{deployment_id}/statuses", "per_page"),
   },
 });
