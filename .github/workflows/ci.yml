@@ -35,3 +35,12 @@ jobs:
         # Report lint diagnostics even when the format check fails.
         if: success() || failure()
         run: make lint-ts
+
+  host-boundary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun test plugins/host-boundary.test.ts
