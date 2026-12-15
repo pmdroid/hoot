@@ -19,6 +19,7 @@ async fn ask(replies: Vec<Result<Value, Failure>>) -> (Capture, Result<Answer, F
     let requests = Arc::new(std::sync::Mutex::new(0));
     let seen = requests.clone();
     let input = Input {
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
         model: "google/flash",
         tools: true,
         question: "List our Linear projects PLANTED-PROMPT sk-or-planted",
@@ -142,11 +143,17 @@ async fn a_seventh_call_is_a_call_limit_not_a_model_error() {
             )
         })
         .collect();
-    let (log, result, requests) = ask(vec![Ok(batch(&calls))]).await;
-    assert_eq!(result.err(), Some(Failure::Model));
-    assert_eq!(requests, 1);
+    let (log, result, requests) = ask(vec![
+        Ok(batch(&calls)),
+        Ok(answer("No evidence PLANTED-REPLY")),
+    ])
+    .await;
+    assert!(result.is_ok());
+    assert_eq!(requests, 2);
+    let attempts = log.lines("model.call");
+    assert_eq!(attempts.len(), 2);
     has(
-        &one(&log, "model.call"),
+        &attempts[0],
         &[
             "outcome=rejected",
             "reason=tool_budget",
@@ -155,25 +162,19 @@ async fn a_seventh_call_is_a_call_limit_not_a_model_error() {
             "calls_left=0",
         ],
     );
+    has(&attempts[1], &["tools_offered=0", "outcome=ok"]);
     has(
         &one(&log, "agent.budget"),
         &[
             "limit=tool_calls",
             "used=7",
             "max=6",
-            "outcome=stopped",
+            "outcome=synthesizing",
             "requests=1",
         ],
     );
     assert!(log.lines("tool.call").is_empty());
-    has(
-        &one(&log, "agent.run"),
-        &[
-            "reason=limit_reached",
-            "cause=tool_budget",
-            "invalid_calls=0",
-        ],
-    );
+    has(&one(&log, "agent.run"), &["requests=2", "invalid_calls=0"]);
 }
 
 #[tokio::test]
@@ -182,17 +183,14 @@ async fn a_truncated_reply_is_its_finish_reason_not_a_call_limit() {
         json!({"role":"assistant","content":"Half an answer PLANTED-REPLY"}),
         "length",
     );
-    let (log, result, _) = ask(vec![Ok(cut)]).await;
-    assert_eq!(result.err(), Some(Failure::Model));
-    has(
-        &one(&log, "model.call"),
-        &["reason=truncated_reply", "finish=length"],
-    );
+    let (log, result, requests) = ask(vec![Ok(cut)]).await;
+    assert!(result.unwrap().text.contains("incomplete"));
+    assert_eq!(requests, 2);
+    for line in log.lines("model.call") {
+        has(&line, &["reason=truncated_reply", "finish=length"]);
+    }
     assert!(log.lines("agent.budget").is_empty());
-    has(
-        &one(&log, "agent.run"),
-        &["reason=incomplete_reply", "cause=truncated_reply"],
-    );
+    has(&one(&log, "model.synthesis"), &["reason=truncated_reply"]);
 }
 
 #[tokio::test]
@@ -204,11 +202,15 @@ async fn html_refusals_separate_unsupported_tags_from_oversize() {
             "cause=oversize",
         ),
     ] {
-        let call = batch(&[("artifact_html", json!({ "html": html }))]);
+        let call = batch(&[("artifact_create_html", json!({ "html": html }))]);
         let (log, _, _) = ask(vec![Ok(call)]).await;
         has(
             &one(&log, "model.call"),
-            &["reason=invalid_arguments", cause, "tool=artifact_html"],
+            &[
+                "reason=invalid_arguments",
+                cause,
+                "tool=artifact_create_html",
+            ],
         );
         has(&one(&log, "agent.run"), &["reason=invalid_call"]);
     }
@@ -318,6 +320,11 @@ async fn linear_projects_called_and_returned_zero_projects() {
     let stats = Arc::<Stats>::default();
     let agent = crate::providers::openrouter::builder(
         "google/flash",
+        Arc::new(crate::providers::openrouter::Budget::new(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(90),
+            true,
+            stats.clone(),
+        )),
         true,
         move |_| {
             let mut n = count.lock().unwrap();
@@ -328,7 +335,6 @@ async fn linear_projects_called_and_returned_zero_projects() {
         failure.clone(),
         "",
         Arc::new(|_: &str, _: &str| true),
-        stats.clone(),
     )
     .unwrap()
     .tool(NoProjects)

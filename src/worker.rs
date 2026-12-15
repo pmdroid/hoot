@@ -322,7 +322,7 @@ const NO_DATA: &str =
 const NO_MODEL: &str =
     "The selected OpenRouter model couldn't answer. Ask an admin to test it in Apps.";
 
-async fn investigate(app: &App, job: &Job) -> Result<String> {
+async fn investigate(app: &App, job: &Job, deadline: tokio::time::Instant) -> Result<String> {
     if let Some(reply) = crate::actions::handle(app, job).await? {
         return Ok(reply);
     }
@@ -338,6 +338,7 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
     let model_scope = scope.clone();
     let result = agent::run(
         agent::Input {
+            deadline: deadline - Duration::from_secs(2),
             model: &job.model,
             tools: job.tools,
             history: &history,
@@ -563,7 +564,7 @@ async fn investigate_with_status(
     job: &Job,
     deadline: tokio::time::Instant,
 ) -> Result<String> {
-    let work = tokio::time::timeout_at(deadline, investigate(app, job));
+    let work = tokio::time::timeout_at(deadline, investigate(app, job, deadline));
     tokio::pin!(work);
     if job.watch_parent.is_some() {
         return work.await?;
