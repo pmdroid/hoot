@@ -21,6 +21,7 @@ export function permissions(input, setup) {
       "pkce",
       "separator",
       "public_client",
+      "registration",
       "allow_write_without_scope",
       "resource",
     ],
@@ -36,8 +37,19 @@ export function permissions(input, setup) {
       "Route fields must be required, unconditional single-line text settings",
     );
   }
-  for (const choice of setup.auth)
+  if (c.registration) {
+    assert.equal(setup.auth.length, 1);
+    assert.equal(setup.auth[0].kind, "oauth2");
+  }
+  for (const choice of setup.auth) {
     assert.deepEqual(choice.fields, c.fields, "Credential fields differ from setup");
+    const { registration, scopes, write_scopes } = c;
+    assert.deepEqual(
+      choice.oauth,
+      registration && { registration, scopes, write_scopes },
+      "OAuth registration differs from setup",
+    );
+  }
   for (const header of c.headers ?? []) keys(header, ["name", "field", "prefix"]);
   if (c.exchange) keys(c.exchange, ["origin", "route", "token_field"]);
   for (const op of Object.values(access.operations))

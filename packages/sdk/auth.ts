@@ -5,16 +5,57 @@ interface Identity {
   label: string;
 }
 
-interface OAuthOptions extends Identity {
-  publicClient?: boolean;
-  authorizationUrl: string;
-  tokenUrl: string;
-  scopes: string[];
-  writeScopes?: string[];
-  pkce?: boolean;
-  params?: Record<string, string>;
-  separator?: "," | " ";
+export type ClientRegistration = {
+  source: "explicit" | "metadata";
+  issuer: string;
+  registration_endpoint: string;
+  token_endpoint_auth_method: "none";
+};
+
+export type OAuthClient =
+  | { publicClient?: boolean; pkce?: boolean; registration?: never }
+  | { publicClient: true; pkce?: true; registration: ClientRegistration };
+
+export function validateRegistration(
+  registration: ClientRegistration,
+  publicClient?: boolean,
+  pkce?: boolean,
+) {
+  if (
+    !registration ||
+    publicClient !== true ||
+    pkce !== true ||
+    registration.token_endpoint_auth_method !== "none" ||
+    !["explicit", "metadata"].includes(registration.source) ||
+    Object.keys(registration).some(
+      (k) =>
+        !["source", "issuer", "registration_endpoint", "token_endpoint_auth_method"].includes(k),
+    )
+  )
+    throw new Error("Invalid public OAuth registration");
+  const { issuer, registration_endpoint } = registration;
+  if (typeof issuer !== "string" || typeof registration_endpoint !== "string")
+    throw new Error("Invalid registration URL");
+  if (issuer !== new URL(issuer).origin) endpoint(issuer);
+  else if (!issuer.startsWith("https://")) throw new Error("Expected an HTTPS issuer");
+  endpoint(registration_endpoint);
+  return {
+    source: registration.source,
+    issuer,
+    registration_endpoint,
+    token_endpoint_auth_method: registration.token_endpoint_auth_method,
+  };
 }
+
+type OAuthOptions = Identity &
+  OAuthClient & {
+    authorizationUrl: string;
+    tokenUrl: string;
+    scopes: string[];
+    writeScopes?: string[];
+    params?: Record<string, string>;
+    separator?: "," | " ";
+  };
 
 export type CredentialField = {
   name: string;
@@ -95,6 +136,9 @@ function oauth2(options: OAuthOptions) {
     auth: {
       kind: "oauth2" as const,
       ...(options.publicClient && { public_client: true }),
+      ...(options.registration !== undefined && {
+        registration: validateRegistration(options.registration, options.publicClient, pkce),
+      }),
       authorization_url: endpoint(options.authorizationUrl),
       token_url: endpoint(options.tokenUrl),
       scopes: [...scopes],

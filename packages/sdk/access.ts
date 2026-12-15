@@ -7,7 +7,12 @@
 // QuickJS never sees keys, tokens or URLs: it names an operation and supplies
 // validated parameters, and the host performs the request.
 import { mcp } from "./mcp.js";
-import { oauthFields, type CredentialField } from "./auth.js";
+import {
+  oauthFields,
+  validateRegistration,
+  type OAuthClient,
+  type CredentialField,
+} from "./auth.js";
 
 export const ACCESS_VERSION = 1;
 
@@ -280,18 +285,18 @@ export const credential = {
    * Authorization-code OAuth with refresh. The host owns state, PKCE, the
    * redirect URI and token storage, and sends `Authorization: Bearer`.
    */
-  oauth2(options: {
-    authorizationUrl: string;
-    tokenUrl: string;
-    scopes: string[];
-    writeScopes?: string[];
-    pkce?: boolean;
-    separator?: " " | ",";
-    publicClient?: boolean;
-    allowWriteWithoutScope?: boolean;
-    /** RFC 8707 indicator. Must match the approved operation URL template. */
-    resource?: string;
-  }) {
+  oauth2(
+    options: OAuthClient & {
+      authorizationUrl: string;
+      tokenUrl: string;
+      scopes: string[];
+      writeScopes?: string[];
+      separator?: " " | ",";
+      allowWriteWithoutScope?: boolean;
+      /** RFC 8707 indicator. Must match the approved operation URL template. */
+      resource?: string;
+    },
+  ) {
     const { scopes, writeScopes = [], pkce = true, separator = " " } = options;
     const all = [...scopes, ...writeScopes];
     if (
@@ -312,6 +317,9 @@ export const credential = {
       ...(options.publicClient && { public_client: true }),
       ...(options.allowWriteWithoutScope && { allow_write_without_scope: true }),
       ...(options.resource !== undefined && { resource: options.resource }),
+      ...(options.registration !== undefined && {
+        registration: validateRegistration(options.registration, options.publicClient, pkce),
+      }),
       authorization_url: endpoint(options.authorizationUrl),
       token_url: endpoint(options.tokenUrl),
       scopes: [...scopes],
@@ -421,6 +429,15 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
     fail("route fields");
   const credential = declaration.credential;
   if (credential.kind === "oauth2") {
+    if (credential.registration !== undefined) {
+      const r = validateRegistration(
+        credential.registration,
+        credential.public_client,
+        credential.pkce,
+      );
+      for (const url of [r.issuer, r.registration_endpoint])
+        if (!origins.includes(new URL(url).origin)) fail("unlisted OAuth registration origin");
+    }
     if (
       !credential.pkce &&
       (credential.public_client || Object.values(operations).some((o) => o.mcp))
