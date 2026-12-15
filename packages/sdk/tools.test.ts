@@ -51,7 +51,9 @@ test("REST and GraphQL fixtures produce prefixed tools bound to planner operatio
   ]);
   const gql = m.providers[1];
   expect(gql.display_name).toBe("GraphQL fixture");
-  expect(gql.instructions).toContain("Search before commenting");
+  expect(gql.instructions).toContain("Search before answering");
+  expect(gql.write_instructions).toContain("Draft a comment only");
+  expect(m.providers[0].write_instructions).toBeUndefined();
   expect(gql.legacy).toEqual([
     { name: "graphql_fixture_find_issues", tool: "graphql_fixture_search_issues" },
   ]);
@@ -111,6 +113,7 @@ test("the manifest carries only metadata", () => {
     "legacy",
     "name",
     "tool",
+    "write_instructions",
   ]);
   const toolKeys = new Set(advertised().flatMap((t: any) => Object.keys(t)));
   expect([...toolKeys].sort()).toEqual([
@@ -172,6 +175,14 @@ test("invalid declarations are rejected", () => {
       () => provider({ instructions: "x".repeat(LIMITS.instructions + 1) }),
     ],
     ["control characters", () => provider({ instructions: "use \u0007 this" })],
+    [
+      "write instructions without a write tool",
+      () => provider({ writeInstructions: "Confirm drafts." }),
+    ],
+    [
+      "oversized write instructions",
+      () => provider({ writeInstructions: "x".repeat(LIMITS.instructions + 1) }),
+    ],
     ["empty tool list", () => provider({ tools: [] })],
     ["hand-built tool", () => provider({ tools: [{ ...items() }] })],
     [

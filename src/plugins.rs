@@ -31,6 +31,22 @@ fn execute(source: &'static str, input: Vec<u8>) -> rquickjs::Result<Option<Stri
     })
 }
 
+const PATTERNS: &str = r#"globalThis.hootRun = (checks) =>
+    checks.every(([p, v]) => { const r = new RegExp(p); return v === null || r.test(v); });"#;
+
+/// Whether every value matches its JSON Schema pattern. Tool schemas come
+/// from Zod, so patterns use ECMAScript syntax and run in a fresh, bounded
+/// QuickJS heap. A `None` value only checks that the pattern compiles.
+/// Invalid patterns, exceptions and timeouts all count as a mismatch.
+pub(crate) fn patterns(checks: &[(&str, Option<&str>)]) -> bool {
+    checks.is_empty()
+        || serde_json::to_vec(checks)
+            .ok()
+            .filter(|input| input.len() <= MAX_INPUT)
+            .and_then(|input| execute(PATTERNS, input).ok().flatten())
+            .is_some_and(|out| out == "true")
+}
+
 /// Execute one step. Only the host can interpret its result and authorize I/O.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn run(source: &'static str, input: Value) -> Result<Value> {
@@ -90,6 +106,22 @@ mod tests {
             let error = run(source, Value::Null).await.unwrap_err();
             assert!(!error.to_string().contains("private data"));
         }
+    }
+
+    #[test]
+    fn checks_ecmascript_patterns_in_one_bounded_heap() {
+        let blank = r"^(?=[\s\S]*\S)[^\u0000-\u0009\u000B-\u001F\u007F-\u009F]*$";
+        assert!(patterns(&[]));
+        assert!(patterns(&[
+            (blank, Some("line one\nline two")),
+            ("^a+$", None)
+        ]));
+        assert!(!patterns(&[(blank, Some("   "))]));
+        assert!(!patterns(&[("^a+$", Some("aa")), (blank, Some("a\u{7}b"))]));
+        assert!(!patterns(&[("(", None)]));
+        // Catastrophic backtracking hits the interrupt instead of hanging.
+        let long = format!("{}!", "a".repeat(40));
+        assert!(!patterns(&[("^(a+)+$", Some(&long))]));
     }
 
     #[tokio::test]

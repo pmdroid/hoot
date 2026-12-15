@@ -7,8 +7,52 @@ use crate::{
 
 use super::{
     datadog::{Datadog, MonitorArgs},
+    extra::Context,
     linear::{IssueArgs, Linear},
+    plugin::{Binding, Call},
 };
+/// Standalone lookups a manifest may bind to. They run through [`Read`].
+pub(super) fn binding(key: &str) -> Option<Binding> {
+    match key {
+        "linear/issue" => Some(Binding {
+            gate: "linear",
+            parse: |raw| {
+                serde_json::from_str::<IssueArgs>(raw)
+                    .ok()
+                    .filter(|a| issue_key(&a.identifier).is_ok())
+                    .map(|a| Call::Lookup(Some(a.identifier)))
+            },
+        }),
+        "datadog/alerts" => Some(Binding {
+            gate: "datadog",
+            parse: |raw| {
+                serde_json::from_str::<MonitorArgs>(raw)
+                    .ok()
+                    .map(|_| Call::Lookup(None))
+            },
+        }),
+        _ => None,
+    }
+}
+
+/// The legacy advertised names of the standalone lookups. Plugins may not take them.
+pub(super) const STANDALONE: [&str; 2] = [Linear::NAME, Datadog::NAME];
+
+/// A standalone lookup against the live connection of `provider`.
+pub(super) fn lookup(ctx: &Context, provider: &str, w: &crate::Workspace) -> Option<Read> {
+    let target = match provider {
+        "linear" => Target::Linear(w.linear_scope.clone()),
+        "datadog" => Target::Datadog(w.datadog_site.clone()),
+        _ => return None,
+    };
+    Some(Read {
+        scope: ctx.scope.clone(),
+        target,
+        citation: ctx.notes.clone(),
+        failure: ctx.failure.clone(),
+    })
+}
+
 pub(super) fn valid(name: &str, raw: &str) -> bool {
     match name {
         Linear::NAME => serde_json::from_str::<IssueArgs>(raw)
@@ -68,36 +112,27 @@ impl Read {
     }
 }
 
-pub(super) async fn register(
+/// Legacy registration for providers the manifest does not describe yet.
+pub(super) fn register(
     mut builder: rig::AgentBuilder,
-    scope: Arc<(App, Job)>,
-    citation: Shared,
-    failure: Arc<OnceLock<Failure>>,
-) -> Result<rig::AgentBuilder, Failure> {
-    let (app, job) = &*scope;
-    let w = queue::live_workspace(app, job)
-        .await
-        .map_err(|_| Failure::Revoked)?;
-    builder = super::extra::register(
-        builder,
-        &w,
-        scope.clone(),
-        citation.clone(),
-        failure.clone(),
-    );
-    let read = |target| Read {
-        scope: scope.clone(),
-        target,
-        citation: citation.clone(),
-        failure: failure.clone(),
-    };
-    if !w.linear_scope.is_empty() {
-        builder = builder.tool(Linear(read(Target::Linear(w.linear_scope))));
+    w: &crate::Workspace,
+    ctx: &Context,
+    migrated: &dyn Fn(&str) -> bool,
+) -> rig::AgentBuilder {
+    builder = super::extra::register(builder, w, ctx, migrated);
+    for provider in ["linear", "datadog"] {
+        if migrated(provider) || !super::extra::enabled(w, provider) {
+            continue;
+        }
+        let Some(read) = lookup(ctx, provider, w) else {
+            continue;
+        };
+        builder = match provider {
+            "linear" => builder.tool(Linear(read)),
+            _ => builder.tool(Datadog(read)),
+        };
     }
-    if !w.datadog_site.is_empty() {
-        builder = builder.tool(Datadog(read(Target::Datadog(w.datadog_site))));
-    }
-    Ok(builder)
+    builder
 }
 
 /// Only the current human message can select a fixed lookup.

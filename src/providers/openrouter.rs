@@ -227,7 +227,7 @@ pub(crate) async fn should_engage(app: &crate::App, job: &crate::Job) -> Result<
         }
         break result?;
     };
-    validate_reply(&data, &body)?;
+    validate_reply(&data, &body, &agent::valid_arguments)?;
     let msg = &data["choices"][0]["message"];
     Ok(msg["refusal"].is_null()
         && msg["content"]
@@ -237,11 +237,16 @@ pub(crate) async fn should_engage(app: &crate::App, job: &crate::Job) -> Result<
 
 // Rig owns OpenRouter chat encoding, decoding, call IDs and tool-result replay.
 // Only unary chat requests cross Hoot's fixed-host, authenticated transport.
+/// Validates one tool call's raw arguments by advertised name for this run.
+pub(crate) type ArgumentCheck = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 pub(crate) fn builder<F, M>(
     model: &str,
     tools: bool,
     send: F,
     failure: Arc<OnceLock<Failure>>,
+    guidance: &str,
+    check: ArgumentCheck,
 ) -> Result<AgentBuilder, Failure>
 where
     F: Fn(Value) -> M + Send + Sync + 'static,
@@ -254,6 +259,7 @@ where
         send: Arc::new(send),
         remaining: Arc::new(AtomicUsize::new(agent::MAX_CALLS + 1)),
         failure,
+        check,
     };
     // Hoot attaches the credential only after the live authorization check.
     let capabilities = if tools {
@@ -261,8 +267,11 @@ where
     } else {
         "No tools are available this turn. Use supplied evidence and thread context only. State when live access is needed."
     };
+    // Reviewed provider notes follow the core instructions and only when
+    // tools are offered. They never carry vendor, thread or credential data.
+    let guidance = if tools { guidance } else { "" };
     let prompt = format!(
-        "{INSTRUCTIONS}\n\nCurrent UTC time {}. {capabilities}",
+        "{INSTRUCTIONS}\n\nCurrent UTC time {}. {capabilities}{guidance}",
         chrono::Utc::now().format("%Y-%m-%d %H:%M")
     );
     let wire = OpenAIConfig::with_key(&OPENROUTER, "").chat(model);
@@ -278,6 +287,7 @@ struct Transport<F> {
     remaining: Arc<AtomicUsize>,
     send: Arc<F>,
     failure: Arc<OnceLock<Failure>>,
+    check: ArgumentCheck,
 }
 
 impl<F, M> HttpClientExt for Transport<F>
@@ -292,6 +302,7 @@ where
         let send = self.send.clone();
         let remaining = self.remaining.clone();
         let failure = self.failure.clone();
+        let check = self.check.clone();
         async move {
             let reject = || http::Error::permanent("OpenRouter exchange failed");
             if failure.get().is_some()
@@ -324,7 +335,7 @@ where
                 let _ = failure.set(err);
                 return Err(reject());
             };
-            validate_reply(&data, &body).map_err(|_| reject())?;
+            validate_reply(&data, &body, &*check).map_err(|_| reject())?;
             let bytes = Bytes::from(serde_json::to_vec(&data).map_err(|_| reject())?);
             let body: LazyBody = Box::pin(async move { Ok(bytes) });
             Ok(Response::builder()
@@ -367,7 +378,7 @@ fn transient_reply(data: &Value) -> bool {
                     .is_empty()))
 }
 
-fn validate_reply(data: &Value, request: &Value) -> Result<()> {
+fn validate_reply(data: &Value, request: &Value, check: &dyn Fn(&str, &str) -> bool) -> Result<()> {
     ensure!(
         data["error"].is_null() && data["choices"].as_array().is_some_and(|a| a.len() == 1),
         "missing model reply"
@@ -441,7 +452,7 @@ fn validate_reply(data: &Value, request: &Value) -> Result<()> {
                 && ids.insert(id)
                 && call["type"] == "function"
                 && offered.iter().any(|t| t["function"]["name"] == name)
-                && agent::valid_arguments(name, raw)
+                && check(name, raw)
                 && inputs.insert((name, serde_json::from_str::<Value>(raw)?)),
             "unexpected or repeated tool call"
         );
@@ -730,16 +741,16 @@ mod tests {
     fn missing_or_null_cost_uses_price_caps_but_token_counts_are_required() {
         let mut data = text();
         data["usage"].as_object_mut().unwrap().remove("cost");
-        assert!(validate_reply(&data, &Value::Null).is_ok());
+        assert!(validate_reply(&data, &Value::Null, &agent::valid_arguments).is_ok());
         data["usage"]["cost"] = Value::Null;
-        assert!(validate_reply(&data, &Value::Null).is_ok());
+        assert!(validate_reply(&data, &Value::Null, &agent::valid_arguments).is_ok());
         for key in ["prompt_tokens", "completion_tokens"] {
             let mut missing = data.clone();
             missing["usage"].as_object_mut().unwrap().remove(key);
-            assert!(validate_reply(&missing, &Value::Null).is_err());
+            assert!(validate_reply(&missing, &Value::Null, &agent::valid_arguments).is_err());
         }
         data["usage"]["cost"] = json!("malformed");
-        assert!(validate_reply(&data, &Value::Null).is_err());
+        assert!(validate_reply(&data, &Value::Null, &agent::valid_arguments).is_err());
     }
 
     #[tokio::test]
@@ -755,12 +766,19 @@ mod tests {
         for field in ["cost", "prompt_tokens", "completion_tokens"] {
             let mut high = text();
             high["usage"][field] = json!(100000);
-            assert!(validate_reply(&high, &Value::Null).is_err());
+            assert!(validate_reply(&high, &Value::Null, &agent::valid_arguments).is_err());
         }
         let mut partial = text();
         partial["choices"][0]["finish_reason"] = json!("length");
-        assert!(validate_reply(&partial, &Value::Null).is_err());
-        assert!(validate_reply(&json!({"error":{"message":"unsafe text"}}), &Value::Null).is_err());
+        assert!(validate_reply(&partial, &Value::Null, &agent::valid_arguments).is_err());
+        assert!(
+            validate_reply(
+                &json!({"error":{"message":"unsafe text"}}),
+                &Value::Null,
+                &agent::valid_arguments
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -769,9 +787,9 @@ mod tests {
         let request = json!({"tools":[{"function":{"name":"sentry_issues"}}],"messages":[{"role":"assistant","tool_calls":&calls[..5]}]});
         let mut reply = tool("{}");
         reply["choices"][0]["message"]["tool_calls"] = json!([calls[5]]);
-        assert!(validate_reply(&reply, &request).is_ok());
+        assert!(validate_reply(&reply, &request, &agent::valid_arguments).is_ok());
         reply["choices"][0]["message"]["tool_calls"] = json!(&calls[5..]);
-        assert!(validate_reply(&reply, &request).is_err());
+        assert!(validate_reply(&reply, &request, &agent::valid_arguments).is_err());
         for (name, args) in [
             ("artifact_upload", json!({"format":"png","path":"/tmp/x"})),
             (
