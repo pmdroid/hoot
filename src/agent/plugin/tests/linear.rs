@@ -178,7 +178,7 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
     // so its confirmation guidance stays too.
     let mut read_only = workspace();
     read_only.linear_writes = false;
-    let offer = catalog.offer(&read_only);
+    let offer = catalog.offer(&granted(read_only));
     let expected: BTreeSet<&str> = all
         .iter()
         .copied()
@@ -193,7 +193,7 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
     disconnected.linear_scope.clear();
     let mut pending = workspace();
     pending.pending_sources = vec!["linear".into()];
-    for w in [disconnected, pending.for_channel()] {
+    for w in [granted(disconnected), granted(pending)] {
         let offer = catalog.offer(&w);
         assert!(linear(&offer).is_empty());
         assert!(!offer.guidance().contains("Linear"));
@@ -203,7 +203,7 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
     let offer = Arc::new(catalog.offer(&workspace()));
     let mut revoked = workspace();
     revoked.linear_writes = false;
-    let host = Host::new(revoked);
+    let host = Host::new(granted(revoked));
     let draft = json!({"identifier":"ENG-42","body":"Ready for review"});
     assert!(
         call(&offer.tools(&host), "linear_comment", draft)

@@ -133,7 +133,9 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     }
 
     let id = Uuid::new_v4();
-    let request = policy::Request::admission(&ws, event, id);
+    // The run keeps exactly the grants this admission was decided on.
+    let snapshot: Vec<_> = ws.approved().cloned().collect();
+    let request = policy::Request::admission(&ws, event, id, &snapshot);
     if !policy::allow(app, &ws, &request, &mut *tx).await? {
         tx.commit().await?;
         return Admission::ignored("policy_denied", mode);
@@ -173,8 +175,8 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
 
     sqlx::query(
         "INSERT INTO queue_runs (id, team_id, generation, channel, root, scope_revision,
-          actor, ts, text, cutoff, model_revision, model, tools, org, project, project_id, environment, mention)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
+          actor, ts, text, cutoff, model_revision, model, tools, org, project, project_id, environment, mention, grants)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
     )
     .bind(id)
     .bind(&event.team_id)
@@ -194,6 +196,7 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     .bind(ws.project_id)
     .bind(ws.environment)
     .bind(event.mention)
+    .bind(sqlx::types::Json(&snapshot))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -534,13 +537,14 @@ async fn release(app: &App, job: &Job, next: &str) -> Result<()> {
 /// Conversation content has a shorter lifetime than delivery deduplication.
 pub async fn cleanup(app: &App) -> Result<()> {
     // Enqueue each due watch under a row lock, without holding it while calling Linear.
+    // A follow-up keeps its parent's grants and never gains newer ones.
     sqlx::query("WITH due AS (
       UPDATE queue_runs SET next_poll=now()+interval '5 minutes'
       WHERE id IN (SELECT r.id FROM queue_runs r JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
        WHERE w.active AND r.team_id=$1 AND r.generation=$2 AND r.stage='sent' AND r.next_poll<=now() AND r.expires_at>now()
        ORDER BY next_poll LIMIT 10 FOR UPDATE OF r SKIP LOCKED) RETURNING *)
-      INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,actor,ts,text,cutoff,model_revision,model,tools,org,project,project_id,environment,mention,admitted,watch_parent)
-      SELECT gen_random_uuid(),team_id,generation,channel,root,scope_revision,actor,'watch:'||gen_random_uuid()::text,'Linear follow-up',cutoff,model_revision,model,tools,org,project,project_id,environment,false,true,id FROM due")
+      INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,actor,ts,text,cutoff,model_revision,model,tools,org,project,project_id,environment,mention,admitted,watch_parent,grants)
+      SELECT gen_random_uuid(),team_id,generation,channel,root,scope_revision,actor,'watch:'||gen_random_uuid()::text,'Linear follow-up',cutoff,model_revision,model,tools,org,project,project_id,environment,false,true,id,COALESCE(grants,'[]') FROM due")
     .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await?;
     // Runs that expire before a terminal stage are silent failures. Name them.
     let expired: Vec<(Uuid, String, i32)> = sqlx::query_as(

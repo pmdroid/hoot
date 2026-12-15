@@ -21,28 +21,88 @@ pub struct Workspace {
     pub github_owner: String,
     pub datadog_site: String,
     pub pending_sources: Vec<String>,
+    /// Every grant of this channel scope, approved or not. Read from the
+    /// `channel_workspace` view. Empty when loaded from `workspace` alone.
+    #[sqlx(default)]
+    pub grants: sqlx::types::Json<Vec<Grant>>,
+}
+
+/// Read or write access to one plugin connection. Grants compare as a
+/// whole, so a changed resource or connection never matches an older one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    Read,
+    Write,
+}
+
+/// A durable channel grant from `channel_grants`. The host reads only these
+/// fields, so a new plugin connection needs no schema or code change here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub plugin: String,
+    pub connection: String,
+    pub operation: Access,
+    pub resource: serde_json::Value,
+    pub capabilities: Vec<String>,
+    pub revision: i64,
+    pub approved: bool,
+}
+
+impl Grant {
+    /// The same connection, operation and resource scope. Approval and the
+    /// credential revision are checked separately.
+    pub fn covers(&self, other: &Grant) -> bool {
+        self.plugin == other.plugin
+            && self.connection == other.connection
+            && self.operation == other.operation
+            && self.resource == other.resource
+    }
 }
 
 impl Workspace {
-    // Worker snapshots must never advertise a saved but unapproved connection.
+    /// Approved grants only. Unapproved rows describe saved but pending sources.
+    pub fn approved(&self) -> impl Iterator<Item = &Grant> {
+        self.grants.iter().filter(|g| g.approved)
+    }
+
+    /// The approved grant of `plugin` for `access`, if any.
+    pub fn grant(&self, plugin: &str, access: Access) -> Option<&Grant> {
+        self.approved()
+            .find(|g| g.plugin == plugin && g.operation == access)
+    }
+
+    /// Whether an approved grant of `plugin` names `capability`.
+    pub fn capable(&self, plugin: &str, capability: &str) -> bool {
+        self.approved()
+            .any(|g| g.plugin == plugin && g.capabilities.iter().any(|c| c == capability))
+    }
+
+    /// Worker snapshots must never advertise a saved but unapproved
+    /// connection. Providers that still read legacy workspace columns see
+    /// them only while the matching grant is approved. Removed with the
+    /// provider cutovers.
     pub(crate) fn for_channel(mut self) -> Self {
-        for provider in &self.pending_sources {
-            match provider.as_str() {
-                "sentry" => {
-                    self.org.clear();
-                    self.project.clear();
-                    self.project_id.clear();
-                    self.environment.clear();
-                }
-                "github" => self.github_owner.clear(),
-                "linear" => {
-                    self.linear_scope.clear();
-                    self.linear_writes = false;
-                    self.linear_oauth = false;
-                }
-                "datadog" => self.datadog_site.clear(),
-                _ => unreachable!("constrained source"),
-            }
+        let read = |w: &Self, plugin: &str| w.grant(plugin, Access::Read).is_some();
+        if !read(&self, "sentry") {
+            self.org.clear();
+            self.project.clear();
+            self.project_id.clear();
+            self.environment.clear();
+        }
+        if !read(&self, "github") {
+            self.github_owner.clear();
+        }
+        if !read(&self, "linear") {
+            self.linear_scope.clear();
+            self.linear_oauth = false;
+        }
+        if self.grant("linear", Access::Write).is_none() {
+            self.linear_writes = false;
+        }
+        if !read(&self, "datadog") {
+            self.datadog_site.clear();
         }
         self
     }
@@ -119,6 +179,10 @@ pub struct Job {
     pub stage: Stage,
     pub answer: Option<String>,
     pub attempts: i32,
+    /// The approved grants at admission. `None` only for a run written before
+    /// grants existed and not backfilled, which every check denies.
+    #[sqlx(default)]
+    pub grants: Option<sqlx::types::Json<Vec<Grant>>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {

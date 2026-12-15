@@ -1,12 +1,12 @@
 //! A claimed job is a snapshot, never an authorization grant. Recheck the live
 //! audience and scope at provider and delivery boundaries without holding locks.
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use std::{fmt::Write, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 use tracing::Instrument;
 
 use crate::{
-    App, Delivery, Evidence, Job, Operation, Source, Stage, Turn,
+    Access, App, Delivery, Evidence, Job, Operation, Source, Stage, Turn,
     agent::{self, Failure},
     policy,
     providers::sentry_url,
@@ -32,34 +32,12 @@ pub(crate) async fn query(
     let w = queue::live_workspace(app, job)
         .await
         .map_err(|_| Failure::Revoked)?;
-    let request = match provider {
-        "sentry" => policy::Request::job(job, Operation::SentryRead),
-        "datadog" | "linear" | "github" => {
-            let (id, op) = if provider == "github" {
-                (&w.github_owner, Operation::GithubRead)
-            } else if provider == "datadog" {
-                (&w.datadog_site, Operation::DatadogRead)
-            } else {
-                (
-                    &w.linear_scope,
-                    if action.writes() {
-                        Operation::LinearWrite
-                    } else {
-                        Operation::LinearRead
-                    },
-                )
-            };
-            policy::Request {
-                connection: provider,
-                project_id: id,
-                org: "",
-                project: "",
-                environment: "",
-                ..policy::Request::job(job, op)
-            }
-        }
-        _ => return Err(Failure::Revoked),
+    let access = if action.writes() {
+        Access::Write
+    } else {
+        Access::Read
     };
+    let request = policy::Request::plugin(job, provider, access);
     if !policy::allow(app, &w, &request, &app.db)
         .await
         .unwrap_or(false)
@@ -118,6 +96,18 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
             anyhow::bail!("access denied")
         }
     }
+    Ok(())
+}
+
+/// The fixed lookup reads through the same live grant as a plugin tool.
+async fn authorized_plugin(app: &App, job: &Job, plugin: &str) -> Result<()> {
+    policy::verify_audience(app, job).await?;
+    let live = queue::live_workspace(app, job).await?;
+    let request = policy::Request::plugin(job, plugin, Access::Read);
+    ensure!(
+        policy::allow(app, &live, &request, &app.db).await?,
+        "access denied"
+    );
     Ok(())
 }
 
@@ -218,8 +208,32 @@ fn response(
 async fn lookup(app: &App, job: &Job, minutes: u32) -> Result<Option<Evidence>> {
     ensure!((1..=60).contains(&minutes), "invalid window");
     let key = settings::run_secret(app, "sentry", job.scope_revision).await?;
-    authorized(app, job, &[Operation::SentryRead]).await?;
+    authorized_plugin(app, job, "sentry").await?;
+    // Read only the project the run's grant names. The job's own copy must agree.
     let target = source(job);
+    let pinned: Source = job
+        .grants
+        .as_ref()
+        .and_then(|g| {
+            g.iter()
+                .find(|g| g.plugin == "sentry" && g.operation == Access::Read)
+        })
+        .and_then(|g| serde_json::from_value(g.resource.clone()).ok())
+        .context("no Sentry grant")?;
+    ensure!(
+        (
+            &pinned.org,
+            &pinned.project,
+            &pinned.project_id,
+            &pinned.environment
+        ) == (
+            &target.org,
+            &target.project,
+            &target.project_id,
+            &target.environment
+        ),
+        "access denied"
+    );
     let Ok(evidence) = app.providers.issues(&key, &target, minutes).await else {
         return Ok(None);
     };
