@@ -105,6 +105,145 @@ impl Pipe {
         }
     }
 }
+/// The browser is replaceable in tests. Callers validate every result with
+/// [`png`] before keeping it, so a renderer can never supply other content.
+#[async_trait::async_trait]
+pub trait Renderer: Send + Sync {
+    async fn render(&self, html: &str) -> Result<Vec<u8>>;
+}
+
+/// Headless Chromium behind a private debugging pipe.
+pub struct Chromium;
+
+#[async_trait::async_trait]
+impl Renderer for Chromium {
+    async fn render(&self, html: &str) -> Result<Vec<u8>> {
+        render(html).await
+    }
+}
+
+pub const MAX_PNG: usize = 5_000_000;
+
+pub fn png(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() < MAX_PNG
+}
+
+/// The text a person sees in a fragment, never its markup. Headings become the
+/// title and the section list of the accessible description.
+pub struct Outline {
+    pub title: String,
+    pub alt: String,
+}
+
+fn clean(text: &str, max: usize) -> String {
+    let words: Vec<_> = text
+        .split(|c: char| c.is_whitespace() || c == '<' || c == '>' || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut out = String::new();
+    for word in words {
+        if out.chars().count() + word.chars().count() + 1 > max {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+pub fn outline(html: &str) -> Outline {
+    let mut headings: Vec<(String, String)> = Vec::new();
+    let mut body: Vec<String> = Vec::new();
+    let mut open: Vec<&str> = Vec::new();
+    for (i, part) in html.split('<').enumerate() {
+        let text = if i == 0 {
+            part
+        } else {
+            let Some((tag, rest)) = part.split_once('>') else {
+                continue;
+            };
+            if let Some(end) = tag.strip_prefix('/') {
+                if open.last() == Some(&end) {
+                    open.pop();
+                }
+            } else {
+                let name = tag.split(' ').next().unwrap_or_default();
+                if matches!(name, "h1" | "h2" | "h3") {
+                    headings.push((name.to_owned(), String::new()));
+                }
+                open.push(name);
+            }
+            rest
+        };
+        let text = clean(text, 200);
+        if text.is_empty() {
+            continue;
+        }
+        let target = if open.iter().any(|t| matches!(*t, "h1" | "h2" | "h3")) {
+            headings.last_mut().map(|(_, t)| t)
+        } else {
+            None
+        };
+        match target {
+            Some(heading) => {
+                if !heading.is_empty() {
+                    heading.push(' ');
+                }
+                heading.push_str(&text);
+            }
+            None => body.push(text),
+        }
+    }
+    headings.retain(|(_, t)| !t.is_empty());
+    let title = headings
+        .iter()
+        .find(|(l, _)| l == "h1")
+        .or(headings.first())
+        .map(|(_, t)| clean(t, 80))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "Requested visual".into());
+    let sections: Vec<_> = headings
+        .iter()
+        .filter(|(l, t)| l != "h1" && *t != title)
+        .map(|(_, t)| t.as_str())
+        .collect();
+    let alt = if sections.is_empty() {
+        format!("{title}. {}", body.join(" "))
+    } else {
+        format!(
+            "{title}. {} sections: {}.",
+            sections.len(),
+            sections.join(", ")
+        )
+    };
+    Outline {
+        alt: clean(&alt, 1000),
+        title,
+    }
+}
+
+/// True when text contains an HTML element tag. Used to keep generated markup
+/// out of Slack text, fallback text and stored history.
+pub fn has_markup(text: &str) -> bool {
+    const TAGS: [&str; 30] = [
+        "div", "span", "p", "section", "main", "h1", "h2", "h3", "h4", "button", "strong", "ul",
+        "ol", "li", "html", "body", "head", "style", "script", "svg", "img", "a", "table", "tr",
+        "td", "br", "header", "footer", "nav", "iframe",
+    ];
+    let lower = text.to_ascii_lowercase();
+    lower.split('<').skip(1).any(|part| {
+        let part = part.strip_prefix('/').unwrap_or(part);
+        let name: String = part
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let after = part[name.len()..].chars().next();
+        TAGS.contains(&name.as_str()) && matches!(after, None | Some(' ' | '>' | '/' | '\n' | '\t'))
+    })
+}
+
 pub async fn render(html: &str) -> Result<Vec<u8>> {
     let doc = document(html)?;
     tokio::time::timeout(Duration::from_secs(15), capture(doc)).await?
@@ -145,14 +284,11 @@ async fn capture(doc: String) -> Result<Vec<u8>> {
         json!({"frameId":frame["frameTree"]["frame"]["id"],"html":doc}),
     )
     .await?;
-    let png = pipe
+    let shot = pipe
         .send("Page.captureScreenshot", json!({"format":"png"}))
         .await?;
-    let bytes = STANDARD.decode(png["data"].as_str().context("screenshot")?)?;
-    ensure!(
-        bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() < 5_000_000,
-        "invalid screenshot"
-    );
+    let bytes = STANDARD.decode(shot["data"].as_str().context("screenshot")?)?;
+    ensure!(png(&bytes), "invalid screenshot");
     pipe.session = None;
     let _ = pipe.send("Browser.close", json!({})).await;
     child.wait().await?;

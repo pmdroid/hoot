@@ -8,6 +8,39 @@ export interface Invocation {
   operation: string;
   args: Record<string, any>;
   results: any[];
+  /**
+   * Set by the generic tool dispatcher only. `read` answers a read tool,
+   * `preview` drafts a write for confirmation and `commit` applies the
+   * confirmed draft passed as `target`. Provider hosts omit it.
+   */
+  phase?: Phase;
+  target?: Record<string, unknown>;
+}
+
+export type Phase = "read" | "preview" | "commit";
+
+/** Version of {@link HostInvocation}. Stored proposals carry it. */
+export const INVOCATION_VERSION = 1;
+
+/**
+ * What the host records for one manifest tool call, in Rust
+ * `crate::tools::Invocation`. Rig calls, stored proposals and confirmations
+ * all carry it, so a replay is checked against the same build revision,
+ * declared operation, capabilities and validated arguments.
+ */
+export interface HostInvocation {
+  version: typeof INVOCATION_VERSION;
+  plugin: string;
+  /** Digest of the reviewed tool manifest compiled into the binary. */
+  revision: string;
+  /** Advertised tool name, or an approved legacy alias of it. */
+  tool: string;
+  operation: string;
+  /** Connection of the approved channel grant the call runs through. The host sets it from the live grant and checks it again on replay and confirmation. */
+  connection: string | null;
+  args: Record<string, unknown>;
+  /** Host capability references, sorted. */
+  capabilities: string[];
 }
 
 /** Scalar values a REST plan may pass to the host. */
@@ -17,7 +50,8 @@ export type Step =
   | { request: { operation: string; query: string; variables?: Record<string, unknown> } }
   | { read: { operation: string; options: Record<string, ReadOption> } }
   | { call: Call }
-  | { done: { data: unknown; link: string } };
+  | { done: { data: unknown; link: string } }
+  | { propose: { summary: string; data: Record<string, unknown> } };
 
 export interface Plugin<Operation extends string = string> {
   id: string;
@@ -198,4 +232,71 @@ export function defineHttpPlugin<Handlers extends Record<string, HttpHandler>>(
       return { done: { data, link: "" } };
     },
   });
+}
+
+/** One operation run by the generic tool dispatcher. No network access yet. */
+export type ToolHandler =
+  | {
+      /** Answer a read tool. The host checks the result against its output schema. */
+      read: (args: Invocation["args"]) => Record<string, unknown>;
+    }
+  | {
+      /**
+       * Draft a change. `summary` is the exact text the requester confirms.
+       * The host repeats this step on confirmation and refuses if it changed.
+       */
+      preview: (args: Invocation["args"]) => { summary: string; data: Record<string, unknown> };
+      /** Apply the confirmed draft. Runs only after the requester confirms. */
+      commit: (
+        args: Invocation["args"],
+        target: Record<string, unknown>,
+      ) => Record<string, unknown>;
+    };
+
+/**
+ * A plugin whose tools need no provider-specific Rust. Hoot validates the
+ * arguments and the result, enforces read and write access from the manifest
+ * and stages every write as a proposal that only the requester can confirm.
+ */
+export function defineToolPlugin<Handlers extends Record<string, ToolHandler>>(
+  id: string,
+  handlers: Handlers,
+): Plugin<Extract<keyof Handlers, string>> {
+  if (!plain(handlers)) throw new Error("Invalid plugin registration");
+  for (const [operation, handler] of Object.entries(handlers)) {
+    const read = plain(handler) && typeof (handler as any).read === "function";
+    const write =
+      plain(handler) &&
+      typeof (handler as any).preview === "function" &&
+      typeof (handler as any).commit === "function";
+    if (!OPERATION.test(operation) || read === write)
+      throw new Error("Invalid plugin registration");
+  }
+  return definePlugin({
+    id,
+    operations: Object.keys(handlers) as Extract<keyof Handlers, string>[],
+    run({ operation, args, results, phase, target }) {
+      if (typeof operation !== "string" || !has(handlers, operation))
+        throw new Error("Unknown operation");
+      if (!plain(args) || !Array.isArray(results) || results.length)
+        throw new Error("Invalid tool step");
+      const handler = handlers[operation] as any;
+      if (phase === "read" && handler.read)
+        return { done: { data: result(handler.read(args)), link: "" } };
+      if (phase === "preview" && handler.preview) {
+        const draft = handler.preview(args);
+        if (!plain(draft) || typeof draft.summary !== "string")
+          throw new Error("Invalid tool draft");
+        return { propose: { summary: draft.summary, data: result(draft.data) } };
+      }
+      if (phase === "commit" && handler.commit && plain(target))
+        return { done: { data: result(handler.commit(args, target)), link: "" } };
+      throw new Error("Invalid tool phase");
+    },
+  });
+}
+
+function result(value: unknown): Record<string, unknown> {
+  if (!plain(value)) throw new Error("Invalid tool result");
+  return value;
 }

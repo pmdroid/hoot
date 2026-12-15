@@ -1,5 +1,5 @@
 {
-  "comment": "Arguments checked by both the generated Zod schemas (tools.test.ts) and the Rust host. host is either the provider/operation binding that validates a migrated tool (src/agent/datadog.rs, src/tools.rs) or the built-in host tool for the same operation.",
+  "comment": "Arguments checked by both the generated Zod schemas (tools.test.ts) and the Rust host. host is \"manifest\" for a generic tool that the host validates from its manifest schema alone, the provider/operation binding that validates a migrated tool (src/agent/datadog.rs, src/tools.rs), or the built-in host tool for the same operation.",
   "cases": [
     { "tool": "datadog_monitors", "host": "datadog/alerts", "args": {}, "valid": true },
     { "tool": "datadog_monitors", "host": "datadog/alerts", "args": { "monitor_id": 101 }, "valid": false },
@@ -24,6 +24,11 @@
     { "tool": "graphql_fixture_comment", "host": "linear_comment", "args": { "identifier": "ENG-1", "body": "line one\nline two" }, "valid": true },
     { "tool": "graphql_fixture_comment", "host": "linear_comment", "args": { "identifier": "eng-1", "body": "x" }, "valid": false },
     { "tool": "graphql_fixture_comment", "host": "linear_comment", "args": { "identifier": "ENG-01", "body": "x" }, "valid": false },
-    { "tool": "graphql_fixture_comment", "host": "linear_comment", "args": { "identifier": "ENG-1" }, "valid": false }
+    { "tool": "graphql_fixture_comment", "host": "linear_comment", "args": { "identifier": "ENG-1" }, "valid": false },
+    { "tool": "memo_fixture_count_words", "host": "manifest", "args": { "text": "a b" }, "valid": true },
+    { "tool": "memo_fixture_count_words", "host": "manifest", "args": { "text": "" }, "valid": false },
+    { "tool": "memo_fixture_count_words", "host": "manifest", "args": { "text": "a", "extra": 1 }, "valid": false },
+    { "tool": "memo_fixture_save", "host": "manifest", "args": { "title": "Deploy", "body": "x" }, "valid": true },
+    { "tool": "memo_fixture_save", "host": "manifest", "args": { "title": "Deploy" }, "valid": false }
   ]
 }

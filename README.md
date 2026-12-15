@@ -27,7 +27,7 @@ cargo build --release --locked
 ./target/release/hoot --help
 ```
 
-`make bootstrap` installs locked dependencies with `npm ci` in the repository root, `ui/` and `packages/sdk/`, then runs Cargo. The root install provides the pinned Oxfmt and Oxlint, so no global tools are needed. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Bun bundles each plugin listed in `PLUGINS` in [build.rs](build.rs), currently the [Linear](plugins/linear/index.ts), [Datadog](plugins/datadog/index.ts), [Sentry](plugins/sentry/index.ts) and [GitHub](plugins/github/index.ts) plugins, into the executable during the Cargo build. Bun and Node.js are needed only for builds and tests. See the [plugin SDK](packages/sdk/README.md) for the host contract.
+`make bootstrap` installs locked dependencies with `npm ci` in the repository root, `ui/` and `packages/sdk/`, then runs Cargo. The root install provides the pinned Oxfmt and Oxlint, so no global tools are needed. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Bun bundles every `plugins/<id>/index.ts` found by [build.rs](build.rs), currently the [Linear](plugins/linear/index.ts), [Datadog](plugins/datadog/index.ts), [Sentry](plugins/sentry/index.ts) and [GitHub](plugins/github/index.ts) plugins, into the executable during the Cargo build. Bun and Node.js are needed only for builds and tests. See the [plugin SDK](packages/sdk/README.md) for the host contract.
 
 `make check` runs Oxfmt, Oxlint, the UI type check, rustfmt, Clippy with warnings denied, the Bun tests and the offline Rust test suite. Oxfmt and Oxlint cover TypeScript and JavaScript in `ui/`, `packages/sdk/` and `plugins/`, including tests, configuration, build scripts and new plugins. They use the shared [.oxfmtrc.json](.oxfmtrc.json) and [.oxlintrc.json](.oxlintrc.json). Dependencies, build output, test reports and ignored files are skipped.
 
@@ -93,10 +93,10 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentr
 | Datadog | `datadog_monitors`, `datadog_list_monitors`, `datadog_search_logs`, `datadog_query_metrics`, `datadog_traces` |
 | Sentry | `sentry_issues`, `sentry_issue_details`, `sentry_search_events`, `sentry_stack_trace`, `sentry_releases` |
 | Slack | `slack_read_channel`, `slack_search_messages`, `response_behavior` |
-| Artifacts | `artifact_html`, `artifact_render`, `artifact_upload` |
+| Visuals | `artifact_html`, `artifact_render` |
 | Configuration | `config_connections`, `manage_connection` |
 
-Hoot previews one action per investigation. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management and file uploads.
+Requested mockups and diagrams are posted as images in the thread without a preview, with **Download HTML** and **Regenerate** buttons for the requester. Hoot previews one action per investigation. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management, mockups and diagrams.
 
 Hoot owns permissions, sessions and delivery. The worker loads confirmed turns from PostgreSQL for the current Slack thread and rechecks the caller, audience and job scope before each model request, provider read and Slack reply. Hoot supplies the approved project, environment and service credentials. Revoking access stops the run and suppresses delivery. Rig's temporary messages and tool results are discarded when the question ends.
 

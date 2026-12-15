@@ -7,7 +7,10 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{Channel, Config, Delivery, Job, Member, Slack, Source, providers::sentry_url};
+use crate::{
+    Channel, Config, Delivery, FileError, Job, Member, Slack, Source, VisualPost,
+    providers::sentry_url,
+};
 
 mod markdown;
 mod socket;
@@ -40,7 +43,7 @@ pub fn new(http: reqwest::Client, config: Arc<Config>) -> Client {
     }
 }
 
-fn valid_id(id: &str, prefixes: &str) -> bool {
+pub(crate) fn valid_id(id: &str, prefixes: &str) -> bool {
     (2..=32).contains(&id.len())
         && id.starts_with(|c| prefixes.contains(c))
         && id
@@ -48,7 +51,7 @@ fn valid_id(id: &str, prefixes: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
-fn timestamp(ts: &str) -> bool {
+pub(crate) fn timestamp(ts: &str) -> bool {
     ts.split_once('.').is_some_and(|(seconds, micros)| {
         (1..=12).contains(&seconds.len())
             && micros.len() == 6
@@ -277,7 +280,6 @@ fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
         a if a.get("Comment").is_some() => "Post comment",
         a if a.get("Status").is_some() => "Update status",
         a if a.get("Follow").is_some() => "Follow issue",
-        a if a.get("Upload").is_some() => "Upload file",
         a if a.get("Manage").is_some() => "Disconnect",
         _ => "Approve",
     };
@@ -288,6 +290,77 @@ fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
             {"type":"button","action_id":"hoot_cancel","value":id,"text":{"type":"plain_text","text":"Cancel"}}
         ]
     }));
+}
+
+/// One threaded message: requester mention and caption, the private PNG as an
+/// image block with alt text, the version and two buttons that carry only the
+/// opaque handle. No field can hold markup or a URL.
+pub(crate) fn visual_message(
+    id: Uuid,
+    actor: &str,
+    channel: &str,
+    root: &str,
+    v: &VisualPost,
+) -> Option<Value> {
+    let plain = |text: &str, max: usize| {
+        !text.trim().is_empty()
+            && text.chars().count() <= max
+            && !text.contains(['<', '>'])
+            && !text.contains("://")
+            && !text.chars().any(char::is_control)
+    };
+    if !valid_id(actor, "UW")
+        || !valid_id(channel, "C")
+        || !timestamp(root)
+        || !valid_id(&v.file_id, "F")
+        || !crate::visuals::valid_handle(&v.handle)
+        || !(1..=crate::visuals::MAX_VERSIONS).contains(&v.version)
+        || !plain(&v.title, 80)
+        || !plain(&v.caption, 200)
+        || !plain(&v.alt_text, 1000)
+    {
+        return None;
+    }
+    let caption = markdown::sections(&v.caption).join(" ");
+    Some(json!({
+        "channel": channel, "thread_ts": root,
+        "text": format!("{} (version {})", v.title, v.version),
+        "blocks": [
+            {"type":"section","block_id":format!("hoot:{id}"),
+             "text":{"type":"mrkdwn","verbatim":true,"text":format!("<@{actor}> {caption}")}},
+            {"type":"image","slack_file":{"id":v.file_id},"alt_text":v.alt_text,
+             "title":{"type":"plain_text","text":v.title}},
+            {"type":"context","elements":[{"type":"plain_text",
+             "text":format!("Version {} · PNG rendered from static HTML", v.version)}]},
+            {"type":"actions","block_id":crate::visuals::BLOCK,"elements":[
+                {"type":"button","action_id":crate::visuals::DOWNLOAD,"value":v.handle,
+                 "text":{"type":"plain_text","text":"Download HTML"}},
+                {"type":"button","action_id":crate::visuals::REGENERATE,"value":v.handle,
+                 "text":{"type":"plain_text","text":"Regenerate"}}
+            ]}
+        ],
+        "unfurl_links":false, "unfurl_media":false, "reply_broadcast":false
+    }))
+}
+
+/// Map a Slack files.* or conversations.open response without its body.
+fn file_result(status: StatusCode, data: Value) -> Result<Value, FileError> {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(FileError::Retry);
+    }
+    if !status.is_success() {
+        return Err(FileError::Failed);
+    }
+    if data["ok"] == true {
+        return Ok(data);
+    }
+    Err(match data["error"].as_str() {
+        Some(
+            "missing_scope" | "not_allowed_token_type" | "no_permission" | "restricted_action",
+        ) => FileError::MissingScope,
+        Some("ratelimited" | "rate_limited") => FileError::Retry,
+        _ => FileError::Failed,
+    })
 }
 
 fn delivery(status: StatusCode, data: &Value, channel: &str) -> Delivery {
@@ -323,6 +396,76 @@ impl Client {
             return api;
         }
         API
+    }
+
+    fn api_post(&self, method: &str) -> RequestBuilder {
+        self.http
+            .post(format!("{}/{method}", self.api()))
+            .bearer_auth(&self.config.bot_token)
+    }
+
+    async fn files_call(&self, builder: RequestBuilder) -> Result<Value, FileError> {
+        let (status, data) = request(builder).await.map_err(|_| FileError::Retry)?;
+        file_result(status, data)
+    }
+
+    fn upload_host(&self, url: &url::Url) -> bool {
+        #[cfg(test)]
+        if let Some(api) = &self.test_api {
+            return url.as_str().starts_with(&format!("{api}/upload/"));
+        }
+        url.origin().ascii_serialization() == "https://files.slack.com"
+            && url.path().starts_with("/upload/")
+    }
+
+    /// Slack's external upload: ticket, bytes, then completion. Without a
+    /// channel the file stays private to the bot until a post references it.
+    async fn put_file(
+        &self,
+        name: &str,
+        title: &str,
+        data: Vec<u8>,
+        channel: Option<&str>,
+    ) -> Result<String, FileError> {
+        let ticket = self
+            .files_call(
+                self.api_post("files.getUploadURLExternal")
+                    .form(&[("filename", name), ("length", &data.len().to_string())]),
+            )
+            .await?;
+        let url = ticket["upload_url"]
+            .as_str()
+            .and_then(|u| url::Url::parse(u).ok())
+            .filter(|u| self.upload_host(u))
+            .ok_or(FileError::Failed)?;
+        let id = ticket["file_id"]
+            .as_str()
+            .filter(|id| valid_id(id, "F"))
+            .ok_or(FileError::Failed)?
+            .to_owned();
+        let sent = self
+            .http
+            .post(url)
+            .header("Content-Type", "application/octet-stream")
+            .timeout(Duration::from_secs(20))
+            .body(data)
+            .send()
+            .await
+            .map_err(|_| FileError::Retry)?;
+        if !sent.status().is_success() {
+            return Err(FileError::Failed);
+        }
+        let mut body = json!({"files":[{"id":id,"title":title}]});
+        if let Some(channel) = channel {
+            body["channel_id"] = json!(channel);
+        }
+        let done = self
+            .files_call(self.api_post("files.completeUploadExternal").json(&body))
+            .await?;
+        if done["files"][0]["id"] != id.as_str() {
+            return Err(FileError::Failed);
+        }
+        Ok(id)
     }
 
     fn get(&self, method: &str) -> RequestBuilder {
@@ -430,35 +573,63 @@ impl Slack for Client {
         }
         Ok(json!(messages))
     }
-    async fn upload(&self, j: &Job, name: &str, data: Vec<u8>) -> Result<()> {
-        let post = |method: &str| {
-            self.http
-                .post(format!("{}/{method}", self.api()))
-                .bearer_auth(&self.config.bot_token)
+    async fn upload_private(
+        &self,
+        name: &str,
+        title: &str,
+        data: Vec<u8>,
+    ) -> Result<String, FileError> {
+        self.put_file(name, title, data, None).await
+    }
+    async fn send_private(&self, user: &str, name: &str, data: Vec<u8>) -> Result<(), FileError> {
+        if !valid_id(user, "UW") {
+            return Err(FileError::Failed);
+        }
+        let opened = self
+            .files_call(
+                self.api_post("conversations.open")
+                    .json(&json!({"users":user})),
+            )
+            .await?;
+        let channel = opened["channel"]["id"].as_str().unwrap_or_default();
+        if !valid_id(channel, "D") {
+            return Err(FileError::Failed);
+        }
+        self.put_file(name, name, data, Some(channel)).await?;
+        Ok(())
+    }
+    async fn post_visual(&self, job: &Job, visual: &VisualPost) -> Delivery {
+        if job.team_id != self.config.team_id || job.generation != self.config.generation {
+            return Delivery::Rejected;
+        }
+        let Some(body) = visual_message(job.id, &job.actor, &job.channel, &job.root, visual) else {
+            return Delivery::Rejected;
         };
-        let ticket = read(
-            post("files.getUploadURLExternal")
-                .form(&[("filename", name), ("length", &data.len().to_string())]),
-        )
-        .await?;
-        let url = url::Url::parse(ticket["upload_url"].as_str().context("upload URL")?)?;
+        match request(self.api_post("chat.postMessage").json(&body)).await {
+            // Slack may still be processing a fresh upload. Retry later.
+            Ok((status, data)) if data["error"] == "invalid_blocks" && status.is_success() => {
+                Delivery::Retry
+            }
+            Ok((status, data)) => delivery(status, &data, &job.channel),
+            Err(_) => Delivery::Uncertain,
+        }
+    }
+    async fn ephemeral(
+        &self,
+        channel: &str,
+        user: &str,
+        thread: Option<&str>,
+        text: &str,
+    ) -> Result<()> {
         ensure!(
-            url.origin().ascii_serialization() == "https://files.slack.com"
-                && url.path().starts_with("/upload/"),
-            "unexpected file host"
+            valid_id(channel, "C") && valid_id(user, "UW") && thread.is_none_or(timestamp),
+            "invalid ephemeral target"
         );
-        let id = ticket["file_id"].as_str().context("upload ID")?;
-        self.http
-            .post(url)
-            .header("Content-Type", "application/octet-stream")
-            .body(data)
-            .send()
-            .await?
-            .error_for_status()?;
-        read(post("files.completeUploadExternal").json(
-            &json!({"files":[{"id":id,"title":name}],"channel_id":j.channel,"thread_ts":j.root}),
-        ))
-        .await?;
+        let mut body = json!({"channel":channel,"user":user,"text":text});
+        if let Some(thread) = thread {
+            body["thread_ts"] = json!(thread);
+        }
+        read(self.api_post("chat.postEphemeral").json(&body)).await?;
         Ok(())
     }
     async fn verify(&self) -> Result<()> {

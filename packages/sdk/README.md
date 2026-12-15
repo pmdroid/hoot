@@ -41,14 +41,9 @@ The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/provide
 
 ## Adding a bundled plugin
 
-`build.rs` bundles only the ids listed in `PLUGINS`. In the same pull request that adds `plugins/<id>/index.ts`:
+`build.rs` bundles every directory with a `plugins/<id>/index.ts` as `$OUT_DIR/<id>.js` and registers it in the generated `$OUT_DIR/bundles.rs`. The directory name is the plugin id. No list in Rust needs editing. Test-only bundles are discovered the same way from `packages/sdk/fixtures/<dir>/index.ts`, registered as `<dir>_fixture` in test builds only.
 
-1. Append `"<id>"` to `PLUGINS` in `build.rs`.
-2. Load the bundle in the provider's Rust module with `include_str!(concat!(env!("OUT_DIR"), "/<id>.js"))`.
-3. Declare the provider's `rest::Spec` list and call `rest::Read::plan`, `rest::fetch` and `Read::finish`. [Sentry](https://github.com/pmdroid/hoot/blob/main/src/providers/sentry.rs) is the reference REST provider.
-4. Add Bun tests beside the plugin and Rust tests that run the built bundle.
-
-Each pull request then builds without waiting for other providers. Test-only bundles go in `FIXTURES` with an explicit entry path.
+A plugin whose tools use `defineToolPlugin` (see [Tools without provider Rust](#tools-without-provider-rust)) needs nothing else. Providers that predate the generic path still load their bundle in their Rust module and declare a `rest::Spec` list until their migrations remove it. [Sentry](https://github.com/pmdroid/hoot/blob/main/src/providers/sentry.rs) is the reference REST provider. Add Bun tests beside the plugin and Rust tests that run the built bundle.
 
 ## Declaring tools and provider instructions
 
@@ -92,15 +87,46 @@ export default defineTools({
 - `writeInstructions` are optional guidance about write tools. Hoot adds them only when a write tool is enabled, so connections without any write tool never see them. A confirmed proposal such as Linear's follow counts as a write, so phrase the guidance to stay true when only some write tools are offered.
 - A standalone lookup name such as `linear_issue` belongs to its host lookup. A provider may declare it only bound to that lookup (`linear/issue`), so the name never changes meaning.
 
-Hoot checks each declaration when it loads the manifest and refuses to start if any check fails: the provider and `<provider>/<operation>` binding must be approved, names must be unique and not host-owned, capabilities must be host gates, `access` must match whether the bound operation needs confirmation, the example must pass both the schema and the host's own validation, and schemas may use only `type`, `description`, `properties`, `required`, `additionalProperties: false`, string `minLength`, `maxLength`, `pattern` and `enum`, and numeric `minimum` and `maximum`. At each call the host checks the arguments against the schema and its own rules, then checks the channel's current connections and policy.
+Hoot checks each declaration when it loads the manifest and refuses to start if any check fails: each tool's operation must be listed by its planner and either have a reviewed `<provider>/<operation>` host binding or run generically from the plugin's bundle with an `output` schema, names must be unique and not host-owned, capabilities must be well-formed names other than `always`, `access` must match whether a bound operation needs confirmation, the example must pass both the schema and the host's own validation, and schemas may use only `type`, `description`, `properties`, `required`, `additionalProperties: false`, string `minLength`, `maxLength`, `pattern` and `enum`, and numeric `minimum` and `maximum`. At each call the host checks the arguments against the schema and its own rules, then checks the channel's current connections and policy.
 
 `defineTools` throws on duplicate or reserved names, host-owned provider ids such as `slack`, unknown operations, invalid schemas, unsupported access modes, missing descriptions, mismatched examples and oversized text. A plugin without `tools.ts` keeps building unchanged.
 
-`build.rs` runs [tools-build.ts](https://github.com/pmdroid/hoot/blob/main/packages/sdk/tools-build.ts), which loads every `plugins/<id>/tools.ts` and writes `$OUT_DIR/tools.json`. Adding or changing a tool does not require editing a list in Rust. The provider id must match the directory. The manifest is versioned and deterministic. It contains ids, prose, JSON Schemas, examples, bindings and legacy names. It never contains credentials, runtime data or code. Inspect it with `bun packages/sdk/tools-build.ts /tmp/hoot-tools.json`.
+`build.rs` runs [tools-build.ts](https://github.com/pmdroid/hoot/blob/main/packages/sdk/tools-build.ts), which loads every `plugins/<id>/tools.ts` and writes `$OUT_DIR/tools.json`. Adding or changing a tool does not require editing a list in Rust. The provider id must match the directory. The manifest is versioned and deterministic. It contains ids, prose, planner operations, JSON Schemas for inputs and outputs, examples, bindings and legacy names. It never contains credentials, runtime data or code. Inspect it with `bun packages/sdk/tools-build.ts /tmp/hoot-tools.json`.
 
 The bundled [Linear](https://github.com/pmdroid/hoot/blob/main/plugins/linear/tools.ts) declarations have their own [tool-cases.json](https://github.com/pmdroid/hoot/blob/main/plugins/linear/tool-cases.json) is checked the same way, and the Rust tests in `src/agent/plugin/tests/linear.rs` compare the bundled tools and guidance with what Rig sends to the model.
 
 The bundled [Datadog](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/tools.ts) REST declarations and the [GraphQL](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/graphql/tools.ts) fixture show complete declarations. [tool-cases.json](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/tool-cases.json) lists arguments that the Bun tests check against the generated schemas and the Rust tests check against host validation. Add cases there when you change a constraint.
+
+## Tools without provider Rust
+
+A plugin can run its tools with no provider-specific Rust at all. Write the planner with `defineToolPlugin` and give every tool an `output` schema:
+
+```ts
+// plugins/sample/index.ts
+import { defineToolPlugin } from "@pmdroid/hoot";
+
+export default defineToolPlugin("sample", {
+  count: { read: (args) => ({ words: args.text.split(/\s+/).length }) },
+  save: {
+    preview: (args) => ({ summary: `Save “${args.title}”`, data: { title: args.title } }),
+    commit: (_args, target) => ({ saved: true, title: target.title }),
+  },
+});
+
+// plugins/sample/tools.ts, in the tool() options
+output: z.strictObject({ words: z.number().int().min(0) }),
+```
+
+The host dispatches these tools through one path:
+
+1. It validates the arguments against the input schema and records a versioned `HostInvocation`: plugin, manifest revision, tool, operation, the grant's connection, validated arguments, sorted capability references and the declared access.
+2. It checks the channel's live policy. A generic tool runs only through an approved grant of its own plugin: the read grant for a `read` tool and the write grant for a `write` tool. That grant's connection is recorded in the invocation, and every declared capability must be named by an approved grant of the same plugin. Capabilities can only narrow access.
+3. A `read` tool runs `read`. The host accepts only `{done: {data, link: ""}}` and refuses data that does not match `output`.
+4. A `write` tool runs `preview` and stages `{summary, data}` as a proposal. The requester sees `summary` and is the only person who can confirm it. On confirmation the host checks the stored invocation again against the current manifest revision, live grant connection, capabilities and arguments, runs `preview` again and refuses if the result changed, then runs `commit` once with the confirmed `data`. A plugin cannot finish a write without confirmation, and a read cannot draft one.
+
+Output schemas use strict objects, arrays with `maxItems`, strings, integers, numbers, booleans and nullable values. Legacy names keep working for stored proposals. A proposal made under another manifest revision is refused.
+
+Generic tools cannot reach the network yet: `read` and `request` steps fail closed and links are empty. This transport boundary is deliberate: plugin HTTP, credentials and verified links come from the [PAS-3896](https://linear.app/kyku/issue/PAS-3896) broker, and [PAS-3956](https://linear.app/kyku/issue/PAS-3956) connects this dispatcher to it end to end. The [memo fixture](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/memo/tools.ts) is the reference.
 
 ## Declaring app authentication
 

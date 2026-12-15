@@ -15,8 +15,11 @@ pub(crate) struct Notes {
     pub draft: Option<(crate::tools::Action, Value)>,
     pub unavailable: Vec<&'static str>,
     pub evidence: Vec<Evidence>,
+    /// The model's latest fragment, before rendering.
     pub html: Option<String>,
-    pub rendered: bool,
+    /// The one rendered version this run posts.
+    pub visual: Option<crate::visuals::Visual>,
+    pub render_failed: bool,
 }
 type Shared = Arc<Mutex<Notes>>;
 pub const MAX_CALLS: usize = 6;
@@ -236,18 +239,22 @@ mod tool_manifest {
     const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/tools.json"));
     const CASES: &str = include_str!("../packages/sdk/fixtures/tool-cases.json");
 
-    /// What validates the same operation as a fixture tool on the host: a
-    /// `provider/operation` binding for migrated tools, else a built-in tool.
+    /// What validates the same operation as a fixture tool on the host: the
+    /// manifest alone for generic tools, a `provider/operation` binding for
+    /// migrated tools, else a built-in tool.
     fn host(name: &str, operation: &str) -> String {
         match name {
             "graphql_fixture_search_issues" => "linear_search_issues".into(),
             "graphql_fixture_comment" => "linear_comment".into(),
+            _ if name.starts_with("memo_fixture_") => "manifest".into(),
             _ => format!("{}/{operation}", name.split('_').next().unwrap()),
         }
     }
 
-    fn accepts(host: &str, raw: &str) -> bool {
-        if host.contains('/') {
+    fn accepts(host: &str, name: &str, raw: &str) -> bool {
+        if host == "manifest" {
+            super::plugin::tests::generic::accepts(name, raw)
+        } else if host.contains('/') {
             host_accepts(host, raw)
         } else {
             valid_arguments(host, raw)
@@ -268,7 +275,7 @@ mod tool_manifest {
     fn manifests_are_versioned() {
         for text in [FIXTURES, MANIFEST] {
             let manifest: Value = serde_json::from_str(text).unwrap();
-            assert_eq!(manifest["version"], 1);
+            assert_eq!(manifest["version"], 2);
             assert!(manifest["providers"].is_array());
         }
     }
@@ -276,20 +283,20 @@ mod tool_manifest {
     #[test]
     fn every_example_passes_host_validation() {
         let mut checked = 0;
-        for (text, expected) in [(FIXTURES, 7), (MANIFEST, 24)] {
+        for (text, expected) in [(FIXTURES, 10), (MANIFEST, 24)] {
             let tools = tools(text);
             for tool in &tools {
                 let name = tool["name"].as_str().unwrap();
                 let host = host(name, tool["operation"].as_str().unwrap());
                 let example = tool["example"].to_string();
-                assert!(accepts(&host, &example), "{name} {example}");
+                assert!(accepts(&host, name, &example), "{name} {example}");
                 let description = tool["description"].as_str().unwrap();
                 assert!(description.ends_with(&format!(" Example arguments: {example}")));
             }
             assert_eq!(tools.len(), expected);
             checked += tools.len();
         }
-        assert_eq!(checked, 31);
+        assert_eq!(checked, 34);
     }
 
     #[test]
@@ -302,7 +309,7 @@ mod tool_manifest {
             let host = host(name, tool["operation"].as_str().unwrap());
             assert_eq!(case["host"].as_str().unwrap(), host);
             assert_eq!(
-                accepts(&host, &args),
+                accepts(&host, name, &args),
                 case["valid"].as_bool().unwrap(),
                 "{name} {args}"
             );

@@ -1,7 +1,7 @@
 //! Run the actual dashboard router, storage, policy and worker with synthetic
 //! identities, Slack deliveries, Sentry issues and model responses.
 use super::*;
-use crate::fixtures::{FakeProviders, FakeSlack};
+use crate::fixtures::{FakeProviders, FakeRenderer, FakeSlack};
 use crate::policy::{Decision, Request as AccessRequest};
 use axum::{
     body::{Body, to_bytes},
@@ -15,6 +15,7 @@ struct Pilot {
     app: App,
     slack: Arc<FakeSlack>,
     providers: Arc<FakeProviders>,
+    renderer: Arc<FakeRenderer>,
     headers: HeaderMap,
 }
 impl Pilot {
@@ -31,8 +32,10 @@ impl Pilot {
         let mut app = fixtures::app(pool).await;
         let slack = Arc::new(FakeSlack::default());
         let providers = Arc::new(FakeProviders::default());
+        let renderer = Arc::new(FakeRenderer::default());
         app.slack = slack.clone();
         app.providers = providers.clone();
+        app.renderer = renderer.clone();
         let (cookie, csrf) = auth::fixture_session(&app, "U1").await?;
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, cookie.parse()?);
@@ -42,6 +45,7 @@ impl Pilot {
             app,
             slack,
             providers,
+            renderer,
             headers,
         };
         assert!(!workspace(&pilot.app).await?.active);
@@ -880,7 +884,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
             .count(),
         5
     );
-    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 30);
+    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 29);
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
     let calls = p.providers.calls.lock().unwrap();
     assert_eq!(
@@ -965,7 +969,7 @@ async fn watch_suppresses_unchanged_and_stops_on_completion(db: PgPool) -> Resul
 }
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn admin_response_mode_and_confirmed_generated_file(db: PgPool) -> Result<()> {
+async fn admin_response_mode_requires_confirmation(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     let mode = batch(&[("response_behavior", json!({"mode":"all"}))]);
     p.providers.choices.lock().unwrap().extend([
@@ -977,10 +981,6 @@ async fn admin_response_mode_and_confirmed_generated_file(db: PgPool) -> Result<
         smart_reply("Quiet"),
         batch(&[("response_behavior", json!({"mode":"resume"}))]),
         smart_reply("Resume"),
-        batch(&[
-            ("artifact_html", json!({"html":"<h1>Preview</h1>"})),
-            ("artifact_upload", json!({"format":"html"})),
-        ]),
     ]);
     let denied = p.ask(1, "U2", "Answer all").await?;
     p.ask(2, "U2", &format!("confirm {denied}")).await?;
@@ -994,22 +994,6 @@ async fn admin_response_mode_and_confirmed_generated_file(db: PgPool) -> Result<
         assert!(queue::claim(&p.app).await?.is_none())
     }
     p.ask(7, "U2", "resume").await?;
-    let mut root = question(8, "U2", "Send HTML");
-    root.root = root.ts.clone();
-    assert!(queue::admit(&p.app, &root).await?);
-    p.step(Stage::Read).await?;
-    p.step(Stage::Send).await?;
-    assert!(p.slack.uploads.lock().unwrap().is_empty());
-    let id = p.slack.sent.lock().unwrap().last().unwrap().0;
-    let mut approve = question(9, "U2", &format!("confirm {id}"));
-    approve.root = root.root.clone();
-    assert!(queue::admit(&p.app, &approve).await?);
-    p.step(Stage::Read).await?;
-    p.step(Stage::Send).await?;
-    let files = p.slack.uploads.lock().unwrap();
-    assert_eq!(files[0].0, root.root);
-    assert_eq!(files[0].1, "mockup.html");
-    assert!(std::str::from_utf8(&files[0].2)?.contains("default-src 'none'"));
     Ok(())
 }
 
@@ -1944,3 +1928,5 @@ async fn journal_traces_success_denial_retry_and_silence_without_content(db: PgP
 }
 
 mod grants;
+
+mod visuals;

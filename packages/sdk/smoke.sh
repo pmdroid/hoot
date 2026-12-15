@@ -11,7 +11,7 @@ npm install --ignore-scripts --no-audit --no-fund "$sdk/pmdroid-hoot-$version.tg
 cat > consumer.ts <<'TS'
 import { definePlugin, defineRestPlugin } from "@pmdroid/hoot";
 import { auth } from "@pmdroid/hoot/auth";
-import { defineTools, tool, toolManifest, z } from "@pmdroid/hoot/tools";
+import { MANIFEST_VERSION, defineTools, tool, toolManifest, z } from "@pmdroid/hoot/tools";
 import { accessManifest, credential, defineAccess, http } from "@pmdroid/hoot/access";
 import { defineSetup, field, section, source } from "@pmdroid/hoot/setup";
 
@@ -42,7 +42,7 @@ const tools = defineTools({
   ],
 });
 const manifest = JSON.parse(toolManifest([tools]));
-if (manifest.version !== 1 || manifest.providers[0].tools[0].name !== "sample_rest_list_items")
+if (manifest.version !== MANIFEST_VERSION || MANIFEST_VERSION !== 2 || manifest.providers[0].tools[0].name !== "sample_rest_list_items")
   throw Error("SDK smoke test failed");
 if (plugin.id !== "sample" || form.id !== "github_app") throw Error("SDK smoke test failed");
 const access = defineAccess({

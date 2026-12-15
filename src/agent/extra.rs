@@ -44,6 +44,11 @@ impl Context {
             return Ok(ToolOutput::text(summary.data.to_string()));
         }
         if action.preview() {
+            if notes.visual.is_some() {
+                return Ok(ToolOutput::text(
+                    "This message already posts a visual. Ask the person to request this change in a new message.",
+                ));
+            }
             if notes.draft.is_some() {
                 return Err(Failure::Model);
             }
@@ -136,9 +141,8 @@ tools! {
     "response_behavior",Behavior,Mode,always,"","Change participation on the current speaker’s request. Channel modes: smart = read all new messages and help when useful, mentions = stop following and wait for tags, all = reply to every message, threads = 30-minute follow-ups. Thread only: quiet = mute, resume = unmute. Hoot verifies permissions and handles confirmation.";
     "config_connections",Connections,Empty,always,"","List installed apps, current model and channel response mode.";
     "manage_connection",Manage,Manage,always,"","Admin operation test for a live check or setup for secure add or rotation, or disconnect to propose removal and pause Hoot. Providers github, linear, datadog, sentry or openrouter.";
-    "artifact_html",Mockup,Html,always,"","Generate a static mockup fragment under 2400 bytes. Balanced div, span, p, section, main, h1, h2, h3, button, strong, ul, li only. Only attribute style with double quotes, simple CSS. No URLs, scripts or images. Then render or upload.";
-    "artifact_render",Render,Empty,always,"","Render the current artifact_html to a 1200x900 PNG, then use artifact_upload.";
-    "artifact_upload",Upload,File,always,"","Propose posting the generated html or rendered png file to this thread. Specify format html or png.";
+    "artifact_html",Mockup,Html,always,"","Only when the current speaker explicitly asks for a mockup, diagram or other visual. Write one static fragment under 2400 bytes. Balanced div, span, p, section, main, h1, h2, h3, button, strong, ul, li only. Only attribute style with double quotes, simple CSS. No URLs, scripts or images. Use h1 for the title and h2 for each section. Then call artifact_render once.";
+    "artifact_render",Render,Empty,always,"","Render the current artifact_html once to a 1200x900 PNG. Hoot posts the image in this thread with Download HTML and Regenerate buttons. No approval or upload step is needed. Then reply with one short caption sentence. Never repeat the HTML.";
     // Linear: descriptions, schemas and guidance live in plugins/linear/tools.ts.
     "linear_list_projects",Projects,Directory,linear,"linear/Projects";
     "linear_list_teams",Teams,Directory,linear,"linear/Teams";

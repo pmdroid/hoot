@@ -25,6 +25,7 @@ mod credential;
 pub(crate) mod manifest;
 pub(crate) mod oauth;
 pub(crate) mod policy;
+pub(crate) mod principal;
 pub(crate) mod store;
 
 use std::{
@@ -43,6 +44,7 @@ use zeroize::Zeroizing;
 use crate::providers::retry;
 use manifest::{Access, Declaration, MAX_BODY, Manifest, Operation};
 use policy::Approvals;
+pub(crate) use principal::Principal;
 use store::{Outcome, Receipt, Store};
 
 /// The connection every plugin starts with. Named connections follow PAS-3875.
@@ -53,10 +55,6 @@ const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
 static APPROVALS: LazyLock<Approvals> = LazyLock::new(|| {
     policy::parse(include_str!("broker/approved.json")).expect("invalid reviewed approvals")
 });
-
-mod bundles {
-    include!(concat!(env!("OUT_DIR"), "/bundles.rs"));
-}
 
 /// The reviewed approvals compiled into this binary.
 pub(crate) fn approvals() -> &'static Approvals {
@@ -182,10 +180,15 @@ pub(crate) struct Broker {
 }
 
 fn bundled_source(plugin: &str) -> Option<&'static str> {
-    bundles::BUNDLES
-        .iter()
-        .find(|(id, _)| *id == plugin)
-        .map(|(_, source)| *source)
+    let find = |list: &'static [(&'static str, &'static str)]| {
+        list.iter()
+            .find(|(id, _)| *id == plugin)
+            .map(|(_, source)| *source)
+    };
+    let found = find(crate::plugins::BUNDLES);
+    #[cfg(test)]
+    let found = found.or_else(|| find(crate::plugins::FIXTURE_BUNDLES));
+    found
 }
 
 pub(crate) fn connection_id(raw: &str) -> bool {
@@ -300,13 +303,20 @@ impl Broker {
         })
     }
 
-    /// Send a planned request and let the plugin project the response.
+    /// Send a planned request with the credential of `principal` and let the
+    /// plugin project the response. The principal is resolved by the host
+    /// from the verified channel, so a plan can never pick another one.
     pub async fn execute(
         &self,
         planned: Planned,
-        connection: &str,
+        principal: &Principal,
         confirmation: Option<&Confirmation>,
     ) -> Result<Value> {
+        ensure!(
+            principal.plugin() == planned.plugin && principal.access() == planned.access,
+            "principal does not cover this request"
+        );
+        let connection = principal.connection();
         ensure!(connection_id(connection), "invalid connection");
         let declaration = self.registry.get(&planned.plugin)?;
         if planned.access == Access::Write {
@@ -333,17 +343,16 @@ impl Broker {
     /// Convenience for reads: plan and execute.
     pub async fn read_operation(
         &self,
-        plugin: &str,
+        principal: &Principal,
         operation: &str,
-        connection: &str,
         args: Value,
     ) -> Result<Value> {
-        let planned = self.plan(plugin, operation, args).await?;
+        let planned = self.plan(principal.plugin(), operation, args).await?;
         ensure!(
             planned.access == Access::Read,
             "write requires confirmation"
         );
-        self.execute(planned, connection, None).await
+        self.execute(planned, principal, None).await
     }
 
     async fn read(

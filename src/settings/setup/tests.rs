@@ -375,7 +375,8 @@ async fn two_replicas_share_settings_candidates_and_revisions() {
         assert!(!Value::Object(options.clone()).to_string().contains("sk-"));
     }
 
-    // Concurrent first saves from both replicas: exactly one wins.
+    // Concurrent first saves from both replicas: exactly one wins. Both
+    // store the same secret so later checks hold whichever replica wins.
     let save = |rev: i64, extra: Value| {
         let mut v = json!({"revision": rev, "schema_revision": schema, "auth": "sample_agent_key", "values": base_values()});
         v.as_object_mut()
@@ -385,7 +386,7 @@ async fn two_replicas_share_settings_candidates_and_revisions() {
     };
     let (ra, rb) = tokio::join!(
         ha.save(&who, "sample_agent", "shared", save(0, json!({"candidate": candidate, "private": {"webhookSecret": {"action": "replace", "value": "whsec-1"}}}))),
-        hb.save(&who, "sample_agent", "shared", save(0, json!({"credentials": {"action": "replace", "fields": {"api_key": KEY}}}))),
+        hb.save(&who, "sample_agent", "shared", save(0, json!({"credentials": {"action": "replace", "fields": {"api_key": KEY}}, "private": {"webhookSecret": {"action": "replace", "value": "whsec-1"}}}))),
     );
     assert!(ra.is_ok() ^ rb.is_ok(), "{ra:?} {rb:?}");
     assert_eq!(ra.as_ref().err().or(rb.as_ref().err()), Some(&Error::Stale));

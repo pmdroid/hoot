@@ -19,6 +19,9 @@ pub(crate) async fn query(
     action: &crate::tools::Action,
     commit: Option<&serde_json::Value>,
 ) -> Result<crate::providers::apps::Summary, Failure> {
+    if let crate::tools::Action::Plugin(call) = action {
+        return plugin(app, job, call, commit).await;
+    }
     let provider = action.provider();
     if !action.valid() || (commit.is_some() && !action.writes()) {
         return Err(Failure::Revoked);
@@ -63,6 +66,39 @@ pub(crate) async fn query(
         .await
         .map_err(|_| Failure::App(provider))
 }
+/// A manifest tool without a provider binding. The same checks run for a Rig
+/// call, a replayed preview and a confirmed commit: the live audience and the
+/// plugin's read or write grant here, then the invocation against this
+/// build's manifest, its connection and capabilities on the live grants, and
+/// the plugin's result.
+async fn plugin(
+    app: &App,
+    job: &Job,
+    call: &crate::tools::Invocation,
+    commit: Option<&serde_json::Value>,
+) -> Result<crate::providers::apps::Summary, Failure> {
+    let access = if call.writes {
+        Access::Write
+    } else {
+        Access::Read
+    };
+    policy::verify_audience(app, job)
+        .await
+        .map_err(|_| Failure::Revoked)?;
+    let w = queue::live_workspace(app, job)
+        .await
+        .map_err(|_| Failure::Revoked)?;
+    let request = policy::Request::plugin(job, &call.plugin, access);
+    if !policy::allow(app, &w, &request, &app.db)
+        .await
+        .map_err(|_| Failure::Revoked)?
+    {
+        tracing::info!(event = "policy.deny", plugin = %call.plugin, reason = "policy", "plugin call denied");
+        return Err(Failure::Revoked);
+    }
+    app.tools.execute(call, &w, commit).await
+}
+
 fn source(job: &Job) -> Source {
     Source {
         org: job.org.clone(),
@@ -324,11 +360,23 @@ async fn investigate(app: &App, job: &Job) -> Result<String> {
     match result {
         Ok(answer) => {
             let notes = answer.notes;
+            if notes.render_failed {
+                return Ok(crate::visuals::RENDER_FAILED.into());
+            }
             if let Some(question) = notes.clarification {
                 return Ok(question);
             }
             if let Some((action, target)) = notes.draft {
                 return crate::actions::stage(app, job, action, target).await;
+            }
+            if let Some(visual) = notes.visual {
+                return crate::visuals::save(app, job, visual, &answer.text).await;
+            }
+            // Generated markup never reaches Slack, even if the model pasted it.
+            if (notes.html.is_some() || crate::visuals::requested(&job.text))
+                && crate::artifacts::has_markup(&answer.text)
+            {
+                return Ok(crate::visuals::NO_MARKUP.into());
             }
             let mut text = response(
                 &answer.text,
@@ -457,6 +505,17 @@ async fn read_turn(app: &App, job: &Job) -> Result<Read> {
             }
         }
     }
+    // Visual buttons: a private download finishes here without a thread post.
+    // Regenerate continues as the original request with the same checks.
+    let original;
+    let job = match crate::visuals::prepare(app, job).await? {
+        None => job,
+        Some(crate::visuals::Prepared::Done) => return Ok(Read::Silent("visual_private_reply")),
+        Some(crate::visuals::Prepared::Investigate(j)) => {
+            original = j;
+            &*original
+        }
+    };
     // Acknowledge the individual human message in parallel with the investigation.
     // The thread status delay must not include time spent waiting for reactions.add.
     let acknowledge = async {
@@ -612,6 +671,9 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 finish("cancelled", "delivery_denied", started);
                 return Ok(());
             }
+            if let Some(visual) = crate::visuals::stored(app, job).await? {
+                return crate::visuals::deliver(app, job, visual, started).await;
+            }
             if !queue::mark_sending(app, job).await? {
                 tracing::warn!(
                     event = "queue.lease",
@@ -621,28 +683,8 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 );
                 return Ok(());
             }
-            match app.slack.post(job, answer).await {
-                Delivery::Sent(ts) => {
-                    queue::confirm(app, job, &ts).await?;
-                    finish("sent", "delivered", started);
-                    Ok(())
-                }
-                Delivery::Rejected => {
-                    queue::cancel(app, job).await?;
-                    finish("failed", "slack_rejected", started);
-                    Ok(())
-                }
-                Delivery::Retry => {
-                    queue::retry(app, job).await?;
-                    retried(job, "slack_rate_limited", "exhausted", started);
-                    Ok(())
-                }
-                Delivery::Uncertain => {
-                    queue::uncertain(app, job).await?;
-                    retried(job, "delivery_uncertain", "unconfirmed", started);
-                    Ok(())
-                }
-            }
+            let delivery = app.slack.post(job, answer).await;
+            settle(app, job, delivery, started).await
         }
         Stage::Reconcile => {
             // Never re-post after an ambiguous write. A verified Socket Mode
@@ -666,6 +708,34 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Record the outcome of one marked Slack post.
+pub(crate) async fn settle(
+    app: &App,
+    job: &Job,
+    delivery: Delivery,
+    started: std::time::Instant,
+) -> Result<()> {
+    match delivery {
+        Delivery::Sent(ts) => {
+            queue::confirm(app, job, &ts).await?;
+            finish("sent", "delivered", started);
+        }
+        Delivery::Rejected => {
+            queue::cancel(app, job).await?;
+            finish("failed", "slack_rejected", started);
+        }
+        Delivery::Retry => {
+            queue::retry(app, job).await?;
+            retried(job, "slack_rate_limited", "exhausted", started);
+        }
+        Delivery::Uncertain => {
+            queue::uncertain(app, job).await?;
+            retried(job, "delivery_uncertain", "unconfirmed", started);
+        }
+    }
+    Ok(())
 }
 
 pub async fn run(app: App) {
