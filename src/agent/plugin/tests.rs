@@ -88,7 +88,7 @@ fn workspace() -> Workspace {
         project_id: String::new(),
         environment: String::new(),
         revision: 1,
-        linear_scope: crate::providers::linear::WORKSPACE.into(),
+        linear_scope: "workspace".into(),
         linear_oauth: true,
         linear_writes: true,
         reply_mode: "mentions".into(),

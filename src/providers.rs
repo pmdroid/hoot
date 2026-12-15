@@ -7,9 +7,9 @@
 //! $20/M input and $80/M output tokens with no fixed request charge. Set
 //! a dedicated key spend limit as the hard cap across calls and retries.
 pub mod apps;
+pub(crate) mod connection;
 pub(crate) mod datadog;
 pub(crate) mod github;
-pub(crate) mod linear;
 pub(crate) mod openrouter;
 pub(crate) mod rest;
 pub(crate) mod retry;
@@ -33,7 +33,7 @@ pub struct Client {
     pub(crate) limits: crate::limits::Policy,
     context: std::sync::Arc<std::sync::Mutex<Option<openrouter::Window>>>,
     #[cfg(test)]
-    linear_endpoint: Option<String>,
+    graphql_endpoint: Option<String>,
     #[cfg(test)]
     pub(crate) github_endpoint: Option<String>,
     #[cfg(test)]
@@ -49,7 +49,7 @@ pub fn new(http: reqwest::Client) -> Client {
         limits: Default::default(),
         context: Default::default(),
         #[cfg(test)]
-        linear_endpoint: None,
+        graphql_endpoint: None,
         #[cfg(test)]
         github_endpoint: None,
         #[cfg(test)]
@@ -74,7 +74,9 @@ impl Providers for Client {
         let _slot = self.slots.try_acquire()?;
         match action.provider() {
             "github" => github::query(self, key, &w.github_owner, action).await,
-            "linear" => linear::query(self, key, &w.linear_scope, action, commit).await,
+            p if p == connection::id() => {
+                connection::query(self, key, &w.linear_scope, action, commit).await
+            }
             "datadog" => datadog::query(self, key, &w.datadog_site, action).await,
             _ => sentry::query(self, key, w, action).await,
         }
@@ -111,32 +113,17 @@ impl Providers for Client {
         let _slot = self.slots.try_acquire()?;
         github::installation::find(self, jwt, login).await
     }
-    async fn github_token(&self, form: &[(&str, &str)]) -> Result<Value> {
+    async fn oauth_token(&self, provider: &'static str, form: &[(&str, &str)]) -> Result<Value> {
         let _slot = self.slots.try_acquire()?;
         apps::logged(
-            "github",
+            provider,
             "oauth",
             self.http
-                .post(&crate::settings::credentials::oauth("github")?.token_url)
+                .post(&crate::settings::credentials::oauth(provider)?.token_url)
                 .header("Accept", "application/json")
                 .form(form),
             |data| {
-                ensure!(data["access_token"].is_string(), "GitHub grant failed");
-                Ok(data)
-            },
-        )
-        .await
-    }
-    async fn linear_token(&self, form: &[(&str, &str)]) -> Result<Value> {
-        let _slot = self.slots.try_acquire()?;
-        apps::logged(
-            "linear",
-            "oauth",
-            self.http
-                .post(&crate::settings::credentials::oauth("linear")?.token_url)
-                .form(form),
-            |data| {
-                anyhow::ensure!(data["access_token"].is_string(), "invalid token response");
+                ensure!(data["access_token"].is_string(), "OAuth grant failed");
                 Ok(data)
             },
         )
@@ -155,7 +142,7 @@ impl Providers for Client {
         let _slot = self.slots.try_acquire()?;
         match target {
             apps::Target::Github(owner) => github::verify(self, key, owner).await,
-            apps::Target::Linear(project) => linear::read(self, key, project, id).await,
+            apps::Target::Shared(scope) => connection::read(self, key, scope, id).await,
             apps::Target::Datadog(value) => datadog::read(self, key, value).await,
         }
     }

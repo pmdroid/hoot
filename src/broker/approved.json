@@ -34,6 +34,7 @@
       ],
       "credential": {
         "kind": "host_authorization",
+        "pair_identity": "access",
         "resource": { "scope": "workspace" }
       },
       "operations": {
