@@ -68,8 +68,14 @@ async fn response(app: &App, w: &Workspace) -> Response {
     let channels:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',channel,'name',name,'active',active,'reply_mode',reply_mode,'pending_sources',pending_sources)
         FROM channel_settings WHERE team_id=$1 AND generation=$2 ORDER BY name,channel")
         .bind(&w.team_id).bind(w.generation).fetch_all(&app.db).await?;
+    let forms = credentials::forms(app).await?;
+    let configured = |id: &str| {
+        forms
+            .iter()
+            .any(|form| form["id"] == id && form["source"] != "none")
+    };
     Ok(Json(json!({
-        "credential_forms":credentials::forms(app).await?,
+        "credential_forms":forms,
         "channels":channels,
         "revision": w.revision,
         "active": w.active,
@@ -79,10 +85,10 @@ async fn response(app: &App, w: &Workspace) -> Response {
             "model": w.model,
             "tools": w.tools,
         })),
-        "github_app_owner":app.config.github_app.as_ref().map(|a| &a.owner),
-        "github_oauth_available": credentials::client(app,"github").await?.is_some(),
+        "github_app_owner":credentials::github_app(app).await?.map(|a| a.owner),
+        "github_oauth_available": configured("github_oauth"),
         "github":(!w.github_owner.is_empty()).then_some(&w.github_owner),
-        "linear_oauth_available":credentials::client(app,"linear").await?.is_some(),"linear_oauth":w.linear_oauth,
+        "linear_oauth_available":configured("linear"),"linear_oauth":w.linear_oauth,
         "linear_writes": w.linear_writes, "reply_mode":w.reply_mode,
         "linear": (!w.linear_scope.is_empty()).then_some("All accessible projects"),
         "datadog": (!w.datadog_site.is_empty()).then_some(&w.datadog_site),
@@ -216,12 +222,10 @@ pub async fn run_secret(
         .map(Zeroizing::new)
 }
 
-// PostgreSQL keeps only the verified binding for a server-managed GitHub App.
-fn github_key(app: &App, binding: &str) -> anyhow::Result<String> {
-    let cfg = app
-        .config
-        .github_app
-        .as_ref()
+// The grant pins the installation. Resolve its signing key on each use.
+async fn github_key(app: &App, binding: &str) -> anyhow::Result<String> {
+    let cfg = credentials::github_app(app)
+        .await?
         .context("GitHub App disabled")?;
     let prefix = format!("server:{}:{}:", cfg.id, cfg.owner);
     let installation = binding
@@ -240,7 +244,7 @@ async fn load_secret(app: &App, provider: &str, scope: Option<i64>) -> anyhow::R
     let bundle = stored_bundle(app, provider, scope).await?;
     let key = bundle.open(&app.config, provider, "active")?;
     if provider == "github" && key.starts_with("server:") {
-        return github_key(app, &key);
+        return github_key(app, &key).await;
     }
     if matches!(provider, "linear" | "github") && key.starts_with("oauth:") {
         return oauth::authorization(app, provider, bundle.revision, &Zeroizing::new(key)).await;
@@ -292,7 +296,7 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
             let bundle = stored_bundle(app, provider, None).await?;
             let raw = Zeroizing::new(bundle.open(&app.config, provider, "active")?);
             if provider == "github" && raw.starts_with("server:") {
-                drop(Zeroizing::new(github_key(app, &raw)?));
+                drop(Zeroizing::new(github_key(app, &raw).await?));
             } else if provider == "github" && raw.starts_with("app:") {
                 crate::providers::github::installation::validate(&raw)?;
             } else if provider == "github" || provider == "linear" && w.linear_oauth {
@@ -669,7 +673,7 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
     };
     let server = provider == "github" && key.starts_with("server:");
     let header = if server {
-        Some(Zeroizing::new(github_key(app, &key)?))
+        Some(Zeroizing::new(github_key(app, &key).await?))
     } else {
         token.as_ref().map(|t| Zeroizing::new(t.header()))
     };

@@ -488,7 +488,7 @@ pub(super) async fn github_start(
     let session = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
     let state = Uuid::new_v4().to_string();
-    let (url, mut pending) = if let Some(cfg) = &app.config.github_app {
+    let (url, mut pending) = if let Some(cfg) = credentials::github_app(&app).await? {
         let mut url = Url::parse(&format!(
             "https://github.com/apps/{}/installations/new",
             cfg.slug
@@ -541,10 +541,8 @@ async fn github_finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<()
     }
     let owner = pending["owner"].as_str().ok_or_else(stale)?;
     let binding = if let Some(id) = pending["app"].as_str() {
-        let cfg = app
-            .config
-            .github_app
-            .as_ref()
+        let cfg = credentials::github_app(app)
+            .await?
             .filter(|c| c.owner == owner && c.id == id)
             .ok_or_else(stale)?;
         let install = q.installation_id.filter(|i| *i > 0).ok_or_else(stale)?;
