@@ -158,6 +158,26 @@ if (!rejected) throw Error("SDK smoke test failed");
 TS
 "$sdk/node_modules/.bin/tsc" --strict --target ES2022 --module NodeNext consumer.ts check.ts
 node consumer.js
+# Build the offline fixture with the installed package's public exports.
+mkdir agent
+for file in "$sdk"/fixtures/agent/*.ts; do
+  sed -E 's|"\.\./\.\./([a-z]+)"|"@pmdroid/hoot/\1"|g; s|"(\./[a-z]+)"|"\1.js"|g' "$file" > "agent/${file##*/}"
+done
+"$sdk/node_modules/.bin/tsc" --strict --target ES2022 --module NodeNext agent/*.ts
+node --input-type=module <<'JS'
+import { agentManifest } from "@pmdroid/hoot/agents";
+import contract from "./agent/agent.js";
+if (JSON.parse(agentManifest([contract])).agents[0].auth !== "agent_fixture_key")
+  throw Error("Invalid fixture contract");
+JS
+bun "$sdk/tools-build.ts" agent-tools.json --agent-fixture
+bun "$sdk/build.ts" agent_fixture agent.js packages/sdk/fixtures/agent/index.ts
+node --input-type=module <<'JS'
+import "./agent.js";
+const args = { prompt: "Fix it", target: "a/b", request_id: "6f1c2b9e-1d2a-4f60-9a51-2f0b8d3c7e10" };
+const { launch } = globalThis.hootRun({ operation: "start", args, results: [] });
+if (launch.body.repository !== args.target) throw Error("Invalid fixture launch");
+JS
 node check.js
 
 # Use only the installed bin and SDK. Rebuild under an unrelated absolute path.

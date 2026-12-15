@@ -1,0 +1,99 @@
+{
+  "plugins": [
+    {
+      "actions": [
+        {
+          "id": "connect",
+          "label": "Connect"
+        },
+        {
+          "confirm": "Replace the saved API key? Earlier proposals stop working.",
+          "id": "rotate",
+          "label": "Rotate credentials"
+        },
+        {
+          "confirm": "Disconnect Agent fixture? Hoot deletes the key and these settings.",
+          "id": "disconnect",
+          "label": "Disconnect"
+        }
+      ],
+      "auth": [
+        {
+          "description": "Stored encrypted. Hoot never shows it again.",
+          "fields": [
+            {
+              "kind": "secret",
+              "label": "API key",
+              "max_bytes": 512,
+              "name": "api_key"
+            }
+          ],
+          "id": "agent_fixture_key",
+          "kind": "apiKey",
+          "label": "Agent fixture API key"
+        }
+      ],
+      "category": "agents",
+      "display_name": "Agent fixture",
+      "guide": [
+        "Create an API key limited to the repository Hoot may use.",
+        "Paste the key, choose the repository and the Slack channel, then save.",
+        "Only Hoot admins in that channel can start or check tasks."
+      ],
+      "id": "agent_fixture",
+      "revision": "8014a865edb07237229465d8ad238b40fa9e0a47dd4f161efd6c8d0d2f8501c4",
+      "sections": [
+        {
+          "description": "Every task runs here. Hoot checks it again before each launch.",
+          "fields": [
+            {
+              "id": "repository",
+              "kind": "text",
+              "label": "Repository",
+              "max_length": 140,
+              "min_length": 0,
+              "multiline": false,
+              "pattern": "[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}",
+              "placeholder": "owner/name",
+              "required": true
+            },
+            {
+              "help": "Optional. Hoot refuses tasks after this day.",
+              "id": "expiresOn",
+              "kind": "text",
+              "label": "Key expires on",
+              "max_length": 10,
+              "min_length": 0,
+              "multiline": false,
+              "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}",
+              "placeholder": "YYYY-MM-DD",
+              "required": false
+            }
+          ],
+          "id": "target",
+          "title": "Target"
+        },
+        {
+          "fields": [
+            {
+              "help": "Only Hoot admins in this approved channel can start tasks.",
+              "host": true,
+              "id": "channel",
+              "inputs": {},
+              "kind": "dynamicSelect",
+              "label": "Channel",
+              "multiple": false,
+              "required": true,
+              "source": "slack_channels"
+            }
+          ],
+          "id": "access",
+          "title": "Slack access"
+        }
+      ],
+      "sources": [],
+      "summary": "Start billable cloud agent tasks in one repository after the requester confirms in Slack."
+    }
+  ],
+  "version": 1
+}

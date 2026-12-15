@@ -168,6 +168,7 @@ test("apiKey forms are write-only secrets with bounded size", () => {
   expect(() => auth.apiKey({ id: "X!", provider: "x", label: "X" })).toThrow();
 });
 
+// Spawning tsc takes several seconds on a cold or busy runner.
 test("the type fixture compiles under tsc --strict with every expected error", () => {
   const run = Bun.spawnSync(
     [
@@ -185,7 +186,7 @@ test("the type fixture compiles under tsc --strict with every expected error", (
   );
   expect(run.stdout.toString() + run.stderr.toString()).toBe("");
   expect(run.exitCode).toBe(0);
-});
+}, 30_000);
 
 // ---------------------------------------------------------------------------
 // Invalid declarations

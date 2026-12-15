@@ -346,3 +346,15 @@ A sequence can request up to twelve GETs, including its prerequisites. Each requ
 - The Linear and GitHub OAuth destinations used to be hardcoded in `settings/credentials.rs`. They now come from the `oauth` entries in `approved.json`. The values are the same.
 - GitHub uses the existing nine tool names, skill and shared read grant. OAuth discovery selects the active installation for the approved account. App credentials keep the saved installation ID. Each repository lookup checks membership again, including public repositories. Unknown scopes fail closed.
 - The migration leaves the Apps forms, environment variables, callback routes, encrypted credential formats and rotation checks in place. No database changes or reconnection are required. The setup test uses the operation declared in `plugins/github/setup.ts`.
+
+## Cloud agent plugins
+
+The [offline fixture](https://github.com/pmdroid/hoot/tree/main/packages/sdk/fixtures/agent) demonstrates the SDK contract. It plans requests and maps supplied responses without credentials, network calls or billable tasks. Host execution and approval handling are separate work.
+
+- In `index.ts`, use `defineAgentPlugin` from `@pmdroid/hoot/agents`. The start plan must preserve the exact prompt and target in a JSON body of up to 16 KiB. Use the approval UUID (`request_id`) as a client task ID when supported.
+- Project the start response into a status and remote IDs matching the status path placeholders. The status handler receives responses in path order. Return a state from `STATUSES` and optionally a summary and HTTPS link. Use only visible assistant output for the summary.
+- In `setup.ts`, use `defineSetup` with one `auth.apiKey` form, a required Slack channel picker, a required single target and optional expiry text.
+- In `agent.ts`, use `defineAgent` to bind those fields, choose `repository` (owner/name) or `slug`, and declare the API origin, launch path, up to three status paths, fixed headers, web prefix and side effects.
+- In `tools.ts`, declare `start_task` as a write and `task_status` as a read with the `agents` capability.
+
+Run `bun packages/sdk/agent-build.ts agents.json --fixtures` to generate the fixture contract and setup together. Omit `--fixtures` to discover declarations under `plugins/<id>/agent.ts`. Build the agent tools separately with `bun packages/sdk/tools-build.ts agent-tools.json --agent-fixture`.
