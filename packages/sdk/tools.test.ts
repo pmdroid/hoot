@@ -43,7 +43,7 @@ test("REST and GraphQL fixtures produce prefixed tools bound to planner operatio
   expect(m.version).toBe(MANIFEST_VERSION);
   expect(m.providers.map((p: any) => p.id)).toEqual(["datadog", "graphql_fixture", "memo_fixture"]);
   expect(m.providers.map((p: any) => p.operations)).toEqual([
-    ["alerts", "logs", "metrics", "monitors", "traces"],
+    ["alerts", "logs", "metrics", "monitors", "setup_validate", "traces"],
     ["Comment", "Search"],
     ["count", "save"],
   ]);
