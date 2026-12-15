@@ -62,16 +62,17 @@ impl Recent {
             let _ = self.failure.set(*e);
         })?;
         // Only approved fields go to the model. Keep canonical links for Slack.
+        let mut notes = self.notes.lock().unwrap();
         let issues: Vec<_> = data
             .issues
             .iter()
-            .map(|i| json!({"id": i.id, "title": i.title, "count": i.count}))
+            .map(|i| json!({"id": i.id, "title": i.title, "count": i.count, "evidence_id": notes.register(i.url.clone())}))
             .collect();
         let summary = json!({
             "source": SENTRY_TOOL, "minutes": data.minutes,
             "from": data.from, "to": data.to, "issues": issues,
         });
-        self.notes.lock().unwrap().evidence.push(data);
+        notes.evidence.push(data);
         Ok(summary.to_string())
     }
 }

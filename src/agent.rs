@@ -12,7 +12,9 @@ use std::sync::Mutex;
 pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
-    pub links: Vec<String>,
+    /// Only successful authorized reads populate this run’s ID-to-URL map.
+    pub links: std::collections::BTreeMap<String, String>,
+    pub setup: bool,
     pub clarification: Option<String>,
     pub draft: Option<(crate::tools::Action, Value)>,
     pub unavailable: Vec<&'static str>,
@@ -22,6 +24,28 @@ pub(crate) struct Notes {
     /// The one rendered version this run posts.
     pub visual: Option<crate::visuals::Visual>,
     pub render_failed: bool,
+}
+impl Notes {
+    fn register(&mut self, url: String) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if url.is_empty() {
+            return None;
+        }
+        let id = format!("{:x}", Sha256::digest(url.as_bytes()))[..16].to_owned();
+        self.links.insert(id.clone(), url);
+        Some(id)
+    }
+
+    fn summary(&mut self, summary: crate::providers::apps::Summary) -> String {
+        let mut data = summary.data;
+        if let Some(id) = self.register(summary.link) {
+            if !data.is_object() {
+                data = serde_json::json!({"result":data});
+            }
+            data["evidence_id"] = Value::String(id);
+        }
+        data.to_string()
+    }
 }
 type Shared = Arc<Mutex<Notes>>;
 pub const MAX_CALLS: usize = 6;

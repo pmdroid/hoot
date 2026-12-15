@@ -7,10 +7,7 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{
-    Channel, Config, Delivery, FileError, Job, Member, Slack, Source, VisualPost,
-    providers::sentry_url,
-};
+use crate::{Channel, Config, Delivery, FileError, Job, Member, Slack, Source, VisualPost};
 
 mod markdown;
 mod socket;
@@ -178,38 +175,12 @@ fn parse_channel(channel: &Value, team: &str) -> Option<Channel> {
     })
 }
 
-// Only the worker's trailing citation format gets a clickable link. Rebuild
-// both the label and the target from a validated ID and the job's scope.
-fn citations<'a>(text: &'a str, source: &Source) -> (&'a str, Vec<Value>) {
-    let mut body = text.trim_end_matches('\n');
-    let mut links = Vec::new();
-    for _ in 0..10 {
-        let (prefix, line) = body.rsplit_once('\n').unwrap_or(("", body));
-        if let Some(link) = markdown::citation(line) {
-            links.push(json!({"type":"mrkdwn","verbatim":true,"text":link}));
-            body = prefix;
-            continue;
-        }
-        let Some((id, url)) = line
-            .strip_prefix("Sentry #")
-            .and_then(|s| s.split_once(" · "))
-        else {
-            break;
-        };
-        let Ok(expected) = sentry_url(source, id) else {
-            break;
-        };
-        if url != expected {
-            break;
-        }
-        let target = expected.replace('&', "&amp;");
-        links.push(
-            json!({"type":"mrkdwn", "verbatim":true, "text":format!("<{target}|Sentry #{id}>")}),
-        );
-        body = prefix;
+pub(crate) fn citation(url: &str, source: &Source) -> Option<String> {
+    if let Some(link) = markdown::citation(url) {
+        return Some(link);
     }
-    links.reverse();
-    (body.trim_end(), links)
+    let label = crate::providers::sentry::citation_label(url, source)?;
+    Some(format!("<{}|{label}>", url.replace('&', "&amp;")))
 }
 
 /// Why a reply cannot be posted, as a stable log reason.
@@ -236,6 +207,7 @@ fn reply(
     root: &str,
     text: &str,
     source: &Source,
+    dashboard: &str,
 ) -> Option<Value> {
     if unpostable(actor, channel, root, text).is_some() {
         return None;
@@ -247,25 +219,17 @@ fn reply(
     })];
     // Show the exact proposed payload, including literal Markdown punctuation.
     let literal = text.starts_with("Proposed action\n");
-    let (body, links) = if literal {
-        (text, vec![])
-    } else {
-        citations(text, source)
-    };
     if literal {
-        for chars in body.chars().collect::<Vec<_>>().chunks(3000) {
+        for chars in text.chars().collect::<Vec<_>>().chunks(3000) {
             let part: String = chars.iter().collect();
             blocks.push(
                 json!({"type":"section","expand":true,"text":{"type":"plain_text","text":part}}),
             );
         }
     } else {
-        for part in markdown::sections(body) {
+        for part in markdown::sections(text, Some((source, dashboard))) {
             blocks.push(json!({"type":"section","expand":true,"text":{"type":"mrkdwn","verbatim":true,"text":part}}));
         }
-    }
-    if !links.is_empty() {
-        blocks.push(json!({"type":"context", "elements":links}));
     }
     Some(json!({
         "channel": channel, "thread_ts":root, "blocks":blocks,
@@ -321,7 +285,7 @@ pub(crate) fn visual_message(
     {
         return None;
     }
-    let caption = markdown::sections(&v.caption).join(" ");
+    let caption = markdown::sections(&v.caption, None).join(" ");
     Some(json!({
         "channel": channel, "thread_ts": root,
         "text": format!("{} (version {})", v.title, v.version),
@@ -766,8 +730,15 @@ impl Slack for Client {
             project_id: job.project_id.clone(),
             environment: job.environment.clone(),
         };
-        let Some(mut body) = reply(job.id, &job.actor, &job.channel, &job.root, text, &source)
-        else {
+        let Some(mut body) = reply(
+            job.id,
+            &job.actor,
+            &job.channel,
+            &job.root,
+            text,
+            &source,
+            &self.config.public_url,
+        ) else {
             let reason = unpostable(&job.actor, &job.channel, &job.root, text);
             tracing::warn!(
                 event = "slack.reply",
