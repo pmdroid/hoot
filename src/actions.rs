@@ -55,6 +55,9 @@ pub(crate) async fn local(
                 .await
                 .map_err(|_| Failure::App("Slack"))?
         }
+        Project(p) => queue::history::project::inspect(app, j, p)
+            .await
+            .map_err(|_| Failure::Revoked)?,
         Connections(_) => {
             // Each approved plugin connection and the operations granted here.
             let mut apps = serde_json::Map::new();
@@ -134,16 +137,23 @@ async fn current_thread(app: &App, job: &Job, notes: &Mutex<Notes>) -> Result<Va
     }
     let ops = [Operation::History, Operation::ModelInput];
     worker::authorized(app, job, &ops).await?;
-    let live = tokio::time::timeout(
-        std::time::Duration::from_secs(12),
-        app.slack.expanded_thread(job),
-    )
-    .await
-    .ok()
-    .flatten();
+    // Rig may expand a thread on its own. After forget, even that path
+    // must use only turns retained since the deletion.
+    let page = queue::history::read(app, job, None, 49, None).await?;
+    let live = if page.forgotten {
+        None
+    } else {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            app.slack.expanded_thread(job),
+        )
+        .await
+        .ok()
+        .flatten()
+    };
     let unavailable = live.is_none();
     let mut snapshot = live.unwrap_or_default();
-    let history = queue::retained(app, job, 49).await?;
+    let history: Vec<_> = page.turns.into_iter().map(|(_, t)| t).collect();
     snapshot.filter(app, job, &history).await?;
     snapshot.merge(job, &history).context("invalid thread")?;
     worker::authorized(app, job, &ops).await?;
@@ -201,7 +211,7 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
         Action::Plugin(call) if app.tools.workflow(call).is_some() => {
             presentation(call, &target, None).await?.text
         }
-        Action::Plugin(_) => target["summary"]
+        Action::Plugin(_) | Action::Project(_) => target["summary"]
             .as_str()
             .context("plugin proposal summary")?
             .to_owned(),
@@ -447,6 +457,15 @@ async fn apply(app: &App, j: &Job, id: Uuid, p: &Value) -> Result<Outcome> {
     let a = replay(app, &p["action"]).await?;
     ensure!(a.valid() && a.preview(), "invalid proposal");
     let target = &p["target"];
+    if let Action::Project(p) = &a {
+        return Ok(
+            if queue::history::project::confirm(app, j, p, target).await? {
+                Outcome::Configured
+            } else {
+                Outcome::Changed
+            },
+        );
+    }
     let Action::Plugin(call) = &a else {
         configure(app, j, &a, target).await?;
         return Ok(Outcome::Configured);

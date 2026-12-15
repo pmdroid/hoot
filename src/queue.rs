@@ -125,10 +125,19 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     let ws = ws.for_channel();
     let mode = Some(ws.reply_mode.as_str());
 
-    if !event.mention && ws.reply_mode == "mentions" {
+    let project_reply= !event.mention && event.root!=event.ts && matches!(ws.reply_mode.as_str(),"mentions"|"threads")
+        && sqlx::query_scalar::<_,bool>(concat!(include_str!("queue/access.sql"),
+            "SELECT EXISTS(SELECT FROM queue_threads t JOIN thread_access a USING(team_id,generation,channel,scope_revision)
+            WHERE t.team_id=$1 AND t.generation=$2 AND t.channel=$3 AND t.root=$4 AND t.scope_revision=$5
+            AND NOT t.muted AND t.project_state='active' AND t.project_scope=a.access_scope
+            AND (t.project_until IS NULL OR t.project_until>clock_timestamp()))"))
+        .bind(&event.team_id).bind(ws.generation).bind(&event.channel).bind(&event.root).bind(ws.scope_revision)
+        .fetch_one(&mut *tx).await?;
+    if !event.mention && ws.reply_mode == "mentions" && !project_reply {
         return Admission::ignored("mentions_only", mode);
     }
     let opens_thread = event.mention
+        || project_reply
         || matches!(ws.reply_mode.as_str(), "all" | "smart")
         || crate::actions::stop_reading(&event.text);
     if !opens_thread && event.root == event.ts {
@@ -192,8 +201,8 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
 
     sqlx::query(
         "INSERT INTO queue_runs (id, team_id, generation, channel, root, scope_revision,
-          actor, ts, text, cutoff, model_revision, model, tools, org, project, project_id, environment, mention, grants)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+          actor, ts, text, cutoff, model_revision, model, tools, org, project, project_id, environment, mention, grants, project_reply)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
     )
     .bind(id)
     .bind(&event.team_id)
@@ -213,7 +222,7 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     .bind(ws.project_id)
     .bind(ws.environment)
     .bind(event.mention)
-    .bind(sqlx::types::Json(&snapshot))
+    .bind(sqlx::types::Json(&snapshot)).bind(project_reply)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -305,8 +314,8 @@ async fn admit_speaker(app: &App, job: &Job) -> Result<bool> {
                = (r.team_id,r.generation,r.channel,r.root,r.scope_revision)
              AND w.active AND (w.team_id,w.generation,w.channel,w.scope_revision)
                = (r.team_id,r.generation,r.channel,r.scope_revision)
-             AND (r.mention OR (NOT t.muted AND (r.watch_parent IS NOT NULL OR w.reply_mode IN ('all','smart') OR (w.reply_mode='threads' AND ($4 OR r.admitted OR t.active_until > r.received_at)))))
-             RETURNING r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.received_at, (NOT r.mention AND w.reply_mode='smart') AS triage
+             AND (r.mention OR (NOT t.muted AND (r.watch_parent IS NOT NULL OR (r.project_reply AND t.project_state='active' AND (t.project_until IS NULL OR t.project_until>clock_timestamp())) OR w.reply_mode IN ('all','smart') OR (w.reply_mode='threads' AND ($4 OR r.admitted OR t.active_until > r.received_at)))))
+             RETURNING r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.received_at, (r.project_reply OR (NOT r.mention AND w.reply_mode='smart')) AS triage
         )
         UPDATE queue_threads t
            SET active_until=CASE WHEN $3 OR a.triage THEN t.active_until ELSE greatest(t.active_until,a.received_at + interval '30 minutes') END
@@ -325,9 +334,12 @@ async fn admit_speaker(app: &App, job: &Job) -> Result<bool> {
 /// current settings. A lease can expire while an earlier call is in flight.
 pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
     let mut w = sqlx::query_as::<_, Workspace>(
-        "SELECT w.* FROM channel_workspace w
+        concat!(include_str!("queue/access.sql"),"SELECT w.* FROM channel_workspace w
          JOIN queue_runs r USING (team_id, generation, channel, scope_revision)
          WHERE w.active AND w.team_id=$1 AND w.generation=$2 AND r.id=$3 AND r.token=$4
+            AND (NOT r.project_reply OR EXISTS (SELECT FROM queue_threads t JOIN thread_access a USING(team_id,generation,channel,scope_revision)
+                WHERE (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=(r.team_id,r.generation,r.channel,r.root,r.scope_revision)
+                AND NOT t.muted AND t.project_state='active' AND t.project_scope=a.access_scope AND (t.project_until IS NULL OR t.project_until>clock_timestamp())))
             AND (r.evidence_epoch IS NULL OR r.stage='sent' OR (
                 (r.evidence_until IS NULL OR r.evidence_until>clock_timestamp()) AND EXISTS(
                  SELECT FROM queue_threads t WHERE t.evidence_epoch=r.evidence_epoch
@@ -336,7 +348,7 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
             AND r.stage=$5 AND r.channel=$6 AND r.scope_revision=$7
             AND r.actor=$8 AND r.root=$9 AND r.grants=$10
             AND (r.org,r.project,r.project_id,r.environment)=($11,$12,$13,$14)
-            AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
+            AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()"),
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
@@ -743,7 +755,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
     history::purge(app).await?;
     for stmt in [
         "DELETE FROM visual_artifacts WHERE team_id=$1 AND expires_at <= now()",
-        "DELETE FROM queue_threads t WHERE team_id=$1 AND active_until < now() - interval '24 hours'
+        "DELETE FROM queue_threads t WHERE team_id=$1 AND project_state IS NULL AND forgotten_through=0 AND active_until < now() - interval '24 hours'
          AND NOT EXISTS (SELECT FROM thread_turns h WHERE (h.team_id,h.generation,h.channel,h.root,h.scope_revision)=(t.team_id,t.generation,t.channel,t.root,t.scope_revision))
          AND NOT EXISTS (
             SELECT FROM queue_runs r WHERE r.team_id=t.team_id AND r.generation=t.generation
@@ -783,7 +795,7 @@ pub(crate) async fn check_thread(app: &App, job: &Job) -> Result<()> {
         WHERE r.id=$1 AND r.token=$2 AND r.team_id=$3 AND r.generation=$4
           AND r.channel=$5 AND r.root=$6 AND r.ts=$7 AND r.actor=$8
           AND r.stage='read' AND r.admitted AND w.active
-          AND (r.mention OR (NOT t.muted AND w.reply_mode IN ('threads','all','smart')))
+          AND (r.mention OR (NOT t.muted AND (r.project_reply OR w.reply_mode IN ('threads','all','smart'))))
           AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
     )
     .bind(job.id)

@@ -1,3 +1,4 @@
+import { Projects, projectDescription } from "./Projects";
 import { useState } from "react";
 import { Memory, description } from "./Memory";
 import { Brand, Guide, Heading, Mark, Notice, Person } from "./shared";
@@ -41,7 +42,8 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
     </button>
   );
   const info = signed && <Person user={signed} caption={signed.team + " · " + signed.slack_role} />;
-  if (signed && !failedLogin && new URLSearchParams(location.search).has("memory")) {
+  const projects = new URLSearchParams(location.search).has("projects");
+  if (signed && !failedLogin && (projects || new URLSearchParams(location.search).has("memory"))) {
     return (
       <>
         <header className="member-memory">
@@ -54,12 +56,12 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
         </header>
         <main>
           <div className="banner">
-            <Heading>Memory</Heading>
-            <p>{description}</p>
+            <Heading>{projects ? "Projects" : "Memory"}</Heading>
+            <p>{projects ? projectDescription : description}</p>
           </div>
           <div className="content stack">
             {notice}
-            <Memory request={request} />
+            {projects ? <Projects request={request} /> : <Memory request={request} />}
           </div>
         </main>
       </>
@@ -114,6 +116,7 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
             Claim ownership →
           </button>
           {memory}
+          <a href="/?projects">Projects</a>
           {logout}
         </>
       );
@@ -130,6 +133,7 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
           {notice}
           {login("Use another Slack account")}
           {memory}
+          <a href="/?projects">Projects</a>
           {logout}
         </>
       );

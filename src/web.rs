@@ -125,6 +125,7 @@ pub fn router(app: App) -> Router {
         .route("/docs/{name}", get(guide))
         .merge(auth::routes())
         .merge(crate::notes::dashboard::routes())
+        .merge(crate::queue::history::project::routes())
         .merge(settings::routes())
         .merge(settings::setup::routes())
         .merge(crate::registry::dashboard::routes())

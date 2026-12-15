@@ -54,7 +54,7 @@ struct Visible {
 }
 
 async fn visible(app: &App, headers: &HeaderMap) -> Result<Vec<Visible>, ApiError> {
-    let actor = auth::memory_actor(app, headers).await?;
+    let actor = auth::member_actor(app, headers, false).await?;
     let scopes: Vec<(String, i64)> = sqlx::query_as(
         "SELECT channel,scope_revision FROM channel_settings
          WHERE team_id=$1 AND generation=$2 AND active AND channel LIKE 'C%'

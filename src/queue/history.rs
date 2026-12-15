@@ -15,10 +15,15 @@ use zeroize::Zeroizing;
 
 macro_rules! authorized {
     ($query:literal) => {
-        concat!(include_str!("access.sql"), " ", $query)
+        concat!(
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/queue/access.sql")),
+            " ",
+            $query
+        )
     };
 }
 
+pub(crate) mod project;
 #[derive(Serialize, FromRow, PartialEq)]
 struct Scope {
     team_id: String,
@@ -168,10 +173,14 @@ pub async fn prepare(app: &App) -> Result<()> {
     .bind(app.config.threads.days)
     .execute(&app.db)
     .await?;
+    sqlx::query("UPDATE queue_threads SET project_until=project_started+$2::int*interval '24 hours' WHERE team_id=$1 AND project_state IS NOT NULL AND $2>0 AND
+    (project_until IS NULL OR project_until>project_started+$2::int*interval '24 hours')")
+    .bind(&app.config.team_id).bind(app.config.threads.days).execute(&app.db).await?;
     purge(app).await
 }
 
 pub async fn purge(app: &App) -> Result<()> {
+    project::purge(app).await?;
     sqlx::query(authorized!("DELETE FROM thread_turns h WHERE h.team_id=$1 AND
         (h.expires_at<=clock_timestamp() OR NOT EXISTS (
           SELECT FROM thread_access a WHERE (a.team_id,a.generation,a.channel,a.scope_revision,a.access_scope)
@@ -245,6 +254,8 @@ pub struct Page {
     cutoff: i64,
     boundary: Option<DateTime<Utc>>,
     pub root: Option<Turn>,
+    pub forgotten: bool,
+    pub project: Option<Value>,
     pub gap: bool,
     pub turns: Vec<(i64, Turn)>,
     pub checkpoint: Option<Checkpoint>,
@@ -293,6 +304,8 @@ pub async fn read(
     .bind(&s.access_scope)
     .fetch_one(&mut *tx)
     .await?;
+    let forgotten=sqlx::query_scalar("SELECT EXISTS(SELECT FROM queue_threads WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND forgotten_through>0)")
+        .bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(&s.root).fetch_one(&mut *tx).await?;
     let background = job.stage == crate::Stage::Sent;
     let after = if background
         && state.checkpoint_format == format
@@ -374,7 +387,16 @@ pub async fn read(
         && rows
             .pop()
             .is_some_and(|r| checkpoint.as_ref().is_none_or(|c| c.through < r.seq));
-    if prompt && (!rows.is_empty() || checkpoint.is_some() || root.is_some()) {
+    let project = if prompt {
+        project::context(app, &mut tx, &state.scope, state.history_version).await?
+    } else {
+        None
+    };
+    let boundary = boundary
+        .into_iter()
+        .chain(project.as_ref().and_then(|(_, until)| *until))
+        .min();
+    if prompt && (project.is_some() || !rows.is_empty() || checkpoint.is_some() || root.is_some()) {
         sqlx::query(
             "UPDATE queue_runs r SET evidence_epoch=t.evidence_epoch,evidence_until=$3
             FROM queue_threads t WHERE t.history_version=$1 AND r.id=$2",
@@ -403,6 +425,8 @@ pub async fn read(
         version: state.history_version,
         cutoff: state.cutoff,
         boundary,
+        forgotten,
+        project: project.map(|(v, _)| v),
         gap: gap || invalid,
         root,
         turns,
@@ -468,26 +492,21 @@ pub async fn publish(
 pub async fn forget(app: &App, job: &Job) -> Result<()> {
     let mut tx = app.db.begin().await?;
     let state = live(app, job, &mut tx).await?;
-    let s = state.scope;
-    sqlx::query(
-        "UPDATE queue_threads SET forgotten_through=seq,history_version=gen_random_uuid()
-        WHERE history_version=$1",
-    )
-    .bind(state.history_version)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "DELETE FROM thread_turns WHERE team_id=$1 AND generation=$2 AND channel=$3
-        AND root=$4 AND scope_revision=$5",
-    )
-    .bind(s.team_id)
-    .bind(s.generation)
-    .bind(s.channel)
-    .bind(s.root)
-    .bind(s.scope_revision)
-    .execute(&mut *tx)
-    .await?;
+    erase(&mut tx, &state.scope).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+async fn erase(db: &mut PgConnection, s: &Scope) -> Result<()> {
+    for stmt in ["UPDATE queue_threads SET forgotten_through=seq,history_version=gen_random_uuid(),
+        checkpoint=NULL,checkpoint_seq=NULL,checkpoint_scope=NULL,checkpoint_format=NULL,checkpoint_until=NULL,
+        summary_run=NULL,project_version=gen_random_uuid(),project_data=NULL,project_state=NULL,
+        project_scope=NULL,project_until=NULL,project_started=NULL,active_until='-infinity'
+        WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5",
+        "DELETE FROM thread_turns WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5"]{
+        sqlx::query(stmt).bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(&s.root).bind(s.scope_revision)
+        .execute(&mut *db).await?;
+    }
     Ok(())
 }
 

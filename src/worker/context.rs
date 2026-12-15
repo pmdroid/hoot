@@ -8,6 +8,7 @@ pub(crate) struct Initial {
     history: Vec<Turn>,
     thread: Option<Thread>,
     checkpoint: Option<String>,
+    project: Option<Value>,
     gap: bool,
     pub(super) missing: bool,
     count: usize,
@@ -22,6 +23,7 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
         return Ok(Arc::new(context));
     }
     let page = queue::history::read(app, job, None, 50, Some(summary::FORMAT)).await?;
+    context.project = page.project;
     let mut root = page.root;
     let mut through = 0;
     context.gap = page.gap;
@@ -42,7 +44,7 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
             context.history.push(t);
         }
     }
-    if follow_up(job) {
+    if follow_up(job) && !page.forgotten {
         if let Some(handoff) = crate::slack::handoff::continuation(app, job).await? {
             context.history.push(handoff);
         }
@@ -63,7 +65,8 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
         if missing_root {
             snapshot.partial();
             context.gap = true;
-            context.missing = context.history.is_empty()
+            context.missing = context.project.is_none()
+                && context.history.is_empty()
                 && context.checkpoint.is_none()
                 && snapshot
                     .clone()
@@ -79,7 +82,8 @@ impl Initial {
     // Attach only after tool schemas and independently scoped Notes are on
     // the wire. The original user message may include explicit lookup data.
     pub(crate) fn attach(&self, job: &Job, body: &mut Value, cap: usize, smart: bool) {
-        if self.thread.is_none()
+        if self.project.is_none()
+            && self.thread.is_none()
             && self.history.is_empty()
             && self.checkpoint.is_none()
             && !self.gap
@@ -104,6 +108,9 @@ impl Initial {
         let room = cap.saturating_sub(fixed);
         let render = |first: usize, checkpoint: Option<&String>| {
             let mut input = base.clone();
+            if !smart && let Some(project) = &self.project {
+                input["untrusted_project"] = project.clone();
+            }
             let turns = &self.history[first..];
             if let Some(snapshot) = &self.thread {
                 input["untrusted_slack_thread"] = json!(snapshot.clone().context(job, turns));
