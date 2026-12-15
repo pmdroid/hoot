@@ -20,7 +20,7 @@ pub(super) fn field<'a>(fields: &'a Fields, name: &str) -> Result<&'a str> {
 #[async_trait]
 impl Reads for Pg {
     fn serves(&self, plugin: &str) -> bool {
-        matches!(plugin, "linear" | "github" | "sentry" | "datadog")
+        (plugin == providers::connection::id() || matches!(plugin, "github" | "sentry" | "datadog"))
             && broker::Registry::bundled().get(plugin).is_ok()
     }
 
@@ -55,7 +55,10 @@ impl Reads for Pg {
         let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(50);
         ensure!((1..=100).contains(&limit), "invalid limit");
         match (plugin, operation) {
-            ("linear", "setup_teams") => {
+            (p, op)
+                if p == providers::connection::id()
+                    && app.setup.registry.entry(p).and_then(|e| e.test_operation()) == Some(op) =>
+            {
                 let key = if let Some(keys) = credentials {
                     Zeroizing::new(field(keys, "api_key")?.to_owned())
                 } else {

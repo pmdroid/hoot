@@ -58,8 +58,9 @@ pub(crate) async fn query(
         .approved()
         .find(|g| g.plugin == provider)
         .ok_or(Failure::Revoked)?;
-    let key = settings::run_secret(app, provider, job.scope_revision)
+    let key = settings::load_secret(app, provider, Some(job.scope_revision), action.writes())
         .await
+        .map(zeroize::Zeroizing::new)
         .map_err(|_| {
             denied(
                 "credential",
@@ -387,6 +388,9 @@ async fn initial(app: &App, job: &Job) -> Result<Initial> {
     crate::providers::openrouter::compact::history(&mut history);
     let mut thread = None;
     if follow_up(job) {
+        if let Some(summary) = crate::slack::handoff::continuation(app, job).await? {
+            history.push(summary);
+        }
         let mut snapshot = timeout(Duration::from_secs(12), app.slack.thread(job))
             .await
             .ok()
@@ -831,6 +835,10 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
     let started = std::time::Instant::now();
     match job.stage {
         Stage::Read => {
+            if crate::slack::handoff::requested(job) {
+                return queue::guard(app, job, Box::pin(crate::slack::handoff::handle(app, job)))
+                    .await?;
+            }
             let Ok(read) = queue::guard(app, job, Box::pin(read_turn(app, job))).await else {
                 // A failed heartbeat already logged the reason. Leave the row
                 // for its current owner or for recovery after expiry.

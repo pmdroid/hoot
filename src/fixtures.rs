@@ -263,6 +263,7 @@ pub struct FakeProviders {
     pub next_cost: Mutex<Option<f64>>,
     pub deny_chat: AtomicBool,
     pub grants: Mutex<Vec<String>>,
+    pub refresh_scope: Mutex<Option<String>>,
     pub choices: Mutex<std::collections::VecDeque<Value>>,
     pub calls: Mutex<Vec<(String, bool)>>,
     pub next_result: Mutex<Option<Value>>,
@@ -414,21 +415,26 @@ impl Providers for FakeProviders {
         );
         Ok(7)
     }
-    async fn github_token(&self, form: &[(&str, &str)]) -> Result<Value> {
-        if form.contains(&("grant_type", "refresh_token")) {
-            ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
-            self.grants.lock().unwrap().push("github-refresh".into());
-            return Ok(json!({"access_token":"rotated","refresh_token":"next","expires_in":28800}));
+    async fn oauth_token(&self, provider: &'static str, form: &[(&str, &str)]) -> Result<Value> {
+        if provider == "github" {
+            if form.contains(&("grant_type", "refresh_token")) {
+                ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
+                self.grants.lock().unwrap().push("github-refresh".into());
+                return Ok(
+                    json!({"access_token":"rotated","refresh_token":"next","expires_in":28800}),
+                );
+            }
+            ensure!(
+                form.iter()
+                    .any(|(k, v)| *k == "code_verifier" && v.len() >= 43),
+                "pkce"
+            );
+            self.grants.lock().unwrap().push("github".into());
+            return Ok(
+                json!({"access_token":"original","refresh_token":"gh-refresh","expires_in":28800}),
+            );
         }
-        ensure!(
-            form.iter()
-                .any(|(k, v)| *k == "code_verifier" && v.len() >= 43),
-            "pkce"
-        );
-        self.grants.lock().unwrap().push("github".into());
-        Ok(json!({"access_token":"original","refresh_token":"gh-refresh","expires_in":28800}))
-    }
-    async fn linear_token(&self, form: &[(&str, &str)]) -> Result<Value> {
+        ensure!(provider == "linear", "unknown provider");
         let values: std::collections::HashMap<_, _> = form.iter().copied().collect();
         ensure!(
             values["client_id"] == "test-client" && values["client_secret"] == "test-secret",
@@ -447,7 +453,12 @@ impl Providers for FakeProviders {
             }
             "refresh_token" => {
                 ensure!(values["refresh_token"] == "refresh1", "bad refresh");
-                Ok(json!({"access_token":"rotated","refresh_token":"refresh2","expires_in":86400}))
+                let mut response =
+                    json!({"access_token":"rotated","refresh_token":"refresh2","expires_in":86400});
+                if let Some(scope) = self.refresh_scope.lock().unwrap().take() {
+                    response["scope"] = json!(scope);
+                }
+                Ok(response)
             }
             _ => anyhow::bail!("bad grant"),
         }
@@ -488,7 +499,7 @@ impl Providers for FakeProviders {
         }
         self.prompts.lock().unwrap().push(request.clone());
         let messages = request["messages"].as_array().unwrap();
-        let content = messages.last().unwrap()["content"]
+        let content = messages.iter().rev().find(|m| m["role"] == "user").unwrap()["content"]
             .as_str()
             .unwrap_or_default();
         let envelope = serde_json::from_str::<Value>(content).unwrap_or_default();
@@ -498,10 +509,13 @@ impl Providers for FakeProviders {
                 || messages.iter().filter(|m| m["role"] == "user").count() - 1,
                 |replies| replies.iter().filter(|m| m["author"] == "Hoot").count(),
             );
-        let choice = if let Some(choice) = self.choices.lock().unwrap().pop_front() {
+        let mut choices = self.choices.lock().unwrap();
+        let scripted = !choices.is_empty();
+        let choice = if let Some(choice) = choices.pop_front() {
             choice
         } else if request.get("tools").is_some()
-            && messages.last().unwrap()["role"] == "user"
+            && (messages.last().unwrap()["role"] == "user"
+                || messages.last().unwrap()["tool_call_id"] == "default-discovery")
             && prior == 0
         {
             let (name, args) = match envelope["current"].as_str().unwrap_or(content) {
@@ -516,6 +530,39 @@ impl Providers for FakeProviders {
             json!({"finish_reason":"stop","message":{"role":"assistant",
                 "content":format!("42 timeouts. Earlier answers: {prior}")}})
         };
+        // Scripted investigations request any missing provider schemas in
+        // one batch before attempting the operation. Record every round.
+        let offered = |name: &str| {
+            request["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == name))
+        };
+        if offered("discover_tools") {
+            let missing: std::collections::BTreeSet<_> = choice["message"]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["function"]["name"].as_str())
+                .filter(|n| !offered(n) && !n.starts_with("memory_"))
+                .collect();
+            if !missing.is_empty()
+                && !messages
+                    .iter()
+                    .any(|m| m["tool_call_id"] == "default-discovery")
+            {
+                let calls: Vec<_> = missing.iter().map(|name| {
+                    let id = if scripted { format!("discover-{name}") } else { "default-discovery".to_string() };
+                    json!({"id":id,"type":"function","function":{"name":"discover_tools","arguments":json!({"query":name}).to_string()}})
+                }).collect();
+                if scripted {
+                    choices.push_front(choice);
+                }
+                return Ok(
+                    json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":calls}}],"model":request["model"],"id":"simulated",
+                    "usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"cost":0.001}}),
+                );
+            }
+        }
         let cost = if request["response_format"]["type"] == "json_object" {
             0.00004
         } else {

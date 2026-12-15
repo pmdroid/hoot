@@ -94,11 +94,12 @@ impl Workspace {
         if !read(&self, "github") {
             self.github_owner.clear();
         }
-        if !read(&self, "linear") {
+        let paired = crate::providers::connection::id();
+        if !read(&self, paired) {
             self.linear_scope.clear();
             self.linear_oauth = false;
         }
-        if self.grant("linear", Access::Write).is_none() {
+        if self.grant(paired, Access::Write).is_none() {
             self.linear_writes = false;
         }
         if !read(&self, "datadog") {
@@ -337,8 +338,11 @@ pub trait Providers: Send + Sync {
     async fn verify_sentry(&self, key: &str, source: &Source) -> anyhow::Result<String>; // return verified project_id
     async fn issues(&self, key: &str, source: &Source, minutes: u32) -> anyhow::Result<Evidence>;
     async fn github_installation(&self, jwt: &str, login: &str) -> anyhow::Result<u64>;
-    async fn github_token(&self, form: &[(&str, &str)]) -> anyhow::Result<serde_json::Value>;
-    async fn linear_token(&self, form: &[(&str, &str)]) -> anyhow::Result<serde_json::Value>;
+    async fn oauth_token(
+        &self,
+        provider: &'static str,
+        form: &[(&str, &str)],
+    ) -> anyhow::Result<serde_json::Value>;
     async fn verify_datadog(&self, key: &str, site: &str) -> anyhow::Result<()>;
     async fn read_external(
         &self,

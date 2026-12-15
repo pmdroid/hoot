@@ -187,6 +187,9 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
         .filter(|n| !WRITER.contains(n))
         .collect();
     assert_eq!(linear(&offer), expected);
+    assert!(offer.guidance().contains("linear/follow"));
+    assert!(offer.valid(DISCOVER, r#"{"query":"linear_follow_issue"}"#));
+    assert!(!offer.valid(DISCOVER, r#"{"query":"linear_create_issue"}"#));
     assert_eq!(offer.guidance().matches("- linear/linear: ").count(), 1);
     assert!(!offer.guidance().contains("linear/draft_change"));
     assert!(!offer.guidance().contains("a team key alone is enough"));
@@ -235,7 +238,13 @@ async fn the_linear_guide_is_returned_only_on_request() {
 
 #[tokio::test]
 async fn the_model_request_carries_the_sdk_tools_and_one_copy_of_the_guidance() {
-    let (requests, result) = exchange(bundled(), true, vec![text()]).await;
+    let (requests, result) = exchange(
+        &["linear/linear", "linear/draft_change", "linear/follow"],
+        bundled(),
+        true,
+        vec![text()],
+    )
+    .await;
     assert_eq!(result.unwrap().text, "Done.");
     let offered = offered(&requests[0]);
     for (name, ..) in TOOLS {
@@ -271,13 +280,24 @@ async fn natural_language_workflows_dispatch_through_the_live_scope_check() {
             json!({"identifier":"ENG-42","body":"Ready for review"}),
         ),
     ] {
-        let (requests, result) =
-            exchange(bundled(), true, vec![batch(&[(name, args)]), text()]).await;
+        let (requests, result) = exchange(
+            &["linear/linear", "linear/draft_change", "linear/follow"],
+            bundled(),
+            true,
+            vec![batch(&[(name, args)]), text()],
+        )
+        .await;
         assert_eq!(requests.len(), 1, "{name}");
         assert_eq!(result.err(), Some(Failure::Revoked), "{name}");
     }
     let invalid = batch(&[("linear_list_open_issues", json!({"project":"Checkout"}))]);
-    let (requests, result) = exchange(bundled(), true, vec![invalid, text()]).await;
+    let (requests, result) = exchange(
+        &["linear/linear", "linear/draft_change", "linear/follow"],
+        bundled(),
+        true,
+        vec![invalid, text()],
+    )
+    .await;
     assert!(result.is_ok());
     assert!(requests[1].to_string().contains("invalid_arguments"));
     // Retired names are never eligible for correction.
@@ -286,7 +306,13 @@ async fn natural_language_workflows_dispatch_through_the_live_scope_check() {
         ("linear_search_issues", json!({"query":"timeout"})),
         ("linear_comment", json!({"identifier":"ENG-42","body":"x"})),
     ] {
-        let (requests, result) = exchange(bundled(), true, vec![batch(&[(name, args)])]).await;
+        let (requests, result) = exchange(
+            &["linear/linear", "linear/draft_change", "linear/follow"],
+            bundled(),
+            true,
+            vec![batch(&[(name, args)])],
+        )
+        .await;
         assert_eq!(requests.len(), 1, "{name}");
         assert_eq!(
             result.err(),

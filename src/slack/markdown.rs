@@ -174,9 +174,7 @@ pub(super) fn citation(line: &str) -> Option<String> {
             let kind = if *kind == "pull" { "PR" } else { "Issue" };
             format!("{org}/{name} {kind} #{id}")
         }
-        ["linear.app", team, "issue", id]
-            if owner(team) && crate::providers::linear::issue_key(id).is_ok() =>
-        {
+        ["linear.app", team, "issue", id] if owner(team) && crate::tools::issue_key(id).is_ok() => {
             format!("Linear {id}")
         }
         [host, ..]

@@ -1,4 +1,6 @@
 use super::*;
+use crate::tools::issue_key;
+const WORKSPACE: &str = "workspace";
 use crate::tools::{Create, Directory, IssueSearch, Project};
 use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use std::sync::{Arc, Mutex};
@@ -126,7 +128,7 @@ async fn live_directory_search_and_confirmed_creation_use_server_ids() -> Result
         .with_state(calls.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
-    client.linear_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    client.graphql_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let key = "reader:writer";
     assert!(
@@ -134,6 +136,7 @@ async fn live_directory_search_and_confirmed_creation_use_server_ids() -> Result
             .await
             .is_err()
     );
+    assert!(read(&client, key, "project", None).await.is_err());
     read(&client, key, WORKSPACE, None).await?;
     read(&client, "Bearer example", WORKSPACE, Some("ENG-42")).await?;
     let mut d = Directory {
@@ -240,7 +243,7 @@ async fn logs_distinguish_empty_and_partial_without_request_or_response_content(
     let (log, _guard) = crate::telemetry::capture::Capture::start();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
-    client.linear_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    client.graphql_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let replies = Arc::new(Mutex::new(vec![
         (401, json!({"errors":[{"message":"private-unauthorized"}]})),
         (400, json!({"errors":[{"message":"private-bad-request"}]})),
@@ -328,7 +331,7 @@ async fn temporary_graphql_errors_retry_reads_but_never_confirmed_writes() -> Re
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut client = crate::providers::new(reqwest::Client::builder().no_proxy().build()?);
-    client.linear_endpoint = Some(format!("http://{}", listener.local_addr()?));
+    client.graphql_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let key = "reader:writer";
     query(

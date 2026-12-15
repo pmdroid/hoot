@@ -218,3 +218,130 @@ async fn read_only_guidance_omits_protected_references_and_bounds_total_input() 
     }
     assert!(load(ALERT).await.is_err());
 }
+
+#[tokio::test]
+async fn large_catalog_expands_only_selected_schemas_across_turns() {
+    let w = generic::read_only();
+    let mut catalog = paired();
+    let provider = Arc::get_mut(&mut catalog)
+        .unwrap()
+        .providers
+        .iter_mut()
+        .find(|p| p.id == "datadog")
+        .unwrap();
+    let sample = provider
+        .tools
+        .iter()
+        .find(|t| t.name == "datadog_search_logs")
+        .unwrap()
+        .clone();
+    for i in 0..256 {
+        let mut t = sample.clone();
+        t.name = format!("datadog_fixture_{i}");
+        provider.tools.push(t);
+    }
+    let offer = Arc::new(catalog.offer(&w));
+    let host = Host::new(w);
+    let check = offer.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let builder = openrouter::builder(
+        "google/flash",
+        Arc::new(openrouter::Budget::new(
+            crate::limits::Policy::default().resolve("quick"),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(90),
+            true,
+            Arc::default(),
+        )),
+        Some(&offer),
+        move |request| {
+            let mut seen = seen.lock().unwrap();
+            let turn = seen.len();
+            seen.push(request);
+            let mut reply = match turn {
+                0 => batch(&[
+                    (DISCOVER, json!({"query":"datadog list monitors"})),
+                    (LOAD_SKILL, json!({"id":ALERT})),
+                ]),
+                1 => batch(&[
+                    (LOAD_SKILL, json!({"id":"datadog/analyze_latency"})),
+                    (LOAD_SKILL, json!({"id":"datadog/datadog"})),
+                    (LOAD_SKILL, json!({"id":MEMO})),
+                ]),
+                2 => batch(&[("memo_fixture_count_words", json!({"text":"hello world"}))]),
+                _ => text(),
+            };
+            if let Some(calls) = reply["choices"][0]["message"]["tool_calls"].as_array_mut() {
+                for (i, c) in calls.iter_mut().enumerate() {
+                    c["id"] = json!(format!("turn-{turn}-{i}"));
+                }
+            }
+            async move { Ok(reply) }
+        },
+        Arc::new(OnceLock::new()),
+        Arc::new(move |name, raw| check.validate(name, raw)),
+    )
+    .unwrap();
+    let rig = offer
+        .register(builder, Dispatch::Fake(host.clone()))
+        .build();
+    let result = rig
+        .prompt("Investigate")
+        .tool_concurrency(1)
+        .max_turns(5)
+        .await;
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(result.is_ok());
+    let initial = requests[0].to_string().len();
+    let omitted = 256 * sample.parameters.to_string().len();
+    assert!(initial < 8192 && initial * 20 < omitted);
+    assert_eq!(offered(&requests[0]).len(), 2);
+    let names = offered(&requests[1]);
+    assert_eq!(names.len(), 5);
+    assert!(names.iter().any(|n| n == "datadog_list_monitors"));
+    assert!(!names.iter().any(|n| n == "datadog_search_traces"));
+    let names = offered(&requests[2]);
+    assert_eq!(names.len(), 8);
+    for name in DATADOG.into_iter().chain(["memo_fixture_count_words"]) {
+        assert_eq!(names.iter().filter(|n| *n == name).count(), 1);
+    }
+    assert_eq!(host.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn discovery_never_authorizes_a_sibling_or_a_revoked_lookup() {
+    let (requests, result) = exchange(
+        &[],
+        bundled(),
+        true,
+        vec![batch(&[
+            (DISCOVER, json!({"query":"datadog_list_monitors"})),
+            ("datadog_list_monitors", json!({})),
+        ])],
+    )
+    .await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        result.err(),
+        Some(Failure::Stopped(crate::agent::Gap::Arguments))
+    );
+    let w = generic::read_only();
+    let offer = Arc::new(paired().offer(&w));
+    for q in ["memo_fixture_save", "../SKILL.md", "  ", "*"] {
+        assert!(!offer.valid(DISCOVER, &json!({"query":q}).to_string()));
+    }
+    let host = Host::new(w);
+    let defs = offer.tools(&host);
+    let query = json!({"query":"memo_fixture_count_words"});
+    call(&defs, DISCOVER, query.clone()).await.unwrap();
+    host.workspace
+        .lock()
+        .unwrap()
+        .grants
+        .0
+        .retain(|g| g.plugin != "memo_fixture");
+    assert!(call(&defs, DISCOVER, query).await.is_err());
+    assert_eq!(host.failure.get(), Some(&Failure::Revoked));
+    assert!(host.calls.lock().unwrap().is_empty());
+}

@@ -179,6 +179,7 @@ async fn failed_logs_are_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<(
     let cut =
         json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-CUT"}});
     p.providers.choices.lock().unwrap().extend([
+        batch(&[("load_skill", json!({"id":"datadog/datadog"}))]),
         batch(&[("datadog_list_monitors", json!({}))]),
         batch(&[(
             "datadog_search_logs",
@@ -196,10 +197,18 @@ async fn failed_logs_are_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<(
     )
     .await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 4);
-    assert!(prompts[3].get("tools").is_none());
-    let wire = prompts[3]["messages"].to_string();
+    assert_eq!(prompts.len(), 5);
+    assert!(prompts[4].get("tools").is_none());
+    let wire = prompts[4]["messages"].to_string();
     assert!(wire.contains("Checkout") && wire.contains("datadog_search_logs"));
+    assert!(
+        !wire.contains(
+            include_str!("../../plugins/datadog/SKILL.md")
+                .lines()
+                .next()
+                .unwrap()
+        )
+    );
     assert!(!wire.contains("PLANTED") && !wire.contains("operation_failed"));
     assert_eq!(p.providers.calls.lock().unwrap().len(), 2);
     let posts = p.slack.sent.lock().unwrap();

@@ -5,7 +5,7 @@ const api = "https://api.linear.app";
 export default defineAccess({
   plugin: "linear",
   origins: [api],
-  credential: credential.hostAuthorization({ scope: "workspace" }),
+  credential: credential.hostAuthorization({ scope: "workspace" }, "access"),
   operations: {
     setup_teams: http.graphql(api, "/graphql", documents.setup_teams, {
       steps: { setup_teams: [0] },

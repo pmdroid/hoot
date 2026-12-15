@@ -389,7 +389,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
     let [verb, arg] = words.as_slice() else {
         return Ok(None);
     };
-    if *verb == "unfollow" && crate::providers::linear::issue_key(arg).is_ok() {
+    if *verb == "unfollow" && crate::tools::issue_key(arg).is_ok() {
         let stopped=sqlx::query("UPDATE queue_runs SET watch=NULL,next_poll=NULL WHERE actor=$1 AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5 AND scope_revision=$6 AND watch->'action'->'Follow'->>'identifier'=$7")
  .bind(&j.actor).bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(&j.root).bind(j.scope_revision).bind(arg).execute(&app.db).await?;
         return Ok(Some(format!(

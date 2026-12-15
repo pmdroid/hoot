@@ -1,4 +1,4 @@
-//! Shared GitHub and Linear OAuth grants. Slack remains the dashboard identity.
+//! Shared OAuth grants. Slack remains the dashboard identity.
 use super::*;
 use axum::{extract::Query, response::Redirect};
 use chrono::Utc;
@@ -93,10 +93,10 @@ pub(super) async fn start(
 ) -> Response {
     let session = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
-    let (client, _) = client(&app, "linear").await?;
+    let (client, _) = client(&app, connection::id()).await?;
     let state = Uuid::new_v4().to_string();
     let mut pending = json!({"state":state,"writes":req.writes,"revision":req.revision,"expires":Utc::now().timestamp()+600});
-    let url = consent(&app, "linear", &client, &state, &mut pending)?;
+    let url = consent(&app, connection::id(), &client, &state, &mut pending)?;
     pending["url"] = json!(url.as_str());
     let saved=sqlx::query("UPDATE dashboard_session s SET linear_authorization=$1 FROM workspace w WHERE s.id=$2 AND s.team_id=w.team_id AND s.generation=w.generation AND w.revision=$3")
  .bind(pending).bind(session.id).bind(req.revision).execute(&app.db).await?;
@@ -112,13 +112,13 @@ pub(super) async fn callback(
     Query(q): Query<Callback>,
 ) -> Redirect {
     let start = std::time::Instant::now();
-    let span = tracing::info_span!("connection", provider = "linear");
+    let span = tracing::info_span!("connection", provider = connection::id());
     let result = tracing::Instrument::instrument(finish(&app, &headers, q), span).await;
-    crate::diag::connection("oauth.callback", "linear", start, &result);
+    crate::diag::connection("oauth.callback", connection::id(), start, &result);
     if result.is_ok() {
-        Redirect::to("/?linear=connected")
+        Redirect::to(&format!("/?{}=connected", connection::id()))
     } else {
-        Redirect::to("/?linear=failed")
+        Redirect::to(&format!("/?{}=failed", connection::id()))
     }
 }
 
@@ -134,15 +134,15 @@ async fn finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<(), ApiEr
         return Err(stale());
     }
 
-    let token = redeem(app, "linear", q, &pending).await?;
+    let token = redeem(app, connection::id(), q, &pending).await?;
     let id = Uuid::new_v4();
     let candidate = Candidate {
         session_id: session.id,
         generation: w.generation,
-        selection: Selection::App(Target::Linear(crate::providers::linear::WORKSPACE.into())),
+        selection: Selection::App(Target::Shared(connection::scope()?)),
         key: Bundle::seal(
             &app.config,
-            "linear",
+            connection::id(),
             w.revision,
             &id.to_string(),
             &token.encode()?,
@@ -271,12 +271,31 @@ async fn exchange(
             form.extend([("grant_type", "refresh_token"), ("refresh_token", refresh)])
         }
     }
-    let data = match provider {
-        "linear" => app.providers.linear_token(&form).await?,
-        "github" => app.providers.github_token(&form).await?,
-        _ => anyhow::bail!("unknown OAuth transport"),
+    let provider = credentials::oauth_form(provider)?.provider.as_str();
+    let data = app.providers.oauth_token(provider, &form).await?;
+    Token::parse(&data, granted_writes(provider, &data, writes)?)
+}
+
+fn granted_writes(provider: &str, data: &Value, requested: bool) -> anyhow::Result<bool> {
+    let spec = credentials::oauth(provider)?;
+    if spec.scopes.is_empty() && spec.write_scopes.is_empty() {
+        return Ok(false);
+    }
+    let Some(scope) = data.get("scope") else {
+        return Ok(requested && !spec.write_scopes.is_empty());
     };
-    Token::parse(&data, writes)
+    let scopes: Vec<_> = match scope {
+        Value::String(s) => s.split([',', ' ']).collect(),
+        Value::Array(items) => items
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<_>>()
+            .context("invalid OAuth scopes")?,
+        _ => anyhow::bail!("invalid OAuth scope"),
+    };
+    let granted = |s: &String| scopes.contains(&s.as_str());
+    ensure!(spec.scopes.iter().all(granted), "missing read scope");
+    Ok(requested && !spec.write_scopes.is_empty() && spec.write_scopes.iter().all(granted))
 }
 
 pub(super) async fn authorization(
@@ -284,18 +303,23 @@ pub(super) async fn authorization(
     provider: &str,
     revision: i64,
     raw: &str,
+    write: bool,
 ) -> anyhow::Result<String> {
+    let header = |token: Token| {
+        ensure!(!write || token.writes, "write permission revoked");
+        Ok(token.header())
+    };
     let token = decode(raw)?;
     if token.expires > Utc::now().timestamp() + 120 {
-        return Ok(token.header());
+        return header(token);
     }
     let start = std::time::Instant::now();
     let reason = match refresh(app, provider, revision).await {
         // Another worker already rotated the pair. Nothing was exchanged.
-        Ok((header, false)) => return Ok(header),
-        Ok((header, true)) => {
+        Ok((token, false)) => return header(token),
+        Ok((token, true)) => {
             crate::diag::connection_outcome("oauth.refresh", provider, start, None);
-            return Ok(header);
+            return header(token);
         }
         Err(Refresh::Client) => "client_missing",
         Err(Refresh::Grant) => "refresh_failed",
@@ -324,8 +348,8 @@ impl From<sqlx::Error> for Refresh {
     }
 }
 
-/// The current authorization header and whether this call exchanged a grant.
-async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(String, bool), Refresh> {
+/// The current token and whether this call exchanged a grant.
+async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(Token, bool), Refresh> {
     // Never acquire another database connection while holding the refresh lock.
     let creds = credentials::client(app, provider)
         .await?
@@ -341,7 +365,7 @@ async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(String, bo
         "active",
     )?))?;
     if current.expires > Utc::now().timestamp() + 120 {
-        return Ok((current.header(), false));
+        return Ok((current, false));
     }
     let next = exchange(
         app,
@@ -356,12 +380,31 @@ async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(String, bo
     sqlx::query("UPDATE connection_credentials SET key_id=$1,nonce=$2,ciphertext=$3 WHERE team_id=$4 AND provider=$6 AND revision=$5")
  .bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).bind(&app.config.team_id).bind(revision).bind(provider).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok((next.header(), true))
+    // Persist the rotated pair before touching workspace settings. The
+    // encrypted write bit fences commits even if this projection fails.
+    if provider == connection::id() && current.writes && !next.writes {
+        sqlx::query("UPDATE workspace SET linear_writes=false,revision=revision+1
+          WHERE team_id=$1 AND generation=$2 AND linear_key_revision=$3 AND linear_oauth AND linear_writes")
+        .bind(&app.config.team_id).bind(app.config.generation).bind(revision).execute(&app.db).await?;
+    }
+    Ok((next, true))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returned_scopes_only_narrow_consent() -> anyhow::Result<()> {
+        let writes =
+            |scope: Value, requested| granted_writes("linear", &json!({"scope":scope}), requested);
+        assert!(writes(json!("read,write"), true)?);
+        assert!(!writes(json!("read write"), false)?);
+        assert!(!writes(json!(["read", "issues:create"]), true)?);
+        assert!(writes(json!("write"), true).is_err());
+        assert!(writes(json!(null), true).is_err());
+        Ok(())
+    }
 
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires disposable PostgreSQL"]
@@ -406,7 +449,7 @@ mod tests {
             let mut tx = db.begin().await?;
             vault::replace(&app, &mut tx, plugin, "shared", 2, &fields).await?;
             tx.commit().await?;
-            let refreshed = authorization(&app, provider, 1, &old.encode()?).await?;
+            let refreshed = authorization(&app, provider, 1, &old.encode()?, false).await?;
             assert_eq!(refreshed, "Bearer rotated");
         }
         assert_eq!(
@@ -449,6 +492,35 @@ mod tests {
             URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
         );
         assert!(consent(&app, "unknown", "client", "state", &mut pending).is_err());
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn pending_read_only_callback_survives_restart(db: sqlx::PgPool) -> anyhow::Result<()> {
+        let old = crate::fixtures::app(db.clone()).await;
+        let headers = auth::admin_headers(&old).await;
+        let revision = workspace(&old).await?.revision;
+        let pending = json!({"state":"existing","writes":false,"revision":revision,"expires":Utc::now().timestamp()+600});
+        sqlx::query("UPDATE dashboard_session SET linear_authorization=$1")
+            .bind(pending)
+            .execute(&db)
+            .await?;
+        drop(old);
+        let app = crate::fixtures::app(db).await;
+        let callback = || Callback {
+            state: Some("existing".into()),
+            code: Some("good".into()),
+            installation_id: None,
+            setup_action: None,
+        };
+        finish(&app, &headers, callback())
+            .await
+            .map_err(|_| anyhow!("callback failed"))?;
+        assert!(finish(&app, &headers, callback()).await.is_err());
+        assert_eq!(secret(&app, "linear").await?, "Bearer original");
+        assert!(!workspace(&app).await?.linear_writes);
+        assert!(load_secret(&app, "linear", None, true).await.is_err());
         Ok(())
     }
 
@@ -545,6 +617,21 @@ mod tests {
         .await?;
         check(&app).await?;
         assert_eq!(secret(&app, "linear").await?, pair);
+        let before = stored_bundle(&app, "linear", None).await?;
+        sqlx::raw_sql("UPDATE workspace SET active=true;
+            INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
+            VALUES ('T1',1,'C1','ops',true,1,'mentions','{}'),('T1',1,'C2','other',true,2,'mentions','{linear}')").execute(&app.db).await?;
+        assert_eq!(run_secret(&app, "linear", 1).await?.as_str(), pair);
+        assert!(run_secret(&app, "linear", 2).await.is_err());
+        assert!(run_secret(&app, "linear", 3).await.is_err());
+        sqlx::query("UPDATE channel_grants SET connection_revision=99 WHERE plugin_id='linear'")
+            .execute(&app.db)
+            .await?;
+        assert!(run_secret(&app, "linear", 1).await.is_err());
+        assert_eq!(
+            stored_bundle(&app, "linear", None).await?.ciphertext,
+            before.ciphertext
+        );
         assert!(fake.grants.lock().unwrap().is_empty());
         Ok(())
     }
@@ -609,6 +696,27 @@ mod tests {
         let next = decode(&stored.open(&app.config, "linear", "active")?)?;
         assert_eq!(next.refresh, "refresh2");
         assert!(!next.writes);
+        assert!(load_secret(&app, "linear", None, true).await.is_err());
+        // A write-enabled grant can lose write scope during renewal.
+        let mut token = token;
+        token.writes = true;
+        let old = Bundle::seal(&app.config, "linear", 1, "active", &token.encode()?)?;
+        sqlx::query(
+            "UPDATE connection_credentials SET nonce=$1,ciphertext=$2 WHERE provider='linear'",
+        )
+        .bind(old.nonce)
+        .bind(old.ciphertext)
+        .execute(&app.db)
+        .await?;
+        sqlx::query("UPDATE workspace SET linear_writes=true,linear_scope='workspace'")
+            .execute(&app.db)
+            .await?;
+        *fake.refresh_scope.lock().unwrap() = Some("read".into());
+        assert!(load_secret(&app, "linear", None, true).await.is_err());
+        assert!(!workspace(&app).await?.linear_writes);
+        assert_eq!(secret(&app, "linear").await?, "Bearer rotated");
+        assert!(load_secret(&app, "linear", None, true).await.is_err());
+        assert_eq!(fake.grants.lock().unwrap().len(), 2);
         Ok(())
     }
 }

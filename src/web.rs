@@ -100,11 +100,13 @@ async fn guide(Path(name): Path<String>) -> Response {
         "installation" => include_str!(concat!(env!("OUT_DIR"), "/installation.html")),
         "slack" => include_str!(concat!(env!("OUT_DIR"), "/slack.html")),
         "openrouter" => include_str!(concat!(env!("OUT_DIR"), "/openrouter.html")),
-        "github" => include_str!(concat!(env!("OUT_DIR"), "/github.html")),
-        "linear" => include_str!(concat!(env!("OUT_DIR"), "/linear.html")),
-        "datadog" => include_str!(concat!(env!("OUT_DIR"), "/datadog.html")),
-        "sentry" => include_str!(concat!(env!("OUT_DIR"), "/sentry.html")),
-        _ => return StatusCode::NOT_FOUND.into_response(),
+        _ => {
+            const GUIDES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/guides.rs"));
+            let Some((_, page)) = GUIDES.iter().find(|(id, _)| *id == name) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            *page
+        }
     };
     Html(page).into_response()
 }

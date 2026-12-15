@@ -195,6 +195,26 @@ pub(crate) async fn invoke(
 mod tests {
     use super::*;
     #[test]
+    fn identity_operation_requires_independent_approval() -> Result<()> {
+        let mut paired: Declaration = serde_json::from_value(json!({
+            "version":1,"plugin":"paired_fixture","origins":["https://fixture.example"],
+            "credential":{"kind":"host_authorization","fields":[],"resource":{"scope":"account"},"pair_identity":"who"},
+            "operations":{"who":{"access":"read","method":"POST","origin":"https://fixture.example","route":"/graphql","body":true,"graphql":"query Who { account { id } }","steps":{"who":[0]},"query":[],"max_bytes":1024,"timeout_ms":500}}
+        }))?;
+        let approval = serde_json::from_value(json!({
+            "origins":["https://fixture.example"],"operations":{"who":"read"},
+            "credential":{"kind":"host_authorization","resource":{"scope":"account"},"pair_identity":"who"}
+        }))?;
+        let admit = |d: &Declaration| crate::broker::policy::admit(d, Some(&approval));
+        admit(&paired)?;
+        if let Credential::HostAuthorization { pair_identity, .. } = &mut paired.credential {
+            *pair_identity = Some("unreviewed".into());
+        }
+        assert!(admit(&paired).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn only_approved_steps_can_use_a_host_credential() -> Result<()> {
         let d: Declaration = serde_json::from_value(json!({
           "version":1,"plugin":"workflow_fixture","origins":["https://fixture.example"],
