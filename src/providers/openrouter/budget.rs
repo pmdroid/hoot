@@ -28,12 +28,14 @@ pub(crate) struct Budget {
     deadline: Instant,
     pub(super) tools: bool,
     stats: Arc<agent::Stats>,
+    pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
 }
 
 impl Budget {
     pub fn new(deadline: Instant, tools: bool, stats: Arc<agent::Stats>) -> Self {
         Self {
             state: Mutex::default(),
+            recall: None,
             deadline,
             tools,
             stats,
@@ -135,6 +137,19 @@ impl Budget {
         F: Fn(Value) -> M,
         M: Future<Output = Result<Value, Failure>>,
     {
+        if !final_round && let Some(scope) = &self.recall {
+            let cap = REQUEST_CAP - HEADROOM * usize::from(self.tools) - 256;
+            if body.to_string().len() > cap
+                && let Some(tools) = body["tools"].as_array_mut()
+            {
+                tools.retain(|t| {
+                    !t["function"]["name"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("memory_"))
+                });
+            }
+            crate::recall::attach(&scope.0, &scope.1, &mut body, cap).await;
+        }
         // Registered tool names from Rig's request, never model text.
         let tools = body["tools"].clone();
         let offered: Vec<&str> = tools

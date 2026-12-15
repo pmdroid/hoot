@@ -560,7 +560,7 @@ fn validate_tool(
         "tool name {name}"
     );
     ensure!(
-        !super::extra::host_owned(&name),
+        !super::extra::host_owned(&name) && !name.starts_with("memory_"),
         "{name} is a host-owned tool"
     );
     ensure!(names.insert(name.clone()), "duplicate tool {name}");
@@ -686,6 +686,9 @@ impl Offer {
             } else {
                 Effect::Read
             });
+        }
+        if super::memory::valid(name, raw) {
+            return Some(Effect::Read);
         }
         if !extra::host_owned(name) || !raw.trim_start().starts_with('{') {
             return None;

@@ -927,7 +927,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
         assert_eq!(injected.len(), 1);
         assert_eq!(injected[0]["role"], "tool");
     }
-    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 29);
+    assert_eq!(prompts[0]["tools"].as_array().unwrap().len(), 31);
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
     let calls = p.providers.calls.lock().unwrap();
     assert_eq!(
@@ -2042,6 +2042,7 @@ async fn journal_traces_success_denial_retry_and_silence_without_content(db: PgP
 
 mod grants;
 
+mod recall;
 mod visuals;
 
 #[sqlx::test]

@@ -2,6 +2,7 @@
 //! thread and scoped callbacks. Neither credentials nor routing come from the model.
 mod apps;
 mod extra;
+mod memory;
 pub(crate) mod plugin;
 mod trace;
 pub(crate) use plugin::Catalog;
@@ -124,7 +125,7 @@ pub(crate) fn valid_arguments(name: &str, raw: &str) -> bool {
     // Serde also accepts positional arrays for structs, but tools require objects.
     // Migrated providers such as Sentry are checked by their declarations.
     raw.trim_start().starts_with('{')
-        && (apps::valid(name, raw) || extra::parse(name, raw).is_some())
+        && (memory::valid(name, raw) || apps::valid(name, raw) || extra::parse(name, raw).is_some())
 }
 
 /// A fixed sub-class for arguments the host refused, for logs and
@@ -164,7 +165,9 @@ impl AgentHook for StopOnToolFailure {
             let Some(result) = event.tool_result().filter(|r| r.is_success()) else {
                 return OutcomeAction::stop("Tool unavailable");
             };
-            self.0.record(name, result.output().render());
+            if !memory::owned(name) {
+                self.0.record(name, result.output().render());
+            }
         }
         OutcomeAction::proceed()
     }
@@ -265,6 +268,7 @@ where
         );
     }
     // One live snapshot selects tools and guidance. Every call rechecks access.
+    let recall_scope = scope.clone().filter(|_| snapshot.is_none());
     let live = match (scope.as_ref().filter(|_| tools), snapshot) {
         (Some(_), Some(w)) => Some(w),
         (Some(scope), None) => Some(
@@ -304,11 +308,9 @@ where
         let offer = offer.clone();
         Arc::new(move |name: &str, raw: &str| offer.validate(name, raw))
     };
-    let budget = Arc::new(openrouter::Budget::new(
-        input.deadline,
-        tools,
-        stats.clone(),
-    ));
+    let mut budget = openrouter::Budget::new(input.deadline, tools, stats.clone());
+    budget.recall = recall_scope;
+    let budget = Arc::new(budget);
     let complete = Arc::new(complete);
     let send = complete.clone();
     let mut builder = openrouter::builder(
@@ -323,6 +325,7 @@ where
 
     if tools {
         if let Some(scope) = scope {
+            builder = memory::register(builder, scope.clone());
             let ctx = extra::Context {
                 scope,
                 notes: notes.clone(),
