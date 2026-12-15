@@ -67,7 +67,8 @@
       "github_get_workflow_job": "job",
       "github_list_commits": "commits",
       "github_list_commit_pull_requests": "commit_pulls",
-      "github_list_commit_statuses": "statuses"
+      "github_list_commit_statuses": "statuses",
+      "github_list_check_annotations": "annotations"
     },
     "linear": {
       "linear_add_comment": "Comment",

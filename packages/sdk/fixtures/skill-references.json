@@ -68,7 +68,8 @@
         "github_list_workflow_jobs",
         "github_get_workflow_job",
         "github_list_commits",
-        "github_list_commit_statuses"
+        "github_list_commit_statuses",
+        "github_list_check_annotations"
       ]
     },
     {
