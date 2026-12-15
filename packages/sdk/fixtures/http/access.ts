@@ -55,6 +55,9 @@ export const keys = defineAccess({
   operations: { metrics: http.get(API, "/v1/metrics", { query: ["from"] }) },
 });
 
+const GRAPH_QUERY =
+  "query Shared($owner: String!, $term: String, $other: String) { items(owner: $owner, term: $term, other: $other) { id } }";
+
 /** A host-held private key exchanged for an installation token, as GitHub Apps do. */
 export const signed = defineAccess({
   plugin: "app_fixture",
@@ -74,6 +77,7 @@ export const signed = defineAccess({
     repo: http.get(API, "/repos/{owner}/{repo}"),
     extra: http.get(API, "/extra/{owner}"),
     plain: http.get(API, "/plain/{owner}"),
+    graph: http.graphql(API, "/graphql", GRAPH_QUERY),
   },
   connection: {
     resource: "owner",
@@ -87,11 +91,11 @@ export const signed = defineAccess({
       extra: { permissions: { deployments: "read" } },
     },
     exhausted_header: "x-fixture-remaining",
-    omit: [],
+    omit: ["url"],
     paths: {},
     citations: {},
     labels: {},
-    patterns: { owner: "[a-z0-9-]+" },
+    patterns: { owner: "[a-z0-9-]+", term: "[a-z0-9-]+" },
   },
 });
 

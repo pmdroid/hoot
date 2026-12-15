@@ -5,7 +5,7 @@ use crate::providers::apps::Summary;
 use manifest::{Connection, Credential};
 
 impl Connection {
-    fn matches(&self, key: &str, value: &str) -> bool {
+    pub(super) fn matches(&self, key: &str, value: &str) -> bool {
         self.patterns.get(key).is_some_and(|pattern| {
             crate::plugins::whole_matches(pattern, &[value]).is_some_and(|v| v == [true])
         })
@@ -224,7 +224,7 @@ impl Broker {
                 "unexpected read"
             );
             let op = d.operations.get(&name).context("unknown read")?;
-            let mut plan = Self::validate(&self.resource, d, &name, op, step, Value::Null, source)?;
+            let mut plan = Self::validate(resource, d, &name, op, step, Value::Null, source)?;
             if let Some(value) = plan.params.get(&c.resource) {
                 ensure!(value == &resource[&c.resource], "changed resource")
             }

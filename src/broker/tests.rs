@@ -29,7 +29,8 @@ pub(crate) const FIXTURE_APPROVAL: &str = r#"{
     },
     "app_fixture": {
       "origins": ["https://api.fixture.example"],
-      "operations": {"setup": "read", "members": "read", "repo": "read", "extra": "read", "plain": "read"},
+      "operations": {"setup": "read", "members": "read", "repo": "read", "extra": "read", "plain": "read", "graph": "read"},
+      "graphql": {"graph": "query Shared($owner: String!, $term: String, $other: String) { items(owner: $owner, term: $term, other: $other) { id } }"},
       "credential": {"kind": "private_key",
         "exchange": "https://api.fixture.example/app/installations/{installation}/access_tokens"},
       "oauth": {"fixture_oauth": {
@@ -47,15 +48,16 @@ pub(crate) const FIXTURE_APPROVAL: &str = r#"{
           "extra": {"permissions": {"deployments": "read"}}
         },
         "exhausted_header": "x-fixture-remaining",
-        "omit": [],
+        "omit": ["url"],
         "paths": {},
         "citations": {},
         "labels": {},
-        "patterns": {"owner": "[a-z0-9-]+"}
+        "patterns": {"owner": "[a-z0-9-]+", "term": "[a-z0-9-]+"}
       }
     }
   }
 }"#;
+const APP_GRAPHQL: &str = "query Shared($owner: String!, $term: String, $other: String) { items(owner: $owner, term: $term, other: $other) { id } }";
 const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/access-fixtures.json"));
 const PUBLIC: &str = "https://hoot.example";
 
@@ -252,6 +254,25 @@ async fn handle(
                 json!({"query": "checkout"})
             );
             json(200, json!({"items": [{"id": "s1"}]}))
+        }
+        ("POST", "/graphql") if auth == "Bearer installation-token" => {
+            assert_eq!(headers["authorization"], "Bearer installation-token");
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req["query"], APP_GRAPHQL);
+            let variables = &req["variables"];
+            if variables["term"] == "errors" {
+                return json(200, json!({"errors": [{"message": "private-bad"}]}));
+            }
+            if variables["term"] == "partial" {
+                return json(
+                    200,
+                    json!({"errors": [{"message": "private-bad"}], "data": {"items": []}}),
+                );
+            }
+            json(
+                200,
+                json!({"data": {"items": [{"id": "g1", "url": "omit", "term": variables["term"]}]}}),
+            )
         }
         ("POST", "/graphql") if authorized => {
             let req: Value = serde_json::from_slice(&body).unwrap();
@@ -965,6 +986,117 @@ async fn text_reads_follow_one_redirect_and_return_bounded_tails() {
         assert!(!format!("{error:?}").contains("PLANTED"));
     }
     assert!(!format!("{:?}", capture.events()).contains("PLANTED"));
+    server.abort();
+}
+
+#[test]
+fn shared_connection_graphql_documents_and_shapes_are_pinned() {
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let index = manifest["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["plugin"] == "app_fixture")
+        .unwrap();
+    let check = |changed: &Value| {
+        manifest::parse(&changed.to_string())
+            .unwrap()
+            .plugins
+            .iter()
+            .find(|p| p.plugin == "app_fixture")
+            .unwrap()
+            .check()
+    };
+    assert!(check(&manifest).is_ok());
+    // Mutation, POST without a document, write, prerequisite and discovery.
+    for edit in [
+        json!({"operations": {"graph": {"access": "write", "method": "POST", "origin": "https://api.fixture.example", "route": "/graphql", "body": true, "graphql": "mutation M { add { ok } }", "steps": {}, "success_field": null, "lookup": null, "query": [], "max_bytes": 262144, "timeout_ms": 12000}}}),
+        json!({"operations": {"graph": {"access": "read", "method": "POST", "origin": "https://api.fixture.example", "route": "/graphql", "body": true, "graphql": null, "steps": {}, "success_field": null, "lookup": null, "query": [], "max_bytes": 262144, "timeout_ms": 12000}}}),
+    ] {
+        let mut changed = manifest.clone();
+        changed["plugins"][index]["operations"]["graph"] = edit["operations"]["graph"].clone();
+        assert!(check(&changed).is_err(), "{edit}");
+    }
+    for path in ["/connection/prerequisites", "/connection/discovery"] {
+        let mut changed = manifest.clone();
+        *changed["plugins"][index].pointer_mut(path).unwrap() = if path.ends_with("prerequisites") {
+            json!(["members", "graph"])
+        } else {
+            json!("graph")
+        };
+        assert!(check(&changed).is_err(), "{path}");
+    }
+    // The approved document is pinned; changing it requires approval again.
+    let mut changed = manifest.clone();
+    changed["plugins"][index]["operations"]["graph"]["graphql"] =
+        json!("query Shared($owner: String!) { items(owner: $owner) { id } }");
+    let approvals = policy::parse(FIXTURE_APPROVAL).unwrap();
+    let bad = Registry::new(manifest::parse(&changed.to_string()).unwrap(), &approvals);
+    assert!(bad.get("app_fixture").is_err());
+    let mut approval: Value = serde_json::from_str(FIXTURE_APPROVAL).unwrap();
+    approval["plugins"]["app_fixture"]["graphql"]["graph"] = json!("query Shared { items { id } }");
+    let bad = Registry::new(
+        manifest::parse(&manifest.to_string()).unwrap(),
+        &policy::parse(&approval.to_string()).unwrap(),
+    );
+    assert!(bad.get("app_fixture").is_err());
+}
+
+#[tokio::test]
+async fn shared_connection_graphql_posts_the_approved_document_and_variables() {
+    let (service, url, server) = serve().await;
+    let key = app_fixture_key(&service).await;
+    let b = broker(&Memory::default(), &url);
+    let resource = json!({"owner": "acme"});
+    let graph = |args: Value| {
+        let b = &b;
+        let key = key.clone();
+        let resource = resource.clone();
+        async move {
+            b.connected_read("app_fixture", "graph", args, &resource, &key)
+                .await
+        }
+    };
+    let ok = graph(json!({})).await.unwrap();
+    assert_eq!(ok.data["data"]["items"][0]["id"], "g1");
+    assert!(!ok.data.to_string().contains("omit"));
+    assert!(
+        service
+            .log
+            .lock()
+            .unwrap()
+            .contains(&"POST /graphql".into())
+    );
+    assert_eq!(
+        service.exchanges.lock().unwrap().last().unwrap(),
+        &json!({"permissions": {"contents": "read"}})
+    );
+    assert_eq!(
+        graph(json!({"term": "ok"})).await.unwrap().data["data"]["items"][0]["term"],
+        "ok"
+    );
+
+    let before = service.log.lock().unwrap().len();
+    let exchanges = service.exchanges.lock().unwrap().len();
+    for (args, message) in [
+        (json!({"variables": {}}), "changed resource"),
+        (json!({"variables": {"owner": "other"}}), "changed resource"),
+        (json!({"term": "BAD!"}), "invalid variable"),
+        (
+            json!({"variables": {"owner": "acme", "other": "ok"}}),
+            "invalid variable",
+        ),
+    ] {
+        let error = graph(args).await.err().unwrap();
+        assert_eq!(error.to_string(), message);
+    }
+    assert_eq!(service.log.lock().unwrap().len(), before);
+    assert_eq!(service.exchanges.lock().unwrap().len(), exchanges);
+    for term in ["errors", "partial"] {
+        let error = graph(json!({"term": term})).await.err().unwrap();
+        assert_eq!(error.to_string(), "GraphQL request rejected");
+        assert!(!error.to_string().contains("private"));
+    }
     server.abort();
 }
 
