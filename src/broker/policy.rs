@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use super::manifest::{Access, Credential, Declaration};
+use super::manifest::{Access, Credential, Declaration, TextRead};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +38,8 @@ pub(crate) struct Approval {
     pub routes: BTreeMap<String, String>,
     pub mcp: BTreeMap<String, String>,
     pub mcp_tools: BTreeMap<String, String>,
+    #[serde(default)]
+    pub text: BTreeMap<String, TextRead>,
     #[serde(rename = "routeFields")]
     pub route_fields: Vec<String>,
     /// Every operation by name with its reviewed read/write class.
@@ -116,6 +118,10 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
         ensure!(
             op.mcp_tool.as_ref() == approval.mcp_tools.get(name),
             "unapproved MCP tool"
+        );
+        ensure!(
+            op.text.as_ref() == approval.text.get(name),
+            "unapproved text read"
         );
         if !approval.routes.is_empty() || op.mcp.is_some() || !declaration.route_fields.is_empty() {
             ensure!(

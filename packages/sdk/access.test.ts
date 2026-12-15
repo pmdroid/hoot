@@ -36,6 +36,12 @@ test("fixture declarations produce a versioned, deterministic manifest", () => {
     max_bytes: 262144,
     timeout_ms: 12000,
   });
+  expect(oauth.operations.log).toMatchObject({
+    text: {
+      redirect_hosts: ["logs.fixture.example", "*.cdn.fixture.example"],
+      tail_bytes: 1024,
+    },
+  });
   expect(oauth.operations.search).toMatchObject({ access: "read", method: "POST", body: true });
   expect(oauth.operations.create).toMatchObject({ access: "write", timeout_ms: 5000 });
   expect(oauth.operations.graph).toMatchObject({ access: "read", method: "POST", query: [] });
@@ -227,6 +233,56 @@ test("limits and GraphQL documents are bounded and classified", () => {
     "query Q { a }\u0000",
   ])
     expect(() => http.graphql(API, "/g", bad)).toThrow();
+});
+
+test("text reads require GET, bounded redirect hosts and a bounded tail", () => {
+  const text = {
+    redirect_hosts: ["logs.fixture.example", "*.cdn.fixture.example"],
+    tail_bytes: 1024,
+  };
+  const op = http.get(API, "/log", { text });
+  expect(op).toMatchObject({ text });
+  const access = defineAccess({
+    plugin: "sample",
+    origins: [API],
+    credential: credential.apiKey({
+      fields: [{ name: "key", label: "Key", kind: "secret", max_bytes: 64 }],
+      headers: [{ name: "X-Key", field: "key" }],
+    }),
+    operations: { log: op },
+  });
+  expect(JSON.parse(accessManifest([access])).plugins[0].operations.log.text).toEqual(text);
+  expect(() => http.post("read", API, "/log", { text })).toThrow();
+  expect(() => http.post("write", API, "/log", { text })).toThrow();
+  const badTexts = [
+    null,
+    {},
+    { redirect_hosts: [], tail_bytes: 1024 },
+    {
+      redirect_hosts: ["a.example", "b.example", "c.example", "d.example", "e.example"],
+      tail_bytes: 1024,
+    },
+    { redirect_hosts: ["*"], tail_bytes: 1024 },
+    { redirect_hosts: ["*.com"], tail_bytes: 1024 },
+    { redirect_hosts: ["127.0.0.1"], tail_bytes: 1024 },
+    { redirect_hosts: ["https://logs.fixture.example"], tail_bytes: 1024 },
+    { redirect_hosts: ["logs.fixture.example:443"], tail_bytes: 1024 },
+    { redirect_hosts: ["UPPER.example"], tail_bytes: 1024 },
+    { redirect_hosts: ["logs.fixture.example"], tail_bytes: 0 },
+    { redirect_hosts: ["logs.fixture.example"], tail_bytes: 65537 },
+    { redirect_hosts: ["logs.fixture.example"], tail_bytes: 1.5 },
+    { redirect_hosts: ["logs.fixture.example"], tail_bytes: 1024, extra: true },
+    { redirect_hosts: ["logs.fixture.example"] },
+  ];
+  for (const bad of badTexts) expect(() => http.get(API, "/log", { text: bad as never })).toThrow();
+  expect(
+    http.get(API, "/log", {
+      text: { redirect_hosts: ["*.githubusercontent.com"], tail_bytes: 65536 },
+    }).text,
+  ).toEqual({
+    redirect_hosts: ["*.githubusercontent.com"],
+    tail_bytes: 65536,
+  });
 });
 
 test("credentials are placed only into declared, non-reserved headers", () => {

@@ -34,6 +34,20 @@ export default defineHttpPlugin("http_fixture", {
         : null,
     project: (_, _args, pages) => ({ title: text(pages.at(-1).title) }),
   },
+  log: {
+    plan: (args) => ({ params: { project: text(args.project) } }),
+    project: (data) => {
+      if (
+        typeof data?.text !== "string" ||
+        data.text.length > 65536 ||
+        typeof data.truncated !== "boolean" ||
+        !Number.isSafeInteger(data.bytes) ||
+        data.bytes < 0
+      )
+        throw new Error("Invalid log response");
+      return { text: data.text, truncated: data.truncated, bytes: data.bytes };
+    },
+  },
   search: { plan: (args) => ({ body: { query: text(args.query) } }), project: items },
   mcpSearch: {
     plan: (args) => mcp.callTool("lookup", { query: text(args.query) }),

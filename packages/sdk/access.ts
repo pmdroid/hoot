@@ -43,6 +43,13 @@ export const MAX_TIMEOUT_MS = 30_000;
 
 export type Access = "read" | "write";
 
+export interface TextReadOptions {
+  /** Exact hosts or `*.suffix` hosts allowed for one follow-up redirect. */
+  redirect_hosts: string[];
+  /** Bytes of the text tail to keep, 1 to 65,536. */
+  tail_bytes: number;
+}
+
 export interface OperationOptions {
   /** Opt in to stateless MCP negotiation on a JSON POST. */
   mcp?: typeof mcp.version;
@@ -60,6 +67,8 @@ export interface OperationOptions {
   maxBytes?: number;
   /** Whole-request deadline. Defaults to 12 seconds. */
   timeoutMs?: number;
+  /** Read a plain-text tail, optionally following one redirect to a listed host. */
+  text?: TextReadOptions;
 }
 
 function fail(message: string): never {
@@ -130,6 +139,39 @@ function limits({ query = [], maxBytes = 256 * 1024, timeoutMs = 12_000 }: Opera
   return { query: [...query], max_bytes: maxBytes, timeout_ms: timeoutMs };
 }
 
+const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function redirectHost(raw: unknown) {
+  if (typeof raw !== "string" || !raw || raw.length > 253) return false;
+  const wildcard = raw.startsWith("*.");
+  const host = wildcard ? raw.slice(2) : raw;
+  if (!host || host.includes("*") || host.length > 253) return false;
+  const labels = host.split(".");
+  if (wildcard && labels.length < 2) return false;
+  if (!labels.every((label) => HOST_LABEL.test(label))) return false;
+  return !/^\d+(?:\.\d+){3}$/.test(host);
+}
+
+function textOptions(method: Method, access: Access, options: OperationOptions) {
+  if (options.text === undefined) return {};
+  if (method !== "GET" || access !== "read") fail("text requires a GET read operation");
+  const text = options.text as unknown;
+  if (
+    !object(text) ||
+    Object.keys(text).some((key) => key !== "redirect_hosts" && key !== "tail_bytes") ||
+    !Object.hasOwn(text, "redirect_hosts") ||
+    !Object.hasOwn(text, "tail_bytes")
+  )
+    fail("text options");
+  const hosts = text.redirect_hosts;
+  if (!Array.isArray(hosts) || hosts.length < 1 || hosts.length > 4 || !hosts.every(redirectHost))
+    fail("text redirect hosts");
+  const tail = text.tail_bytes;
+  if (!Number.isSafeInteger(tail) || (tail as number) < 1 || (tail as number) > 65_536)
+    fail("text tail size");
+  return { text: { redirect_hosts: [...hosts], tail_bytes: tail as number } };
+}
+
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 function rest(
@@ -158,6 +200,7 @@ function rest(
     ...(options.regions && { regions: options.regions }),
     ...(options.clock && { clock: true }),
     ...(options.defaultRead && { default_read: true }),
+    ...textOptions(method, access, options),
     ...limits(options),
   };
 }

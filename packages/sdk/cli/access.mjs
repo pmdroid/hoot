@@ -65,6 +65,7 @@ export function permissions(input, setup) {
       "query",
       "max_bytes",
       "timeout_ms",
+      "text",
     ]);
   return JSON.parse(accessManifest([access]));
 }

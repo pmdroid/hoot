@@ -22,6 +22,12 @@ export const oauth = defineAccess({
       timeoutMs: 500,
       maxBytes: 1024,
     }),
+    log: http.get(API, "/v1/projects/{project}/log", {
+      text: {
+        redirect_hosts: ["logs.fixture.example", "*.cdn.fixture.example"],
+        tail_bytes: 1024,
+      },
+    }),
     search: http.post("read", API, "/v1/search", { maxBytes: 65536 }),
     graph: http.graphql(
       API,
