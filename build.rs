@@ -54,6 +54,14 @@ fn main() {
     }
 
     let output = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    assert!(
+        Command::new("bun")
+            .arg("packages/sdk/release-build.ts")
+            .arg(&output)
+            .status()
+            .expect("Build release sources")
+            .success()
+    );
     let auth = Command::new("bun")
         .arg("packages/sdk/auth-build.ts")
         .arg(output.join("auth.json"))

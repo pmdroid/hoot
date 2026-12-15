@@ -3,7 +3,9 @@ import { encode } from "./setup";
 import { Notice, useDashboard } from "./shared";
 
 type Pending = { id: string; plugin: string; source: string };
+type Evidence = { account?: string; integrity?: string; reference?: string; notes?: string };
 type Installed = {
+  update?: { failed: boolean; version?: string; digest?: string; notes?: string };
   plugin: string;
   version: string;
   state: string;
@@ -15,6 +17,19 @@ type Installed = {
   previous: string | null;
 };
 type Inventory = {
+  sources?: { id: string; label: string; placeholder: string }[];
+  discovery?: {
+    plugin: string;
+    name: string;
+    version: string;
+    state: string;
+    runtime: string;
+    source: string;
+    tools: number;
+    digest: string;
+    evidence?: Evidence;
+  }[];
+
   pending: Pending[];
   installed: Installed[];
   workers: (Record<string, number> | null)[];
@@ -33,8 +48,16 @@ type Release = {
     capabilities: string[];
     operation: string;
   }[];
-  skills: { name: string; description: string; default: boolean; tools: { name: string }[] }[];
+  skills: {
+    id: string;
+    name: string;
+    description: string;
+    default: boolean;
+    tools: { name: string }[];
+  }[];
   auth: unknown;
+  sections: unknown;
+  bodies?: Record<string, string>;
 };
 type Review = Pending & {
   action: string;
@@ -42,7 +65,8 @@ type Review = Pending & {
   candidate: Release;
   prior: Release | null;
   priorSource: string | null;
-  evidence?: { account?: string; integrity: string } | null;
+  evidence?: Evidence | null;
+  saved: boolean;
 };
 
 function permissions(r: Release) {
@@ -80,6 +104,11 @@ function ReviewDetails({
 }) {
   const { candidate, prior } = review;
   const [approved, setApproved] = useState(false);
+  const incompatible =
+    review.saved &&
+    prior &&
+    (JSON.stringify(prior.auth) !== JSON.stringify(candidate.auth) ||
+      JSON.stringify(prior.sections) !== JSON.stringify(candidate.sections));
   const before = prior ? permissions(prior) : [];
   const after = permissions(candidate);
   return (
@@ -103,14 +132,37 @@ function ReviewDetails({
           : "Bundle hashes checked."}{" "}
         Compare the SHA-256 digest with a trusted copy.
       </p>
-      {review.evidence && (
+      {review.evidence?.integrity && (
         <details>
           <summary>npm registry evidence</summary>
           <p>Reported publisher · {review.evidence.account ?? "Unknown"}</p>
           <code>{review.evidence.integrity}</code>
         </details>
       )}
+      {review.evidence?.reference && <p>Release and asset · {review.evidence.reference}</p>}
+      {review.evidence?.notes && <p>Release notes · {review.evidence.notes}</p>}
       <code>{review.digest}</code>
+      {incompatible && (
+        <p role="alert">
+          Saved settings conflict with this release. Disconnect the app before changing its setup
+          fields.
+        </p>
+      )}
+      {prior && (
+        <details>
+          <summary>Setup fields and skill changes</summary>
+          {(["sections", "auth", "skills", "bodies"] as const).map(
+            (key) =>
+              JSON.stringify(prior[key]) !== JSON.stringify(candidate[key]) && (
+                <div key={key}>
+                  <strong>{key}</strong>
+                  <p>Previous · {JSON.stringify(prior[key])}</p>
+                  <p>Proposed · {JSON.stringify(candidate[key])}</p>
+                </div>
+              ),
+          )}
+        </details>
+      )}
       <h3>Network and credentials</h3>
       <div>
         {candidate.access.origins.join(", ")} · {candidate.access.credential.kind} ·{" "}
@@ -156,6 +208,12 @@ function ReviewDetails({
         <div key={s.name}>
           <strong>{s.name}</strong> · {s.default ? "Default" : "Optional"}
           <p>{s.description}</p>
+          {candidate.bodies && (
+            <details>
+              <summary>Read instructions</summary>
+              <div style={{ whiteSpace: "pre-wrap" }}>{candidate.bodies[s.id]}</div>
+            </details>
+          )}
           <small>{s.tools.map((t) => t.name).join(", ")}</small>
         </div>
       ))}
@@ -168,7 +226,11 @@ function ReviewDetails({
         I approve these capabilities and credential destinations
       </label>
       <div className="row">
-        <button className="button primary" disabled={!approved} onClick={onApprove}>
+        <button
+          className="button primary"
+          disabled={!approved || !!incompatible}
+          onClick={onApprove}
+        >
           Approve {review.action}
         </button>
         <button className="button" onClick={onCancel}>
@@ -185,6 +247,14 @@ export function InstallApps() {
   const [review, setReview] = useState<Review>();
   const [error, setError] = useState<unknown>();
   const [source, setSource] = useState("npm");
+  const [query, setQuery] = useState("");
+  const resolver = inventory?.sources?.find((item) => item.id === source);
+  const matches = inventory?.discovery?.filter((item) =>
+    [item.plugin, item.name, item.source, item.version, item.state]
+      .join(" ")
+      .toLowerCase()
+      .includes(query.trim().toLowerCase()),
+  );
   const [open, setOpen] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
@@ -234,6 +304,53 @@ export function InstallApps() {
           {open ? "Close" : "Install or update"}
         </button>
       </div>
+      {matches && (
+        <details>
+          <summary>Discover plugins</summary>
+          <label>
+            Search plugins
+            <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} />
+          </label>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit,minmax(min(100%,16rem),1fr))",
+              gap: "1rem",
+            }}
+          >
+            {matches.map((item, index) => (
+              <article
+                className="panel pad stack"
+                style={{ overflowWrap: "anywhere" }}
+                key={item.digest + index}
+              >
+                <strong>
+                  {item.name || item.plugin} · {item.version}
+                </strong>
+                <span>
+                  {item.source === "embedded" ? "Bundled" : item.source} ·{" "}
+                  {item.state === "removed"
+                    ? "Uninstalled"
+                    : item.state === "pending"
+                      ? "Awaiting approval"
+                      : "Installed · " + item.state}
+                </span>
+                <span>
+                  {item.tools} tools ·{" "}
+                  {item.runtime ? "Runtime " + item.runtime : "Built into Hoot"}
+                </span>
+                <details>
+                  <summary>Trust evidence</summary>
+                  {item.source !== "embedded" && <p>Publisher identity unverified</p>}
+                  <p>{item.evidence?.reference ?? item.evidence?.integrity}</p>
+                  <code>SHA-256 {item.digest}</code>
+                </details>
+              </article>
+            ))}
+            {!matches.length && <p>No matching plugins</p>}
+          </div>
+        </details>
+      )}
       {((inventory?.installed.length ?? 0) > 0 || error != null) && (
         <button className="button" disabled={busy} onClick={() => reload(undefined, "apps")}>
           Refresh status
@@ -258,6 +375,13 @@ export function InstallApps() {
               e.preventDefault();
               const form = new FormData(e.currentTarget);
               void run(async () => {
+                if (resolver)
+                  return stage({
+                    kind: "release",
+                    source,
+                    name: String(form.get("name")).trim(),
+                    version: String(form.get("version")).trim(),
+                  });
                 if (source === "npm")
                   return stage({
                     kind: "npm",
@@ -275,10 +399,26 @@ export function InstallApps() {
               Package source
               <select value={source} onChange={(e) => setSource(e.target.value)}>
                 <option value="npm">npm registry</option>
+                {inventory?.sources?.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label}
+                  </option>
+                ))}
                 <option value="local">Local archive</option>
               </select>
             </label>
-            {source === "npm" ? (
+            {resolver ? (
+              <>
+                <label>
+                  Repository
+                  <input required name="name" placeholder={resolver.placeholder} />
+                </label>
+                <label>
+                  Release tag
+                  <input name="version" placeholder="Leave blank to resolve latest" />
+                </label>
+              </>
+            ) : source === "npm" ? (
               <>
                 <label>
                   Scoped npm package
@@ -339,6 +479,28 @@ export function InstallApps() {
                       : ""}{" "}
                 {incompatible ? incompatible + " incompatible or unavailable workers" : ""}
               </span>
+              {item.update?.failed && (
+                <p>
+                  Update check failed. Hoot will retry automatically. Any displayed update is
+                  cached.
+                </p>
+              )}
+              {item.update?.digest && (
+                <div>
+                  <strong>Update available · {item.update.version}</strong>
+                  <p>{item.update.notes || "No release notes supplied."}</p>
+                  <button
+                    className="button"
+                    onClick={() =>
+                      void run(() =>
+                        stage({ kind: "update", plugin, revision, digest: item.update?.digest }),
+                      )
+                    }
+                  >
+                    Review update
+                  </button>
+                </div>
+              )}
               <div className="row">
                 <button
                   className="button"

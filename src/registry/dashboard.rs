@@ -36,17 +36,34 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
     WHERE team_id=$1 AND generation=$2 AND expires_at>now() AND expected=coalesce(i.revision,0) ORDER BY expires_at DESC")
     .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
     let installed:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('plugin',plugin_id,'revision',i.revision,'state',i.state,
+    'update',(SELECT jsonb_build_object('failed',failures>0,'version',evidence->'version','notes',evidence->'notes','digest',encode(sha256(candidate),'hex'))
+      FROM plugin_checks c WHERE c.team_id=i.team_id AND c.plugin_id=i.plugin_id AND c.publisher=v.publisher AND c.generation=$2 AND c.revision=i.revision),
     'source',publisher,'version',release,'digest',digest,'connection',(SELECT revision FROM plugin_settings s WHERE s.team_id=i.team_id AND s.plugin_id=i.plugin_id AND s.connection_id='shared'),
     'channels',ARRAY(SELECT channel FROM channel_grants g JOIN channel_settings c USING(team_id,generation,channel,scope_revision)
         WHERE g.team_id=i.team_id AND g.plugin_id=i.plugin_id AND g.generation=$2 AND g.approved AND c.active),
     'previous',(SELECT h.digest FROM plugin_history h WHERE h.team_id=i.team_id AND h.plugin_id=i.plugin_id AND h.digest<>i.digest AND h.reviewed ORDER BY revision DESC LIMIT 1))
-    FROM plugin_installations i JOIN plugin_versions USING(team_id,plugin_id,digest)
+    FROM plugin_installations i JOIN plugin_versions v USING(team_id,plugin_id,digest)
     WHERE team_id=$1 AND source='archive' AND state<>'removed' ORDER BY plugin_id")
     .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
+    let discovery:Vec<Value>=sqlx::query_scalar(
+        "WITH cards AS (
+            SELECT plugin_id,publisher,release,digest,state,payload,evidence FROM plugin_installations
+            JOIN plugin_versions USING(team_id,plugin_id,digest) LEFT JOIN plugin_provenance USING(team_id,plugin_id,digest)
+            WHERE team_id=$1
+            UNION ALL SELECT DISTINCT plugin_id,source,'',digest,'pending',payload,evidence FROM plugin_reviews
+            WHERE team_id=$1 AND generation=$2 AND expires_at>now()
+        ), manifests AS MATERIALIZED (
+            SELECT plugin_id,publisher,release,digest,state,evidence,convert_from(payload,'UTF8')::json->'manifest.json' AS m FROM cards
+        ) SELECT jsonb_build_object('plugin',plugin_id,'source',publisher,'digest',digest,'state',state,
+            'name',m#>>'{setup,plugins,0,display_name}','runtime',m->>'runtime','evidence',evidence,
+            'version',CASE WHEN release=digest THEN 'build '||left(digest,12) ELSE m->>'version' END,
+            'tools',coalesce(json_array_length(m#>'{tools,providers,0,tools}'),0))
+            FROM manifests ORDER BY plugin_id,release")
+        .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
     let workers:Vec<Option<Value>>=sqlx::query_scalar("SELECT revisions FROM plugin_workers WHERE team_id=$1 AND seen>now()-interval '90 seconds'")
     .bind(team).fetch_all(&app.db).await?;
     Ok(Json(
-        json!({"pending":pending,"installed":installed,"workers":workers}),
+        json!({"sources":*release::SOURCES,"discovery":discovery,"pending":pending,"installed":installed,"workers":workers}),
     ))
 }
 
@@ -59,6 +76,16 @@ enum Source {
     Npm {
         name: String,
         version: String,
+    },
+    Release {
+        source: String,
+        name: String,
+        version: String,
+    },
+    Update {
+        plugin: String,
+        digest: String,
+        revision: i64,
     },
     Rollback {
         plugin: String,
@@ -120,6 +147,28 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
                 .map_err(|_| invalid())?;
             (format!("npm:{name}"), data, None, evidence)
         }
+        Source::Release {
+            source,
+            name,
+            version,
+        } => {
+            let (data, evidence) = release::fetch(&app, &source, &name, &version)
+                .await
+                .map_err(|_| invalid())?;
+            (format!("{source}:{name}"), data, None, evidence)
+        }
+        Source::Update {
+            plugin,
+            digest,
+            revision,
+        } => {
+            let (source,bytes,evidence):(String,Vec<u8>,Value)=sqlx::query_as("SELECT c.publisher,candidate,c.evidence FROM plugin_checks c
+                JOIN plugin_installations i USING(team_id,plugin_id,revision)
+                JOIN plugin_versions v USING(team_id,plugin_id,digest,publisher)
+                WHERE team_id=$1 AND plugin_id=$2 AND revision=$3 AND c.generation=$4 AND encode(sha256(candidate),'hex')=$5 AND i.state<>'removed'")
+                .bind(team).bind(plugin).bind(revision).bind(app.config.generation).bind(digest).fetch_optional(&app.db).await?.ok_or_else(stale)?;
+            (source, bytes, Some(revision), evidence)
+        }
         Source::Rollback {
             plugin,
             digest,
@@ -127,37 +176,12 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
         } => {
             let v=sqlx::query_as::<_,Version>("SELECT * FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2 AND digest=$3 AND reviewed AND source='archive'")
             .bind(team).bind(plugin).bind(digest).fetch_optional(&app.db).await?.ok_or_else(stale)?;
-            (v.publisher, v.payload, Some(revision), Value::Null)
+            let evidence=sqlx::query_scalar("SELECT evidence FROM plugin_provenance WHERE team_id=$1 AND plugin_id=$2 AND digest=$3").bind(team).bind(&v.plugin_id).bind(&v.digest).fetch_optional(&app.db).await?.unwrap_or(Value::Null);
+            (v.publisher, v.payload, Some(revision), evidence)
         }
     };
-    archive::decode(&payload).map_err(|_| invalid())?;
-    let data: Value = serde_json::from_slice(&payload).map_err(|_| invalid())?;
-    let m = &data["manifest.json"];
-    let id = m["id"].as_str().ok_or_else(invalid)?;
-    let auth = &m["setup"]["plugins"][0]["auth"];
-    let method = if m["access"]["plugins"][0]["credential"]["kind"] == "oauth2" {
-        "oauth2"
-    } else {
-        "apiKey"
-    };
-    if reserved(id)
-        || auth[0]["id"] != id
-        || auth[0]["kind"] != method
-        || auth.as_array().is_none_or(|a| a.len() != 1)
-    {
-        return Err(invalid());
-    }
-    let v = Version {
-        plugin_id: id.into(),
-        digest: hash(&payload),
-        payload,
-        publisher: source,
-        source: "archive".into(),
-        reviewed: true,
-        release: m["version"].as_str().unwrap().into(),
-        approval: approval(m).map_err(|_| invalid())?,
-    };
-    snapshot::check(&v, &data).map_err(|_| invalid())?;
+    let v = candidate(source, payload).map_err(|_| invalid())?;
+    let id = &v.plugin_id;
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &session).await?;
     let rev: i64 = sqlx::query_scalar(
@@ -232,7 +256,7 @@ fn describe(payload: &[u8]) -> Result<Value, ApiError> {
     let data: Value = serde_json::from_slice(payload).map_err(|_| stale())?;
     let m = &data["manifest.json"];
     Ok(
-        json!({"version":m["version"],"access":m["access"]["plugins"][0],"tools":m["tools"]["providers"][0]["tools"],"skills":m["skills"]["skills"],"auth":m["setup"]["plugins"][0]["auth"]}),
+        json!({"version":m["version"],"access":m["access"]["plugins"][0],"tools":m["tools"]["providers"][0]["tools"],"skills":m["skills"]["skills"],"bodies":m["skills"]["bodies"],"sections":m["setup"]["plugins"][0]["sections"],"auth":m["setup"]["plugins"][0]["auth"]}),
     )
 }
 
@@ -240,8 +264,15 @@ async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review
     auth::require(&app, &headers, false).await?;
     let mut tx = app.db.begin().await?;
     let a = Attempt::get(&mut tx, &app, r.id).await?;
+    let saved: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM plugin_settings WHERE team_id=$1 AND plugin_id=$2)",
+    )
+    .bind(&app.config.team_id)
+    .bind(&a.plugin_id)
+    .fetch_one(&mut *tx)
+    .await?;
     Ok(Json(
-        json!({"id":r.id,"plugin":a.plugin_id,"revision":a.expected,"action":a.action(),"digest":a.digest,"source":a.source,"priorSource":a.previous_source,"evidence":a.evidence,
+        json!({"saved":saved,"id":r.id,"plugin":a.plugin_id,"revision":a.expected,"action":a.action(),"digest":a.digest,"source":a.source,"priorSource":a.previous_source,"evidence":a.evidence,
         "candidate":describe(&a.payload)?,"prior":a.prior.as_deref().map(describe).transpose()?}),
     ))
 }
@@ -298,6 +329,10 @@ async fn commit(
             if !approve_capabilities || digest != a.digest {
                 return Err(stale());
             }
+            if !a.known && !a.evidence.is_null() {
+                sqlx::query("INSERT INTO plugin_provenance(team_id,plugin_id,digest,evidence) VALUES($1,$2,$3,$4)")
+                  .bind(&app.config.team_id).bind(&a.plugin_id).bind(&digest).bind(&a.evidence).execute(&mut *tx).await?;
+            }
             req.action = a.action().into();
             req.plugin = a.plugin_id;
             req.expected = a.expected;
@@ -339,4 +374,36 @@ async fn commit(
         .await?;
     let revision = change(team, tx, req, upload).await.map_err(|_| stale())?;
     Ok(Json(json!({"revision":revision})))
+}
+
+pub(super) fn candidate(source: String, payload: Vec<u8>) -> Result<Version> {
+    archive::decode(&payload)?;
+    let data: Value = serde_json::from_slice(&payload)?;
+    let m = &data["manifest.json"];
+    let id = m["id"].as_str().context("id")?;
+    let auth = &m["setup"]["plugins"][0]["auth"];
+    let method = if m["access"]["plugins"][0]["credential"]["kind"] == "oauth2" {
+        "oauth2"
+    } else {
+        "apiKey"
+    };
+    if reserved(id)
+        || auth[0]["id"] != id
+        || auth[0]["kind"] != method
+        || auth.as_array().is_none_or(|a| a.len() != 1)
+    {
+        anyhow::bail!("unsupported setup");
+    }
+    let v = Version {
+        plugin_id: id.into(),
+        digest: hash(&payload),
+        payload,
+        publisher: source,
+        source: "archive".into(),
+        reviewed: true,
+        release: m["version"].as_str().unwrap().into(),
+        approval: approval(m)?,
+    };
+    snapshot::check(&v, &data)?;
+    Ok(v)
 }

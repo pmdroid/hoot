@@ -43,6 +43,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     note_scopes, note_files, note_operations TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT SELECT,INSERT,UPDATE,DELETE ON plugin_workers TO hoot_app;
+GRANT SELECT,INSERT ON plugin_provenance,plugin_notices TO hoot_app;
+GRANT SELECT,INSERT,UPDATE ON plugin_checks TO hoot_app;
 GRANT SELECT,INSERT,DELETE ON plugin_reviews TO hoot_app;
 GRANT SELECT, INSERT ON plugin_versions, plugin_history, plugin_pins TO hoot_app;
 GRANT SELECT, INSERT, UPDATE ON plugin_installations TO hoot_app;
@@ -463,7 +465,7 @@ Stop older workers before enabling multipart delivery. Apply migration 0029 with
 
 ## Install a plugin from Apps
 
-Apply migration 0030 and the service grants above on the shared database.
+Apply migrations through 0031 and the service grants above on the shared database.
 Sign in as an owner or admin. In **Apps**, choose **Install or update**.
 Enter a scoped npm name and an exact version, or leave the version blank
 to resolve latest once. For a local install select a prebuilt .hoot file
@@ -496,3 +498,33 @@ To roll back migration 0030, stop upgraded replicas and run
 migrations/rollback/0030_plugin_reviews.sql with psql -1. This discards
 pending reviews, worker reports and pending login URLs. Committed releases
 and grants remain in the registry.
+
+
+## Discover and update plugins
+
+**Discover plugins** searches bundled plugins, staged community packages
+and the installation history retained on this workspace. Stage a public
+GitHub release with the exact owner/repository and tag (1.2.3 or v1.2.3),
+or leave the tag blank for the latest stable release. Publish one prebuilt
+plugin.hoot asset with a GitHub SHA-256 digest. Source archives, drafts,
+prereleases and mismatched versions are rejected. Compare the release
+and asset IDs and digest with a trusted source.
+
+By default HOOT_ROLE=all includes update polling. HOOT_ROLE=scheduler
+runs only the plugin update scheduler with the usual Hoot configuration.
+Other role values skip plugin polling. Each scheduler checks one source
+at a time, waiting 30 seconds between attempts. PostgreSQL holds claims
+for two minutes and caches successful checks for six hours. Failures
+back off from 15 minutes to 16 hours. A failed check preserves the last
+verified candidate and the running installation.
+
+Refresh Apps to review a newer release. Notes are supplied by the
+publisher (release body or npm releaseNotes). Compare setup fields,
+permissions and skill text. Disconnect before approving incompatible
+settings changes. Only approval can activate a candidate. Rollback uses
+the previously approved archive even when the source is unavailable.
+
+Before reverting migration 0030 or 0026, stop the schedulers and upgraded
+replicas and run migrations/rollback/0031_plugin_updates.sql with psql -1.
+This discards update notices, cached downloads and source evidence.
+Installed archives, digests and approval history remain.
