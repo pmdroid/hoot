@@ -319,6 +319,7 @@ async fn linear_projects_called_and_returned_zero_projects() {
     let agent = crate::providers::openrouter::builder(
         "google/flash",
         true,
+        false,
         move |_| {
             let mut n = count.lock().unwrap();
             let reply = replies[*n].clone();
