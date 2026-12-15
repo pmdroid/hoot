@@ -1,5 +1,6 @@
 //! The PostgreSQL inbox, worker leases and Slack outbox share one timeline.
 //! None of these functions holds a database lock across a provider call.
+pub(crate) mod edits;
 mod lease;
 pub(crate) use lease::guard;
 
@@ -377,7 +378,7 @@ pub(crate) async fn retained(app: &App, job: &Job, limit: i64) -> Result<Vec<Tur
          WHERE w.active AND current_run.id=$1 AND current_run.token=$2
             AND current_run.lease_until > now() AND current_run.expires_at > now()
             AND prior.stage='sent' AND prior.reply_seq < current_run.cutoff
-            AND prior.admitted AND prior.watch_parent IS NULL AND prior.proposal IS NULL
+            AND prior.admitted AND prior.watch_parent IS NULL AND prior.proposal IS NULL AND prior.edit_of IS NULL
             AND prior.grants=current_run.grants AND prior.recalled='[]'
             AND prior.ts NOT LIKE 'button:%'
             AND prior.expires_at > now()
@@ -415,9 +416,10 @@ pub(crate) async fn consume_proposal(
             WHERE r.id=$1 AND r.token=$2 AND r.stage='read' AND w.active
               AND r.team_id=$3 AND r.generation=$4
             FOR UPDATE OF r
-         )
+         ), consumed AS (
          UPDATE queue_runs p SET consumed_at=clock_timestamp()
          FROM owner o WHERE p.id=$5 AND p.stage='sent' AND p.consumed_at IS NULL
+           AND p.reply_ts<>p.root AND p.expires_at>clock_timestamp()
            AND NOT EXISTS (SELECT FROM plugin_pins pin
               JOIN plugin_installations i USING(team_id,plugin_id)
               LEFT JOIN plugin_pins confirm ON confirm.run_id=o.id AND confirm.plugin_id=pin.plugin_id
@@ -427,7 +429,11 @@ pub(crate) async fn consume_proposal(
            AND o.lease_until>clock_timestamp() AND o.expires_at>clock_timestamp()
            AND (p.actor,p.team_id,p.generation,p.channel,p.root,p.scope_revision)
              = (o.actor,o.team_id,o.generation,o.channel,o.root,o.scope_revision)
-         RETURNING CASE WHEN p.grants=o.grants THEN p.proposal ELSE '{}'::jsonb END",
+         RETURNING p.id,p.reply_ts,CASE WHEN p.grants=o.grants THEN p.proposal ELSE '{}'::jsonb END AS payload
+         )
+         UPDATE queue_runs r SET edit_of=c.id,edit_ts=c.reply_ts,edit_version=1
+         FROM consumed c WHERE r.id=$1 AND r.token=$2
+         RETURNING c.payload",
     )
     .bind(job.id)
     .bind(job.token)
@@ -610,13 +616,17 @@ async fn record_receipt(
         "SELECT id,scope_revision,coalesce(jsonb_array_length(slack_parts)>1,false) FROM queue_runs
          WHERE ((part_id IS NULL AND id=$1) OR part_id=$1)
            AND team_id=$2 AND generation=$3 AND channel=$4 AND root=$5
-           AND stage='reconcile' AND expires_at > now() FOR UPDATE",
+           AND ((stage='reconcile' AND edit_of IS NULL)
+                OR (stage='send' AND edit_version=2 AND edit_ts=$6 AND token=$7))
+           AND expires_at > now() FOR UPDATE",
     )
     .bind(id)
     .bind(team)
     .bind(generation)
     .bind(channel)
     .bind(root)
+    .bind(ts)
+    .bind(token)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((id, scope, more)) = current else {

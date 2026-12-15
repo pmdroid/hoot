@@ -25,6 +25,7 @@ pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
         deadline: chrono::Utc::now() + chrono::Duration::seconds(90),
         watch_parent: None,
         proposal: None,
+        edit_of: None,
         part_id: None,
         slack_parts: None,
         recalled: Default::default(),

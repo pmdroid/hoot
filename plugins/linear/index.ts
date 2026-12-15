@@ -231,6 +231,7 @@ function presentation({ action, current, previous }) {
           ") for team " +
           label(current.team);
     return done({
+      receipt: "Created Linear issue",
       text: "Create a Linear issue " + destination + "\n" + title + "\n" + (description ?? ""),
     });
   }
