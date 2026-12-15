@@ -158,11 +158,29 @@ pub(crate) async fn load(app: &App, job: Option<&crate::Job>) -> Result<Arc<Snap
     Ok(snapshot)
 }
 
-async fn watch(app: &App) -> Result<()> {
+async fn watch(app: &App, worker: uuid::Uuid) -> Result<()> {
     let mut listener = PgListener::connect_with(&app.db).await?;
     listener.listen("hoot_plugins").await?;
     loop {
-        load(app, None).await?;
+        let result = load(app, None).await;
+        let revisions = result.as_ref().ok().map(|view| {
+            json!(
+                view.key
+                    .iter()
+                    .map(|(id, _, rev)| (id, *rev))
+                    .collect::<BTreeMap<_, _>>()
+            )
+        });
+        sqlx::query(
+            "INSERT INTO plugin_workers(team_id,worker,revisions) VALUES($1,$2,$3)
+            ON CONFLICT(team_id,worker) DO UPDATE SET revisions=excluded.revisions,seen=now()",
+        )
+        .bind(&app.config.team_id)
+        .bind(worker)
+        .bind(revisions)
+        .execute(&app.db)
+        .await?;
+        result?;
         tokio::select! {
             r=listener.try_recv()=>{r?.context("listener disconnected")?;}
             _=sleep(Duration::from_secs(30))=>{}
@@ -171,8 +189,9 @@ async fn watch(app: &App) -> Result<()> {
 }
 
 pub async fn listen(app: App) {
+    let worker = uuid::Uuid::new_v4();
     loop {
-        if watch(&app).await.is_err() {
+        if watch(&app, worker).await.is_err() {
             tracing::warn!(
                 event = "plugin.registry",
                 outcome = "retry",

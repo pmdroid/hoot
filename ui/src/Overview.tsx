@@ -1,3 +1,4 @@
+import { InstallApps } from "./InstallApps";
 import { AppCards, useApps } from "./AppSetup";
 import { Badge, Guide, Mark, Preview, names, useDashboard } from "./shared";
 import type { Page, Provider } from "./types";
@@ -121,6 +122,7 @@ export function Apps() {
         ))}
         <AppCards apps={apps} />
       </div>
+      <InstallApps />
       <div className="between divider">
         <p>{settings.active ? "Hoot is active." : "Saving credentials leaves Hoot paused."}</p>
         <button className="button primary" disabled={busy} onClick={() => navigate("activation")}>

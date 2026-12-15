@@ -650,7 +650,7 @@ impl Host<'_> {
     }
 
     /// Check that every selected dynamic option is still offered.
-    async fn revalidate(
+    pub(super) async fn revalidate(
         &self,
         entry: &Entry,
         planner: crate::plugins::Planner,

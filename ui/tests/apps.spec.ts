@@ -174,6 +174,8 @@ const test = base.extend<{ api: Api }>({
         return route.fulfill({
           json: { revision: 1, active: true, openrouter: null, sentry: null, channel: "C123" },
         });
+      if (path === "/api/apps/installs")
+        return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
       if (path === "/api/apps/setup") return route.fulfill({ json: api.apps });
       return reject();
     });
@@ -753,3 +755,162 @@ for (const id of ["linear", "github"]) {
     },
   );
 }
+
+for (const kind of ["npm", "local"]) {
+  test(
+    "review and install a new " + kind + " plugin without rebuilding Apps",
+    async ({ page, api }) => {
+      const bytes = readFileSync(resolve(process.cwd(), "../src/registry/queue.hoot"));
+      const m = JSON.parse(bytes.toString())["manifest.json"];
+      const candidate = {
+        version: m.version,
+        access: m.access.plugins[0],
+        tools: m.tools.providers[0].tools,
+        skills: m.skills.skills,
+        auth: m.setup.plugins[0].auth,
+      };
+      const id = "attempt";
+      const source = kind === "npm" ? "npm:@fixture/queue" : "Local archive";
+      const response = {
+        id,
+        source,
+        plugin: "queue",
+        digest: "abc",
+        action: "install",
+        candidate,
+        prior: null,
+      };
+      await page.goto("/");
+      await button(page, "Apps").click();
+      await button(page, "Install or update").click();
+      if (kind === "npm") {
+        await page.getByLabel("Scoped npm package").fill("@fixture/queue");
+      } else {
+        await page.getByLabel("Package source").selectOption("local");
+        await page.getByLabel("Local .hoot file").setInputFiles({
+          name: "queue.hoot",
+          mimeType: "application/octet-stream",
+          buffer: bytes,
+        });
+      }
+      const body =
+        kind === "npm"
+          ? { kind, name: "@fixture/queue", version: "" }
+          : { kind, bytes: bytes.toString("base64") };
+      api.expect({ path: "apps/stage", body, response: { id } });
+      api.expect({ path: "apps/review", body: { id }, response });
+      await button(page, "Review package").click();
+      await expect(page.getByText(/Publisher identity unverified/)).toBeVisible();
+      await expect(page.getByText(/overview · Default/)).toBeVisible();
+      await expect(page.getByText(/triage · Optional/)).toBeVisible();
+      await expect(button(page, "Approve install")).toBeDisabled();
+      await page.getByLabel(/I approve these capabilities/).check();
+      api.expect({
+        path: "apps/installs",
+        body: { action: "approve", id, digest: "abc", approve_capabilities: true },
+        response: { revision: 1 },
+        after: () => api.apps.plugins.push(state(m.setup.plugins[0])),
+      });
+      await button(page, "Approve install").click();
+      await expect(card(page, m.setup.plugins[0].display_name)).toBeVisible();
+    },
+  );
+}
+
+test("a rejected package and stale review leave Apps intact", async ({ page, api }) => {
+  await page.goto("/");
+  await button(page, "Apps").click();
+  await button(page, "Install or update").click();
+  await page.getByLabel("Scoped npm package").fill("@fixture/queue");
+  const body = { kind: "npm", name: "@fixture/queue", version: "" };
+  for (const [status, error] of [
+    [400, "Bundle integrity failed"],
+    [403, "Admin access required"],
+    [409, "Review expired"],
+  ] as const) {
+    api.expect({ path: "apps/stage", body, status, response: { error } });
+    await button(page, "Review package").click();
+    await expect(page.getByText(error)).toBeVisible();
+    await expect(card(page, "Beacon Ops")).toBeVisible();
+  }
+});
+
+test("installed app shows worker lag, refused channel access and rollback changes", async ({
+  page,
+  api,
+}) => {
+  const bytes = readFileSync(resolve(process.cwd(), "../src/registry/queue.hoot"));
+  const m = JSON.parse(bytes.toString())["manifest.json"];
+  const candidate = {
+    version: m.version,
+    access: m.access.plugins[0],
+    tools: m.tools.providers[0].tools,
+    skills: m.skills.skills,
+    auth: m.setup.plugins[0].auth,
+  };
+  const prior = structuredClone(candidate);
+  prior.access.origins.push("https://extra.example");
+  const installed = {
+    plugin: "queue",
+    source: "Local archive",
+    version: "2.0.0",
+    revision: 2,
+    state: "enabled",
+    channels: [],
+    previous: "first",
+    connection: 1,
+  };
+  await page.route("**/api/apps/installs", (route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({
+          json: { pending: [], installed: [installed], workers: [{ queue: 1 }, null] },
+        })
+      : route.fallback(),
+  );
+  await page.goto("/");
+  await button(page, "Apps").click();
+  await expect(page.getByText(/1 pending activation/)).toContainText("1 incompatible");
+  await page.getByLabel("Slack channel ID").fill("C2");
+  api.expect({
+    path: "settings/activate",
+    body: { revision: 1, channel: "C2", plugin: { id: "queue", revision: 2, connection: 1 } },
+    status: 403,
+    response: { error: "Channel denied" },
+  });
+  page.once("dialog", (dialog) => dialog.accept());
+  await button(page, "Approve read access").click();
+  await expect(page.getByText("Channel denied")).toBeVisible();
+  await expect(page.getByText("No channel access")).toBeVisible();
+  api.expect({
+    path: "apps/stage",
+    body: { kind: "rollback", plugin: "queue", digest: "first", revision: 2 },
+    response: { id: "restore" },
+  });
+  api.expect({
+    path: "apps/review",
+    body: { id: "restore" },
+    response: {
+      id: "restore",
+      action: "rollback",
+      source: installed.source,
+      plugin: "queue",
+      digest: "first",
+      candidate,
+      prior,
+    },
+  });
+  await button(page, "Review rollback").click();
+  await expect(page.getByText("Removed · Destination https://extra.example")).toBeVisible();
+  await expect(button(page, "Approve rollback")).toBeDisabled();
+  await page.getByLabel(/I approve these capabilities/).check();
+  api.expect({
+    path: "apps/installs",
+    body: { id: "restore", action: "approve", digest: "first", approve_capabilities: true },
+    response: { revision: 3 },
+    after: () => {
+      installed.revision = 3;
+    },
+  });
+  await button(page, "Approve rollback").click();
+  await expect(page.getByText(/Committed revision 3/)).toBeVisible();
+});

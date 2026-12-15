@@ -289,7 +289,13 @@ impl Reads for HttpReads {
             .plugins
             .get(plugin)
             .ok_or_else(|| anyhow::anyhow!("inactive"))?;
-        p.broker(&self.app, plugin, None)
+        let broker = p.broker(&self.app, plugin, None);
+        #[cfg(test)]
+        let broker = match &self.app.setup.endpoint {
+            Some(base) => broker.with_rewrite(base),
+            None => broker,
+        };
+        broker
             .setup_read(
                 plugin,
                 &self.connection,

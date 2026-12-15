@@ -28,6 +28,7 @@ use crate::{ApiError, App, Config, Source, Workspace, audit, auth, policy, works
 mod apps;
 pub(crate) mod credentials;
 pub(crate) mod grants;
+mod installed;
 mod oauth;
 pub mod setup;
 mod vault;
@@ -956,6 +957,7 @@ async fn preview(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Activation {
+    plugin: Option<installed::Selection>,
     sources: Option<Vec<Provider>>,
     revision: i64,
     add_source: Option<Provider>,
@@ -992,8 +994,8 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     let req = parse(body)?;
     let mut w = workspace(&app).await?;
     let add = req.add_source.map(|p| p.name());
-    let channel_state: Option<(bool, String, Vec<String>)> = sqlx::query_as(
-        "SELECT active,reply_mode,pending_sources FROM channel_settings
+    let channel_state: Option<(bool, String, Vec<String>, i64)> = sqlx::query_as(
+        "SELECT active,reply_mode,pending_sources,scope_revision FROM channel_settings
         WHERE team_id=$1 AND generation=$2 AND channel=$3",
     )
     .bind(&w.team_id)
@@ -1002,10 +1004,14 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     .fetch_optional(&app.db)
     .await?;
     let active = channel_state.as_ref().is_some_and(|c| c.0);
-    if req.revision != w.revision || active != add.is_some() {
+    if req.revision != w.revision
+        || (req.plugin.is_none() && active != add.is_some())
+        || (req.plugin.is_some() && (add.is_some() || req.sources.is_some()))
+    {
         return Err(stale());
     }
-    let (_, mode, pending) = channel_state.unwrap_or((false, "mentions".into(), vec![]));
+    let (_, mode, pending, old_scope) =
+        channel_state.unwrap_or((false, "mentions".into(), vec![], 0));
     w.channel = req.channel.clone();
     w.pending_sources = pending;
     if let Some(name) = add {
@@ -1014,9 +1020,9 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         }
         w.pending_sources.retain(|p| p != name);
         w = without_pending(w);
-    } else {
+    } else if !active {
         w.pending_sources.clear();
-        if let Some(selected) = req.sources {
+        if let Some(selected) = req.sources.or_else(|| req.plugin.as_ref().map(|_| vec![])) {
             for (provider, connected) in [
                 (Provider::Sentry, !w.project_id.is_empty()),
                 (Provider::Shared, !w.linear_scope.is_empty()),
@@ -1031,7 +1037,8 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         }
     }
     if w.model.is_empty()
-        || (w.project_id.is_empty()
+        || (req.plugin.is_none()
+            && w.project_id.is_empty()
             && w.linear_scope.is_empty()
             && w.datadog_site.is_empty()
             && w.github_owner.is_empty())
@@ -1056,6 +1063,9 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     if !policy::allow(&app, &w, &request, &app.db).await? {
         return Err(ApiError::forbidden());
     }
+    if let Some(plugin) = &req.plugin {
+        plugin.check(&app).await?;
+    }
     let model = Selection::Model {
         id: w.model,
         tools: w.tools,
@@ -1079,6 +1089,9 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         connections.push(Selection::App(Target::Datadog(w.datadog_site)));
     }
     for connection in connections {
+        if req.plugin.is_some() && (active || !matches!(connection, Selection::Model { .. })) {
+            continue;
+        }
         if add.is_some_and(|name| name != connection.provider().name()) {
             continue;
         }
@@ -1110,7 +1123,18 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
         reply_mode=excluded.reply_mode,pending_sources=excluded.pending_sources")
         .bind(&saved.team_id).bind(saved.generation).bind(&saved.channel).bind(verified.name)
         .bind(saved.scope_revision).bind(&saved.reply_mode).bind(&saved.pending_sources).execute(&mut *tx).await?;
-    let action = add
+    if active {
+        sqlx::query("UPDATE channel_grants SET scope_revision=$4 WHERE team_id=$1 AND generation=$2 AND channel=$3 AND origin='plugin' AND scope_revision=$5")
+            .bind(&saved.team_id).bind(saved.generation).bind(&saved.channel).bind(saved.scope_revision).bind(old_scope).execute(&mut *tx).await?;
+    }
+    if let Some(plugin) = &req.plugin {
+        plugin.grant(&mut tx, &saved).await?;
+    }
+    let action = req
+        .plugin
+        .as_ref()
+        .map(|p| p.id.as_str())
+        .or(add)
         .map(|p| format!("settings.share.{p}"))
         .unwrap_or_else(|| "settings.activate".to_owned());
     audit(&mut tx, &w.team_id, &session.actor, &action).await?;
