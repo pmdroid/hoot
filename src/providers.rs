@@ -11,6 +11,7 @@ pub(crate) mod datadog;
 pub(crate) mod github;
 pub(crate) mod linear;
 pub(crate) mod openrouter;
+mod rest;
 pub(crate) mod retry;
 pub(crate) mod sentry;
 pub use sentry::sentry_url;

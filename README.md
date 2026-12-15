@@ -27,7 +27,7 @@ cargo build --release --locked
 ./target/release/hoot --help
 ```
 
-`make bootstrap` installs locked dependencies with `npm ci` in `ui/` and runs Cargo. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Bun bundles the [Linear plugin](plugins/linear/index.ts) into the executable during the Cargo build. Bun and Node.js are needed only for builds and tests. See the [plugin SDK](packages/sdk/README.md) for the host contract.
+`make bootstrap` installs locked dependencies with `npm ci` in `ui/` and runs Cargo. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Bun bundles each plugin listed in `PLUGINS` in [build.rs](build.rs), currently the [Linear plugin](plugins/linear/index.ts), into the executable during the Cargo build. Bun and Node.js are needed only for builds and tests. See the [plugin SDK](packages/sdk/README.md) for the host contract.
 
 `make check` runs Prettier, TypeScript, rustfmt, Clippy with warnings denied and the offline Rust test suite. Use `make format` to apply formatting. The PostgreSQL suite needs a **disposable** server and a role with permission to create test databases. It creates and drops isolated databases through SQLx. Never point it at a production instance.
 
