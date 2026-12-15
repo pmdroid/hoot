@@ -417,6 +417,13 @@ async fn session(app: &App, raw: &str) -> Result<Option<Session>, ApiError> {
     .await?)
 }
 
+pub(crate) async fn memory_actor(app: &App, headers: &HeaderMap) -> Result<String, ApiError> {
+    let raw = request_token(app, headers, false)?;
+    let session = session(app, raw).await?.ok_or_else(ApiError::forbidden)?;
+    live_member(app, &session.actor).await?;
+    Ok(session.actor)
+}
+
 async fn dashboard_session(
     app: &App,
     headers: &HeaderMap,

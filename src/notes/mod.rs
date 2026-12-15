@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 mod crypto;
+pub(crate) mod dashboard;
 pub(crate) mod maintenance;
 #[cfg(test)]
 mod tests;
