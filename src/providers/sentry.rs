@@ -218,7 +218,7 @@ fn project_id(project: &Value, source: &Source) -> Result<String> {
 
 // Sentry returns pagination in Link. Rebuild the URL from our fixed host
 // and an opaque cursor. Never send credentials to a URL from the header.
-fn next_cursor(link: &str) -> Result<Option<&str>> {
+pub(crate) fn next_cursor(link: &str) -> Result<Option<&str>> {
     for entry in link.split(',') {
         let attrs = entry.split(';').skip(1).filter_map(|attr| {
             attr.trim()

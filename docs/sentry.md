@@ -27,17 +27,17 @@ Both issue lookups run the same plugin handler. The host keeps a separate gate f
 
 ## Add to a live channel
 
-Connecting a new source leaves Hoot active. The new connection stays private until an admin selects **Apps → Review channel access** and adds it to the current channel. This starts fresh thread context and expires previous proposals and queued replies. Replacing a shared credential still pauses Hoot. Full activation after a pause shares all sources on the review screen.
+Connecting a new source leaves Hoot active. The new connection stays private until an admin selects **Apps → Review channel access** and adds it to the current channel. This starts fresh thread context and expires previous proposals and queued replies. Rotating a credential for the same scope preserves existing channel choices. A change to an approved scope requires another activation review.
 
 ## Automatic discovery
 
-New connections default to **All accessible projects**. Paste a token and select **Test connection**. The test checks project visibility. Issue and event permissions are checked during investigations. Approving this source shares current and future projects visible to the token. Choose a model with tools and ask `@Hoot which Sentry projects can you see?` or `@Hoot investigate checkout errors in staging`. Hoot discovers project names live and selects a project and environment for each read.
+New connections default to **All accessible projects**. Paste a token and select **Test connection**. The test checks organization visibility. Saving checks project visibility. Issue and event permissions are checked during investigations. Approving this source shares current and future projects visible to the token. Choose a model with tools and ask `@Hoot which Sentry projects can you see?` or `@Hoot investigate checkout errors in staging`. Hoot discovers project names live and selects a project and environment for each read.
 
 Previously saved connections keep their existing access. To expand one, open **Apps → Sentry → Manage**, select **All accessible projects**, test the saved token, save and review activation again. The token needs organization read access.
 
-For **One project and environment**, select **Test connection**. Hoot lists the [organizations](https://docs.sentry.io/api/organizations/list-your-organizations/), [projects](https://docs.sentry.io/api/organizations/list-an-organizations-projects/) and [environments](https://docs.sentry.io/api/environments/list-a-projects-environments/) visible to that credential. It automatically uses a single supported match at each step. If more than one matches, choose from the list and select **Test connection** again. Use **Start over** to change an earlier selection. No slug entry is required.
+For **One project and environment**, select **Test connection**. Hoot lists the [organizations](https://docs.sentry.io/api/organizations/list-your-organizations/), [projects](https://docs.sentry.io/api/organizations/list-an-organizations-projects/) and [environments](https://docs.sentry.io/api/environments/list-a-projects-environments/) visible to that credential. Open each list in order. Hoot selects a single option only when the unfiltered list is complete. Otherwise choose from the list or load more results. Changing a selection clears dependent fields. No slug entry is required.
 
-In single-project mode Hoot verifies one target before saving. New projects or environments do not automatically become visible in Slack. Discovery stops at 20 pages or 2,000 names per list. Use a narrower credential if the directory exceeds these limits.
+In single-project mode Hoot verifies one target before saving. New projects or environments do not automatically become visible in Slack. Hoot rechecks each choice on save within a bounded number of pages. Use a narrower credential if verification cannot reach your selection.
 
 Hoot accepts 1–64 ASCII letters, digits or hyphens per field. Project and environment also accept underscores and periods, except standalone `.` and `..`. The environment `None` is reserved. The API host is fixed to `sentry.io`. Self-hosted installations are outside this pilot.
 
@@ -54,9 +54,9 @@ If your organization uses [internal integrations](https://docs.sentry.io/integra
 
 ## Connect and verify
 
-1. In Hoot, open **Apps → Sentry → Connect**. Paste just the token into **Integration token**. A project DSN cannot authorize these reads.
+1. In Hoot, open **Apps → Sentry → Connect**. Paste just the token into **Auth token**. A project DSN cannot authorize these reads.
 2. Select **Test connection**. For a single target, Hoot verifies the [project](https://docs.sentry.io/api/projects/retrieve-a-project/) and [environment](https://docs.sentry.io/api/environments/retrieve-a-project-environment/), then requests the last minute of [issues](https://docs.sentry.io/api/events/list-an-organizations-issues/) for that exact project ID and environment. An empty result can still verify access.
-3. Check the source shown, then select **Save connection** within five minutes in the same session. Hoot repeats the checks and stores the token encrypted in PostgreSQL. The saved token cannot be displayed. Changing a shared Sentry connection pauses replies.
+3. Check the source shown, then select **Connect** within five minutes in the same session. Hoot repeats the checks and stores the token encrypted in PostgreSQL. The saved token cannot be displayed. Changing an approved project scope pauses replies for review.
 4. [Set up OpenRouter](openrouter.md) if needed. Invite Hoot to the approved channel. In **Apps → Review activation**, select that channel or enter its ID and select **Verify channel**. Check the channel name, audience, model and source before selecting **Activate Hoot**.
 5. In that channel, ask for the available projects and then for recent errors in a named project and environment. For single-project mode you can also send `@Hoot sentry 30m`. This is a real shared lookup and can incur OpenRouter charges. Ask for the UTC window or a specific issue link if you need it for verification. Compare with the same project, environment and time range in Sentry.
 
@@ -64,7 +64,7 @@ Hoot accepts a whole number from 1 to 60 followed by `m`. It reads up to five is
 
 ## Rotate or change the source
 
-For planned rotation, create a replacement token. In **Apps → Sentry → Manage**, select **Replace**. To change only the project or environment, keep **Using saved credential** and select **Test connection** to rediscover targets. Existing saved sources still work without `org:read`, but discovery requires it. Test, save, review the audience again and reactivate. Verify a lookup before revoking the old token under **Access Tokens** in Sentry. No restart is needed. If a token may have leaked, pause Hoot and revoke the token immediately.
+For planned rotation, create a replacement token. In **Apps → Sentry → Manage**, select **Rotate credentials**. To change only the project or environment, use the saved credential and open the discovery lists. Existing saved sources still work without `org:read`, but discovery requires it. Test and save. Review activation if the scope changed. Verify a lookup before revoking the old token under **Access Tokens** in Sentry. No restart is needed. If a token may have leaked, pause Hoot and revoke the token immediately.
 
 ## Troubleshooting
 

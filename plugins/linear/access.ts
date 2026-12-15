@@ -7,6 +7,9 @@ export default defineAccess({
   origins: [api],
   credential: credential.hostAuthorization({ scope: "workspace" }),
   operations: {
+    setup_teams: http.graphql(api, "/graphql", documents.setup_teams, {
+      steps: { setup_teams: [0] },
+    }),
     access: http.graphql(api, "/graphql", documents.access, { steps: { access: [0] } }),
     issue: http.graphql(api, "/graphql", documents.issue, {
       steps: { issue: [0] },

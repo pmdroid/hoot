@@ -1,4 +1,5 @@
 export const documents = {
+  setup_teams: `query SetupTeams($limit:Int!,$after:String){teams(first:$limit,after:$after){nodes{id name key} pageInfo{hasNextPage endCursor}}}`,
   access: `query HootAccess { organization { id } projects(first:1) { nodes { id } } teams(first:1) { nodes { id } } }`,
   issue: `query HootIssue($id:String!){issue(id:$id){id identifier title url state{name} team{key} project{id name}}}`,
   issueCreate: `mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{id identifier url title project{id name} team{id key} state{name}}}}`,

@@ -483,6 +483,18 @@ impl Catalog {
         Ok(tool)
     }
 
+    // A setup operation alone does not move bound tools or their shared
+    // credentials to the generic HTTP runtime.
+    pub(crate) fn has_generic_tools(&self, plugin: &str) -> bool {
+        self.providers.iter().any(|provider| {
+            provider.id == plugin
+                && provider
+                    .tools
+                    .iter()
+                    .any(|tool| matches!(tool.host, Host::Generic { .. }))
+        })
+    }
+
     fn http_grant<'a>(&self, tool: &Declared, live: &'a Workspace) -> Option<&'a crate::Grant> {
         let grant = tool.grant(live)?;
         let declaration = self.registry.get(&tool.provider).ok()?;

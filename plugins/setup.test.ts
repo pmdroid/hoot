@@ -177,10 +177,10 @@ test("Datadog keeps the site and both keys, with no monitor ID", () => {
   ]);
   expect(field(datadog, "applicationKey")).toMatchObject({ kind: "secret", required: true });
   expect(fields(datadog).map((f) => f.id)).toEqual(["site", "applicationKey"]);
-  expect(read(datadogPlanner, "setup_validate", {}, { valid: true }).data).toEqual({
+  expect(read(datadogPlanner, "setup_validate", {}, { status: "ok" }).data).toEqual({
     valid: true,
   });
-  expect(() => read(datadogPlanner, "setup_validate", {}, { valid: false })).toThrow();
+  expect(() => read(datadogPlanner, "setup_validate", {}, { status: "error" })).toThrow();
 });
 
 test("Sentry discovers organizations, projects and environments with no required IDs", () => {

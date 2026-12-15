@@ -1,5 +1,5 @@
 import { AppCards, useApps } from "./AppSetup";
-import { Badge, Guide, Mark, Preview, names, sourceName, useDashboard } from "./shared";
+import { Badge, Guide, Mark, Preview, names, useDashboard } from "./shared";
 import type { Page, Provider } from "./types";
 
 type ConnectionInfo = {
@@ -12,7 +12,7 @@ type ConnectionInfo = {
 function useConnections(): ConnectionInfo[] {
   const {
     session,
-    settings: { openrouter, sentry },
+    settings: { openrouter },
   } = useDashboard();
   return [
     {
@@ -29,13 +29,6 @@ function useConnections(): ConnectionInfo[] {
       detail: openrouter?.model || "Choose and test a chat model.",
       done: !!openrouter,
     },
-    {
-      id: "sentry",
-      label: "Sentry",
-      page: "sentry",
-      detail: sentry ? sourceName(sentry) : "Discover projects from a Sentry token.",
-      done: !!sentry,
-    },
   ];
 }
 export function Overview() {
@@ -45,7 +38,7 @@ export function Overview() {
     busy,
   } = useDashboard();
   const steps = [
-    ...useConnections().slice(0, 2),
+    ...useConnections(),
     {
       id: "apps",
       label: "Data sources",
@@ -108,35 +101,7 @@ export function Overview() {
 export function Apps() {
   const { settings, navigate, busy } = useDashboard();
   const apps = useApps();
-  // An active Apps manifest entry replaces the built-in card of the same id.
-  // An inactive one (the host cannot serve it yet) leaves the built-in card.
-  const generated = new Set(apps.data?.plugins.filter((p) => p.active).map((p) => p.setup.id));
-  const builtIn: ConnectionInfo[] = [
-    ...useConnections(),
-    {
-      id: "github",
-      page: "github",
-      label: "GitHub",
-      done: !!settings.github,
-      detail: settings.github || "Optional · Explore repositories, code, pull requests and checks.",
-    },
-    {
-      id: "linear",
-      page: "linear",
-      label: "Linear",
-      done: !!settings.linear,
-      detail: settings.linear || "Optional · Discover projects, teams and issues.",
-    },
-    {
-      id: "datadog",
-      page: "datadog",
-      label: "Datadog",
-      done: !!settings.datadog,
-      detail: settings.datadog || "Optional · Investigate monitors, logs, metrics and traces.",
-    },
-  ];
-  const providers = builtIn.filter((item) => !generated.has(item.id));
-  const legacy = new Set<string>(providers.map((item) => item.id));
+  const providers = useConnections();
   return (
     <div className="stack">
       <div className="cards">
@@ -148,30 +113,13 @@ export function Apps() {
             </div>
             <h2>{names[item.id]}</h2>
             <p>{item.detail}</p>
-            {settings.active &&
-              item.id !== "slack" &&
-              (settings.channels?.some(
-                (c) => c.active && c.pending_sources.includes(item.id as Provider),
-              ) ??
-                settings.pending_sources?.includes(item.id)) && (
-                <>
-                  <small>Connected · Not shared with every channel</small>
-                  <button
-                    className="button primary"
-                    disabled={busy}
-                    onClick={() => navigate("activation")}
-                  >
-                    Review channel access
-                  </button>
-                </>
-              )}
             <Guide provider={item.id} />
             <button className="button" disabled={busy} onClick={() => navigate(item.page)}>
               {item.id === "slack" ? "Choose channel" : item.done ? "Manage" : "Connect"}
             </button>
           </section>
         ))}
-        <AppCards apps={apps} hide={legacy} />
+        <AppCards apps={apps} />
       </div>
       <div className="between divider">
         <p>{settings.active ? "Hoot is active." : "Saving credentials leaves Hoot paused."}</p>

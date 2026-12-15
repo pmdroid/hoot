@@ -16,6 +16,7 @@ type List = {
 };
 
 type Props = {
+  autoSelect: boolean;
   id: string;
   label: string;
   describedBy?: string;
@@ -60,6 +61,19 @@ export function OptionPicker(props: Props) {
     try {
       const page = await load(searchable ? text.trim() : "", cursor, current.signal);
       if (ticket !== sequence.current || current.signal.aborted) return;
+      if (
+        props.autoSelect &&
+        !multiple &&
+        !value.length &&
+        !cursor &&
+        !text &&
+        !page.cursor &&
+        page.complete !== false &&
+        page.options.length === 1
+      ) {
+        choose(page.options[0]);
+        return;
+      }
       setList((previous) => {
         const seen = new Set(cursor ? previous.options.map((o) => o.value) : []);
         const added = page.options.filter((o) => !seen.has(o.value) && seen.add(o.value));
@@ -91,7 +105,10 @@ export function OptionPicker(props: Props) {
   useEffect(() => {
     if (!open) return;
     const timer = setTimeout(() => void fetchPage(query), query ? 250 : 0);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.current?.abort();
+    };
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- Refetch on a new query, new inputs or reopening.
   }, [open, query, load]);
   useEffect(() => () => controller.current?.abort(), []);

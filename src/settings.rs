@@ -684,6 +684,16 @@ async fn save(State(app): State<App>, headers: HeaderMap, body: Body<SaveRequest
 }
 
 async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate) -> Response {
+    persist_checked(app, Some(headers), None, id, candidate).await
+}
+
+async fn persist_checked(
+    app: &App,
+    headers: Option<&HeaderMap>,
+    setup: Option<(&auth::Session, Option<Uuid>)>,
+    id: Uuid,
+    candidate: Candidate,
+) -> Response {
     let w = workspace(app).await?;
     if candidate.generation != w.generation || candidate.key.revision != w.revision {
         return Err(stale());
@@ -709,32 +719,48 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
         .as_ref()
         .map_or_else(|| key.contains(':'), |t| t.writes);
     drop(key);
-    let session = auth::require(app, headers, !oauth && !server).await?;
+    let current;
+    let (session, consume) = if let Some(input) = setup {
+        input
+    } else {
+        current = auth::require(app, headers.ok_or_else(stale)?, !oauth && !server).await?;
+        (&current, None)
+    };
 
     let mut tx = app.db.begin().await?;
-    auth::check_write(&mut tx, &session).await?;
+    auth::check_write(&mut tx, session).await?;
     if session.id != candidate.session_id || Instant::now() >= candidate.expires {
         return Err(stale());
     }
-    let unshared: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS(SELECT 1 FROM channel_settings
-        WHERE team_id=$1 AND generation=$2 AND active AND NOT ($3=ANY(pending_sources)))",
-    )
-    .bind(&w.team_id)
-    .bind(w.generation)
-    .bind(provider)
-    .fetch_one(&mut *tx)
-    .await?;
-    let stage = w.active
-        && provider != "openrouter"
-        && (unshared
-            || match provider {
-                "sentry" => w.project_id.is_empty(),
-                "github" => w.github_owner.is_empty(),
-                "linear" => w.linear_scope.is_empty(),
-                "datadog" => w.datadog_site.is_empty(),
-                _ => false,
-            });
+    if let Some(id) = consume {
+        let used=sqlx::query("DELETE FROM plugin_setup_candidates WHERE id=$1 AND team_id=$2 AND session_id=$3 AND plugin_id=$4 AND connection_id='shared' AND expires_at>now()")
+            .bind(id).bind(&w.team_id).bind(&session.id).bind(provider).execute(&mut *tx).await?;
+        if used.rows_affected() != 1 {
+            return Err(stale());
+        }
+    }
+    // The legacy grant trigger approves every non-pending source, including
+    // on paused channels. Stage new or expanded scopes before committing.
+    let stage = match &candidate.selection {
+        Selection::Source(s) => {
+            s.project_id != w.project_id
+                || s.environment != w.environment
+                || s.org != w.org
+                || s.project != w.project
+        }
+        Selection::App(Target::Github(owner)) => owner != &w.github_owner,
+        Selection::App(Target::Datadog(site)) => site != &w.datadog_site,
+        Selection::App(Target::Linear(scope)) => {
+            scope != &w.linear_scope || (linear_writes && !w.linear_writes)
+        }
+        Selection::Model { .. } => false,
+    };
+    // A scope expansion on an already shared connection still requires the
+    // existing activation review. A same-scope rotation needs no new approval.
+    let pause = stage && w.active && sqlx::query_scalar::<_,bool>(
+        "SELECT EXISTS(SELECT 1 FROM channel_grants g JOIN channel_settings c USING(team_id,generation,channel)
+        WHERE g.team_id=$1 AND g.generation=$2 AND g.plugin_id=$3 AND g.connection_id='shared' AND g.approved AND c.active)"
+    ).bind(&w.team_id).bind(w.generation).bind(provider).fetch_one(&mut *tx).await?;
     let mut pending = w.pending_sources.clone();
     if stage && !pending.iter().any(|p| p == provider) {
         pending.push(provider.to_owned());
@@ -752,7 +778,7 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
             datadog_key_revision=CASE WHEN $4='datadog' THEN revision+1 ELSE datadog_key_revision END,
             revision=revision+1,active=$8, pending_sources=$9,scope_revision=scope_revision+(NOT $8)::int
             WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *")
-            .bind(&w.team_id).bind(w.generation).bind(w.revision).bind(provider).bind(target.id()).bind(linear_writes).bind(oauth).bind(stage).bind(&pending).fetch_optional(&mut *tx).await?
+            .bind(&w.team_id).bind(w.generation).bind(w.revision).bind(provider).bind(target.id()).bind(linear_writes).bind(oauth).bind(w.active && !pause).bind(&pending).fetch_optional(&mut *tx).await?
         }
         Selection::Model { id, tools } => {
             sqlx::query_as::<_, Workspace>(
@@ -785,7 +811,7 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
             .bind(&source.org)
             .bind(&source.project)
             .bind(&source.project_id)
-            .bind(&source.environment).bind(stage).bind(&pending)
+            .bind(&source.environment).bind(w.active && !pause).bind(&pending)
             .fetch_optional(&mut *tx)
             .await?
         }
@@ -794,14 +820,15 @@ async fn persist(app: &App, headers: &HeaderMap, id: Uuid, candidate: Candidate)
     if stage {
         sqlx::query(
             "UPDATE channel_settings SET pending_sources=array_append(pending_sources,$3)
-          WHERE team_id=$1 AND generation=$2 AND active AND NOT ($3=ANY(pending_sources))",
+          WHERE team_id=$1 AND generation=$2 AND NOT ($3=ANY(pending_sources))",
         )
         .bind(&w.team_id)
         .bind(w.generation)
         .bind(provider)
         .execute(&mut *tx)
         .await?;
-    } else if !saved.active {
+    }
+    if pause || (!saved.active && provider == "openrouter") {
         pause_all(&mut tx, &saved).await?;
     }
     sqlx::query(

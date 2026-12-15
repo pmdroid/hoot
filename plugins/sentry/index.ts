@@ -110,6 +110,18 @@ const SLUG = /^[a-z0-9][a-z0-9_-]{0,99}$/;
 const ENVIRONMENT = /^[^\s/]{1,64}$/;
 const OPTIONS = 100;
 
+function page(input: any, project: (rows: unknown) => { items: unknown[] }) {
+  if (Array.isArray(input)) return project(input);
+  const result = project(input.rows);
+  return {
+    ...result,
+    ...(input.cursor ? { cursor: input.cursor } : {}),
+    complete: result.items.length === input.rows.length,
+  };
+}
+const pagination = (args: Record<string, any>) =>
+  typeof args.cursor === "string" ? { cursor: args.cursor } : {};
+
 function slugs(rows: unknown, what: string, args: Record<string, any>) {
   const query = (text(args.query) ?? "").toLowerCase();
   const limit = Number.isSafeInteger(args.limit) ? Math.min(args.limit, OPTIONS) : OPTIONS;
@@ -124,29 +136,36 @@ function slugs(rows: unknown, what: string, args: Record<string, any>) {
 
 export default defineRestPlugin("sentry", {
   setup_organizations: {
-    plan: (args) => ({ limit: Number.isSafeInteger(args.limit) ? args.limit : OPTIONS }),
-    project: (rows, args) => slugs(rows, "organizations", args),
+    plan: (args) => ({
+      ...pagination(args),
+      limit: Number.isSafeInteger(args.limit) ? args.limit : OPTIONS,
+    }),
+    project: (input, args) => page(input, (rows) => slugs(rows, "organizations", args)),
   },
   setup_projects: {
     plan: (args) => ({
+      ...pagination(args),
       org: String(args.organization ?? ""),
       limit: Number.isSafeInteger(args.limit) ? args.limit : OPTIONS,
       ...(typeof args.query === "string" ? { query: args.query } : {}),
     }),
-    project: (rows, args) => slugs(rows, "projects", args),
+    project: (input, args) => page(input, (rows) => slugs(rows, "projects", args)),
   },
   setup_environments: {
     plan: (args) => ({
+      ...pagination(args),
       org: String(args.organization ?? ""),
       project: String(args.project ?? ""),
+      ...(args.limit ? { limit: args.limit } : {}),
     }),
-    project: (rows) => ({
-      items: list(rows, "environments")
-        .map((row: any) => text(row?.name))
-        .filter((name): name is string => name !== null && ENVIRONMENT.test(name))
-        .slice(0, OPTIONS)
-        .map((name) => ({ name })),
-    }),
+    project: (input) =>
+      page(input, (rows) => ({
+        items: list(rows, "environments")
+          .map((row: any) => text(row?.name))
+          .filter((name): name is string => name !== null && ENVIRONMENT.test(name))
+          .slice(0, OPTIONS)
+          .map((name) => ({ name })),
+      })),
   },
   // One organization's project slugs, already validated by the host. Returns
   // matches from `offset` and the index of the first match that did not fit.

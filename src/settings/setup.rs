@@ -16,6 +16,8 @@ use crate::{ApiError, App, auth};
 
 mod host;
 pub(crate) mod manifest;
+mod reader;
+mod shared;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
@@ -30,14 +32,18 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 /// The setup registry and the reader for option discovery and tests.
 pub struct Setup {
     pub(crate) registry: manifest::Registry,
-    pub reads: Arc<dyn Reads>,
+    pub reads: Option<Arc<dyn Reads>>,
+    #[cfg(test)]
+    pub endpoint: Option<String>,
 }
 
 impl Setup {
     pub fn bundled() -> anyhow::Result<Self> {
         Ok(Self {
             registry: manifest::Registry::bundled()?,
-            reads: Arc::new(Unavailable),
+            reads: None,
+            #[cfg(test)]
+            endpoint: None,
         })
     }
 
@@ -53,7 +59,8 @@ impl Setup {
                 )],
             )
             .expect("valid setup fixtures"),
-            reads,
+            reads: Some(reads),
+            endpoint: None,
         }
     }
 }
@@ -63,6 +70,8 @@ pub fn routes() -> Router<App> {
         .route("/api/apps/setup", get(describe))
         .route("/api/apps/setup/{plugin}", get(describe_plugin))
         .route("/api/apps/setup/{plugin}/options", post(options))
+        .route("/api/apps/setup/{plugin}/start/{state}", get(shared::start))
+        .route("/api/apps/setup/{plugin}/connect", post(shared::connect))
         .route("/api/apps/setup/{plugin}/test", post(test))
         .route("/api/apps/setup/{plugin}/save", post(save))
         .route("/api/apps/setup/{plugin}/disconnect", post(disconnect))
@@ -134,7 +143,7 @@ fn host<'a>(app: &'a App, store: &'a store::Pg) -> Host<'a> {
     Host {
         registry: &app.setup.registry,
         store,
-        reads: &*app.setup.reads,
+        reads: app.setup.reads.as_deref().unwrap_or(store),
     }
 }
 
