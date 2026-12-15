@@ -245,3 +245,71 @@ async fn smart_scope_and_storage_failure(db: PgPool) -> Result<()> {
     assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn learning_owner_reaches_teammate_once(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let path = "ownership/goembed.md";
+    for (n, text, outcome) in [
+        (
+            1,
+            "By the way, the platform team now owns Goembed.",
+            "published",
+        ),
+        (
+            2,
+            "Goembed is maintained by the Platform team.",
+            "unchanged",
+        ),
+    ] {
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(smart_reply("Thanks."));
+        p.ask(n, "U1", text).await?;
+        let args = json!({"candidates":[{"kind":"ownership","subject":"Goembed","value":"Platform","correction":false,"evidence":text}]});
+        p.providers.choices.lock().unwrap().push_back(json!({"finish_reason":"tool_calls",
+            "message":{"role":"assistant","tool_calls":[{"id":"out","type":"function","function":{"name":"submit","arguments":args.to_string()}}]}}));
+        assert_eq!(worker::learn_one(&p.app).await, Some(outcome));
+    }
+    let job = another_thread(&p, 3).await?;
+    for selected in [None, Some(path)] {
+        let result = crate::recall::lookup(&p.app, &job, "Goembed", selected, 2048)
+            .await
+            .unwrap();
+        assert_eq!(result.matches("Reported: platform").count(), 1);
+    }
+    let other = Job {
+        channel: "C3".into(),
+        ..job.clone()
+    };
+    assert!(
+        crate::recall::lookup(&p.app, &other, "Goembed", Some(path), 2048)
+            .await
+            .is_none()
+    );
+    let headers = auth::test_headers(&p.app, "U2").await;
+    let get = async |uri: String| -> Result<Value> {
+        let mut req = Request::get(uri).body(Body::empty())?;
+        *req.headers_mut() = headers.clone();
+        let response = web::router(p.app.clone()).oneshot(req).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok(serde_json::from_slice(
+            &to_bytes(response.into_body(), 65536).await?,
+        )?)
+    };
+    let page = get("/api/memory?q=goembed".into()).await?;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["path"], path);
+    let doc = get(format!(
+        "/api/memory/{}",
+        page["items"][0]["id"].as_str().unwrap()
+    ))
+    .await?;
+    assert_eq!(doc["markdown"], "Reported: platform");
+    assert_eq!(doc["source_message_ts"], json!(["100.000001"]));
+    assert_eq!(doc["revisions"], json!([]));
+    Ok(())
+}
