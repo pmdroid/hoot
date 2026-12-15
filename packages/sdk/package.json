@@ -1,6 +1,6 @@
 {
   "name": "@pmdroid/hoot",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "TypeScript SDK for Hoot plugins and authentication declarations",
   "repository": {
     "type": "git",
@@ -8,7 +8,9 @@
     "directory": "packages/sdk"
   },
   "type": "module",
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
