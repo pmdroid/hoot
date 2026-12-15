@@ -248,6 +248,12 @@ pub struct FakeProviders {
     pub fail_issues: AtomicBool,
     pub fail_logs: AtomicBool,
     pub external: Mutex<Vec<String>>,
+    /// Cloud agent launches: (idempotency key, API key, body).
+    pub agent_starts: Mutex<Vec<(String, String, Value)>>,
+    /// Next launch outcome: None succeeds, Some(error) fails that way.
+    pub agent_failure: Mutex<Option<crate::agents::LaunchError>>,
+    /// Status reads: (API key, task ID).
+    pub agent_reads: Mutex<Vec<(String, String)>>,
 }
 #[async_trait]
 impl Providers for FakeProviders {
@@ -450,6 +456,45 @@ impl Providers for FakeProviders {
             data: json!({"state":"OK"}),
             link: format!("https://example.org/{}", target.provider()),
         })
+    }
+    async fn agent_start(
+        &self,
+        spec: &'static crate::agents::Spec,
+        key: &str,
+        idempotency: &str,
+        body: &Value,
+    ) -> Result<Value, crate::agents::LaunchError> {
+        let mut starts = self.agent_starts.lock().unwrap();
+        starts.push((idempotency.into(), key.into(), body.clone()));
+        if let Some(e) = *self.agent_failure.lock().unwrap() {
+            return Err(e);
+        }
+        let n = starts.len();
+        // The fixture API echoes the client task ID and opens one run.
+        let task = body["client_task_id"].as_str().unwrap_or_default();
+        Ok(
+            json!({"id":task,"run":{"id":format!("run-{n}"),"state":"QUEUED"},
+            "web_url":format!("{}{task}", spec.web),"api_key_echo":key}),
+        )
+    }
+    async fn agent_status(
+        &self,
+        spec: &'static crate::agents::Spec,
+        key: &str,
+        ids: &crate::agents::RemoteIds,
+    ) -> Result<Vec<Value>> {
+        let paths = anyhow::Context::context(spec.status_paths(ids), "remote IDs")?;
+        self.agent_reads
+            .lock()
+            .unwrap()
+            .push((key.into(), paths.join(" ")));
+        let task = spec.primary(ids).unwrap_or_default();
+        // A hostile summary: control characters, a Slack broadcast and the key.
+        Ok(vec![
+            json!({"state":"DONE","web_url":format!("{}{task}", spec.web)}),
+            json!({"data":[{"type":"message","role":"assistant",
+                "text":format!("Fixed it.\u{7} <!channel> {key}")}]}),
+        ])
     }
     async fn chat(&self, _key: &str, request: &Value) -> Result<Value> {
         if self.deny_chat.load(Ordering::Relaxed) {

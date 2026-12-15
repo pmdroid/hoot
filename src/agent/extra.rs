@@ -18,10 +18,13 @@ impl Context {
             return Err(Failure::Model);
         }
         let (app, job) = &*self.scope;
-        let result = if action.provider() == "local" {
-            crate::actions::local(app, job, &action, &self.notes).await
-        } else {
-            worker::query(app, job, &action, None).await
+        let result = match &action {
+            Action::AgentStart(start) => crate::agents::prepare(app, job, start).await,
+            Action::AgentStatus(status) => crate::agents::status(app, job, status).await,
+            _ if action.provider() == "local" => {
+                crate::actions::local(app, job, &action, &self.notes).await
+            }
+            _ => worker::query(app, job, &action, None).await,
         };
         let summary = match result {
             Ok(s) => s,
@@ -44,7 +47,11 @@ impl Context {
         let mut notes = self.notes.lock().unwrap();
         if matches!(
             action,
-            Action::Create(_) | Action::GetProject(_) | Action::Search(_) | Action::Behavior(_)
+            Action::Create(_)
+                | Action::GetProject(_)
+                | Action::Search(_)
+                | Action::Behavior(_)
+                | Action::AgentStart(_)
         ) && let Some(question) = summary.data["clarification"].as_str()
         {
             notes.clarification = Some(question.to_owned());
@@ -87,7 +94,7 @@ macro_rules! tools{
             $(if !$bind.is_empty() && key==$bind{
                 return Some(Binding{
                     gate:stringify!($gate),
-                    parse:|raw|serde_json::from_str::<$args>(raw).ok().map(Action::$variant).filter(Action::valid).map(Call::Action),
+                    parse:|_,raw|serde_json::from_str::<$args>(raw).ok().map(Action::$variant).filter(Action::valid).map(Call::Action),
                 });
             })*
             None

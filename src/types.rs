@@ -340,4 +340,20 @@ pub trait Providers: Send + Sync {
         key: &str,
         request: &serde_json::Value,
     ) -> anyhow::Result<serde_json::Value>;
+    /// One paid launch to the spec's fixed endpoint. Never retried.
+    async fn agent_start(
+        &self,
+        spec: &'static crate::agents::Spec,
+        key: &str,
+        idempotency: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, crate::agents::LaunchError>;
+    /// The contract's status reads, in order. Transient failures are retried
+    /// as safe reads.
+    async fn agent_status(
+        &self,
+        spec: &'static crate::agents::Spec,
+        key: &str,
+        ids: &crate::agents::RemoteIds,
+    ) -> anyhow::Result<Vec<serde_json::Value>>;
 }

@@ -61,6 +61,21 @@ fn main() {
         .expect("Building plugin authentication metadata requires Bun 1.3");
     assert!(auth.success(), "Plugin metadata build failed");
 
+    // Reviewed cloud agent contracts from every `plugins/<id>/agent.ts`.
+    // `agent-fixtures.json` also carries the fixture's Apps setup entry.
+    for (file, args) in [
+        ("agents.json", None),
+        ("agent-fixtures.json", Some("--fixtures")),
+    ] {
+        let agents = Command::new("bun")
+            .arg("packages/sdk/agent-build.ts")
+            .arg(output.join(file))
+            .args(args)
+            .status()
+            .expect("Building cloud agent contracts requires Bun 1.3");
+        assert!(agents.success(), "Cloud agent contract build failed");
+    }
+
     // Model-facing tool metadata. tools-build.ts loads every
     // `plugins/<id>/tools.ts`, so adding tools needs no change here. Zod and
     // schema generation stay in Bun and never enter a QuickJS bundle.

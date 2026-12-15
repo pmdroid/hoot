@@ -47,6 +47,8 @@ The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/provide
 
 A plugin whose tools use `defineToolPlugin` (see [Tools without provider Rust](#tools-without-provider-rust)) needs nothing else. Providers that predate the generic path still load their bundle in their Rust module and declare a `rest::Spec` list until their migrations remove it. [Sentry](https://github.com/pmdroid/hoot/blob/main/src/providers/sentry.rs) is the reference REST provider. Add Bun tests beside the plugin and Rust tests that run the built bundle.
 
+A cloud agent plugin needs no Rust module. See [Cloud agent plugins](#cloud-agent-plugins).
+
 ## Declaring tools and skills
 
 The model-facing metadata for a provider lives in `plugins/<id>/tools.ts`, next to the planner. Import it from `@pmdroid/hoot/tools`. This module uses Zod and runs only in Bun at build time. Never import it from `index.ts`, so neither Zod nor schema generation enters a QuickJS bundle.
@@ -325,3 +327,26 @@ OAuth state is stored only as a SHA-256 digest in `plugin_oauth_state`. It is bo
 - Migration `0021_plugin_broker.sql` only adds tables. Existing `connection_credentials`, `plugin_credentials` and the Linear and GitHub OAuth state columns are unchanged, and existing grants, callbacks (`/auth/linear/callback` and `/auth/github/callback`), GitHub App installations, channel grants and environment fallbacks keep working without reconnecting.
 - The Linear and GitHub OAuth destinations used to be hardcoded in `settings/credentials.rs`. They now come from the `oauth` entries in `approved.json`. The values are the same.
 - Bundled providers still use their own host modules until each one moves to `access.ts`. Those conversions are tracked separately.
+
+## Cloud agent plugins
+
+A cloud agent plugin starts billable remote tasks after the requester confirms in Slack. It needs no Rust or React. Copy [the fixture](https://github.com/pmdroid/hoot/tree/main/packages/sdk/fixtures/agent), which has four files:
+
+- `index.ts` exports `defineAgentPlugin` from `@pmdroid/hoot/agents` with exactly two operations. `start.plan` receives the prompt, the target and `request_id`, Hoot's UUID for this approval. It builds the JSON launch body, which must contain the exact prompt and target as string values. Put `request_id` in the body when the provider accepts a client-chosen task or agent ID. Hoot also sends it as `Idempotency-Key`. `start.project` returns `ids`, the remote IDs the status paths need (for example `{ agent, run }`), and a normalized status. `status.project` receives one response per status path, in order, and maps them to `queued`, `running`, `waiting`, `completed`, `failed` or `cancelled`, with an optional summary and link. Use `waiting` when the provider needs input or an approval. Hoot reports it and never answers on the provider's behalf. Take the summary from the provider's final assistant output only, never hidden reasoning or raw tool output.
+- `setup.ts` is the plugin's ordinary `defineSetup` entry. It has one `auth.apiKey` choice, a required `field.slackChannel`, a required target field (single-line text or a single dynamic select) and, optionally, a text field for the key's expiry date as `YYYY-MM-DD`. The shared Apps renderer draws it. Saving, rotation and disconnect use the generic settings routes.
+- `agent.ts` default-exports `defineAgent`. It names the setup fields the host binds (`fields.channel`, `fields.target`, optional `fields.expires`), the target format (`repository` for `owner/name`, or `slug`) and the reviewed endpoints: the HTTPS API origin, the fixed launch path (one POST per confirmation), one to three status path templates read with GET in order (such as `/v1/agents/{agent}/runs/{run}` and then `/v1/agents/{agent}/runs/{run}/items`; each `{name}` is one whole segment filled with that remote ID, and the first placeholder is the task ID people see), up to four fixed `headers` such as an API version (names that could carry credentials, like `Authorization` or `X-Api-Key`, and host-owned names such as `Host`, `Content-Type` or `Idempotency-Key` are refused), the HTTPS web prefix that every provider link must start with, and the side effects shown in the confirmation. The build discovers it, so no registration is needed. Endpoints stay out of `setup.ts`, because setup metadata never carries URLs.
+- `tools.ts` declares `start_task` (operation `start`, access `write`) and `task_status` (operation `status`, access `read`), both with the `agents` capability.
+
+What the host enforces, whatever the plugin declares:
+
+- **Off until saved.** Saving the setup binds the connection to its channel and target. That derives `agents` channel grants for the channel's current scope, and the tools are offered only there. A paused channel, a disconnect or a new target removes them.
+- **Hoot admins only.** Other people in the channel are never offered the tools, and every call checks admin access again.
+- **Requester-only confirmation.** `start_task` only drafts a proposal. The inline confirmation in the thread shows the provider, the destination, the target, the exact prompt, the other request fields, the side effects and the billing notice. Only the requester can confirm it, once.
+- **Rechecks before the launch.** The host checks the channel grant, admin access, the settings revision (rotation and every save change it), the target and the expiry again. A proposal from before a rotation or removal never runs.
+- **One paid launch per approval.** The task is recorded in PostgreSQL under the approval's `request_id`, keyed by the consumed proposal, before the request is sent with that ID as `Idempotency-Key`. Concurrent confirmations, queue retries and other replicas find the row and send nothing. A launch is never retried. A timeout is recorded as `unknown`, not as failed.
+- **Fixed requests.** Remote IDs must be letters, digits, `_` and `-` and must match the declared placeholders exactly, so neither the provider nor the model can change a path. Each response is capped at 256 KiB.
+- **Scoped status.** Status reads return the requester's latest task in the same thread, channel, provider and settings revision. Transient failures are retried as safe reads. Summaries are bounded and stripped of control characters and the key, and links are kept only under the reviewed web prefix.
+- **The key stays in Rust.** It is sent as a bearer token and never reaches QuickJS, prompts, logs, Slack or `agent_tasks`.
+
+A skill (PAS-3932, PAS-3936) can describe how to use these tools, but it cannot authorize a launch, relax thread ownership or skip the confirmation. All of the checks above run on every call whether or not a skill was loaded.
+

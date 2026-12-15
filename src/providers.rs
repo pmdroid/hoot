@@ -6,6 +6,7 @@
 //! respect the account's guardrails, deny data collection and cost at most
 //! $20/M input and $80/M output tokens with no fixed request charge. Set
 //! a dedicated key spend limit as the hard cap across calls and retries.
+mod agents;
 pub mod apps;
 pub(crate) mod datadog;
 pub(crate) mod github;
@@ -38,6 +39,8 @@ pub struct Client {
     datadog_endpoint: Option<String>,
     #[cfg(test)]
     sentry_endpoint: Option<String>,
+    #[cfg(test)]
+    agents_endpoint: Option<String>,
     http: reqwest::Client,
     slots: std::sync::Arc<Semaphore>,
 }
@@ -52,6 +55,8 @@ pub fn new(http: reqwest::Client) -> Client {
         datadog_endpoint: None,
         #[cfg(test)]
         sentry_endpoint: None,
+        #[cfg(test)]
+        agents_endpoint: None,
         http,
         slots: Semaphore::new(8).into(),
     }
@@ -154,6 +159,23 @@ impl Providers for Client {
     }
     async fn chat(&self, key: &str, request: &Value) -> Result<Value> {
         self.completion(key, request).await
+    }
+    async fn agent_start(
+        &self,
+        spec: &'static crate::agents::Spec,
+        key: &str,
+        idempotency: &str,
+        body: &Value,
+    ) -> Result<Value, crate::agents::LaunchError> {
+        agents::start(self, spec, key, idempotency, body).await
+    }
+    async fn agent_status(
+        &self,
+        spec: &'static crate::agents::Spec,
+        key: &str,
+        ids: &crate::agents::RemoteIds,
+    ) -> Result<Vec<Value>> {
+        agents::status(self, spec, key, ids).await
     }
 }
 

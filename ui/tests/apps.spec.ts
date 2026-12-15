@@ -11,6 +11,11 @@ import type { AppState, AppsResponse, PluginEntry, SetupManifest } from "../src/
 
 const fixtures = resolve(process.cwd(), "../packages/sdk/fixtures/setup");
 const manifest: SetupManifest = JSON.parse(readFileSync(fixtures + "/manifest.json", "utf8"));
+// The cloud agent fixture (PAS-3912): an API key, a target, an optional
+// expiry and the host channel picker, with no agent-specific React.
+const agent: PluginEntry = JSON.parse(
+  readFileSync(resolve(process.cwd(), "../packages/sdk/fixtures/agent/manifest.json"), "utf8"),
+).plugins[0];
 const entry = (id: string) => structuredClone(manifest.plugins.find((p) => p.id === id)!);
 const sample = entry("sample_agent");
 const github = entry("github");
@@ -545,4 +550,79 @@ test.describe("mobile", () => {
     expect(overflow).toBeLessThanOrEqual(0);
     await shot(page, "setup-mobile");
   });
+});
+
+test("a cloud agent plugin is configured with the generic renderer and never shows its key", async ({
+  page,
+  api,
+}) => {
+  api.apps.plugins.push(state(agent));
+  await page.goto("/");
+  await button(page, "Apps").click();
+  await expect(card(page, "Agent fixture")).toContainText("Agents");
+  await card(page, "Agent fixture").getByRole("button", { name: "Connect" }).click();
+  await expect(page).toHaveURL(/\/\?app=agent_fixture$/);
+  for (const step of agent.guide) await expect(page.getByText(step)).toBeVisible();
+
+  // Default off: nothing is saved until the key, target and channel are set.
+  await button(page, "Connect").click();
+  await expect(page.getByText("API key is required.")).toBeVisible();
+  await expect(page.getByText("Repository is required.")).toBeVisible();
+  await expect(page.getByText("Channel is required.")).toBeVisible();
+
+  const key = page.getByRole("textbox", { name: /^API key/ });
+  await expect(key).toHaveAttribute("type", "password");
+  await key.fill("sk-agent-unsaved");
+  await page.getByLabel(/^Repository/).fill("acme/shop");
+  await page.getByLabel(/Key expires on/).fill("2999-12-31");
+  api.expect({
+    path: "apps/setup/agent_fixture/options",
+    body: { schema_revision: agent.revision, field: "channel" },
+    response: { options: [{ value: "C123", label: "#engineering" }] },
+  });
+  await picker(page, "Channel").click();
+  await page.getByRole("option", { name: "#engineering" }).click();
+
+  const values = { repository: "acme/shop", expiresOn: "2999-12-31", channel: "C123" };
+  const connected = state(agent, {
+    revision: 1,
+    schema_revision: agent.revision,
+    auth: "agent_fixture_key",
+    values,
+    credentials: { agent_fixture_key: true },
+  });
+  api.expect({
+    path: "apps/setup/agent_fixture/save",
+    body: {
+      revision: 0,
+      schema_revision: agent.revision,
+      auth: "agent_fixture_key",
+      values,
+      credentials: { action: "replace", fields: { api_key: "sk-agent-unsaved" } },
+    },
+    response: connected,
+    after: () => api.set(connected),
+  });
+  await button(page, "Connect").click();
+  await expect(page.getByText(/Agent fixture settings saved/)).toBeVisible();
+  await expect(page.getByText("Stored ••••", { exact: true })).toBeVisible();
+  await expect(page.getByText("sk-agent-unsaved")).toHaveCount(0);
+  for (const input of await page.locator("input[type=password]").all())
+    await expect(input).toHaveValue("");
+  const storage = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
+  expect(storage).not.toContain("sk-agent");
+
+  // Removal is the generic disconnect, with the plugin's own confirmation.
+  page.once("dialog", (dialog) => {
+    expect(dialog.message()).toContain("Hoot deletes the key");
+    return dialog.accept();
+  });
+  api.expect({
+    path: "apps/setup/agent_fixture/disconnect",
+    body: { revision: 1 },
+    response: state(agent),
+    after: () => api.set(state(agent)),
+  });
+  await button(page, "Disconnect").click();
+  await expect(page.getByText(/Agent fixture disconnected/)).toBeVisible();
 });

@@ -164,6 +164,7 @@ pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<Strin
             "Follow {} in this thread for up to 24 hours, checking state and linked pull requests every five minutes.",
             f.identifier
         ),
+        Action::AgentStart(s) => crate::agents::describe(s, &target)?,
         _ => format!("Linear\n{}", serde_json::to_string_pretty(&a)?),
     };
     let result=sqlx::query("UPDATE queue_runs SET proposal=$3,proposal_until=now()+interval '10 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
@@ -378,6 +379,13 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
     tracing::info!(event = "run.confirm", outcome = "confirmed", run_id = %id, "proposal confirmed, applying");
     let a: Action = serde_json::from_value(p["action"].clone())?;
     ensure!(a.preview() && a.valid(), "invalid proposal");
+    if let Action::AgentStart(start) = &a {
+        // Keyed by the consumed proposal: a replayed or concurrent
+        // confirmation can never start a second paid task.
+        return crate::agents::launch(app, j, id, start, &p["target"])
+            .await
+            .map(Some);
+    }
     apply(app, j, &a, &p["target"], Some(id)).await.map(Some)
 }
 fn action_link(url: &str) -> String {

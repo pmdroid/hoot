@@ -8,6 +8,9 @@ pub(crate) use gap::Gap;
 pub(crate) mod plugin;
 mod trace;
 pub(crate) use plugin::Catalog;
+/// [`fixture_manifest`] plus the cloud agent fixture plugin.
+#[cfg(test)]
+pub(crate) use plugin::tests::agent_manifest as agent_fixture_manifest;
 /// SDK fixture declarations bound to host operations, for database tests.
 #[cfg(test)]
 pub(crate) use plugin::tests::manifest as fixture_manifest;
@@ -295,8 +298,12 @@ where
     };
     // Without a scope this is the OpenRouter model check. It offers only the
     // fixed-channel Sentry lookup, answered with synthetic evidence.
-    let offer = Arc::new(match (&scope, &live) {
-        (Some(scope), Some(w)) => scope.0.tools.offer(w),
+    let offer = Arc::new(match (&scope, live.clone()) {
+        (Some(scope), Some(w)) => {
+            // Paid agent tools only for admins with a usable connection.
+            let w = crate::agents::offered(&scope.0, &scope.1, w).await;
+            scope.0.tools.offer(&w)
+        }
         (None, _) if tools => Catalog::shared().map(|c| c.probe()).unwrap_or_default(),
         _ => plugin::Offer::default(),
     });

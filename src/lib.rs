@@ -6,6 +6,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 mod actions;
 mod agent;
+pub mod agents;
 mod artifacts;
 pub mod auth;
 pub(crate) mod broker;

@@ -92,7 +92,8 @@ impl Call {
 #[derive(Clone, Copy)]
 pub(super) struct Binding {
     pub gate: &'static str,
-    pub parse: fn(&str) -> Option<Call>,
+    /// `(provider, raw)`. Only agent bindings use the provider.
+    pub parse: fn(&str, &str) -> Option<Call>,
 }
 
 /// The reviewed host operation behind `<provider>/<operation>`, or `None`
@@ -100,6 +101,9 @@ pub(super) struct Binding {
 /// bindings, such as Sentry issues for a fixed channel and for all projects,
 /// the declaration must name exactly one of their gates.
 fn binding(provider: &str, operation: &str, capabilities: &[String]) -> Result<Option<Binding>> {
+    if crate::agents::spec(provider).is_some() {
+        return Ok(agent_binding(operation));
+    }
     let key = format!("{provider}/{operation}");
     let mut found: Vec<Binding> = [
         super::extra::binding(&key),
@@ -127,8 +131,44 @@ pub(super) fn host_accepts_as(key: &str, capabilities: &[&str], raw: &str) -> bo
         && binding(provider, operation, &capabilities)
             .ok()
             .flatten()
-            .is_some_and(|b| (b.parse)(raw).is_some())
+            .is_some_and(|b| (b.parse)(provider, raw).is_some())
 }
+
+/// Every reviewed cloud agent provider exposes the same two operations. The
+/// provider comes from the manifest entry, never from model arguments.
+fn agent_binding(operation: &str) -> Option<Binding> {
+    use crate::agents::{Start, StartArgs, Status, StatusArgs};
+    let parse: fn(&str, &str) -> Option<Call> = match operation {
+        "start" => |provider, raw| {
+            let args: StartArgs = serde_json::from_str(raw).ok()?;
+            let start = Start {
+                provider: provider.to_owned(),
+                prompt: args.prompt,
+            };
+            start
+                .valid()
+                .then_some(Call::Action(Action::AgentStart(start)))
+        },
+        "status" => |provider, raw| {
+            let args: StatusArgs = serde_json::from_str(raw).ok()?;
+            let status = Status {
+                provider: provider.to_owned(),
+                task_id: args.task_id,
+            };
+            status
+                .valid()
+                .then_some(Call::Action(Action::AgentStatus(status)))
+        },
+        _ => return None,
+    };
+    Some(Binding {
+        gate: AGENTS,
+        parse,
+    })
+}
+
+/// The gate of agent bindings: the provider itself must be enabled.
+const AGENTS: &str = "agents";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -248,7 +288,9 @@ impl Declared {
             return None;
         }
         match &self.host {
-            Host::Bound(b) => (b.parse)(raw).filter(|call| call.confirms() == self.writes),
+            Host::Bound(b) => {
+                (b.parse)(&self.provider, raw).filter(|call| call.confirms() == self.writes)
+            }
             Host::Generic { .. } => Some(Call::Plugin(self.invocation(value))),
         }
     }
@@ -669,7 +711,7 @@ fn declare(
         // writes, and a declaration that disagrees in either direction is a
         // conflict.
         Some(binding) => {
-            let call = (binding.parse)(&example)
+            let call = (binding.parse)(provider, &example)
                 .with_context(|| format!("{name} example fails host validation"))?;
             ensure!(
                 call.confirms() == declared,

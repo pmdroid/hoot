@@ -194,6 +194,9 @@ pub enum Action {
     Releases(Period),
     /// A manifest tool dispatched without a provider binding.
     Plugin(Invocation),
+    /// A billable cloud agent launch. Always confirmed by the requester.
+    AgentStart(crate::agents::Start),
+    AgentStatus(crate::agents::Status),
 }
 fn tag(value: &Option<String>) -> bool {
     value.as_ref().is_none_or(|s| {
@@ -235,6 +238,7 @@ impl Action {
             | Self::Mockup(_)
             | Self::Render(_) => "local",
             Self::Plugin(_) => "plugin",
+            Self::AgentStart(_) | Self::AgentStatus(_) => "agent",
             _ => "linear",
         }
     }
@@ -245,7 +249,10 @@ impl Action {
         matches!(self, Self::Plugin(i) if i.writes)
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || self.writes()
-            || matches!(self, Self::Follow(_) | Self::Behavior(_))
+            || matches!(
+                self,
+                Self::Follow(_) | Self::Behavior(_) | Self::AgentStart(_)
+            )
     }
     pub fn valid(&self) -> bool {
         let text = |v: &str, max: usize| {
@@ -347,6 +354,8 @@ impl Action {
                 d.team.as_ref().is_none_or(|team| key(&format!("{team}-1")))
                     && d.after.as_deref().is_none_or(|s| text(s, 512))
             }
+            Self::AgentStart(a) => a.valid(),
+            Self::AgentStatus(a) => a.valid(),
             Self::Projects(d) | Self::Teams(d) => {
                 d.query.as_deref().is_none_or(|q| text(q, 100))
                     && d.after.as_deref().is_none_or(|s| text(s, 512))

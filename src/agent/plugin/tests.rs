@@ -33,10 +33,10 @@ pub(crate) mod generic;
 /// The generic memo fixture is left out here; see [`generic`].
 pub(crate) fn manifest() -> Value {
     let mut m: Value = serde_json::from_str(FIXTURES).unwrap();
-    m["providers"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|p| p["id"] != "memo_fixture" && p["id"] != "http_fixture");
+    // The cloud agent fixture has its own tests in crate::agents.
+    m["providers"].as_array_mut().unwrap().retain(|p| {
+        p["id"] != "memo_fixture" && p["id"] != "http_fixture" && p["id"] != "agent_fixture"
+    });
     let mut extra = tool(&mut m, "datadog_search_logs").clone();
     extra["name"] = json!("datadog_recent_errors");
     extra["local_name"] = json!("recent_errors");
@@ -67,6 +67,28 @@ pub(crate) fn manifest() -> Value {
         t["capabilities"] = caps;
     }
     m
+}
+
+/// [`manifest`] plus the cloud agent fixture provider.
+pub(crate) fn agent_manifest() -> Value {
+    let raw: Value = serde_json::from_str(FIXTURES).unwrap();
+    let agent = raw["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "agent_fixture")
+        .unwrap()
+        .clone();
+    let mut m = manifest();
+    m["providers"].as_array_mut().unwrap().insert(0, agent);
+    m
+}
+
+fn agent_tool<'a>(m: &'a mut Value, name: &str) -> &'a mut Value {
+    tools_of(m, "agent_fixture")
+        .iter_mut()
+        .find(|t| t["name"] == name)
+        .unwrap()
 }
 
 fn catalog(m: &Value) -> Arc<Catalog> {
@@ -670,6 +692,133 @@ async fn a_rejected_batch_runs_no_tool_and_a_valid_call_rechecks_live_scope() {
 }
 
 mod parity;
+
+#[tokio::test]
+async fn agent_tools_follow_the_enabled_connection_and_keep_confirmation() {
+    let catalog = catalog(&agent_manifest());
+    // Default off: without an enabled connection nothing is offered.
+    let offer = catalog.offer(&workspace());
+    assert!(!names(&offer).iter().any(|n| n.starts_with("agent_fixture")));
+    assert!(!offer.guidance().contains("Agent fixture"));
+
+    // A saved binding derives approved `agents` grants for its channel.
+    let mut enabled = workspace();
+    for operation in [crate::Access::Read, crate::Access::Write] {
+        enabled.grants.0.push(crate::Grant {
+            plugin: "agent_fixture".into(),
+            connection: "shared".into(),
+            operation,
+            resource: json!({"target":"acme/shop"}),
+            capabilities: vec!["agents".into()],
+            revision: 1,
+            approved: true,
+        });
+    }
+    // An unapproved or other plugin's `agents` grant enables nothing.
+    let mut other = workspace();
+    other.grants.0 = enabled.grants.0.clone();
+    other.grants.0.iter_mut().for_each(|g| g.approved = false);
+    assert!(
+        !names(&catalog.offer(&other))
+            .iter()
+            .any(|n| n.starts_with("agent_fixture"))
+    );
+    other.grants.0 = enabled.grants.0.clone();
+    other
+        .grants
+        .0
+        .iter_mut()
+        .for_each(|g| g.plugin = "other_agent".into());
+    assert!(
+        !names(&catalog.offer(&other))
+            .iter()
+            .any(|n| n.starts_with("agent_fixture"))
+    );
+    let offer = Arc::new(catalog.offer(&enabled));
+    assert!(names(&offer).contains("agent_fixture_start_task"));
+    assert!(names(&offer).contains("agent_fixture_task_status"));
+    assert!(offer.guidance().contains("- Agent fixture: "));
+    assert!(offer.guidance().contains("Start a task only when"));
+
+    let host = Host::new(enabled.clone());
+    let tools = offer.tools(&host);
+    let start = tools
+        .iter()
+        .find(|t| t.name().as_str() == "agent_fixture_start_task")
+        .unwrap();
+    assert_eq!(start.definition().annotations.read_only_hint, Some(false));
+    call(
+        &tools,
+        "agent_fixture_start_task",
+        json!({"prompt":"Fix it"}),
+    )
+    .await
+    .unwrap();
+    call(&tools, "agent_fixture_task_status", json!({}))
+        .await
+        .unwrap();
+    // The provider comes from the manifest entry, never from the model.
+    assert_eq!(
+        *host.calls.lock().unwrap(),
+        [
+            r#"{"AgentStart":{"provider":"agent_fixture","prompt":"Fix it"}}"#,
+            r#"{"AgentStatus":{"provider":"agent_fixture","task_id":null}}"#,
+        ]
+    );
+    for args in [
+        json!({"prompt":"Fix it","provider":"other"}),
+        json!({"prompt":"   "}),
+        json!({"prompt":"x".repeat(4001)}),
+    ] {
+        assert!(!offer.valid("agent_fixture_start_task", &args.to_string()));
+    }
+    assert!(!offer.valid("agent_fixture_task_status", r#"{"task_id":"../x"}"#));
+
+    // Revoked mid-run: removal, rotation to another channel or lost admin.
+    let host = Host::new(enabled);
+    let tools = offer.tools(&host);
+    host.workspace
+        .lock()
+        .unwrap()
+        .grants
+        .0
+        .retain(|g| g.plugin != "agent_fixture");
+    let revoked = call(
+        &tools,
+        "agent_fixture_start_task",
+        json!({"prompt":"Fix it"}),
+    )
+    .await;
+    assert!(revoked.is_err());
+    assert!(host.calls.lock().unwrap().is_empty());
+    assert_eq!(host.failure.get(), Some(&Failure::Revoked));
+}
+
+#[test]
+fn agent_declarations_cannot_change_host_semantics() {
+    catalog(&agent_manifest());
+    type Edit = fn(&mut Value);
+    let cases: [(&str, Edit); 4] = [
+        ("start declared as a read", |m| {
+            agent_tool(m, "agent_fixture_start_task")["access"] = json!("read")
+        }),
+        ("status declared as a write", |m| {
+            agent_tool(m, "agent_fixture_task_status")["access"] = json!("write")
+        }),
+        ("unknown agent operation", |m| {
+            agent_tool(m, "agent_fixture_task_status")["operation"] = json!("cancel")
+        }),
+        ("unreviewed agent provider", |m| {
+            m["providers"][0]["id"] = json!("other_agent")
+        }),
+    ];
+    for (label, edit) in cases {
+        let mut m = agent_manifest();
+        edit(&mut m);
+        assert!(Catalog::parse(&m.to_string()).is_err(), "{label}");
+    }
+}
+
 mod sentry;
 
 // The bundled Datadog declarations from plugins/datadog/tools.ts, as the

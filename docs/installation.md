@@ -40,7 +40,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     queue_threads, queue_inbox, queue_runs, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, plugin_oauth_state, plugin_grants, plugin_write_receipts,
-    note_scopes, note_files, note_operations TO hoot_app;
+    note_scopes, note_files, note_operations,
+    agent_tasks, agent_bindings TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT INSERT ON audit_log TO hoot_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
@@ -74,6 +75,12 @@ Reapply the database grants above, which now include visual_artifacts, before se
 Migration 0021 adds three tables for plugins that declare their network access and credentials in `access.ts`: single-use OAuth state (`plugin_oauth_state`, stored only as a SHA-256 digest), encrypted OAuth grants (`plugin_grants`) and write receipts (`plugin_write_receipts`). It changes no existing table. Linear and GitHub OAuth callbacks, refresh tokens, GitHub App installations, channel grants and environment fallbacks keep working, and nobody needs to reconnect.
 
 Reapply the database grants above, which now include the three tables, before serving traffic. To roll back, stop every replica of the newer build and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0021_plugin_broker.sql) with `psql -1` as the migration role. Bundled providers do not use these tables yet, so no access is lost. Receipts with status `started` or `uncertain` describe writes whose outcome is unknown. Review them before you drop the table.
+
+### Upgrading to cloud agent runs
+
+Migration 0022 adds the agent_tasks and agent_bindings tables. No cloud agent is enabled by the migration. An admin turns one on by saving its plugin's Apps setup, which binds the connection to one approved Slack channel and one target. Hoot then derives that channel's `agents` grants. Pausing the channel, changing its scope, rotating the key or disconnecting the plugin replaces or removes them. Each confirmed launch is recorded in agent_tasks before the paid request is sent, so a second replica or a retried confirmation never starts it again. Existing grants, OAuth sessions and queued runs are unchanged.
+
+Reapply the database grants above, which now include agent_tasks and agent_bindings, before serving traffic. To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0022_agent_tasks.sql) with `psql -1` as the migration role before you start the older binary. Saved keys stay in Apps. Tasks already started keep running at the provider.
 
 ### Upgrading note storage
 

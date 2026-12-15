@@ -25,6 +25,7 @@ import starter from "./sample/tools.js";
 if (!buildSkills(starter, "./sample").bodies["sample/overview"]) throw Error("Missing starter guide");
 import { defineSkill, definePlugin, defineRestPlugin } from "@pmdroid/hoot";
 import { auth } from "@pmdroid/hoot/auth";
+import { agentManifest, defineAgent, defineAgentPlugin } from "@pmdroid/hoot/agents";
 import { MANIFEST_VERSION, defineTools, tool, toolManifest, z } from "@pmdroid/hoot/tools";
 import { accessManifest, credential, defineAccess, http } from "@pmdroid/hoot/access";
 import { defineSetup, field, section, source } from "@pmdroid/hoot/setup";
@@ -123,6 +124,46 @@ try {
 } catch (error) {
   if (!String(error).includes("unknown operation missing")) throw error;
 }
+const agentPlugin = defineAgentPlugin("sample_agent", {
+  start: {
+    plan: ({ prompt, target }) => ({ prompt, repo: target }),
+    project: (data) => ({ ids: { agent: String(data.id), run: String(data.run) }, status: "queued" }),
+  },
+  status: { project: ([run]) => ({ status: run.done ? "completed" : "waiting" }) },
+});
+const agentSetup = defineSetup({
+  plugin: agentPlugin,
+  displayName: "Sample agent",
+  summary: "Start confirmed cloud tasks.",
+  guide: ["Paste a scoped key."],
+  auth: [auth.apiKey({ id: "sample_agent_key", provider: "sample_agent", label: "Agent key" })],
+  sections: [
+    section({
+      id: "main",
+      title: "Settings",
+      fields: [
+        field.text({ id: "repository", label: "Repository", required: true }),
+        field.slackChannel({ id: "channel", label: "Channel", required: true }),
+      ],
+    }),
+  ],
+});
+const contract = defineAgent({
+  plugin: agentPlugin,
+  setup: agentSetup,
+  name: "Sample",
+  api: "https://api.sample.dev",
+  start: "/v1/runs",
+  status: ["/v1/agents/{agent}/runs/{run}"],
+  headers: { "X-Api-Version": "v1" },
+  web: "https://sample.dev/runs/",
+  sideEffects: "Opens a pull request.",
+  fields: { channel: "channel", target: "repository" },
+  targetFormat: "repository",
+});
+const launch = agentPlugin.run({ operation: "start", args: { prompt: "Fix it", target: "a/b", request_id: "6f1c2b9e-1d2a-4f60-9a51-2f0b8d3c7e10" }, results: [] });
+if (!("launch" in launch) || contract.auth !== "sample_agent_key" || !agentManifest([contract]).includes("sample_agent"))
+  throw Error("SDK smoke test failed");
 TS
 cat > check.ts <<'TS'
 import { defineSetup, operationRefs, setupManifest, type OperationRef } from "@pmdroid/hoot/setup";

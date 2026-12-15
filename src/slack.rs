@@ -247,6 +247,7 @@ fn add_controls(body: &mut Value, id: Uuid, proposal: &Value) {
         a if a.get("Status").is_some() => "Update status",
         a if a.get("Follow").is_some() => "Follow issue",
         a if a.get("Manage").is_some() => "Disconnect",
+        a if a.get("AgentStart").is_some() => "Start paid task",
         _ => "Approve",
     };
     body["blocks"].as_array_mut().expect("reply blocks").push(json!({

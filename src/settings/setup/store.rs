@@ -272,6 +272,8 @@ impl Store for Pg {
                 (0, "delete")
             }
         };
+        // A cloud agent setup also binds its channel and target (PAS-3912).
+        crate::agents::bind(&mut tx, team, &entry.id, connection, revision).await?;
         crate::audit(
             &mut tx,
             team,

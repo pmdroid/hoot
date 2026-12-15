@@ -21,7 +21,7 @@ struct Lookup {
 pub(super) fn binding(key: &str) -> Option<Binding> {
     (key == "sentry/issues").then_some(Binding {
         gate: "sentry_fixed",
-        parse: |raw| {
+        parse: |_, raw| {
             serde_json::from_str::<Lookup>(raw)
                 .ok()
                 .filter(|a| (1..=60).contains(&a.minutes))

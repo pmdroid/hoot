@@ -15,7 +15,7 @@ pub(super) fn binding(key: &str) -> Option<Binding> {
     match key {
         "linear/issue" => Some(Binding {
             gate: "linear",
-            parse: |raw| {
+            parse: |_, raw| {
                 serde_json::from_str::<IssueArgs>(raw)
                     .ok()
                     .filter(|a| issue_key(&a.identifier).is_ok())
