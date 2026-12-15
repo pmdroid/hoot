@@ -413,6 +413,11 @@ test.each([
   ],
   ["rotate without secrets", { ...fields(t("a")), auth: [], actions: { rotate: {} } }],
   ["connect without auth", { ...fields(t("a")), auth: [], actions: { connect: {} } }],
+  [
+    "a hand-built auth field with extra keys",
+    { ...base, auth: [{ ...apiKey, fields: [{ ...apiKey.fields[0], token_url: "x" }] }] },
+  ],
+  ["a hand-built auth form with markup", { ...base, auth: [{ ...apiKey, label: "<b>Key</b>" }] }],
   ["a planner without operations", { ...base, plugin: { id: "bad" } }],
 ])("rejects %s", (_, options) => {
   expect(bad(options)).toThrow(/Invalid setup declaration/);

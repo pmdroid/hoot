@@ -567,11 +567,33 @@ function compileAuth(raw: unknown, provider: string): Out {
   const kind = form.auth.kind;
   if (!["oauth2", "githubApp", "apiKey"].includes(kind)) fail(`auth kind ${kind}`);
   // Endpoints, scopes and parameters stay in auth.json for the host only.
+  // Copy only the known input keys, so a hand-built form cannot add others.
+  const fields = form.fields.map((raw: CredentialField) => {
+    const f = only(raw, ["name", "label", "kind", "max_bytes", "accept"], `auth ${form.id} field`);
+    if (
+      typeof f.name !== "string" ||
+      !NAME.test(f.name) ||
+      !["text", "secret", "file"].includes(f.kind)
+    )
+      fail(`auth ${form.id} field ${JSON.stringify(f.name)}`);
+    const out: Out = {
+      name: f.name,
+      label: prose(f.label, SETUP_LIMITS.label, `auth ${form.id} field label`),
+      kind: f.kind,
+      max_bytes: int(f.max_bytes, 1, SETUP_LIMITS.secretBytes, `auth ${form.id} field max_bytes`),
+    };
+    if (f.kind === "file") {
+      if (typeof f.accept !== "string" || !EXTENSION.test(f.accept))
+        fail(`auth ${form.id} field accept`);
+      out.accept = f.accept;
+    } else if (f.accept !== undefined) fail(`auth ${form.id} field accept`);
+    return out;
+  });
   const out: Out = {
     id: form.id,
     kind,
-    label: form.label,
-    fields: form.fields.map((f: CredentialField) => ({ ...f })),
+    label: prose(form.label, SETUP_LIMITS.label, `auth ${form.id} label`),
+    fields,
   };
   const description = optionalProse(
     choice.description,
