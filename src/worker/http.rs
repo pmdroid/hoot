@@ -84,11 +84,20 @@ pub(super) async fn run(
         access,
     )
     .map_err(|_| Failure::Revoked)?;
-    let broker = Broker::new(
-        app.tools.registry.clone(),
-        Arc::new(PgStore(app.clone())),
-        app.http.clone(),
-    )
+    let broker = if let Some(release) = app.tools.installed.get(&call.plugin) {
+        let operation = if call.writes {
+            Access::Write
+        } else {
+            Access::Read
+        };
+        release.broker(app, &call.plugin, Some((job, operation)))
+    } else {
+        Broker::new(
+            app.tools.registry.clone(),
+            Arc::new(PgStore(app.clone())),
+            app.http.clone(),
+        )
+    }
     .guarded(Scope {
         app: app.clone(),
         job: job.clone(),

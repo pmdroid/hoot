@@ -182,6 +182,10 @@ impl Store for Pg {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(Refused::Forbidden)?;
+        if let Some(revision) = app.setup.registry.revisions.get(&entry.id) {
+            sqlx::query("SELECT 1 FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2 AND state='enabled' AND revision=$3")
+                .bind(team).bind(&entry.id).bind(revision).fetch_optional(&mut *tx).await?.ok_or(Refused::Stale)?;
+        }
         let current: i64 = sqlx::query_scalar(
             "SELECT revision FROM plugin_settings WHERE team_id=$1 AND plugin_id=$2 AND connection_id=$3",
         )

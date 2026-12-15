@@ -48,6 +48,10 @@ pub trait Reads: Send + Sync {
         credentials: Option<&Fields>,
     ) -> Result<Value>;
 
+    fn uses_http(&self, _plugin: &str) -> bool {
+        false
+    }
+
     /// Whether this reader can perform `plugin`'s approved reads and owns
     /// its credential flows. Unserved entries are shown as unavailable.
     fn serves(&self, _plugin: &str) -> bool {
@@ -288,7 +292,7 @@ pub(crate) fn options(
 }
 
 impl Host<'_> {
-    pub(super) fn entry(&self, plugin: &str) -> Outcome<(&Entry, crate::plugins::Bundle)> {
+    pub(super) fn entry(&self, plugin: &str) -> Outcome<(&Entry, crate::plugins::Planner)> {
         let entry = self.registry.entry(plugin).ok_or(Error::NotFound)?;
         let planner = self
             .registry
@@ -310,22 +314,29 @@ impl Host<'_> {
     async fn read(
         &self,
         entry: &Entry,
-        planner: crate::plugins::Bundle,
+        planner: crate::plugins::Planner,
         operation: &str,
         args: Map<String, Value>,
         page: Option<u32>,
         credentials: Option<&Fields>,
     ) -> Outcome<Map<String, Value>> {
         let work = async {
+            if self.reads.uses_http(&entry.id) {
+                let result = self
+                    .reads
+                    .read(&entry.id, operation, &args, credentials)
+                    .await?;
+                return result.as_object().cloned().context("unexpected response");
+            }
             let mut input = json!({"operation": operation, "args": args, "results": []});
-            let step = crate::plugins::run(&planner, input.clone()).await?;
+            let step = planner.run(input.clone()).await?;
             let opts = planned(step, operation, page)?;
             let response = self
                 .reads
                 .read(&entry.id, operation, &opts, credentials)
                 .await?;
             input["results"] = Value::Array(vec![response]);
-            finished(crate::plugins::run(&planner, input).await?)
+            finished(planner.run(input).await?)
         };
         match tokio::time::timeout(READ_TIMEOUT, work).await {
             Ok(Ok(data)) => Ok(data),
@@ -337,7 +348,7 @@ impl Host<'_> {
     async fn page(
         &self,
         entry: &Entry,
-        planner: crate::plugins::Bundle,
+        planner: crate::plugins::Planner,
         source: &Source,
         inputs: &BTreeMap<String, String>,
         query: Option<&str>,
@@ -642,7 +653,7 @@ impl Host<'_> {
     async fn revalidate(
         &self,
         entry: &Entry,
-        planner: crate::plugins::Bundle,
+        planner: crate::plugins::Planner,
         validated: &values::Validated,
         credentials: Option<&Fields>,
     ) -> Outcome<()> {
@@ -703,7 +714,7 @@ impl Host<'_> {
                     let (options, next, _) = self
                         .page(
                             entry,
-                            planner,
+                            planner.clone(),
                             source,
                             &bound,
                             query,
@@ -808,7 +819,7 @@ impl Host<'_> {
             }
             self.read(
                 entry,
-                planner,
+                planner.clone(),
                 entry.test_operation().ok_or(Error::Inactive)?,
                 Map::new(),
                 None,

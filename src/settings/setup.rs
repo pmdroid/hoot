@@ -31,7 +31,7 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 
 /// The setup registry and the reader for option discovery and tests.
 pub struct Setup {
-    pub(crate) registry: manifest::Registry,
+    pub(crate) registry: Arc<manifest::Registry>,
     pub reads: Option<Arc<dyn Reads>>,
     #[cfg(test)]
     pub endpoint: Option<String>,
@@ -40,7 +40,7 @@ pub struct Setup {
 impl Setup {
     pub fn bundled() -> anyhow::Result<Self> {
         Ok(Self {
-            registry: manifest::Registry::bundled()?,
+            registry: manifest::Registry::bundled()?.into(),
             reads: None,
             #[cfg(test)]
             endpoint: None,
@@ -58,7 +58,8 @@ impl Setup {
                     include_str!(concat!(env!("OUT_DIR"), "/sample_agent.js")),
                 )],
             )
-            .expect("valid setup fixtures"),
+            .expect("valid setup fixtures")
+            .into(),
             reads: Some(reads),
             endpoint: None,
         }
@@ -160,6 +161,7 @@ type ScopeQuery = Result<Query<Scope>, axum::extract::rejection::QueryRejection>
 async fn describe(State(app): State<App>, headers: HeaderMap, query: ScopeQuery) -> Response {
     auth::require(&app, &headers, false).await?;
     let connection = scope(query)?;
+    let app = active(app, &connection).await?;
     let store = store::Pg(app.clone());
     Ok(Json(host(&app, &store).describe(&connection).await?))
 }
@@ -172,6 +174,7 @@ async fn describe_plugin(
 ) -> Response {
     auth::require(&app, &headers, false).await?;
     let connection = scope(query)?;
+    let app = active(app, &connection).await?;
     let store = store::Pg(app.clone());
     Ok(Json(
         host(&app, &store)
@@ -190,6 +193,7 @@ async fn options(
     let session = auth::require(&app, &headers, true).await?;
     let connection = scope(query)?;
     let req = parse(body)?;
+    let app = active(app, &connection).await?;
     let store = store::Pg(app.clone());
     Ok(Json(
         host(&app, &store)
@@ -208,6 +212,7 @@ async fn test(
     let session = auth::require(&app, &headers, true).await?;
     let connection = scope(query)?;
     let req = parse(body)?;
+    let app = active(app, &connection).await?;
     let store = store::Pg(app.clone());
     Ok(Json(
         host(&app, &store)
@@ -226,6 +231,7 @@ async fn save(
     let session = auth::require(&app, &headers, true).await?;
     let connection = scope(query)?;
     let req = parse(body)?;
+    let app = active(app, &connection).await?;
     let store = store::Pg(app.clone());
     Ok(Json(
         host(&app, &store)
@@ -244,10 +250,74 @@ async fn disconnect(
     let session = auth::require(&app, &headers, true).await?;
     let connection = scope(query)?;
     let req = parse(body)?;
+    let app = active(app, &connection).await?;
     let store = store::Pg(app.clone());
     Ok(Json(
         host(&app, &store)
             .disconnect(&who(&session), &plugin, &connection, req.revision)
             .await?,
     ))
+}
+
+struct HttpReads {
+    app: App,
+    connection: String,
+    plugins: std::collections::BTreeMap<String, Arc<crate::registry::Portable>>,
+}
+
+#[async_trait::async_trait]
+impl Reads for HttpReads {
+    fn uses_http(&self, plugin: &str) -> bool {
+        self.plugins.contains_key(plugin)
+    }
+    fn serves(&self, plugin: &str) -> bool {
+        self.plugins.contains_key(plugin) || store::Pg(self.app.clone()).serves(plugin)
+    }
+    async fn read(
+        &self,
+        plugin: &str,
+        operation: &str,
+        options: &serde_json::Map<String, Value>,
+        credentials: Option<&values::Fields>,
+    ) -> anyhow::Result<Value> {
+        if !self.uses_http(plugin) {
+            return store::Pg(self.app.clone())
+                .read(plugin, operation, options, credentials)
+                .await;
+        }
+        let p = self
+            .plugins
+            .get(plugin)
+            .ok_or_else(|| anyhow::anyhow!("inactive"))?;
+        p.broker(&self.app, plugin, None)
+            .setup_read(
+                plugin,
+                &self.connection,
+                operation,
+                Value::Object(options.clone()),
+                credentials,
+            )
+            .await
+    }
+}
+
+async fn active(mut app: App, connection: &str) -> Result<App, ApiError> {
+    #[cfg(test)]
+    if app.setup.reads.is_some() {
+        return Ok(app);
+    }
+    let view = crate::registry::load(&app, None)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    app.setup = Arc::new(Setup {
+        #[cfg(test)]
+        endpoint: app.setup.endpoint.clone(),
+        registry: view.setup.clone(),
+        reads: Some(Arc::new(HttpReads {
+            app: app.clone(),
+            connection: connection.into(),
+            plugins: view.installed.clone(),
+        })),
+    });
+    Ok(app)
 }

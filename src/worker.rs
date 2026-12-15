@@ -52,6 +52,12 @@ pub(crate) async fn query(
     if !action.valid() || (commit.is_some() && !action.writes()) {
         return Err(denied("invalid_action", "report the run_id"));
     }
+    queue::live_workspace(app, job)
+        .await
+        .map_err(|_| Failure::Revoked)?
+        .approved()
+        .find(|g| g.plugin == provider)
+        .ok_or(Failure::Revoked)?;
     let key = settings::run_secret(app, provider, job.scope_revision)
         .await
         .map_err(|_| {
@@ -807,7 +813,18 @@ fn retried(job: &Job, reason: &'static str, last: &'static str, started: std::ti
     }
 }
 
+async fn job_catalog(app: &App, job: &Job) -> Result<Arc<agent::Catalog>> {
+    #[cfg(test)]
+    if app.tools.revision() != agent::Catalog::bundled()?.revision() {
+        return Ok(app.tools.clone());
+    }
+    Ok(crate::registry::load(app, Some(job)).await?.tools.clone())
+}
+
 pub async fn process(app: &App, job: &Job) -> Result<()> {
+    let mut scoped = app.clone();
+    scoped.tools = job_catalog(app, job).await?;
+    let app = &scoped;
     let started = std::time::Instant::now();
     match job.stage {
         Stage::Read => {

@@ -32,7 +32,15 @@ impl Reads for Pg {
         credentials: Option<&Fields>,
     ) -> Result<Value> {
         let app = &self.0;
-        let broker = settings::grants::broker(app);
+        ensure!(
+            !crate::registry::disabled(app, plugin).await?,
+            "inactive plugin"
+        );
+        let broker = broker::Broker::new(
+            app.tools.registry.clone(),
+            std::sync::Arc::new(settings::grants::PgStore(app.clone())),
+            app.http.clone(),
+        );
         #[cfg(test)]
         let broker = match &app.setup.endpoint {
             Some(base) => broker.with_rewrite(base),
@@ -123,7 +131,9 @@ impl Reads for Pg {
             _ => bail!("unsupported setup operation"),
         }
         let call = json!({"operation":op,"params":params,"query":query,"body":body});
-        let (data, links) = broker.setup_read(plugin, &op, call, &fields).await?;
+        let (data, links) = broker
+            .bundled_setup_read(plugin, &op, call, &fields)
+            .await?;
         match plugin {
             "github" => {
                 let login = owner.context("missing owner")?;
