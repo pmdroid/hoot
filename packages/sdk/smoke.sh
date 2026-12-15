@@ -74,7 +74,8 @@ try {
 }
 TS
 cat > check.ts <<'TS'
-import { defineSetup, setupManifest } from "@pmdroid/hoot/setup";
+import { defineSetup, operationRefs, setupManifest, type OperationRef } from "@pmdroid/hoot/setup";
+import { operationKey } from "@pmdroid/hoot/identity";
 import { auth } from "@pmdroid/hoot/auth";
 import { defineRestPlugin } from "@pmdroid/hoot";
 
@@ -89,6 +90,13 @@ const setup = defineSetup({
 });
 const parsed = JSON.parse(setupManifest([setup]));
 if (parsed.version !== 1 || parsed.plugins[0].auth[0].kind !== "apiKey") throw Error("SDK smoke test failed");
+const refs: OperationRef[] = operationRefs(parsed.plugins[0]);
+if (
+  refs.length !== 1 ||
+  !/^[0-9a-f]{64}$/.test(refs[0].revision) ||
+  operationKey(refs[0].plugin, refs[0].operation) !== "sample_rest/items"
+)
+  throw Error("SDK smoke test failed");
 let rejected = false;
 try {
   defineSetup({ plugin: rest, displayName: "S", summary: "S", guide: ["<b>x</b>"], auth: [] });

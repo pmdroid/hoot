@@ -5,10 +5,13 @@ import {
   defineSetup,
   field,
   section,
+  operationRefs,
   setupManifest,
+  setupRevision,
   source,
   SETUP_MANIFEST_VERSION,
 } from "./setup";
+import { parseOperationKey, operationKey } from "./identity";
 import sample, { key } from "./fixtures/setup/setup";
 import github from "./fixtures/setup/github";
 import plugin from "./fixtures/setup/index";
@@ -427,4 +430,36 @@ test("setupManifest accepts only validated, unique declarations", () => {
   expect(() => setupManifest([sample, sample])).toThrow(/duplicate plugin/);
   expect(() => setupManifest([{ id: "x", entry: { id: "x" } }])).toThrow(/defineSetup/);
   expect(JSON.parse(setupManifest([])).plugins).toEqual([]);
+});
+
+test("each entry has a deterministic revision that changes with the schema", () => {
+  const sampleEntry = entry("sample_agent");
+  expect(sampleEntry.revision).toMatch(/^[0-9a-f]{64}$/);
+  expect(setupRevision(sampleEntry)).toBe(sampleEntry.revision);
+  expect(entry("github").revision).not.toBe(sampleEntry.revision);
+  const edited = { ...sampleEntry, summary: `${sampleEntry.summary} Edited.` };
+  expect(setupRevision(edited)).not.toBe(sampleEntry.revision);
+  // A forged or edited entry no longer matches its revision.
+  const forged = Object.freeze({ id: "sample_agent", entry: Object.freeze(edited) });
+  expect(() => setupManifest([forged])).toThrow(/defineSetup/);
+});
+
+test("option sources and tests reference planner operations like tool calls do", () => {
+  const sampleEntry = entry("sample_agent");
+  const refs = operationRefs(sampleEntry);
+  expect(refs).toEqual(
+    ["account", "organizations", "repositories"].map((operation) => ({
+      plugin: "sample_agent",
+      revision: sampleEntry.revision,
+      operation,
+    })),
+  );
+  for (const ref of refs) {
+    expect(plugin.operations).toContain(ref.operation);
+    expect(parseOperationKey(operationKey(ref.plugin, ref.operation))).toEqual({
+      plugin: ref.plugin,
+      operation: ref.operation,
+    });
+  }
+  expect(operationRefs(entry("github"))).toEqual([]);
 });

@@ -10,6 +10,7 @@ The output is deterministic. Plugins are sorted by id, object keys are sorted, a
   "plugins": [
     {
       "id": "sample_agent",              // planner id, ^[a-z][a-z0-9_]{0,47}$
+      "revision": "d1f1…",               // SHA-256 hex of this entry without "revision"
       "display_name": "Sample Agent",
       "summary": "…",
       "category": "agents",              // agents | code | issues | observability | other
@@ -29,15 +30,15 @@ The output is deterministic. Plugins are sorted by id, object keys are sorted, a
 
 **Field:** every field has `id`, `kind`, `label`, `required` and optional `help` and `visible_when`. Field ids are unique across the plugin.
 
-| `kind` | Extra keys |
-| --- | --- |
-| `text` | `min_length`, `max_length` (≤ 4096), `multiline`, `pattern?`, `placeholder?`, `default?` |
-| `number` | `min`, `max`, `integer`, `default?` |
-| `secret` | `max_bytes` (≤ 65536). Never a default |
-| `file` | `accept` (extensions such as `.pem`), `max_bytes` (≤ 1 MiB). Never a default |
-| `boolean` | `default` (always present). `required` is always `false` |
-| `select` | `choices: [{ value, label, help? }]`, `multiple`, `default?` (single-value selects only) |
-| `dynamicSelect` | `source`, `inputs: { input: fieldId }`, `multiple`, `host?: true`. Never a default |
+| `kind`          | Extra keys                                                                               |
+| --------------- | ---------------------------------------------------------------------------------------- |
+| `text`          | `min_length`, `max_length` (≤ 4096), `multiline`, `pattern?`, `placeholder?`, `default?` |
+| `number`        | `min`, `max`, `integer`, `default?`                                                      |
+| `secret`        | `max_bytes` (≤ 65536). Never a default                                                   |
+| `file`          | `accept` (extensions such as `.pem`), `max_bytes` (≤ 1 MiB). Never a default             |
+| `boolean`       | `default` (always present). `required` is always `false`                                 |
+| `select`        | `choices: [{ value, label, help? }]`, `multiple`, `default?` (single-value selects only) |
+| `dynamicSelect` | `source`, `inputs: { input: fieldId }`, `multiple`, `host?: true`. Never a default       |
 
 `dynamicSelect` with `"host": true` names a host-owned source. The only one in version 1 is `slack_channels`, the host's picker of approved Slack channels. It has no inputs. A `pattern` must match the whole value. It uses no lookaround or backreferences, so JavaScript and Rust's `regex` crate agree.
 
@@ -46,6 +47,16 @@ The output is deterministic. Plugins are sorted by id, object keys are sorted, a
 **Source:** `{ id, operation, inputs: [name], search, page_size, item: { value, label, detail? }, value_pattern? }`. The host runs the named planner operation only if it approves that operation as a read for option discovery. Arguments are the bound inputs, `limit` (= `page_size`), `query` when `search` is true and the user typed something, and `cursor` for later pages. The operation returns `{ items: [object], cursor?: string }`. An item becomes `{ value: item[value], label: item[label], detail?: item[detail] }`. Items whose value is not a string, or fails `value_pattern`, are dropped. A missing cursor ends the list. Dependent dropdowns stay disabled until every input has a value. When an input changes, the dropdown clears. [options.json](fixtures/setup/options.json) lists example exchanges, and the Bun tests replay them against the sample planner.
 
 **Action:** `{ id, label, operation?, confirm? }`. `test` carries the read `operation`. `rotate` and `disconnect` may carry confirmation text, and `disconnect` always does. How `connect` works depends on the active auth choice: an OAuth redirect for `oauth2`, saving the form and installing the App for `githubApp`, and saving the key for `apiKey`.
+
+## Plugin identity and operation references
+
+The setup manifest uses the same plugin identity and operation names as `tools.json` and the planner, all validated by [identity.ts](identity.ts):
+
+- `id` is the plugin id: the `plugins/<id>` directory, the planner id, the `tools.json` provider id and the tool name prefix. Setup discovery refuses a `plugins/<id>/setup.ts` that declares another id.
+- Each `sources[].operation` and the `test` action's `operation` is an operation the plugin's planner lists, exactly as a `tools.json` tool's `operation` is. Option reads and connection tests run through the same planner and the same host approval as tool calls.
+- `revision` is a SHA-256 of the canonical entry without `revision`, so every build and replica computes the same value. `setupManifest` refuses an entry whose revision does not match.
+
+Together these form an `OperationRef`, `{ plugin, revision, operation }`. `operationRefs(entry)` lists every reference an entry makes, and `operationKey(plugin, operation)` gives the host's `<plugin>/<operation>` binding key, the same form as `host` in [tool-cases.json](fixtures/tool-cases.json). The versioned invocation from PAS-3921 carries the same `plugin` and `operation`. An option read or test carries the setup `revision`, and the host refuses a reference to a revision it has not loaded. Saved settings record the revision they were validated against, so a schema change can require them to be validated again.
 
 ## Host and renderer obligations
 

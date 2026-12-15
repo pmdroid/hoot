@@ -2,6 +2,7 @@
 // bundle: `tools-build.ts` turns reviewed declarations into a JSON manifest
 // that the Rust host reads. The manifest holds model-facing metadata only.
 import { z } from "zod";
+import { OPERATION, PLUGIN_ID } from "./identity.js";
 
 export { z };
 
@@ -10,8 +11,8 @@ export const MANIFEST_VERSION = 1;
 /** Whether a tool only reads data or proposes a change that a person must confirm. */
 export type Access = "read" | "write";
 
+/** Tool names and capabilities. */
 const NAME = /^[a-z][a-z0-9_]{0,47}$/;
-const OPERATION = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
 const ADVERTISED = /^[a-z][a-z0-9_]{0,63}$/;
 const ACCESS: readonly string[] = ["read", "write"];
 
@@ -167,7 +168,7 @@ export function defineTools<const Operation extends string>(
     tools,
     legacy = {},
   } = options;
-  if (!plugin || typeof plugin.id !== "string" || !NAME.test(plugin.id)) fail("provider id");
+  if (!plugin || typeof plugin.id !== "string" || !PLUGIN_ID.test(plugin.id)) fail("provider id");
   const id = plugin.id;
   if (RESERVED_PROVIDERS.includes(id)) fail(`provider id ${id} is reserved`);
   if (!Array.isArray(plugin.operations) || !plugin.operations.length)

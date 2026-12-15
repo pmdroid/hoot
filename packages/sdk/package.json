@@ -28,6 +28,10 @@
     "./setup": {
       "types": "./dist/setup.d.ts",
       "import": "./dist/setup.js"
+    },
+    "./identity": {
+      "types": "./dist/identity.d.ts",
+      "import": "./dist/identity.js"
     }
   },
   "publishConfig": {
@@ -37,7 +41,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build",
-    "test": "bun test index.test.ts rest.test.ts auth.test.ts tools.test.ts setup.test.ts"
+    "test": "bun test index.test.ts rest.test.ts auth.test.ts tools.test.ts setup.test.ts identity.test.ts"
   },
   "devDependencies": {
     "typescript": "5.9.3"

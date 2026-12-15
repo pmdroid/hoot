@@ -77,6 +77,7 @@
         "Upload its private key, then install the App on the repositories Hoot may read."
       ],
       "id": "github",
+      "revision": "37c4a38036964c4fa7028f5921f779ce7f873a9381d25cc5649329f273746b3b",
       "sections": [
         {
           "fields": [
@@ -160,6 +161,7 @@
         "Choose the organization, default repository and the Slack channel that may start tasks."
       ],
       "id": "sample_agent",
+      "revision": "d1f12a5b53dce829bcf1052e1a45a96965ceebdf78e5b55c9259e61789a18ed1",
       "sections": [
         {
           "description": "Where tasks run. Hoot checks the target again before each launch.",

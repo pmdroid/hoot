@@ -5,6 +5,12 @@
 // code, HTML, URLs, component names, credential values or secret defaults.
 import type { CredentialField, CredentialForm } from "./auth.js";
 import type { Planner } from "./tools.js";
+import { sha256 } from "./sha256.js";
+import { OPERATION, PLUGIN_ID } from "./identity.js";
+import type { OperationRef } from "./identity.js";
+
+export type { OperationRef } from "./identity.js";
+export { operationKey, parseOperationKey } from "./identity.js";
 
 export const SETUP_MANIFEST_VERSION = 1;
 
@@ -45,9 +51,9 @@ export const SETUP_LIMITS = Object.freeze({
   pageSize: 100,
 });
 
+/** Section, source, auth and credential field ids. */
 const NAME = /^[a-z][a-z0-9_]{0,47}$/;
 const FIELD = /^[a-z][A-Za-z0-9_]{0,47}$/;
-const OPERATION = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
 const ITEM_KEY = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
 const EXTENSION = /^\.[a-z0-9]{1,15}$/;
 
@@ -637,7 +643,7 @@ export function defineSetup<const Operation extends string>(
     "setup",
   );
   const plugin = o.plugin;
-  if (!plugin || typeof plugin.id !== "string" || !NAME.test(plugin.id)) fail("plugin id");
+  if (!plugin || typeof plugin.id !== "string" || !PLUGIN_ID.test(plugin.id)) fail("plugin id");
   const id: string = plugin.id;
   if (!Array.isArray(plugin.operations)) fail(`${id} planner must list its operations`);
   const operations = new Set<string>(plugin.operations);
@@ -789,7 +795,30 @@ export function defineSetup<const Operation extends string>(
     sources: [...sources.values()],
     actions,
   }) as Out;
-  return Object.freeze({ id, entry: deepFreeze(entry) });
+  // The schema revision: the same entry always has the same revision on every
+  // build and replica. Option reads and tests carry it in their OperationRef,
+  // and saved settings record it, so the host can refuse stale references.
+  entry.revision = setupRevision(entry);
+  return Object.freeze({ id, entry: deepFreeze(canonical(entry) as Out) });
+}
+
+/** SHA-256 of the canonical entry without its `revision` key, as lowercase hex. */
+export function setupRevision(entry: Readonly<Record<string, unknown>>): string {
+  const { revision: _, ...rest } = entry;
+  return sha256(JSON.stringify(canonical(rest)));
+}
+
+/**
+ * Every operation reference an entry makes: its option sources and its test
+ * action. Each one names a planner operation of the same plugin revision.
+ */
+export function operationRefs(entry: Readonly<Record<string, any>>): OperationRef[] {
+  const ops = new Set<string>();
+  for (const s of entry.sources ?? []) if (s.operation) ops.add(s.operation);
+  for (const a of entry.actions ?? []) if (a.operation) ops.add(a.operation);
+  return [...ops]
+    .sort()
+    .map((operation) => ({ plugin: entry.id, revision: entry.revision, operation }));
 }
 
 function deepFreeze<T>(value: T): T {
@@ -819,7 +848,13 @@ export function setupManifest(plugins: readonly PluginSetup[]): string {
   const seen = new Set<string>();
   const sorted = [...plugins].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   for (const p of sorted) {
-    if (!p || !Object.isFrozen(p) || !Object.isFrozen(p.entry) || p.entry.id !== p.id)
+    if (
+      !p ||
+      !Object.isFrozen(p) ||
+      !Object.isFrozen(p.entry) ||
+      p.entry.id !== p.id ||
+      p.entry.revision !== setupRevision(p.entry)
+    )
       fail("plugins must come from defineSetup()");
     if (seen.has(p.id)) fail(`duplicate plugin ${p.id}`);
     seen.add(p.id);
