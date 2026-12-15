@@ -33,7 +33,7 @@ pub(crate) mod scoped;
 pub(crate) mod store;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -227,6 +227,7 @@ pub(crate) struct Planned {
     body: Option<Value>,
     max_bytes: usize,
     timeout: Duration,
+    text: Option<manifest::TextRead>,
     digest: String,
     params: Value,
     input: Value,
@@ -623,6 +624,7 @@ impl Broker {
             body,
             max_bytes: op.max_bytes,
             timeout: Duration::from_millis(op.timeout_ms),
+            text: op.text.clone(),
             digest,
             link: region.map(|r| r.link.clone()),
             params: if region.is_some() {
@@ -894,6 +896,11 @@ impl Broker {
             .ok()
             .and_then(|d| d.connection.as_ref())
             .and_then(|c| c.exhausted_header.as_deref());
+        if let Some(text) = &planned.text {
+            return self
+                .receive_text(req, text, planned.timeout, exhausted)
+                .await;
+        }
         receive_page(
             req,
             planned.max_bytes,
@@ -910,6 +917,58 @@ impl Broker {
             exhausted,
         )
         .await
+    }
+
+    async fn receive_text(
+        &self,
+        first: reqwest::RequestBuilder,
+        text: &manifest::TextRead,
+        deadline: Duration,
+        exhausted: Option<&str>,
+    ) -> Result<(Value, String), Failure> {
+        tokio::time::timeout(deadline, async {
+            let mut response = first
+                .send()
+                .await
+                .map_err(|error| send_failure(error, true))?;
+            let status = response.status();
+            if matches!(status.as_u16(), 302 | 303 | 307) {
+                let target = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|location| redirect_target(location, text))
+                    .ok_or_else(|| Failure::Unknown(anyhow!("unauthorized redirect")))?;
+                if let Some(runtime) = &self.runtime {
+                    runtime.check().await.map_err(Failure::Rejected)?;
+                }
+                let second = self.http.get(self.wire(&target)).header(
+                    reqwest::header::RANGE,
+                    format!("bytes=-{}", text.tail_bytes),
+                );
+                let mut response = second
+                    .send()
+                    .await
+                    .map_err(|error| send_failure(error, false))?;
+                let status = response.status();
+                if status.is_redirection() {
+                    return Err(Failure::Unknown(anyhow!("unauthorized redirect")));
+                }
+                if !status.is_success() {
+                    return Err(status_failure(&response, exhausted, false));
+                }
+                return text_body(&mut response, status, text.tail_bytes).await;
+            }
+            if status.is_redirection() {
+                return Err(Failure::Unknown(anyhow!("unauthorized redirect")));
+            }
+            if !status.is_success() {
+                return Err(status_failure(&response, exhausted, true));
+            }
+            text_body(&mut response, status, text.tail_bytes).await
+        })
+        .await
+        .map_err(|_| Failure::Unknown(anyhow!("provider timeout")))?
     }
 
     /// Admin discovery uses a session-bound candidate or a resolved workspace
@@ -1105,6 +1164,118 @@ enum ResponseKind<'a> {
     Json,
     Mcp(&'a Declaration),
     Registration,
+}
+
+fn send_failure(error: reqwest::Error, retryable: bool) -> Failure {
+    if error.is_builder() {
+        Failure::Rejected(anyhow!("invalid request"))
+    } else if retryable && error.is_connect() {
+        Failure::Temporary {
+            delay: retry::Temporary(Duration::ZERO),
+            reason: None,
+        }
+    } else {
+        Failure::Unknown(anyhow!("provider request failed"))
+    }
+}
+
+fn status_failure(
+    response: &reqwest::Response,
+    exhausted: Option<&str>,
+    retryable: bool,
+) -> Failure {
+    let status = response.status();
+    let code = status.as_u16();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .is_some();
+    let exhausted_zero = exhausted
+        .and_then(|name| reqwest::header::HeaderName::from_bytes(name.as_bytes()).ok())
+        .and_then(|name| response.headers().get(name))
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim() == "0");
+    if retryable && retry::status(code.into()) {
+        return Failure::Temporary {
+            delay: retry::Temporary(retry::after(response)),
+            reason: Some(ReadFailure::from_status(code, false, false)),
+        };
+    }
+    Failure::Rejected(ReadFailure::from_status(code, retry_after, exhausted_zero).into())
+}
+
+fn redirect_target(location: &str, text: &manifest::TextRead) -> Option<Url> {
+    let url = Url::parse(location).ok()?;
+    let url::Host::Domain(host) = url.host()? else {
+        return None;
+    };
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some_and(|port| port != 443)
+        || !text
+            .redirect_hosts
+            .iter()
+            .any(|allowed| redirect_host_matches(allowed, host))
+    {
+        return None;
+    }
+    Some(url)
+}
+
+fn redirect_host_matches(allowed: &str, host: &str) -> bool {
+    if let Some(suffix) = allowed.strip_prefix("*.") {
+        host.len() > suffix.len()
+            && host.ends_with(suffix)
+            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+    } else {
+        host == allowed
+    }
+}
+
+fn keep_tail(ring: &mut VecDeque<u8>, chunk: &[u8], cap: usize) {
+    if chunk.len() >= cap {
+        ring.clear();
+        ring.extend(&chunk[chunk.len() - cap..]);
+        return;
+    }
+    let overflow = (ring.len() + chunk.len()).saturating_sub(cap);
+    for _ in 0..overflow {
+        ring.pop_front();
+    }
+    ring.extend(chunk);
+}
+
+async fn text_body(
+    response: &mut reqwest::Response,
+    status: reqwest::StatusCode,
+    tail_bytes: usize,
+) -> Result<(Value, String), Failure> {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
+    let mut ring = VecDeque::with_capacity(tail_bytes);
+    let mut total = 0usize;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| Failure::Unknown(anyhow!("provider response interrupted")))?
+    {
+        total = total
+            .checked_add(chunk.len())
+            .filter(|bytes| *bytes <= LIMIT)
+            .ok_or_else(|| Failure::Unknown(anyhow!("provider body too large")))?;
+        keep_tail(&mut ring, &chunk, tail_bytes);
+    }
+    let bytes: Vec<u8> = ring.into_iter().collect();
+    let decoded = String::from_utf8_lossy(&bytes);
+    let text: String = decoded
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect();
+    Ok((
+        json!({"text": text, "truncated": partial || total > tail_bytes, "bytes": total}),
+        String::new(),
+    ))
 }
 
 async fn response_body(

@@ -117,6 +117,59 @@ pub(crate) struct Region {
     pub origin: String,
     pub link: String,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TextRead {
+    pub redirect_hosts: Vec<String>,
+    pub tail_bytes: usize,
+}
+
+impl TextRead {
+    fn check(&self, access: Access, method: &str) -> Result<()> {
+        ensure!(
+            method == "GET" && access == Access::Read,
+            "text requires a GET read operation"
+        );
+        ensure!(
+            (1..=4).contains(&self.redirect_hosts.len()),
+            "invalid redirect hosts"
+        );
+        ensure!(
+            self.redirect_hosts
+                .iter()
+                .all(|host| valid_redirect_host(host)),
+            "invalid redirect host"
+        );
+        ensure!((1..=65_536).contains(&self.tail_bytes), "invalid tail size");
+        Ok(())
+    }
+}
+
+fn valid_redirect_host(raw: &str) -> bool {
+    let wildcard = raw.starts_with("*.");
+    let host = if wildcard { &raw[2..] } else { raw };
+    if host.is_empty()
+        || host.len() > 253
+        || host.contains('*')
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return false;
+    }
+    let labels: Vec<_> = host.split('.').collect();
+    if wildcard && labels.len() < 2 {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Operation {
@@ -126,6 +179,8 @@ pub(crate) struct Operation {
     pub default_read: bool,
     #[serde(default)]
     pub clock: bool,
+    #[serde(default)]
+    pub text: Option<TextRead>,
     pub access: Access,
     pub method: String,
     pub mcp: Option<String>,
@@ -450,6 +505,9 @@ impl Operation {
                 graphql_access(document)? == self.access,
                 "GraphQL access does not match its document"
             );
+        }
+        if let Some(text) = &self.text {
+            text.check(self.access, &self.method)?;
         }
         Ok(())
     }

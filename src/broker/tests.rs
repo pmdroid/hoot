@@ -16,7 +16,8 @@ pub(crate) const FIXTURE_APPROVAL: &str = r#"{
   "plugins": {
     "http_fixture": {
       "origins": ["https://api.fixture.example"],
-      "operations": {"items": "read", "detail": "read", "search": "read", "graph": "read", "create": "write"},
+      "operations": {"items": "read", "detail": "read", "log": "read", "search": "read", "graph": "read", "create": "write"},
+      "text": {"log": {"redirect_hosts": ["logs.fixture.example", "*.cdn.fixture.example"], "tail_bytes": 1024}},
       "credential": {"kind": "oauth2",
         "authorization_url": "https://auth.fixture.example/oauth/authorize",
         "token_url": "https://auth.fixture.example/oauth/token"}
@@ -74,11 +75,25 @@ struct Service {
     creates: Mutex<usize>,
     exchanges: Mutex<Vec<Value>>,
     reject_extra: Mutex<bool>,
+    tail_hits: Mutex<usize>,
     public_key: Mutex<Option<jsonwebtoken::DecodingKey>>,
 }
 
 fn json(status: u16, value: Value) -> Response {
     (StatusCode::from_u16(status).unwrap(), Json(value)).into_response()
+}
+
+fn redirect(location: &'static str) -> Response {
+    (StatusCode::FOUND, [("location", location)]).into_response()
+}
+
+fn plain(status: u16, body: Vec<u8>) -> Response {
+    (
+        StatusCode::from_u16(status).unwrap(),
+        [("content-type", "text/plain")],
+        body,
+    )
+        .into_response()
 }
 
 async fn handle(
@@ -89,7 +104,9 @@ async fn handle(
     body: Bytes,
 ) -> Response {
     let path = uri.path().to_owned();
-    assert_eq!(headers["accept"], "application/json");
+    if !path.starts_with("/objects/") && path != "/redirect-again" {
+        assert_eq!(headers["accept"], "application/json");
+    }
     assert!(!headers.contains_key("mcp-protocol-version"));
     assert!(!headers.contains_key("mcp-method"));
     assert!(!headers.contains_key("mcp-name"));
@@ -153,6 +170,81 @@ async fn handle(
         ("GET", "/v1/projects/p1/items") if authorized => {
             assert_eq!(uri.query(), Some("limit=5&state=open"));
             json(200, json!({"items": [{"id": "a1", "internal": "dropped"}]}))
+        }
+        ("GET", "/v1/projects/p1/log") if authorized => {
+            redirect("https://logs.fixture.example/objects/tail?sig=hidden")
+        }
+        ("GET", "/v1/projects/cdn/log") if authorized => {
+            redirect("https://media.cdn.fixture.example/objects/tail")
+        }
+        ("GET", "/v1/projects/direct/log") if authorized => plain(200, b"direct log".to_vec()),
+        ("GET", "/v1/projects/unlisted/log") if authorized => {
+            redirect("https://evil.example/PLANTED?token=hidden")
+        }
+        ("GET", "/v1/projects/insecure/log") if authorized => {
+            redirect("http://logs.fixture.example/objects/tail")
+        }
+        ("GET", "/v1/projects/ip/log") if authorized => redirect("https://127.0.0.1/objects/tail"),
+        ("GET", "/v1/projects/port/log") if authorized => {
+            redirect("https://logs.fixture.example:8443/objects/tail")
+        }
+        ("GET", "/v1/projects/userinfo/log") if authorized => {
+            redirect("https://user:pass@logs.fixture.example/objects/tail")
+        }
+        ("GET", "/v1/projects/again/log") if authorized => {
+            redirect("https://logs.fixture.example/redirect-again")
+        }
+        ("GET", "/v1/projects/partial/log") if authorized => {
+            redirect("https://logs.fixture.example/objects/partial")
+        }
+        ("GET", "/v1/projects/large/log") if authorized => {
+            redirect("https://logs.fixture.example/objects/large")
+        }
+        ("GET", "/v1/projects/small/log") if authorized => {
+            redirect("https://logs.fixture.example/objects/small")
+        }
+        ("GET", "/v1/projects/huge/log") if authorized => {
+            redirect("https://logs.fixture.example/objects/huge")
+        }
+        ("GET", "/v1/projects/control/log") if authorized => {
+            redirect("https://logs.fixture.example/objects/control")
+        }
+        ("GET", "/v1/projects/forbidden/log") if authorized => {
+            redirect("https://logs.fixture.example/objects/forbidden")
+        }
+        ("GET", "/objects/tail") => {
+            assert!(!headers.contains_key("authorization"));
+            assert_eq!(headers["range"], "bytes=-1024");
+            plain(200, b"tail body".to_vec())
+        }
+        ("GET", "/redirect-again") => redirect("https://logs.fixture.example/objects/tail"),
+        ("GET", "/objects/partial") => {
+            assert!(!headers.contains_key("authorization"));
+            assert_eq!(headers["range"], "bytes=-1024");
+            plain(206, b"partial tail".to_vec())
+        }
+        ("GET", "/objects/large") => {
+            assert!(!headers.contains_key("authorization"));
+            assert_eq!(headers["range"], "bytes=-1024");
+            plain(200, vec![b'z'; 200 * 1024])
+        }
+        ("GET", "/objects/small") => {
+            assert_eq!(headers["range"], "bytes=-1024");
+            plain(200, vec![b'q'; 1024])
+        }
+        ("GET", "/objects/huge") => {
+            assert_eq!(headers["range"], "bytes=-1024");
+            plain(200, vec![b'h'; 16 * 1024 * 1024 + 1])
+        }
+        ("GET", "/objects/control") => {
+            assert_eq!(headers["range"], "bytes=-1024");
+            plain(200, b"ok\x00\x1b[31m\xff\xfe\r\nline2\tend".to_vec())
+        }
+        ("GET", "/objects/forbidden") => {
+            *service.tail_hits.lock().unwrap() += 1;
+            assert!(!headers.contains_key("authorization"));
+            assert_eq!(headers["range"], "bytes=-1024");
+            plain(500, b"private".to_vec())
         }
         ("POST", "/v1/search") if authorized => {
             assert_eq!(
@@ -733,6 +825,146 @@ async fn off_scope_requests_and_redirects_are_rejected() {
             .iter()
             .any(|l| l.contains("steal"))
     );
+    server.abort();
+}
+
+#[test]
+fn text_reads_are_bounded_and_pinned_to_the_approval() {
+    let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let index = manifest["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["plugin"] == "http_fixture")
+        .unwrap();
+    let text = json!({"redirect_hosts": ["logs.fixture.example"], "tail_bytes": 1024});
+    for (op, value) in [("search", text.clone()), ("create", text.clone())] {
+        let mut changed = manifest.clone();
+        changed["plugins"][index]["operations"][op]
+            .as_object_mut()
+            .unwrap()
+            .insert("text".into(), value);
+        let parsed = manifest::parse(&changed.to_string()).unwrap();
+        assert!(parsed.plugins[index].check().is_err(), "{op}");
+    }
+    for (path, value) in [
+        (
+            "/operations/log/text/redirect_hosts",
+            json!([
+                "a.example",
+                "b.example",
+                "c.example",
+                "d.example",
+                "e.example"
+            ]),
+        ),
+        ("/operations/log/text/redirect_hosts", json!([])),
+        ("/operations/log/text/redirect_hosts", json!(["*"])),
+        ("/operations/log/text/redirect_hosts", json!(["*.com"])),
+        ("/operations/log/text/redirect_hosts", json!(["127.0.0.1"])),
+        (
+            "/operations/log/text/redirect_hosts",
+            json!(["https://logs.fixture.example"]),
+        ),
+        (
+            "/operations/log/text/redirect_hosts",
+            json!(["logs.fixture.example:443"]),
+        ),
+        ("/operations/log/text/tail_bytes", json!(0)),
+        ("/operations/log/text/tail_bytes", json!(65_537)),
+    ] {
+        let mut changed = manifest.clone();
+        *changed["plugins"][index].pointer_mut(path).unwrap() = value;
+        let parsed = manifest::parse(&changed.to_string()).unwrap();
+        assert!(parsed.plugins[index].check().is_err(), "{path}");
+    }
+    // The manifest cannot change `text`: the approval pins its operation text too.
+    manifest["plugins"][index]["operations"]["log"]["text"]["tail_bytes"] = json!(2048);
+    let approvals = policy::parse(FIXTURE_APPROVAL).unwrap();
+    let bad = Registry::new(manifest::parse(&manifest.to_string()).unwrap(), &approvals);
+    assert!(bad.get("http_fixture").is_err());
+    for edit in [
+        json!({"plugins": {"http_fixture": {"text": {}}}}),
+        json!({"plugins": {"http_fixture": {"text": {"log": {"redirect_hosts": ["logs.fixture.example"], "tail_bytes": 2048}}}}}),
+        json!({"plugins": {"http_fixture": {"text": {"log": {"redirect_hosts": ["other.example"], "tail_bytes": 1024}}}}}),
+    ] {
+        let mut approval: Value = serde_json::from_str(FIXTURE_APPROVAL).unwrap();
+        for (key, value) in edit["plugins"]["http_fixture"].as_object().unwrap() {
+            approval["plugins"]["http_fixture"][key] = value.clone();
+        }
+        let registry = registry(&approval.to_string());
+        assert!(registry.get("http_fixture").is_err(), "{edit}");
+    }
+}
+
+#[tokio::test]
+async fn text_reads_follow_one_redirect_and_return_bounded_tails() {
+    let (service, url, server) = serve().await;
+    let store = configured();
+    let b = broker(&store, &url);
+    let state = consent(&b, false).await;
+    oauth::finish(&b, "http_fixture", "session-a", &state, "good-code", PUBLIC)
+        .await
+        .unwrap();
+    let log = |project: &'static str| {
+        let b = &b;
+        async move {
+            b.read_operation(&read(), "log", json!({"project": project}))
+                .await
+        }
+    };
+    assert_eq!(
+        log("p1").await.unwrap(),
+        json!({"text": "tail body", "truncated": false, "bytes": 9})
+    );
+    assert!(
+        service
+            .log
+            .lock()
+            .unwrap()
+            .contains(&"GET /objects/tail?sig=hidden".into())
+    );
+    assert_eq!(
+        log("cdn").await.unwrap(),
+        json!({"text": "tail body", "truncated": false, "bytes": 9})
+    );
+    assert_eq!(
+        log("direct").await.unwrap(),
+        json!({"text": "direct log", "truncated": false, "bytes": 10})
+    );
+    assert_eq!(
+        log("partial").await.unwrap(),
+        json!({"text": "partial tail", "truncated": true, "bytes": 12})
+    );
+    assert_eq!(
+        log("large").await.unwrap(),
+        json!({"text": "z".repeat(1024), "truncated": true, "bytes": 200 * 1024})
+    );
+    assert_eq!(
+        log("small").await.unwrap(),
+        json!({"text": "q".repeat(1024), "truncated": false, "bytes": 1024})
+    );
+    assert_eq!(
+        log("control").await.unwrap(),
+        json!({"text": "ok[31m\u{fffd}\u{fffd}\nline2\tend", "truncated": false, "bytes": 21})
+    );
+    assert!(
+        log("huge")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("provider body too large")
+    );
+    assert!(log("forbidden").await.is_err());
+    assert_eq!(*service.tail_hits.lock().unwrap(), 1);
+
+    let (capture, _guard) = crate::telemetry::capture::Capture::start();
+    for project in ["unlisted", "insecure", "ip", "port", "userinfo", "again"] {
+        let error = log(project).await.unwrap_err();
+        assert_eq!(error.to_string(), "unauthorized redirect", "{project}");
+        assert!(!format!("{error:?}").contains("PLANTED"));
+    }
+    assert!(!format!("{:?}", capture.events()).contains("PLANTED"));
     server.abort();
 }
 
