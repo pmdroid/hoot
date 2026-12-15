@@ -133,7 +133,7 @@ pub(super) fn request(body: &mut Value, cap: usize) {
     }
 }
 
-pub(crate) fn history(turns: &mut [crate::Turn]) {
+pub(crate) fn history(turns: &mut Vec<crate::Turn>) {
     let mut room = 12000;
     let count = turns.len();
     for (i, t) in turns.iter_mut().enumerate().rev() {
@@ -147,6 +147,19 @@ pub(crate) fn history(turns: &mut [crate::Turn]) {
         t.answer = excerpt(&t.answer, target / 2);
         room = room.saturating_sub(t.question.len() + t.answer.len());
     }
+    // Count JSON escapes and framing before merging with live Slack. The
+    // complete request still passes the model context and run token checks.
+    let mut remaining = 16_384usize - 2;
+    let mut keep = 0;
+    for turn in turns.iter().rev() {
+        let size = serde_json::to_vec(turn).expect("serializable turn").len() + 1;
+        let Some(left) = remaining.checked_sub(size) else {
+            break;
+        };
+        remaining = left;
+        keep += 1;
+    }
+    turns.drain(..count - keep);
 }
 
 #[test]
@@ -158,4 +171,20 @@ fn clipping_preserves_middle_metadata() {
         assert!(short.contains(marker))
     }
     assert!(json!(short).to_string().len() <= 900);
+}
+
+#[test]
+fn escaped_turns_fit_the_serialized_window() {
+    let mut turns: Vec<_> = (0..50)
+        .map(|i| crate::Turn {
+            ts: i.to_string(),
+            reply_ts: format!("{i}.1"),
+            actor: "U1".into(),
+            question: "\u{1}".repeat(300),
+            answer: "\u{2}".repeat(500),
+        })
+        .collect();
+    history(&mut turns);
+    assert_eq!(turns.last().unwrap().ts, "49");
+    assert!(serde_json::to_vec(&turns).unwrap().len() <= 16384);
 }

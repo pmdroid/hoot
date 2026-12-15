@@ -1,10 +1,12 @@
 //! The PostgreSQL inbox, worker leases and Slack outbox share one timeline.
 //! None of these functions holds a database lock across a provider call.
 pub(crate) mod edits;
+pub mod history;
 mod lease;
 pub(crate) use lease::guard;
 
 use anyhow::{Result, ensure};
+#[cfg(test)]
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -367,39 +369,14 @@ pub async fn live_workspace(app: &App, job: &Job) -> Result<Workspace> {
 /// A late answer to an earlier question is still invisible at an earlier
 /// cutoff. Pending questions, unconfirmed posts and expired turns are omitted.
 pub async fn history(app: &App, job: &Job) -> Result<Vec<Turn>> {
-    retained(app, job, 12).await
+    retained(app, job, app.config.threads.turns).await
 }
 
 pub(crate) async fn retained(app: &App, job: &Job, limit: i64) -> Result<Vec<Turn>> {
-    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT prior.actor, prior.text, prior.answer, prior.ts, prior.reply_ts
-         FROM queue_runs current_run
-         JOIN channel_workspace w USING (team_id, generation, channel, scope_revision)
-         JOIN queue_runs prior USING (team_id, generation, channel, scope_revision, root)
-         WHERE w.active AND current_run.id=$1 AND current_run.token=$2
-            AND current_run.lease_until > now() AND current_run.expires_at > now()
-            AND prior.stage='sent' AND prior.reply_seq < current_run.cutoff
-            AND prior.admitted AND prior.watch_parent IS NULL AND prior.proposal IS NULL AND prior.edit_of IS NULL
-            AND prior.grants=current_run.grants AND prior.recalled='[]'
-            AND prior.ts NOT LIKE 'button:%'
-            AND prior.expires_at > now()
-         ORDER BY prior.reply_seq DESC LIMIT $3",
-    )
-    .bind(job.id)
-    .bind(job.token)
-    .bind(limit)
-    .fetch_all(&app.db)
-    .await?;
-    Ok(rows
+    Ok(history::recent(app, job, limit)
+        .await?
         .into_iter()
-        .rev()
-        .map(|(actor, question, answer, ts, reply_ts)| Turn {
-            ts,
-            reply_ts,
-            actor,
-            question,
-            answer,
-        })
+        .map(|(_, turn)| turn)
         .collect())
 }
 
@@ -528,7 +505,7 @@ pub(crate) async fn dispatch(
 
 pub async fn confirm(app: &App, job: &Job, reply_ts: &str) -> Result<()> {
     let changed = record_receipt(
-        &app.db,
+        app,
         job.part_id.unwrap_or(job.id),
         reply_ts,
         Some(job.token),
@@ -569,7 +546,7 @@ pub async fn confirm(app: &App, job: &Job, reply_ts: &str) -> Result<()> {
 /// Socket Mode has verified that this message was posted by our own bot.
 /// An echo may win the race with the HTTP response or arrive after a crash.
 pub async fn confirm_echo(
-    db: &PgPool,
+    app: &App,
     team: &str,
     generation: i64,
     channel: &str,
@@ -577,9 +554,9 @@ pub async fn confirm_echo(
     id: Uuid,
     ts: &str,
 ) -> Result<bool> {
-    let changed = record_receipt(db, id, ts, None, (team, generation, channel, root)).await?;
+    let changed = record_receipt(app, id, ts, None, (team, generation, channel, root)).await?;
     if changed.is_none()
-        && crate::slack::handoff::echo(db, team, generation, channel, root, id, ts).await?
+        && crate::slack::handoff::echo(&app.db, team, generation, channel, root, id, ts).await?
     {
         return Ok(true);
     }
@@ -609,13 +586,13 @@ enum Receipt {
 }
 
 async fn record_receipt(
-    db: &PgPool,
+    app: &App,
     id: Uuid,
     ts: &str,
     token: Option<Uuid>,
     (team, generation, channel, root): (&str, i64, &str, &str),
 ) -> Result<Option<Receipt>> {
-    let mut tx = db.begin().await?;
+    let mut tx = app.db.begin().await?;
     let current: Option<(Uuid, i64, bool)> = sqlx::query_as(
         "SELECT id,scope_revision,coalesce(jsonb_array_length(slack_parts)>1,false) FROM queue_runs
          WHERE ((part_id IS NULL AND id=$1) OR part_id=$1)
@@ -679,6 +656,7 @@ async fn record_receipt(
     if result.rows_affected() == 0 {
         return Ok(None);
     }
+    history::append(app, &mut tx, id).await?;
     tx.commit().await?;
     Ok(Some(Receipt::Complete(id)))
 }
@@ -757,9 +735,11 @@ pub async fn cleanup(app: &App) -> Result<()> {
             "more unfinished runs expired than were logged"
         );
     }
+    history::purge(app).await?;
     for stmt in [
         "DELETE FROM visual_artifacts WHERE team_id=$1 AND expires_at <= now()",
         "DELETE FROM queue_threads t WHERE team_id=$1 AND active_until < now() - interval '24 hours'
+         AND NOT EXISTS (SELECT FROM thread_turns h WHERE (h.team_id,h.generation,h.channel,h.root,h.scope_revision)=(t.team_id,t.generation,t.channel,t.root,t.scope_revision))
          AND NOT EXISTS (
             SELECT FROM queue_runs r WHERE r.team_id=t.team_id AND r.generation=t.generation
               AND r.channel=t.channel AND r.root=t.root AND r.scope_revision=t.scope_revision
@@ -779,6 +759,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
 pub(crate) async fn queued(app: &App, job: &Job, times: &[String]) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT ts FROM queue_runs WHERE team_id=$1 AND channel=$2 AND ts=ANY($3)
+        UNION SELECT ts FROM thread_turns WHERE team_id=$1 AND channel=$2 AND ts=ANY($3)
         UNION SELECT ts FROM queue_inbox WHERE team_id=$1 AND channel=$2 AND ts=ANY($3)
         AND received_at <= now()-interval '24 hours'",
     )
@@ -818,6 +799,7 @@ mod tests {
     use super::*;
 
     mod leases;
+    mod retention;
 
     async fn active(pool: PgPool) -> Result<App> {
         let app = crate::fixtures::app(pool).await;
@@ -975,10 +957,10 @@ mod tests {
         make_due(&app, id).await?;
         let reconciler = next(&app, Stage::Reconcile).await?;
         assert!(!mark_sending(&app, &reconciler).await?);
-        assert!(!confirm_echo(&app.db, "T1", 1, "C1", "OTHER", id, "2.0").await?);
-        assert!(!confirm_echo(&app.db, "T1", 2, "C1", "1.0", id, "2.0").await?);
-        assert!(confirm_echo(&app.db, "T1", 1, "C1", "1.0", id, "2.0").await?);
-        assert!(!confirm_echo(&app.db, "T1", 1, "C1", "1.0", id, "2.0").await?);
+        assert!(!confirm_echo(&app, "T1", 1, "C1", "OTHER", id, "2.0").await?);
+        assert!(!confirm_echo(&app, "T1", 2, "C1", "1.0", id, "2.0").await?);
+        assert!(confirm_echo(&app, "T1", 1, "C1", "1.0", id, "2.0").await?);
+        assert!(!confirm_echo(&app, "T1", 1, "C1", "1.0", id, "2.0").await?);
         confirm(&app, &reconciler, "2.0").await?;
         assert!(confirm(&app, &reconciler, "9.0").await.is_err());
         assert!(claim(&app).await?.is_none());

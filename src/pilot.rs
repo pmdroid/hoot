@@ -2277,7 +2277,7 @@ async fn old_slack_alert_precedes_smart_and_text_only_decisions(db: PgPool) -> R
         .execute(&p.app.db)
         .await?;
     p.ask(1, "U1", "expired question").await?;
-    sqlx::query("UPDATE queue_runs SET expires_at=now()-interval '1 second'")
+    sqlx::query("UPDATE thread_turns SET expires_at=now()-interval '1 second'")
         .execute(&p.app.db)
         .await?;
     p.providers.prompts.lock().unwrap().clear();
@@ -2384,7 +2384,7 @@ async fn thread_reader_isolates_shared_issue_and_rechecks_access(db: PgPool) -> 
         let url = &links[row["evidence_id"].as_str().unwrap()];
         assert!(slack::citation(url, job.pinned_grants()).is_some());
     }
-    sqlx::query("UPDATE queue_runs SET expires_at=now() WHERE ts=$1")
+    sqlx::query("UPDATE thread_turns SET expires_at=now() WHERE ts=$1")
         .bind(&first.ts)
         .execute(&p.app.db)
         .await?;
@@ -2508,10 +2508,10 @@ async fn multipart_followup_retries_only_the_unconfirmed_part(db: PgPool) -> Res
     assert_eq!(retry.part_id, second.part_id);
     p.slack.lost.store(true, Ordering::Relaxed);
     worker::process(&p.app, &retry).await?;
-    assert!(!queue::confirm_echo(&p.app.db, "T1", 1, "C1", &first.root, id, "200.000002").await?);
+    assert!(!queue::confirm_echo(&p.app, "T1", 1, "C1", &first.root, id, "200.000002").await?);
     assert!(
         queue::confirm_echo(
-            &p.app.db,
+            &p.app,
             "T1",
             1,
             "C1",

@@ -49,7 +49,40 @@ impl GithubApp {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Threads {
+    pub(crate) days: i32,
+    pub(crate) turns: i64,
+}
+
+impl Default for Threads {
+    fn default() -> Self {
+        Self { days: 1, turns: 12 }
+    }
+}
+
+impl Threads {
+    fn parse(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Self> {
+        let number = |name: &str, min, max, fallback| -> Result<i32> {
+            let Some(raw) = get(name) else {
+                return Ok(fallback);
+            };
+            raw.to_str()
+                .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
+                .and_then(|s| s.parse().ok())
+                .filter(|n| (min..=max).contains(n))
+                .with_context(|| format!("{name} must be an integer from {min} to {max}"))
+        };
+        let defaults = Self::default();
+        Ok(Self {
+            days: number("HOOT_THREAD_RETENTION_DAYS", 0, 3650, defaults.days)?,
+            turns: number("HOOT_THREAD_TURNS", 1, 50, defaults.turns as i32)?.into(),
+        })
+    }
+}
+
 pub struct Config {
+    pub threads: Threads,
     pub limits: crate::limits::Policy,
     pub team_id: String,
     pub app_id: String,
@@ -106,6 +139,7 @@ impl Config {
             .and_then(|b| b.try_into().ok())
             .ok_or_else(|| anyhow!("HOOT_ENCRYPTION_KEY must be 32 bytes in standard Base64"))?;
         Ok(Self {
+            threads: Threads::parse(|name| env::var_os(name))?,
             limits: crate::limits::Policy::from_env()?,
             database_url,
             generation,
@@ -150,6 +184,40 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn storage_days_and_prompt_turns_are_independent() {
+        let defaults = Threads::parse(|_| None).unwrap();
+        assert_eq!((defaults.days, defaults.turns), (1, 12));
+        let parse = |days: &str, turns: &str| {
+            Threads::parse(|key| {
+                Some(
+                    if key == "HOOT_THREAD_TURNS" {
+                        turns
+                    } else {
+                        days
+                    }
+                    .into(),
+                )
+            })
+        };
+        assert_eq!(parse("0", "50").unwrap().days, 0);
+        assert_eq!(parse("90", "50").unwrap().turns, 50);
+        for bad in [
+            "",
+            " 1",
+            "-1",
+            "+1",
+            "1.5",
+            "forever",
+            "3651",
+            "99999999999999999",
+        ] {
+            assert!(parse(bad, "1").is_err());
+            assert!(parse("1", bad).is_err());
+        }
+        assert!(parse("1", "0").is_err());
+        assert!(parse("1", "51").is_err());
+    }
     #[test]
     fn accepts_https_origins_only() {
         assert_eq!(

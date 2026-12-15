@@ -161,6 +161,15 @@ impl Thread {
     }
 
     pub(crate) fn context(mut self, job: &Job, history: &[Turn]) -> Option<Value> {
+        // Limit live Slack replies separately. Applying this after merge
+        // would silently cap a configured 50-turn window at four pairs.
+        let root_key = time(&job.root)?;
+        let keep = REPLIES + usize::from(self.has_root(job));
+        while self.messages.len() > keep {
+            let at = *self.messages.keys().find(|at| **at != root_key)?;
+            self.messages.remove(&at);
+            self.incomplete = true;
+        }
         self.merge(job, history)?;
         let root = if self.has_root(job) {
             self.messages.pop_first()?.1
@@ -169,9 +178,7 @@ impl Thread {
         } else {
             return None;
         };
-        self.incomplete |= self.messages.len() > REPLIES;
-        let mut replies: Vec<_> = self.messages.into_values().rev().take(REPLIES).collect();
-        replies.reverse();
+        let replies: Vec<_> = self.messages.into_values().collect();
         Some(json!({"root":root,"replies":replies,"incomplete":self.incomplete}))
     }
 

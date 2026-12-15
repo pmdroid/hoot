@@ -402,10 +402,10 @@ async fn transfer(db: PgPool, cross: bool) -> anyhow::Result<()> {
     click(&app, &approve).await?;
     if cross {
         assert!(queue::claim(&app).await?.is_none());
-        assert!(!queue::confirm_echo(&app.db, "T1", 1, "C1", ROOT, id, POSTED).await?);
-        assert!(queue::confirm_echo(&app.db, "T1", 1, channel, ROOT, id, POSTED).await?);
+        assert!(!queue::confirm_echo(&app, "T1", 1, "C1", ROOT, id, POSTED).await?);
+        assert!(queue::confirm_echo(&app, "T1", 1, channel, ROOT, id, POSTED).await?);
     }
-    assert!(!queue::confirm_echo(&app.db, "T1", 1, channel, ROOT, id, POSTED).await?);
+    assert!(!queue::confirm_echo(&app, "T1", 1, channel, ROOT, id, POSTED).await?);
     let receipt = queue::claim(&app).await?.unwrap();
     outbox::handle_with(&app, &receipt, &client).await?;
     assert_eq!(slack.ephemerals.lock().unwrap().len(), 1);

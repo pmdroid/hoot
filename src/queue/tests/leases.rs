@@ -3,7 +3,7 @@ use std::time::Duration;
 
 // Override the clock only in this test database, on every connection used
 // by either worker. The queue runs the same SQL as it does in production.
-async fn controlled(pool: PgPool) -> Result<App> {
+pub(super) async fn controlled(pool: PgPool) -> Result<App> {
     let mut app = active(pool).await?;
     sqlx::raw_sql(
         "CREATE TABLE ticks AS SELECT clock_timestamp()+interval '1 minute' AS t;
@@ -22,7 +22,7 @@ async fn controlled(pool: PgPool) -> Result<App> {
     Ok(app)
 }
 
-async fn advance(app: &App, seconds: i32) -> Result<()> {
+pub(super) async fn advance(app: &App, seconds: i32) -> Result<()> {
     sqlx::query("UPDATE ticks SET t=t+$1*interval '1 second'")
         .bind(seconds)
         .execute(&app.db)
@@ -97,7 +97,7 @@ async fn crash_race_and_delayed_delivery(pool: PgPool) -> Result<()> {
             .await
             .is_err()
     );
-    assert!(confirm_echo(&app.db, "T1", 1, "C1", "1.0", old.id, "2.0").await?);
+    assert!(confirm_echo(&app, "T1", 1, "C1", "1.0", old.id, "2.0").await?);
     Ok(())
 }
 
