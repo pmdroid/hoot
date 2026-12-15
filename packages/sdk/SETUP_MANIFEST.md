@@ -1,6 +1,6 @@
 # Apps setup manifest, version 1
 
-`setup.json` is what the Rust host (PAS-3916) loads and serves, and what the Apps renderer (PAS-3917) draws. `defineSetup` in [setup.ts](setup.ts) produces it. This file describes the JSON. The [README](README.md#declaring-apps-setup) describes the authoring API.
+`setup.json` is what the Rust host (PAS-3916) loads and serves, and what the Apps renderer (PAS-3917) draws. `defineSetup` in [setup.ts](setup.ts) produces it. This file describes the JSON. The [README](README.md#declaring-apps-setup) describes the authoring API. [SETTINGS_API.md](SETTINGS_API.md) describes the host's HTTP API for reading, testing and saving settings.
 
 The output is deterministic. Plugins are sorted by id, object keys are sorted, arrays keep their declared order and the file ends with a newline. Optional keys are omitted, never `null`.
 
