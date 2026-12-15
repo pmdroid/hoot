@@ -14,6 +14,7 @@ const REPLY_BYTES: usize = 1000;
 pub struct Thread {
     messages: BTreeMap<u64, Value>,
     incomplete: bool,
+    filtered_root: bool,
 }
 
 fn time(ts: &str) -> Option<u64> {
@@ -34,6 +35,9 @@ fn readable(m: &Value, limit: usize) -> (String, bool) {
             return;
         }
         if !item.is_object()
+            || super::private_message(item)
+            || item["is_msg_unfurl"] == true
+            || item["is_app_unfurl"] == true
             || matches!(item["type"].as_str(), Some("actions" | "button" | "input"))
         {
             return;
@@ -76,14 +80,30 @@ fn has_more(page: &Value) -> bool {
 impl Thread {
     pub(crate) fn from_page(job: &Job, page: &Value, bot: &str) -> Self {
         let mut result = Self {
-            incomplete: has_more(page),
+            incomplete: page["messages"].as_array().is_none(),
             ..Self::default()
         };
-        for m in page["messages"].as_array().into_iter().flatten() {
+        let mention = format!("<@{bot}>");
+        let messages = page["messages"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        result.incomplete |= messages.len() > 100;
+        for m in messages.iter().take(100) {
             let Some(ts) = m["ts"].as_str() else { continue };
             let Some(at) = time(ts) else { continue };
             let root = ts == job.root;
-            if time(&job.ts).is_none_or(|end| at >= end)
+            let automated = m.get("bot_id").is_some()
+                || m.get("bot_profile").is_some()
+                || m.get("app_id").is_some()
+                || m["subtype"] == "bot_message";
+            if super::private_message(m)
+                || (automated && !root)
+                || m["blocks"][0]["block_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("hoot:"))
+                || m["user"] == "USLACKBOT"
+                || time(&job.ts).is_none_or(|end| at >= end)
                 || (!root
                     && (time(&job.root).is_none_or(|start| at <= start)
                         || m["thread_ts"] != job.root))
@@ -97,9 +117,12 @@ impl Thread {
                 || m["subtype"].as_str().is_some_and(|s| {
                     !matches!(s, "bot_message" | "thread_broadcast" | "file_share")
                 })
-                || m["edited"]
-                    .get("ts")
-                    .is_some_and(|v| v.as_str().and_then(time) >= time(&job.ts))
+                || m.get("edited").is_some_and(|e| {
+                    e["ts"]
+                        .as_str()
+                        .and_then(time)
+                        .is_none_or(|t| Some(t) >= time(&job.ts))
+                })
             {
                 continue;
             }
@@ -111,6 +134,16 @@ impl Thread {
                 continue;
             };
             let (text, clipped) = readable(m, if root { ROOT_BYTES } else { REPLY_BYTES });
+            // Explicit requests belong to the retained conversation even
+            // after Slack retry identifiers have aged out.
+            if (!automated && m["text"].as_str().is_some_and(|s| s.contains(&mention)))
+                || automated
+                    && (text.to_lowercase().contains("pull request") || text.contains("/pull/"))
+            {
+                result.filtered_root |= root;
+                result.incomplete = true;
+                continue;
+            }
             result.incomplete |= clipped || text.is_empty();
             if !text.is_empty() {
                 result
@@ -128,9 +161,47 @@ impl Thread {
     }
 
     pub(crate) fn context(mut self, job: &Job, history: &[Turn]) -> Option<Value> {
-        if !self.has_root(job) {
+        self.merge(job, history)?;
+        let root = if self.has_root(job) {
+            self.messages.pop_first()?.1
+        } else if self.filtered_root {
+            Value::Null
+        } else {
             return None;
+        };
+        self.incomplete |= self.messages.len() > REPLIES;
+        let mut replies: Vec<_> = self.messages.into_values().rev().take(REPLIES).collect();
+        replies.reverse();
+        Some(json!({"root":root,"replies":replies,"incomplete":self.incomplete}))
+    }
+
+    pub(crate) async fn filter(
+        &mut self,
+        app: &crate::App,
+        job: &Job,
+        history: &[Turn],
+    ) -> anyhow::Result<()> {
+        let times: Vec<_> = self
+            .messages
+            .values()
+            .filter(|m| {
+                m["author"]
+                    .as_str()
+                    .is_some_and(|a| a.starts_with(['U', 'W']))
+            })
+            .filter_map(|m| m["ts"].as_str().map(String::from))
+            .collect();
+        for ts in crate::queue::queued(app, job, &times).await? {
+            if let Some(at) = time(&ts) {
+                self.filtered_root |= ts == job.root;
+                self.messages.remove(&at);
+                self.incomplete |= !history.iter().any(|turn| turn.ts == ts);
+            }
         }
+        Ok(())
+    }
+
+    pub(crate) fn merge(&mut self, job: &Job, history: &[Turn]) -> Option<()> {
         let cutoff = time(&job.ts)?;
         let start = time(&job.root)?;
         for turn in history {
@@ -138,28 +209,61 @@ impl Thread {
                 (&turn.ts, turn.actor.as_str(), &turn.question),
                 (&turn.reply_ts, "Hoot", &turn.answer),
             ] {
-                if let Some(at) = time(ts).filter(|at| *at > start && *at < cutoff) {
+                if let Some(at) = time(ts).filter(|at| *at >= start && *at < cutoff) {
                     self.messages
                         .entry(at)
                         .or_insert_with(|| json!({"ts":ts,"author":author,"text":text}));
                 }
             }
         }
-        let (_, root) = self.messages.pop_first()?;
-        self.incomplete |= self.messages.len() > REPLIES;
-        let mut replies: Vec<_> = self.messages.into_values().rev().take(REPLIES).collect();
-        replies.reverse();
-        tracing::info!(
-            event = "slack.thread",
-            count = replies.len(),
-            "Slack replies selected"
-        );
-        Some(json!({"root":root,"replies":replies,"incomplete":self.incomplete}))
+        Some(())
+    }
+
+    pub(crate) fn expanded(
+        mut self,
+        job: &Job,
+        unavailable: bool,
+        mut reference: impl FnMut(&str) -> Option<String>,
+    ) -> Value {
+        // One token per UTF-8 byte is a conservative byte-tokenizer bound.
+        // Reserve space for the coverage envelope and JSON delimiters.
+        const MAX_TOKENS: usize = 12_288;
+        const MAX_BYTES: usize = 16_384;
+        let mut left = MAX_BYTES.min(MAX_TOKENS) - 512;
+        let mut messages = Vec::new();
+        let mut truncated = false;
+        let has_root = self.has_root(job);
+        let root = has_root.then(|| self.messages.pop_first().unwrap().1);
+        for mut m in root.into_iter().chain(self.messages.into_values().rev()) {
+            if messages.len() == 48 {
+                truncated = true;
+                break;
+            }
+            // Account for the fixed-length ID before registering a citation.
+            m["evidence_id"] = json!("0000000000000000");
+            let text = m["text"].as_str().unwrap();
+            if text.len() > ROOT_BYTES {
+                m["text"] = json!(&text[..text.floor_char_boundary(ROOT_BYTES)]);
+                truncated = true;
+            }
+            let Some(rest) = left.checked_sub(m.to_string().len() + 1) else {
+                truncated = true;
+                break;
+            };
+            m["evidence_id"] = json!(reference(m["ts"].as_str().unwrap()));
+            left = rest;
+            messages.push(m);
+        }
+        let offset = usize::from(has_root && !messages.is_empty());
+        messages[offset..].reverse();
+        json!({"coverage":{"from":messages.first().map(|m| &m["ts"]),"before":job.ts},
+            "truncated":truncated || self.incomplete,"history_unavailable":unavailable,
+            "gaps":unavailable || (!has_root && job.ts!=job.root) || self.incomplete || truncated,"messages":messages})
     }
 }
 
 impl Client {
-    pub(super) async fn read_thread(&self, job: &Job) -> Option<Thread> {
+    pub(super) async fn read_thread(&self, job: &Job, expanded: bool) -> Option<Thread> {
         if job.team_id != self.config.team_id
             || job.generation != self.config.generation
             || !valid_id(&job.channel, "C")
@@ -169,10 +273,7 @@ impl Client {
             return None;
         }
         let bot = &self.config.bot_user_id;
-        let mut result = Thread {
-            incomplete: true,
-            ..Thread::default()
-        };
+        let mut result = Thread::default();
         // Slack pages run oldest first. On overflow sample a narrow tail as
         // well, without walking an arbitrarily long incident thread.
         let end = time(&job.ts)?;
@@ -182,8 +283,11 @@ impl Client {
             (end - window) / 1_000_000,
             (end - window) % 1_000_000
         );
-        for oldest in [&job.root, &tail] {
-            let request = self.get("conversations.replies").query(&[
+        let mut cursor = String::new();
+        let mut oldest = &job.root;
+        let pages = if expanded { 4 } else { 1 };
+        for n in 0..=pages {
+            let mut request = self.get("conversations.replies").query(&[
                 ("channel", &*job.channel),
                 ("ts", &job.root),
                 ("latest", &job.ts),
@@ -191,18 +295,35 @@ impl Client {
                 ("inclusive", "true"),
                 ("limit", "100"),
             ]);
-            let Ok(page) = read(request).await else { break };
-            let batch = Thread::from_page(job, &page, bot);
-            if oldest == &job.root {
-                result = batch;
-                if !has_more(&page) || time(&tail)? <= time(&job.root)? {
-                    break;
-                }
-            } else {
-                result.messages.extend(batch.messages);
+            if !cursor.is_empty() {
+                request = request.query(&[("cursor", &cursor)]);
             }
+            let Ok(page) = read(request).await else {
+                result.incomplete = true;
+                break;
+            };
+            let batch = Thread::from_page(job, &page, bot);
+            result.filtered_root |= batch.filtered_root;
+            result.messages.extend(batch.messages);
+            result.incomplete |= batch.incomplete;
+            if !has_more(&page) {
+                break;
+            }
+            cursor = page["response_metadata"]["next_cursor"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if n + 1 < pages && (1..=512).contains(&cursor.len()) {
+                continue;
+            }
+            result.incomplete = true;
+            if oldest == &tail || time(&tail)? <= time(&job.root)? {
+                break;
+            }
+            oldest = &tail;
+            cursor.clear();
         }
-        if !result.has_root(job) {
+        if !result.has_root(job) && !result.filtered_root {
             let page = read(self.get("conversations.history").query(&[
                 ("channel", &*job.channel),
                 ("latest", &job.root),

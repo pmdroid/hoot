@@ -23,6 +23,15 @@ pub(crate) async fn local(
 ) -> Result<Summary, Failure> {
     use Action::*;
     let op = match a {
+        SlackThread(_) => {
+            return current_thread(app, j, notes)
+                .await
+                .map(|data| Summary {
+                    data,
+                    link: String::new(),
+                })
+                .map_err(|_| Failure::Revoked);
+        }
         SlackSearch(_) | SlackHistory(_) => Operation::SlackRead,
         Mockup(_) | Render(_) => Operation::Upload,
         _ => Operation::Configure,
@@ -99,6 +108,53 @@ pub(crate) async fn local(
         _ => return Err(Failure::Model),
     };
     Ok(Summary { data, link })
+}
+
+async fn current_thread(app: &App, job: &Job, notes: &Mutex<Notes>) -> Result<Value> {
+    ensure!(
+        job.watch_parent.is_none()
+            && crate::slack::timestamp(&job.ts)
+            && crate::slack::timestamp(&job.root)
+    );
+    // Follow-up authorization includes the exact thread lease, mute
+    // policy and SlackRead. A new root has no preceding discussion.
+    if job.ts == job.root {
+        queue::check_thread(app, job).await?;
+        worker::authorized(
+            app,
+            job,
+            &[
+                Operation::History,
+                Operation::ModelInput,
+                Operation::SlackRead,
+            ],
+        )
+        .await?;
+        return Ok(crate::slack::Thread::default().expanded(job, false, |_| None));
+    }
+    let ops = [Operation::History, Operation::ModelInput];
+    worker::authorized(app, job, &ops).await?;
+    let live = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        app.slack.expanded_thread(job),
+    )
+    .await
+    .ok()
+    .flatten();
+    let unavailable = live.is_none();
+    let mut snapshot = live.unwrap_or_default();
+    let history = queue::retained(app, job, 49).await?;
+    snapshot.filter(app, job, &history).await?;
+    snapshot.merge(job, &history).context("invalid thread")?;
+    worker::authorized(app, job, &ops).await?;
+    let mut notes = notes.lock().unwrap();
+    Ok(snapshot.expanded(job, unavailable, |ts| {
+        notes.register(format!(
+            "https://slack.com/archives/{}/p{}",
+            job.channel,
+            ts.replace('.', "")
+        ))
+    }))
 }
 
 pub async fn stage(app: &App, j: &Job, a: Action, target: Value) -> Result<String> {

@@ -33,7 +33,7 @@ pub(crate) struct Notes {
     pub render_failed: bool,
 }
 impl Notes {
-    fn register(&mut self, url: String) -> Option<String> {
+    pub(crate) fn register(&mut self, url: String) -> Option<String> {
         use sha2::{Digest, Sha256};
         if url.is_empty() {
             return None;

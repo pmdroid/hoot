@@ -7,7 +7,7 @@ pub(crate) use outbox::{click, continuation, echo, handle, requested};
 mod tests;
 
 use super::{Client, Job, Thread, Value, read, timestamp, valid_id};
-use crate::{App, Operation, Workspace, policy, queue, worker};
+use crate::{App, Operation, Slack, Workspace, policy, queue, worker};
 use link::Link;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -294,7 +294,7 @@ async fn verify(
     target.recalled = Default::default();
     target.answer = None;
     target.proposal = None;
-    let context = client.read_thread(&target).await?.context(&target, &[])?;
+    let context = client.thread(&target).await?.context(&target, &[])?;
     let (question, fingerprint) = client.question(&target, &link.ts).await?;
     let fingerprint =
         Sha256::digest(serde_json::to_vec(&(&fingerprint, &grants, &context)).ok()?).to_vec();
