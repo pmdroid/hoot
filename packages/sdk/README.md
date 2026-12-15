@@ -104,7 +104,7 @@ The bundled [Datadog](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/
 
 ## Declaring app authentication
 
-Place authentication declarations in a separate `plugins/<provider>/auth.ts` module. The Bun build imports reviewed modules from [auth-build.ts](https://github.com/pmdroid/hoot/blob/main/packages/sdk/auth-build.ts) and emits JSON for the Rust host. Keep declarations separate from the QuickJS planner so the planner never handles authentication material.
+Place authentication declarations in a separate `plugins/<provider>/auth.ts` module that default-exports one form, or an array of forms in display order. [auth-build.ts](https://github.com/pmdroid/hoot/blob/main/packages/sdk/auth-build.ts) discovers every reviewed `plugins/<id>/auth.ts` in the repository and emits JSON for the Rust host, so adding a plugin needs no registration edit. Discovery refuses a form for another provider and a named form export that the default export leaves out. Keep declarations separate from the QuickJS planner so the planner never handles authentication material.
 
 ```ts
 import { auth } from "@pmdroid/hoot/auth";
@@ -124,4 +124,69 @@ Each form ID must be unique and stable across upgrades. A provider can offer mul
 
 New OAuth registrations default to PKCE and space-separated scopes. The host adds `writeScopes` to the base scopes only when writes are enabled. [Linear](https://github.com/pmdroid/hoot/blob/main/plugins/linear/auth.ts) retains its existing app actor and comma-separated scopes. Leave client values, callback URLs, state and PKCE challenges to the host.
 
-Register the declaration in `packages/sdk/auth-build.ts` and review the provider endpoints and permissions in the Rust host before enabling a service. A declaration alone cannot authorize network requests. Inspect the resulting public metadata with `bun packages/sdk/auth-build.ts /tmp/hoot-auth.json`.
+Review the provider endpoints and permissions in the Rust host before enabling a service. A declaration alone cannot authorize network requests. Inspect the resulting public metadata with `bun packages/sdk/auth-build.ts /tmp/hoot-auth.json`.
+
+## Declaring Apps setup
+
+A plugin describes its whole Apps entry in `plugins/<id>/setup.ts`: card text, setup guide, auth methods, settings, dropdown sources and actions. Import it from `@pmdroid/hoot/setup`. Hoot renders every entry with one generic dashboard renderer, so a plugin that uses the supported fields needs no React, routes or frontend registration.
+
+```ts
+import { auth } from "@pmdroid/hoot/auth";
+import { defineSetup, field, section, source } from "@pmdroid/hoot/setup";
+import plugin from "./index";
+
+const key = auth.apiKey({ id: "sample_key", provider: "sample", label: "Sample API key" });
+
+export default defineSetup({
+  plugin,
+  displayName: "Sample",
+  summary: "Start cloud tasks in a chosen repository.",
+  category: "agents",
+  guide: ["In Sample, open Settings, then API keys, and create a scoped key.", "Paste it below."],
+  auth: [{ form: key, description: "Stored encrypted and never shown again." }],
+  sources: {
+    organizations: source({ operation: "organizations", item: { value: "id", label: "name" } }),
+    repositories: source({
+      operation: "repositories",
+      inputs: ["organization"],
+      search: true,
+      item: { value: "full_name", label: "full_name", detail: "description" },
+    }),
+  },
+  sections: [
+    section({
+      id: "target",
+      title: "Target",
+      fields: [
+        field.dynamicSelect({ id: "organization", label: "Organization", source: "organizations", required: true }),
+        field.dynamicSelect({
+          id: "repository",
+          label: "Repository",
+          source: "repositories",
+          inputs: { organization: "organization" },
+          required: true,
+        }),
+        field.boolean({ id: "autoCreatePR", label: "Open a pull request when done" }),
+        field.text({ id: "prTitlePrefix", label: "Title prefix", visibleWhen: { field: "autoCreatePR", equals: true } }),
+        field.slackChannel({ id: "channel", label: "Channel", required: true }),
+      ],
+    }),
+  ],
+  actions: { test: { operation: "account" }, rotate: {} },
+});
+```
+
+- **Ids are stable.** The plugin id comes from the planner. Field ids are settings keys in `lowerCamel` or `snake_case`. Section, source and auth choice ids are `snake_case`. Renaming any of them orphans saved values.
+- **Auth choices** are `auth.oauth2`, `auth.githubApp` or `auth.apiKey` forms for the same provider, in display order. Only their ids, labels, kinds and input fields enter the manifest. OAuth endpoints, scopes and parameters stay in `auth.json` for the host. `auth.apiKey` declares one write-only `api_key` secret (`maxBytes` 16 to 8192, default 4096). The host decides how the key is sent to the provider's approved endpoints.
+- **Fields** are `text` (length, pattern, multiline, placeholder), `number` (required `min`/`max`, `integer`), `secret`, `file` (`accept` extensions, `maxBytes`), `boolean`, `select` (static `choices`, `multiple`), `dynamicSelect` (a plugin `source`) and `slackChannel` (the host's picker of approved channels). `required` applies only while a field is visible.
+- **Conditions.** `visibleWhen` is `{ field, equals }`, `{ field, oneOf }` or `{ auth: [choiceIds] }`. A condition can target only text, number, boolean and single-value select or dynamic select fields.
+- **Defaults** must satisfy the field's constraints. Secrets, files, dynamic selects, Slack channels and multiple selects cannot have defaults. Booleans default to `false`.
+- **Option sources** name a planner operation the host has approved as a read. A source lists its required `inputs`. Each dynamic select binds every input to another field, which gives dependencies such as organization → repository. The host calls the operation with the inputs, `limit` (`pageSize`, default 50), `query` when `search` is true and an opaque `cursor` from the previous page. The operation returns `{ items: [...], cursor?: string }`. `item` names the keys holding each option's stored value, label and optional detail. The host drops items whose value fails `valuePattern` and checks selected values again on save.
+- **Actions.** `connect` is present when there is an auth choice and `disconnect` is always present. `test` runs a read operation against the saved credentials. `rotate` replaces stored secrets and files. Labels and confirmation text are optional. How each action works (an OAuth redirect, a GitHub App installation or a saved key) follows from the auth kind, not from plugin code.
+- **Text** is plain text. Labels, help, guide steps and confirmations reject control characters, HTML-like markup and URLs. Unknown properties, functions and unsupported kinds throw instead of being dropped.
+
+`defineSetup` also rejects duplicate ids, references to unknown fields, sources, operations or auth choices, inputs bound to secrets or files, and dependency cycles across conditions and inputs. [types.ts](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/setup/types.ts) shows the compile-time checks, and [setup.test.ts](https://github.com/pmdroid/hoot/blob/main/packages/sdk/setup.test.ts) shows each runtime rejection.
+
+`build.rs` runs [setup-build.ts](https://github.com/pmdroid/hoot/blob/main/packages/sdk/setup-build.ts), which loads every `plugins/<id>/setup.ts` and writes `$OUT_DIR/setup.json`. An invalid declaration fails the build. Inspect the output with `bun packages/sdk/setup-build.ts /tmp/hoot-setup.json`. [SETUP_MANIFEST.md](https://github.com/pmdroid/hoot/blob/main/packages/sdk/SETUP_MANIFEST.md) describes the JSON for host and dashboard work.
+
+The [sample agent](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/setup/setup.ts) fixture has an API key, an organization → repository dropdown, an `autoCreatePR` toggle and a Slack channel picker. A [GitHub fixture](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/setup/github.ts) offers the existing GitHub App and OAuth forms as auth choices. Regenerate the checked-in [manifest](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/setup/manifest.json) with `bun packages/sdk/setup-build.ts packages/sdk/fixtures/setup/manifest.json --fixtures`. The tests fail when it is stale.

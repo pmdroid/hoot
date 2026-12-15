@@ -1,7 +1,7 @@
 {
   "name": "@pmdroid/hoot",
   "version": "0.1.1",
-  "description": "TypeScript SDK for Hoot plugins and authentication declarations",
+  "description": "TypeScript SDK for Hoot plugins, tools, authentication and Apps setup declarations",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/pmdroid/hoot.git",
@@ -24,6 +24,14 @@
     "./tools": {
       "types": "./dist/tools.d.ts",
       "import": "./dist/tools.js"
+    },
+    "./setup": {
+      "types": "./dist/setup.d.ts",
+      "import": "./dist/setup.js"
+    },
+    "./identity": {
+      "types": "./dist/identity.d.ts",
+      "import": "./dist/identity.js"
     }
   },
   "publishConfig": {
@@ -33,7 +41,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build",
-    "test": "bun test index.test.ts rest.test.ts auth.test.ts tools.test.ts"
+    "test": "bun test index.test.ts rest.test.ts auth.test.ts tools.test.ts setup.test.ts identity.test.ts"
   },
   "devDependencies": {
     "typescript": "5.9.3"

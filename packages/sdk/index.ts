@@ -1,3 +1,8 @@
+import { OPERATION, PLUGIN_ID } from "./identity.js";
+
+/** REST option keys. */
+const NAME = /^[a-z][a-z0-9_]{0,47}$/;
+
 /** Plugins are deterministic planners. Only the Rust host holds credentials. */
 export interface Invocation {
   operation: string;
@@ -23,8 +28,6 @@ export interface Plugin<Operation extends string = string> {
   run(input: Invocation): Step;
 }
 
-const NAME = /^[a-z][a-z0-9_]{0,47}$/;
-const OPERATION = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
 const has = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key);
 
 function plain(value: unknown): value is Record<string, unknown> {
@@ -46,7 +49,7 @@ function operationList(value: unknown): readonly string[] {
 export function definePlugin<const Operation extends string = string>(
   plugin: Plugin<Operation>,
 ): Plugin<Operation> {
-  if (!plain(plugin) || !NAME.test(plugin.id) || typeof plugin.run !== "function") {
+  if (!plain(plugin) || !PLUGIN_ID.test(plugin.id) || typeof plugin.run !== "function") {
     throw new Error("Invalid plugin registration");
   }
   if (plugin.operations === undefined) return Object.freeze({ ...plugin });
