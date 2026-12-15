@@ -17,7 +17,7 @@ A synchronous run receives the operation, JSON arguments and previously fetched 
 
 From the Hoot repository root, use Bun 1.3 to run `bun test packages/sdk` and build with `bun packages/sdk/build.ts <id> <output.js> [entry.ts]`. The entry defaults to `plugins/<id>/index.ts` and must be inside the repository. The output is a single script defining `globalThis.hootRun`. Only build reviewed source. Bundling does not type-check TypeScript or guarantee QuickJS compatibility. Exercise the final bundle in the Rust tests.
 
-A new service needs an explicit host operation policy. Rig registration from the tool manifest below is in progress; until it lands, the host also lists each tool in Rust. This contract does not allow arbitrary uploads, network destinations, self-declared write approval or access to OAuth tokens.
+A new service needs an explicit host operation policy. Hoot registers manifest tools with Rig for each run. Each tool must bind to an operation the host already approves, so a new tool for an approved operation needs no Rust tool code. A provider without a `tools.ts` keeps its built-in tool list until it migrates. This contract does not allow arbitrary uploads, network destinations, self-declared write approval or access to OAuth tokens.
 
 ## REST reads
 
@@ -88,7 +88,10 @@ export default defineTools({
 - `capabilities` names the host connections or permissions that enable the tool, such as `datadog` or `writer`.
 - `operation` binds the tool to a planner operation. It stays stable when the advertised name changes. `defineRestPlugin` lists its operations automatically. A GraphQL plugin passes `operations` to `definePlugin`.
 - `legacy` maps former advertised names to a current local name. The host accepts them from stored proposals and replays but never advertises them.
-- `instructions` are optional, at most 1,500 characters, and are meant for the model only when this provider's tools are enabled.
+- `instructions` are optional, at most 1,500 characters. Hoot appends them after its own instructions only in runs that offer at least one of this provider's tools.
+- `writeInstructions` are optional guidance about write tools. Hoot adds them only when a write tool is enabled, so read-only connections never see them.
+
+Hoot checks each declaration when it loads the manifest and refuses to start if any check fails: the provider and `<provider>/<operation>` binding must be approved, names must be unique and not host-owned, capabilities must be host gates, `access` must match whether the bound operation needs confirmation, the example must pass both the schema and the host's own validation, and schemas may use only `type`, `description`, `properties`, `required`, `additionalProperties: false`, string `minLength`, `maxLength`, `pattern` and `enum`, and numeric `minimum` and `maximum`. At each call the host checks the arguments against the schema and its own rules, then checks the channel's current connections and policy.
 
 `defineTools` throws on duplicate or reserved names, host-owned provider ids such as `slack`, unknown operations, invalid schemas, unsupported access modes, missing descriptions, mismatched examples and oversized text. A plugin without `tools.ts` keeps building unchanged.
 

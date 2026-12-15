@@ -2,6 +2,11 @@
 //! thread and scoped callbacks. Neither credentials nor routing come from the model.
 mod apps;
 mod extra;
+mod plugin;
+pub(crate) use plugin::Catalog;
+/// SDK fixture declarations bound to host operations, for database tests.
+#[cfg(test)]
+pub(crate) use plugin::tests::manifest as fixture_manifest;
 use std::sync::Mutex;
 #[derive(Default)]
 pub(crate) struct Notes {
@@ -109,6 +114,21 @@ where
     M: Future<Output = Result<Value, Failure>> + Send + 'static,
     T: Future<Output = Result<Evidence, Failure>> + Send + 'static,
 {
+    execute(input, scope, None, complete, lookup).await
+}
+
+/// `snapshot` replaces the live workspace read in offline tests only.
+async fn execute<M, T>(
+    input: Input<'_>,
+    scope: Option<Arc<(crate::App, crate::Job)>>,
+    snapshot: Option<crate::Workspace>,
+    complete: impl Fn(Value) -> M + Send + Sync + 'static,
+    lookup: impl Fn(u32) -> T + Send + Sync + 'static,
+) -> Result<Answer, Failure>
+where
+    M: Future<Output = Result<Value, Failure>> + Send + 'static,
+    T: Future<Output = Result<Evidence, Failure>> + Send + 'static,
+{
     let failure = Arc::new(OnceLock::new());
     let notes = Shared::default();
     let sentry = SentryIssues {
@@ -136,14 +156,46 @@ where
         question.push_str(&data);
     }
     let tools = input.tools && input.explicit.is_none() && notes.lock().unwrap().links.is_empty();
-    let mut builder = openrouter::builder(input.model, tools, complete, failure.clone())?;
+    // One snapshot of the channel's live scope decides the legacy tools, the
+    // plugin tools and their guidance for this run. Every call rechecks it.
+    let live = match (scope.as_ref().filter(|_| tools), snapshot) {
+        (Some(_), Some(w)) => Some(w),
+        (Some(scope), None) => Some(
+            crate::queue::live_workspace(&scope.0, &scope.1)
+                .await
+                .map_err(|_| Failure::Revoked)?,
+        ),
+        (None, _) => None,
+    };
+    let offer = Arc::new(match (&scope, &live) {
+        (Some(scope), Some(w)) => scope.0.tools.offer(w),
+        _ => plugin::Offer::default(),
+    });
+    let check = {
+        let offer = offer.clone();
+        Arc::new(move |name: &str, raw: &str| offer.valid(name, raw))
+    };
+    let mut builder = openrouter::builder(
+        input.model,
+        tools,
+        complete,
+        failure.clone(),
+        offer.guidance(),
+        check,
+    )?;
 
     if tools {
         if has_sentry {
             builder = builder.tool(sentry);
         }
-        if let Some(scope) = scope {
-            builder = apps::register(builder, scope, notes.clone(), failure.clone()).await?;
+        if let (Some(scope), Some(w)) = (scope, live) {
+            let ctx = extra::Context {
+                scope,
+                notes: notes.clone(),
+                failure: failure.clone(),
+            };
+            builder = apps::register(builder, &w, &ctx, &|p| offer.migrated(p));
+            builder = offer.register(builder, plugin::Dispatch::Host(ctx));
         }
     }
     let history = input.history.iter().flat_map(|turn| {

@@ -7,8 +7,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-pub async fn app(db: PgPool) -> App {
-    let cfg = Config {
+pub fn config() -> Config {
+    Config {
         team_id: "T1".into(),
         app_id: "A1".into(),
         bot_user_id: "UHOOT".into(),
@@ -25,8 +25,11 @@ pub async fn app(db: PgPool) -> App {
         key: [7; 32],
         database_url: String::new(),
         bind: "127.0.0.1:0".parse().unwrap(),
-    };
-    let mut app = App::new(db, cfg).unwrap();
+    }
+}
+
+pub async fn app(db: PgPool) -> App {
+    let mut app = App::new(db, config()).unwrap();
     app.slack = Arc::new(FakeSlack::default());
     app.providers = Arc::new(FakeProviders::default());
     initialize(&app).await.unwrap();

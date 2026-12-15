@@ -41,6 +41,8 @@ pub struct App {
     pub providers: Arc<dyn Providers>,
     pub policy: Arc<dyn AccessPolicy>,
     pub candidates: Arc<settings::Candidates>,
+    /// The reviewed tool manifest compiled into this binary.
+    pub(crate) tools: Arc<agent::Catalog>,
 }
 
 impl App {
@@ -55,6 +57,8 @@ impl App {
             .user_agent(concat!("Hoot/", env!("CARGO_PKG_VERSION")))
             .build()?;
         let config = Arc::new(config);
+        let tools = Arc::new(agent::Catalog::bundled()?);
+        tracing::info!(revision = tools.revision(), "tool manifest");
         Ok(Self {
             db,
             slack: Arc::new(slack::new(http.clone(), config.clone())),
@@ -63,6 +67,7 @@ impl App {
             http,
             policy: Arc::new(TeamPolicy),
             candidates: Arc::default(),
+            tools,
         })
     }
 }

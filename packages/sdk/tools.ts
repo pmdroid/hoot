@@ -81,6 +81,11 @@ export interface ProviderOptions<Operation extends string> {
   description: string;
   /** Short guidance added to the model instructions when this provider's tools are enabled. */
   instructions?: string;
+  /**
+   * Guidance about this provider's write tools. Hoot adds it only when at
+   * least one write tool is enabled, so read-only connections never see it.
+   */
+  writeInstructions?: string;
   tools: readonly ToolDeclaration<NoInfer<Operation>>[];
   /**
    * Former advertised names mapped to a current local tool name. They are
@@ -94,6 +99,7 @@ export interface ProviderTools {
   readonly displayName: string;
   readonly description: string;
   readonly instructions?: string;
+  readonly writeInstructions?: string;
   readonly operations: readonly string[];
   readonly tools: readonly ToolDeclaration[];
   readonly legacy: Readonly<Record<string, string>>;
@@ -156,7 +162,15 @@ export function defineTools<const Operation extends string>(
   options: ProviderOptions<Operation>,
 ): ProviderTools {
   if (!plain(options)) fail("expected an object");
-  const { plugin, displayName, description, instructions, tools, legacy = {} } = options;
+  const {
+    plugin,
+    displayName,
+    description,
+    instructions,
+    writeInstructions,
+    tools,
+    legacy = {},
+  } = options;
   if (!plugin || typeof plugin.id !== "string" || !NAME.test(plugin.id)) fail("provider id");
   const id = plugin.id;
   if (RESERVED_PROVIDERS.includes(id)) fail(`provider id ${id} is reserved`);
@@ -167,8 +181,12 @@ export function defineTools<const Operation extends string>(
   if (displayName.includes("\n")) fail("display name must be one line");
   prose(description, LIMITS.providerDescription, "provider description");
   if (instructions !== undefined) prose(instructions, LIMITS.instructions, "instructions");
+  if (writeInstructions !== undefined)
+    prose(writeInstructions, LIMITS.instructions, "write instructions");
   if (!Array.isArray(tools) || !tools.length || tools.length > LIMITS.tools)
     fail(`${id} tool list`);
+  if (writeInstructions !== undefined && !tools.some((t) => t?.access === "write"))
+    fail(`${id} write instructions need a write tool`);
 
   const names = new Set<string>();
   for (const t of tools) {
@@ -196,6 +214,7 @@ export function defineTools<const Operation extends string>(
     displayName,
     description,
     ...(instructions === undefined ? {} : { instructions }),
+    ...(writeInstructions === undefined ? {} : { writeInstructions }),
     operations: Object.freeze([...operations]),
     tools: Object.freeze([...tools]),
     legacy: Object.freeze({ ...legacy }),
@@ -298,6 +317,7 @@ export function toolManifest(providers: readonly ProviderTools[]): string {
       display_name: p.displayName,
       description: p.description,
       ...(p.instructions === undefined ? {} : { instructions: p.instructions }),
+      ...(p.writeInstructions === undefined ? {} : { write_instructions: p.writeInstructions }),
       tools,
       legacy,
     };

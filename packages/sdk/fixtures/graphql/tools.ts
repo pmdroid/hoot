@@ -15,7 +15,9 @@ export default defineTools({
   plugin,
   displayName: "GraphQL fixture",
   description: "Issue search and comment drafts from a fixture GraphQL tracker.",
-  instructions: "Search before commenting. Draft a comment only when the requester asks for one.",
+  instructions: "Search before answering questions about tracked work.",
+  writeInstructions:
+    "Draft a comment only when the requester asks for one. Hoot shows the exact draft for confirmation.",
   tools: [
     tool({
       name: "search_issues",
