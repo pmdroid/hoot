@@ -871,7 +871,10 @@ impl Offer {
     /// is never valid. Only host tools can bypass manifest lookup.
     pub(super) fn validate(&self, name: &str, raw: &str) -> Option<Effect> {
         if name == skills::NAME {
-            return self.skills.valid(raw).then_some(Effect::Read);
+            return self
+                .skills
+                .valid(raw)
+                .then_some(Effect::BoundedLocal(self.load_limit()));
         }
         if let Some(tool) = self.get(name) {
             let call = tool.accept(raw)?;
@@ -882,7 +885,7 @@ impl Offer {
             });
         }
         if super::memory::valid(name, raw) {
-            return Some(Effect::Read);
+            return Some(Effect::Local);
         }
         if !extra::host_owned(name) || !raw.trim_start().starts_with('{') {
             return None;
@@ -891,6 +894,7 @@ impl Offer {
             Action::Mockup(_) => Effect::Stage,
             Action::Render(_) => Effect::Render,
             action if action.preview() => Effect::Draft,
+            action if action.provider() == "local" => Effect::Local,
             _ => Effect::Read,
         })
     }

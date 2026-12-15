@@ -9,6 +9,7 @@ use tower::ServiceExt;
 
 fn config() -> Config {
     Config {
+        limits: Default::default(),
         team_id: "T1".into(),
         app_id: "A1".into(),
         bot_user_id: "UHOOT".into(),

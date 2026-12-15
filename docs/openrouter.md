@@ -21,7 +21,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
    | Mode | Behavior in Slack |
    | --- | --- |
-   | **Tool calls** | A question like `@Hoot which errors appeared in the last 30 minutes?` can trigger one approved Sentry lookup. Configured [GitHub](github.md), [Linear](linear.md) and [Datadog](datadog.md) tools are also available in this mode. Combine up to six distinct calls per investigation. Try asking Hoot to compare errors, trace metadata and related issues. |
+   | **Tool calls** | A question like `@Hoot which errors appeared in the last 30 minutes?` can trigger one approved Sentry lookup. Configured [GitHub](github.md), [Linear](linear.md) and [Datadog](datadog.md) tools are also available in this mode. The investigation limits below apply across all tools. Try asking Hoot to compare errors, trace metadata and related issues. |
    | **Text only** | Use `@Hoot sentry 30m`, `@Hoot linear ENG-42` or `@Hoot datadog`. Hoot reads the connected source and passes a summary to the model. These shortcuts support text-only models. Use `@Hoot linear projects` or `@Hoot linear teams` for direct directory results. |
    | **No text chat** | Disabled. Hoot requires text input and output through Chat Completions. |
 
@@ -31,7 +31,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 ## Control costs and change settings
 
-**Tests, saves and activation can all incur charges.** Each model check makes one completion for text only or two for a successful tool exchange. After any Smart decision, an investigation can use up to seven completions. Each has a 64 KiB request limit, 1,800 output tokens and a 12-second provider timeout. Hoot limits [provider prices](https://openrouter.ai/docs/guides/routing/provider-selection) to USD 20 per million input tokens and USD 80 per million output tokens, with no fixed request fee. Use the key limit to cap aggregate spend.
+**Tests, saves and activation can all incur charges.** Each model check makes one completion for text only or two for a successful tool exchange. Each completion allows up to 1,800 output tokens with a 12-second provider timeout. Hoot limits [provider prices](https://openrouter.ai/docs/guides/routing/provider-selection) to USD 20 per million input tokens and USD 80 per million output tokens, with no fixed request fee. Use the key limit to cap aggregate spend.
 
 - **Change models.** Open **Apps → OpenRouter → Manage**. Keep **Using saved credential**, select a new ID, test and save. An active channel stays active. New questions use the new model and in-flight questions keep their original selection.
 - **Rotate the key.** Create a replacement with the same limits and restrictions. In **Manage**, select **Replace**, paste the new key, load models, select the ID, test and save. Saving a replacement pauses Hoot. Reactivate, verify an answer, then revoke the old key in OpenRouter. No restart is needed. For a suspected leak, pause Hoot and revoke the exposed key immediately.
@@ -47,12 +47,35 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 ## Investigation limits
 
-Hoot allows six distinct tool calls across at most seven model requests, including retries. A parallel batch consumes one request and one call per tool. If the batch exceeds the remaining calls, Hoot skips the whole batch. A repeated lookup also stops further tool use.
+Hoot chooses an effort level once per worker attempt. A simple question can finish after one request. Asking to investigate, compare two services or explain a root cause selects investigation. Asking for a deep dive or naming at least three services selects deep dive. These ceilings cover the whole attempt, including any Smart decision, retry, correction and final answer.
 
-Hoot sets aside one request and 13 seconds within the worker deadline to answer with tools disabled. It budgets USD 0.72 per attempt, including attempts with missing usage, and reserves space for the answer by removing tool schemas and clipping oversized evidence with a truncation marker. These local estimates do not replace the OpenRouter key limit. Hoot rechecks access before sending the final request. If the model cannot finish, Hoot reports a partial result with available references.
+| Effort | Calls | Seconds | Model requests | Serialized request |
+| --- | ---: | ---: | ---: | ---: |
+| Quick | 10 | 60 | 11 | 64 KiB |
+| Investigation | 25 | 180 | 26 | 256 KiB |
+| Deep dive | 50 | 480 | 51 | 512 KiB |
+
+Set optional decimal integer environment variables before starting Hoot. Each ceiling can reduce the profile limits. Invalid settings prevent startup.
+
+| Variable | Default | Allowed |
+| --- | ---: | --- |
+| `HOOT_MAX_TOOL_CALLS` | 50 | 1–50 |
+| `HOOT_MAX_PROVIDER_READS` | Call ceiling | 1 to call ceiling |
+| `HOOT_MAX_LOCAL_CALLS` | Smaller of 8 and call ceiling | 1 to call ceiling |
+| `HOOT_RUN_DEADLINE_SECS` | 480 | 20–480 |
+| `HOOT_MAX_REQUEST_BYTES` | 524288 | 8192–524288 |
+| `HOOT_CONTEXT_TOKENS` | 1048576 | 4096–1048576 |
+| `HOOT_RUN_TOKENS` | 1000000 | 8192–10000000 |
+| `HOOT_RUN_MICRO_USD` | 5040000 | 1440000–36720000 |
+
+A batch costs one request and one slot per proposed call, including skipped corrections. Reads and local operations such as skill loads, memory lookups, connection inspection and drafts have separate counters. Skill loads also retain their own six-load ceiling. An over-limit batch runs nothing. Repeated reads reuse existing evidence. Provider retries stay within the same logical read. Hoot runs tools serially and reserves one request and 13 seconds for a tools-disabled answer before lease expiry. Shorter queue lifetimes win.
+
+Hoot checks the selected account model's context length when available and caches only the window for five minutes. Set the context override to the smallest supported window if the catalog omits it. Hoot allows one serialized byte per context token after reserving 256 tokens for framing and 1,800 for output. It verifies reported input separately against a 65,536-token ceiling. Small models may only fit synthesis or a local partial answer. Older results and history may be shortened with a truncation marker. The HTTP response cap is 128 KiB. Slack answer text stays within 8,192 bytes before and after reference expansion.
+
+Each dispatch reserves USD 0.72 and up to 67,336 tokens. Configure enough tokens for two reservations, each the smallest of the context ceiling, 67,336 and the byte ceiling plus 2,056. Only validated usage releases unused reservations. Absent costs use the maximum token prices. Missing token counts, timeouts and failed requests retain the full reservation. Provider tokenization and billing can differ from estimates. A provider can report excess usage after dispatch. Hoot rejects that completion and charges the excess locally. Set a dedicated OpenRouter key limit for aggregate spend across workers, reclaimed attempts, probes and replicas. Local counters restart on a new worker attempt.
 
 Check `model.synthesis` for the reason and remaining requests and calls. Compare `model.call` and `agent.run` to distinguish a skipped batch from an upstream failure. Reaching a local limit alone requires no model setup change.
 
 ## Automatic retries
 
-Hoot retries a temporary failure up to twice with increasing, randomized delays. It respects Retry-After and stops if the server requests more than five seconds. A model retry resends only the current step, rechecks authorization and counts against the seven-request limit. The reserved final request runs once. Timed-out requests can still incur charges. Hoot uses the selected route throughout. Invalid credentials, access denials and unsafe tool calls stop immediately. Provider reads can also retry. Hoot never blindly replays mutations, OAuth exchanges or uploads.
+Hoot retries a temporary failure up to twice with increasing, randomized delays. It respects Retry-After and stops if the server requests more than five seconds. A model retry resends only the current step, rechecks authorization and counts against the run allowance. The reserved final request runs once. Timed-out requests can still incur charges. Hoot uses the selected route throughout. Invalid credentials, access denials and unsafe tool calls stop immediately. Provider reads can also retry. Hoot never blindly replays mutations, OAuth exchanges or uploads.

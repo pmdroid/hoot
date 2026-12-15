@@ -24,7 +24,7 @@ impl Gap {
             "deadline" => Self::Deadline,
             "cost_budget" | "cost_limit" => Self::Cost,
             "tool_budget" | "call_limit" | "request_limit" => Self::Calls,
-            "context_limit" | "token_budget" => Self::Size,
+            "context_limit" | "token_budget" | "token_limit" => Self::Size,
             "repeated_call" => Self::Repeated,
             "invalid_arguments" | "repair_limit" | "unknown_tool" | "malformed_call"
             | "tools_not_offered" => Self::Arguments,

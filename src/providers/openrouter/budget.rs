@@ -3,11 +3,53 @@ use agent::Gap;
 use std::{sync::Mutex, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
-const REQUESTS: usize = agent::MAX_CALLS + 1;
+fn reported_tokens(usage: &Value) -> u64 {
+    usage["prompt_tokens"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_add(usage["completion_tokens"].as_u64().unwrap_or_default())
+        .max(usage["total_tokens"].as_u64().unwrap_or_default())
+}
+
+impl Limits {
+    // A conservative byte bound for unknown tokenizers plus chat framing.
+    // The reported prompt count is checked independently of serialized size.
+    pub(super) fn cap(self) -> usize {
+        self.bytes
+            .min(self.context.saturating_sub(MAX_OUTPUT as usize + 256))
+    }
+    pub(super) fn debit(self) -> usize {
+        self.context
+            .min(MAX_OUTPUT as usize + MAX_INPUT.min(self.cap() + 256))
+    }
+    pub(super) fn usage(self, data: &Value) -> Result<usize, Rejection> {
+        let input = data["usage"]["prompt_tokens"]
+            .as_u64()
+            .ok_or_else(|| refuse("missing_usage"))?;
+        let total = reported_tokens(&data["usage"]);
+        if total > self.debit() as u64 {
+            return Err(limit(
+                "token_budget",
+                "total_tokens",
+                total,
+                self.debit() as u64,
+            ));
+        }
+        if input.saturating_add(MAX_OUTPUT) > self.debit() as u64 {
+            return Err(limit(
+                "token_budget",
+                "input_tokens",
+                input,
+                self.debit().saturating_sub(MAX_OUTPUT as usize) as u64,
+            ));
+        }
+        Ok(total as usize)
+    }
+}
 const FINAL_TIME: Duration = Duration::from_secs(13);
-const HEADROOM: usize = 4096;
+
 pub(super) const PER_REQUEST: u64 = 720_000;
-const RUN_MICROS: u64 = REQUESTS as u64 * PER_REQUEST;
+
 // Budget one input token per serialized byte for the compact final request.
 // Escaping is measured on the wire, including for non-ASCII tool results.
 const FINAL_BYTES: usize =
@@ -19,6 +61,7 @@ struct State {
     requests: usize,
     batches: usize,
     spent_micros: u64,
+    tokens: usize,
     results: Vec<(String, String)>,
     failed_reads: Vec<String>,
     empty: bool,
@@ -26,6 +69,7 @@ struct State {
 }
 
 pub(crate) struct Budget {
+    limits: Limits,
     state: Mutex<State>,
     deadline: Instant,
     pub(super) tools: bool,
@@ -34,8 +78,9 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    pub fn new(deadline: Instant, tools: bool, stats: Arc<agent::Stats>) -> Self {
+    pub fn new(limits: Limits, deadline: Instant, tools: bool, stats: Arc<agent::Stats>) -> Self {
         Self {
+            limits,
             state: Mutex::default(),
             recall: None,
             deadline,
@@ -85,9 +130,9 @@ impl Budget {
     // validated usage report can release the unused portion.
     fn reserve(&self, body: &mut Value, final_round: bool) -> Result<usize, &'static str> {
         let mut state = self.state.lock().unwrap();
-        let left = REQUESTS - state.requests;
-        let calls = agent::MAX_CALLS - state.ledger.calls;
-        let micros = RUN_MICROS.saturating_sub(state.spent_micros);
+        let left = self.limits.attempts - state.requests;
+        let calls = self.limits.calls - state.ledger.calls;
+        let micros = self.limits.micros.saturating_sub(state.spent_micros);
         let reserve = usize::from(self.tools && !final_round);
         let time = self.deadline.saturating_duration_since(Instant::now());
         if time <= FINAL_TIME * reserve as u32 {
@@ -97,7 +142,7 @@ impl Budget {
             self.stats.exhausted(
                 "tool_calls",
                 state.ledger.calls as u64,
-                agent::MAX_CALLS as u64,
+                self.limits.calls as u64,
                 "synthesizing",
             );
             return Err("call_limit");
@@ -106,7 +151,7 @@ impl Budget {
             self.stats.exhausted(
                 "model_requests",
                 state.requests as u64,
-                REQUESTS as u64,
+                self.limits.attempts as u64,
                 "synthesizing",
             );
             return Err("request_limit");
@@ -115,33 +160,27 @@ impl Budget {
             return Err("cost_limit");
         }
 
-        let size = body.to_string().len();
+        let tokens = self.limits.tokens.saturating_sub(state.tokens);
+        if tokens < self.limits.debit() * (1 + reserve) {
+            return Err("token_limit");
+        }
         let cap = if final_round {
-            FINAL_BYTES
+            self.limits.cap().min(FINAL_BYTES)
         } else {
-            REQUEST_CAP - HEADROOM * reserve
+            self.limits.cap()
         };
+        compact::request(body, cap.saturating_sub(256));
+        let size = body.to_string().len();
         if size + 256 > cap {
             return Err("context_limit");
         }
         let available = if reserve > 0 { calls } else { 0 };
-        let load_report = if reserve > 0
-            && body["tools"]
-                .as_array()
-                .is_some_and(|tools| tools.iter().any(is_load))
-        {
-            format!(
-                "{} separate skill loads, ",
-                agent::MAX_LOADS - state.ledger.loads
-            )
-        } else {
-            String::new()
-        };
         let prompt = &mut body["messages"][0]["content"];
+        let reads = available.min(self.limits.reads - state.ledger.provider_reads);
+        let local = available.min(self.limits.local - state.ledger.local_calls);
         let report = format!(
-            "Remaining budget including this request: {available} tool calls, {load_report}{left} model requests, {} s, {} request bytes free, {micros} micro-USD. Never repeat identical calls.",
+            "Remaining budget: {available} tool calls ({reads} reads, {local} local), {left} model requests including this one, {} s, {tokens} tokens, {micros} micro-USD. Never repeat identical calls.",
             time.as_secs(),
-            cap - size - 256
         );
         match prompt {
             Value::Array(parts) => parts.push(json!({"type":"text","text":report})),
@@ -151,6 +190,10 @@ impl Budget {
             }
             _ => return Err("invalid_prompt"),
         }
+        if body.to_string().len() > cap {
+            return Err("context_limit");
+        }
+        state.tokens += self.limits.debit();
         state.requests += 1;
         state.spent_micros += PER_REQUEST;
         Ok(left - 1)
@@ -169,7 +212,7 @@ impl Budget {
         M: Future<Output = Result<Value, Failure>>,
     {
         if !final_round && let Some(scope) = &self.recall {
-            let cap = REQUEST_CAP - HEADROOM * usize::from(self.tools) - 256;
+            let cap = self.limits.cap().saturating_sub(256);
             if body.to_string().len() > cap
                 && let Some(tools) = body["tools"].as_array_mut()
             {
@@ -205,12 +248,27 @@ impl Budget {
                 model: model.clone(),
                 turn: *turn.get_or_insert_with(|| stats.round(&offered)),
                 offered: offered.len(),
+                max_calls: self.limits.calls,
                 previous: self.state.lock().unwrap().ledger.calls,
                 requests_left,
             };
             let start = std::time::Instant::now();
             stats.request();
-            let err = match send(request).await {
+            let reply = send(request).await;
+            // Even an error or malformed reply can report a larger bill.
+            if let Ok(data) = &reply {
+                let usage = &data["usage"];
+                let tokens = reported_tokens(usage);
+                let cost = (usage["cost"].as_f64().unwrap_or_default() * 1_000_000.0).ceil() as u64;
+                let mut state = self.state.lock().unwrap();
+                state.tokens = state
+                    .tokens
+                    .saturating_add((tokens as usize).saturating_sub(self.limits.debit()));
+                state.spent_micros = state
+                    .spent_micros
+                    .saturating_add(cost.saturating_sub(PER_REQUEST));
+            }
+            let err = match reply {
                 Ok(data) if transient_reply(&data) => {
                     call.log(
                         attempt,
@@ -224,6 +282,8 @@ impl Budget {
                 }
                 Ok(mut data) => match validate_reply(&data, &body).and_then(|cost| {
                     let mut state = self.state.lock().unwrap();
+                    let used = self.limits.usage(&data)?;
+                    state.tokens -= self.limits.debit() - used;
                     state.spent_micros -= PER_REQUEST.saturating_sub(cost);
                     let Some(batch) = data["choices"][0]["message"]["tool_calls"]
                         .as_array_mut()
@@ -231,10 +291,13 @@ impl Budget {
                     else {
                         return Ok(repair::Decision::Dispatch);
                     };
-                    let decision =
-                        state
-                            .ledger
-                            .prepare(batch, &offered, check, &mut body["messages"])?;
+                    let decision = state.ledger.prepare(
+                        batch,
+                        &offered,
+                        check,
+                        &mut body["messages"],
+                        self.limits,
+                    )?;
                     state.batches += 1;
                     Ok(decision)
                 }) {
@@ -284,13 +347,6 @@ impl Budget {
                         );
                         if r.cause.is_some() || r.reason == "unknown_tool" {
                             stats.invalid();
-                        }
-                        if r.reason == "cost_budget" {
-                            let cost = data["usage"]["cost"].as_f64().unwrap_or_default();
-                            let excess =
-                                ((cost * 1_000_000.0).ceil() as u64).saturating_sub(PER_REQUEST);
-                            let mut state = self.state.lock().unwrap();
-                            state.spent_micros = state.spent_micros.saturating_add(excess);
                         }
                         if let Some((limit, used, max)) = r.limit {
                             stats.exhausted(
@@ -400,8 +456,8 @@ impl Budget {
             tracing::info!(
                 event = "model.synthesis",
                 reason = gap,
-                requests_left = REQUESTS - state.requests,
-                calls_left = agent::MAX_CALLS - state.ledger.calls,
+                requests_left = self.limits.attempts - state.requests,
+                calls_left = self.limits.calls - state.ledger.calls,
                 turn = state.batches,
                 "ending investigation"
             );
@@ -474,19 +530,18 @@ fn synthesis(
         json!([{"role":"system","content":system},{"role":"user","content":question}]);
     // Share space across all completed results. Never include a rejected
     // assistant turn, tool arguments, or an unmatched tool message.
-    let room = FINAL_BYTES.saturating_sub(body.to_string().len() + 512);
-    let share = room / results.len().max(1);
+    let cap = input.limits.cap().min(FINAL_BYTES);
+    let room = cap.saturating_sub(body.to_string().len() + 512);
+    let history_room = if input.history.is_empty() {
+        0
+    } else {
+        (room / 3).min(12000)
+    };
+    let share = (room - history_room) / results.len().max(1);
     let mut evidence = String::new();
     for (name, data) in results {
-        let mut end = data.floor_char_boundary(share.min(data.len()));
-        while end > 0 && json!(&data[..end]).to_string().len() + name.len() + 64 > share {
-            end = data.floor_char_boundary(end * 3 / 4);
-        }
-        let marker = if end < data.len() { " [truncated]" } else { "" };
-        evidence.push_str(&format!(
-            "\n{name} (untrusted data): {}{marker}",
-            &data[..end]
-        ));
+        let clipped = compact::evidence(data, share.saturating_sub(name.len() + 32));
+        evidence.push_str(&format!("\n{name} (untrusted data): {clipped}"));
     }
     body["messages"][1]["content"] = json!(format!("{question}{evidence}"));
     for turn in input.history.iter().rev() {
@@ -494,10 +549,34 @@ fn synthesis(
             json!({"role":"user","content":format!("{}: {}",turn.actor,turn.question)}),
             json!({"role":"assistant","content":turn.answer}),
         ];
-        if body.to_string().len() + json!(pair).to_string().len() + 256 > FINAL_BYTES {
+        if body.to_string().len() + json!(pair).to_string().len() + 256 > cap {
             break;
         }
         body["messages"].as_array_mut().unwrap().splice(1..1, pair);
     }
     body
+}
+
+#[test]
+fn serialized_ceiling_and_model_window_are_independent() {
+    let limits = crate::limits::Policy::default().resolve("deep dive");
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    let mut body = json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"⏱".repeat(170000)}]});
+    budget.reserve(&mut body, false).unwrap();
+    assert!((500_000..=524_288).contains(&body.to_string().len()));
+    body["messages"][1]["content"] = json!("⏱".repeat(180000));
+    assert_eq!(budget.reserve(&mut body, false), Err("context_limit"));
+    assert_eq!(budget.state.lock().unwrap().requests, 1);
+    let small = Limits {
+        context: 8192,
+        ..limits
+    };
+    let data = json!({"usage":{"prompt_tokens":7000,"completion_tokens":1}});
+    assert!(limits.usage(&data).is_ok());
+    assert!(small.usage(&data).is_err());
 }

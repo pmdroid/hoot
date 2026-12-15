@@ -37,7 +37,7 @@ To remove this connection, choose **Manage → Disconnect** and confirm. Hoot de
 
 The Linear tool names, descriptions, argument schemas and model guidance are declared in [plugins/linear/tools.ts](https://github.com/pmdroid/hoot/blob/main/plugins/linear/tools.ts) and built into the binary. Each tool runs an existing operation of the bundled Linear plugin. The Rust host still checks every call's arguments, the channel's current connection and writer access, and turns drafts and follows into proposals that the requester must confirm in the thread. Names and argument formats are unchanged from earlier releases, so stored proposals and approvals keep working.
 
-Choose a model with tool calling in Apps → OpenRouter. Ask `@Hoot which Linear teams and projects can you see?` Hoot can look up each independently. Rig can follow page cursors within its six-call budget. The tools are `linear_list_projects`, `linear_list_teams` and `linear_get_project`.
+Choose a model with tool calling in Apps → OpenRouter. Ask `@Hoot which Linear teams and projects can you see?` Hoot can look up each independently. Rig can follow page cursors within the [run budget](openrouter.md). The tools are `linear_list_projects`, `linear_list_teams` and `linear_get_project`.
 
 Ask `@Hoot what’s still open for PAS?` or use a team name. Hoot can discover the team key and call `linear_list_open_issues` in the same turn. Each page contains up to ten issues in triage, backlog, unstarted or started states. Issues without a project are included. Try following up with `Can you create a test issue for that team?` A description is optional.
 
