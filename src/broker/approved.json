@@ -202,7 +202,8 @@
         }
       },
       "origins": [
-        "https://api.linear.app"
+        "https://api.linear.app",
+        "https://mcp.linear.app"
       ],
       "credential": {
         "kind": "host_authorization",
@@ -222,9 +223,38 @@
         "open_issues": "read",
         "search": "read",
         "target": "read",
+        "project": "read",
+        "project_detail": "read",
         "projects": "read",
-        "teams": "read",
-        "project": "read"
+        "teams": "read"
+      },
+      "routes": {
+        "setup_teams": "POST /graphql",
+        "access": "POST /graphql",
+        "issue": "POST /mcp/readonly",
+        "issueCreate": "POST /graphql",
+        "commentCreate": "POST /graphql",
+        "issueUpdate": "POST /graphql",
+        "team": "POST /graphql",
+        "open_issues": "POST /graphql",
+        "search": "POST /graphql",
+        "target": "POST /graphql",
+        "project": "POST /graphql",
+        "project_detail": "POST /mcp/readonly",
+        "projects": "POST /mcp/readonly",
+        "teams": "POST /mcp/readonly"
+      },
+      "mcp": {
+        "issue": "auto",
+        "project_detail": "auto",
+        "projects": "auto",
+        "teams": "auto"
+      },
+      "mcp_tools": {
+        "issue": "get_issue",
+        "project_detail": "get_project",
+        "projects": "list_projects",
+        "teams": "list_teams"
       }
     },
     "datadog": {

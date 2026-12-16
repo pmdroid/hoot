@@ -21,6 +21,37 @@ const issue = {
 };
 const projects = page([project]);
 
+function envelope(value) {
+  return {
+    jsonrpc: "2.0",
+    id: 1,
+    result: { content: [{ type: "text", text: JSON.stringify(value) }] },
+  };
+}
+
+const mcpProject = {
+  id: "P-PAS-184",
+  uuid: project.id,
+  name: project.name,
+  status: { name: "Started" },
+  teams: [team],
+  startDate: null,
+  targetDate: null,
+};
+const mcpIssue = {
+  id: issue.identifier,
+  uuid: issue.id,
+  title: issue.title,
+  status: issue.state.name,
+  statusType: issue.state.type,
+  team: team.name,
+  teamId: team.id,
+  project: project.name,
+  projectId: project.id,
+  url: issue.url,
+  attachments: [],
+};
+
 function page(nodes, endCursor = null) {
   return { nodes, pageInfo: { hasNextPage: endCursor !== null, endCursor } };
 }
@@ -35,19 +66,28 @@ test("connection probe and paginated directory reads", () => {
   const response = { organization: { id }, teams, projects };
   expect(run("access", {}, [response]).done.data).toBe(id);
   expect(() => run("access", {}, [{ ...response, projects: {} }])).toThrow();
-  expect(run("Projects", { after: "next" }).call.body.after).toBe("next");
-  expect(run("Projects", {}, [response]).done.data.projects[0].teams).toEqual(["ENG"]);
-  expect(run("Teams", {}, [response]).done.data.next_cursor).toBe("more");
-  expect(run("GetProject", { project: project.id }, [response]).done.data.name).toBe("Checkout");
+  expect(run("Projects", { after: "next" }).call.body.params.arguments.cursor).toBe("next");
+  expect(
+    run("Projects", {}, [envelope({ projects: [mcpProject], hasNextPage: false })]).done.data
+      .projects[0].teams,
+  ).toEqual(["ENG"]);
+  expect(
+    run("Teams", {}, [envelope({ teams: [team], hasNextPage: true, cursor: "more" })]).done.data
+      .next_cursor,
+  ).toBe("more");
+  expect(run("GetProject", { project: project.id }, [envelope(mcpProject)]).done.data.name).toBe(
+    "Checkout",
+  );
 });
 
 test("only approved fields and canonical URLs appear in issue summaries", () => {
-  const read = (row) => run("issue", { identifier: issue.identifier }, [{ issue: row }]).done;
-  expect(read(issue).link).toBe("https://linear.app/hoot/issue/ENG-42");
-  expect(read(issue).data.description).toBeUndefined();
-  expect(read({ ...issue, project: null }).data.project).toBe(null);
-  expect(() => read({ ...issue, team: { key: "OPS" } })).toThrow();
-  expect(() => read({ ...issue, url: "https://example.org/hoot/issue/ENG-42" })).toThrow();
+  const read = (row) => run("issue", { identifier: issue.identifier }, [envelope(row)]).done;
+  expect(read(mcpIssue).link).toBe("https://linear.app/hoot/issue/ENG-42");
+  expect(read(mcpIssue).data.description).toBeUndefined();
+  expect(read({ ...mcpIssue, project: null, projectId: null }).data.project).toBe(null);
+  expect(() => read({ ...mcpIssue, id: "OPS-42" })).toThrow();
+  expect(() => read({ ...mcpIssue, url: "https://example.org/hoot/issue/ENG-42" })).toThrow();
+  expect(() => read({ ...mcpIssue, projectId: "not-a-uuid" })).toThrow();
   for (const identifier of ["ENG-0", "ENG-01", "ENG-42 OR true", "ENG-999999999999"]) {
     expect(() => run("issue", { identifier })).toThrow();
   }
@@ -120,7 +160,8 @@ test("write previews resolve server IDs and follow only exposes canonical PR lin
 test("missing projects and moves never become a valid unassigned receipt", () => {
   const { project: omitted, ...missing } = issue;
   const input = { identifier: issue.identifier, body: "Update" };
-  expect(() => run("issue", input, [{ issue: missing }])).toThrow();
+  const { project: _p, projectId: _pid, ...mcpMissing } = mcpIssue;
+  expect(() => run("issue", input, [envelope(mcpMissing)])).toThrow();
   expect(() => run("Comment", input, [{ issue: missing }])).toThrow();
   const target = run("Comment", input, [{ issue }]).done.data;
   const receipt = (row) =>
@@ -148,7 +189,7 @@ test("missing projects and moves never become a valid unassigned receipt", () =>
   ).toThrow();
   expect(() =>
     run("GetProject", { project: omitted.id }, [
-      { projects: page([{ ...omitted, id: team.id, name: omitted.id }]) },
+      envelope({ ...mcpProject, uuid: team.id, name: omitted.id }),
     ]),
   ).toThrow();
 });

@@ -7,3 +7,5 @@ Start with the question's scope. Teams own issues. Projects can span teams and a
 * For ENG-42 use `linear_get_issue` directly. For possible duplicates use `linear_search_issue_titles` with a distinctive substring such as `checkout timeout` (up to 100 UTF-8 bytes). It matches titles across states, with an optional project. Descriptions, assignees and team filters are unsupported. Try a shorter variant and inspect the closest keys and statuses before recommending new work.
 
 Report existing matches and limits. Ten title results can miss a duplicate. An empty result alone gives no authority to create anything. Only the requester can confirm a proposed change in this thread.
+
+* Linear App connections use the read-only hosted MCP endpoint for issue lookup, project and team listing, and project detail; open-issue listing, title search, target resolution and confirmed writes remain on GraphQL. Report partial pages from `next_cursor` and never infer open work from an empty project list.

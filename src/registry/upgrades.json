@@ -28,9 +28,10 @@
     ]
   },
   "linear": {
-    "current": "6ffd6c26fe5926a7449b59867de1190353aabd77acf9725a3e22bcb112f7be14",
+    "current": "d6ff32d428bb6d22b49069223b3458a63a84f79522ab77a7519b059b950ef701",
     "from": [
-      "42add135222b2e1504ed5154091f18f6f54b7b084d08b216e9672ffa1f8edbca"
+      "42add135222b2e1504ed5154091f18f6f54b7b084d08b216e9672ffa1f8edbca",
+      "6ffd6c26fe5926a7449b59867de1190353aabd77acf9725a3e22bcb112f7be14"
     ]
   },
   "sentry": {

@@ -61,6 +61,10 @@ test("every bundled provider declares its Apps entry from the SDK", () => {
 });
 
 test("Linear keeps OAuth, the API key path and write consent", () => {
+  expect(entry(linear).icon).toEqual({
+    path: expect.stringContaining("M2.886 4.18"),
+    color: "#5E6AD2",
+  });
   expect(auth(linear)).toEqual([
     ["linear", "oauth2"],
     ["linear_api_key", "apiKey"],
