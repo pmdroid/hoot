@@ -6,6 +6,7 @@ export type Page =
   | "memory"
   | "home"
   | "apps"
+  | "plugins"
   | "admins"
   | "activation"
   | Provider

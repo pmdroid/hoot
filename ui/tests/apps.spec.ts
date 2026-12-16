@@ -819,6 +819,7 @@ for (const kind of ["npm", "local"]) {
       };
       await page.goto("/");
       await button(page, "Apps").click();
+      await button(page, "Manage plugins").click();
       await button(page, "Install or update").click();
       if (kind === "npm") {
         await page.getByLabel("Scoped npm package").fill("@fixture/queue");
@@ -857,6 +858,7 @@ for (const kind of ["npm", "local"]) {
 test("a rejected package and stale review leave Apps intact", async ({ page, api }) => {
   await page.goto("/");
   await button(page, "Apps").click();
+  await button(page, "Manage plugins").click();
   await button(page, "Install or update").click();
   await page.getByLabel("Scoped npm package").fill("@fixture/queue");
   const body = { kind: "npm", name: "@fixture/queue", version: "" };
@@ -868,8 +870,9 @@ test("a rejected package and stale review leave Apps intact", async ({ page, api
     api.expect({ path: "apps/stage", body, status, response: { error } });
     await button(page, "Review package").click();
     await expect(page.getByText(error)).toBeVisible();
-    await expect(card(page, "Beacon Ops")).toBeVisible();
   }
+  await button(page, "← Back to apps").click();
+  await expect(card(page, "Beacon Ops")).toBeVisible();
 });
 
 test("installed app shows worker lag, refused channel access and rollback changes", async ({
@@ -909,7 +912,12 @@ test("installed app shows worker lag, refused channel access and rollback change
   );
   await page.goto("/");
   await button(page, "Apps").click();
+  await expect(page.getByText("Installed plugins")).toHaveCount(0);
+  await button(page, "Manage plugins").click();
+  await expect(page.getByRole("heading", { name: "Installed plugins" })).toBeVisible();
+  await page.setViewportSize({ width: 375, height: 800 });
   await expect(page.getByText(/1 pending activation/)).toContainText("1 incompatible");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.getByLabel("Slack channel ID").fill("C2");
   api.expect({
     path: "settings/activate",
@@ -1021,6 +1029,7 @@ test("discover a release source and review cached changes without activating the
   );
   await page.goto("/");
   await button(page, "Apps").click();
+  await button(page, "Manage plugins").click();
   await page.getByText("Discover plugins").click();
   const search = page.getByLabel("Search plugins");
   await search.fill("unknown");
