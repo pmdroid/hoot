@@ -344,6 +344,10 @@ pub(crate) fn proposal_update(
         Some(Changed) => "Access or the proposal changed. Request a fresh proposal.".into(),
         Some(Failed) => "Could not apply this change.".into(),
         Some(Unknown) => "The outcome could not be verified. I won’t retry this change.".into(),
+        Some(Scheduled { at }) => format!(
+            "✅ Scheduled in this thread for {}",
+            at.format("%Y-%m-%d %H:%M:%S UTC")
+        ),
         Some(Configured) => "✅ Settings updated".into(),
         Some(Started) => "✅ Started".into(),
         Some(Succeeded { .. }) if !authorized => "✅ Change applied".into(),

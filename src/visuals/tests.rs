@@ -28,6 +28,7 @@ pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
         edit_of: None,
         part_id: None,
         slack_parts: None,
+        scheduled: false,
         mcp_ticket: None,
         paused: Default::default(),
         recalled: Default::default(),

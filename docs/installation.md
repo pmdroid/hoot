@@ -37,7 +37,7 @@ GRANT USAGE ON SCHEMA public TO hoot_app;
 GRANT SELECT ON _sqlx_migrations TO hoot_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
-    queue_threads, queue_inbox, queue_runs, thread_turns, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
+    queue_threads, queue_inbox, queue_runs, thread_wakes, thread_turns, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, plugin_oauth_state, plugin_oauth_clients, plugin_grants, plugin_write_receipts,
     note_scopes, note_files, note_operations, channel_action_policy, channel_action_runs, mcp_context TO hoot_app;
@@ -666,3 +666,15 @@ The separate encrypted route for a completed call contains only the dispatcher a
 Drain updated workers before applying `migrations/rollback/0040_mcp_discovery.sql`. Rolling back removes cached metadata and route history.
 
 For diagnostics, `plugin.discovery` reports failures to read or save metadata. `plugin.output` with `reason="max_length_reached"` indicates a possible clipped projection. `notes.save` reports a saved note or a fixed rejection reason without note content.
+
+### Scheduled thread replies (0041)
+
+Apply migration 0041 and run the following grant as the schema owner. Upgrade all workers together before creating schedules so every worker enforces read-only turns.
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON thread_wakes TO hoot_app;
+```
+
+Workers poll PostgreSQL alongside the normal queue. No cron process or new Slack scope is required. The pending prompt is encrypted with the workspace key. Proposals and active runs follow the regular queue retention rules. A due prompt becomes a normal queued turn in the same transaction that consumes the schedule. If Hoot is offline, a wake can catch up for up to 24 hours. Check `schedule.wake` for the queued count. Zero means the scheduled turn was no longer eligible.
+
+Drain pending schedules and scheduled deliveries before running `migrations/rollback/0041_thread_wakes.sql` in a transaction.

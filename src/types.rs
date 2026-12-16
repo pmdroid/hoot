@@ -207,6 +207,8 @@ impl Stage {
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
     #[sqlx(default)]
+    pub scheduled: bool,
+    #[sqlx(default)]
     pub mcp_ticket: Option<uuid::Uuid>,
     #[sqlx(skip)]
     pub paused: std::sync::Arc<std::sync::atomic::AtomicBool>,

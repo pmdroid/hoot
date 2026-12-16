@@ -22,6 +22,14 @@ pub(crate) async fn local(
     notes: &Mutex<Notes>,
 ) -> Result<Summary, Failure> {
     use Action::*;
+    if j.scheduled
+        && !matches!(
+            a,
+            SlackThread(_) | SlackSearch(_) | SlackHistory(_) | Connections(_)
+        )
+    {
+        return Err(Failure::Revoked);
+    }
     let op = match a {
         SlackThread(_) => {
             return current_thread(app, j, notes)
@@ -55,6 +63,7 @@ pub(crate) async fn local(
                 .await
                 .map_err(|_| Failure::App("Slack"))?
         }
+        Schedule(s) => queue::wakes::preview(s),
         SaveNote(_) => {
             let prior = notes.lock().unwrap().note_saved;
             let saved = match prior {
@@ -234,7 +243,7 @@ pub(crate) async fn stage_run(
         Action::Plugin(call) if app.tools.workflow(call).is_some() => {
             presentation(call, &target, None).await?.text
         }
-        Action::Plugin(_) | Action::Project(_) => target["summary"]
+        Action::Plugin(_) | Action::Schedule(_) | Action::Project(_) => target["summary"]
             .as_str()
             .context("plugin proposal summary")?
             .to_owned(),
@@ -300,6 +309,13 @@ fn channel_request(text: &str) -> String {
         .trim_end_matches(" please")
         .trim_end_matches(',')
         .to_owned()
+}
+
+pub(crate) fn stop_run(text: &str) -> bool {
+    matches!(
+        channel_request(text).as_str(),
+        "stop" | "stop working" | "stop this run" | "cancel this run" | "cancel this request"
+    )
 }
 
 pub(crate) fn stop_reading(text: &str) -> bool {
@@ -418,6 +434,9 @@ pub(crate) enum Outcome {
     Changed,
     Failed,
     Unknown,
+    Scheduled {
+        at: chrono::DateTime<chrono::Utc>,
+    },
     Configured,
     Started,
     Succeeded {
@@ -557,6 +576,11 @@ async fn apply_inner(
     let a = replay(app, &p["action"]).await?;
     ensure!(a.valid() && a.preview(), "invalid proposal");
     let target = &p["target"];
+    if let Action::Schedule(s) = &a {
+        return Ok(Outcome::Scheduled {
+            at: queue::wakes::save(app, j, id, s).await?,
+        });
+    }
     if let Action::Project(p) = &a {
         return Ok(
             if queue::history::project::confirm(app, j, p, target).await? {
@@ -744,6 +768,26 @@ async fn poll(app: &App, j: &Job, parent: Uuid) -> Result<String> {
  .bind(parent).bind(watch).bind(&row.data).bind(done).execute(&app.db).await?;
     ensure!(changed.rows_affected() == 1, "stale watch");
     Ok(format!("{}{}", update.text, action_link(&row.link)))
+}
+
+#[test]
+fn stop_run_is_a_standalone_request() {
+    for text in [
+        "Stop!",
+        "Hoot, please stop working.",
+        "Can you cancel this request?",
+    ] {
+        assert!(stop_run(text));
+    }
+    for text in [
+        "stop reading this channel",
+        "stop the deploy",
+        "cancel 123",
+        "> stop",
+        "don't stop",
+    ] {
+        assert!(!stop_run(text));
+    }
 }
 
 #[test]

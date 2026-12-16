@@ -6,6 +6,7 @@
     "slack_set_response_mode",
     "memory_save",
     "thread_project",
+    "schedule_thread",
     "hoot_list_connections",
     "hoot_manage_connection",
     "memory_search",

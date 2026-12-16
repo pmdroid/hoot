@@ -60,7 +60,7 @@ impl Scope {
     }
 }
 
-fn seal(app: &App, aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn seal(app: &App, aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
     let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
     let mut sealed = nonce.to_vec();
     sealed.extend(
@@ -71,7 +71,7 @@ fn seal(app: &App, aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
     Ok(sealed)
 }
 
-fn open(app: &App, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn open(app: &App, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let (nonce, msg) = sealed
         .split_at_checked(24)
         .ok_or_else(|| anyhow!("invalid history"))?;
