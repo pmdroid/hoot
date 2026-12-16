@@ -140,7 +140,20 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
             .filter(|n| n.starts_with("memory_"))
             .collect();
         names.sort();
-        assert_eq!(names, ["memory_read", "memory_save", "memory_search"]);
+        assert_eq!(
+            names,
+            [
+                "memory_delete",
+                "memory_edit",
+                "memory_history",
+                "memory_list",
+                "memory_move",
+                "memory_read",
+                "memory_save",
+                "memory_search",
+                "memory_write"
+            ]
+        );
         assert_eq!(
             prompts[1]["messages"]
                 .as_array()
@@ -197,10 +210,312 @@ fn memory_tools_reject_scope_and_mutation() {
         ("memory_read", json!({"path":PATH,"channel":"C3"})),
         ("memory_read", json!({"path":"../private.md"})),
         ("memory_search", json!({"query":"Goembed","actor":"U1"})),
+        ("memory_list", json!({"scope":"workspace"})),
+        ("memory_history", json!({"path":PATH,"actor":"U1"})),
         ("memory_write", json!({"path":PATH})),
+        (
+            "memory_write",
+            json!({"path":PATH,"markdown":"Valid note.","actor":"U1"}),
+        ),
+        (
+            "memory_edit",
+            json!({"path":PATH,"old":"a","new":"b","scope":"C3"}),
+        ),
+        (
+            "memory_move",
+            json!({"from":PATH,"to":"services/other.md","channel":"C3"}),
+        ),
+        (
+            "memory_delete",
+            json!({"path":PATH,"purge":true,"audience":"workspace"}),
+        ),
+        ("memory_save", json!({"path":PATH})),
     ] {
-        assert!(!agent::valid_arguments(name, &args.to_string()));
+        assert!(
+            !agent::valid_arguments(name, &args.to_string()),
+            "{name} {args}"
+        );
     }
+    for (name, args) in [
+        ("memory_list", json!({"limit":20})),
+        ("memory_read", json!({"path":PATH})),
+        ("memory_search", json!({"query":"Goembed"})),
+        ("memory_history", json!({"path":PATH})),
+        (
+            "memory_write",
+            json!({"path":PATH,"markdown":"Model-authored **Markdown**."}),
+        ),
+        (
+            "memory_edit",
+            json!({"path":PATH,"old":"old","new":"new","revision":1}),
+        ),
+        (
+            "memory_move",
+            json!({"from":PATH,"to":"services/other.md","revision":1}),
+        ),
+        ("memory_delete", json!({"path":PATH,"revision":1})),
+        ("memory_save", json!({})),
+    ] {
+        assert!(
+            agent::valid_arguments(name, &args.to_string()),
+            "{name} {args}"
+        );
+    }
+}
+
+fn tool_results(p: &Pilot) -> Vec<Value> {
+    let prompts = p.providers.prompts.lock().unwrap();
+    prompts.last().unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| serde_json::from_str::<Value>(m["content"].as_str().unwrap()).ok())
+        .collect()
+}
+
+fn scripted(calls: &[(&str, Value)]) -> Value {
+    let calls: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, args))| {
+            json!({"id":format!("call-{i}-{name}"),"type":"function","function":{"name":name,"arguments":args.to_string()}})
+        })
+        .collect();
+    json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":calls}})
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().extend([
+        scripted(&[
+            ("memory_write", json!({"path":"services/alpha.md","title":"Alpha","markdown":"Alpha uses Redis. Duplicate foo foo."})),
+            ("memory_write", json!({"path":"services/beta.md","title":"Beta","markdown":"Beta lives in sample-api."})),
+        ]),
+        smart_reply("Saved."),
+    ]);
+    p.ask(1, "U2", "Save two notes").await?;
+    let results = tool_results(&p);
+    let receipts: std::collections::HashSet<_> = results
+        .iter()
+        .filter_map(|r| r["receipt"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    for r in &results {
+        assert_eq!(
+            (
+                r["status"].as_str(),
+                r["saved"].as_bool(),
+                r["revision"].as_i64()
+            ),
+            (Some("committed"), Some(true), Some(1))
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue_runs WHERE proposal IS NOT NULL")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+
+    p.providers.choices.lock().unwrap().extend([
+        scripted(&[
+            ("memory_write", json!({"path":"services/alpha.md","title":"Alpha","markdown":"Conflicting content."})),
+            ("memory_write", json!({"path":"services/gamma.md","title":"Gamma","markdown":"Gamma lives in sample-api too."})),
+        ]),
+        smart_reply("Done."),
+    ]);
+    p.ask(2, "U2", "Write another").await?;
+    let results = tool_results(&p);
+    assert!(
+        results
+            .iter()
+            .any(|r| r["path"] == "services/alpha.md" && r["status"] == "conflict")
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| r["path"] == "services/gamma.md" && r["status"] == "committed")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_operations WHERE NOT consumed")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_operations WHERE consumed")
+            .fetch_one(&p.app.db)
+            .await?,
+        3
+    );
+
+    p.providers.choices.lock().unwrap().extend([
+        scripted(&[(
+            "memory_write",
+            json!({"path":"services/alpha.md","markdown":"Alpha uses Postgres.","actor":"U1"}),
+        )]),
+        smart_reply("No mutation."),
+    ]);
+    let before = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files")
+        .fetch_one(&p.app.db)
+        .await?;
+    p.ask(3, "U2", "Try a spoofed write").await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files")
+            .fetch_one(&p.app.db)
+            .await?,
+        before
+    );
+
+    p.providers.choices.lock().unwrap().extend([
+        scripted(&[(
+            "memory_edit",
+            json!({"path":"services/alpha.md","old":"foo","new":"bar","revision":1}),
+        )]),
+        smart_reply("Not edited."),
+    ]);
+    p.ask(4, "U2", "Replace foo").await?;
+    let results = tool_results(&p);
+    assert!(
+        results
+            .iter()
+            .any(|r| r["reason"] == "ambiguous_match" && r["status"] == "rejected")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files WHERE revision<>1")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+
+    p.providers.choices.lock().unwrap().extend([
+        scripted(&[(
+            "memory_edit",
+            json!({"path":"services/alpha.md","old":"Redis","new":"Postgres","revision":1}),
+        )]),
+        smart_reply("Edited."),
+    ]);
+    p.ask(5, "U2", "Replace Redis").await?;
+    let results = tool_results(&p);
+    assert!(results.iter().any(|r| r["path"] == "services/alpha.md"
+        && r["revision"] == 2
+        && r["status"] == "committed"));
+
+    p.providers.choices.lock().unwrap().extend([
+        scripted(&[
+            ("memory_read", json!({"path":"services/alpha.md"})),
+            ("memory_history", json!({"path":"services/alpha.md"})),
+            ("memory_list", json!({"limit":1})),
+            ("memory_search", json!({"query":"sample-api"})),
+            (
+                "memory_delete",
+                json!({"path":"services/beta.md","purge":true}),
+            ),
+        ]),
+        smart_reply("Read."),
+    ]);
+    p.ask(6, "U2", "Read and search").await?;
+    let results = tool_results(&p);
+    let read = results
+        .iter()
+        .find(|r| r["path"] == "services/alpha.md" && r.get("markdown").is_some())
+        .unwrap();
+    assert_eq!(read["revision"], 2);
+    assert!(read["markdown"].as_str().unwrap().contains("Postgres"));
+    let history = results
+        .iter()
+        .find(|r| r["items"].is_array() && r["items"][0].get("revision").is_some())
+        .unwrap();
+    let revisions: Vec<_> = history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["revision"].as_i64())
+        .collect();
+    assert_eq!(revisions, [2, 1]);
+    let list = results
+        .iter()
+        .find(|r| r["next"] == "services/alpha.md")
+        .unwrap();
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    let search = results
+        .iter()
+        .find(|r| {
+            r["items"]
+                .as_array()
+                .is_some_and(|i| i.iter().any(|v| v["path"] == "services/beta.md"))
+        })
+        .unwrap();
+    assert!(
+        search["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["path"] == "services/beta.md" || v["path"] == "services/gamma.md")
+    );
+    let purge = results
+        .iter()
+        .find(|r| r["reason"] == "purge_unavailable")
+        .unwrap();
+    assert_eq!(
+        (
+            purge["status"].as_str(),
+            purge["deleted"].as_bool(),
+            purge["purged"].as_bool()
+        ),
+        (Some("unavailable"), Some(false), Some(false))
+    );
+    let id = read["id"].as_str().unwrap().to_owned();
+    p.providers.choices.lock().unwrap().extend([
+        scripted(&[(
+            "memory_move",
+            json!({"from":"services/alpha.md","to":"services/payments.md","revision":2}),
+        )]),
+        smart_reply("Moved."),
+    ]);
+    p.ask(7, "U2", "Move alpha").await?;
+    let results = tool_results(&p);
+    let moved = results
+        .iter()
+        .find(|r| r["path"] == "services/payments.md")
+        .unwrap();
+    assert_eq!(
+        (moved["status"].as_str(), moved["revision"].as_i64()),
+        (Some("committed"), Some(3))
+    );
+    assert_eq!(moved["id"].as_str().unwrap(), id);
+
+    p.providers.choices.lock().unwrap().extend([
+        scripted(&[(
+            "memory_delete",
+            json!({"path":"services/payments.md","revision":3}),
+        )]),
+        smart_reply("Deleted."),
+    ]);
+    p.ask(8, "U2", "Delete alpha").await?;
+    let results = tool_results(&p);
+    let deleted = results.iter().find(|r| r["deleted"] == true).unwrap();
+    assert_eq!(
+        (deleted["status"].as_str(), deleted["purged"].as_bool()),
+        (Some("committed"), Some(false))
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_deletions")
+            .fetch_one(&p.app.db)
+            .await?,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files")
+            .fetch_one(&p.app.db)
+            .await?,
+        3
+    );
+    Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]
