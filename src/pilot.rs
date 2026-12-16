@@ -14,6 +14,7 @@ use tower::ServiceExt;
 mod approvals;
 mod checkpoints;
 mod projects;
+mod scenario;
 mod signals;
 pub(crate) async fn channel_fixture(db: PgPool) -> (App, Arc<FakeSlack>) {
     let pilot = Pilot::new(db).await.unwrap();

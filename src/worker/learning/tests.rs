@@ -6,7 +6,7 @@ use sqlx::PgPool;
 const MOVED: &str = "Actually, the checkout repo moved from example/old to example/payments.";
 const PATH: &str = "services/checkout.md";
 
-fn reply(batch: Value) -> Value {
+pub(crate) fn reply(batch: Value) -> Value {
     json!({"model":"google/gemini-2.5-flash-lite","id":"fake","choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
         "id":"result","type":"function","function":{"name":"submit","arguments":batch.to_string()}}]}}],
         "usage":{"prompt_tokens":550,"completion_tokens":54,"total_tokens":604,"cost":0.00008}})
