@@ -176,7 +176,14 @@ pub(super) async fn publish(app: &App, key: &[u8], generation: i64, entries: &[E
     let updated = sqlx::query("UPDATE note_scopes SET index_sealed=$3 WHERE scope=$1 AND index_generation=$2")
         .bind(key).bind(generation).bind(&sealed).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok(updated.rows_affected() == 1)
+    let published = updated.rows_affected() == 1;
+    tracing::info!(
+        event = "notes.index",
+        outcome = if published { "published" } else { "stale" },
+        count = entries.len(),
+        "memory index cache updated"
+    );
+    Ok(published)
 }
 #[rustfmt::skip]
 impl Audience<'_> {

@@ -131,6 +131,18 @@ async fn member_reads(db: PgPool) {
         5,
     )
     .await;
+    // Rolling upgrade: rebuild the seeded legacy envelopes into keyed path
+    // lookups and revision rows before the dashboard opens the current file.
+    for upgraded in [
+        scope("C1", 1),
+        scope("C3", 2),
+        Scope::Personal {
+            sender: "U2".into(),
+            account: "private".into(),
+        },
+    ] {
+        rebuild(&app, &upgraded).await.unwrap();
+    }
     sqlx::query("INSERT INTO queue_threads(team_id,generation,channel,root,scope_revision) VALUES ('T1',1,'C1','100.000001',1)").execute(&app.db).await.unwrap();
     sqlx::query("INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,actor,ts,text,cutoff,model_revision,model,tools,org,project,project_id,environment,admitted)
         VALUES ($1,'T1',1,'C1','100.000001',1,'U2','100.000001','',1,1,'',true,'','','','',true)")

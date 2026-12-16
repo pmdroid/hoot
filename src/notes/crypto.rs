@@ -66,7 +66,7 @@ pub(crate) fn open_contributors(config: &Config, scope: &[u8], file_id: Uuid, re
     serde_json::from_slice(&bytes).map_err(|_| Error::Storage)
 }
 #[derive(sqlx::FromRow)]
-pub(super) struct Row {
+pub(crate) struct Row {
     pub id: Uuid,
     pub revision: i64,
     pub expires_at: DateTime<Utc>,
