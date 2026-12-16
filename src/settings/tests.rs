@@ -12,6 +12,7 @@ fn config() -> Config {
         threads: Default::default(),
         notes: Default::default(),
         consolidation: Default::default(),
+        semantic: Default::default(),
         limits: Default::default(),
         team_id: "T1".into(),
         app_id: "A1".into(),

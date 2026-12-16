@@ -475,6 +475,16 @@ pub(crate) async fn maintain(app: &App) -> anyhow::Result<()> {
         return Ok(());
     }
     let result = cleanup(&app.db).await;
+    if result.is_ok()
+        && let Err(error) = crate::recall::semantic::maintain(app).await
+    {
+        tracing::warn!(
+            event = "memory.semantic",
+            outcome = "failed",
+            reason = "cleanup",
+            ?error
+        );
+    }
     let released = sqlx::query(
         "UPDATE note_maintenance SET lease_until='-infinity'
          WHERE team_id=$1 AND lease_owner=$2",
