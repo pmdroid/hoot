@@ -1135,7 +1135,15 @@ pub(crate) async fn poll(app: &App) -> Result<Option<Job>> {
     queue::claim(app).await
 }
 
-pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
+pub async fn run(app: App, drain: tokio::sync::watch::Receiver<()>) {
+    run_with(app, drain, || sleep(Duration::from_millis(400))).await
+}
+
+pub(crate) async fn run_with<F: Future<Output = ()>>(
+    app: App,
+    mut drain: tokio::sync::watch::Receiver<()>,
+    fallback: impl Fn() -> F,
+) {
     let mut claim_source = "startup";
     loop {
         let claim = tokio::select! {
@@ -1174,8 +1182,7 @@ pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
                 telemetry::NOISE.reset("queue.claim");
             }
             Ok(None) => {
-                let Some(source) = idle(&app, &mut drain, sleep(Duration::from_millis(400))).await
-                else {
+                let Some(source) = idle(&app, &mut drain, fallback()).await else {
                     return;
                 };
                 claim_source = source;
