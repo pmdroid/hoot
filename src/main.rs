@@ -21,7 +21,7 @@ Usage: hoot [COMMAND]
   plugins          Apply a reviewed registry change from stdin
   migrate          Apply embedded PostgreSQL migrations with MIGRATION_DATABASE_URL
   check            Validate configuration, database, Slack bot and saved credentials
-  serve            Start the dashboard, Slack Socket Mode and background workers
+  serve            Start the dashboard, Slack listener and background workers
   -h, --help       Show this help
   -V, --version    Show the version"
 );
@@ -100,7 +100,9 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
         tasks.spawn(hoot::registry::scheduler(app.clone()).in_current_span());
     }
     tasks.spawn(hoot::registry::listen(app.clone()).in_current_span());
-    tasks.spawn(socket(app.clone()).in_current_span());
+    if matches!(app.config.transport, config::SlackTransport::Socket(_)) {
+        tasks.spawn(socket(app.clone()).in_current_span());
+    }
     tasks.spawn(slack::invitations(app.clone()).in_current_span());
     let cleanup = app.clone();
     tasks.spawn(
@@ -261,7 +263,8 @@ async fn run(command: &str) -> Result<()> {
             }
         }
         // A second socket on a live installation would compete for events.
-        if installed.is_none() {
+        if installed.is_none() && matches!(app.config.transport, config::SlackTransport::Socket(_))
+        {
             app.slack
                 .verify_socket()
                 .await

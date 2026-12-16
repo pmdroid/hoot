@@ -430,7 +430,10 @@ async fn connect(app: &App) -> Result<()> {
         .verify()
         .await
         .context("Slack bot verification failed. Check SLACK_BOT_TOKEN and the app installation")?;
-    let stream = open(&app.http, &app.config.app_token)
+    let crate::config::SlackTransport::Socket(token) = &app.config.transport else {
+        bail!("Socket Mode disabled");
+    };
+    let stream = open(&app.http, token)
         .await
         .context("Socket Mode connection failed. Check SLACK_APP_TOKEN and connections:write")?;
     session(app, stream).await

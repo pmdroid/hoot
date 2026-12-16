@@ -892,7 +892,10 @@ impl Slack for Client {
     }
 
     async fn verify_socket(&self) -> Result<()> {
-        let stream = socket::open(&self.http, &self.config.app_token).await?;
+        let crate::config::SlackTransport::Socket(token) = &self.config.transport else {
+            return Ok(());
+        };
+        let stream = socket::open(&self.http, token).await?;
         socket::probe(stream, &self.config.app_id).await
     }
 

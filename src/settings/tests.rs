@@ -18,7 +18,7 @@ fn config() -> Config {
         app_id: "A1".into(),
         bot_user_id: "UHOOT".into(),
         generation: 1,
-        app_token: String::new(),
+        transport: crate::config::SlackTransport::Socket(String::new()),
         bot_token: String::new(),
         client_id: String::new(),
         linear_client: None,

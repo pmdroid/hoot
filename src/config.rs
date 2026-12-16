@@ -174,6 +174,47 @@ impl Semantic {
         })
     }
 }
+pub enum SlackTransport {
+    Socket(String),
+    Http(String),
+}
+
+impl SlackTransport {
+    fn parse(
+        mode: Option<std::ffi::OsString>,
+        secret: impl Fn(&str) -> Result<String>,
+    ) -> Result<Self> {
+        match mode.as_deref().map(std::ffi::OsStr::to_str) {
+            None | Some(Some("socket")) => Ok(Self::Socket(secret("SLACK_APP_TOKEN")?)),
+            Some(Some("http")) => Ok(Self::Http(secret("SLACK_SIGNING_SECRET")?)),
+            _ => Err(anyhow!("SLACK_TRANSPORT must be socket or http")),
+        }
+    }
+}
+
+#[test]
+fn slack_transport_requires_only_its_own_secret() {
+    for mode in [None, Some("socket"), Some("http")] {
+        let http = mode == Some("http");
+        let value = mode.map(std::ffi::OsString::from);
+        let transport = SlackTransport::parse(value.clone(), |name| {
+            assert_eq!(
+                name,
+                if http {
+                    "SLACK_SIGNING_SECRET"
+                } else {
+                    "SLACK_APP_TOKEN"
+                }
+            );
+            Ok("test".into())
+        })
+        .unwrap();
+        assert_eq!(matches!(transport, SlackTransport::Http(_)), http);
+        assert!(SlackTransport::parse(value, |_| Err(anyhow!("missing"))).is_err());
+    }
+    assert!(SlackTransport::parse(Some("both".into()), |_| unreachable!()).is_err());
+}
+
 pub struct Config {
     pub(crate) mcp_reads: crate::broker::mcp::reads::Policy,
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
@@ -186,7 +227,7 @@ pub struct Config {
     pub app_id: String,
     pub bot_user_id: String,
     pub generation: i64,
-    pub app_token: String,
+    pub transport: SlackTransport,
     pub bot_token: String,
     pub client_id: String,
     pub linear_client: Option<(String, String)>,
@@ -254,7 +295,7 @@ impl Config {
             team_id: required("SLACK_TEAM_ID")?,
             app_id: required("SLACK_APP_ID")?,
             bot_user_id: required("SLACK_BOT_USER_ID")?,
-            app_token: required("SLACK_APP_TOKEN")?,
+            transport: SlackTransport::parse(env::var_os("SLACK_TRANSPORT"), required)?,
             bot_token: required("SLACK_BOT_TOKEN")?,
             client_id: required("SLACK_OIDC_CLIENT_ID")?,
             linear_client: match (
