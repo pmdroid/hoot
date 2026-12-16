@@ -313,3 +313,104 @@ async fn learning_owner_reaches_teammate_once(db: PgPool) -> Result<()> {
     assert_eq!(doc["revisions"], json!([]));
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    p.connected().await?;
+    sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
+        .execute(&p.app.db)
+        .await?;
+    for (n, simulate_old_worker) in [(1, false), (3, true), (5, false), (7, true)] {
+        if n == 5 {
+            seed(&p, uuid::Uuid::new_v4()).await?;
+        }
+        // Ambiguous wording exercises CLARIFY rather than the direct send shortcut.
+        let mut event = question(
+            n,
+            "U2",
+            "Maybe an email with my best Christmas wishes for Goembed?",
+        );
+        event.root = event.ts.clone();
+        event.mention = false;
+        p.providers.choices.lock().unwrap().extend([
+            smart_reply("CLARIFY"),
+            smart_reply("I can draft the Christmas greeting."),
+        ]);
+        assert!(queue::admit(&p.app, &event).await?);
+        p.step(Stage::Read).await?;
+        p.step(Stage::Send).await?;
+        let row:(bool,bool,i64,bool)=sqlx::query_as(
+            "SELECT learn_pending,handoff_evidence,(SELECT count(*) FROM thread_turns WHERE run_id=r.id),
+            recalled<>'[]' FROM queue_runs r WHERE ts=$1")
+            .bind(&event.ts).fetch_one(&p.app.db).await?;
+        assert_eq!(row, (false, false, 1, n >= 5));
+        if simulate_old_worker {
+            sqlx::query("DELETE FROM thread_turns WHERE root=$1")
+                .bind(&event.root)
+                .execute(&p.app.db)
+                .await?;
+        }
+        let mut follow = question(n + 1, "U2", "you do it");
+        follow.root = event.root;
+        follow.ts = format!("300.{n:06}");
+        assert!(queue::admit(&p.app, &follow).await?);
+        p.step(Stage::Read).await?;
+        p.step(Stage::Send).await?;
+        let mut prompts = p.providers.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0]["tools"].is_null());
+        assert!(prompts[1]["tools"].is_array());
+        let messages = prompts[1]["messages"].to_string();
+        assert!(
+            messages.contains("you do it")
+                && messages.contains("Christmas wishes")
+                && messages.contains("Would you like me to take action")
+                && messages.contains("Hoot")
+        );
+        prompts.clear();
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn recalled_turn_requires_same_actor_and_live_note(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    seed(&p, uuid::Uuid::new_v4()).await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("A restricted lead."));
+    let run = p.ask(1, "U2", "Where does Goembed live?").await?;
+    queue::history::purge(&p.app).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM thread_turns WHERE run_id=$1)")
+            .bind(run)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    for (n, actor, visible) in [(2, "U1", false), (3, "U2", true), (4, "U2", false)] {
+        if n == 4 {
+            sqlx::query("DELETE FROM note_files")
+                .execute(&p.app.db)
+                .await?;
+        }
+        let mut e = question(n, actor, "continue");
+        e.mention = true;
+        e.ts = format!("300.{n:06}");
+        assert!(queue::admit(&p.app, &e).await?);
+        let job = p.take(Stage::Read).await?;
+        let history = queue::history(&p.app, &job).await?;
+        assert_eq!(
+            history.iter().any(|t| t.answer == "A restricted lead."),
+            visible
+        );
+        assert_eq!(!job.recalled.lock().unwrap().is_empty(), visible);
+        queue::cancel(&p.app, &job).await?;
+    }
+    Ok(())
+}
