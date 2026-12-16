@@ -61,6 +61,10 @@ export default defineAccess({
       clock: true,
       regions: regions("logs"),
     }),
+    log_counts: http.post("read", api, "/api/v2/logs/analytics/aggregate", {
+      clock: true,
+      regions: regions("logs"),
+    }),
     traces: http.post("read", api, "/api/v2/spans/events/search", {
       clock: true,
       regions: regions("apm/traces"),

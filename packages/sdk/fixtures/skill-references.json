@@ -7,6 +7,8 @@
         "datadog_list_monitors",
         "datadog_list_alerting_monitors",
         "datadog_get_monitor",
+        "datadog_count_logs",
+        "datadog_count_logs_range",
         "datadog_query_metrics",
         "datadog_search_logs",
         "datadog_search_traces",
@@ -22,6 +24,8 @@
       "tools": [
         "datadog_list_alerting_monitors",
         "datadog_get_monitor",
+        "datadog_count_logs",
+        "datadog_count_logs_range",
         "datadog_search_logs",
         "datadog_search_events",
         "datadog_search_logs_range",

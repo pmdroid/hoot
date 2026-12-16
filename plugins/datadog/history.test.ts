@@ -118,7 +118,12 @@ test("each history tool returns its strict evidence shape even for an empty resu
   for (const t of tools.tools.filter(
     (t) => t.name.endsWith("_range") || t.operation === "history",
   )) {
-    const response = t.operation === "metrics" ? { series: [] } : { data: [] };
+    const response =
+      t.operation === "metrics"
+        ? { series: [] }
+        : t.operation === "log_counts"
+          ? { meta: { status: "done" }, data: { buckets: [] } }
+          : { data: [] };
     const result = plugin.run({
       operation: t.operation,
       args: { ...t.example, now: now / 1000 },

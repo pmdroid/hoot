@@ -27,6 +27,10 @@ const minutes = z
   .describe(
     "Look-back window in minutes ending now, 1 to 1440. Use 60 for an hour, 1440 for a day.",
   );
+const logStatus = z
+  .enum(["error", "warn", "info", "debug"])
+  .optional()
+  .describe("Optional exact log status filter: error, warn, info or debug.");
 const telemetry = (query: string) =>
   z.strictObject({
     query: words(query),
@@ -127,6 +131,60 @@ const coverage = coverageSchema.extend({
   retention: z.enum(["unknown", "limited"]),
   sampling: z.enum(["possible", "unknown"]),
 });
+const countGroup = z.strictObject({
+  value: z.string().max(60),
+  count: z.number().int(),
+  buckets: z.array(z.number().int()).max(13),
+});
+const countFields = {
+  source: z.string(),
+  type: z.string(),
+  service: metadata,
+  environment: metadata,
+  as_of_unix: z.number().int(),
+  bucket_seconds: z.number().int(),
+  start: z.string().max(32),
+  bucket_start: z.string().max(32),
+  total: z.number().int(),
+  groups: z.array(countGroup).max(10),
+  partial: z.boolean(),
+};
+const countOutput = z.strictObject({ ...countFields, minutes: z.number().int() });
+const countRangeOutput = z.strictObject({ ...countFields, coverage });
+const countLogs = tool({
+  name: "count_logs",
+  operation: "log_counts",
+  output: countOutput,
+  access: "read",
+  capabilities: read,
+  description:
+    "Count matching log events instead of returning rows: total, up to ten groups largest first with count and equal-width time buckets, bucket_seconds, bucket start and partial. Group_by is one of status, service, env, error_kind or http_status; omit it for one total row. Unsafe group values fold into other. No message bodies are returned.",
+  input: z.strictObject({
+    query: words("Optional phrase to match in log events. Empty or omitted for all").optional(),
+    minutes,
+    service: tag("service", "checkout"),
+    environment: tag("environment", "prod"),
+    status: logStatus,
+    group_by: z
+      .enum(["status", "service", "env", "error_kind", "http_status"])
+      .optional()
+      .describe(
+        "Optional fixed grouping dimension: status, service, env, error_kind or http_status. Omit for one total.",
+      ),
+  }),
+  example: {
+    query: "timeout",
+    minutes: 60,
+    service: "checkout",
+    status: "error",
+    group_by: "service",
+  },
+});
+const countLogsRange = historicalTool(
+  countLogs,
+  "Historical log counts only. Use explicit start and end within 24 hours and the original service and environment. Returns total, groups, equal-width time buckets, bucket_seconds, bucket start, partial and coverage.",
+  countRangeOutput,
+);
 const telemetryTools = [
   tool({
     name: "search_logs",
@@ -135,8 +193,10 @@ const telemetryTools = [
     access: "read",
     capabilities: read,
     description:
-      "Find up to ten recent log events by phrase. Returns metadata only: time, status, service, trace ID, HTTP status and error kind. Message bodies are never returned. Use an empty query for all logs in the window. For APM spans or a trace ID lookup use datadog_search_traces.",
-    input: telemetry("Phrase to match in log events. Empty string for all"),
+      "Find up to ten recent log events by phrase, optionally filtered by status. Returns metadata only: time, status, service, trace ID, HTTP status and error kind. Message bodies are never returned. Use an empty query for all logs in the window. For APM spans or a trace ID lookup use datadog_search_traces. To count logs instead of sampling rows use datadog_count_logs.",
+    input: telemetry("Phrase to match in log events. Empty string for all").extend({
+      status: logStatus,
+    }),
     example: { query: "timeout", minutes: 30, service: "api" },
   }),
   tool({
@@ -198,9 +258,9 @@ const tools = defineTools({
   legacy: { datadog_monitors: "list_alerting_monitors", datadog_traces: "search_traces" },
   displayName: "Datadog",
   description:
-    "Alerting monitors, monitor search, log metadata, metric summaries and APM spans from the connected Datadog site.",
+    "Alerting monitors, monitor search, log counts and metadata, metric summaries and APM spans from the connected Datadog site.",
   instructions:
-    "For past alerts use datadog_search_events and the _range tools with start and end from the original event, never current status. For firing monitors use datadog_list_alerting_monitors. Use minutes ending now, 1 to 1440, with service and environment as separate tags. A 16+ hex trace ID belongs in datadog_search_traces. Metric aggregation combines every matching series.",
+    "For past alerts use datadog_search_events and the _range tools with start and end from the original event, never current status. For firing monitors use datadog_list_alerting_monitors. For how many logs or when they started use datadog_count_logs; group_by has a fixed safe list and unsafe values fold into other, and total includes logs with no group value. Use minutes ending now, 1 to 1440, with service and environment as separate tags. A 16+ hex trace ID belongs in datadog_search_traces. Metric aggregation combines every matching series.",
   tools: [
     tool({
       name: "list_alerting_monitors",
@@ -244,6 +304,8 @@ const tools = defineTools({
       }),
       example: { monitor_id: 101 },
     }),
+    countLogs,
+    countLogsRange,
     ...telemetryTools,
     ...historical,
     tool({
@@ -298,6 +360,8 @@ export default definePlugin({
         "datadog_list_monitors",
         "datadog_list_alerting_monitors",
         "datadog_get_monitor",
+        "datadog_count_logs",
+        "datadog_count_logs_range",
         "datadog_query_metrics",
         "datadog_search_logs",
         "datadog_search_traces",
@@ -315,6 +379,8 @@ export default definePlugin({
       tools: [
         "datadog_list_alerting_monitors",
         "datadog_get_monitor",
+        "datadog_count_logs",
+        "datadog_count_logs_range",
         "datadog_search_logs",
         "datadog_search_events",
         "datadog_search_logs_range",

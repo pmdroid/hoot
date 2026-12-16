@@ -251,6 +251,7 @@
         "history": "read",
         "metrics": "read",
         "logs": "read",
+        "log_counts": "read",
         "traces": "read",
         "setup_validate": "read"
       },
@@ -273,6 +274,7 @@
         "history": "POST /api/v2/events/search",
         "metrics": "GET /api/v1/query",
         "logs": "POST /api/v2/logs/events/search",
+        "log_counts": "POST /api/v2/logs/analytics/aggregate",
         "traces": "POST /api/v2/spans/events/search"
       }
     },

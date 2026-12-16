@@ -137,6 +137,8 @@ async fn a_fixture_adds_tools_for_approved_operations_without_rust_tools() {
     assert_eq!(
         names(&offer),
         BTreeSet::from([
+            "datadog_count_logs",
+            "datadog_count_logs_range",
             "datadog_get_monitor",
             "datadog_list_monitors",
             "datadog_list_alerting_monitors",
@@ -749,7 +751,9 @@ fn datadog_only() -> Workspace {
     granted(w)
 }
 
-const DATADOG: [&str; 10] = [
+const DATADOG: [&str; 12] = [
+    "datadog_count_logs",
+    "datadog_count_logs_range",
     "datadog_get_monitor",
     "datadog_list_monitors",
     "datadog_list_alerting_monitors",

@@ -46,6 +46,10 @@ function evidence(
   };
 }
 
+export function logCountCoverage(window: Window, times: number[], response: any, partial: boolean) {
+  return evidence(window, times, response, partial, true);
+}
+
 export function historicalEvents(scope: Scope, window: Window, response: any) {
   if (
     !Array.isArray(response?.data) ||

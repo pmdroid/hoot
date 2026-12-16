@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import plugin from "./index";
 import monitor from "./fixtures/monitor.json";
 import monitors from "./fixtures/monitors.json";
+import logCounts from "./fixtures/log-counts.json";
 import metrics from "./fixtures/metrics.json";
 import logs from "./fixtures/logs.json";
 import spans from "./fixtures/spans.json";
@@ -183,6 +184,122 @@ test("log and trace terms quote phrases and recognise trace IDs", () => {
   expect(plan("traces", { ...scope, query: "x" }).body.filter.query).toBe(
     'service:checkout env:prod "x"',
   );
+});
+
+test("log counts plan one aggregate body, fixed facets and reject free facets", () => {
+  expect(
+    plan("log_counts", {
+      query: "payment timeout",
+      service: "checkout",
+      environment: "prod",
+      status: "error",
+      group_by: "error_kind",
+    }).body,
+  ).toEqual({
+    compute: [
+      { aggregation: "count", type: "total" },
+      { aggregation: "count", type: "timeseries", interval: "150s" },
+    ],
+    filter: {
+      query: 'service:checkout env:prod status:error "payment timeout"',
+      from: "now-30m",
+      to: "now",
+    },
+    group_by: [
+      {
+        facet: "@error.kind",
+        limit: 11,
+        sort: { order: "desc", type: "measure", aggregation: "count" },
+        total: true,
+      },
+    ],
+  });
+  expect(plan("log_counts", { group_by: "http_status" }).body.group_by[0].facet).toBe(
+    "@http.status_code",
+  );
+  expect(plan("log_counts", {}).body).not.toHaveProperty("group_by");
+  for (const group_by of ["@usr.email", "host", 7])
+    expect(() => run("log_counts", { minutes: 30, now: scope.now, group_by })).toThrow();
+  expect(
+    plan("logs", { query: "timeout", service: "checkout", status: "error" }).body.filter.query,
+  ).toBe('service:checkout status:error "timeout"');
+});
+
+test("log count projection caps ten groups, folds unsafe values into other and keeps privacy", () => {
+  const data = done(
+    "log_counts",
+    { minutes: 30, now: scope.now, service: "checkout", group_by: "service" },
+    logCounts,
+  ).data;
+  expect(data).toMatchObject({
+    source: "datadog",
+    type: "log_counts",
+    service: "checkout",
+    environment: null,
+    minutes: 30,
+    as_of_unix: scope.now,
+    bucket_seconds: 150,
+    start: "2025-12-15T01:00:00.000Z",
+    bucket_start: "2025-12-15T01:00:00.000Z",
+    total: 52000,
+    partial: true,
+  });
+  expect(data.groups).toHaveLength(10);
+  expect(data.groups[0]).toEqual({
+    value: "checkout",
+    count: 12000,
+    buckets: Array(12).fill(1000),
+  });
+  expect(data.groups.find((g: any) => g.value === "other")).toMatchObject({ count: 3500 });
+  expect(data.groups.some((g: any) => g.value.includes("private-host"))).toBe(false);
+  expect(data.groups.map((g: any) => g.count)).toEqual([
+    12000, 8000, 6000, 5000, 4000, 3500, 3000, 2500, 2000, 1500,
+  ]);
+  expect(JSON.stringify(data)).not.toMatch(PRIVATE);
+});
+
+test("log count empty, warning, timeout, range coverage and failure cases stay distinct", () => {
+  const args = { minutes: 30, now: scope.now, group_by: "status" };
+  const empty = done("log_counts", args, { meta: { status: "done" }, data: { buckets: [] } }).data;
+  expect(empty).toMatchObject({ total: 0, groups: [], partial: false });
+  expect(empty).not.toHaveProperty("coverage");
+  const warned = done("log_counts", args, {
+    meta: {
+      status: "timeout",
+      warnings: [{ code: "retention_limit", detail: "private-warning" }],
+    },
+    data: { buckets: [] },
+  }).data;
+  expect(warned.partial).toBe(true);
+  expect(JSON.stringify(warned)).not.toMatch(PRIVATE);
+  const ranged = done(
+    "log_counts",
+    {
+      start: "2025-12-15T00:30:00Z",
+      end: "2025-12-15T01:30:00Z",
+      now: scope.now,
+      group_by: "status",
+    },
+    {
+      meta: { status: "done", warnings: [{ code: "retention_limit", detail: "private-warning" }] },
+      data: { buckets: [] },
+    },
+  ).data;
+  expect(ranged.coverage).toMatchObject({
+    mode: "absolute",
+    status: "partial",
+    retention: "limited",
+    sampling: "possible",
+  });
+  expect(ranged).not.toHaveProperty("minutes");
+  for (const bad of [
+    null,
+    { errors: ["Forbidden"] },
+    { error: "private" },
+    { data: { buckets: "private" } },
+    { data: { buckets: [{}] } },
+  ])
+    expect(() => done("log_counts", args, bad)).toThrow();
 });
 
 test("reject mismatched telemetry even beyond the displayed rows", () => {

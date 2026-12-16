@@ -22,7 +22,9 @@ A tool-capable model gets these read-only tools while Datadog is shared with the
 | `datadog_list_alerting_monitors` | `monitors_read` | Monitors that are alerting now. Takes no arguments. This is the same summary as `@Hoot datadog`. |
 | `datadog_list_monitors` | `monitors_read` | Browsing up to ten monitors in any state, or finding monitors by name keywords. |
 | `datadog_get_monitor` | `monitors_read` | Reading one monitor's type, threshold values, state, priority, alerting groups and group trigger/resolution times. Never returns its query, message, notification handles, creator or free tags; group tags keep only safe service and env values. |
-| `datadog_search_logs` | `logs_read_data` | Log metadata matching a phrase. |
+| `datadog_count_logs` | `logs_read_data` | Counting log events by status, service, environment or fixed safe facets (`status`, `service`, `env`, `error_kind`, `http_status`) with equal-width time buckets, largest groups first and `partial` when capped or warned. Message bodies never leave Datadog; unsafe group values fold into `other`. |
+| `datadog_count_logs_range` | `logs_read_data` | Counting historical log events over an explicit window with the same groups, buckets and `coverage` block. |
+| `datadog_search_logs` | `logs_read_data` | Log metadata matching a phrase, optionally filtered by status (`error`, `warn`, `info` or `debug`). |
 | `datadog_search_traces` | `apm_read` | Indexed APM spans matching a phrase, or one trace by its hexadecimal trace ID. |
 | `datadog_query_metrics` | `timeseries_query` | A summary of one metric, combined across matching series with `avg`, `sum`, `min` or `max`. |
 

@@ -10,6 +10,8 @@ const schema = (name: string) => z.fromJSONSchema(byName().get(name).parameters)
 test("the public Datadog tools and the Apps test bind to the reviewed planner operations", () => {
   expect(manifest().tools.map((t: any) => [t.name, t.operation, t.access, t.capabilities])).toEqual(
     [
+      ["datadog_count_logs", "log_counts", "read", ["datadog"]],
+      ["datadog_count_logs_range", "log_counts", "read", ["datadog"]],
       ["datadog_get_monitor", "monitor", "read", ["datadog"]],
       ["datadog_list_alerting_monitors", "alerts", "read", ["datadog"]],
       ["datadog_list_monitors", "monitors", "read", ["datadog"]],
@@ -25,6 +27,7 @@ test("the public Datadog tools and the Apps test bind to the reviewed planner op
   expect([...plugin.operations!].sort()).toEqual([
     "alerts",
     "history",
+    "log_counts",
     "logs",
     "metrics",
     "monitor",
@@ -119,6 +122,11 @@ test("descriptions and instructions explain units, filters, trace IDs and aggreg
 
 test("typed schemas reject calls the host would reject", () => {
   const valid: [string, unknown][] = [
+    ["datadog_count_logs", { query: "timeout", minutes: 60, status: "error", group_by: "service" }],
+    [
+      "datadog_count_logs_range",
+      { start: "2025-12-15T00:30:00Z", end: "2025-12-15T01:30:00Z", group_by: "error_kind" },
+    ],
     ["datadog_get_monitor", { monitor_id: 101 }],
     ["datadog_list_alerting_monitors", {}],
     ["datadog_list_monitors", { query: "checkout latency" }],
@@ -127,6 +135,12 @@ test("typed schemas reject calls the host would reject", () => {
     ["datadog_query_metrics", { metric: "a.b_c", aggregation: "sum", minutes: 1, service: "api" }],
   ];
   const invalid: [string, unknown][] = [
+    ["datadog_count_logs", { minutes: 30, group_by: "@usr.email" }],
+    ["datadog_count_logs", { minutes: 30, status: "critical" }],
+    [
+      "datadog_count_logs_range",
+      { start: "2025-12-15T00:30:00Z", end: "2025-12-15T01:30:00Z", minutes: 30 },
+    ],
     ["datadog_get_monitor", { monitor_id: 0 }],
     ["datadog_get_monitor", { monitor_id: -1 }],
     ["datadog_get_monitor", { monitor_id: 1.5 }],

@@ -1,5 +1,5 @@
 import { resolveWindow, iso } from "../window";
-import { boundedTelemetry, eventSearch, historicalEvents } from "./history";
+import { boundedTelemetry, eventSearch, historicalEvents, logCountCoverage } from "./history";
 import { defineHttpPlugin } from "../../packages/sdk";
 
 type Args = Record<string, any>;
@@ -9,6 +9,14 @@ const ROWS = 10;
 /** Largest number of metric series in a summary. */
 const SERIES = 5;
 const TRACE_ID = /^[0-9a-f]{16,}$/i;
+const STATUSES = new Set(["error", "warn", "info", "debug"]);
+const FACETS: Record<string, string> = {
+  status: "status",
+  service: "service",
+  env: "env",
+  error_kind: "@error.kind",
+  http_status: "@http.status_code",
+};
 
 function utf8(s: string) {
   let bytes = 0;
@@ -204,28 +212,37 @@ function scoped(data: any, args: Args, type: string) {
   return rows;
 }
 
+function eventFilter(args: Args, type: "logs" | "traces") {
+  const window = interval(args);
+  const query = typeof args.query === "string" ? args.query : "";
+  if (query && !query.trim()) throw new Error("Empty phrase");
+  const term = query
+    ? type === "traces" && TRACE_ID.test(query)
+      ? "trace_id:" + query
+      : `"${query}"`
+    : "";
+  let status = "";
+  if (type === "logs" && args.status !== undefined) {
+    if (!STATUSES.has(args.status)) throw new Error("Invalid status");
+    status = "status:" + args.status;
+  }
+  return {
+    window,
+    filter: {
+      query: [...tags(args), status, term].filter(Boolean).join(" ") || "*",
+      from: window.mode === "relative" ? `now-${args.minutes}m` : iso(window.start),
+      to: window.mode === "relative" ? "now" : iso(window.end - 1),
+    },
+  };
+}
+
 // Log and span events share one projection. Message bodies, tags and custom
 // attributes never leave this function. Only the listed metadata does.
 function events(type: "logs" | "traces") {
   return {
     plan(args: Args) {
-      const window = interval(args);
-      const query = typeof args.query === "string" ? args.query : "";
-      let term = "";
-      if (query)
-        term = type === "traces" && TRACE_ID.test(query) ? "trace_id:" + query : `"${query}"`;
-      if (query && !query.trim()) throw new Error("Empty phrase");
-      return {
-        body: {
-          filter: {
-            query: [...tags(args), term].filter(Boolean).join(" ") || "*",
-            from: window.mode === "relative" ? `now-${args.minutes}m` : iso(window.start),
-            to: window.mode === "relative" ? "now" : iso(window.end - 1),
-          },
-          sort: "-timestamp",
-          page: { limit: ROWS },
-        },
-      };
+      const { filter } = eventFilter(args, type);
+      return { body: { filter, sort: "-timestamp", page: { limit: ROWS } } };
     },
     project: (data: any, args: Args) => {
       const { context, rows } = telemetry(data, args, type);
@@ -251,6 +268,156 @@ function events(type: "logs" | "traces") {
           };
         }),
       );
+    },
+  };
+}
+
+function pointTime(value: unknown) {
+  if (typeof value !== "string" || !value || value.length > 32) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? { ms, text: value } : null;
+}
+
+function bucketPoints(computes: Record<string, unknown>) {
+  const values = Object.values(computes);
+  let total: number | null = null;
+  if (typeof computes.c0 === "number" && Number.isSafeInteger(computes.c0) && computes.c0 >= 0)
+    total = computes.c0;
+  else
+    for (const v of values)
+      if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) {
+        total = v;
+        break;
+      }
+  const series = Array.isArray(computes.c1) ? computes.c1 : values.find(Array.isArray);
+  if (!Array.isArray(series)) throw new Error("Failed Datadog lookup");
+  const points: { ms: number; value: number; text: string }[] = [];
+  for (const point of series) {
+    const time = pointTime(point?.time);
+    const value = point?.value;
+    if (!time || typeof value !== "number" || !Number.isFinite(value) || value < 0) continue;
+    points.push({ ...time, value: Math.round(value) });
+  }
+  points.sort((a, b) => a.ms - b.ms);
+  const limited = points.slice(0, 13);
+  if (total === null) total = limited.reduce((sum, p) => sum + p.value, 0);
+  return { total, points: limited };
+}
+
+function logCounts() {
+  return {
+    plan(args: Args) {
+      const { window, filter } = eventFilter(args, "logs");
+      if (
+        args.group_by !== undefined &&
+        (typeof args.group_by !== "string" || !Object.hasOwn(FACETS, args.group_by))
+      )
+        throw new Error("Invalid group by");
+      const bucket_seconds = Math.max(1, Math.ceil((window.end - window.start) / 1000 / 12));
+      const field = args.group_by === undefined ? null : FACETS[args.group_by];
+      return {
+        body: {
+          compute: [
+            { aggregation: "count", type: "total" },
+            { aggregation: "count", type: "timeseries", interval: `${bucket_seconds}s` },
+          ],
+          filter,
+          ...(field
+            ? {
+                group_by: [
+                  {
+                    facet: field,
+                    limit: 11,
+                    sort: { order: "desc", type: "measure", aggregation: "count" },
+                    total: true,
+                  },
+                ],
+              }
+            : {}),
+        },
+      };
+    },
+    project: (data: any, args: Args) => {
+      if (
+        typeof data !== "object" ||
+        data === null ||
+        Array.isArray(data) ||
+        data.error != null ||
+        data.errors != null
+      )
+        throw new Error("Failed Datadog lookup");
+      const raw = data?.data?.buckets;
+      if (!Array.isArray(raw)) throw new Error("Failed Datadog lookup");
+      const { window } = eventFilter(args, "logs");
+      if (
+        args.group_by !== undefined &&
+        (typeof args.group_by !== "string" || !Object.hasOwn(FACETS, args.group_by))
+      )
+        throw new Error("Invalid group by");
+      const field = args.group_by === undefined ? null : FACETS[args.group_by];
+      const meta = data.meta;
+      let partial = meta?.status === "timeout" || !!meta?.warnings?.length || !!meta?.page?.after;
+      const map = new Map<string, { count: number; points: Map<number, number> }>();
+      const times = new Map<number, string>();
+      let apiTotal: number | null = null;
+      for (const bucket of raw) {
+        if (typeof bucket !== "object" || bucket === null || Array.isArray(bucket))
+          throw new Error("Failed Datadog lookup");
+        const computes = bucket.computes;
+        if (typeof computes !== "object" || computes === null || Array.isArray(computes))
+          throw new Error("Failed Datadog lookup");
+        const by =
+          bucket.by && typeof bucket.by === "object" && !Array.isArray(bucket.by) ? bucket.by : {};
+        const parsed = bucketPoints(computes);
+        for (const p of parsed.points) if (!times.has(p.ms)) times.set(p.ms, p.text);
+        if (Object.values(by).includes("$facet_total") || Object.hasOwn(by, "$facet_total")) {
+          apiTotal = parsed.total;
+          continue;
+        }
+        let value = field && typeof by[field] === "string" ? by[field] : null;
+        if (!field) value = "all";
+        if (value === null || !GROUP_VALUE.test(value)) value = "other";
+        let group = map.get(value);
+        if (!group) {
+          group = { count: 0, points: new Map() };
+          map.set(value, group);
+        }
+        group.count += parsed.total;
+        for (const p of parsed.points)
+          group.points.set(p.ms, (group.points.get(p.ms) ?? 0) + p.value);
+      }
+      const rows = [...map]
+        .map(([value, group]) => ({
+          value,
+          count: group.count,
+          buckets: [...group.points]
+            .sort((a, b) => a[0] - b[0])
+            .slice(0, 13)
+            .map(([, v]) => v),
+        }))
+        .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+      if (rows.length > 10) partial = true;
+      const observed = [...times.keys()].sort((a, b) => a - b);
+      const first = observed.length ? times.get(observed[0])! : iso(window.start);
+      const context =
+        args.start === undefined && args.end === undefined
+          ? { minutes: args.minutes }
+          : { coverage: logCountCoverage(window, observed, data, partial) };
+      return {
+        source: "datadog",
+        type: "log_counts",
+        service: args.service ?? null,
+        environment: args.environment ?? null,
+        ...context,
+        as_of_unix: args.now,
+        bucket_seconds: Math.max(1, Math.ceil((window.end - window.start) / 1000 / 12)),
+        start: first,
+        bucket_start: first,
+        total:
+          apiTotal ?? count((data.data as any)?.total) ?? rows.reduce((s, r) => s + r.count, 0),
+        groups: rows.slice(0, ROWS),
+        partial,
+      };
     },
   };
 }
@@ -321,5 +488,6 @@ export default defineHttpPlugin("datadog", {
     },
   },
   logs: events("logs"),
+  log_counts: logCounts(),
   traces: events("traces"),
 });
