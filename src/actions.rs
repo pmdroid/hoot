@@ -65,11 +65,7 @@ pub(crate) async fn local(
         }
         Schedule(s) => queue::wakes::preview(s),
         SaveNote(_) => {
-            let prior = notes.lock().unwrap().note_saved;
-            let saved = match prior {
-                Some(ok) => ok,
-                None => worker::save_requested_note(app, j).await,
-            };
+            let saved = worker::save_requested_note(app, j).await;
             notes.lock().unwrap().note_saved = Some(saved);
             match saved {
                 Ok(()) => json!({"saved":true,"scope":"channel","author":j.actor,"max_days":30}),

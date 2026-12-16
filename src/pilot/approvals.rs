@@ -470,6 +470,41 @@ async fn rig_saves_notes_for_channel_members(db: PgPool) -> Result<()> {
         let messages = prompts.last().unwrap()["messages"].to_string();
         assert!(messages.contains("Gmail"));
     }
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(
+            "memory_write",
+            json!({
+                "path":"services/model-note.md",
+                "title":"Model note",
+                "markdown":"Model-authored **Markdown** with [guide](https://example.com/docs)."
+            }),
+        )]),
+        smart_reply("Saved."),
+    ]);
+    p.ask(7, "U2", "Write a Markdown note").await?;
+    assert_eq!(count().await?, 2);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT proposal IS NULL FROM queue_runs ORDER BY ts DESC LIMIT 1"
+        )
+        .fetch_one(&p.app.db)
+        .await?
+    );
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        let last = prompts.last().unwrap();
+        let result = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| serde_json::from_str::<Value>(m["content"].as_str().unwrap()).ok())
+            .find(|v| v["path"] == "services/model-note.md")
+            .unwrap();
+        assert_eq!(result["status"], "committed");
+        assert_eq!(result["saved"], true);
+        assert_eq!(result["revision"], 1);
+    }
     Ok(())
 }
 
@@ -724,6 +759,10 @@ async fn thread_wake_uses_latest_turn_once(db: PgPool) -> Result<()> {
     for name in [
         "schedule_thread",
         "memory_save",
+        "memory_write",
+        "memory_edit",
+        "memory_move",
+        "memory_delete",
         "linear_create_issue",
         "slack_set_response_mode",
     ] {

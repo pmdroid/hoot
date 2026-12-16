@@ -3,6 +3,7 @@
 mod apps;
 mod extra;
 mod gap;
+#[rustfmt::skip]
 mod memory;
 pub(crate) mod pause;
 pub(crate) use gap::Gap;
