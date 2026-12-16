@@ -2,6 +2,21 @@
 
 Hoot discovers teams and projects directly from Linear each time you ask. Everyone eligible in the activated Slack channel shares the access of the connected app or service account. Choose an identity whose data is safe to share with that audience and the selected OpenRouter route.
 
+## Hosted MCP reads
+
+Reads for issue lookup, project listing, team listing and project detail use Linear's read-only hosted MCP endpoint at `https://mcp.linear.app/mcp/readonly` with the existing workspace OAuth grant or read API key as `Authorization: Bearer`. Hoot's broker still owns the credential, workspace/team scope, channel grants and confirmations; the plugin only names reviewed remote tools and projects validated fields.
+
+| Hoot tool | Remote tool | Inputs | Notes |
+| --- | --- | --- | --- |
+| `linear_get_issue` | `get_issue` | `id`, fixed `fields` list | Verifies identifier, UUID, canonical `linear.app` URL, project ID and status. |
+| `linear_list_projects` | `list_projects` | `limit`, `cursor`, optional `query` | Uses the `uuid` field for the public project ID; maps team keys and status. |
+| `linear_list_teams` | `list_teams` | `limit`, `cursor`, optional `query` | Returns team UUID, name and key with `next_cursor`. |
+| `linear_get_project` | `get_project` | `query` | Verifies the returned project matches the requested name or ID and keeps start/target dates. |
+
+Retained GraphQL operations are `setup_teams`, workspace `access`, open-issue listing, title search, target resolution and confirmed writes for issue creation, comments and status updates. The remote `list_issues` filter takes one state and supports title-or-description search, so it cannot preserve the open-state set or title-only search semantics; target and writer workflows stay on the reviewed GraphQL documents so preview and confirmation behavior is unchanged. `server/discover` advertises `2026-07-28` (preferred) and `2025-11-25`; `tools/list` returned one complete page of 36 read-only tools on `/mcp/readonly` and 66 on `/mcp`.
+
+Rollback: the plugin declarations and approval entry can revert the four read operations to their existing GraphQL documents without changing stored grants, keys, approvals, watches or pending proposals. No database migration or provider-specific Rust/React change is required.
+
 ## Upgrading an existing connection
 
 Linear operations now run in a bundled TypeScript plugin. Keep the same OAuth settings, callback URL, encryption key and database. Existing API keys, OAuth grants, write preferences and per-channel approvals stay in place. No installation or token upload is required for this change.
@@ -50,6 +65,21 @@ For API key connections, enable changes by adding a **separate** API key in the 
 Every eligible channel participant can propose and confirm their own changes. Try `@Hoot create an ENG issue in Checkout for the payment regression`, `@Hoot comment on ENG-42 asking for a review` or `@Hoot move ENG-42 to In Progress`. Review the proposal, then select **Create issue**, **Post comment** or **Update status** within ten minutes. Use **Cancel** to discard it. Only the requester can approve or cancel.
 
 With either authentication method, try `@Hoot follow ENG-42` and confirm. Hoot polls Linear about every five minutes for up to 24 hours. It posts changes in state and GitHub pull request URLs found among the first 20 attachments. Tracking ends on completion, cancellation, scope change or `@Hoot unfollow ENG-42` from the requester. The Linear integration must attach the PR for Hoot to see it. Review and merge remain human steps in GitHub.
+
+## Hosted MCP reads
+
+Reads for issue lookup, project listing, team listing and project detail use Linear's read-only hosted MCP endpoint at `https://mcp.linear.app/mcp/readonly` with the existing workspace OAuth grant or read API key as `Authorization: Bearer`. Hoot's broker still owns the credential, workspace/team scope, channel grants and confirmations; the plugin only names reviewed remote tools and projects validated fields.
+
+| Hoot tool | Remote tool | Inputs | Notes |
+| --- | --- | --- | --- |
+| `linear_get_issue` | `get_issue` | `id`, fixed `fields` list | Verifies identifier, UUID, canonical `linear.app` URL, project ID and status. |
+| `linear_list_projects` | `list_projects` | `limit`, `cursor`, optional `query` | Uses the `uuid` field for the public project ID; maps team keys and status. |
+| `linear_list_teams` | `list_teams` | `limit`, `cursor`, optional `query` | Returns team UUID, name and key with `next_cursor`. |
+| `linear_get_project` | `get_project` | `query` | Verifies the returned project matches the requested name or ID and keeps start/target dates. |
+
+Retained GraphQL operations are `setup_teams`, workspace `access`, open-issue listing, title search, target resolution and confirmed writes for issue creation, comments and status updates. The remote `list_issues` filter takes one state and supports title-or-description search, so it cannot preserve the open-state set or title-only search semantics; target and writer workflows stay on the reviewed GraphQL documents so preview and confirmation behavior is unchanged. `server/discover` advertises `2026-07-28` (preferred) and `2025-11-25`; `tools/list` returned one complete page of 36 read-only tools on `/mcp/readonly` and 66 on `/mcp`.
+
+Rollback: the plugin declarations and approval entry can revert the four read operations to their existing GraphQL documents without changing stored grants, keys, approvals, watches or pending proposals. No database migration or provider-specific Rust/React change is required.
 
 ## Upgrading an existing connection
 

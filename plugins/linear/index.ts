@@ -1,4 +1,4 @@
-import { definePlugin } from "../../packages/sdk/index";
+import { definePlugin, mcp } from "../../packages/sdk/index";
 
 // Host owns credentials, HTTP, retries, and authorizing each operation.
 // Replaying results makes each step deterministic, including scoped searches.
@@ -73,7 +73,7 @@ function cursor(conn) {
  * @param {string} value
  */
 function matchingId(conn, field, value) {
-  const matches = rows(conn).filter(
+  const matches = (Array.isArray(conn) ? conn : rows(conn)).filter(
     (row) => label(row[field]).toLowerCase() === value.toLowerCase(),
   );
   check(matches.length === 1);
@@ -84,12 +84,13 @@ function matchingId(conn, field, value) {
  * @param {Record<string, any>} p
  */
 function project(p) {
+  const teamRows = Array.isArray(p.teams) ? p.teams : rows(p.teams);
   return {
-    id: uuid(p.id),
+    id: uuid(p.uuid ?? p.id),
     name: label(p.name),
     status: label(p.status.name),
-    teams: rows(p.teams).map((t) => label(t.key)),
-    more_teams: more(p.teams),
+    teams: teamRows.map((t) => label(t.key)),
+    more_teams: Array.isArray(p.teams) ? false : more(p.teams),
   };
 }
 
@@ -146,6 +147,54 @@ function pull(url) {
  */
 function request(operation: keyof typeof documents, variables?: Record<string, unknown>) {
   return { call: { operation, params: {}, query: {}, body: variables ?? {} } };
+}
+
+/**
+ * @param {string} operation
+ * @param {string} tool
+ * @param {Record<string, unknown>} variables
+ */
+function mcpRequest(operation, tool, variables) {
+  return { call: { operation, params: {}, query: {}, body: mcp.callTool(tool, variables).body } };
+}
+
+/**
+ * @param {unknown} reply
+ */
+function mcpData(reply) {
+  const result = mcp.result(reply);
+  const content = Array.isArray(result.content) ? result.content : [];
+  const block = content.find((item) => item?.type === "text");
+  check(typeof block?.text === "string");
+  try {
+    return JSON.parse(block.text);
+  } catch {
+    throw new Error("Invalid Linear MCP response");
+  }
+}
+
+/**
+ * @param {Record<string, any>} row
+ * @param {string} id
+ */
+function mcpIssue(row, id) {
+  check(row && typeof row === "object" && !Array.isArray(row));
+  check(row.id === id);
+  check(Object.prototype.hasOwnProperty.call(row, "project"));
+  check(row.project == null || typeof row.project === "string");
+  const project =
+    row.project == null ? null : { id: uuid(row.projectId), name: label(row.project) };
+  const attachments = Array.isArray(row.attachments) ? row.attachments : [];
+  return {
+    id: uuid(row.uuid),
+    identifier: label(row.id),
+    title: label(row.title),
+    url: label(row.url),
+    state: { name: label(row.status), type: label(row.statusType) },
+    team: { id: uuid(row.teamId), key: id.split("-")[0] },
+    project,
+    attachments,
+  };
 }
 
 /**
@@ -347,26 +396,46 @@ export default definePlugin({
       }
       case "issue": {
         const id = issueKey(q ? q.identifier : args.identifier);
-        if (!first) return request("issue", { id });
-        return { done: issue(first.issue, id) };
+        if (!first)
+          return mcpRequest("issue", "get_issue", {
+            id,
+            fields: [
+              "id",
+              "uuid",
+              "title",
+              "status",
+              "statusType",
+              "team",
+              "teamId",
+              "project",
+              "projectId",
+              "url",
+              "attachments",
+            ],
+          });
+        return { done: issue(mcpIssue(mcpData(first), id), id) };
       }
       case "Projects":
       case "Teams": {
         const teams = operation === "Teams";
         const field = teams ? "teams" : "projects";
-        const name = { name: { containsIgnoreCase: q.query } };
-        const filter =
-          q.query == null
-            ? null
-            : teams
-              ? { or: [name, { key: { eqIgnoreCase: q.query } }] }
-              : name;
-        if (!first) return request(field, { after: q.after ?? null, filter });
-        const conn = first[field];
-        const records = rows(conn).map((row) =>
-          teams ? { id: uuid(row.id), name: label(row.name), key: label(row.key) } : project(row),
-        );
-        return done({ [field]: records, next_cursor: cursor(conn) });
+        const limit = teams ? 30 : 20;
+        if (!first) {
+          const input = /** @type {Record<string, unknown>} */ ({ limit });
+          if (q.query != null) input.query = label(q.query);
+          if (q.after != null) input.cursor = label(q.after);
+          return mcpRequest(field, teams ? "list_teams" : "list_projects", input);
+        }
+        const data = mcpData(first);
+        check(data && typeof data === "object" && Array.isArray(data[field]));
+        check(typeof data.hasNextPage === "boolean");
+        const next = data.hasNextPage ? label(data.cursor) : null;
+        const records = data[field]
+          .slice(0, limit)
+          .map((row) =>
+            teams ? { id: uuid(row.id), name: label(row.name), key: label(row.key) } : project(row),
+          );
+        return done({ [field]: records, next_cursor: next });
       }
       case "OpenIssues": {
         const open = ["triage", "backlog", "unstarted", "started"];
@@ -384,6 +453,22 @@ export default definePlugin({
       case "Create":
       case "GetProject":
       case "Search": {
+        if (operation === "GetProject") {
+          const selector = label(q.project);
+          if (!first) return mcpRequest("project_detail", "get_project", { query: selector });
+          const row = mcpData(first);
+          const details = project(row);
+          check(
+            valid(selector)
+              ? details.id === selector || row.uuid === selector || row.id === selector
+              : details.name.toLowerCase() === selector.toLowerCase(),
+          );
+          return done({
+            ...details,
+            start_date: typeof row.startDate === "string" ? row.startDate : null,
+            target_date: typeof row.targetDate === "string" ? row.targetDate : null,
+          });
+        }
         if (operation === "Create" && q.project == null) {
           if (!q.team)
             return clarify("Which team key should own the issue? A project is optional.");
@@ -422,13 +507,6 @@ export default definePlugin({
               : details.name.toLowerCase() === selector.toLowerCase(),
           );
           selected = details.id;
-          if (operation === "GetProject") {
-            return done({
-              ...details,
-              start_date: typeof p.startDate === "string" ? p.startDate : null,
-              target_date: typeof p.targetDate === "string" ? p.targetDate : null,
-            });
-          }
           if (operation === "Create") {
             const onlyTeam = details.teams.length === 1 && !details.more_teams;
             const team = q.team ?? (onlyTeam ? details.teams[0] : null);

@@ -52,19 +52,34 @@ fn credentials_and_identifiers_are_checked_before_invocation() {
     }
 }
 
+fn mcp_envelope(value: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":value.to_string()}]}})
+}
+
+fn mcp_issue() -> Value {
+    json!({"id":"ENG-42","uuid":TWO,"title":"Fix timeout","status":"Done","statusType":"completed",
+        "team":"Engineering","teamId":TEAM,"project":"Checkout","projectId":ONE,
+        "url":"https://linear.app/hoot/issue/ENG-42/title","attachments":[]})
+}
+
+fn mcp_project(uuid: &str, name: &str) -> Value {
+    json!({"id":"P-PAS-184","uuid":uuid,"name":name,"status":{"name":"In progress"},
+        "teams":[{"id":TEAM,"key":"ENG"}],"startDate":null,"targetDate":null})
+}
+
 #[tokio::test]
 async fn bundled_plugin_checks_issue_scope_and_redacts_private_fields() -> Result<()> {
-    let input = |id: &str, i: Value| json!({"operation":"issue","args":{"identifier":id},"results":[{"issue":i}]});
+    let input = |id: &str, row: Value| json!({"operation":"issue","args":{"identifier":id},"results":[mcp_envelope(row)]});
     let row = crate::plugins::run(
         &crate::broker::bundled_source("linear").unwrap(),
-        input("ENG-42", issue()),
+        input("ENG-42", mcp_issue()),
     )
     .await?;
     assert_eq!(row["done"]["link"], "https://linear.app/hoot/issue/ENG-42");
     assert_eq!(row["done"]["data"]["project"], "Checkout");
     assert!(!row.to_string().contains("private"));
-    let mut bad = issue();
-    bad["team"]["key"] = json!("QA");
+    let mut bad = mcp_issue();
+    bad["id"] = json!("OPS-42");
     assert!(
         crate::plugins::run(
             &crate::broker::bundled_source("linear").unwrap(),
@@ -84,6 +99,37 @@ async fn stub(
 ) -> Json<Value> {
     let key = headers["authorization"].to_str().unwrap();
     calls.lock().unwrap().push((key.to_string(), body.clone()));
+    if let Some(method) = body["method"].as_str() {
+        if method == "server/discover" {
+            return Json(json!({"jsonrpc":"2.0","id":body["id"],"result":{
+                "resultType":"complete","capabilities":{"tools":{}},"ttlMs":60000,
+                "cacheScope":"public","acceptedVersion":"2026-07-28",
+                "supportedVersions":["2026-07-28","2025-11-25"]}}));
+        }
+        assert_eq!(method, "tools/call");
+        let name = body["params"]["name"].as_str().unwrap();
+        let args = &body["params"]["arguments"];
+        let value = match name {
+            "get_issue" => {
+                assert_eq!(args["id"], "ENG-42");
+                mcp_issue()
+            }
+            "list_projects" => {
+                if args["cursor"] == "next" {
+                    json!({"projects":[mcp_project(TWO,"Backend")],"hasNextPage":false})
+                } else {
+                    json!({"projects":[mcp_project(ONE,"Checkout")],"hasNextPage":true,"cursor":"next"})
+                }
+            }
+            "list_teams" => {
+                json!({"teams":[{"id":TEAM,"key":"ENG","name":"Engineering"}],"hasNextPage":false})
+            }
+            "get_project" => mcp_project(ONE, "Checkout"),
+            _ => panic!("unexpected MCP tool {name}"),
+        };
+        return Json(json!({"jsonrpc":"2.0","id":body["id"],"result":{
+            "content":[{"type":"text","text":value.to_string()}]}}));
+    }
     let query = body["query"].as_str().unwrap();
     let data = if query.contains("HootAccess") {
         json!({"organization":{"id":if key=="foreign"{TWO}else{ONE}},"teams":{"nodes":[]},"projects":{"nodes":[]}})
@@ -200,18 +246,18 @@ async fn live_directory_search_and_confirmed_creation_use_server_ids() -> Result
     assert_eq!(writer, "writer");
     assert_eq!(body["variables"]["input"]["projectId"], ONE);
     assert_eq!(body["variables"]["input"]["teamId"], TEAM);
-    assert!(
-        log.iter()
-            .any(|(k, b)| k == "Bearer example" && b["variables"]["id"] == "ENG-42")
-    );
+    assert!(log.iter().any(|(k, b)| {
+        k == "Bearer example"
+            && b["params"]["name"] == "get_issue"
+            && b["params"]["arguments"]["id"] == "ENG-42"
+    }));
     assert!(
         log.iter()
             .any(|(_, b)| b["variables"]["filter"]["name"]["eqIgnoreCase"] == "Checkout")
     );
-    assert!(
-        log.iter()
-            .any(|(_, b)| b["variables"]["filter"]["id"]["eq"] == ONE)
-    );
+    assert!(log.iter().any(|(_, b)| {
+        b["params"]["name"] == "get_project" && b["params"]["arguments"]["query"] == ONE
+    }));
     server.abort();
     Ok(())
 }
@@ -235,9 +281,12 @@ async fn logs_distinguish_empty_and_partial_without_request_or_response_content(
         ),
         (
             200,
-            json!({"data":projects(vec![]),"errors":[{"message":"private-error"}]}),
+            json!({"data":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false}}},"errors":[{"message":"private-error"}]}),
         ),
-        (200, json!({"data":projects(vec![])})),
+        (
+            200,
+            json!({"data":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}),
+        ),
     ]));
     let queue = replies.clone();
     let router = Router::new().route(
@@ -248,11 +297,11 @@ async fn logs_distinguish_empty_and_partial_without_request_or_response_content(
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let ask = json!({"query":"private-filter"});
+    let ask = json!({"team":"ENG"});
     let mut ok = Vec::new();
     for _ in 0..5 {
         let key = "Bearer private-secret";
-        let r = query(&client, key, "Projects", ask.clone(), None).await;
+        let r = query(&client, key, "OpenIssues", ask.clone(), None).await;
         ok.push(r.is_ok());
     }
     server.abort();
@@ -273,7 +322,7 @@ async fn logs_distinguish_empty_and_partial_without_request_or_response_content(
     ];
     for (line, fields) in lines.iter().zip(expect) {
         assert!(
-            line.contains("provider=linear") && line.contains("operation=projects"),
+            line.contains("provider=linear") && line.contains("operation=open_issues"),
             "{line}"
         );
         for field in fields {
@@ -302,7 +351,7 @@ async fn temporary_graphql_errors_retry_reads_but_never_confirmed_writes() -> Re
             let n = calls.fetch_add(1, Ordering::Relaxed);
             async move {
                 if n == 1 {
-                    Json(json!({"data":projects(vec![])}))
+                    Json(json!({"data":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}))
                 } else {
                     Json(json!({"errors":[{"extensions":{"code":"RATELIMITED"}}]}))
                 }
@@ -314,7 +363,7 @@ async fn temporary_graphql_errors_retry_reads_but_never_confirmed_writes() -> Re
     client.graphql_endpoint = Some(format!("http://{}", listener.local_addr()?));
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let key = "reader:writer";
-    query(&client, key, "Projects", json!({}), None).await?;
+    query(&client, key, "OpenIssues", json!({"team":"ENG"}), None).await?;
     let target = json!({"team":"ENG","team_id":TEAM,"project":ONE});
     assert!(
         query(
