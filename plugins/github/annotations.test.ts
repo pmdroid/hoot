@@ -121,8 +121,8 @@ test("annotations sort failures first, enforce row and page caps, and report emp
     expect(() => annotations({ check_run_id: bad }, [])).toThrow();
 });
 
-test("GitHub access has no log route and only the API origin", () => {
-  expect(access.origins).toEqual(["https://api.github.com"]);
+test("GitHub access has no log route and only the API and hosted MCP origins", () => {
+  expect(access.origins).toEqual(["https://api.github.com", "https://api.githubcopilot.com"]);
   for (const operation of Object.values(access.operations!)) {
     expect(operation.route.toLowerCase()).not.toContain("/logs");
   }

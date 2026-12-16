@@ -208,12 +208,18 @@ test("change_history is declared with existing commit and PR tools", () => {
     expect(guide).toContain(rule);
 });
 
-test("GitHub exposes no blame tool and its shared connection reads use only GET", () => {
+test("GitHub exposes no blame tool and its shared connection reads use GET or reviewed MCP reads", () => {
   expect(byName().has("github_blame_lines")).toBe(false);
   expect(Object.hasOwn(access.operations, "blame")).toBe(false);
   for (const [name, operation] of Object.entries(access.operations)) {
-    expect(operation.method, name).toBe("GET");
     expect(operation.access, name).toBe("read");
+    if ("mcp" in operation && operation.mcp) {
+      expect(operation.method, name).toBe("POST");
+      expect(operation.origin, name).toBe("https://api.githubcopilot.com");
+      expect(operation.route, name).toBe("/mcp/readonly");
+    } else {
+      expect(operation.method, name).toBe("GET");
+    }
   }
 });
 

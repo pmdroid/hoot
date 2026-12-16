@@ -262,11 +262,11 @@ export const projections = defineRestPlugin("github", {
       merged_at: text(row.merged_at),
       requested_reviewers: (Array.isArray(row?.requested_reviewers) ? row.requested_reviewers : [])
         .slice(0, 10)
-        .map((user: any) => text(user?.login, 100))
+        .map((user: any) => text(typeof user === "string" ? user : user?.login, 100))
         .filter((login: string | null): login is string => login !== null),
       requested_teams: (Array.isArray(row?.requested_teams) ? row.requested_teams : [])
         .slice(0, 10)
-        .map((team: any) => text(team?.slug, 100))
+        .map((team: any) => text(typeof team === "string" ? team : team?.slug, 100))
         .filter((slug: string | null): slug is string => slug !== null),
       head_ref: text(row?.head?.ref),
       mergeable: flag(row?.mergeable),

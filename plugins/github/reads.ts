@@ -1,6 +1,7 @@
-import type { Call, Invocation, Step } from "../../packages/sdk";
+import { mcp, type Call, type Invocation, type Step } from "../../packages/sdk";
 import { absoluteRange, iso } from "../window";
 import { decimalId, fullSha, path, project, RUN_STATUSES } from "./projection";
+import { isMcpOperation, mcpTools, type McpOperation } from "./mcp";
 import { searchQuery } from "./query";
 
 const RUN_STATUS_SET = new Set<string>(RUN_STATUSES);
@@ -13,6 +14,8 @@ const tagName = (value: unknown) =>
 function requireValue(ok: unknown): asserts ok {
   if (!ok) throw new Error("Invalid or unavailable resource");
 }
+const restOperation = (operation: string, mode: string) =>
+  isMcpOperation(operation) && mode !== "exchange" ? `${operation}_rest` : operation;
 const same = (a: unknown, b: string) =>
   typeof a === "string" && a.toLowerCase() === b.toLowerCase();
 
@@ -80,6 +83,292 @@ function call(operation: string, params: Call["params"] = {}, query: Call["query
   return { call: { operation, params, query, body: null } };
 }
 
+function mcpCall(operation: string, tool: string, args: Record<string, unknown>): Step {
+  return {
+    call: {
+      operation,
+      params: {},
+      query: {},
+      body: mcp.callTool(tool, args).body,
+    },
+  };
+}
+
+function mcpResult(reply: unknown) {
+  return mcp.result(reply) as {
+    content?: Array<{ type?: string; text?: string; resource?: Record<string, unknown> }>;
+  };
+}
+
+function payload(reply: unknown): any {
+  const result = mcpResult(reply);
+  const text = result.content?.find((block) => block?.type === "text")?.text;
+  requireValue(typeof text === "string");
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("Invalid MCP JSON");
+  }
+}
+
+function checkRepoUrl(value: unknown, owner: string, repo: string, suffix: string) {
+  if (value === undefined || value === null) return;
+  requireValue(typeof value === "string");
+  const prefix = `https://github.com/${owner}/${repo}`;
+  requireValue(value.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase());
+  requireValue(value.slice(prefix.length) === suffix);
+}
+
+function checkRepoHome(value: unknown, owner: string, repo: string) {
+  if (value === undefined || value === null) return;
+  requireValue(typeof value === "string");
+  const prefix = `https://github.com/${owner}/${repo}`;
+  requireValue(value.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase());
+  requireValue(value.length === prefix.length || "/?#".includes(value[prefix.length]));
+}
+
+function checkIssueUrl(value: unknown, owner: string, repo: string, number: unknown) {
+  if (value === undefined || value === null) return;
+  requireValue(typeof value === "string");
+  checkRepoHome(value, owner, repo);
+  const prefix = `https://github.com/${owner}/${repo}`;
+  const path = value.slice(prefix.length);
+  requireValue(path === `/issues/${number}` || path === `/pull/${number}`);
+}
+
+function uriComponent(value: string) {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function lines(text: string, start: number) {
+  requireValue(!text.includes("\0") && !text.includes("PRIVATE KEY-----"));
+  requireValue(text.length <= 1048576);
+  const out: string[] = [];
+  let offset = 0;
+  for (let line = 1; offset < text.length && out.length < 121; line++) {
+    const end = text.indexOf("\n", offset);
+    if (line >= start)
+      out.push(
+        text
+          .slice(offset, end < 0 ? undefined : end)
+          .replace(/\r$/, "")
+          .slice(0, 1002),
+      );
+    if (end < 0) break;
+    offset = end + 1;
+  }
+  return out;
+}
+
+function readTextResource(
+  reply: unknown,
+  owner: string,
+  repo: string,
+  path: string,
+  sha: string,
+  start: number,
+) {
+  const result = mcpResult(reply);
+  const blocks = result.content ?? [];
+  const resource = blocks.find((block) => block?.type === "resource")?.resource;
+  requireValue(resource && typeof resource === "object");
+  requireValue(typeof resource.text === "string" && resource.blob === undefined);
+  const uri = `repo://${owner}/${repo}/sha/${sha}/contents/${path
+    .split("/")
+    .map(uriComponent)
+    .join("/")}`;
+  requireValue(resource.uri === uri);
+  const mime = resource.mimeType;
+  requireValue(
+    typeof mime === "string" &&
+      (mime.startsWith("text/") ||
+        mime === "application/json" ||
+        mime === "application/xml" ||
+        mime.endsWith("+json") ||
+        mime.endsWith("+xml")),
+  );
+  const fileSha = blocks
+    .map((block) => block?.text?.match(/SHA: ([0-9a-f]{40})/)?.[1])
+    .find((value) => value !== undefined);
+  if (fileSha !== undefined) requireValue(fullSha(fileSha));
+  return { sha: fileSha ?? null, lines: lines(resource.text, start) };
+}
+
+function readMcpExchange(
+  op: McpOperation,
+  args: Invocation["args"],
+  steps: any[],
+  owner: string,
+  repo: string,
+  full: string,
+  base: { owner: string; repo: string },
+  defaultBranch: unknown,
+): Step {
+  requireValue(isMcpOperation(op));
+  const tool = mcpTools[op];
+  if (op === "contents") {
+    const resolved = fullSha(args.git_ref) ? args.git_ref : null;
+    if (!resolved) {
+      const ref = typeof args.git_ref === "string" && args.git_ref ? args.git_ref : defaultBranch;
+      requireValue(
+        typeof ref === "string" &&
+          ref.length > 0 &&
+          ref.length <= 200 &&
+          ref.split("/").every(segment),
+      );
+      if (!steps.length) return call("commit", { ...base, sha: ref });
+      const commit = steps[0];
+      requireValue(commit && typeof commit === "object" && fullSha(commit.sha));
+      if (revision(args.git_ref)) requireValue(commit.sha.startsWith(args.git_ref.toLowerCase()));
+      const sha = commit.sha;
+      if (steps.length === 1) return mcpCall(op, tool, { owner, repo, path: args.path, sha });
+      requireValue(steps.length === 2);
+      const data = readTextResource(steps[1], owner, repo, args.path, sha, args.start_line ?? 1);
+      return project(op, data, { ...args, owner, start: args.start_line ?? 1 });
+    }
+    if (!steps.length) return mcpCall(op, tool, { owner, repo, path: args.path, sha: resolved });
+    requireValue(steps.length === 1);
+    const data = readTextResource(steps[0], owner, repo, args.path, resolved, args.start_line ?? 1);
+    return project(op, data, { ...args, owner, start: args.start_line ?? 1 });
+  }
+  if (!steps.length) {
+    const requestArgs: Record<string, unknown> = { owner, repo };
+    switch (op) {
+      case "search":
+        requestArgs.query = `${args.query} repo:${full}`;
+        requestArgs.perPage = 10;
+        requestArgs.fields = ["path", "repository"];
+        break;
+      case "pulls":
+        requireValue(["open", "closed", "all"].includes(args.state ?? "open"));
+        requestArgs.state = args.state ?? "open";
+        requestArgs.sort = "updated";
+        requestArgs.direction = "desc";
+        requestArgs.perPage = 20;
+        requestArgs.fields = ["number", "title", "state", "user", "updated_at"];
+        break;
+      case "issues": {
+        const state = args.state ?? "open";
+        requireValue(["open", "closed", "all"].includes(state));
+        if (state !== "all") requestArgs.state = state === "open" ? "OPEN" : "CLOSED";
+        requestArgs.orderBy = "UPDATED_AT";
+        requestArgs.direction = "DESC";
+        requestArgs.perPage = 20;
+        requestArgs.fields = ["number", "title", "state", "user", "updated_at", "html_url"];
+        break;
+      }
+      case "pull":
+        requireValue(Number.isInteger(args.number) && args.number >= 1);
+        requestArgs.method = "get";
+        requestArgs.pullNumber = args.number;
+        break;
+      case "files":
+        requireValue(Number.isInteger(args.number) && args.number >= 1);
+        requestArgs.method = "get_files";
+        requestArgs.pullNumber = args.number;
+        requestArgs.page = 1;
+        requestArgs.perPage = 20;
+        break;
+      case "reviews": {
+        requireValue(Number.isInteger(args.number) && args.number >= 1);
+        const page = args.page ?? 1;
+        requireValue(Number.isInteger(page) && page >= 1 && page <= 20);
+        requestArgs.method = "get_reviews";
+        requestArgs.pullNumber = args.number;
+        requestArgs.page = page;
+        requestArgs.perPage = 30;
+        break;
+      }
+      case "issue":
+        requireValue(Number.isInteger(args.number) && args.number >= 1);
+        requestArgs.method = "get";
+        requestArgs.issue_number = args.number;
+        break;
+      case "comments": {
+        requireValue(Number.isInteger(args.number) && args.number >= 1);
+        const page = args.page ?? 1;
+        requireValue(Number.isInteger(page) && page >= 1 && page <= 20);
+        requestArgs.method = "get_comments";
+        requestArgs.issue_number = args.number;
+        requestArgs.page = page;
+        requestArgs.perPage = 20;
+        break;
+      }
+      case "release_tag":
+        requireValue(typeof args.tag === "string" && tagName(args.tag));
+        requestArgs.tag = args.tag;
+        break;
+    }
+    return mcpCall(op, tool, requestArgs);
+  }
+  requireValue(steps.length === 1);
+  const data = payload(steps[0]);
+  switch (op) {
+    case "search": {
+      requireValue(data && typeof data === "object" && Array.isArray(data.items));
+      for (const item of data.items) {
+        const repository =
+          typeof item?.repository === "string" ? item.repository : item?.repository?.full_name;
+        requireValue(same(repository, full));
+      }
+      return project("search", data, args);
+    }
+    case "pulls": {
+      requireValue(Array.isArray(data));
+      for (const row of data) {
+        checkRepoHome(row?.html_url, owner, repo);
+        if (row?.base?.repo?.full_name !== undefined)
+          requireValue(same(row.base.repo.full_name, full));
+      }
+      return project("pulls", data, args);
+    }
+    case "issues": {
+      requireValue(data && typeof data === "object" && Array.isArray(data.issues));
+      for (const row of data.issues) {
+        checkIssueUrl(row?.html_url, owner, repo, row?.number);
+      }
+      return project("issues", data.issues, args);
+    }
+    case "pull": {
+      requireValue(data && typeof data === "object" && Array.isArray(data) === false);
+      requireValue(data.number === args.number);
+      checkRepoUrl(data.html_url, owner, repo, `/pull/${args.number}`);
+      if (data.base?.repo?.full_name !== undefined)
+        requireValue(same(data.base.repo.full_name, full));
+      return project("pull", data, args);
+    }
+    case "files": {
+      requireValue(Array.isArray(data));
+      return project("files", data, args);
+    }
+    case "reviews": {
+      requireValue(Array.isArray(data));
+      return project("reviews", data, { ...args, owner, page: args.page ?? 1 });
+    }
+    case "issue": {
+      const row = data?.issue;
+      requireValue(row && typeof row === "object" && row.number === args.number);
+      checkIssueUrl(row.html_url, owner, repo, args.number);
+      return project("issue", row, args);
+    }
+    case "comments": {
+      requireValue(data && typeof data === "object" && Array.isArray(data.comments));
+      for (const row of data.comments) checkRepoHome(row?.html_url, owner, repo);
+      return project("comments", data.comments, { ...args, owner, page: args.page ?? 1 });
+    }
+    case "release_tag": {
+      requireValue(data && typeof data === "object" && !Array.isArray(data));
+      requireValue(data.tag_name === args.tag);
+      checkRepoUrl(data.html_url, owner, repo, `/releases/tag/${args.tag}`);
+      return project("release_tag", data, args);
+    }
+  }
+  throw new Error("Unknown MCP read");
+}
+
 export function read({ operation: op, args, results, connection }: Invocation): Step {
   requireValue(connection);
   const {
@@ -91,7 +380,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     requireValue(op === "setup_installations");
     return results.length
       ? { done: { data: { id: installation(results[0], owner) }, link: "" } }
-      : call(op, {}, { per_page: 100 });
+      : call(restOperation(op, mode), {}, { per_page: 100 });
   }
   const listing = op === "repositories" || op === "setup_repositories";
   const { repo, number, git_ref: ref } = args;
@@ -323,12 +612,25 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     });
     if (setup) requireValue(rows.length > 0);
     if (listing) return project(op, { repositories }, { ...args, owner, page: current });
-    if (!rows.some((row) => same(row.name, repo))) {
+    const matched = rows.find((row) => same(row.name, repo));
+    if (!matched) {
       requireValue(rows.length === limit);
       continue;
     }
     const base = { owner, repo },
       full = owner + "/" + repo;
+    if (mode === "exchange" && isMcpOperation(op)) {
+      return readMcpExchange(
+        op,
+        args,
+        results.slice(i),
+        owner,
+        repo,
+        full,
+        base,
+        matched.default_branch,
+      );
+    }
     if (op === "runs") {
       const query = (p: number) => {
         const q: Record<string, unknown> = {
@@ -342,7 +644,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
       };
       const pages = results.slice(i);
       requireValue(pages.length <= 6 && results.length <= 12);
-      if (!pages.length) return call(op, base, query(runsPage));
+      if (!pages.length) return call(restOperation(op, mode), base, query(runsPage));
       let rawCount = 0;
       for (const p of pages) {
         requireValue(Array.isArray(p?.workflow_runs));
@@ -358,7 +660,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
       const outArgs = { ...args, start: runsStart, end: runsEnd, page: runsPage };
       if (more && pages.length < 6 && next <= 20)
         return results.length < 12
-          ? call(op, base, query(next))
+          ? call(restOperation(op, mode), base, query(next))
           : project(op, { pages, budget_stopped: true }, outArgs);
       return project(op, { pages, budget_stopped: false }, outArgs);
     }
@@ -366,7 +668,8 @@ export function read({ operation: op, args, results, connection }: Invocation): 
       const pages = results.slice(i);
       requireValue(pages.length <= 4 && results.length <= 12);
       const params = { ...base, run_id: args.run_id, attempt: attNum };
-      if (!pages.length) return call(op, params, { per_page: 50, page: jobsPage });
+      if (!pages.length)
+        return call(restOperation(op, mode), params, { per_page: 50, page: jobsPage });
       let rawCount = 0;
       for (const p of pages) {
         requireValue(Array.isArray(p?.jobs));
@@ -382,7 +685,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
       const outArgs = { ...args, page: jobsPage };
       if (more && pages.length < 4 && next <= 20)
         return results.length < 12
-          ? call(op, params, { per_page: 50, page: next })
+          ? call(restOperation(op, mode), params, { per_page: 50, page: next })
           : project(op, { pages, budget_stopped: true }, outArgs);
       return project(op, { pages, budget_stopped: false }, outArgs);
     }
@@ -398,12 +701,12 @@ export function read({ operation: op, args, results, connection }: Invocation): 
       };
       if (!raw.length)
         return pinned
-          ? call(op, base, query(ref as string))
-          : call(op, base, { sha: ref as string, per_page: 1 });
+          ? call(restOperation(op, mode), base, query(ref as string))
+          : call(restOperation(op, mode), base, { sha: ref as string, per_page: 1 });
       if (!pinned && raw.length === 1) {
         const pin = raw[0];
         requireValue(Array.isArray(pin) && pin.length === 1 && fullSha(pin[0]?.sha));
-        return call(op, base, query(pin[0].sha));
+        return call(restOperation(op, mode), base, query(pin[0].sha));
       }
       requireValue(raw.length <= 2 && results.length <= 12);
       const data = raw[raw.length - 1];
@@ -429,13 +732,17 @@ export function read({ operation: op, args, results, connection }: Invocation): 
     if (i === results.length) {
       switch (op) {
         case "commit":
-          return call(op, { ...base, sha: args.sha });
+          return call(restOperation(op, mode), { ...base, sha: args.sha });
         case "compare":
-          return call(op, { ...base, range: args.base + "..." + args.head });
+          return call(restOperation(op, mode), { ...base, range: args.base + "..." + args.head });
         case "search":
-          return call(op, {}, { q: args.query + " repo:" + full, per_page: 10 });
+          return call(
+            restOperation(op, mode),
+            {},
+            { q: args.query + " repo:" + full, per_page: 10 },
+          );
         case "contents":
-          return call(op, { ...base, path: args.path }, ref ? { ref } : {});
+          return call(restOperation(op, mode), { ...base, path: args.path }, ref ? { ref } : {});
         case "checks":
           return call(
             op,
@@ -443,17 +750,21 @@ export function read({ operation: op, args, results, connection }: Invocation): 
             { per_page: 50, page: checksPage, filter: checksFilter },
           );
         case "workflows":
-          return call(op, base, { per_page: 30, page: wfPage });
+          return call(restOperation(op, mode), base, { per_page: 30, page: wfPage });
         case "run":
-          return call(op, { ...base, run_id: args.run_id });
+          return call(restOperation(op, mode), { ...base, run_id: args.run_id });
         case "attempt":
-          return call(op, { ...base, run_id: args.run_id, attempt: attNum });
+          return call(restOperation(op, mode), { ...base, run_id: args.run_id, attempt: attNum });
         case "job":
-          return call(op, { ...base, job_id: args.job_id });
+          return call(restOperation(op, mode), { ...base, job_id: args.job_id });
         case "commit_pulls":
-          return call(op, { ...base, sha: args.sha });
+          return call(restOperation(op, mode), { ...base, sha: args.sha });
         case "statuses":
-          return call(op, { ...base, sha: args.sha }, { per_page: 100, page: statusesPage });
+          return call(
+            restOperation(op, mode),
+            { ...base, sha: args.sha },
+            { per_page: 100, page: statusesPage },
+          );
         case "annotations":
           return call(
             op,
@@ -486,39 +797,59 @@ export function read({ operation: op, args, results, connection }: Invocation): 
             },
           );
         case "comments":
-          return call(op, { ...base, number }, { per_page: 20, page: commentsPage });
+          return call(
+            restOperation(op, mode),
+            { ...base, number },
+            { per_page: 20, page: commentsPage },
+          );
         case "labels":
-          return call(op, base, { per_page: 100, page: labelsPage });
+          return call(restOperation(op, mode), base, { per_page: 100, page: labelsPage });
         case "milestones":
-          return call(op, base, { state: milestonesState, per_page: 30 });
+          return call(restOperation(op, mode), base, { state: milestonesState, per_page: 30 });
         case "reviews":
-          return call(op, { ...base, number }, { per_page: 30, page: reviewsPage });
+          return call(
+            restOperation(op, mode),
+            { ...base, number },
+            { per_page: 30, page: reviewsPage },
+          );
         case "review_comments":
-          return call(op, { ...base, number }, { per_page: 100, page: threadsPage });
+          return call(
+            restOperation(op, mode),
+            { ...base, number },
+            { per_page: 100, page: threadsPage },
+          );
         case "releases":
-          return call(op, base, { per_page: 30, page: releasesPage });
+          return call(restOperation(op, mode), base, { per_page: 30, page: releasesPage });
         case "release_tag":
-          return call(op, { ...base, tag: args.tag });
+          return call(restOperation(op, mode), { ...base, tag: args.tag });
         case "tag_commit":
-          return call(op, { ...base, ref: "tags/" + args.tag });
+          return call(restOperation(op, mode), { ...base, ref: "tags/" + args.tag });
         case "environments":
-          return call(op, base, { per_page: 30 });
+          return call(restOperation(op, mode), base, { per_page: 30 });
         case "deployments": {
           const query: Record<string, unknown> = { per_page: 30, page: deploymentsPage };
           if (args.environment !== undefined) query.environment = args.environment;
           if (args.sha !== undefined) query.sha = args.sha;
-          return call(op, base, query);
+          return call(restOperation(op, mode), base, query);
         }
         case "deployment_statuses":
-          return call(op, { ...base, deployment_id: args.deployment_id }, { per_page: 100 });
+          return call(
+            restOperation(op, mode),
+            { ...base, deployment_id: args.deployment_id },
+            { per_page: 100 },
+          );
         case "pulls":
         case "issues":
-          return call(op, base, { state: args.state ?? "open", sort: "updated", per_page: 20 });
+          return call(restOperation(op, mode), base, {
+            state: args.state ?? "open",
+            sort: "updated",
+            per_page: 20,
+          });
         case "files":
-          return call(op, { ...base, number }, { per_page: 20 });
+          return call(restOperation(op, mode), { ...base, number }, { per_page: 20 });
         case "issue":
         case "pull":
-          return call(op, { ...base, number });
+          return call(restOperation(op, mode), { ...base, number });
         default:
           throw new Error("Unknown read");
       }

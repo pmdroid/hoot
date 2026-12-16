@@ -117,6 +117,29 @@ What depends on the model following the guide:
 
 The host does not rewrite model prose. If a model ignores a partial result and calls the day clean, Hoot still records the result as partial and the remaining wording is only model guidance.
 
+## GitHub hosted MCP pilot
+
+For the existing GitHub App connection only, selected read operations use the read-only hosted GitHub MCP endpoint at `https://api.githubcopilot.com/mcp/readonly`. Hoot still signs the App JWT only for `https://api.github.com/app/installations/{installation}/access_tokens`, then sends only the short-lived installation token to the MCP endpoint. The installation repository listing prerequisite still runs before each hosted read, and the exchange requests only read permissions. User OAuth connections and all retained operations keep using the REST API.
+
+| Hoot operation | Hosted remote tool | Inputs | Notes |
+| --- | --- | --- | --- |
+| `pull` | `pull_request_read` | `method: "get"`, `owner`, `repo`, `pullNumber` | Missing `merge_commit_sha`, `mergeable` and team reviewers project as `null`/empty. |
+| `files` | `pull_request_read` | `method: "get_files"`, `owner`, `repo`, `pullNumber`, `page`, `perPage` | Patches are discarded; only path, status and change counts are projected. |
+| `reviews` | `pull_request_read` | `method: "get_reviews"`, `owner`, `repo`, `pullNumber`, `page`, `perPage` | Same review fields and redaction as REST. |
+| `pulls` | `list_pull_requests` | `owner`, `repo`, `state`, `sort`, `direction`, `perPage`, `fields` | Requested fields are limited to the brief projection. |
+| `issue` | `issue_read` | `method: "get"`, `owner`, `repo`, `issue_number` | Same numbers as pull requests; returned URL must match the approved repository. |
+| `issues` | `list_issues` | `owner`, `repo`, `state`, `orderBy`, `direction`, `perPage`, `fields` | GraphQL cursor list; returns issues only. |
+| `comments` | `issue_read` | `method: "get_comments"`, `owner`, `repo`, `issue_number`, `page`, `perPage` | Works for issue and pull request numbers. |
+| `search` | `search_code` | `query` with fixed `repo:owner/repo`, `perPage`, `fields` | Cross-repository results are rejected. |
+| `contents` | `get_file_contents` | `owner`, `repo`, `path`, `sha` | The requested ref (or the repository default branch) is first resolved to a commit SHA through the REST commit read. The returned resource URI must match the approved repository, path and SHA; binary, secret and private-key content is rejected. |
+| `release_tag` | `get_release_by_tag` | `owner`, `repo`, `tag` | Returned release must match the approved repository and tag; `created_at` and `target_commitish` are absent from the current remote projection. |
+
+Retained REST operations in the GitHub App path are installation discovery (`setup_installations`, `installations`, `user_repositories`, `repositories`, `setup_repositories`), commit and comparison reads including `commit`, `commits`, `compare` and `commit_pulls` (the remote commit tools omit parent SHAs and there is no comparison tool), issue and pull request search (`search_issues`; the remote issue search is semantic rather than the exact query builder), review threads (`review_comments`; cursor pagination does not map to page numbers), labels and milestones (paging and milestone state coverage differ), releases list (`releases`; missing created and target fields), tag resolution (`tag_commit`; no commit timestamp), and every CI and deployment operation (`checks`, `workflows`, `runs`, `run`, `attempt`, `jobs`, `job`, `statuses`, `annotations`, `environments`, `deployments`, `deployment_statuses`).
+
+Capability inventory was captured from the read-only endpoint: MCP protocol negotiation advertises `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`, and Hoot prefers `2026-07-28`; `tools/list` returned one complete page of 28 read-only tools with `readOnlyHint: true`, and `tools/call` responses contain JSON text plus `structuredContent`. The remote schemas mark `owner` and `repo` with `x-mcp-header` and require `Mcp-Param-*` request headers under `2026-07-28`. The merged broker/rmcp connection caches tool schemas only after a `tools/list` response on the same connection and Hoot opens a fresh connection per operation; until that shared SDK behavior is updated, a real `tools/call` for tools with `owner`/`repo` fails with a header mismatch. This is a shared SDK blocker documented for follow-up, not a provider-specific Rust change; REST remains the rollback path.
+
+Rollout and rollback: keep the REST fallback available by switching the affected GitHub connection to user OAuth, or disable the hosted MCP operation declarations and approval entries in a reviewed bundle to return every operation to REST. No schema migration, provider-specific Rust code or React changes are required. Rotate the GitHub App key and revoke the installation token if a deployment is rolled back.
+
 ## Generated Apps screen
 
 The GitHub card and setup screen are declared in [plugins/github/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/github/setup.ts) and drawn by the shared Apps renderer. The screen asks for the GitHub App with its App ID, slug, owner and PEM file, or the App's user OAuth with an owner login. **Install on GitHub** starts the installation and **List repositories** tests it. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
