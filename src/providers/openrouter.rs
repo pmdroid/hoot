@@ -23,6 +23,7 @@ pub(crate) use budget::Budget;
 
 const MODELS: &str = "https://openrouter.ai/api/v1/models/user?output_modalities=all";
 pub(crate) const CHAT: &str = "https://openrouter.ai/api/v1/chat/completions";
+pub(crate) const EMBEDDINGS: &str = "https://openrouter.ai/api/v1/embeddings";
 const MAX_OUTPUT: u64 = 1800;
 const PROMPT_USD_PER_MILLION: u64 = 20;
 const OUTPUT_USD_PER_MILLION: u64 = 80;

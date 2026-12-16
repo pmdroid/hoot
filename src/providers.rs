@@ -105,6 +105,19 @@ impl Providers for Client {
     async fn chat(&self, key: &str, request: &Value) -> Result<Value> {
         self.completion(key, request).await
     }
+    async fn embed(&self, key: &str, request: &Value) -> Result<Value> {
+        ensure!(
+            request["model"].is_string() && request["input"].is_array(),
+            "invalid embedding request"
+        );
+        self.request(
+            "openrouter.embedding",
+            self.http.post(openrouter::EMBEDDINGS).json(request),
+            key,
+            256 * 1024,
+        )
+        .await
+    }
 }
 
 impl Client {
@@ -135,14 +148,14 @@ impl Client {
             .map_err(|_| retry::temporary().context(Fault::new(Class::Busy, "provider busy")))?;
         let start = Instant::now();
         let req = request.bearer_auth(key);
-        let chat = operation == "openrouter.chat";
-        let result = if chat {
+        let direct = matches!(operation, "openrouter.chat" | "openrouter.embedding");
+        let result = if direct {
             receive(req.send(), max_bytes, retry::deadline()).await
         } else {
             retry::read(operation, req, max_bytes).await
         };
         let (provider, name) = crate::diag::split(operation);
-        crate::diag::provider(provider, name, start, &result, !chat, true);
+        crate::diag::provider(provider, name, start, &result, !direct, true);
         result
     }
 }

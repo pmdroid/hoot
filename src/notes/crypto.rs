@@ -7,7 +7,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-pub(super) fn tag(config: &Config, value: impl Serialize) -> Result<Vec<u8>> {
+pub(crate) fn tag(config: &Config, value: impl Serialize) -> Result<Vec<u8>> {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&config.key).map_err(|_| Error::Storage)?;
     mac.update(b"hoot/notes/v1");
     mac.update(

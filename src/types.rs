@@ -399,4 +399,11 @@ pub trait Providers: Send + Sync {
         key: &str,
         request: &serde_json::Value,
     ) -> anyhow::Result<serde_json::Value>;
+    async fn embed(
+        &self,
+        _key: &str,
+        _request: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        anyhow::bail!("embedding unavailable")
+    }
 }

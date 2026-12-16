@@ -1,3 +1,5 @@
+pub(crate) mod semantic;
+
 use crate::{
     App, Job,
     notes::{Audience, File},
@@ -111,6 +113,63 @@ fn ranked(files: Vec<File>, query: &str, configured: &str) -> Vec<File> {
     }
     hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
     hits.into_iter().map(|(_, f)| f).collect()
+}
+
+fn fuse(lexical: Vec<File>, files: &[File], semantic: &[(uuid::Uuid, i64)]) -> Vec<File> {
+    let lex: std::collections::HashMap<uuid::Uuid, usize> =
+        lexical.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    let sem: std::collections::HashMap<uuid::Uuid, usize> = semantic
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (id, revision))| {
+            files
+                .iter()
+                .any(|f| f.id == *id && f.current.revision == *revision)
+                .then_some((*id, i))
+        })
+        .collect();
+    let weight = |rank: usize| 1_000_000u64 / (60 + rank as u64);
+    let mut selected: Vec<(u64, usize, usize, &File)> = files
+        .iter()
+        .filter_map(|file| {
+            let l = lex.get(&file.id).copied();
+            let s = sem.get(&file.id).copied();
+            (l.is_some() || s.is_some()).then(|| {
+                (
+                    l.map_or(0, weight) + s.map_or(0, weight),
+                    l.unwrap_or(usize::MAX),
+                    s.unwrap_or(usize::MAX),
+                    file,
+                )
+            })
+        })
+        .collect();
+    selected.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.path.cmp(&b.3.path))
+    });
+    selected.into_iter().map(|(_, _, _, f)| f.clone()).collect()
+}
+
+async fn rank_with_semantic(
+    app: &App,
+    job: &Job,
+    files: &mut Vec<File>,
+    query: &str,
+) -> Option<Vec<File>> {
+    let lexical = ranked(files.clone(), query, &job.environment);
+    if !app.config.semantic.enabled || files.is_empty() || !job.channel.starts_with('C') {
+        return Some(lexical);
+    }
+    let Some(candidates) = semantic::candidates(app, job, files, query).await else {
+        return Some(lexical);
+    };
+    let fresh = visible(app, job).await?;
+    *files = fresh;
+    let lexical = ranked(files.clone(), query, &job.environment);
+    Some(fuse(lexical, files, &candidates))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,7 +345,8 @@ impl Session {
 }
 
 async fn build_snapshot(app: &App, job: &Job, id: &Identity, targets: Targets) -> Option<Snapshot> {
-    let files = visible(app, job).await?;
+    let mut files = visible(app, job).await?;
+    let selected = rank_with_semantic(app, job, &mut files, &job.text).await?;
     let index_bytes = Targets::bytes(targets.index).min(crate::notes::index::MAX_BYTES);
     let index = if files.is_empty() || index_bytes == 0 {
         String::new()
@@ -294,7 +354,6 @@ async fn build_snapshot(app: &App, job: &Job, id: &Identity, targets: Targets) -
         crate::notes::index::from_files(&files, index_bytes)
     };
     let detail_bytes = Targets::bytes(targets.detail);
-    let selected = ranked(files.clone(), &job.text, &job.environment);
     let mut matches = Vec::new();
     let mut used = 0usize;
     if detail_bytes > 0 {
@@ -387,11 +446,11 @@ pub(crate) async fn lookup(
     if limit < 256 {
         return None;
     }
-    let files = visible(app, job).await?;
+    let mut files = visible(app, job).await?;
     let selected = if let Some(path) = path {
         files.into_iter().filter(|f| f.path == path).collect()
     } else {
-        ranked(files, query, &job.environment)
+        rank_with_semantic(app, job, &mut files, query).await?
     };
     let mut entries = Vec::new();
     let mut pins = Vec::new();
@@ -645,6 +704,7 @@ pub(crate) fn fit(body: &mut Value, cap: usize) {
 }
 
 #[cfg(test)]
+#[rustfmt::skip]
 mod tests {
     use super::*;
     use crate::notes::Version;
@@ -696,5 +756,182 @@ mod tests {
             )
             .is_empty()
         );
+    }
+    use crate::{fixtures, notes::{Audience, Scope, Source, maintenance::Draft, store::Store}, worker::TEST_MAINTENANCE};
+    use sqlx::PgPool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    struct FixedEmbedding { calls: AtomicUsize, delay_ms: u64, fail: AtomicBool }
+    impl FixedEmbedding {
+        fn new() -> Arc<Self> { Arc::new(Self { calls: AtomicUsize::new(0), delay_ms: 0, fail: AtomicBool::new(false) }) }
+        fn calls(&self) -> usize { self.calls.load(Ordering::SeqCst) }
+    }
+    fn fixed_vector(text: &str, dims: usize) -> Vec<f32> {
+        let text = text.to_ascii_lowercase();
+        let groups: &[&[&str]] = &[
+            &["invoice","invoices","billing","receipt","receipts","payment","payments"],
+            &["session","sessions","redis","cache","cached"],
+            &["login","logins","auth","authentication","token","tokens"],
+        ];
+        let mut vector = vec![0.0f32; dims];
+        for (i, group) in groups.iter().enumerate().take(dims) {
+            if group.iter().any(|word| text.contains(word)) { vector[i] = 1.0; }
+        }
+        if vector.iter().all(|v| *v == 0.0) { vector[0] = 0.01; }
+        vector
+    }
+    #[async_trait::async_trait]
+    impl semantic::Embedder for FixedEmbedding {
+        async fn embed(&self, _: &App, _: &Job, _: &str, dims: usize, text: &str) -> anyhow::Result<Vec<f32>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.delay_ms > 0 { tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await; }
+            anyhow::ensure!(!self.fail.load(Ordering::SeqCst), "embedding failed");
+            Ok(fixed_vector(text, dims))
+        }
+    }
+    async fn workspace(app: &App, channel: &str) -> crate::Workspace {
+        sqlx::query_as("SELECT * FROM channel_workspace WHERE channel=$1").bind(channel).fetch_one(&app.db).await.unwrap()
+    }
+    async fn semantic_db(db: PgPool) -> (App, Arc<FixedEmbedding>) {
+        let mut app = fixtures::app(db).await;
+        sqlx::raw_sql(concat!("UPDATE workspace SET active=true,channel='C1',scope_revision=1,lin", "ear_scope='workspace',project_id='42',tools=true;
+            INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
+            VALUES ('T1',1,'C1','one',true,1,'mentions','{}'),('T1',1,'C3','three',true,2,'mentions','{}')")).execute(&app.db).await.unwrap();
+        let embed = FixedEmbedding::new();
+        let cfg = Arc::get_mut(&mut app.config).unwrap();
+        cfg.semantic.enabled = true; cfg.semantic.dimensions = 4; cfg.semantic.timeout_ms = 750;
+        app.embeddings = embed.clone();
+        (app, embed)
+    }
+    async fn channel_source(app: &App, channel: &str, revision: i64) -> Source {
+        let w = workspace(app, channel).await;
+        Source { scope: Scope::Channel { channel: channel.into(), revision }, run: uuid::Uuid::new_v4(), actor: Some("U2".into()),
+            grants: vec![w.grant(concat!("lin", "ear"), crate::Access::Read).unwrap().clone()], team_id: "T1".into(), app_id: "A1".into(),
+            generation: 1, event_micros: None, verified_at: chrono::Utc::now(), expires_at: chrono::Utc::now() + chrono::Duration::days(1) }
+    }
+    async fn seed_note(app: &App, channel: &str, revision: i64, path: &str, markdown: &str) -> File {
+        let source = channel_source(app, channel, revision).await;
+        let scope = source.scope.clone();
+        let audience = Audience { scope: &scope, actor: "U2", pinned: None };
+        let ticket = TEST_MAINTENANCE.admit(app, &audience, path, source).await.unwrap();
+        let title = path.trim_end_matches(".md").rsplit('/').next().unwrap();
+        TEST_MAINTENANCE.publish(app, &audience, &ticket, Draft { title: title.into(), markdown: markdown.into(), link: None, expected: None,
+            expires_at: crate::notes::durable_expiry(&app.config, chrono::Utc::now()) }).await.unwrap();
+        audience.read(app, path).await.unwrap().unwrap()
+    }
+    async fn job_for(app: &App, channel: &str, revision: i64, text: &str) -> Job {
+        let w = workspace(app, channel).await;
+        let mut job = fixtures::job("100.000001");
+        job.channel = channel.into(); job.scope_revision = revision; job.text = text.into();
+        job.grants = Some(sqlx::types::Json(w.approved().cloned().collect()));
+        job
+    }
+    async fn vector_table(db: &PgPool) -> bool {
+        let available: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_available_extensions WHERE name='vector')").fetch_one(db).await.unwrap();
+        if !available { return false; }
+        sqlx::raw_sql(include_str!("../migrations/optional/0047_memory_semantic.sql")).execute(db).await.unwrap();
+        true
+    }
+    async fn matches(app: &App, job: &Job, query: &str) -> Vec<String> {
+        let Some(data) = lookup(app, job, query, None, 65536).await else { return Vec::new(); };
+        serde_json::from_str::<Value>(&data).unwrap()["matches"].as_array().unwrap().iter()
+            .map(|m| m["path"].as_str().unwrap().to_owned()).collect()
+    }
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn default_boot_succeeds_without_vector_extension(db: PgPool) {
+        let (app, embed) = semantic_db(db).await;
+        let table: Option<String> = sqlx::query_scalar("SELECT to_regclass('memory_vectors')::text").fetch_one(&app.db).await.unwrap();
+        assert_eq!(table, None);
+        assert!(!semantic::available(&app.db).await);
+        let scope = Scope::Channel { channel: "C1".into(), revision: 1 };
+        let audience = Audience { scope: &scope, actor: "U2", pinned: None };
+        semantic::maintain(&app).await.unwrap();
+        assert!(audience.index(&app).await.unwrap().starts_with("# MEMORY.md"));
+        assert_eq!(embed.calls(), 0);
+    }
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn disabled_mode_produces_zero_embedding_calls(db: PgPool) {
+        let (mut app, embed) = semantic_db(db).await;
+        seed_note(&app, "C1", 1, "services/billing.md", "Customers receive monthly invoices by email.").await;
+        Arc::get_mut(&mut app.config).unwrap().semantic.enabled = false;
+        let job = job_for(&app, "C1", 1, "How are customer receipts handled?").await;
+        assert!(matches(&app, &job, "How are customer receipts handled?").await.is_empty());
+        let scope = Scope::Channel { channel: "C1".into(), revision: 1 };
+        let files = Audience { scope: &scope, actor: "U2", pinned: None }.search(&app, "").await.unwrap();
+        assert_eq!(semantic::candidates(&app, &job, &files, "receipts").await, None);
+        assert_eq!(embed.calls(), 0);
+    }
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn semantic_recall_acceptance(db: PgPool) {
+        if !vector_table(&db).await { return; }
+        let (mut app, embed) = semantic_db(db).await;
+        let original_model = app.config.semantic.model.clone();
+        seed_note(&app, "C1", 1, "services/billing.md", "Customers receive monthly invoices by email.").await;
+        seed_note(&app, "C1", 1, "services/checkout.md", "Checkout stores browser sessions in Redis.").await;
+        seed_note(&app, "C1", 1, "issues/pas-4091.md", "PAS-4091 tracks semantic retrieval for memory.").await;
+        let job = job_for(&app, "C1", 1, "How are customer receipts handled?").await;
+        let paraphrase = matches(&app, &job, "How are customer receipts handled?").await;
+        assert_eq!(paraphrase.first().map(String::as_str), Some("services/billing.md"));
+        assert!(embed.calls() >= 2);
+        assert!(matches(&app, &job, "PAS-4091").await.contains(&"issues/pas-4091.md".into()));
+        let old_count: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_vectors WHERE dimensions=4").fetch_one(&app.db).await.unwrap();
+        assert!(old_count > 0);
+        embed.fail.store(true, Ordering::SeqCst);
+        let cfg = Arc::get_mut(&mut app.config).unwrap();
+        cfg.semantic.model = "other/embedding".into(); cfg.semantic.dimensions = 8;
+        assert!(!matches(&app, &job, "How are customer receipts handled?").await.contains(&"services/billing.md".into()));
+        let still: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_vectors WHERE dimensions=4").fetch_one(&app.db).await.unwrap();
+        assert_eq!(still, old_count);
+        embed.fail.store(false, Ordering::SeqCst);
+        let cfg = Arc::get_mut(&mut app.config).unwrap();
+        cfg.semantic.model = original_model; cfg.semantic.dimensions = 4; cfg.semantic.timeout_ms = 5;
+        app.embeddings = Arc::new(FixedEmbedding { calls: AtomicUsize::new(0), delay_ms: 80, fail: AtomicBool::new(false) });
+        let scope = Scope::Channel { channel: "C1".into(), revision: 1 };
+        let visible_files = Audience { scope: &scope, actor: "U2", pinned: None }.search(&app, "").await.unwrap();
+        let expected: Vec<String> = ranked(visible_files, "Checkout Redis", "production").into_iter().map(|f| f.path).collect();
+        assert!(!expected.is_empty());
+        assert_eq!(matches(&app, &job, "Checkout Redis").await, expected);
+    }
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn cross_audience_nearest_neighbor_is_excluded(db: PgPool) {
+        if !vector_table(&db).await { return; }
+        let (app, _) = semantic_db(db).await;
+        seed_note(&app, "C1", 1, "services/c1-checkout.md", "Checkout stores browser sessions in Redis.").await;
+        seed_note(&app, "C3", 2, "services/c3-billing.md", "Customers receive monthly invoices and receipts.").await;
+        let q = "How are customer receipts handled?";
+        let job3 = job_for(&app, "C3", 2, q).await;
+        assert_eq!(matches(&app, &job3, q).await.first().map(String::as_str), Some("services/c3-billing.md"));
+        let job1 = job_for(&app, "C1", 1, q).await;
+        let got1 = matches(&app, &job1, q).await;
+        assert!(got1.contains(&"services/c1-checkout.md".into()));
+        assert!(!got1.contains(&"services/c3-billing.md".into()));
+    }
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn old_index_cannot_republish_and_disabled_purges_vectors(db: PgPool) {
+        if !vector_table(&db).await { return; }
+        let (mut app, _) = semantic_db(db).await;
+        let file = seed_note(&app, "C1", 1, "services/billing.md", "Customers receive monthly invoices by email.").await;
+        let scope = Scope::Channel { channel: "C1".into(), revision: 1 };
+        let key = scope.key(&app.config).unwrap();
+        let model = semantic::model_key(&app.config, &app.config.semantic.model, 4).unwrap();
+        let vector = fixed_vector("services/billing.md billing invoices", 4);
+        assert!(semantic::insert(&app, &key, &model, 4, &file, &vector).await.unwrap());
+        let source = channel_source(&app, "C1", 1).await;
+        let audience = Audience { scope: &scope, actor: "U2", pinned: None };
+        Store::new(&app, &audience, source).delete(uuid::Uuid::new_v4(), "services/billing.md", (file.id, file.current.revision)).await.unwrap();
+        sqlx::query("DELETE FROM memory_vectors").execute(&app.db).await.unwrap();
+        assert!(!semantic::insert(&app, &key, &model, 4, &file, &vector).await.unwrap());
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_vectors").fetch_one(&app.db).await.unwrap(), 0);
+        let kept = seed_note(&app, "C1", 1, "services/checkout.md", "Checkout stores browser sessions in Redis.").await;
+        assert!(semantic::insert(&app, &key, &model, 4, &kept, &vector).await.unwrap());
+        Arc::get_mut(&mut app.config).unwrap().semantic.enabled = false;
+        crate::notes::maintain(&app).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_vectors").fetch_one(&app.db).await.unwrap(), 0);
+        assert!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files").fetch_one(&app.db).await.unwrap() >= 1);
+        assert!(audience.search(&app, "").await.unwrap().iter().any(|f| f.path == "services/checkout.md"));
     }
 }

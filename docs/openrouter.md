@@ -47,7 +47,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 ## Memory learning, consolidation and recall budgets
 
-The default installation needs no embedding or vector provider. Memory writes, learning, revision history, lexical search and prompt recall use PostgreSQL and the selected OpenRouter chat route only. An optional semantic provider is not required for baseline rollout; its failure must leave lexical recall and note writes available.
+The default installation needs no embedding or vector provider. Memory writes, learning, revision history, lexical search and prompt recall use PostgreSQL and the selected OpenRouter chat route only. An optional semantic provider is not required for baseline rollout; its failure must leave lexical recall and note writes available. Operators may explicitly opt in to bounded semantic recall through the same key; see [optional semantic recall](installation.md) for provider exposure, pgvector DDL, grants and rollback.
 
 After each confirmed Slack delivery, background learning may make one tool-free completion per bounded chunk (at most two chunks per job) on `HOOT_LEARNING_MODEL` (default `google/gemini-2.5-flash-lite`). Routes must support required tool choice, deny data collection, have no fixed request fee and stay within USD 0.20/M input and USD 0.80/M output. Output is capped at 256 tokens; calls time out after six seconds and jobs after 20. Responses over USD 0.0019, missing usage, refusals, truncation and malformed submissions are discarded. Provider failures do not retry or double bill, and the delivered Slack reply remains confirmed. Inspect `notes.extract` (`count`, `cost`), `notes.learn` outcomes and `notes.claim` failures; logs contain no note text.
 

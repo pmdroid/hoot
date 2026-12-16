@@ -61,6 +61,8 @@ pub struct App {
     pub setup: Arc<settings::setup::Setup>,
     /// The reviewed tool manifest compiled into this binary.
     pub(crate) tools: Arc<agent::Catalog>,
+    /// Optional semantic embedder. Never called while semantic recall is off.
+    pub(crate) embeddings: Arc<dyn recall::semantic::Embedder>,
 }
 
 impl App {
@@ -99,6 +101,7 @@ impl App {
             renderer: Arc::new(artifacts::Chromium),
             setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
+            embeddings: Arc::new(recall::semantic::RigEmbedder),
         })
     }
 }
