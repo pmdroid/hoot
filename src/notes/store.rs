@@ -167,7 +167,7 @@ impl<'a> Store<'a> {
             current: current.clone(), history: Vec::new() };
         let row = crypto::Row::seal(&self.app.config, &m.scope, &sealed)?;
         let moved = sqlx::query(
-            "UPDATE note_files SET revision=$4,expires_at=$5,sealed=$6,path_key=$7
+            "UPDATE note_files SET revision=$4,expires_at=$5,sealed=$6,path_key=$7,contributors=NULL
              WHERE scope=$1 AND id=$2 AND revision=$3",
         ).bind(&m.scope).bind(old.id).bind(old.current.revision).bind(revision)
             .bind(current.expires_at).bind(row.sealed).bind(&new_key).execute(&mut *m.tx).await?;

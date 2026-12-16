@@ -81,11 +81,44 @@ impl Threads {
     }
 }
 
+#[rustfmt::skip]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Consolidation {
+    pub enabled: bool, pub change_threshold: i64, pub interval_secs: i64,
+    pub max_files: usize, pub budget_micros: u64, pub timeout_secs: u64,
+}
+#[rustfmt::skip]
+impl Default for Consolidation {
+    fn default() -> Self { Self { enabled: true, change_threshold: 2, interval_secs: 86_400, max_files: 8, budget_micros: 1_900, timeout_secs: 8 } }
+}
+#[rustfmt::skip]
+impl Consolidation {
+    fn from_env() -> Result<Self> {
+        let default = Self::default();
+        let number = |name: &str, min: u64, max: u64, fallback: u64| -> Result<u64> {
+            let Some(raw) = env::var_os(name) else { return Ok(fallback); };
+            raw.to_str().and_then(|s| s.parse::<u64>().ok()).filter(|n| (min..=max).contains(n))
+                .with_context(|| format!("{name} must be an integer from {min} to {max}"))
+        };
+        Ok(Self {
+            enabled: match env::var("HOOT_CONSOLIDATION_ENABLED").as_deref() {
+                Ok("0" | "false") => false, Ok("1" | "true") | Err(_) => true,
+                Ok(_) => anyhow::bail!("HOOT_CONSOLIDATION_ENABLED must be true or false"),
+            },
+            change_threshold: number("HOOT_CONSOLIDATION_THRESHOLD", 1, 1000, default.change_threshold as u64)? as i64,
+            interval_secs: number("HOOT_CONSOLIDATION_INTERVAL_SECS", 1, 2_592_000, default.interval_secs as u64)? as i64,
+            max_files: number("HOOT_CONSOLIDATION_MAX_FILES", 2, 8, default.max_files as u64)? as usize,
+            budget_micros: number("HOOT_CONSOLIDATION_BUDGET_MICROS", 0, 1_900, default.budget_micros)?,
+            timeout_secs: number("HOOT_CONSOLIDATION_TIMEOUT_SECS", 1, 60, default.timeout_secs)?,
+        })
+    }
+}
 pub struct Config {
     pub(crate) mcp_reads: crate::broker::mcp::reads::Policy,
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
     pub threads: Threads,
     pub notes: crate::notes::Quotas,
+    pub consolidation: Consolidation,
     pub limits: crate::limits::Policy,
     pub team_id: String,
     pub app_id: String,
@@ -144,6 +177,7 @@ impl Config {
         Ok(Self {
             threads: Threads::parse(|name| env::var_os(name))?,
             notes: crate::notes::Quotas::from_env()?,
+            consolidation: Consolidation::from_env()?,
             limits: crate::limits::Policy::from_env()?,
             database_url,
             generation,

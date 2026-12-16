@@ -45,6 +45,26 @@ pub(super) fn open_index(config: &Config, scope: &[u8], generation: i64, sealed:
         .map_err(|_| Error::Storage)
 }
 
+#[rustfmt::skip]
+fn contributor_aad(config: &Config, scope: &[u8], file_id: Uuid, revision: i64) -> Result<Vec<u8>> {
+    tag(config, ("contributors", &config.key_id, scope, file_id, revision))
+}
+#[rustfmt::skip]
+pub(crate) fn seal_contributors(config: &Config, scope: &[u8], file_id: Uuid, revision: i64, ids: &[(Uuid, i64)]) -> Result<Vec<u8>> {
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let bytes = Zeroizing::new(serde_json::to_vec(ids).map_err(|_| Error::Storage)?);
+    let mut sealed = nonce.to_vec();
+    sealed.extend(XChaCha20Poly1305::new((&config.key).into()).encrypt(&nonce,
+        Payload { msg: &bytes, aad: &contributor_aad(config, scope, file_id, revision)? }).map_err(|_| Error::Storage)?);
+    Ok(sealed)
+}
+#[rustfmt::skip]
+pub(crate) fn open_contributors(config: &Config, scope: &[u8], file_id: Uuid, revision: i64, sealed: &[u8]) -> Result<Vec<(Uuid, i64)>> {
+    let (nonce, msg) = sealed.split_at_checked(24).ok_or(Error::Storage)?;
+    let bytes = Zeroizing::new(XChaCha20Poly1305::new((&config.key).into()).decrypt(XNonce::from_slice(nonce),
+        Payload { msg, aad: &contributor_aad(config, scope, file_id, revision)? }).map_err(|_| Error::Storage)?);
+    serde_json::from_slice(&bytes).map_err(|_| Error::Storage)
+}
 #[derive(sqlx::FromRow)]
 pub(super) struct Row {
     pub id: Uuid,

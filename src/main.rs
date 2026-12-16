@@ -135,6 +135,9 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
     learning.providers = std::sync::Arc::new(hoot::providers::new(app.http.clone()));
     workers.spawn(worker::run_summaries(learning.clone(), drain.subscribe()).in_current_span());
     workers.spawn(worker::run_learning(learning, drain.subscribe()).in_current_span());
+    let mut consolidating = app.clone();
+    consolidating.providers = std::sync::Arc::new(hoot::providers::new(app.http.clone()));
+    workers.spawn(worker::run_consolidation(consolidating, drain.subscribe()).in_current_span());
     for _ in 0..WORKERS {
         workers.spawn(worker::run(app.clone(), drain.subscribe()).in_current_span());
     }
