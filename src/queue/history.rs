@@ -24,7 +24,7 @@ macro_rules! authorized {
 }
 
 pub(crate) mod project;
-#[derive(Serialize, FromRow, PartialEq)]
+#[derive(Clone, Serialize, FromRow, PartialEq)]
 struct Scope {
     team_id: String,
     generation: i64,
@@ -35,6 +35,21 @@ struct Scope {
 }
 
 impl Scope {
+    // A third, opaque component keeps recalled exchanges out of all exact
+    // shared-scope reads (compaction, learning and project citations). Bind
+    // the requester to this thread and authenticate the full scope as AAD.
+    fn requester(&self, app: &App, actor: &str) -> Result<Value> {
+        use hmac::{Hmac, Mac};
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&app.config.key)?;
+        mac.update(&self.aad(app, ("requester", actor))?);
+        let mut scope = self.access_scope.clone();
+        scope
+            .as_array_mut()
+            .ok_or_else(|| anyhow!("invalid thread scope"))?
+            .push(Value::String(format!("{:x}", mac.finalize().into_bytes())));
+        Ok(scope)
+    }
+
     fn aad(&self, app: &App, identity: impl Serialize) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&(
             "hoot/thread/v1",
@@ -77,26 +92,32 @@ struct Source {
     reply_ts: String,
     text: String,
     answer: String,
+    #[sqlx(json)]
+    recalled: Vec<(Uuid, i64)>,
+    expires_at: DateTime<Utc>,
 }
 
 pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result<()> {
     let source = sqlx::query_as::<_, Source>(authorized!(
         "SELECT r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.access_scope,
-                r.reply_seq,r.actor,r.ts,r.reply_ts,r.text,r.answer
+                r.reply_seq,r.actor,r.ts,r.reply_ts,r.text,r.answer,r.recalled,r.expires_at
          FROM authorized_thread_runs r
          JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
          WHERE r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.stage='sent'
            AND r.cutoff>t.forgotten_through AND r.admitted AND r.watch_parent IS NULL
-           AND (r.handoff_evidence OR r.legacy_history_until IS NOT NULL
-                OR EXISTS (SELECT FROM visual_artifacts v WHERE v.run_id=r.id AND v.file_id IS NOT NULL))
-           AND r.proposal IS NULL AND r.edit_of IS NULL AND r.recalled='[]'
+           AND btrim(r.answer)<>'' AND btrim(r.reply_ts)<>''
+           AND r.proposal IS NULL AND r.edit_of IS NULL
            AND r.ts NOT LIKE 'button:%' AND coalesce(r.legacy_history_until,r.expires_at)>clock_timestamp()
          FOR UPDATE OF t"))
         .bind(id)
         .bind(&app.config.team_id)
         .bind(app.config.generation)
         .fetch_optional(&mut *db).await?;
-    let Some(row) = source else { return Ok(()) };
+    let Some(mut row) = source else { return Ok(()) };
+    let shared = row.recalled.is_empty();
+    if !shared {
+        row.scope.access_scope = row.scope.requester(app, &row.actor)?;
+    }
     let turn = Turn {
         ts: row.ts,
         reply_ts: row.reply_ts,
@@ -105,7 +126,12 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
         answer: row.answer,
     };
     let aad = row.scope.aad(app, ("turn", id, row.reply_seq, &turn.ts))?;
-    let sealed = seal(app, &aad, &Zeroizing::new(serde_json::to_vec(&turn)?))?;
+    let payload = if shared {
+        serde_json::to_vec(&turn)?
+    } else {
+        serde_json::to_vec(&(turn, row.recalled))?
+    };
+    let sealed = seal(app, &aad, &Zeroizing::new(payload))?;
     sqlx::query(
         "INSERT INTO thread_turns(team_id,generation,channel,root,scope_revision,
           seq,run_id,ts,access_scope,received_at,expires_at,legacy,sealed)
@@ -122,6 +148,9 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
     .bind(sealed)
     .execute(&mut *db)
     .await?;
+    if !shared {
+        return Ok(());
+    }
     sqlx::query(
         "UPDATE queue_threads t SET summary_run=$1 FROM queue_runs r
         WHERE r.id=$1 AND r.legacy_history_until IS NULL
@@ -129,7 +158,7 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
           AND EXISTS (SELECT FROM thread_turns h WHERE
             (h.team_id,h.generation,h.channel,h.root,h.scope_revision)=
             (r.team_id,r.generation,r.channel,r.root,r.scope_revision)
-            AND h.seq<r.reply_seq AND h.seq>coalesce(t.checkpoint_seq,0))
+            AND h.access_scope=(SELECT access_scope FROM thread_turns WHERE run_id=r.id) AND h.seq<r.reply_seq AND h.seq>coalesce(t.checkpoint_seq,0))
           AND NOT t.muted AND (t.team_id,t.generation,t.channel,t.root,t.scope_revision)=
           (r.team_id,r.generation,r.channel,r.root,r.scope_revision)",
     )
@@ -184,7 +213,7 @@ pub async fn purge(app: &App) -> Result<()> {
     sqlx::query(authorized!("DELETE FROM thread_turns h WHERE h.team_id=$1 AND
         (h.expires_at<=clock_timestamp() OR NOT EXISTS (
           SELECT FROM thread_access a WHERE (a.team_id,a.generation,a.channel,a.scope_revision,a.access_scope)
-          =(h.team_id,h.generation,h.channel,h.scope_revision,h.access_scope)))"))
+          =(h.team_id,h.generation,h.channel,h.scope_revision,h.access_scope - 2)))"))
         .bind(&app.config.team_id).execute(&app.db).await?;
     Ok(())
 }
@@ -239,6 +268,7 @@ struct Stored {
     run_id: Uuid,
     ts: String,
     sealed: Vec<u8>,
+    access_scope: Value,
 }
 
 pub struct Checkpoint {
@@ -249,6 +279,7 @@ pub struct Checkpoint {
 /// A page is also an opaque compare-and-swap token. Fetch preceding pages
 /// with before=the first sequence. Never combine different versions.
 pub struct Page {
+    restricted: bool,
     scope: Scope,
     version: Uuid,
     cutoff: i64,
@@ -290,10 +321,16 @@ pub async fn read(
     let state = live(app, job, &mut tx).await?;
     let s = &state.scope;
     let end = before.unwrap_or(state.cutoff).min(state.cutoff);
+    let background = job.stage == crate::Stage::Sent;
+    let private = if background {
+        None
+    } else {
+        Some(s.requester(app, &job.actor)?)
+    };
     let boundary: Option<DateTime<Utc>> = sqlx::query_scalar(
         "SELECT min(expires_at) FROM thread_turns
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
-         AND seq<$6 AND access_scope=$7 AND expires_at>clock_timestamp()",
+         AND seq<$6 AND (access_scope=$7 OR access_scope=$8) AND expires_at>clock_timestamp()",
     )
     .bind(&s.team_id)
     .bind(s.generation)
@@ -302,11 +339,11 @@ pub async fn read(
     .bind(s.scope_revision)
     .bind(end)
     .bind(&s.access_scope)
+    .bind(&private)
     .fetch_one(&mut *tx)
     .await?;
-    let forgotten=sqlx::query_scalar("SELECT EXISTS(SELECT FROM queue_threads WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND forgotten_through>0)")
+    let forgotten:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM queue_threads WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND forgotten_through>0)")
         .bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(&s.root).fetch_one(&mut *tx).await?;
-    let background = job.stage == crate::Stage::Sent;
     let after = if background
         && state.checkpoint_format == format
         && state.checkpoint_scope.as_ref() == Some(&s.access_scope)
@@ -317,9 +354,9 @@ pub async fn read(
     };
     let prompt = !background && format.is_some();
     let mut rows = sqlx::query_as::<_, Stored>(
-        "SELECT seq,run_id,ts,sealed FROM thread_turns
+        "SELECT seq,run_id,ts,sealed,access_scope FROM thread_turns
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
-           AND access_scope=$6 AND seq<$7 AND (expires_at IS NULL OR expires_at>clock_timestamp())
+           AND (access_scope=$6 OR access_scope=$11) AND seq<$7 AND (expires_at IS NULL OR expires_at>clock_timestamp())
          AND seq>$9 ORDER BY CASE WHEN $10 THEN seq ELSE -seq END LIMIT $8",
     )
     .bind(&s.team_id)
@@ -336,14 +373,15 @@ pub async fn read(
     })
     .bind(after)
     .bind(background)
+    .bind(&private)
     .fetch_all(&mut *tx)
     .await?;
     let root = if prompt && !rows.iter().any(|r| r.ts == s.root) {
-        sqlx::query_as::<_,Stored>("SELECT seq,run_id,ts,sealed FROM thread_turns
+        sqlx::query_as::<_,Stored>("SELECT seq,run_id,ts,sealed,access_scope FROM thread_turns
             WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
-            AND ts=root AND access_scope=$6 AND seq<$7 AND (expires_at IS NULL OR expires_at>clock_timestamp())")
+            AND ts=root AND (access_scope=$6 OR access_scope=$8) AND seq<$7 AND (expires_at IS NULL OR expires_at>clock_timestamp())")
             .bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(&s.root).bind(s.scope_revision)
-            .bind(&s.access_scope).bind(end).fetch_optional(&mut *tx).await?
+            .bind(&s.access_scope).bind(end).bind(&private).fetch_optional(&mut *tx).await?
     } else {
         None
     };
@@ -392,11 +430,47 @@ pub async fn read(
     } else {
         None
     };
+    // Older binaries skipped non-learnable replies. A still-live, final
+    // delivery receipt can supply the latest pair without trusting Slack
+    // bot text. Never revive an expired turn or cross a forget boundary.
+    let fallback = if prompt && before.is_none() && !forgotten && job.ts != job.root {
+        sqlx::query_as::<_, Source>(authorized!(
+            "SELECT r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.access_scope,
+                r.reply_seq,r.actor,r.ts,r.reply_ts,r.text,r.answer,r.recalled,r.expires_at
+             FROM authorized_thread_runs r
+             WHERE (r.team_id,r.generation,r.channel,r.root,r.scope_revision)=($1,$2,$3,$4,$5)
+             AND r.reply_seq<$6 AND r.reply_seq>$7 AND r.actor=$8 AND r.stage='sent'
+             AND r.admitted AND r.watch_parent IS NULL AND r.proposal IS NULL AND r.edit_of IS NULL
+             AND r.ts NOT LIKE 'button:%' AND r.expires_at>clock_timestamp()
+             AND btrim(r.answer)<>'' AND btrim(r.reply_ts)<>''
+             AND NOT EXISTS(SELECT FROM thread_turns h WHERE h.run_id=r.id)
+             ORDER BY r.reply_seq DESC LIMIT 1"
+        ))
+        .bind(&s.team_id)
+        .bind(s.generation)
+        .bind(&s.channel)
+        .bind(&s.root)
+        .bind(s.scope_revision)
+        .bind(end)
+        .bind(rows.first().map_or(0, |row| row.seq))
+        .bind(&job.actor)
+        .fetch_optional(&mut *tx)
+        .await?
+    } else {
+        None
+    };
     let boundary = boundary
         .into_iter()
         .chain(project.as_ref().and_then(|(_, until)| *until))
+        .chain(fallback.as_ref().map(|row| row.expires_at))
         .min();
-    if prompt && (project.is_some() || !rows.is_empty() || checkpoint.is_some() || root.is_some()) {
+    if prompt
+        && (fallback.is_some()
+            || project.is_some()
+            || !rows.is_empty()
+            || checkpoint.is_some()
+            || root.is_some())
+    {
         sqlx::query(
             "UPDATE queue_runs r SET evidence_epoch=t.evidence_epoch,evidence_until=$3
             FROM queue_threads t WHERE t.history_version=$1 AND r.id=$2",
@@ -408,19 +482,81 @@ pub async fn read(
         .await?;
     }
     tx.commit().await?;
-    let decode = |row: Stored| -> Result<Turn> {
-        let aad = s.aad(app, ("turn", row.run_id, row.seq, row.ts))?;
-        serde_json::from_slice(&open(app, &aad, &row.sealed)?).map_err(|_| anyhow!("invalid turn"))
+    let restricted = rows
+        .iter()
+        .chain(&root)
+        .any(|r| r.access_scope != s.access_scope)
+        || fallback.as_ref().is_some_and(|r| !r.recalled.is_empty());
+    let visible = if restricted {
+        crate::recall::visible(app, job).await.unwrap_or_default()
+    } else {
+        vec![]
     };
-    let root = root.map(decode).transpose()?;
+    // Carry every restriction into this run, so a derivative response
+    // cannot be replayed to a teammate or delivered after note revocation.
+    let inherit = |pins: Vec<(Uuid, i64)>| {
+        if !pins
+            .iter()
+            .all(|pin| visible.iter().any(|f| (f.id, f.current.revision) == *pin))
+        {
+            return false;
+        }
+        let mut used = job.recalled.lock().unwrap();
+        for pin in pins {
+            if !used.contains(&pin) {
+                used.push(pin);
+            }
+        }
+        true
+    };
+    let decode = |row: Stored| -> Result<Option<Turn>> {
+        let scope = Scope {
+            access_scope: row.access_scope,
+            ..s.clone()
+        };
+        let aad = scope.aad(app, ("turn", row.run_id, row.seq, row.ts))?;
+        let bytes = open(app, &aad, &row.sealed)?;
+        if scope.access_scope == s.access_scope {
+            return Ok(Some(serde_json::from_slice(&bytes)?));
+        }
+        let (turn, pins): (Turn, Vec<(Uuid, i64)>) = serde_json::from_slice(&bytes)?;
+        if turn.actor != job.actor || pins.is_empty() || !inherit(pins) {
+            return Ok(None);
+        }
+        Ok(Some(turn))
+    };
+    let root = root.map(decode).transpose()?.flatten();
     if !background {
         rows.reverse();
     }
-    let turns = rows
-        .into_iter()
-        .map(|r| Ok((r.seq, decode(r)?)))
-        .collect::<Result<_>>()?;
+    let mut turns = Vec::new();
+    for row in rows {
+        let seq = row.seq;
+        if let Some(turn) = decode(row)? {
+            turns.push((seq, turn))
+        } else {
+            invalid = true;
+        }
+    }
+    if let Some(row) = fallback
+        && inherit(row.recalled)
+    {
+        turns.push((
+            row.reply_seq,
+            Turn {
+                ts: row.ts,
+                reply_ts: row.reply_ts,
+                actor: row.actor,
+                question: row.text,
+                answer: row.answer,
+            },
+        ));
+        if turns.len() > limit as usize {
+            turns.remove(0);
+        }
+    }
     Ok(Page {
+        restricted,
         scope: state.scope,
         version: state.history_version,
         cutoff: state.cutoff,
@@ -449,7 +585,8 @@ pub async fn publish(
     );
     let mut tx = app.db.begin().await?;
     let state = live(app, job, &mut tx).await?;
-    if state.scope != page.scope
+    if page.restricted
+        || state.scope != page.scope
         || state.history_version != page.version
         || state.cutoff != page.cutoff
         || through >= state.cutoff
@@ -615,6 +752,8 @@ pub(crate) async fn learning(
         "SELECT received_at,seq,run_id,ts,sealed FROM thread_turns
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
            AND access_scope=$6 AND seq<$7 AND NOT legacy AND received_at>$8
+           AND EXISTS(SELECT FROM queue_runs prior WHERE prior.id=thread_turns.run_id
+             AND prior.handoff_evidence AND prior.recalled='[]')
            AND (expires_at IS NULL OR expires_at>clock_timestamp()+interval '30 seconds')
          ORDER BY (ts=$4) DESC,seq DESC LIMIT 128",
     )

@@ -25,7 +25,7 @@ impl Snapshot {
         Ok(sqlx::query_as("SELECT h.ts,v.handle FROM visual_artifacts v JOIN thread_turns h
             USING(run_id,team_id,generation,channel,root,scope_revision)
             WHERE v.team_id=$1 AND v.generation=$2 AND v.channel=$3 AND v.root=$4
-              AND v.scope_revision=$5 AND h.seq<=$6 AND v.file_id IS NOT NULL
+              AND jsonb_array_length(h.access_scope)=2 AND v.scope_revision=$5 AND h.seq<=$6 AND v.file_id IS NOT NULL
               AND v.expires_at>clock_timestamp() AND (h.expires_at IS NULL OR h.expires_at>clock_timestamp())
             ORDER BY h.seq DESC LIMIT 12")
             .bind(&job.team_id).bind(job.generation).bind(&job.channel).bind(&job.root)

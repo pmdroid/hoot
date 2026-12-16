@@ -101,7 +101,7 @@ fn ranked(files: Vec<File>, query: &str, configured: &str) -> Vec<File> {
     hits.into_iter().take(3).map(|(_, f)| f).collect()
 }
 
-async fn visible(app: &App, job: &Job) -> Option<Vec<File>> {
+pub(crate) async fn visible(app: &App, job: &Job) -> Option<Vec<File>> {
     if job.team_id != app.config.team_id
         || job.generation != app.config.generation
         || !job.channel.starts_with('C')
