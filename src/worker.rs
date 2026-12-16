@@ -1,5 +1,6 @@
 //! A claimed job is a snapshot, never an authorization grant. Recheck the live
 //! audience and scope at provider and delivery boundaries without holding locks.
+mod consolidation;
 mod discovery;
 mod http;
 pub(crate) mod resume;
@@ -21,6 +22,7 @@ pub(crate) use learning::fixtures as content_fixtures;
 pub(crate) use learning::requested::direct_message;
 pub(crate) use learning::{guidance as note_guidance, save_requested_note, validate_note};
 mod summary;
+pub use consolidation::run_consolidation;
 #[cfg(test)]
 pub(crate) use learning::learn_one;
 pub use learning::run_learning;

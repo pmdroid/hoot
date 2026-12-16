@@ -12,6 +12,7 @@ pub(crate) struct Ticket {
     source: Source,
     lease: Option<Uuid>,
     direct: Option<Uuid>,
+    consolidation: Option<Uuid>,
 }
 
 /// The worker supplies distilled facts only. Never pass a conversation,
@@ -199,6 +200,7 @@ impl NoteMaintenance {
             source,
             lease: None,
             direct: None,
+            consolidation: None,
         })
     }
 
@@ -293,6 +295,7 @@ impl NoteMaintenance {
             source,
             lease: None,
             direct: Some(token),
+            consolidation: None,
         })
     }
 
@@ -309,6 +312,23 @@ impl NoteMaintenance {
         Ok(ticket)
     }
 
+    #[rustfmt::skip]
+    pub(crate) async fn admit_consolidation(&self, app: &App, audience: &Audience<'_>, path: &str, source: Source, token: Uuid) -> Result<Ticket> {
+        if !valid_path(path) { return Err(Error::Invalid); }
+        audience.verify(app).await?;
+        let key = audience.scope.key(&app.config)?;
+        let operation = crypto::tag(&app.config, ("consolidation", &key, token, path))?;
+        let mut tx = app.db.begin().await?;
+        lock(&mut tx, &key).await?;
+        let w = audience.live(app, &mut tx).await?;
+        audience.workspace_publisher(app, &mut tx).await?;
+        let now = clock(&mut tx).await?;
+        if !audience.source_live(&source, now) || !audience.permits(app, &w, std::slice::from_ref(&source), now) { return Err(Error::Denied); }
+        reserve(&mut tx, app, &key, &operation, &source, path).await?;
+        tx.commit().await?;
+        Ok(Ticket { key, operation, path: path.into(), source, lease: None, direct: None, consolidation: Some(token) })
+    }
+
     pub(crate) async fn publish(
         &self,
         app: &App,
@@ -322,12 +342,25 @@ impl NoteMaintenance {
 
     // The scope lock and final lease check cover every file. Any failed
     // revision check rolls back all receipts and sealed rows together.
+#[rustfmt::skip]
     pub(crate) async fn publish_batch(
         &self,
         app: &App,
         audience: &Audience<'_>,
         original: &str,
         changes: Vec<(&Ticket, Draft)>,
+    ) -> Result<(Uuid, i64)> {
+        self.publish_batch_with(app, audience, original, changes, PublishOptions::default()).await
+    }
+
+    #[rustfmt::skip]
+    pub(crate) async fn publish_batch_with(
+        &self,
+        app: &App,
+        audience: &Audience<'_>,
+        original: &str,
+        changes: Vec<(&Ticket, Draft)>,
+        options: PublishOptions,
     ) -> Result<(Uuid, i64)> {
         let ticket = changes.first().ok_or(Error::Invalid)?.0;
         if changes
@@ -342,16 +375,27 @@ impl NoteMaintenance {
         lock(&mut tx, &key).await?;
         let w = audience.live(app, &mut tx).await?;
         audience.workspace_publisher(app, &mut tx).await?;
+        if let Some(token) = options.lease {
+            let held = sqlx::query_scalar::<_, i32>("SELECT 1 FROM note_scopes WHERE scope=$1 AND consolidation_owner=$2 AND consolidation_until>clock_timestamp() FOR UPDATE")
+                .bind(&key).bind(token).fetch_optional(&mut *tx).await?;
+            if held.is_none() { return Err(Error::Denied); }
+        }
+        if !options.expected.is_empty() {
+            let files = load(app, &mut tx, &key).await?;
+            for (id, revision) in &options.expected {
+                if !files.iter().any(|f| f.id==*id && f.current.revision==*revision) { return Err(Error::Conflict); }
+            }
+        }
         let mut result = None;
         for (item, draft) in changes {
+            let expected_operation = if let Some(token) = item.consolidation {
+                crypto::tag(&app.config, ("consolidation", &key, token, &item.path))?
+            } else { crypto::tag(&app.config, ("operation", &key, item.source.run, &item.path))? };
             if item.source != ticket.source
                 || item.lease != ticket.lease
+                || item.consolidation != ticket.consolidation
                 || key != item.key
-                || item.operation
-                    != crypto::tag(
-                        &app.config,
-                        ("operation", &key, item.source.run, &item.path),
-                    )?
+                || item.operation != expected_operation
             {
                 return Err(Error::Denied);
             }
@@ -366,7 +410,21 @@ impl NoteMaintenance {
                 )
                 .await?;
             }
-            result = Some(write(app, audience, &mut tx, &w, item, draft).await?);
+            result = Some(write(app, audience, &mut tx, &w, item, draft, &options.carry).await?);
+        }
+        if let Some((id, revision)) = result && !options.contributors.is_empty() {
+            let sealed = crypto::seal_contributors(&app.config, &key, id, revision, &options.contributors)?;
+            let updated = sqlx::query("UPDATE note_files SET contributors=$4 WHERE scope=$1 AND id=$2 AND revision=$3")
+                .bind(&key).bind(id).bind(revision).bind(sealed).execute(&mut *tx).await?;
+            if updated.rows_affected()!=1 { return Err(Error::Conflict); }
+        }
+        for (id, revision) in options.archive {
+            let archived = sqlx::query("UPDATE note_files SET path_key=NULL WHERE scope=$1 AND id=$2 AND revision=$3
+                AND NOT EXISTS (SELECT 1 FROM note_deletions d WHERE d.scope=note_files.scope AND d.file_id=note_files.id)")
+                .bind(&key).bind(id).bind(revision).execute(&mut *tx).await?;
+            if archived.rows_affected()!=1 { return Err(Error::Conflict); }
+            sqlx::query("INSERT INTO note_deletions(scope,file_id,deleted_at) VALUES ($1,$2,clock_timestamp())")
+                .bind(&key).bind(id).execute(&mut *tx).await?;
         }
         if let Some(token) = ticket.direct {
             check_installations(&mut tx, audience, &ticket.source).await?;
@@ -409,11 +467,26 @@ impl NoteMaintenance {
                 return Err(Error::Denied);
             }
         }
+        if let Some(token) = options.lease {
+            let settled = sqlx::query("UPDATE note_scopes SET consolidation_owner=NULL, consolidation_until='-infinity',
+                consolidated_generation=index_generation, consolidated_at=clock_timestamp()
+                WHERE scope=$1 AND consolidation_owner=$2 AND consolidation_until>clock_timestamp()")
+                .bind(&key).bind(token).execute(&mut *tx).await?;
+            if settled.rows_affected()!=1 { return Err(Error::Denied); }
+        }
         tx.commit().await?;
         result.ok_or(Error::Invalid)
     }
 }
 
+#[rustfmt::skip]
+#[derive(Default)]
+pub(crate) struct PublishOptions {
+    pub carry: Vec<Source>, pub expected: Vec<(Uuid, i64)>, pub archive: Vec<(Uuid, i64)>,
+    pub contributors: Vec<(Uuid, i64)>, pub lease: Option<Uuid>,
+}
+
+#[rustfmt::skip]
 async fn write(
     app: &App,
     audience: &Audience<'_>,
@@ -421,6 +494,7 @@ async fn write(
     w: &Workspace,
     ticket: &Ticket,
     draft: Draft,
+    carry: &[Source],
 ) -> Result<(Uuid, i64)> {
     let key = &ticket.key;
     let consumed = sqlx::query(
@@ -451,6 +525,7 @@ async fn write(
         return Err(Error::Conflict);
     }
     let mut sources = vec![ticket.source.clone()];
+    for source in carry { if !sources.contains(source) { sources.push(source.clone()); } }
 
     let mut expires_at = draft.expires_at;
     if let Some(f) = &old {
@@ -612,7 +687,7 @@ pub(super) async fn store(
         "INSERT INTO note_files(scope,id,revision,expires_at,sealed,path_key,durable)
          SELECT $1,$2,$3,$4,$5,$6,$7 WHERE $4>clock_timestamp()
          ON CONFLICT(scope,id) DO UPDATE SET revision=excluded.revision,
-             expires_at=excluded.expires_at,sealed=excluded.sealed,path_key=excluded.path_key
+             expires_at=excluded.expires_at,sealed=excluded.sealed,path_key=excluded.path_key,contributors=NULL
          WHERE note_files.revision=excluded.revision-1",
     )
     .bind(key)
@@ -745,6 +820,16 @@ pub(super) fn matching<'a>(files: &'a [File], folder: &str, target: &str) -> Opt
     }
 }
 
+#[rustfmt::skip]
+async fn contributor_links(app: &App, db: &mut PgConnection, key: &[u8], file: &File, forgotten: &[Uuid]) -> Result<bool> {
+    let sealed: Option<Vec<u8>> = sqlx::query_scalar("SELECT contributors FROM note_files
+        WHERE scope=$1 AND id=$2 AND revision=$3 AND contributors IS NOT NULL")
+        .bind(key).bind(file.id).bind(file.current.revision).fetch_optional(&mut *db).await?;
+    let Some(sealed) = sealed else { return Ok(false); };
+    let ids = crypto::open_contributors(&app.config, key, file.id, file.current.revision, &sealed)?;
+    Ok(ids.iter().any(|(id, _)| forgotten.contains(id)))
+}
+
 pub(crate) enum ForgetOutcome {
     Removed,
     NotFound,
@@ -757,6 +842,7 @@ async fn cleanup_after_forget(app: &App) {
     }
 }
 
+#[rustfmt::skip]
 pub(crate) async fn forget_channel(
     app: &App,
     j: &crate::Job,
@@ -819,8 +905,20 @@ pub(crate) async fn forget_channel(
     if owned.is_none() {
         return Ok(ForgetOutcome::NotFound);
     }
-    let operation = crypto::tag(&app.config, ("forget", &key, j.id, file.id))?;
-    mark_forgotten(app, &mut tx, &key, file, Some(operation)).await?;
+    let mut forgotten = vec![file.id];
+    loop {
+        let mut grew = false;
+        for candidate in &files {
+            if !forgotten.contains(&candidate.id) && contributor_links(app, &mut tx, &key, candidate, &forgotten).await? {
+                forgotten.push(candidate.id); grew = true;
+            }
+        }
+        if !grew { break; }
+    }
+    for target in files.iter().filter(|f| forgotten.contains(&f.id)) {
+        let operation = if target.id == file.id { Some(crypto::tag(&app.config, ("forget", &key, j.id, file.id))?) } else { None };
+        mark_forgotten(app, &mut tx, &key, target, operation).await?;
+    }
     tx.commit().await?;
     cleanup_after_forget(app).await;
     Ok(ForgetOutcome::Removed)

@@ -23,7 +23,7 @@ const OUTPUT: u64 = 256;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Repository,
     Ownership,
     Decision,
@@ -35,7 +35,7 @@ pub(super) enum Kind {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Candidate {
+pub(crate) struct Candidate {
     pub kind: Kind,
     #[schemars(length(max = 64))]
     pub subject: String,
@@ -48,7 +48,7 @@ pub(super) struct Candidate {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Proposal {
+pub(crate) struct Proposal {
     #[serde(alias = "file", alias = "target")]
     #[schemars(length(min = 1, max = 240))]
     pub path: String,
@@ -90,7 +90,7 @@ fn sources<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D:
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Batch {
+pub(crate) struct Batch {
     #[serde(default)]
     pub candidates: Vec<Candidate>,
     #[serde(default)]
@@ -112,7 +112,7 @@ impl Candidate {
 }
 
 impl Proposal {
-    pub(super) fn in_bounds(&self) -> bool {
+    pub(crate) fn in_bounds(&self) -> bool {
         (1..=240).contains(&self.path.len())
             && (1..=8).contains(&self.sources.len())
             && self
@@ -132,7 +132,7 @@ pub(super) fn model() -> String {
         .unwrap_or_else(|| MODEL.to_owned())
 }
 
-pub(super) async fn run<F, M>(text: &str, send: F) -> Result<Batch, Error>
+pub(crate) async fn run<F, M>(text: &str, send: F) -> Result<Batch, Error>
 where
     F: FnOnce(Value) -> M + Send + 'static,
     M: Future<Output = Option<Value>> + Send + 'static,

@@ -400,7 +400,7 @@ async fn clock(db: &mut PgConnection) -> Result<DateTime<Utc>> {
 }
 
 #[rustfmt::skip]
-async fn load(app: &App, db: &mut PgConnection, key: &[u8]) -> Result<Vec<File>> {
+pub(crate) async fn load(app: &App, db: &mut PgConnection, key: &[u8]) -> Result<Vec<File>> {
     let now = clock(&mut *db).await?;
     let rows: Vec<crypto::Row> = sqlx::query_as(
         "SELECT f.id, f.revision, f.expires_at, f.sealed, f.durable FROM note_files f

@@ -341,6 +341,8 @@ async fn tampering_fails_closed_and_rollback_removes_storage(db: PgPool) {
         .unwrap();
     assert_eq!(audience(&s.scope).index(&app).await, Err(Error::Storage));
     sqlx::raw_sql(concat!(
+        include_str!("../../migrations/rollback/0046_memory_consolidation.sql"),
+        "\n",
         include_str!("../../migrations/rollback/0045_memory_retention.sql"),
         "\n",
         include_str!("../../migrations/rollback/0044_memory_index.sql"),

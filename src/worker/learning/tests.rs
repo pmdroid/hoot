@@ -943,3 +943,172 @@ async fn extractor_timeout_leaves_sent_reply_untouched(db: PgPool) {
     );
     assert_eq!(note_count(&app).await, 0);
 }
+
+use crate::worker::consolidation;
+#[rustfmt::skip]
+async fn reply_batch(prompt: &str, plan: Value) -> Result<extract::Batch, Error> {
+    let data = reply(plan);
+    extract::run(prompt, move |_| async move { Some(data) }).await
+}
+#[rustfmt::skip]
+async fn put_file(app: &App, n: i32, actor: &str, path: &str, markdown: &str, expected: Option<(uuid::Uuid, i64)>) -> File {
+    let turn = deliver_in(app, n, &format!("{n}.000000"), actor, markdown, "Unsupported claim about example/other").await;
+    let source = turn.source(app).unwrap(); let scope = source.scope.clone();
+    let audience = Audience { scope: &scope, actor: &turn.actor, pinned: None };
+    let worker = crate::worker::TEST_MAINTENANCE;
+    let ticket = worker.admit(app, &audience, path, source).await.unwrap();
+    let draft = Draft { title: title_for(path.trim_end_matches(".md"), app.config.notes.title_bytes), link: None,
+        markdown: markdown.into(), expected, expires_at: crate::notes::durable_expiry(&app.config, Utc::now()) };
+    worker.publish(app, &audience, &ticket, draft).await.unwrap();
+    audience.read(app, path).await.unwrap().unwrap()
+}
+#[rustfmt::skip]
+async fn duplicate_files(app: &App) {
+    put_file(app, 1, "U1", "services/checkout.md", "Reported: example/old", None).await;
+    put_file(app, 2, "U1", "services/billing.md", "Reported: example/old", None).await;
+}
+#[rustfmt::skip]
+fn channel() -> Scope { Scope::Channel { channel: "C1".into(), revision: 1 } }
+#[rustfmt::skip]
+fn aud<'a>(scope: &'a Scope, actor: &'a str) -> Audience<'a> { Audience { scope, actor, pinned: None } }
+#[rustfmt::skip]
+async fn clear_notes(app: &App) {
+    sqlx::raw_sql("TRUNCATE note_deletions, note_operations, note_revisions, note_files, note_scopes CASCADE").execute(&app.db).await.unwrap();
+}
+#[rustfmt::skip]
+fn merge(path: &str, markdown: &str) -> Value { proposal(path, &["f1", "f2"], markdown) }
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn consolidation_merges_duplicates_once_and_purges_derived(db: PgPool) {
+    let app = setup(db).await; duplicate_files(&app).await;
+    let plan = merge("services/checkout.md", "Reported: example/old");
+    let outcome = consolidation::run_once(&app, async move |prompt, _| reply_batch(prompt, plan.clone()).await).await;
+    assert_eq!(outcome, Ok(Some("published")));
+    let scope = channel(); let audience = aud(&scope, "U1");
+    let files = audience.search(&app, "").await.unwrap();
+    assert_eq!(files.len(), 1);
+    let file = &files[0];
+    assert_eq!((file.path.as_str(), file.current.revision), ("services/checkout.md", 2));
+    assert_eq!(file.current.markdown, "Reported: example/old");
+    assert_eq!(file.current.sources.len(), 2);
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT contributors FROM note_files WHERE id=$1").bind(file.id).fetch_one(&app.db).await.unwrap();
+    assert!(!sealed.is_empty());
+    for needle in [file.path.as_bytes(), file.id.to_string().as_bytes()] {
+        assert!(!sealed.windows(needle.len()).any(|w| w == needle));
+    }
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)); let count = calls.clone();
+    let second = consolidation::run_once(&app, async move |_, _| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); panic!("second pass must not call the model")
+    }).await;
+    assert_eq!((second, calls.load(std::sync::atomic::Ordering::SeqCst)), (Ok(None), 0));
+    assert_eq!(audience.read(&app, "services/checkout.md").await.unwrap().unwrap().current.revision, 2);
+    maintenance::purge(&app, &scope).await.unwrap();
+    assert!(audience.search(&app, "").await.unwrap().is_empty());
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files").fetch_one(&app.db).await.unwrap(), 0);
+}
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn consolidation_keeps_environments_and_speakers_distinct(db: PgPool) {
+    let app = setup(db).await;
+    put_file(&app, 1, "U1", "incidents/production.md", "Investigation: production checkout timeouts caused by pool exhaustion", None).await;
+    put_file(&app, 2, "U1", "incidents/staging.md", "Investigation: staging checkout timeouts caused by retry storm", None).await;
+    let plan = merge("incidents/production.md", "Investigation: production checkout timeouts caused by pool exhaustion");
+    let outcome = consolidation::run_once(&app, async move |prompt, _| reply_batch(prompt, plan.clone()).await).await;
+    assert_eq!(outcome, Ok(Some("skipped")));
+    let scope = channel(); let audience = aud(&scope, "U1");
+    let files = audience.search(&app, "").await.unwrap();
+    assert_eq!(files.len(), 2); assert!(files.iter().all(|f| f.current.revision == 1));
+    let app = setup(app.db.clone()).await; clear_notes(&app).await;
+    put_file(&app, 3, "U1", "channel/pref1.md", "I prefer tabs for indentation", None).await;
+    put_file(&app, 4, "U2", "channel/pref2.md", "I prefer spaces for indentation", None).await;
+    let plan = merge("channel/pref1.md", "I prefer tabs for indentation\nI prefer spaces for indentation");
+    let outcome = consolidation::run_once(&app, async move |prompt, _| reply_batch(prompt, plan.clone()).await).await;
+    assert_eq!(outcome, Ok(Some("skipped")));
+    let audience = aud(&scope, "U2");
+    let files = audience.search(&app, "").await.unwrap();
+    assert_eq!(files.len(), 2); assert!(files.iter().all(|f| f.current.revision == 1));
+    assert!(files.iter().any(|f| f.current.markdown == "I prefer tabs for indentation"));
+    assert!(files.iter().any(|f| f.current.markdown == "I prefer spaces for indentation"));
+}
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn stale_consolidation_loses_to_interactive_edit(db: PgPool) {
+    let app = setup(db).await; duplicate_files(&app).await;
+    let checkout = aud(&channel(), "U1").read(&app, "services/checkout.md").await.unwrap().unwrap();
+    let plan = merge("services/checkout.md", "Reported: example/old");
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new()); let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (worker_gate, worker_started, worker_app) = (gate.clone(), started.clone(), app.clone());
+    let handle = tokio::spawn(async move {
+        consolidation::run_once(&worker_app, async move |prompt, _| {
+            worker_started.notify_one(); worker_gate.notified().await;
+            reply_batch(prompt, plan.clone()).await
+        }).await
+    });
+    started.notified().await;
+    put_file(&app, 3, "U1", "services/checkout.md", "Reported: example/edited", Some((checkout.id, checkout.current.revision))).await;
+    gate.notify_one();
+    assert_eq!(handle.await.unwrap(), Err(Error::Conflict));
+    let scope = channel(); let audience = aud(&scope, "U1");
+    let edited = audience.read(&app, "services/checkout.md").await.unwrap().unwrap();
+    assert_eq!((edited.current.revision, edited.current.markdown.as_str()), (2, "Reported: example/edited"));
+    assert!(audience.read(&app, "services/billing.md").await.unwrap().is_some());
+}
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn two_workers_publish_at_most_once(db: PgPool) {
+    let app = setup(db).await; duplicate_files(&app).await;
+    let replica = fixtures::app(app.db.clone()).await;
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (one, two) = (calls.clone(), calls.clone());
+    let plan = merge("services/checkout.md", "Reported: example/old"); let other = plan.clone();
+    let first = consolidation::run_once(&app, async move |prompt, _| {
+        one.fetch_add(1, std::sync::atomic::Ordering::SeqCst); reply_batch(prompt, plan.clone()).await
+    });
+    let second = consolidation::run_once(&replica, async move |prompt, _| {
+        two.fetch_add(1, std::sync::atomic::Ordering::SeqCst); reply_batch(prompt, other.clone()).await
+    });
+    let (a, b) = tokio::join!(first, second);
+    assert!(matches!((&a, &b), (Ok(Some("published")), Ok(None)) | (Ok(None), Ok(Some("published")))));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let scope = channel(); let files = aud(&scope, "U1").search(&app, "").await.unwrap();
+    assert_eq!((files.len(), files[0].current.revision), (1, 2));
+}
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn malformed_extractor_and_exhausted_budget_make_no_changes(db: PgPool) {
+    let app = setup(db).await; duplicate_files(&app).await;
+    let bad = json!({"proposals":[{"path":"services/checkout.md"}]});
+    let outcome = consolidation::run_once(&app, async move |prompt, _| {
+        let data = reply(bad.clone()); extract::run(prompt, move |_| async move { Some(data) }).await
+    }).await;
+    assert!(outcome.is_err());
+    let scope = channel(); let audience = aud(&scope, "U1");
+    assert_eq!(audience.search(&app, "").await.unwrap().len(), 2);
+    let mut app = setup(app.db.clone()).await; clear_notes(&app).await;
+    put_file(&app, 3, "U1", "services/checkout.md", "Reported: example/old", None).await;
+    put_file(&app, 4, "U1", "services/billing.md", "Reported: example/old", None).await;
+    std::sync::Arc::get_mut(&mut app.config).unwrap().consolidation.budget_micros = 1;
+    let plan = merge("services/checkout.md", "Reported: example/old");
+    let outcome = consolidation::run_once(&app, async move |prompt, _| reply_batch(prompt, plan.clone()).await).await;
+    assert_eq!(outcome, Ok(Some("skipped")));
+    let audience = aud(&scope, "U1"); let files = audience.search(&app, "").await.unwrap();
+    assert_eq!(files.len(), 2); assert!(files.iter().all(|f| f.current.revision == 1));
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_deletions").fetch_one(&app.db).await.unwrap(), 0);
+}
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn disabled_consolidation_schedules_no_model_request(db: PgPool) {
+    let mut app = setup(db).await;
+    std::sync::Arc::get_mut(&mut app.config).unwrap().consolidation.enabled = false;
+    duplicate_files(&app).await;
+    let outcome = consolidation::run_once(&app, async move |_, _| { panic!("disabled consolidation must not call the model") }).await;
+    assert_eq!(outcome, Ok(None));
+    let scope = channel(); let files = aud(&scope, "U1").search(&app, "").await.unwrap();
+    assert_eq!(files.len(), 2); assert!(files.iter().all(|f| f.current.revision == 1));
+}
