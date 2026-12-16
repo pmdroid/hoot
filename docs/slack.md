@@ -55,7 +55,7 @@ Schedule a short maintenance window when switching. Stop the old listeners befor
 Use a test app with the same region, proxy, database, worker count, model, channel settings and load. Warm up each mode separately. Send at least 100 distinct mentions at the same cadence. Synchronize replica clocks. For each mode report sample count, retries, failures and p50/p95 separately for both intervals.
 
 - Use successful `slack.ack` records and their `elapsed_ms` from handler entry or WebSocket frame receipt to response readiness or socket send. Exclude challenges, buttons, echoes and duplicates.
-- Match the first delivery by `event_ref` to `slack.admission` and its `run_id`. Subtract acknowledgement duration from the acknowledgement log time to estimate ingress. Measure to the first 🦉 observed by a test client. The first accepted `slack.reaction` for that run is a server-side proxy only. Report missing reactions separately.
+- Match the first delivery by `event_ref` to `slack.admission` and its `run_id`. Subtract acknowledgement duration from the acknowledgement log time to estimate ingress. Measure to the first 🦉 observed by a test client. For a server-side estimate, use the timestamp of `slack.reaction` with `outcome=added` for that run. Exclude `already_reacted` and report missing reactions separately.
 
 ### Remembering and forgetting notes
 

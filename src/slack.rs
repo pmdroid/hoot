@@ -961,9 +961,7 @@ impl Slack for Client {
                 && job.watch_parent.is_none(),
             "invalid reaction target"
         );
-        self.add_owl(&job.channel, &job.ts).await?;
-        tracing::info!(event="slack.reaction", outcome="accepted", run_id=%job.id);
-        Ok(())
+        self.add_owl(&job.channel, &job.ts).await
     }
 
     async fn working(&self, job: &Job, status: &str) -> Result<()> {

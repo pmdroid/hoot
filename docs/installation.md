@@ -338,7 +338,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | Event | Outcomes and reasons |
 | --- | --- |
 | `slack.ack` | Acknowledgement time in `elapsed_ms` by `transport` and HTTP `status` when applicable. |
-| `slack.reaction` | Owl reaction accepted or failed. |
+| `slack.reaction` | The worker reports `added`, `already_reacted` or `failed` for the owl reaction. |
 | `slack.socket` | `connected`, `disconnected` (`refresh_requested`, `slack_warning`, `closed`), `failed` with `attempt` and `delay_ms`, `recovered`, `waiting` (`workspace_not_claimed`). |
 | `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`. `failed`: Slack redelivers the event. |
 | `queue.claim` | `claimed` by a worker. A failed claim names the database `reason`. |
