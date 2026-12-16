@@ -703,9 +703,15 @@ impl Broker {
             .context("undeclared operation")?;
         loop {
             self.check().await?;
-            let headers =
-                credential::headers(self, declaration, connection, planned.access, &planned.url)
-                    .await?;
+            let headers = credential::headers_for(
+                self,
+                declaration,
+                connection,
+                planned.access,
+                &planned.url,
+                &planned.operation,
+            )
+            .await?;
             let response = match if observed_read {
                 Access::Read
             } else {
@@ -789,7 +795,9 @@ impl Broker {
         let d = self.registry.get(plugin)?;
         let headers = match fields {
             Some(fields) => credential::setup_headers(self, d, fields).await?,
-            None => credential::headers(self, d, connection, Access::Read, &plan.url).await?,
+            None => {
+                credential::headers_for(self, d, connection, Access::Read, &plan.url, op).await?
+            }
         };
         let (response, _) = self.read(&plan, &headers).await?;
         let mut input = plan.input;

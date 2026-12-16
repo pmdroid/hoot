@@ -404,7 +404,8 @@
     },
     "sentry": {
       "origins": [
-        "https://sentry.io"
+        "https://sentry.io",
+        "https://mcp.sentry.dev"
       ],
       "operations": {
         "setup_organizations": "read",
@@ -440,8 +441,8 @@
         "fixed": "sentry_fixed",
         "domain": "sentry.io",
         "routes": {
-          "organizations": "/api/0/organizations/",
-          "projects": "/api/0/organizations/{org}/projects/",
+          "organizations": "/mcp",
+          "projects": "/mcp",
           "environments": "/api/0/projects/{org}/{project}/environments/",
           "resolve": "/api/0/projects/{org}/{project}/",
           "environment": "/api/0/projects/{org}/{project}/environments/{environment}/",
@@ -485,6 +486,41 @@
             "params.project": "project"
           }
         }
+      },
+      "routes": {
+        "setup_organizations": "POST /mcp",
+        "setup_projects": "POST /mcp",
+        "setup_environments": "GET /api/0/projects/{org}/{project}/environments/",
+        "organizations": "POST /mcp",
+        "projects": "POST /mcp",
+        "environments": "GET /api/0/projects/{org}/{project}/environments/",
+        "resolve": "GET /api/0/projects/{org}/{project}/",
+        "environment": "GET /api/0/projects/{org}/{project}/environments/{environment}/",
+        "issues": "GET /api/0/organizations/{org}/issues/",
+        "details": "GET /api/0/organizations/{org}/issues/{issue}/",
+        "events": "GET /api/0/organizations/{org}/events/",
+        "stack": "GET /api/0/projects/{org}/{project}/events/{event}/",
+        "release": "GET /api/0/projects/{org}/{project}/releases/{version}/",
+        "deploys": "GET /api/0/organizations/{org}/releases/{version}/deploys/",
+        "releases": "GET /api/0/projects/{org}/{project}/releases/"
+      },
+      "mcp": {
+        "setup_organizations": "auto",
+        "setup_projects": "auto",
+        "organizations": "auto",
+        "projects": "auto"
+      },
+      "mcp_tools": {
+        "setup_organizations": "find_organizations",
+        "setup_projects": "find_projects",
+        "organizations": "find_organizations",
+        "projects": "find_projects"
+      },
+      "credential_prefix": {
+        "setup_organizations": "Sentry-Bearer ",
+        "setup_projects": "Sentry-Bearer ",
+        "organizations": "Sentry-Bearer ",
+        "projects": "Sentry-Bearer "
       }
     }
   }

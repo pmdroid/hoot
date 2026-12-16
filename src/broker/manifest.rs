@@ -186,6 +186,8 @@ pub(crate) struct Operation {
     pub method: String,
     pub mcp: Option<String>,
     pub mcp_tool: Option<String>,
+    #[serde(default)]
+    pub credential_prefix: Option<String>,
     pub origin: String,
     pub route: String,
     pub body: bool,
@@ -420,7 +422,10 @@ pub(crate) fn graphql_access(document: &str) -> Result<Access> {
 }
 
 fn header_value_safe(prefix: &str) -> bool {
-    matches!(prefix, "" | "Bearer " | "Token " | "Basic ")
+    matches!(
+        prefix,
+        "" | "Bearer " | "Token " | "Basic " | "Sentry-Bearer "
+    )
 }
 
 impl Field {
@@ -483,6 +488,12 @@ impl Operation {
             ensure!(
                 self.mcp.is_some() && super::mcp::tool_name(name),
                 "invalid MCP tool"
+            );
+        }
+        if let Some(prefix) = &self.credential_prefix {
+            ensure!(
+                !prefix.is_empty() && header_value_safe(prefix),
+                "invalid credential prefix"
             );
         }
         if let Some(version) = &self.mcp {
@@ -629,6 +640,16 @@ impl Declaration {
                             && reqwest::header::HeaderName::from_bytes(k.as_bytes()).is_ok()
                             && reqwest::header::HeaderValue::from_str(v).is_ok()),
                 "invalid shared read declaration"
+            );
+        }
+        if self
+            .operations
+            .values()
+            .any(|op| op.credential_prefix.is_some())
+        {
+            ensure!(
+                matches!(self.credential, Credential::ApiKey { .. }),
+                "credential prefix requires an API key"
             );
         }
         let fields = self.credential.fields();

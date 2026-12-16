@@ -3,8 +3,9 @@ use crate::Grant;
 use crate::broker::store::memory::Memory;
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{OriginalUri, RawQuery},
-    http::HeaderMap,
+    http::{HeaderMap, Method},
     response::IntoResponse,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -44,11 +45,50 @@ fn acme_projects() -> Vec<String> {
 }
 
 async fn fake(
+    method: Method,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
     RawQuery(query): RawQuery,
     log: axum::extract::State<Arc<Mutex<Vec<String>>>>,
+    body: Bytes,
 ) -> axum::response::Response {
+    if uri.path() == "/mcp" {
+        assert_eq!(method, Method::POST);
+        assert_eq!(headers["authorization"], "Sentry-Bearer test");
+        let req: Value = serde_json::from_slice(&body).unwrap();
+        if req["method"] == "server/discover" {
+            return Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{
+                "resultType":"complete","capabilities":{"tools":{}},"ttlMs":60000,
+                "cacheScope":"public","acceptedVersion":"2026-07-28",
+                "supportedVersions":["2026-07-28","2025-11-25"]}}))
+            .into_response();
+        }
+        assert_eq!(req["method"], "tools/call");
+        let name = req["params"]["name"].as_str().unwrap();
+        let args = &req["params"]["arguments"];
+        let payload = match name {
+            "find_organizations" => {
+                if args["cursor"] == "0:100:0" {
+                    json!({"organizations":[{"slug":"delta"},{"slug":"echo"},{"slug":"fox"},{"slug":"gamma"}],"hasMore":false,"nextCursor":null})
+                } else {
+                    json!({"organizations":[{"slug":"acme"},{"slug":"beta"},{"slug":"cobalt"},{"slug":"bad.org"}],"hasMore":true,"nextCursor":"0:100:0"})
+                }
+            }
+            "find_projects" => match args["organizationSlug"].as_str().unwrap() {
+                "acme" => {
+                    json!({"projects":acme_projects().iter().map(|s| json!({"slug":s})).collect::<Vec<_>>(),"hasMore":false,"nextCursor":null})
+                }
+                "beta" => {
+                    json!({"projects":[{"slug":"checkout"},{"slug":"../evil"}],"hasMore":false,"nextCursor":null})
+                }
+                _ => json!({"projects":[{"slug":"web"}],"hasMore":false,"nextCursor":null}),
+            },
+            _ => panic!("unexpected MCP tool {name}"),
+        };
+        return Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{
+            "content":[{"type":"text","text":payload.to_string()}]}}))
+        .into_response();
+    }
     assert_eq!(headers["authorization"], "Bearer test");
     let path = uri.path().strip_prefix("/api/0").unwrap().to_owned();
     log.lock()
