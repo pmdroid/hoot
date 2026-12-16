@@ -284,7 +284,7 @@ async fn write(host: &Arc<(App, Job)>, args: Write) -> Result<ToolOutput, Failur
         };
     }
     let title = title.unwrap_or_else(|| title_for(&args.markdown, 80));
-    let draft = || Draft { title: title.clone(), markdown: args.markdown.clone(), link: None, expected: None, expires_at: ctx.source.as_ref().unwrap().expires_at };
+    let draft = || Draft { title: title.clone(), markdown: args.markdown.clone(), link: None, expected: None, expires_at: crate::notes::durable_expiry(&ctx.app.config, Utc::now()) };
     let op = operation(ctx.job, "memory_write", (&args.path, &title, &args.markdown, None::<i64>));
     let result = match store.create(op, &args.path, draft()).await {
         Err(NoteError::Storage) => store.create(op, &args.path, draft()).await,

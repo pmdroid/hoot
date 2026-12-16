@@ -1,6 +1,6 @@
 //! Socket Mode IMs never become channel jobs. The verified sender and Slack
 //! DM address select an encrypted namespace, with no channel tools or grants.
-use super::maintenance::{lock, matching, store};
+use super::maintenance::{Match, lock, mark_forgotten, match_one, store};
 use super::*;
 use crate::Event;
 
@@ -69,11 +69,12 @@ pub(crate) async fn apply(
         SELECT scope,$2,$1,clock_timestamp()+interval '1 day',true FROM note_scopes
         WHERE scope=$1 AND EXISTS(SELECT FROM workspace WHERE team_id=$3 AND generation=$4 AND active FOR SHARE)
         ON CONFLICT DO NOTHING")
-        .bind(&key).bind(operation).bind(&event.team_id).bind(app.config.generation).execute(&mut *tx).await?;
+        .bind(&key).bind(&operation).bind(&event.team_id).bind(app.config.generation).execute(&mut *tx).await?;
     if inserted.rows_affected() == 0 {
         return Ok(None);
     }
     let mut files = load(app, &mut tx, &key).await?;
+    let mut forgotten = false;
     let reply = match request {
         Request::List => {
             files.retain(|f| {
@@ -97,24 +98,19 @@ pub(crate) async fn apply(
                 list
             }
         }
-        Request::Forget(target) => {
-            if let Some(file) = matching(&files, "personal/", &target) {
-                for sql in [
-                    "DELETE FROM note_revisions WHERE scope=$1 AND file_id=$2",
-                    "DELETE FROM note_deletions WHERE scope=$1 AND file_id=$2",
-                    "DELETE FROM note_files WHERE scope=$1 AND id=$2",
-                ] {
-                    sqlx::query(sql)
-                        .bind(&key)
-                        .bind(file.id)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                "Removed your personal note and its revision history.".into()
-            } else {
-                "I couldn’t find that personal note. Use its exact wording.".into()
+        Request::Forget(target) => match match_one(&files, "personal/", &target) {
+            Match::Ambiguous => {
+                "Several personal notes match. Use the exact wording of the one you want to remove."
+                    .into()
             }
-        }
+            Match::None => "I couldn’t find that personal note. Use its exact wording.".into(),
+            Match::One(file) => {
+                let operation = crypto::tag(&app.config, ("forget", &key, &operation))?;
+                mark_forgotten(app, &mut tx, &key, file, Some(operation)).await?;
+                forgotten = true;
+                "Removed your personal note and its revision history.".into()
+            }
+        },
         Request::Save { path, text, link } => {
             if link.as_ref().is_some_and(|l| {
                 !live
@@ -128,9 +124,10 @@ pub(crate) async fn apply(
             if old.is_none() && full {
                 return Err(Error::Conflict);
             }
+            let durable = durable_expiry(&app.config, now);
             let expires_at = old
                 .as_ref()
-                .map_or(now + chrono::Duration::days(30), |f| f.current.expires_at);
+                .map_or(durable, |f| durable.min(f.current.expires_at));
             let source = Source {
                 scope,
                 run: Uuid::new_v4(),
@@ -160,12 +157,19 @@ pub(crate) async fn apply(
                 },
             )
             .await?;
-            format!(
-                "Personal note saved for you in this DM until {} UTC.",
-                expires_at.format("%Y-%m-%d %H:%M")
-            )
+            if expires_at >= durable && durable.timestamp() == 253402300799 {
+                "Personal note saved for you in this DM.".into()
+            } else {
+                format!(
+                    "Personal note saved for you in this DM until {} UTC.",
+                    expires_at.format("%Y-%m-%d %H:%M")
+                )
+            }
         }
     };
     tx.commit().await?;
+    if forgotten && let Err(error) = cleanup(&app.db).await {
+        tracing::warn!(event = "notes.cleanup", outcome = "retry", ?error);
+    }
     Ok(Some(reply))
 }

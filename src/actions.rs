@@ -68,7 +68,7 @@ pub(crate) async fn local(
             let saved = worker::save_requested_note(app, j).await;
             notes.lock().unwrap().note_saved = Some(saved);
             match saved {
-                Ok(()) => json!({"saved":true,"scope":"channel","author":j.actor,"max_days":30}),
+                Ok(()) => json!({"saved":true,"scope":"channel","author":j.actor}),
                 Err(reason) => {
                     json!({"saved":false,"reason":reason,"guidance":worker::note_guidance(reason)})
                 }

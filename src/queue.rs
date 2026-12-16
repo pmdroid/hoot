@@ -836,9 +836,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
     ] {
         sqlx::query(stmt).bind(&app.config.team_id).execute(&app.db).await?;
     }
-    crate::notes::cleanup(&app.db)
-        .await
-        .map_err(|_| anyhow::anyhow!("note cleanup failed"))
+    crate::notes::maintain(app).await
 }
 
 // A queued question must enter through retained(), even when Slack still

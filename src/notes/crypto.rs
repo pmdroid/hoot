@@ -51,6 +51,7 @@ pub(super) struct Row {
     pub revision: i64,
     pub expires_at: DateTime<Utc>,
     pub sealed: Vec<u8>,
+    pub durable: bool,
 }
 
 impl Row {
@@ -74,6 +75,7 @@ impl Row {
             revision: file.current.revision,
             expires_at: file.current.expires_at,
             sealed: Vec::new(),
+            durable: true,
         };
         let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
         let bytes = Zeroizing::new(serde_json::to_vec(file).map_err(|_| Error::Storage)?);

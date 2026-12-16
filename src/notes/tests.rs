@@ -1,5 +1,5 @@
 mod dashboard;
-use super::maintenance::{Draft, purge, rebuild};
+use super::maintenance::{Draft, mark_forgotten, purge, rebuild};
 use super::store::Store;
 use super::*;
 use crate::{fixtures, worker::TEST_MAINTENANCE as WORKER};
@@ -60,6 +60,15 @@ async fn write(app: &App, s: &Source, expected: Option<(Uuid, i64)>) -> (Uuid, i
     let a = audience(&s.scope);
     let t = WORKER.admit(app, &a, PATH, s.clone()).await.unwrap();
     WORKER.publish(app, &a, &t, draft(expected)).await.unwrap()
+}
+
+#[test]
+fn durable_notes_persist_by_default_and_can_expire() {
+    let mut config = fixtures::config();
+    let now = Utc::now();
+    assert!(durable_expiry(&config, now) > now + Duration::days(36500));
+    config.notes.retention_days = 30;
+    assert_eq!(durable_expiry(&config, now), now + Duration::days(30));
 }
 
 #[test]
@@ -207,7 +216,7 @@ async fn race_restart_rollback_and_purge(db: PgPool) {
         Err(Error::Conflict)
     );
     assert!(matches!(
-        WORKER.admit(&app, &a, PATH, s).await,
+        WORKER.admit(&app, &a, PATH, s.clone()).await,
         Err(Error::Conflict)
     ));
     assert_eq!(a.index(&app).await.unwrap(), "# MEMORY.md\n");
@@ -218,6 +227,100 @@ async fn race_restart_rollback_and_purge(db: PgPool) {
             .unwrap(),
         0
     );
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let mut fresh = s;
+    fresh.run = Uuid::new_v4();
+    fresh.verified_at = now;
+    fresh.expires_at = now + Duration::hours(1);
+    fresh.event_micros = Some(2);
+    let path = "services/forgotten.md";
+    let ticket = WORKER.admit(&app, &a, path, fresh.clone()).await.unwrap();
+    let head = WORKER
+        .publish(
+            &app,
+            &a,
+            &ticket,
+            Draft {
+                expires_at: durable_expiry(&app.config, Utc::now()),
+                ..draft(None)
+            },
+        )
+        .await
+        .unwrap();
+    fresh.run = Uuid::new_v4();
+    let pending = WORKER.admit(&app, &a, path, fresh.clone()).await.unwrap();
+    let key = channel.key(&app.config).unwrap();
+    let file = a.read(&app, path).await.unwrap().unwrap();
+    let mut tx = app.db.begin().await.unwrap();
+    maintenance::lock(&mut tx, &key).await.unwrap();
+    mark_forgotten(&app, &mut tx, &key, &file, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(a.read(&app, path).await.unwrap().is_none());
+    sqlx::raw_sql("CREATE FUNCTION deny_note_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'blocked'; END $$;
+        CREATE TRIGGER deny_note_delete BEFORE DELETE ON note_files FOR EACH ROW EXECUTE FUNCTION deny_note_delete()")
+        .execute(&app.db).await.unwrap();
+    assert!(cleanup(&app.db).await.is_err());
+    assert!(a.read(&app, path).await.unwrap().is_none());
+    assert!(matches!(
+        WORKER
+            .publish(
+                &app,
+                &a,
+                &pending,
+                Draft {
+                    expected: Some(head),
+                    ..draft(None)
+                }
+            )
+            .await,
+        Err(Error::Conflict) | Err(Error::Denied)
+    ));
+    let replica = fixtures::app(app.db.clone()).await;
+    sqlx::raw_sql("DROP TRIGGER deny_note_delete ON note_files; DROP FUNCTION deny_note_delete()")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    cleanup(&app.db).await.unwrap();
+    for sql in [
+        "SELECT count(*) FROM note_files WHERE id=$1",
+        "SELECT count(*) FROM note_revisions WHERE file_id=$1",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(sql)
+                .bind(file.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    let later: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    fresh.run = Uuid::new_v4();
+    fresh.verified_at = later;
+    fresh.expires_at = later + Duration::hours(1);
+    fresh.event_micros = Some(3);
+    let ticket = WORKER.admit(&replica, &a, path, fresh).await.unwrap();
+    WORKER
+        .publish(
+            &replica,
+            &a,
+            &ticket,
+            Draft {
+                expires_at: durable_expiry(&app.config, Utc::now()),
+                ..draft(None)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(a.read(&replica, path).await.unwrap().is_some());
 }
 
 #[sqlx::test]
@@ -238,6 +341,8 @@ async fn tampering_fails_closed_and_rollback_removes_storage(db: PgPool) {
         .unwrap();
     assert_eq!(audience(&s.scope).index(&app).await, Err(Error::Storage));
     sqlx::raw_sql(concat!(
+        include_str!("../../migrations/rollback/0045_memory_retention.sql"),
+        "\n",
         include_str!("../../migrations/rollback/0044_memory_index.sql"),
         "\n",
         include_str!("../../migrations/rollback/0023_notes.sql")
@@ -256,25 +361,99 @@ async fn tampering_fails_closed_and_rollback_removes_storage(db: PgPool) {
 #[ignore = "requires disposable PostgreSQL"]
 async fn source_expiry_removes_every_copy(db: PgPool) {
     let (app, mut s) = setup(db).await;
-    s.expires_at = Utc::now() + Duration::seconds(1);
-    let head = write(&app, &s, None).await;
-    s.run = Uuid::new_v4();
-    write(&app, &s, Some(head)).await;
     let a = audience(&s.scope);
+    let durable = durable_expiry(&app.config, Utc::now());
+    // A new durable file stays readable after its raw source turn expires.
+    s.expires_at = Utc::now() + Duration::seconds(1);
+    let t = WORKER.admit(&app, &a, PATH, s.clone()).await.unwrap();
+    let head = WORKER
+        .publish(
+            &app,
+            &a,
+            &t,
+            Draft {
+                expires_at: durable,
+                ..draft(None)
+            },
+        )
+        .await
+        .unwrap();
+    s.run = Uuid::new_v4();
+    let t = WORKER.admit(&app, &a, PATH, s.clone()).await.unwrap();
+    WORKER
+        .publish(
+            &app,
+            &a,
+            &t,
+            Draft {
+                expected: Some(head),
+                expires_at: durable,
+                ..draft(None)
+            },
+        )
+        .await
+        .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
-    assert!(a.read(&app, PATH).await.unwrap().is_none());
+    let file = a.read(&app, PATH).await.unwrap().unwrap();
+    assert_eq!((file.current.revision, file.history.len()), (2, 1));
     assert!(matches!(
         WORKER.admit(&app, &a, PATH, s.clone()).await,
         Err(Error::Denied)
     ));
     cleanup(&app.db).await.unwrap();
     assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT (SELECT count(*) FROM note_files)+(SELECT count(*) FROM note_operations)"
+        a.read(&app, PATH).await.unwrap().unwrap().current.revision,
+        2
+    );
+
+    // An explicitly temporary file still expires on its recorded schedule.
+    let temp = "services/temporary.md";
+    s.expires_at = Utc::now() + Duration::seconds(5);
+    s.run = Uuid::new_v4();
+    let t = WORKER.admit(&app, &a, temp, s.clone()).await.unwrap();
+    WORKER
+        .publish(
+            &app,
+            &a,
+            &t,
+            Draft {
+                expires_at: Utc::now() + Duration::seconds(1),
+                ..draft(None)
+            },
         )
-        .fetch_one(&app.db)
         .await
-        .unwrap(),
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+    assert!(a.read(&app, temp).await.unwrap().is_none());
+    cleanup(&app.db).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files WHERE expires_at<=now()")
+            .fetch_one(&app.db)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // An expired legacy row stays absent even before cleanup removes it.
+    let key = s.scope.key(&app.config).unwrap();
+    let old = legacy_file(
+        "services/legacy.md",
+        "Legacy body",
+        Source {
+            expires_at: Utc::now() - Duration::days(1),
+            ..s.clone()
+        },
+        Utc::now() - Duration::days(31),
+    );
+    seed_legacy(&app, &key, &old).await;
+    assert!(a.read(&app, "services/legacy.md").await.unwrap().is_none());
+    cleanup(&app.db).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files WHERE id=$1")
+            .bind(old.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap(),
         0
     );
 }

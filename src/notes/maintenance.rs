@@ -83,21 +83,86 @@ async fn reserve(
     key: &[u8],
     operation: &[u8],
     source: &Source,
+    path: &str,
 ) -> Result<()> {
     let deadline = source
         .expires_at
         .min(source.verified_at + Duration::hours(24));
     let restrictions = crypto::tag(&app.config, ("restrictions", source))?;
+    let path_key = crypto::path_key(&app.config, key, path)?;
     let inserted = sqlx::query(
             "INSERT INTO note_operations(scope,operation,expires_at,restrictions)
             SELECT scope,$2,$3,$5 FROM note_scopes WHERE scope=$1 AND purged_at<$4 AND $3>clock_timestamp()
+              AND NOT EXISTS (SELECT 1 FROM note_deletions d WHERE d.scope=$1 AND d.path_key=$6 AND d.forgotten_at>$4)
             ON CONFLICT(scope,operation) DO UPDATE SET consumed=false
             WHERE NOT note_operations.consumed AND note_operations.restrictions=excluded.restrictions",
         )
-            .bind(key).bind(operation).bind(deadline).bind(source.verified_at).bind(restrictions).execute(db).await?;
+            .bind(key).bind(operation).bind(deadline).bind(source.verified_at).bind(restrictions)
+            .bind(path_key).execute(db).await?;
     if inserted.rows_affected() != 1 {
         return Err(Error::Conflict);
     }
+    Ok(())
+}
+
+/// True when a pre-forget source turn must not recreate this topic.
+pub(super) async fn forgotten_since(
+    db: &mut PgConnection,
+    path_key: &[u8],
+    key: &[u8],
+    verified_at: DateTime<Utc>,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM note_deletions
+         WHERE scope=$1 AND path_key=$2 AND forgotten_at>$3)",
+    )
+    .bind(key)
+    .bind(path_key)
+    .bind(verified_at)
+    .fetch_one(&mut *db)
+    .await?)
+}
+
+/// Atomically hide one file, invalidate its index cache, and leave a
+/// content-free provenance marker that fences pre-forget work. Ciphertext is
+/// removed by the retryable cleanup pass.
+pub(super) async fn mark_forgotten(
+    app: &App,
+    db: &mut PgConnection,
+    key: &[u8],
+    file: &File,
+    operation: Option<Vec<u8>>,
+) -> Result<()> {
+    let now = clock(&mut *db).await?;
+    let path_key = crypto::path_key(&app.config, key, &file.path)?;
+    let hidden = sqlx::query("UPDATE note_files SET path_key=NULL WHERE scope=$1 AND id=$2")
+        .bind(key)
+        .bind(file.id)
+        .execute(&mut *db)
+        .await?;
+    if hidden.rows_affected() != 1 {
+        return Err(Error::Conflict);
+    }
+    sqlx::query(
+        "INSERT INTO note_deletions(scope,file_id,deleted_at,operation,forgotten_at,path_key)
+         VALUES ($1,$2,$3,$4,$3,$5)
+         ON CONFLICT(scope,file_id) DO UPDATE SET deleted_at=excluded.deleted_at,
+             operation=excluded.operation,forgotten_at=excluded.forgotten_at,path_key=excluded.path_key",
+    )
+    .bind(key)
+    .bind(file.id)
+    .bind(now)
+    .bind(operation)
+    .bind(path_key)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
+        "UPDATE note_scopes SET index_generation=index_generation+1,index_sealed=NULL
+         WHERE scope=$1",
+    )
+    .bind(key)
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 
@@ -120,10 +185,12 @@ impl NoteMaintenance {
         let w = audience.live(app, &mut tx).await?;
         audience.workspace_publisher(app, &mut tx).await?;
         let now = clock(&mut tx).await?;
-        if !audience.permits(app, &w, std::slice::from_ref(&source), now) {
+        if !audience.source_live(&source, now)
+            || !audience.permits(app, &w, std::slice::from_ref(&source), now)
+        {
             return Err(Error::Denied);
         }
-        reserve(&mut tx, app, &key, &operation, &source).await?;
+        reserve(&mut tx, app, &key, &operation, &source, path).await?;
         tx.commit().await?;
         Ok(Ticket {
             key,
@@ -289,7 +356,15 @@ impl NoteMaintenance {
                 return Err(Error::Denied);
             }
             if item.direct.is_some() {
-                reserve(&mut tx, app, &key, &item.operation, &item.source).await?;
+                reserve(
+                    &mut tx,
+                    app,
+                    &key,
+                    &item.operation,
+                    &item.source,
+                    &item.path,
+                )
+                .await?;
             }
             result = Some(write(app, audience, &mut tx, &w, item, draft).await?);
         }
@@ -361,6 +436,9 @@ async fn write(
     let old = files.into_iter().find(|f| f.path == ticket.path);
 
     let now = clock(&mut *db).await?;
+    if !audience.source_live(&ticket.source, now) {
+        return Err(Error::Denied);
+    }
     if old
         .as_ref()
         .is_some_and(|f| !audience.permits(app, w, &f.current.sources, now))
@@ -374,7 +452,7 @@ async fn write(
     }
     let mut sources = vec![ticket.source.clone()];
 
-    let mut expires_at = draft.expires_at.min(ticket.source.expires_at);
+    let mut expires_at = draft.expires_at;
     if let Some(f) = &old {
         // Carry every restriction forward even when its revision ages out.
         for s in &f.current.sources {
@@ -382,6 +460,7 @@ async fn write(
                 sources.push(s.clone())
             }
         }
+        // Preserve legacy recorded deadlines on ordinary updates.
         expires_at = expires_at.min(f.current.expires_at);
     }
     if sources.len() > app.config.notes.sources
@@ -479,6 +558,11 @@ pub(super) async fn store(
         return Err(Error::Invalid);
     }
     let path_key = crypto::path_key(&app.config, key, path)?;
+    if let Some(source) = current.sources.first()
+        && forgotten_since(&mut *db, &path_key, key, source.verified_at).await?
+    {
+        return Err(Error::Conflict);
+    }
     let mut history = Vec::new();
     let (id, learned_at) = if let Some(f) = old {
         if let (Some(new), Some(last)) = (
@@ -525,8 +609,8 @@ pub(super) async fn store(
     };
     let row = crypto::Row::seal(&app.config, key, &sealed)?;
     let written = sqlx::query(
-        "INSERT INTO note_files(scope,id,revision,expires_at,sealed,path_key)
-         SELECT $1,$2,$3,$4,$5,$6 WHERE $4>clock_timestamp()
+        "INSERT INTO note_files(scope,id,revision,expires_at,sealed,path_key,durable)
+         SELECT $1,$2,$3,$4,$5,$6,$7 WHERE $4>clock_timestamp()
          ON CONFLICT(scope,id) DO UPDATE SET revision=excluded.revision,
              expires_at=excluded.expires_at,sealed=excluded.sealed,path_key=excluded.path_key
          WHERE note_files.revision=excluded.revision-1",
@@ -537,6 +621,7 @@ pub(super) async fn store(
     .bind(expires_at)
     .bind(row.sealed)
     .bind(&path_key)
+    .bind(row.durable)
     .execute(&mut *db)
     .await?;
     if written.rows_affected() != 1 {
@@ -553,7 +638,7 @@ pub(crate) async fn rebuild(app: &App, scope: &Scope) -> Result<()> {
     let mut tx = app.db.begin().await?;
     lock(&mut tx, &key).await?;
     let rows = sqlx::query_as::<_, crypto::Row>(
-        "SELECT f.id, f.revision, f.expires_at, f.sealed FROM note_files f
+        "SELECT f.id, f.revision, f.expires_at, f.sealed, f.durable FROM note_files f
          WHERE f.scope=$1 AND NOT EXISTS
            (SELECT 1 FROM note_deletions d WHERE d.scope=f.scope AND d.file_id=f.id)",
     )
@@ -624,7 +709,7 @@ pub(crate) async fn purge(app: &App, scope: &Scope) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn matching<'a>(files: &'a [File], folder: &str, target: &str) -> Option<&'a File> {
+pub(super) fn match_one<'a>(files: &'a [File], folder: &str, target: &str) -> Match<'a> {
     let mut matches = files.iter().filter(|f| {
         f.path.starts_with(folder)
             && (if target == "link" {
@@ -637,11 +722,46 @@ pub(super) fn matching<'a>(files: &'a [File], folder: &str, target: &str) -> Opt
                         .is_some_and(|l| l.url.to_lowercase() == target.trim_matches(['<', '>']))
             })
     });
-    let file = matches.next()?;
-    matches.next().is_none().then_some(file)
+    let Some(file) = matches.next() else {
+        return Match::None;
+    };
+    if matches.next().is_some() {
+        Match::Ambiguous
+    } else {
+        Match::One(file)
+    }
 }
 
-pub(crate) async fn forget_channel(app: &App, j: &crate::Job, target: &str) -> Result<bool> {
+pub(super) enum Match<'a> {
+    None,
+    One(&'a File),
+    Ambiguous,
+}
+
+pub(super) fn matching<'a>(files: &'a [File], folder: &str, target: &str) -> Option<&'a File> {
+    match match_one(files, folder, target) {
+        Match::One(file) => Some(file),
+        Match::None | Match::Ambiguous => None,
+    }
+}
+
+pub(crate) enum ForgetOutcome {
+    Removed,
+    NotFound,
+    Ambiguous,
+}
+
+async fn cleanup_after_forget(app: &App) {
+    if let Err(error) = cleanup(&app.db).await {
+        tracing::warn!(event = "notes.cleanup", outcome = "retry", ?error);
+    }
+}
+
+pub(crate) async fn forget_channel(
+    app: &App,
+    j: &crate::Job,
+    target: &str,
+) -> Result<ForgetOutcome> {
     let scope = Scope::Channel {
         channel: j.channel.clone(),
         revision: j.scope_revision,
@@ -657,41 +777,53 @@ pub(crate) async fn forget_channel(app: &App, j: &crate::Job, target: &str) -> R
     lock(&mut tx, &key).await?;
     let w = audience.live(app, &mut tx).await?;
     let files = load(app, &mut tx, &key).await?;
-    let Some(file) = matching(&files, "channel/", target) else {
-        return Ok(false);
+    let file = match match_one(&files, "channel/", target) {
+        Match::None => return Ok(ForgetOutcome::NotFound),
+        Match::Ambiguous => return Ok(ForgetOutcome::Ambiguous),
+        Match::One(file) => file,
     };
     if !audience.permits(app, &w, &file.current.sources, clock(&mut tx).await?) {
         return Err(Error::Denied);
     }
     if file.current.sources[0].actor.as_deref() != Some(&j.actor) {
-        let admin=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM dashboard_owner WHERE team_id=$1 AND actor=$2 FOR SHARE) OR EXISTS(SELECT 1 FROM dashboard_admin WHERE team_id=$1 AND actor=$2 FOR SHARE)")
-            .bind(&j.team_id).bind(&j.actor).fetch_one(&mut *tx).await?;
+        let admin = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM dashboard_owner WHERE team_id=$1 AND actor=$2 FOR SHARE)
+             OR EXISTS(SELECT 1 FROM dashboard_admin WHERE team_id=$1 AND actor=$2 FOR SHARE)",
+        )
+        .bind(&j.team_id)
+        .bind(&j.actor)
+        .fetch_one(&mut *tx)
+        .await?;
         if !admin {
-            return Ok(false);
+            return Ok(ForgetOutcome::NotFound);
         }
     }
-    let deleted=sqlx::query("DELETE FROM note_files WHERE scope=$1 AND id=$2 AND EXISTS
-        (SELECT 1 FROM queue_runs r JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
-        WHERE r.id=$3 AND r.token=$4 AND r.actor=$5 AND r.text=$6 AND r.stage='read' AND r.admitted
-        AND r.channel=$7 AND r.team_id=$8 AND r.generation=$9 AND r.scope_revision=$10
-        AND r.watch_parent IS NULL AND r.edit_of IS NULL AND r.lease_until>clock_timestamp()
-        AND r.expires_at>clock_timestamp() AND r.cutoff>t.forgotten_through AND NOT t.muted FOR UPDATE OF r,t)")
-        .bind(&key).bind(file.id).bind(j.id).bind(j.token).bind(&j.actor).bind(&j.text).bind(&j.channel)
-        .bind(&j.team_id).bind(j.generation).bind(j.scope_revision).execute(&mut *tx).await?;
-    if deleted.rows_affected() == 1 {
-        sqlx::query("DELETE FROM note_revisions WHERE scope=$1 AND file_id=$2")
-            .bind(&key)
-            .bind(file.id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM note_deletions WHERE scope=$1 AND file_id=$2")
-            .bind(&key)
-            .bind(file.id)
-            .execute(&mut *tx)
-            .await?;
+    let owned = sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM queue_runs r JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
+         WHERE r.id=$1 AND r.token=$2 AND r.actor=$3 AND r.text=$4 AND r.stage='read' AND r.admitted
+           AND r.channel=$5 AND r.team_id=$6 AND r.generation=$7 AND r.scope_revision=$8
+           AND r.watch_parent IS NULL AND r.edit_of IS NULL AND r.lease_until>clock_timestamp()
+           AND r.expires_at>clock_timestamp() AND r.cutoff>t.forgotten_through AND NOT t.muted
+         FOR UPDATE OF r,t",
+    )
+    .bind(j.id)
+    .bind(j.token)
+    .bind(&j.actor)
+    .bind(&j.text)
+    .bind(&j.channel)
+    .bind(&j.team_id)
+    .bind(j.generation)
+    .bind(j.scope_revision)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if owned.is_none() {
+        return Ok(ForgetOutcome::NotFound);
     }
+    let operation = crypto::tag(&app.config, ("forget", &key, j.id, file.id))?;
+    mark_forgotten(app, &mut tx, &key, file, Some(operation)).await?;
     tx.commit().await?;
-    Ok(deleted.rows_affected() == 1)
+    cleanup_after_forget(app).await;
+    Ok(ForgetOutcome::Removed)
 }
 
 #[cfg(test)]

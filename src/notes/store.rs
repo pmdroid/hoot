@@ -61,7 +61,9 @@ impl<'a> Store<'a> {
         let w = self.audience.live(self.app, &mut tx).await?;
         self.audience.workspace_publisher(self.app, &mut tx).await?;
         let now = clock(&mut tx).await?;
-        if !self.audience.permits(self.app, &w, std::slice::from_ref(&self.source), now) {
+        if !self.audience.source_live(&self.source, now)
+            || !self.audience.permits(self.app, &w, std::slice::from_ref(&self.source), now)
+        {
             return Err(Error::Denied);
         }
         if let Some(receipt) = self.claim(&mut tx, &scope, &op, &request).await? { return Ok(Err(receipt)); }
@@ -100,7 +102,7 @@ impl<'a> Store<'a> {
         let files = load(self.app, &mut m.tx, &m.scope).await?;
         if files.iter().any(|f| f.path == path) || files.len() >= quotas.files { return Err(Error::Conflict); }
         let sources = vec![self.source.clone()];
-        let expires_at = draft.expires_at.min(self.source.expires_at);
+        let expires_at = draft.expires_at;
         if expires_at <= m.now || !self.audience.permits(self.app, &m.w, &sources, m.now) {
             return Err(Error::Denied);
         }
@@ -121,7 +123,7 @@ impl<'a> Store<'a> {
         if (old.id, old.current.revision) != expected { return Err(Error::Conflict); }
         if !self.audience.permits(self.app, &m.w, &old.current.sources, m.now) { return Err(Error::Denied); }
         let mut sources = vec![self.source.clone()];
-        let mut expires_at = draft.expires_at.min(self.source.expires_at);
+        let mut expires_at = draft.expires_at;
         for s in &old.current.sources {
             if !sources.contains(s) { sources.push(s.clone()); }
         }

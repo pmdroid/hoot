@@ -229,7 +229,7 @@ impl Turn {
                             link: None,
                             markdown: proposal.markdown.clone(),
                             expected: old.map(|f| (f.id, f.current.revision)),
-                            expires_at: proposal.at + chrono::Duration::days(30),
+                            expires_at: crate::notes::durable_expiry(&app.config, Utc::now()),
                         },
                     ));
                 }
@@ -258,7 +258,7 @@ impl Turn {
         for _ in 0..3 {
             let files = audience.search(app, "").await?;
             let mut changes = Vec::new();
-            for (fact, path, ticket, current, at) in &pending {
+            for (fact, path, ticket, current, _at) in &pending {
                 let old = files.iter().find(|f| &f.path == path);
                 if !current && old.is_some() {
                     continue;
@@ -271,7 +271,7 @@ impl Turn {
                             link: None,
                             markdown,
                             expected: old.map(|f| (f.id, f.current.revision)),
-                            expires_at: *at + chrono::Duration::days(30),
+                            expires_at: crate::notes::durable_expiry(&app.config, Utc::now()),
                         },
                     ));
                 }
