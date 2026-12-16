@@ -298,7 +298,7 @@ async fn large_catalog_expands_only_selected_schemas_across_turns() {
     assert!(initial < 8192 && initial * 20 < omitted);
     assert_eq!(offered(&requests[0]).len(), 2);
     let names = offered(&requests[1]);
-    assert_eq!(names.len(), 5);
+    assert_eq!(names.len(), 6);
     assert!(names.iter().any(|n| n == "datadog_list_monitors"));
     assert!(!names.iter().any(|n| n == "datadog_search_traces"));
     let names = offered(&requests[2]);
