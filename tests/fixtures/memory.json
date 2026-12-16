@@ -34,9 +34,11 @@
     "revisions": [
       {
         "id": "246cb420-f9b4-fc31-0fe2-b95e5d5d9f67",
-        "updated_at": "2025-01-01T00:00:00Z"
+        "updated_at": "2025-01-01T00:00:00Z",
+        "revision": 1
       }
-    ]
+    ],
+    "revision": 3
   },
   "revision": {
     "id": "00000000-0000-0000-0000-000000000001",
@@ -53,9 +55,11 @@
     "revisions": [
       {
         "id": "246cb420-f9b4-fc31-0fe2-b95e5d5d9f67",
-        "updated_at": "2025-01-01T00:00:00Z"
+        "updated_at": "2025-01-01T00:00:00Z",
+        "revision": 1
       }
-    ]
+    ],
+    "revision": 1
   },
   "empty": {
     "items": [],
