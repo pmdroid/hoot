@@ -16,8 +16,10 @@ use crate::{
 };
 
 mod learning;
+#[cfg(test)]
+pub(crate) use learning::fixtures as content_fixtures;
 pub(crate) use learning::requested::direct_message;
-pub(crate) use learning::{guidance as note_guidance, save_requested_note};
+pub(crate) use learning::{guidance as note_guidance, save_requested_note, validate_note};
 mod summary;
 #[cfg(test)]
 pub(crate) use learning::learn_one;

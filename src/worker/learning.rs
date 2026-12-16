@@ -1,7 +1,12 @@
 //! The receipt transaction queues a bit, never a copy of a conversation.
 //! The sent stage has no delivery owner, so its lease belongs to maintenance.
+mod content;
 mod extract;
 mod facts;
+#[cfg(test)]
+pub(crate) use content::fixtures;
+pub(crate) use content::title_for;
+pub(crate) use content::validate_note;
 mod privacy;
 pub(super) mod requested;
 pub(crate) use requested::{guidance, note_request, promise, save_requested_note};
