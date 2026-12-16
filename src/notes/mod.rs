@@ -23,11 +23,12 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quotas {
     pub document_bytes: usize, pub title_bytes: usize, pub files: usize, pub sources: usize, pub revisions: usize,
+    pub retention_days: i64,
 }
 #[rustfmt::skip]
 impl Default for Quotas {
     fn default() -> Self {
-        Self { document_bytes: 16 * 1024, title_bytes: 256, files: 64, sources: 64, revisions: 128 }
+        Self { document_bytes: 16 * 1024, title_bytes: 256, files: 64, sources: 64, revisions: 128, retention_days: 0 }
     }
 }
 #[rustfmt::skip]
@@ -45,7 +46,18 @@ impl Quotas {
             files: setting("HOOT_NOTE_MAX_FILES", 64, 1, 4096)?,
             sources: setting("HOOT_NOTE_MAX_SOURCES", 64, 1, 1024)?,
             revisions: setting("HOOT_NOTE_MAX_REVISIONS", 128, 1, 10000)?,
+            retention_days: setting("HOOT_NOTE_RETENTION_DAYS", 0, 0, 3650)? as i64,
         })
+    }
+}
+
+/// New durable memory has no deadline by default. Finite retention applies
+/// only to new writes so pre-upgrade expiry records stay untouched.
+pub(crate) fn durable_expiry(config: &Config, now: DateTime<Utc>) -> DateTime<Utc> {
+    if config.notes.retention_days > 0 {
+        now + chrono::Duration::days(config.notes.retention_days)
+    } else {
+        DateTime::from_timestamp(253402300799, 0).expect("valid durable deadline")
     }
 }
 
@@ -260,13 +272,14 @@ impl Audience<'_> {
         decision.allowed && decision.revision == w.scope_revision
     }
 
+    /// Durable provenance validity is separate from raw turn admission expiry.
+    /// Re-check live grants and restrictions, never the source turn deadline.
     fn permits(&self, app: &App, w: &Workspace, sources: &[Source], now: DateTime<Utc>) -> bool {
         !sources.is_empty()
             && sources.iter().all(|s| {
                 s.scope == *self.scope
                     && !s.run.is_nil()
                     && s.verified_at <= now
-                    && now < s.expires_at
                     && s.team_id == app.config.team_id
                     && s.app_id == app.config.app_id
                     && s.generation == app.config.generation
@@ -274,6 +287,10 @@ impl Audience<'_> {
                         || (!s.grants.is_empty()
                             && s.grants.iter().all(|g| self.allowed(app, w, Some(g)))))
             })
+    }
+
+    fn source_live(&self, source: &Source, now: DateTime<Utc>) -> bool {
+        now < source.expires_at
     }
 
     /// Filter before matching, ordering or rendering, including history.
@@ -384,13 +401,22 @@ async fn clock(db: &mut PgConnection) -> Result<DateTime<Utc>> {
 
 #[rustfmt::skip]
 async fn load(app: &App, db: &mut PgConnection, key: &[u8]) -> Result<Vec<File>> {
-    let mut files: Vec<File> = sqlx::query_as::<_, crypto::Row>(
-        "SELECT f.id, f.revision, f.expires_at, f.sealed FROM note_files f
+    let now = clock(&mut *db).await?;
+    let rows: Vec<crypto::Row> = sqlx::query_as(
+        "SELECT f.id, f.revision, f.expires_at, f.sealed, f.durable FROM note_files f
          WHERE f.scope=$1 AND f.expires_at>clock_timestamp()
            AND NOT EXISTS (SELECT 1 FROM note_deletions d WHERE d.scope=f.scope AND d.file_id=f.id)
          LIMIT $2",
-    ).bind(key).bind(app.config.notes.files as i64).fetch_all(&mut *db).await?
-        .into_iter().map(|row| row.open(&app.config, key)).collect::<Result<_>>()?;
+    ).bind(key).bind(app.config.notes.files as i64).fetch_all(&mut *db).await?;
+    let mut files = Vec::new();
+    for row in rows {
+        let legacy = !row.durable;
+        let file = row.open(&app.config, key)?;
+        if legacy && file.current.sources.iter().any(|s| now >= s.expires_at) {
+            continue;
+        }
+        files.push(file);
+    }
     let rows = sqlx::query_as::<_, crypto::RevisionRow>(
         "SELECT file_id, revision, path_key, expires_at, sealed FROM note_revisions
          WHERE scope=$1 AND expires_at>clock_timestamp() ORDER BY file_id, revision DESC",
@@ -413,13 +439,52 @@ async fn load(app: &App, db: &mut PgConnection, key: &[u8]) -> Result<Vec<File>>
 }
 
 pub(crate) async fn cleanup(db: &PgPool) -> Result<()> {
+    // Forgotten rows are hidden by their tombstones first. These deletes are
+    // idempotent so a failed pass can resume after a restart. Content-free
+    // forgotten tombstones stay to fence retained source turns.
     for sql in [
         "DELETE FROM note_revisions WHERE expires_at<=now()",
         "DELETE FROM note_files WHERE expires_at<=now()",
-        "DELETE FROM note_deletions d WHERE NOT EXISTS (SELECT FROM note_files f WHERE f.scope=d.scope AND f.id=d.file_id)",
+        "DELETE FROM note_revisions r USING note_deletions d WHERE r.scope=d.scope AND r.file_id=d.file_id AND d.forgotten_at IS NOT NULL",
+        "DELETE FROM note_files f USING note_deletions d WHERE f.scope=d.scope AND f.id=d.file_id AND d.forgotten_at IS NOT NULL",
+        "DELETE FROM note_deletions d WHERE d.forgotten_at IS NULL AND NOT EXISTS (SELECT FROM note_files f WHERE f.scope=d.scope AND f.id=d.file_id)",
         "DELETE FROM note_operations WHERE expires_at<=now()",
     ] {
         sqlx::query(sql).execute(db).await?;
     }
     Ok(())
+}
+
+/// Run scheduled maintenance under a short PostgreSQL lease. A crashed
+/// replica releases it by expiry; a failed pass releases it for retry.
+pub(crate) async fn maintain(app: &App) -> anyhow::Result<()> {
+    let token = Uuid::new_v4();
+    let claimed: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO note_maintenance(team_id,lease_owner,lease_until)
+         VALUES ($1,$2,clock_timestamp()+interval '30 seconds')
+         ON CONFLICT(team_id) DO UPDATE
+         SET lease_owner=excluded.lease_owner,lease_until=excluded.lease_until
+         WHERE note_maintenance.lease_until<=clock_timestamp()
+         RETURNING lease_owner",
+    )
+    .bind(&app.config.team_id)
+    .bind(token)
+    .fetch_optional(&app.db)
+    .await?;
+    if claimed.is_none() {
+        return Ok(());
+    }
+    let result = cleanup(&app.db).await;
+    let released = sqlx::query(
+        "UPDATE note_maintenance SET lease_until='-infinity'
+         WHERE team_id=$1 AND lease_owner=$2",
+    )
+    .bind(&app.config.team_id)
+    .bind(token)
+    .execute(&app.db)
+    .await;
+    if let Err(error) = released {
+        tracing::warn!(event = "notes.lease", outcome = "release_failed", ?error);
+    }
+    result.map_err(|_| anyhow::anyhow!("note cleanup failed"))
 }

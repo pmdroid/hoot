@@ -619,7 +619,7 @@ async fn batch_replay_late_events_and_competing_moves(db: PgPool) {
         file.current.markdown,
         "Reported move: example/payments\nConflicting report: example/other"
     );
-    assert_eq!(file.current.expires_at, source.expires_at);
+    assert!(file.current.expires_at > source.expires_at);
 }
 
 #[sqlx::test]

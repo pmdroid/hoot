@@ -311,7 +311,7 @@ fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
 
 fn note_receipt(job: &Job) -> String {
     format!(
-        "Note saved for #{} by @{} at {} UTC. Everyone in this channel can use it for up to 30 days.",
+        "Note saved for #{} by @{} at {} UTC. Everyone in this channel can use it until it is forgotten.",
         job.channel,
         job.actor,
         chrono::Utc::now().format("%Y-%m-%d %H:%M")

@@ -303,7 +303,8 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
         actor: &j.actor,
         pinned: Some(j.pinned_grants()),
     };
-    let expires_at = received_at + chrono::Duration::days(30);
+    let source_expires = received_at + chrono::Duration::days(30);
+    let expires_at = crate::notes::durable_expiry(&app.config, Utc::now());
     let source = Source {
         scope: scope.clone(),
         run: id,
@@ -319,7 +320,7 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
         generation: j.generation,
         event_micros: Some(micros),
         verified_at: received_at,
-        expires_at,
+        expires_at: source_expires,
     };
     let path = path_for("channel", note, link.as_ref());
     let worker = NoteMaintenance(());
@@ -505,9 +506,15 @@ pub(crate) fn forget_target(text: &str) -> Option<String> {
 }
 
 pub(crate) async fn forget(app: &App, j: &Job, target: &str) -> String {
+    use crate::notes::maintenance::ForgetOutcome;
     match crate::notes::maintenance::forget_channel(app, j, target).await {
-        Ok(true) => "Removed the channel note and its revision history.".into(),
-        Ok(false) => concat!(
+        Ok(ForgetOutcome::Removed) => "Removed the channel note and its revision history.".into(),
+        Ok(ForgetOutcome::Ambiguous) => concat!(
+            "Several channel notes match. Ask with the exact wording of the one you want removed; ",
+            "nothing was deleted."
+        )
+        .into(),
+        Ok(ForgetOutcome::NotFound) => concat!(
             "I couldn’t find a channel note you can remove. Use its exact wording. ",
             "Only its author or a Hoot admin can remove it."
         )

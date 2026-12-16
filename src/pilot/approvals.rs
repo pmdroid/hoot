@@ -574,6 +574,7 @@ async fn broken_checkpoint_reports_the_gap_privately(db: PgPool) -> Result<()> {
 #[ignore = "requires disposable PostgreSQL"]
 async fn channel_note_revisions_and_forget(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
+    p.connected().await?;
     let count =
         || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files").fetch_one(&p.app.db);
     for (n, text) in [
@@ -605,10 +606,28 @@ async fn channel_note_revisions_and_forget(db: PgPool) -> Result<()> {
     assert_eq!(page["items"][0]["saved_by"], "U2");
     assert_eq!(page["items"][0]["snippet"], "checkout uses Postgres");
     let text = "Forget that checkout uses Postgres";
+    assert!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_revisions")
+            .fetch_one(&p.app.db)
+            .await?
+            > 0
+    );
     p.ask(3, "U3", text).await?;
     assert_eq!(count().await?, 1);
     p.ask(4, "U1", text).await?;
     assert_eq!(count().await?, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_revisions")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+    let marker: Vec<u8> = sqlx::query_scalar(
+        "SELECT path_key FROM note_deletions WHERE forgotten_at IS NOT NULL LIMIT 1",
+    )
+    .fetch_one(&p.app.db)
+    .await?;
+    assert!(!marker.windows(b"checkout".len()).any(|w| w == b"checkout"));
     p.providers
         .choices
         .lock()
@@ -619,6 +638,26 @@ async fn channel_note_revisions_and_forget(db: PgPool) -> Result<()> {
     assert_eq!(count().await?, 1);
     p.ask(6, "U2", text).await?;
     assert_eq!(count().await?, 0);
+    let url = "https://linear.app/example/issue/PAS-77";
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Done."));
+    p.ask(7, "U3", &format!("Release tracker <{url}> remember this"))
+        .await?;
+    assert_eq!(count().await?, 1);
+    p.ask(8, "U2", "forget that link").await?;
+    assert_eq!(count().await?, 1);
+    p.ask(9, "U3", "forget that link").await?;
+    assert_eq!(count().await?, 0);
+    let bounded: bool = sqlx::query_scalar(
+        "SELECT coalesce(bool_and(expires_at<=received_at+interval '24 hours'),true)
+         FROM queue_runs WHERE team_id='T1'",
+    )
+    .fetch_one(&p.app.db)
+    .await?;
+    assert!(bounded);
     Ok(())
 }
 
