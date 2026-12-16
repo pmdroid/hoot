@@ -367,3 +367,12 @@ The [offline fixture](https://github.com/pmdroid/hoot/tree/main/packages/sdk/fix
 - In `tools.ts`, declare `start_task` as a write and `task_status` as a read with the `agents` capability.
 
 Run `bun packages/sdk/agent-build.ts agents.json --fixtures` to generate the fixture contract and setup together. Omit `--fixtures` to discover declarations under `plugins/<id>/agent.ts`. Build the agent tools separately with `bun packages/sdk/tools-build.ts agent-tools.json --agent-fixture`.
+
+### Tool arguments in REST paths
+
+For an API-key REST connection with an empty resource grant, declare
+`http.get(API, "/agents/{agent_id}/runs/{run_id}", { argumentPath: true })`.
+Declare both IDs as required strings on the tool. Leave `params` out of the plan.
+The broker reads each placeholder from the same-named argument and accepts 1–128 ASCII letters, digits, underscores or hyphens. The reviewed path and HTTP method stay fixed. A write confirmation binds the resolved URL and body.
+
+Use this only for identifiers within a connection whose entire resource set is shared. It cannot replace channel resource restrictions or admin-bound `routeFields`. See the [Cursor plugin](https://github.com/pmdroid/hoot/tree/main/extensions/cursor).

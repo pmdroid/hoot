@@ -1432,3 +1432,159 @@ async fn embedded_upgrade_rejects_unknown_planner_atomically(db: PgPool) -> Resu
     assert_eq!(installed, vec![(previous, 1, "enabled".into())]);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn installed_argument_paths_bind_reviewed_ids(db: PgPool) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let p = Pilot::new(db).await?;
+    let bytes = include_bytes!("../../extensions/cursor/plugin.hoot");
+    let staged = p
+        .post(
+            "/api/apps/stage",
+            json!({"kind":"local","bytes":STANDARD.encode(bytes)}),
+        )
+        .await?;
+    p.post("/api/apps/installs",json!({"action":"approve","id":staged["id"],"digest":digest(bytes),"approve_capabilities":true})).await?;
+    let view = load(&p.app, None).await?;
+    let plugin = &view.installed["cursor"];
+    let broker = plugin.broker(&p.app, "cursor", None).scoped(&json!({}));
+    let args = json!({"agent_id":"bc-first","run_id":"run-one"});
+    let plan = broker.plan("cursor", "status", args.clone()).await?;
+    assert!(plan.covers(&json!({})));
+    assert!(!plan.covers(&json!({"agent_id":"bc-first"})));
+    assert_eq!(
+        plan.preview()["url"],
+        "https://api.cursor.com/v1/agents/bc-first/runs/run-one"
+    );
+    let cancel = broker.plan("cursor", "cancel", args.clone()).await?;
+    assert_eq!(
+        cancel.preview()["url"],
+        "https://api.cursor.com/v1/agents/bc-first/runs/run-one/cancel"
+    );
+    assert_ne!(
+        cancel.digest(),
+        broker
+            .plan(
+                "cursor",
+                "cancel",
+                json!({"agent_id":"bc-first","run_id":"run-two"})
+            )
+            .await?
+            .digest()
+    );
+    for bad in ["", "../other", "%2F", "a/b", "a?b", "a#b", "..", "a\\b"] {
+        assert!(
+            broker
+                .plan(
+                    "cursor",
+                    "status",
+                    json!({"agent_id":"bc-first","run_id":bad})
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        broker
+            .scoped(&json!({"agent_id":"bc-first"}))
+            .plan("cursor", "status", args)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut p = Pilot::new(db.clone()).await?;
+    let bytes = include_bytes!("../../extensions/cursor/plugin.hoot");
+    let staged = p
+        .post(
+            "/api/apps/stage",
+            json!({"kind":"local","bytes":STANDARD.encode(bytes)}),
+        )
+        .await?;
+    p.post("/api/apps/installs",json!({"action":"approve","id":staged["id"],"digest":digest(bytes),"approve_capabilities":true})).await?;
+    let view = load(&p.app, None).await?;
+    let schema = &view.setup.entry("cursor").unwrap().revision;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = starts.clone();
+    let router = axum::Router::new()
+        .route("/v1/models", axum::routing::get(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer fixture-secret-cursor");
+            axum::Json(json!({"items":[{"id":"composer-2"}]}))
+        }))
+        .route("/v1/agents", axum::routing::post(
+            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let calls = calls.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-secret-cursor");
+                    assert_eq!(body, json!({
+                        "prompt":{"text":"Add docs"},
+                        "repos":[{"url":"https://github.com/example/docs","startingRef":"main"}],
+                        "workOnCurrentBranch":false,"autoCreatePR":true
+                    }));
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "agent":{"id":"bc-first"},
+                        "run":{"agentId":"bc-first","id":"run-one","status":"CREATING"}
+                    }))
+                }
+            }
+        ))
+        .route("/v1/agents/bc-first/runs/run-one", axum::routing::get(|| async {
+            axum::Json(json!({
+                "id":"run-one","agentId":"bc-first","status":"FINISHED","result":"Added docs",
+                "git":{"branches":[{
+                    "repoUrl":"github.com/example/docs",
+                    "prUrl":"https://github.com/example/docs/pull/45"
+                }]}
+            }))
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    p.app.http = crate::broker::tests::client();
+    Arc::get_mut(&mut p.app.setup).unwrap().endpoint = Some(url);
+    let test=p.post("/api/apps/setup/cursor/test",json!({"schema_revision":schema,"auth":"cursor","fields":{"api_key":"fixture-secret-cursor"}})).await?;
+    p.post("/api/apps/setup/cursor/save",json!({"revision":0,"schema_revision":schema,"auth":"cursor","candidate":test["candidate"]})).await?;
+    let paused = p.post("/api/settings/pause", json!({})).await?;
+    let plugin = &paused["plugins"][0];
+    p.post("/api/settings/activate",json!({"revision":paused["revision"],"channel":"C1","sources":[],"plugins":[{"id":"cursor","revision":plugin["revision"],"connection":plugin["connection"],"access":"write"}]})).await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "cursor_start_task",
+        json!({"prompt":"Add docs","repository":"example/docs","ref":"main"}),
+    )]));
+    let id = p
+        .ask(1, "U2", "Use Cursor to add docs to example/docs")
+        .await?;
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert!(p.slack.sent.lock().unwrap()[0].3.contains("example/docs"));
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Started bc-first, run-one."));
+    p.ask(2, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(
+            "cursor_run_status",
+            json!({"agent_id":"bc-first","run_id":"run-one"}),
+        )]),
+        smart_reply("Done."),
+    ]);
+    p.ask(3, "U2", "Check bc-first run-one").await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert!(
+        prompts.last().unwrap()["messages"]
+            .to_string()
+            .contains("example/docs/pull/45")
+    );
+    assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret-cursor"));
+    server.abort();
+    Ok(())
+}

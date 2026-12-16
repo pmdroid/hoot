@@ -241,6 +241,9 @@ impl Operation {
         let Some(params) = resource.as_object() else {
             return false;
         };
+        if self.argument_path {
+            return params.is_empty();
+        }
         if !self.regions.is_empty() {
             return params.len() == 1
                 && resource["site"]
@@ -530,6 +533,23 @@ impl Broker {
             "mismatched call"
         );
         let mut params = take_object(call, "params")?;
+        if op.argument_path {
+            ensure!(
+                params.is_empty() && op.supports(resource),
+                "argument paths cannot override grants"
+            );
+            for key in manifest::placeholders(&op.route)? {
+                let id = input["args"][key].as_str().context("missing path ID")?;
+                ensure!(
+                    (1..=128).contains(&id.len())
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+                    "invalid path ID"
+                );
+                params.insert(key.into(), id.into());
+            }
+        }
         if !declaration.route_fields.is_empty() {
             ensure!(
                 params.is_empty() && op.supports(resource),
@@ -647,7 +667,7 @@ impl Broker {
             graphql: op.graphql.is_some(),
             digest,
             link: region.map(|r| r.link.clone()),
-            params: if region.is_some() {
+            params: if region.is_some() || op.argument_path {
                 resource.clone()
             } else {
                 Value::Object(params)

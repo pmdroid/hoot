@@ -36,6 +36,7 @@ pub(crate) struct Approval {
     pub legacy_fields: Vec<String>,
     /// Pin reviewed HTTP methods and paths for sensitive read operations.
     pub routes: BTreeMap<String, String>,
+    pub argument_paths: Vec<String>,
     pub mcp: BTreeMap<String, String>,
     pub mcp_tools: BTreeMap<String, String>,
     #[serde(default)]
@@ -140,7 +141,15 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
                 "unapproved GraphQL document"
             );
         }
-        if !approval.routes.is_empty() || op.mcp.is_some() || !declaration.route_fields.is_empty() {
+        ensure!(
+            op.argument_path == approval.argument_paths.contains(name),
+            "unapproved argument path"
+        );
+        if op.argument_path
+            || !approval.routes.is_empty()
+            || op.mcp.is_some()
+            || !declaration.route_fields.is_empty()
+        {
             ensure!(
                 approval.routes.get(name) == Some(&format!("{} {}", op.method, op.route)),
                 "unapproved operation route"

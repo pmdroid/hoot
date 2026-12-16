@@ -1,0 +1,9 @@
+{
+  "name": "hoot-cursor-cloud",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@pmdroid/hoot": "0.1.2"
+  }
+}
