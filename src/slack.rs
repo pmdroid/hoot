@@ -13,15 +13,16 @@ pub mod handoff;
 mod markdown;
 mod thread;
 pub use thread::Thread;
-mod socket;
+pub(crate) mod http;
+mod ingress;
 #[cfg(test)]
-pub(crate) use socket::commit;
+pub(crate) use ingress::commit;
 #[cfg(test)]
-pub(crate) use socket::send_invitation;
-pub use socket::{invitations, run};
+pub(crate) use ingress::send_invitation;
+pub use ingress::{invitations, run};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const API: &str = "https://slack.com/api";
 const MAX_PAGES: usize = 100;
@@ -895,8 +896,8 @@ impl Slack for Client {
         let crate::config::SlackTransport::Socket(token) = &self.config.transport else {
             return Ok(());
         };
-        let stream = socket::open(&self.http, token).await?;
-        socket::probe(stream, &self.config.app_id).await
+        let stream = ingress::open(&self.http, token).await?;
+        ingress::probe(stream, &self.config.app_id).await
     }
 
     async fn member(&self, id: &str) -> Result<Member> {
@@ -960,7 +961,9 @@ impl Slack for Client {
                 && job.watch_parent.is_none(),
             "invalid reaction target"
         );
-        self.add_owl(&job.channel, &job.ts).await
+        self.add_owl(&job.channel, &job.ts).await?;
+        tracing::info!(event="slack.reaction", outcome="accepted", run_id=%job.id);
+        Ok(())
     }
 
     async fn working(&self, job: &Job, status: &str) -> Result<()> {

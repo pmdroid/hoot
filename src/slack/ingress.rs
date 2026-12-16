@@ -1,4 +1,4 @@
-//! One authenticated Socket Mode stream, with serial, bounded inbox admission.
+//! Durable admission for authenticated Slack deliveries and the Socket Mode listener.
 //! Network lookups and answering happen separately after durable admission.
 use std::time::Duration;
 
@@ -156,9 +156,20 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
     })
 }
 
-// Only the socket authenticated for this app supplies the clicker's identity.
+// Both transports authenticate the payload before trusting the clicker.
 // Recover the thread and destination from our sent receipt, never button text.
 async fn button(app: &App, p: &Value) -> Result<()> {
+    if p["team"]["id"] != app.config.team_id
+        || p["api_app_id"] != app.config.app_id
+        || p["user"]
+            .get("team_id")
+            .is_some_and(|id| id != &app.config.team_id)
+        || p["message"]
+            .get("app_id")
+            .is_some_and(|id| id != &app.config.app_id)
+    {
+        return Ok(());
+    }
     if crate::worker::resume::click(app, p).await? {
         return Ok(());
     }
@@ -169,10 +180,7 @@ async fn button(app: &App, p: &Value) -> Result<()> {
         return crate::visuals::admit(app, click).await;
     }
     let ephemeral = p["container"]["is_ephemeral"] == true;
-    if p["type"] != "block_actions"
-        || p["team"]["id"] != cfg.team_id
-        || p["api_app_id"] != cfg.app_id
-        || p["container"]["type"] != "message"
+    if p["container"]["type"] != "message"
         || (!ephemeral
             && (super::private_message(&p["container"]) || super::private_message(&p["message"])))
         || p["message"]
@@ -269,21 +277,14 @@ async fn button(app: &App, p: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn commit(app: &App, envelope: &Value) -> Result<Message> {
+pub(super) const BUDGET: Duration = Duration::from_millis(2500);
+
+pub(super) async fn dispatch(app: &App, payload: &Value) -> Result<Option<String>> {
     let cfg = &app.config;
-    let envelope_id = envelope["envelope_id"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-        .ok_or_else(|| anyhow!("Invalid Slack envelope"))?;
-    if envelope["type"] == "interactive" {
-        button(app, &envelope["payload"]).await?;
-    } else if envelope["type"] == "events_api" {
-        match parse(
-            &envelope["payload"],
-            &cfg.team_id,
-            &cfg.app_id,
-            &cfg.bot_user_id,
-        ) {
+    if payload["type"] == "block_actions" {
+        button(app, payload).await?;
+    } else if payload["type"] == "event_callback" {
+        match parse(payload, &cfg.team_id, &cfg.app_id, &cfg.bot_user_id) {
             Some(Incoming::Membership {
                 channel,
                 event_id,
@@ -304,9 +305,8 @@ pub(crate) async fn commit(app: &App, envelope: &Value) -> Result<Message> {
                 tx.commit().await?;
             }
             Some(Incoming::Personal(event)) => {
-                // Commit encrypted state before acknowledging the Socket Mode
-                // envelope. Never send private text through the channel queue.
-                if let Some(reply) = crate::worker::direct_message(app, &event).await {
+                // Commit encrypted state before acknowledging the delivery. Never send private text through the channel queue.
+                if let Some(reply) = crate::worker::direct_message(app, &event).await? {
                     let slack = app.slack.clone();
                     tokio::spawn(async move {
                         if slack.personal_reply(&event.channel, &reply).await.is_err() {
@@ -316,10 +316,10 @@ pub(crate) async fn commit(app: &App, envelope: &Value) -> Result<Message> {
                 }
             }
             Some(Incoming::Human(event)) => {
-                queue::admit(app, &event).await?;
+                return Ok(queue::admit(app, &event).await?.then_some(event.event_id));
             }
             None if tracing::enabled!(tracing::Level::DEBUG) => {
-                let kind = envelope["payload"]["event"]["type"].as_str().unwrap_or("");
+                let kind = payload["event"]["type"].as_str().unwrap_or("");
                 // Only Slack's fixed event type names, never message fields.
                 let kind = if kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
                     && kind.len() <= 40
@@ -348,8 +348,25 @@ pub(crate) async fn commit(app: &App, envelope: &Value) -> Result<Message> {
             None => {}
         }
     }
-    Ok(Message::text(
-        json!({"envelope_id":envelope_id}).to_string(),
+    Ok(None)
+}
+
+pub(crate) async fn commit(app: &App, envelope: &Value) -> Result<(Message, Option<String>)> {
+    let envelope_id = envelope["envelope_id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .ok_or_else(|| anyhow!("Invalid Slack envelope"))?;
+    let payload = &envelope["payload"];
+    let event_ref = if (envelope["type"] == "interactive" && payload["type"] == "block_actions")
+        || (envelope["type"] == "events_api" && payload["type"] == "event_callback")
+    {
+        dispatch(app, payload).await?
+    } else {
+        None
+    };
+    Ok((
+        Message::text(json!({"envelope_id":envelope_id}).to_string()),
+        event_ref,
     ))
 }
 
@@ -468,6 +485,7 @@ where
         pinged = false;
         match frame {
             Message::Text(raw) => {
+                let started = tokio::time::Instant::now();
                 let msg: Value =
                     serde_json::from_str(&raw).map_err(|_| anyhow!("Invalid Slack JSON"))?;
                 if msg["type"] == "disconnect" {
@@ -488,9 +506,15 @@ where
                 }
                 // On timeout or storage error, drop the connection
                 // without acknowledging. Slack may redeliver safely.
-                timeout(Duration::from_millis(2500), async {
-                    let ack = commit(app, &msg).await?;
+                tokio::time::timeout_at(started + BUDGET, async {
+                    let (ack, event_ref) = commit(app, &msg).await?;
                     stream.send(ack).await?;
+                    tracing::info!(
+                        event = "slack.ack",
+                        transport = "socket",
+                        event_ref,
+                        elapsed_ms = crate::telemetry::ms(started.elapsed())
+                    );
                     Ok::<_, anyhow::Error>(())
                 })
                 .await??;

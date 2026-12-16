@@ -526,7 +526,10 @@ pub(crate) async fn forget(app: &App, j: &Job, target: &str) -> String {
     }
 }
 
-pub(crate) async fn direct_message(app: &App, event: &crate::Event) -> Option<String> {
+pub(crate) async fn direct_message(
+    app: &App,
+    event: &crate::Event,
+) -> anyhow::Result<Option<String>> {
     use crate::notes::personal::{Request, apply};
     let lower = event
         .text
@@ -547,7 +550,7 @@ pub(crate) async fn direct_message(app: &App, event: &crate::Event) -> Option<St
                 parsed = note;
                 let resolved = if let Some(raw) = parsed.raw {
                     let Ok(snapshot) = crate::registry::load(app, None).await else {
-                        return Some(guidance("storage_failed").into());
+                        anyhow::bail!("Personal note registry unavailable");
                     };
                     links::resolve(&snapshot.tools.registry, None, raw)
                 } else {
@@ -564,17 +567,23 @@ pub(crate) async fn direct_message(app: &App, event: &crate::Event) -> Option<St
                     link,
                 }
             }
-            Err("not_a_request") => return None,
-            Err(reason) => return Some(format!("I couldn’t save that note. {}", guidance(reason))),
+            Err("not_a_request") => return Ok(None),
+            Err(reason) => {
+                return Ok(Some(format!(
+                    "I couldn’t save that note. {}",
+                    guidance(reason)
+                )));
+            }
         }
     };
-    match apply(app, event, request).await {
+    Ok(match apply(app, event, request).await {
         Ok(reply) => reply,
+        Err(Error::Storage) => anyhow::bail!("Personal note storage unavailable"),
         Err(error) => {
             tracing::warn!(event = "notes.dm", ?error);
             Some("I couldn’t complete that personal note request.".into())
         }
-    }
+    })
 }
 
 #[test]

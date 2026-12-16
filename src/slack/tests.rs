@@ -1,4 +1,4 @@
-use super::socket::{Incoming, parse, slack_url};
+use super::ingress::{Incoming, parse, slack_url};
 use super::*;
 
 const ROOT: &str = "1731234710.123456";
@@ -347,7 +347,7 @@ async fn socket_probe_binds_the_app_and_closes_without_acknowledging_events() ->
         let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         server.send(Message::text(first.to_string())).await?;
-        assert_eq!(socket::probe(client, "A1").await.is_ok(), expected);
+        assert_eq!(ingress::probe(client, "A1").await.is_ok(), expected);
         assert!(matches!(server.next().await, Some(Ok(Message::Close(_)))));
     }
     Ok(())
@@ -372,7 +372,7 @@ async fn socket_ack_follows_commit_and_replayed_edit_creates_no_work(
     let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
     let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
     let copy = app.clone();
-    let worker = tokio::spawn(async move { socket::session(&copy, client).await });
+    let worker = tokio::spawn(async move { ingress::session(&copy, client).await });
     server
         .send(Message::text(
             json!({"type":"hello","connection_info":{"app_id":"A1"}}).to_string(),
@@ -1149,4 +1149,199 @@ fn only_local_human_ims_can_enter_personal_notes() {
         invalid["event"][field] = json!(bad);
         assert!(incoming(&invalid).is_none());
     }
+}
+
+fn http_app(app: &crate::App) -> crate::App {
+    let mut copy = app.clone();
+    let mut cfg = crate::fixtures::config();
+    cfg.transport = crate::config::SlackTransport::Http("test-signing-key".into());
+    copy.config = Arc::new(cfg);
+    copy
+}
+
+async fn signed(
+    app: &crate::App,
+    payload: &Value,
+    offset: i64,
+    tamper: bool,
+) -> axum::response::Response {
+    use tower::ServiceExt;
+    let (path, mime, mut body) = if payload["type"] == "block_actions" {
+        (
+            "/slack/interactions",
+            "application/x-www-form-urlencoded",
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("payload", &payload.to_string())
+                .finish(),
+        )
+    } else {
+        ("/slack/events", "application/json", payload.to_string())
+    };
+    let ts = chrono::Utc::now().timestamp() + offset;
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"test-signing-key");
+    let tag = ring::hmac::sign(&key, format!("v0:{ts}:{body}").as_bytes());
+    let signature = tag.as_ref().iter().fold(String::from("v0="), |mut s, b| {
+        use std::fmt::Write;
+        write!(s, "{b:02x}").unwrap();
+        s
+    });
+    if tamper {
+        body.push(' ');
+    }
+    let req = axum::http::Request::post(path)
+        .header("content-type", mime)
+        .header("x-slack-request-timestamp", ts)
+        .header("x-slack-signature", signature)
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    crate::web::router(app.clone()).oneshot(req).await.unwrap()
+}
+
+pub(crate) async fn click(app: &crate::App, envelope: &Value) {
+    assert_eq!(
+        signed(&http_app(app), &envelope["payload"], 0, false)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn signed_challenge_needs_no_database_or_dashboard_session() {
+    let app = crate::fixtures::offline_app();
+    let challenge = json!({"type":"url_verification","challenge":"a+b & c"});
+    for p in [&challenge, &json!({"type":"block_actions"})] {
+        assert_eq!(
+            signed(&app, p, 0, false).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let app = http_app(&app);
+    let response = signed(&app, &challenge, 0, false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), 128)
+            .await
+            .unwrap(),
+        "a+b & c"
+    );
+    assert_eq!(
+        signed(&app, &challenge, 0, true).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        signed(&app, &json!({"padding":"x".repeat(1024*1024)}), 0, false)
+            .await
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn signed_events_commit_once_before_ack(db: sqlx::PgPool) -> Result<()> {
+    use crate::{fixtures, queue};
+    let providers = Arc::new(fixtures::FakeProviders::default());
+    providers
+        .slow_chat
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let app = http_app(&fixtures::app_with_providers(db, providers.clone()).await);
+    sqlx::query("UPDATE workspace SET active=true,channel='C1',org='tester',project='api',project_id='42',environment='prod',model='test/model'")
+        .execute(&app.db).await?;
+    fixtures::activate_channel(&app).await;
+    let event = human();
+    for offset in [-301, 600] {
+        assert_eq!(
+            signed(&app, &event, offset, false).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    for key in ["team_id", "api_app_id"] {
+        let mut wrong = human();
+        wrong[key] = json!("OTHER");
+        assert_eq!(
+            signed(&app, &wrong, 0, false).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let mut dm = human();
+    dm["event"] = json!({"type":"message","channel":"D1","channel_type":"im","ts":TS,"user":"U2","text":"Remember that I use Gmail for email"});
+    assert_eq!(signed(&app, &dm, 0, false).await.status(), StatusCode::OK);
+    let Some(Incoming::Personal(personal)) = incoming(&dm) else {
+        panic!()
+    };
+    assert!(
+        crate::worker::direct_message(&app, &personal)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_operations WHERE consumed")
+            .fetch_one(&app.db)
+            .await?,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue_runs")
+            .fetch_one(&app.db)
+            .await?,
+        0
+    );
+    let mut lock = app.db.begin().await?;
+    sqlx::query("SELECT 1 FROM workspace WHERE team_id='T1' FOR UPDATE")
+        .execute(&mut *lock)
+        .await?;
+    let timed_out =
+        tokio::time::timeout(Duration::from_secs(3), signed(&app, &event, 0, false)).await?;
+    assert_eq!(timed_out.status(), StatusCode::SERVICE_UNAVAILABLE);
+    lock.rollback().await?;
+
+    let mut overlap = human();
+    overlap["event_id"] = json!("Ev03");
+    overlap["event"]["type"] = json!("message");
+    let replica = http_app(&app);
+    let (a, b) = tokio::time::timeout(Duration::from_millis(950), async {
+        tokio::join!(
+            signed(&app, &event, 0, false),
+            signed(&replica, &overlap, 0, false)
+        )
+    })
+    .await?;
+    assert_eq!((a.status(), b.status()), (StatusCode::OK, StatusCode::OK));
+    assert!(providers.prompts.lock().unwrap().is_empty());
+    assert_eq!(
+        signed(&replica, &event, 0, false).await.status(),
+        StatusCode::OK
+    );
+    let read = queue::claim(&app).await?.unwrap();
+    queue::complete(&app, &read, "done").await?;
+    let post = queue::claim(&app).await?.unwrap();
+    assert!(queue::mark_sending(&app, &post).await?);
+    assert_eq!(
+        signed(&app, &echo(post.id), 0, false).await.status(),
+        StatusCode::OK
+    );
+    let rows: Vec<String> = sqlx::query_scalar("SELECT stage FROM queue_runs")
+        .fetch_all(&app.db)
+        .await?;
+    assert_eq!(rows, ["sent"]);
+    let mut leave = human();
+    leave["event_id"] = json!("Ev04");
+    leave["event"] =
+        json!({"type":"member_left_channel","channel":"C1","channel_type":"C","user":"UHOOT"});
+    assert_eq!(
+        signed(&app, &leave, 0, false).await.status(),
+        StatusCode::OK
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT active FROM channel_workspace WHERE channel='C1'")
+            .fetch_one(&app.db)
+            .await?
+    );
+    app.db.close().await;
+    assert_eq!(
+        signed(&app, &event, 0, false).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    Ok(())
 }

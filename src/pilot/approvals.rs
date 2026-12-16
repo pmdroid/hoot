@@ -733,19 +733,19 @@ async fn upgraded_private_note_stays_in_its_original_dm(db: PgPool) -> Result<()
     let list = "What do you remember about me?";
     assert!(
         worker::direct_message(&p.app, &dm(1, actor, "D1", list))
-            .await
+            .await?
             .unwrap()
             .contains("Legacy private Gmail preference")
     );
     assert!(
         !worker::direct_message(&p.app, &dm(2, "U1", "D1", list))
-            .await
+            .await?
             .unwrap()
             .contains("Gmail")
     );
     assert!(
         !worker::direct_message(&p.app, &dm(3, actor, "D2", list))
-            .await
+            .await?
             .unwrap()
             .contains("Gmail")
     );
@@ -809,20 +809,20 @@ async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
     let list = "What do you remember about me?";
     assert!(
         worker::direct_message(&p.app, &first)
-            .await
+            .await?
             .unwrap()
             .contains("Personal note saved")
     );
-    assert!(worker::direct_message(&p.app, &first).await.is_none());
+    assert!(worker::direct_message(&p.app, &first).await?.is_none());
     assert!(
         !worker::direct_message(&p.app, &dm(2, "U1", list))
-            .await
+            .await?
             .unwrap()
             .contains("Gmail")
     );
     assert!(
         worker::direct_message(&p.app, &dm(3, "U2", list))
-            .await
+            .await?
             .unwrap()
             .contains("Gmail")
     );
@@ -830,7 +830,7 @@ async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
     let before: String = sqlx::query_scalar(grants).fetch_one(&p.app.db).await?;
     p.slack.offline.store(true, Ordering::Relaxed);
     let withheld = worker::direct_message(&p.app, &dm(7, "U2", list))
-        .await
+        .await?
         .unwrap();
     assert!(withheld.contains("couldn’t complete") && !withheld.contains("Gmail"));
     let after: String = sqlx::query_scalar(grants).fetch_one(&p.app.db).await?;
@@ -838,7 +838,7 @@ async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
     p.slack.offline.store(false, Ordering::Relaxed);
     assert!(
         worker::direct_message(&p.app, &dm(8, "U2", list))
-            .await
+            .await?
             .unwrap()
             .contains("Gmail")
     );
@@ -847,12 +847,12 @@ async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
             &p.app,
             &dm(4, "U2", "Remember that I use Outlook for email")
         )
-        .await
+        .await?
         .unwrap()
         .contains("saved")
     );
     let result = worker::direct_message(&p.app, &dm(5, "U2", list))
-        .await
+        .await?
         .unwrap();
     assert!(result.contains("Outlook") && !result.contains("Gmail"));
     let mut req = Request::get("/api/memory").body(Body::empty())?;
@@ -862,7 +862,7 @@ async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
     assert_eq!(page["total"], 0);
     assert!(
         worker::direct_message(&p.app, &dm(6, "U2", "Forget that I use Outlook for email"))
-            .await
+            .await?
             .unwrap()
             .contains("Removed")
     );
@@ -1035,25 +1035,25 @@ async fn saved_links_round_trip_in_channel_and_dm(db: PgPool) -> Result<()> {
     };
     assert!(
         worker::direct_message(&p.app, &dm(4, "U2", &text))
-            .await
+            .await?
             .unwrap()
             .contains("saved")
     );
     assert!(
         !worker::direct_message(&p.app, &dm(5, "U1", "list my notes"))
-            .await
+            .await?
             .unwrap()
             .contains(url)
     );
     assert!(
         worker::direct_message(&p.app, &dm(6, "U2", "list my notes"))
-            .await
+            .await?
             .unwrap()
             .contains(url)
     );
     assert!(
         worker::direct_message(&p.app, &dm(7, "U2", "forget that link"))
-            .await
+            .await?
             .unwrap()
             .contains("Removed")
     );
