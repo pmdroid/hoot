@@ -7,6 +7,7 @@ pub(crate) mod dashboard;
 pub(crate) mod links;
 pub(crate) mod maintenance;
 pub(crate) mod personal;
+pub(crate) mod resolver;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
@@ -61,8 +62,9 @@ impl From<sqlx::Error> for Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Scope {
+    Workspace,
     Channel { channel: String, revision: i64 },
     Personal { sender: String, account: String },
 }
@@ -147,6 +149,20 @@ pub(crate) fn valid_path(path: &str) -> bool {
 
 impl Audience<'_> {
     async fn verify(&self, app: &App) -> Result<()> {
+        if matches!(self.scope, Scope::Workspace) {
+            if !crate::slack::valid_id(self.actor, "UW") || self.actor == app.config.bot_user_id {
+                return Err(Error::Denied);
+            }
+            let member = app
+                .slack
+                .member(self.actor)
+                .await
+                .map_err(|_| Error::Denied)?;
+            if !member.eligible || member.id != self.actor || member.team_id != app.config.team_id {
+                return Err(Error::Denied);
+            }
+            return Ok(());
+        }
         let Scope::Channel { channel, .. } = self.scope else {
             return Err(Error::Denied);
         };
@@ -172,6 +188,21 @@ impl Audience<'_> {
     }
 
     async fn live(&self, app: &App, db: &mut PgConnection) -> Result<Workspace> {
+        if matches!(self.scope, Scope::Workspace) {
+            sqlx::query("SELECT 1 FROM workspace WHERE team_id=$1 AND generation=$2 FOR SHARE")
+                .bind(&app.config.team_id)
+                .bind(app.config.generation)
+                .fetch_optional(&mut *db)
+                .await?;
+            return sqlx::query_as(
+                "SELECT * FROM workspace WHERE team_id=$1 AND generation=$2 AND workspace_memory",
+            )
+            .bind(&app.config.team_id)
+            .bind(app.config.generation)
+            .fetch_optional(db)
+            .await?
+            .ok_or(Error::Denied);
+        }
         let Scope::Channel { channel, revision } = self.scope else {
             return Err(Error::Denied);
         };
@@ -196,6 +227,13 @@ impl Audience<'_> {
             return Err(Error::Denied);
         }
         Ok(w)
+    }
+
+    pub(crate) async fn workspace_publisher(&self, app: &App, db: &mut PgConnection) -> Result<()> {
+        if matches!(self.scope, Scope::Workspace) && !resolver::admin(app, self.actor, db).await? {
+            return Err(Error::Denied);
+        }
+        Ok(())
     }
 
     fn allowed(&self, app: &App, w: &Workspace, grant: Option<&Grant>) -> bool {
@@ -231,8 +269,9 @@ impl Audience<'_> {
                     && s.team_id == app.config.team_id
                     && s.app_id == app.config.app_id
                     && s.generation == app.config.generation
-                    && !s.grants.is_empty()
-                    && s.grants.iter().all(|g| self.allowed(app, w, Some(g)))
+                    && (matches!(self.scope, Scope::Workspace)
+                        || (!s.grants.is_empty()
+                            && s.grants.iter().all(|g| self.allowed(app, w, Some(g)))))
             })
     }
 
@@ -249,15 +288,10 @@ impl Audience<'_> {
         crate::policy::verify_audience(app, job)
             .await
             .map_err(|_| Error::Denied)?;
-        let scope = Scope::Channel {
-            channel: job.channel.clone(),
-            revision: job.scope_revision,
-        };
-        let audience = Audience {
-            scope: &scope,
-            actor: &job.actor,
-            pinned: Some(job.grants.as_ref().ok_or(Error::Denied)?.0.as_slice()),
-        };
+        let capability = resolver::Capability::job(app, job)?;
+        capability.authorize(resolver::Action::Read)?;
+        let audience =
+            capability.audience(Some(job.grants.as_ref().ok_or(Error::Denied)?.0.as_slice()));
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             audience.search_verified(app, ""),
@@ -279,13 +313,7 @@ impl Audience<'_> {
         let now = clock(&mut tx).await?;
         let query = query.to_lowercase();
         files.retain_mut(|f| {
-            if f.path.starts_with("personal/")
-                && !f
-                    .current
-                    .sources
-                    .iter()
-                    .all(|s| s.actor.as_deref() == Some(self.actor))
-            {
+            if f.path.starts_with("personal/") {
                 return false;
             }
             let visible =

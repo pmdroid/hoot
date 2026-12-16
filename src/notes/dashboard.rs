@@ -1,4 +1,4 @@
-use super::{Audience, Error, File, Scope, Version, crypto};
+use super::{Error, File, Version, crypto, resolver};
 use crate::{ApiError, App, auth, slack};
 use axum::{
     Json, Router,
@@ -75,16 +75,11 @@ async fn visible(app: &App, headers: &HeaderMap) -> Result<Vec<Visible>, ApiErro
     .await?;
     let mut result = Vec::new();
     for (channel, revision) in scopes {
-        let scope = Scope::Channel {
-            channel: channel.clone(),
-            revision,
+        let Ok(capability) = resolver::Capability::channel(app, &actor, &channel, revision, true)
+        else {
+            continue;
         };
-        let audience = Audience {
-            scope: &scope,
-            actor: &actor,
-            pinned: None,
-        };
-        match audience.search(app, "").await {
+        match capability.audience(None).search(app, "").await {
             Ok(files) => result.extend(files.into_iter().map(|file| Visible {
                 channel: channel.clone(),
                 scope_revision: revision,

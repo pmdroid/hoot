@@ -113,6 +113,10 @@ pub(crate) async fn visible(app: &App, job: &Job) -> Option<Vec<File>> {
     {
         return None;
     }
+    let capability = crate::notes::resolver::Capability::job(app, job).ok()?;
+    capability
+        .authorize(crate::notes::resolver::Action::Read)
+        .ok()?;
     Audience::recalled(app, job).await.ok()
 }
 

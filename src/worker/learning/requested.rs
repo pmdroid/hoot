@@ -289,6 +289,11 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
     {
         return Err("access_denied");
     }
+    let capability =
+        crate::notes::resolver::Capability::job(app, j).map_err(|_| "access_denied")?;
+    capability
+        .authorize(crate::notes::resolver::Action::Write)
+        .map_err(|_| "access_denied")?;
     let scope = Scope::Channel {
         channel: j.channel.clone(),
         revision: j.scope_revision,

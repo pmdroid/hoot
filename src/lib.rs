@@ -114,6 +114,7 @@ pub async fn initialize(app: &App) -> Result<()> {
           channel=CASE WHEN workspace.generation < $2 THEN '' ELSE workspace.channel END,
           scope_revision=workspace.scope_revision+(workspace.generation < $2)::int,
           revision=workspace.revision+(workspace.generation < $2)::int,
+          workspace_memory=CASE WHEN workspace.generation < $2 THEN false ELSE workspace.workspace_memory END,
           generation=GREATEST(workspace.generation,$2)
         RETURNING generation",
     )
