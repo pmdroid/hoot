@@ -155,8 +155,8 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
                         );
                     }
                 }
-                assert!(!actual.iter().any(|n| n == name));
-                expected.insert(DISCOVER.to_owned());
+                assert!(actual.iter().any(|n| n == name));
+                expected.insert(name.to_owned());
                 seen.insert(name.to_owned());
                 let def = dynamic
                     .iter()

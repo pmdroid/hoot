@@ -959,7 +959,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             assert_eq!(r["method"],"tools/list");
             assert!(!headers.contains_key("mcp-name"));
             assert_eq!(r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"2026-07-28");
-            axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup","annotations":{"readOnlyHint":true}},{"name":"search","annotations":{"readOnlyHint":true}}]}}))
+            axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"search","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}))
         }}));
     let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     p.app.http = crate::broker::tests::client();
@@ -1277,12 +1277,12 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     event.mention = true;
     assert!(queue::admit(&worker, &event).await?);
     let job = queue::claim(&worker).await?.unwrap();
-    let mut second = batch(&[("example_call", json!({"name":"search"}))]);
-    second["message"]["tool_calls"][0]["id"] = json!("second");
+    let lookup = format!("mcp_example_lookup_{}", &digest(b"example/lookup")[..10]);
+    let search = format!("mcp_example_search_{}", &digest(b"example/search")[..10]);
     p.providers.choices.lock().unwrap().extend([
         batch(&[("example_list", json!({}))]),
-        batch(&[("example_call", json!({"name":"lookup"}))]),
-        second,
+        batch(&[(&lookup, json!({}))]),
+        batch(&[(&search, json!({}))]),
         smart_reply("Both reads completed."),
     ]);
     worker::process(&worker, &job).await?;
@@ -1351,6 +1351,16 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .unwrap()["content"]
             .to_string();
         assert_eq!(input.contains("known_tools"), known);
+        for alias in [&lookup, &search] {
+            assert_eq!(
+                prompt["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["function"]["name"] == alias.as_str()),
+                known
+            );
+        }
         assert_eq!(input.contains("example_call → search"), same_thread);
         assert!(!input.contains("sensitive-marker"));
         let send = queue::claim(&worker).await?.unwrap();

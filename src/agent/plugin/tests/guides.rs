@@ -73,7 +73,7 @@ async fn replicas_pin_grants_and_recheck_even_cached_selections() {
     let denied = paired().scoped_offer(&w, |_, _| false);
     assert_eq!(denied.load_limit(), 0);
     assert!(denied.guidance().is_empty());
-    assert_eq!(denied.names(), a.names());
+    assert!(denied.names().is_empty());
     assert!(!a.guidance().contains("Save a memo"));
     assert!(!a.guidance().contains("Count words with"));
     assert!(!a.valid("memo_fixture_save", r#"{"title":"t","body":"b"}"#));
@@ -220,27 +220,9 @@ async fn read_only_guidance_omits_protected_references_and_bounds_total_input() 
 }
 
 #[tokio::test]
-async fn large_catalog_expands_only_selected_schemas_across_turns() {
+async fn rig_offers_every_authorized_operation_on_every_turn() {
     let w = generic::read_only();
-    let mut catalog = paired();
-    let provider = Arc::get_mut(&mut catalog)
-        .unwrap()
-        .providers
-        .iter_mut()
-        .find(|p| p.id == "datadog")
-        .unwrap();
-    let sample = provider
-        .tools
-        .iter()
-        .find(|t| t.name == "datadog_search_logs")
-        .unwrap()
-        .clone();
-    for i in 0..256 {
-        let mut t = sample.clone();
-        t.name = format!("datadog_fixture_{i}");
-        provider.tools.push(t);
-    }
-    let offer = Arc::new(catalog.offer(&w));
+    let offer = Arc::new(paired().offer(&w));
     let host = Host::new(w);
     let check = offer.clone();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -259,10 +241,7 @@ async fn large_catalog_expands_only_selected_schemas_across_turns() {
             let turn = seen.len();
             seen.push(request);
             let mut reply = match turn {
-                0 => batch(&[
-                    (DISCOVER, json!({"query":"datadog list monitors"})),
-                    (LOAD_SKILL, json!({"id":ALERT})),
-                ]),
+                0 => batch(&[(LOAD_SKILL, json!({"id":ALERT}))]),
                 1 => batch(&[
                     (LOAD_SKILL, json!({"id":"datadog/analyze_latency"})),
                     (LOAD_SKILL, json!({"id":"datadog/datadog"})),
@@ -293,55 +272,95 @@ async fn large_catalog_expands_only_selected_schemas_across_turns() {
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 4);
     assert!(result.is_ok());
-    let initial = requests[0].to_string().len();
-    let omitted = 256 * sample.parameters.to_string().len();
-    assert!(initial < 8192 && initial * 20 < omitted);
-    assert_eq!(offered(&requests[0]).len(), 2);
-    let names = offered(&requests[1]);
-    assert_eq!(names.len(), 6);
-    assert!(names.iter().any(|n| n == "datadog_list_monitors"));
-    assert!(!names.iter().any(|n| n == "datadog_search_traces"));
-    let names = offered(&requests[2]);
-    assert_eq!(names.len(), DATADOG.len() + 3);
-    for name in DATADOG.into_iter().chain(["memo_fixture_count_words"]) {
-        assert_eq!(names.iter().filter(|n| *n == name).count(), 1);
+    for request in requests.iter() {
+        let names = offered(request);
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == "discover_tools" || n == "memo_fixture_save")
+        );
+        for name in DATADOG.into_iter().chain(["memo_fixture_count_words"]) {
+            assert_eq!(names.iter().filter(|n| *n == name).count(), 1);
+        }
     }
     assert_eq!(host.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn discovery_never_authorizes_a_sibling_or_a_revoked_lookup() {
-    let (requests, result) = exchange(
-        &[],
-        bundled(),
-        true,
-        vec![batch(&[
-            (DISCOVER, json!({"query":"datadog_list_monitors"})),
-            ("datadog_list_monitors", json!({})),
-        ])],
-    )
-    .await;
-    assert_eq!(requests.len(), 1);
-    assert_eq!(
-        result.err(),
-        Some(Failure::Stopped(crate::agent::Gap::Arguments))
+async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Result<()> {
+    use crate::Access::{Read, Write};
+    let archive: Value =
+        serde_json::from_slice(include_bytes!("../../../../tests/fixtures/mcp.hoot"))?;
+    let m = &archive["manifest.json"];
+    let approved = crate::registry::dashboard::approval(m)?;
+    let registry = broker::Registry::new(
+        broker::manifest::parse(&m["access"].to_string())?,
+        &broker::policy::parse(&approved.to_string())?,
     );
-    let w = generic::read_only();
-    let offer = Arc::new(paired().offer(&w));
-    for q in ["memo_fixture_save", "../SKILL.md", "  ", "*"] {
-        assert!(!offer.valid(DISCOVER, &json!({"query":q}).to_string()));
+    registry.get("example")?;
+    let tools = m["tools"].to_string();
+    let manifest = json!({"version":1,"tools_sha256":format!("{:x}",Sha256::digest(&tools)),"plugins":[m["skills"]]});
+    let access = Arc::new(registry);
+    let release = crate::registry::Portable {
+        access: access.clone(),
+        planner: crate::plugins::Planner::new("example", archive["plugin.js"].as_str().unwrap()),
+        digest: format!("{:x}", Sha256::digest(archive.to_string())),
+        revision: 1,
+    };
+    let installed = [("example".to_owned(), Arc::new(release))].into();
+    let catalog = Arc::new(
+        Catalog::build(&tools, access, &installed)?.with_skills(&tools, &manifest.to_string())?,
+    );
+    let mut w = workspace();
+    for (operation, cap) in [(Read, "example"), (Write, "execute")] {
+        w.grants.0.push(crate::Grant {
+            plugin: "example".into(),
+            operation,
+            connection: "shared".into(),
+            approved: true,
+            revision: 1,
+            resource: json!({"gateway":"support"}),
+            capabilities: vec![cap.into()],
+        });
     }
-    let host = Host::new(w);
-    let defs = offer.tools(&host);
-    let query = json!({"query":"memo_fixture_count_words"});
-    call(&defs, DISCOVER, query.clone()).await.unwrap();
-    host.workspace
-        .lock()
-        .unwrap()
-        .grants
-        .0
-        .retain(|g| g.plugin != "memo_fixture");
-    assert!(call(&defs, DISCOVER, query).await.is_err());
-    assert_eq!(host.failure.get(), Some(&Failure::Revoked));
-    assert!(host.calls.lock().unwrap().is_empty());
+    let cached = [(
+        "example".into(),
+        "shared".into(),
+        json!({"name":"Gmail.SendEmail","parameters":{"type":"object","properties":{},"additionalProperties":false}}),
+    )];
+    for mode in ["approved", "wrong_connection", "read_only"] {
+        let mut live = w.clone();
+        if mode == "wrong_connection" {
+            for grant in &mut live.grants.0 {
+                grant.connection = "different".into();
+            }
+        } else if mode == "read_only" {
+            live.grants.0.retain(|g| g.operation != Write);
+        }
+        let offer = Arc::new(catalog.offer(&live));
+        let server = rig::tool::server::ToolServer::new().run();
+        let host = Host::new(live);
+        let _refresh = remote::Refresh::new(
+            server.clone(),
+            offer.clone(),
+            Some(Dispatch::Fake(host.clone())),
+            Default::default(),
+            &cached,
+        );
+        let defs = server.tool_defs(None).await.unwrap();
+        if mode == "approved" {
+            assert_eq!(defs.len(), 1);
+            let alias = defs[0].name.as_str();
+            assert!(alias.starts_with("mcp_example_gmail_sendemail_"));
+            assert!(matches!(offer.validate(alias, "{}"), Some(Effect::Draft)));
+            assert!(!offer.valid(alias, r#"{"name":"other"}"#));
+            let invocation = offer.dispatcher(alias, "{}").unwrap();
+            assert_eq!(invocation.tool, "example_call");
+            assert_eq!(invocation.args, json!({"name":"Gmail.SendEmail"}));
+        } else {
+            assert!(defs.is_empty());
+        }
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+    Ok(())
 }

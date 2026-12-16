@@ -136,9 +136,9 @@ async fn chained_rig_reads_and_source_link(db: PgPool) -> Result<()> {
         .await?;
     assert_eq!(log.lock().unwrap().len(), 3);
     let prompts = p.providers.prompts.lock().unwrap();
-    assert!(prompts[2]["messages"].to_string().contains("a0"));
-    assert!(prompts[2]["messages"].to_string().contains("a1"));
-    assert!(prompts[4]["messages"].to_string().contains("First item"));
+    assert!(prompts[1]["messages"].to_string().contains("a0"));
+    assert!(prompts[1]["messages"].to_string().contains("a1"));
+    assert!(prompts[2]["messages"].to_string().contains("First item"));
     assert!(!format!("{prompts:?}").contains("canary"));
     assert_eq!(
         p.slack.sent.lock().unwrap()[0].3,

@@ -276,33 +276,8 @@ async fn the_model_receives_manifest_tools_and_github_notes_once() {
     let names = offered(&requests[0]);
     let unique: BTreeSet<_> = names.iter().map(String::as_str).collect();
     assert_eq!(unique.len(), names.len(), "duplicate tool names");
-    let history = [
-        "github_get_release",
-        "github_get_workflow_job",
-        "github_get_workflow_run",
-        "github_get_workflow_run_attempt",
-        "github_list_check_annotations",
-        "github_list_commit_pull_requests",
-        "github_list_commit_statuses",
-        "github_list_commits",
-        "github_list_deployment_statuses",
-        "github_list_deployments",
-        "github_list_environments",
-        "github_list_issue_comments",
-        "github_list_labels",
-        "github_list_milestones",
-        "github_list_pull_request_reviews",
-        "github_list_releases",
-        "github_list_review_threads",
-        "github_list_workflow_jobs",
-        "github_list_workflow_runs",
-        "github_list_workflows",
-        "github_resolve_tag",
-        "github_search_issues",
-        "github_search_pull_requests",
-    ];
     for name in NAMES {
-        assert_eq!(unique.contains(name), !history.contains(&name), "{name}");
+        assert!(unique.contains(name), "{name}");
     }
     let manifest: Value = serde_json::from_str(BUNDLED).unwrap();
     let declared: Vec<_> = manifest["providers"]

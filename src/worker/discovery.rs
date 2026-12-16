@@ -80,7 +80,11 @@ struct Record {
     sealed: Vec<u8>,
     reply_ts: String,
 }
-pub(super) async fn context(app: &App, job: &Job) -> Result<Option<Value>> {
+pub(super) async fn context(
+    app: &App,
+    job: &Job,
+    remote: &mut Vec<(String, String, Value)>,
+) -> Result<Option<Value>> {
     if !job.tools
         || !job.pinned_grants().iter().any(|g| {
             g.approved
@@ -150,7 +154,18 @@ pub(super) async fn context(app: &App, job: &Job) -> Result<Option<Value>> {
             )) {
                 continue;
             }
-            let tool = json!({"plugin":row.plugin_id,"tool":item});
+            let mut hint = item.clone();
+            if let Some(fields) = hint.as_object_mut()
+                && fields.remove("parameters").is_some()
+                && remote.len() < 32
+            {
+                remote.push((
+                    row.plugin_id.clone(),
+                    row.connection_id.clone(),
+                    item.clone(),
+                ));
+            }
+            let tool = json!({"plugin":row.plugin_id,"tool":hint});
             let size = tool.to_string().len();
             if size <= room {
                 room -= size;

@@ -534,12 +534,13 @@ async fn prepared(tools: &Arc<Catalog>, live: &Workspace, selections: &[&str]) -
     let offer = Arc::new(tools.offer(live));
     let defs = offer.tools(&Host::new(live.clone()));
     for selection in selections {
-        let (name, args) = if selection.contains('/') {
-            (LOAD_SKILL, json!({"id":selection}))
+        if selection.contains('/') {
+            call(&defs, LOAD_SKILL, json!({"id":selection}))
+                .await
+                .unwrap();
         } else {
-            (DISCOVER, json!({"query":selection}))
-        };
-        call(&defs, name, args).await.unwrap();
+            assert!(offer.get(selection).is_some(), "{selection}");
+        }
     }
     offer
 }
@@ -775,7 +776,7 @@ fn bundled_datadog_tools_and_instructions_are_what_the_model_receives() {
         .collect();
     for (name, def) in &defs {
         assert_eq!(def.annotations.read_only_hint, Some(true), "{name}");
-        if name == "load_skill" || name == DISCOVER {
+        if name == "load_skill" {
             continue;
         }
         assert_eq!(def.parameters["additionalProperties"], false, "{name}");

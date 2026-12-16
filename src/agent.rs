@@ -11,10 +11,7 @@ mod trace;
 /// SDK fixture declarations bound to host operations, for database tests.
 #[cfg(test)]
 pub(crate) use plugin::tests::manifest as fixture_manifest;
-pub(crate) use plugin::{
-    Catalog, Offer,
-    skills::{DISCOVER, NAME as LOAD_SKILL},
-};
+pub(crate) use plugin::{Catalog, Offer, skills::NAME as LOAD_SKILL};
 use std::sync::Mutex;
 pub(crate) use trace::Stats;
 #[derive(Default)]
@@ -202,7 +199,7 @@ impl AgentHook for StopOnToolFailure {
             let Some(result) = event.tool_result().filter(|r| r.is_success()) else {
                 return OutcomeAction::stop("Tool unavailable");
             };
-            if !memory::owned(name) && name != LOAD_SKILL && name != DISCOVER {
+            if !memory::owned(name) && name != LOAD_SKILL {
                 self.0.record(name, result.output().render());
             }
         }
@@ -423,6 +420,7 @@ where
         check,
     )?;
 
+    let mut remote_dispatch = None;
     if tools {
         if let Some(scope) = scope {
             builder = memory::register(builder, scope.clone());
@@ -432,16 +430,28 @@ where
                 failure: failure.clone(),
             };
             builder = extra::register(builder, &ctx);
+            remote_dispatch = Some(plugin::Dispatch::Host(ctx.clone()));
             builder = offer.register(builder, plugin::Dispatch::Host(ctx));
         } else {
             builder = offer.register(builder, plugin::Dispatch::Probe(probe));
         }
     }
     let agent = builder.build();
+    let remote = plugin::remote::Refresh::new(
+        agent.tool_server_handle().clone(),
+        offer.clone(),
+        remote_dispatch,
+        notes.lock().unwrap().reads.clone(),
+        input
+            .history
+            .map(|h| h.remote.as_slice())
+            .unwrap_or_default(),
+    );
     let prompt = match saved {
         Some(run) => agent.resume(run),
         None => agent.prompt(question.clone()),
     }
+    .add_hook(remote)
     .add_hook(pause::Pause::new(notes.clone(), input.limits.attempts))
     .add_hook(trace::Trace {
         stats: stats.clone(),

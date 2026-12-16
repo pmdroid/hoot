@@ -33,6 +33,14 @@ pub(crate) fn policy(raw: &str) -> anyhow::Result<Policy> {
 struct Listing {
     #[serde(skip)]
     metadata: Option<Value>,
+    #[serde(skip)]
+    selection: Option<(String, String)>,
+    // Encrypted with the suspended run only. Never put selection IDs in
+    // the reusable discovery cache or the model's tool definitions.
+    #[serde(default)]
+    offers: Vec<Value>,
+    #[serde(skip)]
+    changed: bool,
     endpoint: String,
     connection: String,
     direct: BTreeSet<String>,
@@ -84,7 +92,58 @@ fn arguments(call: &Invocation) -> Value {
     }
 }
 // Never cache examples, defaults, query IDs, input values or tool content.
-// Keep a bounded flat schema summary for planning, not for validation.
+// A summary is only a routing hint. Preserve a separate executable subset
+// without examples, defaults, references, descriptions or provider content.
+fn parameters(spec: &Value, depth: usize) -> Option<Value> {
+    use serde_json::json;
+    if depth > 6 {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for (key, value) in spec.as_object()? {
+        match key.as_str() {
+            "title" | "description" | "default" | "examples" | "$schema" => continue,
+            "type" if value.is_string() => {}
+            "required"
+                if value
+                    .as_array()?
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(tool_name)) => {}
+            "minimum" | "maximum" | "minLength" | "maxLength" | "minItems" | "maxItems"
+                if value.is_number() => {}
+            "additionalProperties" if value == false => {}
+            "properties" => {
+                let fields = value.as_object()?;
+                if fields.len() > 32 {
+                    return None;
+                }
+                let mut props = serde_json::Map::new();
+                for (name, field) in fields {
+                    if !tool_name(name) {
+                        return None;
+                    }
+                    props.insert(name.clone(), parameters(field, depth + 1)?);
+                }
+                out.insert(key.clone(), Value::Object(props));
+                continue;
+            }
+            "items" => {
+                out.insert(key.clone(), parameters(value, depth + 1)?);
+                continue;
+            }
+            _ => return None,
+        }
+        out.insert(key.clone(), value.clone());
+    }
+    if spec["type"] == "object" {
+        out.entry("properties").or_insert(json!({}));
+        out.insert("additionalProperties".into(), json!(false));
+    }
+    if spec["type"] == "array" {
+        out.entry("maxItems").or_insert(json!(100));
+    }
+    Some(Value::Object(out))
+}
 fn metadata(items: &Value) -> Value {
     use serde_json::json;
     let mut tools = vec![];
@@ -102,6 +161,12 @@ fn metadata(items: &Value) -> Value {
             tool["description"] = json!(description.chars().take(240).collect::<String>());
         }
         let schema = item.get("inputSchema").unwrap_or(&item["input_schema"]);
+        if schema["type"] == "object"
+            && let Some(input) = parameters(schema, 0)
+            && input.to_string().len() <= 4096
+        {
+            tool["parameters"] = input;
+        }
         if let Some(fields) = schema["properties"].as_object() {
             for (key, spec) in fields.iter().filter(|(key, _)| tool_name(key)).take(24) {
                 let kind = spec["type"]
@@ -140,7 +205,39 @@ fn metadata(items: &Value) -> Value {
 
 impl Reads {
     pub(crate) fn take_metadata(&self, plugin: &str) -> Option<Value> {
-        self.0.lock().ok()?.get_mut(plugin)?.metadata.take()
+        let mut entries = self.0.lock().ok()?;
+        let entry = entries.get_mut(plugin)?;
+        let mut data = entry.metadata.take()?;
+        let selection = entry.selection.take();
+        for tool in data.as_array_mut()? {
+            let mut offer = tool.clone();
+            if let Some((dispatcher, query)) = &selection {
+                offer["via"] = serde_json::json!(dispatcher);
+                offer["query"] = serde_json::json!(query);
+                // A later run must obtain a fresh selection before dispatch.
+                tool.as_object_mut()?.remove("parameters");
+            }
+            entry.offers.retain(|old| old["name"] != offer["name"]);
+            if entry.offers.len() < 128 && offer["parameters"].is_object() {
+                entry.offers.push(offer);
+            }
+        }
+        entry.changed = true;
+        Some(data)
+    }
+
+    pub(crate) fn updates(&self, initial: bool) -> Vec<(String, String, Vec<Value>)> {
+        let mut entries = self.0.lock().unwrap();
+        entries
+            .iter_mut()
+            .filter_map(|(id, entry)| {
+                if !initial && !entry.changed {
+                    return None;
+                }
+                entry.changed = false;
+                Some((id.clone(), entry.connection.clone(), entry.offers.clone()))
+            })
+            .collect()
     }
 
     // Encrypted with the rest of the suspended run. Never reuse an
@@ -246,7 +343,8 @@ impl Reads {
                 }
                 None => return,
             };
-            if !targets.is_empty() {
+            if let [dispatcher] = targets.as_slice() {
+                entry.selection = Some(((*dispatcher).clone(), query.to_owned()));
                 entry.metadata = Some(metadata(&data["tools"]));
             }
             for dispatcher in targets {
@@ -389,13 +487,19 @@ mod tests {
         assert!(!allowed("Delete", &Value::Null));
         let args = json!({"tool_name":"Inbox.List","query_id":"q1","inputs":{}});
         let suggestion = json!({"structuredContent":{"query_id":"q1","tools":[
-            {"tool_name":"Inbox.List","annotations":{"readOnlyHint":true}},
+            {"tool_name":"Inbox.List","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
             {"name":"Inbox.Send","read_only":true}
         ]}});
         let call = |name: &str| json!({"method":"tools/call","params":{"name":name}});
         observe(call("Search"), suggestion.clone());
         assert!(!allowed("Use", &args));
         observe(call("Select"), suggestion);
+        let reusable = reads.take_metadata("demo").unwrap();
+        assert!(!reusable.to_string().contains("q1"));
+        assert!(reusable[0].get("parameters").is_none());
+        let live = reads.updates(false);
+        assert_eq!(live[0].2[0]["via"], "Use");
+        assert_eq!(live[0].2[0]["query"], "q1");
         assert!(allowed("Use", &args));
         assert!(!allowed(
             "Use",

@@ -251,7 +251,7 @@ impl AccessPolicy for Deny {
 }
 
 // Revoke access only once the provider has returned its native tool request.
-// Discovery and the first prompt must succeed for these tests to be meaningful.
+// The first prompt must succeed for these tests to be meaningful.
 struct RevokeAfterSelection {
     after: usize,
     providers: Arc<FakeProviders>,
@@ -272,7 +272,7 @@ impl AccessPolicy for RevokeAfterSelection {
 async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize) -> Result<()> {
     let mut p = Pilot::new(db).await?;
     p.app.policy = Arc::new(RevokeAfterSelection {
-        after: 2,
+        after: 1,
         providers: p.providers.clone(),
         operation,
     });
@@ -280,7 +280,7 @@ async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize)
     let run = p.take(Stage::Read).await?;
     worker::process(&p.app, &run).await?;
 
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
     assert_eq!(p.providers.reads.lock().unwrap().len(), reads);
     let denied: String = sqlx::query_scalar(
         "SELECT operation FROM audit_log WHERE run_id=$1 AND action='access.deny'",
@@ -321,7 +321,7 @@ async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) 
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
 
     p.configure(json!({"provider":"openrouter","model":"other/chat"}))
@@ -331,7 +331,7 @@ async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) 
     p.step(Stage::Send).await?;
     assert!(queue::claim(&p.app).await?.is_none());
     assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 4);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 2);
     assert_eq!((posts[0].1.as_str(), posts[1].1.as_str()), ("U2", "U1"));
@@ -378,7 +378,7 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     run_pair(&p, &native, &explicit).await?;
     {
         let calls = p.providers.prompts.lock().unwrap();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 3);
         let content = |c: &Value| c["messages"][1]["content"].as_str().unwrap().to_owned();
         let mut native_calls = calls.iter().filter(|c| content(c) == native.text);
         assert_eq!(
@@ -413,7 +413,7 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
     assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
     let calls = p.providers.prompts.lock().unwrap();
-    assert_eq!(calls.len(), 6);
+    assert_eq!(calls.len(), 5);
     for (followup, original) in [(&left, &native), (&right, &explicit)] {
         let input = calls
             .iter()
@@ -746,7 +746,7 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             q.root = q.ts.clone();
             p.app.policy = if denied {
                 Arc::new(RevokeAfterSelection {
-                    after: p.providers.prompts.lock().unwrap().len() + 2,
+                    after: p.providers.prompts.lock().unwrap().len() + 1,
                     providers: p.providers.clone(),
                     operation: op,
                 })
@@ -773,7 +773,7 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
     assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     let prompts = p.providers.prompts.lock().unwrap();
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
-    assert_eq!(prompts.len(), 10);
+    assert_eq!(prompts.len(), 6);
     Ok(())
 }
 
@@ -856,21 +856,21 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
             p.step(Stage::Send).await?;
         }
         let prompts = p.providers.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 5);
-        let offered = prompts[1]["tools"].as_array().unwrap();
+        assert_eq!(prompts.len(), 4);
+        let offered = prompts[0]["tools"].as_array().unwrap();
         assert!(offered.iter().any(|t| t["function"]["name"] == tool));
         assert!(
             !offered
                 .iter()
                 .any(|t| t["function"]["name"] == "sentry_list_issues")
         );
-        assert!(prompts[3].get("tools").is_none());
+        assert!(prompts[2].get("tools").is_none());
         assert!(
-            prompts[3]["messages"]
+            prompts[2]["messages"]
                 .to_string()
                 .contains("Approved evidence")
         );
-        assert!(prompts[4]["messages"].to_string().contains(command));
+        assert!(prompts[3]["messages"].to_string().contains(command));
         let external = p.providers.external.lock().unwrap();
         if i == 0 {
             assert_eq!(external.as_slice(), [target, target]);
@@ -971,17 +971,17 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
     ]);
     p.ask(1, "U1", "Investigate timeouts").await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 5);
+    assert_eq!(prompts.len(), 3);
     assert_eq!(
-        prompts[4]["messages"]
+        prompts[2]["messages"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|m| m["role"] == "tool")
             .count(),
-        8
+        5
     );
-    for prompt in &prompts[2..] {
+    for prompt in &prompts[1..] {
         let messages = prompt["messages"].as_array().unwrap();
         let injected: Vec<_> = messages
             .iter()
@@ -991,7 +991,13 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
         assert_eq!(injected[0]["role"], "tool");
     }
     let tools = prompts[0]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    for op in [
+        "datadog_search_logs",
+        "linear_search_issue_titles",
+        "sentry_get_issue",
+    ] {
+        assert!(tools.iter().any(|t| t["function"]["name"] == op));
+    }
     assert!(tools.iter().any(|t| t["function"]["name"] == "memory_save"));
     assert_eq!(
         tools
@@ -1038,8 +1044,8 @@ async fn a_failed_logs_read_preserves_the_monitor_finding_and_relevant_gap(
     .await?;
     assert_eq!(p.providers.calls.lock().unwrap().len(), 2);
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 5);
-    let final_input = prompts[4]["messages"].to_string();
+    assert_eq!(prompts.len(), 3);
+    let final_input = prompts[2]["messages"].to_string();
     assert!(final_input.contains("Checkout") && final_input.contains("denied"));
     assert!(!final_input.contains("synthetic read failure"));
     Ok(())
@@ -1636,7 +1642,7 @@ async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPo
     assert!(data.contains("default_branch"));
     assert!(
         data.contains("github_list_repositories")
-            && !data.contains("github_read_file")
+            && data.contains("github_read_file")
             && !data.contains("Bearer original")
     );
     assert!(!p.slack.sent.lock().unwrap()[1].3.contains("github.com"));
@@ -1985,7 +1991,7 @@ async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
             "sentry_list_releases",
             "sentry_get_stack_trace",
         ] {
-            assert!(!offered(0, name));
+            assert!(offered(0, name));
             assert!(offered(1, name));
         }
         assert!(!offered(1, "sentry_list_project_issues"));

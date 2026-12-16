@@ -95,7 +95,7 @@ impl Policy {
         };
         let policy = Self {
             profiles: [
-                profile("HOOT_EFFORT_QUICK", [10, 60, 65536, 1800])?,
+                profile("HOOT_EFFORT_QUICK", [10, 60, 196608, 1800])?,
                 profile("HOOT_EFFORT_INVESTIGATION", [25, 180, 262144, 1800])?,
                 profile("HOOT_EFFORT_DEEP", [50, 480, 524288, 5000])?,
             ],

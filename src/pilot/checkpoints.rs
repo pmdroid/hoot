@@ -219,7 +219,7 @@ async fn smart_and_investigation_accept_the_same_long_unicode_question(db: PgPoo
     for call in &*calls {
         let body = call.to_string();
         assert_eq!(body.matches(&text).count(), 1);
-        assert!(body.len() <= 65536);
+        assert!(body.len() <= p.app.config.limits.resolve("quick").bytes);
     }
     Ok(())
 }
