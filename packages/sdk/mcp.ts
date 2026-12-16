@@ -1,4 +1,4 @@
-// Stateless JSON-RPC builders for one approved HTTP POST. No network access,
+// JSON-RPC builders for one approved operation. No network access,
 // credentials, URL or client registration enter the QuickJS planner.
 const version = "2026-07-28" as const;
 
@@ -21,7 +21,7 @@ function request(method: "tools/list" | "tools/call", params: Record<string, unk
 
 export const mcp = {
   version,
-  listTools: () => request("tools/list", {}),
+  listTools: (cursor?: string) => request("tools/list", cursor === undefined ? {} : { cursor }),
   /** Map each reviewed remote tool to a separate Hoot operation with a fixed name. */
   callTool: (name: string, args: Record<string, unknown>) =>
     request("tools/call", { name, arguments: args }),

@@ -293,3 +293,115 @@ async fn mcp_reply(headers: HeaderMap, Json(req): Json<Value>) -> Response {
         }
     }
 }
+
+#[tokio::test]
+async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
+    let (mut manifest, mut approval) = mcp_declarations();
+    let plugin = "http_fixture";
+    let entry = manifest["plugins"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["plugin"] == plugin)
+        .unwrap();
+    entry["operations"]["mcpSearch"]["mcp"] = json!("streamable-http");
+    assert!(mcp_registry(&manifest, &approval).get(plugin).is_err());
+    approval["plugins"][plugin]["mcp"]["mcpSearch"] = json!("streamable-http");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let http = Router::new()
+        .route("/oauth/token", axum::routing::post(public_token))
+        .route("/mcp/my-gateway", any(move |method: HttpMethod, headers: HeaderMap, bytes: Bytes| {
+            let log = log.clone();
+            async move {
+                assert_eq!(headers["authorization"],"Bearer authorization_code");
+                assert_eq!(headers["accept"],"application/json, text/event-stream");
+                assert!(!headers.contains_key("mcp-method"));
+                let mut seen = log.lock().unwrap();
+                let req: Value = if method == HttpMethod::DELETE {
+                    assert!(bytes.is_empty());
+                    json!({"method":"DELETE"})
+                } else { serde_json::from_slice(&bytes).unwrap() };
+                let name = req["method"].as_str().unwrap();
+                seen.push(name.to_owned());
+                if name == "initialize" {
+                    assert!(!headers.contains_key("mcp-session-id"));
+                    assert!(!headers.contains_key("mcp-protocol-version"));
+                    assert_eq!(req["params"]["protocolVersion"],"2025-11-25");
+                    let version = if seen.len() > 7 {"unsupported"} else {"2025-06-18"};
+                    let reply = Json(json!({"jsonrpc":"2.0","id":0,"result":{"protocolVersion":version,"capabilities":{"tools":{}}}}));
+                    if seen.len() == 1 {
+                        return ([("Mcp-Session-Id","session-one")],reply).into_response();
+                    }
+                    return reply.into_response();
+                }
+                assert_eq!(headers["mcp-protocol-version"],"2025-06-18");
+                if seen.len() <= 4 { assert_eq!(headers["mcp-session-id"],"session-one"); }
+                else { assert!(!headers.contains_key("mcp-session-id")); }
+                match name {
+                    "notifications/initialized" => {
+                        assert!(req.get("id").is_none());
+                        StatusCode::ACCEPTED.into_response()
+                    }
+                    "tools/call" => {
+                        assert!(req["params"].get("_meta").is_none());
+                        assert_eq!(req["params"]["name"],"lookup");
+                        assert_eq!(req["params"]["arguments"]["query"],"test");
+                        ([("content-type","text/event-stream")],concat!(
+                            ": keepalive\r\n\r\n",
+                            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n",
+                            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[{\"id\":\"found\"}]}}\n\n"
+                        )).into_response()
+                    }
+                    "DELETE" => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                    _ => panic!("unexpected MCP method")
+                }
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, http).await.unwrap() });
+    let store = Memory::default();
+    store.set_fields(plugin, SHARED, &[("client_id", b"public-test")]);
+    store.settings.lock().unwrap().insert(
+        (plugin.into(), SHARED.into()),
+        json!({"gateway":"my-gateway"}),
+    );
+    let b = Broker::new(
+        Arc::new(mcp_registry(&manifest, &approval)),
+        Arc::new(store),
+        client(),
+    )
+    .with_rewrite(&url)
+    .scoped(&json!({"gateway":"my-gateway"}));
+    let state = consent(&b, false).await;
+    oauth::finish(&b, plugin, "session-a", &state, "code", PUBLIC)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let reply = b
+            .read_operation(&read(), "mcpSearch", json!({"query":"test"}))
+            .await
+            .unwrap();
+        assert_eq!(reply["items"][0]["id"], "found");
+    }
+    assert!(
+        b.read_operation(&read(), "mcpSearch", json!({"query":"test"}))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+            "DELETE",
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+            "initialize"
+        ]
+    );
+    server.abort();
+}

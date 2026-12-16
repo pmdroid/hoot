@@ -1,4 +1,4 @@
-//! Bounded GraphQL workflows for connections whose existing host loader
+//! Bounded GraphQL and hosted MCP workflows for connections whose existing host loader
 //! supplies an Authorization value. A confirmed call gets one mutation only.
 use super::{
     Broker, Planned, Registry,
@@ -53,6 +53,20 @@ fn data(mut response: Value) -> Result<Value> {
     Ok(response["data"].take())
 }
 
+// Existing OAuth connections supply a complete header. Paired API keys
+// supply just the selected reader or writer token.
+fn workflow_bearer(key: &str) -> Result<reqwest::header::HeaderValue> {
+    let token = key.strip_prefix("Bearer ").unwrap_or(key);
+    ensure!(
+        !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid workflow credential"
+    );
+    let raw = zeroize::Zeroizing::new(format!("Bearer {token}"));
+    let mut value = reqwest::header::HeaderValue::from_str(&raw)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 async fn send(
     http: &reqwest::Client,
     key: &str,
@@ -65,12 +79,19 @@ async fn send(
     let url = plan.url.as_str();
     #[cfg(test)]
     let url = endpoint.unwrap_or(url);
-    let mut value = reqwest::header::HeaderValue::from_str(key)?;
+    let hosted = plan.mcp.as_deref() == Some(super::mcp::HOSTED);
+    let mut value = if hosted {
+        workflow_bearer(key)?
+    } else {
+        reqwest::header::HeaderValue::from_str(key)?
+    };
     value.set_sensitive(true);
-    let req = http
-        .post(url)
-        .header("Authorization", value)
-        .json(&plan.body);
+    let req = http.post(url).header("Authorization", value);
+    let req = if hosted {
+        super::mcp::negotiate(req, plan.mcp.as_deref(), plan.body.as_ref())
+    } else {
+        req.json(&plan.body)
+    };
     let start = Instant::now();
     let read = plan.access == Access::Read;
     let mut attempt = 1;
@@ -78,24 +99,38 @@ async fn send(
         if let Some(g) = guard {
             g.check().await?;
         }
-        let request = req.try_clone().context("invalid GraphQL request")?;
-        let response = providers::receive_page(
-            request.send(),
-            plan.max_bytes,
-            plan.timeout.min(Duration::from_secs(12)),
-            true,
-        )
-        .await
-        .and_then(|(body, _)| {
-            let result = data(body)?;
-            if let Some(field) = success_field {
-                ensure!(
-                    result[&plan.operation][field] == true,
-                    Fault::new(Class::WriteRejected, "mutation rejected")
-                );
-            }
-            Ok(result)
-        });
+        let request = req.try_clone().context("invalid workflow request")?;
+        let response = if hosted {
+            let registry = Registry::bundled();
+            super::mcp::hosted(registry.get(plugin)?, guard, request, &plan)
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|(reply, _)| {
+                    ensure!(
+                        reply["result"].get("isError").is_none_or(|v| v == false),
+                        "MCP tool failed"
+                    );
+                    Ok(reply)
+                })
+        } else {
+            providers::receive_page(
+                request.send(),
+                plan.max_bytes,
+                plan.timeout.min(Duration::from_secs(12)),
+                true,
+            )
+            .await
+            .and_then(|(body, _)| {
+                let result = data(body)?;
+                if let Some(field) = success_field {
+                    ensure!(
+                        result[&plan.operation][field] == true,
+                        Fault::new(Class::WriteRejected, "mutation rejected")
+                    );
+                }
+                Ok(result)
+            })
+        };
         if read
             && let Err(e) = &response
             && let Some(delay) = e.downcast_ref::<retry::Temporary>()
@@ -202,6 +237,44 @@ pub(crate) async fn invoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hosted_credentials_preserve_oauth_and_wrap_selected_keys() -> Result<()> {
+        for key in ["token", "Bearer token"] {
+            let value = workflow_bearer(key)?;
+            assert!(value.is_sensitive());
+            assert_eq!(value, "Bearer token");
+        }
+        assert!(workflow_bearer("Bearer ").is_err());
+        assert!(workflow_bearer("Bearer Bearer token").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hosted_workflows_require_pinned_writes_and_approved_positions() -> Result<()> {
+        let mut d: Declaration = serde_json::from_value(json!({
+            "version":1,"plugin":"paired_fixture","origins":["https://fixture.example"],
+            "credential":{"kind":"host_authorization","fields":[],"resource":{"scope":"account"}},
+            "operations":{"add":{"access":"write","method":"POST","origin":"https://fixture.example","route":"/mcp","body":true,"mcp":"streamable-http","mcp_tool":"create_issue","steps":{"Add":[0]},"query":[],"max_bytes":1024,"timeout_ms":500}}
+        }))?;
+        d.check()?;
+        let source = Bundle {
+            id: "paired_fixture",
+            source: "",
+        };
+        let call = |name| {
+            json!({"call":{"operation":"add","params":{},"query":{},"body":{
+                "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":super::super::mcp::SDK_VERSION}}
+            }}})
+        };
+        assert!(plan(&d, source, "Add", Access::Write, 0, call("create_issue")).is_ok());
+        assert!(plan(&d, source, "Add", Access::Write, 0, call("other")).is_err());
+        assert!(plan(&d, source, "Add", Access::Read, 0, call("create_issue")).is_err());
+        assert!(plan(&d, source, "Add", Access::Write, 1, call("create_issue")).is_err());
+        d.operations.get_mut("add").unwrap().mcp_tool = None;
+        assert!(d.check().is_err());
+        Ok(())
+    }
+
     #[test]
     fn identity_operation_requires_independent_approval() -> Result<()> {
         let mut paired: Declaration = serde_json::from_value(json!({

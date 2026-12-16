@@ -491,6 +491,10 @@ fn host_rejects_declarations_the_sdk_would_reject() {
             json!("x bad header"),
         ),
         ("/plugins/1/credential/headers/0/name", json!("MCP-NAME")),
+        (
+            "/plugins/1/credential/headers/0/name",
+            json!("Mcp-Session-Id"),
+        ),
     ] {
         let original = manifest.pointer(path).unwrap().clone();
         *manifest.pointer_mut(path).unwrap() = value;
@@ -1008,6 +1012,14 @@ fn shared_connection_graphql_documents_and_shapes_are_pinned() {
             .check()
     };
     assert!(check(&manifest).is_ok());
+    let mut hosted = manifest.clone();
+    let op = &mut hosted["plugins"][index]["operations"]["graph"];
+    op["graphql"] = Value::Null;
+    op["mcp"] = json!("streamable-http");
+    op["mcp_tool"] = json!("lookup");
+    assert!(check(&hosted).is_ok());
+    hosted["plugins"][index]["operations"]["graph"]["access"] = json!("write");
+    assert!(check(&hosted).is_err());
     // Mutation, POST without a document, write, prerequisite and discovery.
     for edit in [
         json!({"operations": {"graph": {"access": "write", "method": "POST", "origin": "https://api.fixture.example", "route": "/graphql", "body": true, "graphql": "mutation M { add { ok } }", "steps": {}, "success_field": null, "lookup": null, "query": [], "max_bytes": 262144, "timeout_ms": 12000}}}),

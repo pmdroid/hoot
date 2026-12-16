@@ -1,5 +1,8 @@
-//! Stateless MCP only. Routing headers come from the validated request.
+//! MCP operation validation and transport. Routing headers come from the validated request.
 //! The caller applies the original HTTP deadline and byte limit to the entire frame.
+mod hosted;
+pub(super) use hosted::{HOSTED, hosted};
+pub(super) const SDK_VERSION: &str = "2026-07-28";
 pub(crate) mod reads;
 use reqwest::RequestBuilder;
 use serde_json::Value;
@@ -12,9 +15,11 @@ pub(super) fn negotiate(
     let Some(version) = version else {
         return req.header("Accept", "application/json");
     };
-    let req = req
-        .header("Accept", "application/json, text/event-stream")
-        .header("MCP-Protocol-Version", version);
+    let req = req.header("Accept", "application/json, text/event-stream");
+    if version == HOSTED {
+        return req;
+    }
+    let req = req.header("MCP-Protocol-Version", version);
     let Some(body) = body else {
         return req;
     };
@@ -227,4 +232,53 @@ pub(super) fn check_reply(
         return Err(Failure::Rejected(anyhow!("MCP request failed")));
     }
     Ok(())
+}
+
+/// Scan each byte once, even when a server keeps the POST stream open.
+/// Ignore keepalives and notifications. Never execute server requests.
+#[derive(Default)]
+pub(super) struct Events {
+    start: usize,
+    scanned: usize,
+    line: usize,
+}
+
+impl Events {
+    pub(super) fn next_reply(&mut self, body: &[u8]) -> Result<Option<Value>, super::Failure> {
+        let bad = || super::Failure::Unknown(anyhow::anyhow!("invalid MCP event"));
+        while self.scanned < body.len() {
+            let i = self.scanned;
+            self.scanned += 1;
+            if body[i] != b'\n' {
+                continue;
+            }
+            let blank = matches!(&body[self.line..i], b"" | b"\r");
+            self.line = self.scanned;
+            if !blank {
+                continue;
+            }
+            let event = &body[self.start..self.scanned];
+            self.start = self.scanned;
+            if !event.split(|b| *b == b'\n').any(|line| {
+                line.strip_prefix(b"data:")
+                    .is_some_and(|v| !v.trim_ascii().is_empty())
+            }) {
+                continue;
+            }
+            let value = single_event(event).ok_or_else(bad)?;
+            if value["jsonrpc"] == "2.0"
+                && value.get("id").is_none()
+                && value["method"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("notifications/"))
+            {
+                continue;
+            }
+            if value.get("method").is_some() {
+                return Err(bad());
+            }
+            return Ok(Some(value));
+        }
+        Ok(None)
+    }
 }

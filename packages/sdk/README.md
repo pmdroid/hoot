@@ -1,6 +1,7 @@
 # Hoot plugin SDK
 
 See [Author a portable HTTP plugin](BUNDLES.md) for the Bun CLI, offline fixtures, archive format and release process.
+For Streamable HTTP servers that require initialization, use the [hosted MCP starter](BUNDLES.md#hosted-mcp-servers).
 For a stateless MCP server with OAuth and PKCE, use the [MCP plugin starter](BUNDLES.md#stateless-mcp-servers).
 
 Install with `npm install @pmdroid/hoot` or `bun add @pmdroid/hoot`. The package ships ESM JavaScript and TypeScript declarations.
