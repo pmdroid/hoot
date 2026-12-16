@@ -1,61 +1,10 @@
-//! Stateless MCP only. Routing headers come from the validated request.
-//! The caller applies the original HTTP deadline and byte limit to the entire frame.
+//! Hoot enforces operation and login policy. Rig and rmcp own the MCP client.
+mod hosted;
+pub(super) use hosted::hosted;
+pub(super) const AUTO: &str = "auto";
+pub(super) const SDK_VERSION: &str = "2026-07-28";
 pub(crate) mod reads;
-use reqwest::RequestBuilder;
 use serde_json::Value;
-
-pub(super) fn negotiate(
-    req: RequestBuilder,
-    version: Option<&str>,
-    body: Option<&Value>,
-) -> RequestBuilder {
-    let Some(version) = version else {
-        return req.header("Accept", "application/json");
-    };
-    let req = req
-        .header("Accept", "application/json, text/event-stream")
-        .header("MCP-Protocol-Version", version);
-    let Some(body) = body else {
-        return req;
-    };
-    let Some(method) = body["method"].as_str() else {
-        return req;
-    };
-    let req = req.header("Mcp-Method", method);
-    if method == "tools/call"
-        && let Some(name) = body["params"]["name"].as_str().filter(|s| tool_name(s))
-    {
-        return req.header("Mcp-Name", name);
-    }
-    req
-}
-
-/// One complete event, possibly split across several data lines. Comments and
-/// control fields have no payload. Never silently discard a second response.
-pub(super) fn single_event(body: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(body)
-        .ok()?
-        .trim_start_matches('\u{feff}');
-    let mut data = String::new();
-    let mut complete = false;
-    for line in text.lines() {
-        if line.is_empty() {
-            complete |= !data.is_empty();
-        } else if let Some(value) = line.strip_prefix("data:") {
-            if complete {
-                return None;
-            }
-            data.push_str(value.strip_prefix(' ').unwrap_or(value));
-            data.push('\n');
-        }
-    }
-    if !complete {
-        return None;
-    }
-    serde_json::from_str::<Value>(&data)
-        .ok()
-        .filter(Value::is_object)
-}
 
 pub(crate) fn tool_name(name: &str) -> bool {
     (1..=128).contains(&name.len())
@@ -185,11 +134,7 @@ fn login(value: &Value, d: &super::Declaration) -> Option<Login> {
     (!urls.is_empty()).then_some(Login(urls, continuation))
 }
 
-pub(super) fn check_reply(
-    value: &Value,
-    d: &super::Declaration,
-    status: reqwest::StatusCode,
-) -> Result<(), super::Failure> {
+pub(super) fn check_reply(value: &Value, d: &super::Declaration) -> Result<(), super::Failure> {
     use super::Failure;
     use anyhow::anyhow;
     let code = value["error"]["code"].as_i64();
@@ -201,7 +146,6 @@ pub(super) fn check_reply(
             plugin = d.plugin,
             reason = "mcp_error",
             code,
-            status = status.as_u16(),
             "MCP request failed"
         );
     }

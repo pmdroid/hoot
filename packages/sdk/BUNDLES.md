@@ -145,11 +145,71 @@ The kernel, host binary, loader, database and build pipeline are trusted.
 The sandbox does not cover kernel exploits, timing channels or author-side
 Bun builds. Never build uploaded TypeScript on a service host.
 
-## Stateless MCP servers
+## Hosted MCP servers
 
-Run `bunx @pmdroid/hoot init mygateway --mcp` from a project with this SDK installed. The generated plugin uses a public OAuth client, S256 PKCE and one read-only `tools/list` operation. It lists up to 20 names and indicates whether more are available. Server-advertised names and descriptions never register new Hoot tools.
+To connect a Streamable HTTP server, run
+`bunx @pmdroid/hoot init mygateway --mcp`. This creates a listing-only
+plugin with OAuth and PKCE. Follow [gateway setup](#connect-an-mcp-gateway)
+and keep `http.mcp` in the generated access file. For a fixed endpoint
+such as `/mcp`, remove the gateway setup field and `routeFields`, and update
+the OAuth resource to match the provider's requirements.
 
-This SDK supports **MCP 2026-07-28 only**. Use `http.mcp("read", origin, route)` for the access declaration and `mcp.listTools()` or `mcp.callTool(...)` from the SDK root for the planner. The SDK includes the matching protocol version and empty client capabilities in `params._meta`. The broker replaces the capabilities with URL elicitation support and sets `Accept`, `MCP-Protocol-Version`, `Mcp-Method` and (for tool calls) `Mcp-Name`. It validates the body version and accepts JSON or one complete JSON object in a finite SSE response. Limits and deadlines apply to the entire response. There is no downgrade, session handshake, subscription or bidirectional transport.
+Declare operations in `access.ts` under the reviewed HTTPS origin.
+
+```ts
+const api = "https://mcp.example.com";
+const operations = {
+  list: http.mcp("read", api, "/mcp"),
+  lookup: http.mcp("read", api, "/mcp", { mcpTool: "lookup_ticket" }),
+  create: http.mcp("write", api, "/mcp", { mcpTool: "create_ticket" }),
+};
+```
+
+Use `mcp.listTools()` for the first page and `mcp.listTools(nextCursor)` for
+subsequent pages. Only follow cursors returned by the same server. Plan
+`mcp.callTool("lookup_ticket", { id: args.id })` for lookup. Validate and
+project the required fields from `mcp.result(reply)`. Each operation still needs
+a tool definition, schema, skill, tests and the appropriate channel grant.
+An unbound read only lists tools. A generic dispatcher requires a write
+declaration. See [Rig tool registration](README.md#mcp-tools) and
+[trusted MCP reads](#trusted-mcp-reads).
+
+The approval records `auto` in the operation's `mcp` entry along
+with the reviewed route, origins and any fixed tool name. Hoot uses the
+connection's credential for each request. Plugins never receive tokens or
+session IDs. OAuth requires PKCE. Bundled plugins can use their existing
+regional read map, App installation exchange for reads, or paired workflow
+credentials. Paired workflows declare `steps` as for GraphQL and must pin
+write names. Hoot sends the selected workflow credential as a Bearer token.
+Scope remote arguments and returned data to the grant before enabling a tool.
+A server's list of tools does not grant access to them.
+
+### Protocol negotiation
+
+Hoot uses Rig's `McpConnection` with the official Rust MCP SDK (`rmcp`).
+The broker approves each operation and checks the live grant again after
+connection setup. Only the approved request goes to the SDK. Server tool
+descriptions and instructions cannot change grants or bypass a write preview.
+
+Hoot supports exactly two MCP revisions. The SDK sends a read-only
+`server/discover` probe before the first operation and prefers `2026-07-28`
+when both revisions are advertised. It uses `result.supportedVersions`
+or the supported list in a version error (`-32022`). A server with no
+compatible revision cannot run tools.
+
+* **2026-07-28** uses per-request metadata and routing headers.
+* **2025-11-25** requires `initialize` and `notifications/initialized`.
+  Hoot also tries this handshake when discovery is unavailable on an older
+  server. It checks the returned version before sending a tool request.
+  Each operation gets an isolated session with best-effort cleanup.
+
+Hoot caches only the revision in memory for up to 15 minutes per plugin,
+endpoint and credential headers. The operation's response limit applies to
+each JSON body and each SSE event, including during setup. The operation
+deadline covers negotiation and dispatch. Session recovery is disabled.
+Hoot never replays a write to negotiate a version. Existing approved bundles
+pinned to `2026-07-28` continue using that revision without discovery.
+Rebuild and review the bundle to opt into negotiation.
 
 Hoot handles URL mode `elicitation/create` requests inside `input_required` and gateway errors with code `-32042` before the plugin receives a reply. Only HTTPS links on the reviewed API origins or OAuth authorization origin are allowed. Hoot shows up to four links privately to the Slack requester or in **Test connection**. Check the destination and remember that the connection is shared. In Slack, use **I’ve signed in** after login or configure [automatic completion checks](../../docs/installation.md#resume-slack-requests-after-mcp-login-0038). The host alone attaches the original opaque `requestState` and keyed `inputResponses` to an unchanged request. Plugins must never supply these fields. Writes require a valid original approval and gateway state. Hoot supports one continuation per request. Legacy errors, writes without state and dashboard tests require a fresh request or retest. Hoot never opens login URLs or collects form data.
 

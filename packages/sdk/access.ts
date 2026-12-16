@@ -35,6 +35,7 @@ const RESERVED = new Set([
   "mcp-protocol-version",
   "mcp-method",
   "mcp-name",
+  "mcp-session-id",
 ]);
 /** Largest response the host hands to a plugin, and largest request body. */
 export const MAX_RESPONSE = 1024 * 1024;
@@ -51,8 +52,8 @@ export interface TextReadOptions {
 }
 
 export interface OperationOptions {
-  /** Opt in to stateless MCP negotiation on a JSON POST. */
-  mcp?: typeof mcp.version;
+  /** Select the SDK protocol or a host-managed Streamable HTTP session. */
+  mcp?: typeof mcp.version | "auto";
   /** Bind tools/call to one reviewed remote tool. Unbound reads only list tools. */
   mcpTool?: string;
   /** Exact regional destinations selected by the approved site grant. */
@@ -186,7 +187,10 @@ function rest(
     (!options.mcp || !/^[a-zA-Z0-9_.-]{1,128}$/.test(options.mcpTool))
   )
     fail("Invalid MCP tool");
-  if (options.mcp !== undefined && (options.mcp !== mcp.version || method !== "POST"))
+  if (
+    options.mcp !== undefined &&
+    ((options.mcp !== mcp.version && options.mcp !== "auto") || method !== "POST")
+  )
     fail("MCP requires a supported version and POST");
   return {
     access,
@@ -230,13 +234,21 @@ function document(raw: string): Access {
  * carry a fixed, reviewed document; plans only supply variables.
  */
 export const http = {
-  /** A stateless MCP operation at the SDK's current protocol version. */
+  /** Hoot negotiates the latest or previous MCP revision at the approved endpoint. */
   mcp: (
     access: Access,
     base: string,
     path: string,
-    options: Omit<OperationOptions, "mcp" | "regions"> = {},
-  ) => rest("POST", access, base, path, { ...options, mcp: mcp.version }),
+    options: Omit<OperationOptions, "mcp"> & {
+      /** Only for bundled workflows with a host-owned reader/writer pair. */
+      steps?: Record<string, number[]>;
+      lookup?: { tool: string; argument: string };
+    } = {},
+  ) => ({
+    ...rest("POST", access, base, path, { ...options, mcp: "auto" }),
+    ...(options.steps && { steps: options.steps }),
+    ...(options.lookup && { lookup: options.lookup }),
+  }),
   get: (base: string, path: string, options: OperationOptions = {}) =>
     rest("GET", "read", base, path, options),
   post: (access: Access, base: string, path: string, options: OperationOptions = {}) =>
@@ -518,7 +530,10 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
       fail("route field mismatch");
     if (
       op.mcp !== undefined &&
-      (op.mcp !== mcp.version || op.method !== "POST" || op.graphql !== null || op.regions)
+      ((op.mcp !== mcp.version && op.mcp !== "auto") ||
+        op.method !== "POST" ||
+        op.graphql !== null ||
+        (op.regions && op.mcp !== "auto"))
     )
       fail("MCP requires a JSON POST");
     if (
@@ -541,7 +556,8 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
   }
   const getRead = (op?: Operation) => op?.method === "GET" && op?.access === "read";
   const sharedRead = (op: Operation) =>
-    getRead(op) || (op.method === "POST" && op.access === "read" && op.graphql !== null);
+    getRead(op) ||
+    (op.method === "POST" && op.access === "read" && (op.graphql !== null || op.mcp === "auto"));
   const c = declaration.connection;
   if (
     c &&

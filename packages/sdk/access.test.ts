@@ -354,7 +354,15 @@ test("shared connections allow a reviewed GraphQL query read and refuse mutation
 
 test("credentials are placed only into declared, non-reserved headers", () => {
   const fields = [{ name: "key", label: "Key", kind: "secret" as const, max_bytes: 64 }];
-  for (const name of ["Host", "Cookie", "Content-Type", "Mcp-Method", "MCP-NAME", "bad header"])
+  for (const name of [
+    "Host",
+    "Cookie",
+    "Content-Type",
+    "Mcp-Method",
+    "MCP-NAME",
+    "Mcp-Session-Id",
+    "bad header",
+  ])
     expect(() => credential.apiKey({ fields, headers: [{ name, field: "key" }] })).toThrow();
   expect(() =>
     credential.apiKey({ fields, headers: [{ name: "X-Key", field: "missing" }] }),
@@ -479,12 +487,12 @@ test("stateless MCP routes bind a public setup field to the OAuth resource", asy
 test("the MCP SDK always emits the supported version and rejects failed replies", async () => {
   const { mcp } = await import("./index");
   const op = http.mcp("read", API, "/mcp");
-  expect(op.mcp).toBe("2026-07-28");
+  expect(op.mcp).toBe("auto");
   expect(http.mcp("read", API, "/mcp", { mcpTool: "lookup" }).mcp_tool).toBe("lookup");
   expect(() => http.post("read", API, "/", { mcpTool: "lookup" })).toThrow();
   expect(() => http.mcp("read", API, "/mcp", { mcpTool: "*" })).toThrow();
   for (const request of [mcp.listTools(), mcp.callTool("lookup", { key: "one" })]) {
-    expect(request.body.params._meta["io.modelcontextprotocol/protocolVersion"]).toBe(op.mcp);
+    expect(request.body.params._meta["io.modelcontextprotocol/protocolVersion"]).toBe(mcp.version);
     expect(request.body.params._meta["io.modelcontextprotocol/clientCapabilities"]).toEqual({});
   }
   expect(mcp.result({ jsonrpc: "2.0", id: 1, result: { tools: [] } })).toEqual({ tools: [] });
@@ -539,4 +547,33 @@ test("registration pins public S256 clients to reviewed issuer and endpoint orig
     { client_secret: "no" },
   ])
     expect(() => build({ registration: { ...registration, ...invalid } })).toThrow();
+});
+
+test("hosted MCP pins transport, tool and regional read origins", async () => {
+  const { mcp } = await import("./index");
+  const eu = "https://eu.fixture.example";
+  const read = http.mcp("read", API, "/mcp", {
+    mcpTool: "lookup",
+    regions: { eu: { origin: eu, link: "" } },
+  });
+  expect(() => declare({ read })).toThrow();
+  expect(declare({ read }, [API, eu]).operations.read).toMatchObject({
+    method: "POST",
+    mcp: "auto",
+    mcp_tool: "lookup",
+  });
+  expect(mcp.listTools("next").body.params).toMatchObject({ cursor: "next" });
+  expect(mcp.listTools().body.params).not.toHaveProperty("cursor");
+  const { version, ...base } = githubAccess;
+  expect(version).toBe(1);
+  const app = (access: "read" | "write") =>
+    defineAccess({
+      ...base,
+      operations: {
+        ...githubAccess.operations,
+        lookup: http.mcp(access, githubAccess.origins[0], "/mcp", { mcpTool: "lookup" }),
+      },
+    });
+  expect(app("read").operations.lookup.access).toBe("read");
+  expect(() => app("write")).toThrow();
 });

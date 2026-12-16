@@ -941,25 +941,25 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             if r["params"]["name"]=="login" && !r["params"]["requestState"].is_null() {
                 assert_eq!(r["params"]["requestState"],"sensitive-marker");
                 assert_eq!(r["params"]["inputResponses"],json!({"extra":{"action":"accept"}}));
-                return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}}));
+                return axum::Json(json!({"jsonrpc":"2.0","id":r["id"],"result":{"ok":true}}));
             }
             if r["method"]=="tools/list" && !r["params"]["requestState"].is_null(){
                 assert_eq!(r["params"]["requestState"],"sensitive-marker");
                 assert_eq!(r["params"]["inputResponses"],json!({"extra":{"action":"accept"}}));
-                return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"resumed_tool"}]}}));
+                return axum::Json(json!({"jsonrpc":"2.0","id":r["id"],"result":{"tools":[{"name":"resumed_tool"}]}}));
             }
             if need_login.swap(false,Ordering::SeqCst) || r["params"]["name"]=="login" || (r["method"]=="tools/list" && first_list.swap(false,std::sync::atomic::Ordering::SeqCst)) {
-                return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required","inputRequests":{"extra":{"method":"elicitation/create","params":{"mode":"url","elicitationId":"extra","message":"sensitive-marker","url":"https://api.example.example/authorize?token=login-secret"}}},"requestState":"sensitive-marker"}}));
+                return axum::Json(json!({"jsonrpc":"2.0","id":r["id"],"result":{"resultType":"input_required","inputRequests":{"extra":{"method":"elicitation/create","params":{"mode":"url","elicitationId":"extra","message":"sensitive-marker","url":"https://api.example.example/authorize?token=login-secret"}}},"requestState":"sensitive-marker"}}));
             }
             if r["method"]=="tools/call" {
                 assert_eq!(headers["mcp-name"],r["params"]["name"].as_str().unwrap());
                 assert!(matches!(r["params"]["name"].as_str(),Some("create"|"lookup"|"search")));
-                return axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}}));
+                return axum::Json(json!({"jsonrpc":"2.0","id":r["id"],"result":{"ok":true}}));
             }
             assert_eq!(r["method"],"tools/list");
             assert!(!headers.contains_key("mcp-name"));
             assert_eq!(r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"2026-07-28");
-            axum::Json(json!({"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"search","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}))
+            axum::Json(json!({"jsonrpc":"2.0","id":r["id"],"result":{"tools":[{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"search","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}))
         }}));
     let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     p.app.http = crate::broker::tests::client();

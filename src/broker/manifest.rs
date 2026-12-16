@@ -25,6 +25,7 @@ const RESERVED: &[&str] = &[
     "mcp-protocol-version",
     "mcp-method",
     "mcp-name",
+    "mcp-session-id",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -486,10 +487,10 @@ impl Operation {
         }
         if let Some(version) = &self.mcp {
             ensure!(
-                version == "2026-07-28"
+                (version == super::mcp::SDK_VERSION || version == super::mcp::AUTO)
                     && self.method == "POST"
                     && self.graphql.is_none()
-                    && self.regions.is_empty(),
+                    && (self.regions.is_empty() || version == super::mcp::AUTO),
                 "invalid MCP operation"
             );
         }
@@ -591,7 +592,8 @@ impl Declaration {
                         (op.method == "GET" && op.access == Access::Read)
                             || (op.method == "POST"
                                 && op.access == Access::Read
-                                && op.graphql.is_some())
+                                && (op.graphql.is_some()
+                                    || op.mcp.as_deref() == Some(super::mcp::AUTO)))
                     })
                     && c.prerequisites.iter().all(|k| {
                         self.operations
@@ -634,13 +636,15 @@ impl Declaration {
             ensure!(fields.is_empty(), "unexpected credential fields");
             for op in self.operations.values() {
                 ensure!(
-                    op.graphql.is_some()
+                    (op.graphql.is_some() || op.mcp.as_deref() == Some(super::mcp::AUTO))
                         && !op.steps.is_empty()
                         && op.lookup.as_ref().is_none_or(|l| op.access == Access::Read
                             && name(&l.argument)
                             && name(&l.tool))
                         && match op.access {
                             Access::Read => op.success_field.is_none(),
+                            Access::Write if op.mcp.is_some() =>
+                                op.success_field.is_none() && op.mcp_tool.is_some(),
                             Access::Write =>
                                 op.success_field.as_deref().is_some_and(operation_name),
                         }
@@ -649,7 +653,7 @@ impl Declaration {
                             && positions
                                 .iter()
                                 .all(|n| *n < 5 && (*n == 0 || op.access == Access::Read))),
-                    "invalid GraphQL workflow"
+                    "invalid host credential workflow"
                 );
             }
             return Ok(());
