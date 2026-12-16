@@ -339,6 +339,7 @@ pub struct FakeProviders {
     pub reads: Mutex<Vec<Source>>,
     pub prompts: Mutex<Vec<Value>>,
     pub fail_issues: AtomicBool,
+    pub fail_unexpected: AtomicBool,
     pub fail_logs: AtomicBool,
     pub external: Mutex<Vec<String>>,
 }
@@ -351,6 +352,10 @@ impl Providers for FakeProviders {
         a: &crate::tools::Action,
         commit: Option<&Value>,
     ) -> Result<crate::providers::apps::Summary> {
+        assert!(
+            !self.fail_unexpected.load(Ordering::Relaxed),
+            "unexpected outbound provider request"
+        );
         let (provider, op, input) = match a {
             Action::Plugin(i) => (i.plugin.as_str(), i.operation.as_str(), &i.args),
             _ => (a.provider(), "", &Value::Null),
@@ -538,6 +543,11 @@ impl Providers for FakeProviders {
                 crate::diag::Fault::new(crate::diag::Class::Unauthorized, "PLANTED-ERROR").into(),
             );
         }
+        assert!(
+            !self.fail_unexpected.load(Ordering::Relaxed)
+                || !self.choices.lock().unwrap().is_empty(),
+            "unexpected outbound model request"
+        );
         let gate = self.chat_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.notified().await;

@@ -23,6 +23,8 @@ mod summary;
 pub(crate) use learning::learn_one;
 pub use learning::run_learning;
 #[cfg(test)]
+pub(crate) use learning::tests::reply as learning_reply;
+#[cfg(test)]
 pub(crate) use summary::process as summarize;
 pub use summary::run_summaries;
 

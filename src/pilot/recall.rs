@@ -5,9 +5,9 @@ use crate::{
 };
 use chrono::{Duration, Utc};
 
-const PATH: &str = "services/goembed.md";
+pub(super) const PATH: &str = "services/goembed.md";
 
-async fn seed(p: &Pilot, run: uuid::Uuid) -> Result<()> {
+pub(super) async fn seed(p: &Pilot, run: uuid::Uuid) -> Result<()> {
     let w: Workspace = sqlx::query_as("SELECT * FROM channel_workspace WHERE channel='C1'")
         .fetch_one(&p.app.db)
         .await?;
@@ -53,7 +53,7 @@ async fn seed(p: &Pilot, run: uuid::Uuid) -> Result<()> {
     Ok(())
 }
 
-async fn another_thread(p: &Pilot, n: u32) -> Result<Job> {
+pub(super) async fn another_thread(p: &Pilot, n: u32) -> Result<Job> {
     let mut event = question(n, "U2", "Where does Goembed live?");
     event.mention = true;
     event.root = event.ts.clone();

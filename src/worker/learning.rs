@@ -220,4 +220,4 @@ pub async fn run_learning(app: App, mut drain: tokio::sync::watch::Receiver<()>)
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
