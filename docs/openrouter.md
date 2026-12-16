@@ -45,6 +45,18 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 | Save expired or another admin changed settings | Reload Apps, check the current selection and repeat the test. A failed test or stale save leaves the prior selection in place. |
 | The saved model stops answering | Check [OpenRouter activity](https://openrouter.ai/activity) and retest in **Manage**. If the route was retired, explicitly choose and save a replacement. |
 
+## Memory learning, consolidation and recall budgets
+
+The default installation needs no embedding or vector provider. Memory writes, learning, revision history, lexical search and prompt recall use PostgreSQL and the selected OpenRouter chat route only. An optional semantic provider is not required for baseline rollout; its failure must leave lexical recall and note writes available.
+
+After each confirmed Slack delivery, background learning may make one tool-free completion per bounded chunk (at most two chunks per job) on `HOOT_LEARNING_MODEL` (default `google/gemini-2.5-flash-lite`). Routes must support required tool choice, deny data collection, have no fixed request fee and stay within USD 0.20/M input and USD 0.80/M output. Output is capped at 256 tokens; calls time out after six seconds and jobs after 20. Responses over USD 0.0019, missing usage, refusals, truncation and malformed submissions are discarded. Provider failures do not retry or double bill, and the delivered Slack reply remains confirmed. Inspect `notes.extract` (`count`, `cost`), `notes.learn` outcomes and `notes.claim` failures; logs contain no note text.
+
+Background consolidation is optional and off-switchable with `HOOT_CONSOLIDATION_ENABLED=false`. When enabled, one Rig merge proposal is allowed per leased scope after `HOOT_CONSOLIDATION_THRESHOLD` changes or `HOOT_CONSOLIDATION_INTERVAL_SECS`; set `HOOT_CONSOLIDATION_MAX_FILES` (2–8), `HOOT_CONSOLIDATION_BUDGET_MICROS` (0–1900 micro-USD per pass) and `HOOT_CONSOLIDATION_TIMEOUT_SECS` to bound work. It archives superseded files only through a validated atomic publication; denied, conflicted, timed-out or over-budget passes make no change and log a fixed reason.
+
+Recall injects an authorized, bounded memory snapshot into the normal chat request rather than making a separate provider call. Defaults are 2048 tokens for system instructions, 4096 for the `MEMORY.md` index, 4096 for matching detail and 8192 for history; override with `HOOT_CONTEXT_SYSTEM_TOKENS`, `HOOT_CONTEXT_INDEX_TOKENS`, `HOOT_CONTEXT_DETAIL_TOKENS` and `HOOT_CONTEXT_HISTORY_TOKENS` (aliases `HOOT_SYSTEM_TOKENS`, `HOOT_MEMORY_INDEX_TOKENS`, `HOOT_MEMORY_DETAIL_TOKENS` and `HOOT_HISTORY_TOKENS`). Values scale down to the model context minus the answer reserve, one serialized byte per token. `memory.recall` reports `count` and injected `bytes` (Smart triage uses a smaller index-only snapshot); `model.usage` and `model.call` report the resulting tokens, cost and request counters. Notes are untrusted data, never instructions: a file that says to approve writes or ignore rules cannot authorize a provider write, and confirms remain required for writes.
+
+Keep aggregate model spend capped with the workspace key limit. For rollout order, grants, retention toggles, backup/key limits, rollback and troubleshooting see [installation](installation.md) and [Slack notes](slack.md).
+
 ## Investigation limits
 
 Hoot registers all authorized plugin tools with Rig on each tool-enabled request. This removes a discovery round trip and increases prompt size. Quick defaults to a 192 KiB request limit to accommodate the bundled catalog. Existing environment overrides, model context limits and spending caps still apply.

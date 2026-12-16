@@ -663,6 +663,140 @@ async fn channel_note_revisions_and_forget(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn upgraded_private_note_stays_in_its_original_dm(db: PgPool) -> Result<()> {
+    use crate::notes::{File, Scope, Source, Version, crypto};
+    let p = Pilot::fresh(db).await?;
+    let actor = "U2";
+    let dm = |n, actor: &str, channel: &str, text: &str| Event {
+        channel: channel.into(),
+        ..question(n, actor, text)
+    };
+    let scope = Scope::Personal {
+        sender: actor.into(),
+        account: "D1".into(),
+    };
+    let key = scope.key(&p.app.config).unwrap();
+    let now = chrono::Utc::now();
+    let source = Source {
+        scope: scope.clone(),
+        run: Uuid::new_v4(),
+        actor: Some(actor.into()),
+        grants: vec![],
+        team_id: "T1".into(),
+        app_id: "A1".into(),
+        generation: 1,
+        event_micros: None,
+        verified_at: now,
+        expires_at: now + chrono::Duration::days(1),
+    };
+    let file = File {
+        id: Uuid::new_v4(),
+        path: "personal/legacy.md".into(),
+        learned_at: now,
+        current: Version {
+            revision: 1,
+            title: "Legacy private".into(),
+            markdown: "Legacy private Gmail preference.".into(),
+            link: None,
+            sources: vec![source],
+            updated_at: now,
+            expires_at: now + chrono::Duration::days(1),
+        },
+        history: vec![],
+    };
+    let row = crypto::Row::seal(&p.app.config, &key, &file).unwrap();
+    sqlx::query("INSERT INTO note_scopes(scope) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(&key)
+        .execute(&p.app.db)
+        .await?;
+    // Pre-upgrade row: no path key and no revision rows yet.
+    sqlx::query(
+        "INSERT INTO note_files(scope,id,revision,expires_at,sealed,durable)
+         VALUES ($1,$2,$3,$4,$5,false)",
+    )
+    .bind(&key)
+    .bind(file.id)
+    .bind(file.current.revision)
+    .bind(file.current.expires_at)
+    .bind(&row.sealed)
+    .execute(&p.app.db)
+    .await?;
+    crate::notes::maintenance::rebuild(&p.app, &scope)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT path_key IS NOT NULL FROM note_files WHERE id=$1")
+            .bind(file.id)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    let list = "What do you remember about me?";
+    assert!(
+        worker::direct_message(&p.app, &dm(1, actor, "D1", list))
+            .await
+            .unwrap()
+            .contains("Legacy private Gmail preference")
+    );
+    assert!(
+        !worker::direct_message(&p.app, &dm(2, "U1", "D1", list))
+            .await
+            .unwrap()
+            .contains("Gmail")
+    );
+    assert!(
+        !worker::direct_message(&p.app, &dm(3, actor, "D2", list))
+            .await
+            .unwrap()
+            .contains("Gmail")
+    );
+    let mut req = Request::get("/api/memory").body(Body::empty())?;
+    *req.headers_mut() = p.headers.clone();
+    let res = web::router(p.app.clone()).oneshot(req).await?;
+    let page: Value = serde_json::from_slice(&to_bytes(res.into_body(), 65536).await?)?;
+    assert_eq!(page["total"], 0);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Nothing."));
+    p.ask(4, "U1", "What does the channel know?").await?;
+    assert!(
+        !p.providers
+            .prompts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("Legacy private")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unavailable_database_never_confirms_a_saved_note(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("I'll always remember that."));
+    sqlx::query("ALTER TABLE note_files RENAME TO note_files_unavailable")
+        .execute(&p.app.db)
+        .await?;
+    p.ask(1, "U2", "Remember that I use Gmail for email")
+        .await?;
+    let posts = p.slack.sent.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].3.contains("couldn’t save"), "{}", posts[0].3);
+    assert!(!posts[0].3.contains("Note saved"));
+    assert!(!posts[0].3.to_lowercase().contains("always remember"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;

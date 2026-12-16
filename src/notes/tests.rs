@@ -328,6 +328,39 @@ async fn race_restart_rollback_and_purge(db: PgPool) {
 async fn tampering_fails_closed_and_rollback_removes_storage(db: PgPool) {
     let (app, s) = setup(db).await;
     write(&app, &s, None).await;
+    // Records owned by the rest of Hoot must survive a memory-schema rollback.
+    let event = crate::Event {
+        team_id: "T1".into(),
+        event_id: "EvRollback".into(),
+        channel: "C1".into(),
+        actor: "U2".into(),
+        ts: "100.000001".into(),
+        root: "100.000001".into(),
+        text: "Pre-upgrade question".into(),
+        mention: true,
+    };
+    assert!(crate::queue::admit(&app, &event).await.unwrap());
+    sqlx::query("INSERT INTO dashboard_owner(team_id,actor,name) VALUES('T1','U1','one')")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let run_id: Uuid = sqlx::query_scalar("SELECT id FROM queue_runs WHERE ts='100.000001'")
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    async fn snapshot(db: &sqlx::PgPool, run: Uuid) -> (i64, i64, i64, i64, String) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM workspace), (SELECT count(*) FROM channel_grants),
+                    (SELECT count(*) FROM channel_settings), (SELECT count(*) FROM dashboard_owner),
+                    (SELECT text FROM queue_runs WHERE id=$1)",
+        )
+        .bind(run)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+    let before = snapshot(&app.db, run_id).await;
+    assert_eq!(before.4, "Pre-upgrade question");
     let sealed: Vec<u8> = sqlx::query_scalar("SELECT sealed FROM note_files")
         .fetch_one(&app.db)
         .await
@@ -340,6 +373,8 @@ async fn tampering_fails_closed_and_rollback_removes_storage(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(audience(&s.scope).index(&app).await, Err(Error::Storage));
+    // Rolling back only the memory extensions preserves both the existing
+    // encrypted note files and every pre-upgrade service record.
     sqlx::raw_sql(concat!(
         include_str!("../../migrations/rollback/0046_memory_consolidation.sql"),
         "\n",
@@ -347,11 +382,23 @@ async fn tampering_fails_closed_and_rollback_removes_storage(db: PgPool) {
         "\n",
         include_str!("../../migrations/rollback/0044_memory_index.sql"),
         "\n",
-        include_str!("../../migrations/rollback/0023_notes.sql")
+        include_str!("../../migrations/rollback/0042_memory_tree.sql")
     ))
     .execute(&app.db)
     .await
     .unwrap();
+    assert_eq!(snapshot(&app.db, run_id).await, before);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files")
+            .fetch_one(&app.db)
+            .await
+            .unwrap(),
+        1
+    );
+    sqlx::raw_sql(include_str!("../../migrations/rollback/0023_notes.sql"))
+        .execute(&app.db)
+        .await
+        .unwrap();
     crate::MIGRATIONS.run(&app.db).await.unwrap();
     assert_eq!(
         audience(&s.scope).index(&app).await.unwrap(),

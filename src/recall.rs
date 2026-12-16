@@ -535,6 +535,14 @@ pub(crate) async fn attach_triage(app: &App, job: &Job, body: &mut Value, cap: u
             pin_used(&mut used, *pin);
         }
     }
+    tracing::info!(
+        event = "memory.recall",
+        outcome = "attached",
+        reason = "triage",
+        count = snapshot.pins.len(),
+        bytes = data.len(),
+        "memory index attached to a Smart decision"
+    );
     if let Some(messages) = body["messages"].as_array_mut() {
         messages.insert(at, json!({"role":"user","content":data}));
     }
@@ -575,6 +583,13 @@ pub(crate) async fn attach_session(
             pin_used(&mut used, *pin);
         }
     }
+    tracing::info!(
+        event = "memory.recall",
+        outcome = "attached",
+        count = snapshot.pins.len(),
+        bytes = data.len(),
+        "memory context attached"
+    );
     if let Some(messages) = body["messages"].as_array_mut() {
         messages.insert(at, json!({"role":"user","content":data}));
     }

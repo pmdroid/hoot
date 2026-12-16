@@ -833,6 +833,91 @@ async fn explicit_correction_supersedes_an_earlier_chunk(db: PgPool) {
 
 #[sqlx::test]
 #[ignore = "requires disposable PostgreSQL"]
+async fn corrected_ci_finding_replaces_old_explanation(db: PgPool) {
+    let app = setup(db).await;
+    let first = "CI failure is caused by Redis.";
+    let old = deliver(&app, 1, first).await;
+    let outcome = old
+        .learn(&app, async |_| {
+            Ok(serde_json::from_value(json!({"candidates":[{
+                "kind":"troubleshooting","subject":"ci-failure","value":"redis",
+                "correction":false,"evidence":"CI failure is caused by Redis"
+            }]}))
+            .unwrap())
+        })
+        .await;
+    assert_eq!(outcome, Ok("published"));
+    let scope = channel();
+    let audience = aud(&scope, "U1");
+    let path = "troubleshooting/ci-failure.md";
+    let file = audience.read(&app, path).await.unwrap().unwrap();
+    assert_eq!(file.current.markdown, "Reported: redis");
+    let correction = "Correction: CI failure is caused by Kafka.";
+    let next = deliver(&app, 2, correction).await;
+    let outcome = next
+        .learn(&app, async |_| {
+            Ok(serde_json::from_value(json!({"candidates":[{
+                "kind":"troubleshooting","subject":"ci-failure","value":"kafka",
+                "correction":true,"evidence":"Correction: CI failure is caused by Kafka"
+            }]}))
+            .unwrap())
+        })
+        .await;
+    assert_eq!(outcome, Ok("published"));
+    let file = audience.read(&app, path).await.unwrap().unwrap();
+    assert_eq!((file.current.revision, file.history.len()), (2, 1));
+    assert_eq!(file.current.markdown, "Reported: kafka");
+    assert!(!file.current.markdown.contains("redis"));
+    assert!(file.history[0].markdown.contains("redis"));
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn forgetting_during_extraction_survives_worker_restart(db: PgPool) {
+    let app = setup(db).await;
+    let scope = channel();
+    let turn = deliver_in(&app, 1, "1.000000", "U1", MOVED, "Noted.").await;
+    let outcome = turn
+        .learn(&app, async |text| {
+            maintenance::purge(&app, &scope).await.unwrap();
+            mapping(text).await
+        })
+        .await;
+    assert!(outcome.is_err());
+    // A restarted worker and fresh pool see the persisted forget fence, not
+    // an in-memory ticket or stale source provenance.
+    let restarted = fixtures::app(app.db.clone()).await;
+    assert!(
+        aud(&scope, "U1")
+            .search(&restarted, "")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        turn.learn(&restarted, async |_| panic!("replayed after restart"))
+            .await
+            .is_err()
+    );
+    let source = turn.source(&restarted).unwrap();
+    let worker = crate::worker::TEST_MAINTENANCE;
+    assert!(
+        worker
+            .admit_claim(
+                &restarted,
+                &aud(&scope, "U1"),
+                PATH,
+                source,
+                uuid::Uuid::new_v4(),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(note_count(&restarted).await, 0);
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
 async fn repeated_direct_save_keeps_one_revision(db: PgPool) {
     let app = setup(db).await;
     async fn job(app: &App, n: i32) -> crate::Job {

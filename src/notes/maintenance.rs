@@ -932,8 +932,11 @@ async fn installation_lock_with_documented_pin_grants(db: PgPool) -> sqlx::Resul
     let role = format!("notes_test_{}", Uuid::new_v4().simple());
     sqlx::raw_sql(&format!(
         "CREATE ROLE {role} NOLOGIN;
+        GRANT USAGE ON SCHEMA public TO {role};
         GRANT SELECT, INSERT ON plugin_pins TO {role};
         GRANT SELECT, INSERT, UPDATE ON plugin_installations TO {role};
+        GRANT SELECT, INSERT, UPDATE, DELETE ON note_scopes, note_files,
+            note_operations, note_revisions, note_deletions TO {role};
         SET LOCAL ROLE {role}"
     ))
     .execute(&mut *tx)
@@ -962,5 +965,34 @@ async fn installation_lock_with_documented_pin_grants(db: PgPool) -> sqlx::Resul
     check_installations(&mut tx, &audience, &source)
         .await
         .unwrap();
+    // The documented runtime grants also cover the publication lock and the
+    // complete encrypted note commit, including immutable insert-only pins.
+    let app = crate::fixtures::offline_app();
+    let key = scope.key(&app.config).unwrap();
+    lock(&mut tx, &key).await.unwrap();
+    let now = Utc::now();
+    store(
+        &app,
+        &mut tx,
+        &key,
+        "services/granted.md",
+        None,
+        Version {
+            revision: 1,
+            title: "Granted".into(),
+            markdown: "Published with documented app grants.".into(),
+            link: None,
+            sources: vec![source],
+            updated_at: now,
+            expires_at: now + Duration::days(1),
+        },
+    )
+    .await
+    .unwrap();
+    let committed: i64 = sqlx::query_scalar("SELECT count(*) FROM note_files")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(committed, 1);
     tx.rollback().await
 }

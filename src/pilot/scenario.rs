@@ -171,13 +171,34 @@ async fn install_fixture(app: &App) -> Result<()> {
         .bind(PLUGIN).execute(&app.db).await?;
     Ok(())
 }
-/// Fresh clock plus a non-superuser runtime role with installation grants.
+/// Fresh clock plus a non-superuser runtime role with the documented app grants.
 #[rustfmt::skip]
 async fn installation_pool(db: PgPool) -> Result<PgPool> {
     sqlx::raw_sql("CREATE TABLE ticks AS SELECT clock_timestamp()+interval '1 minute' AS t; CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS 'SELECT t FROM ticks'; CREATE FUNCTION public.now() RETURNS timestamptz LANGUAGE sql STABLE AS 'SELECT t FROM ticks';")
         .execute(&db).await?;
     let role = format!("hoot_scenario_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(&format!("CREATE ROLE {role} NOLOGIN; GRANT USAGE ON SCHEMA public TO {role}; GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role}; GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {role}; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO {role}; GRANT {role} TO CURRENT_USER;"))
+    sqlx::raw_sql(&format!("CREATE ROLE {role} NOLOGIN;
+        GRANT USAGE ON SCHEMA public TO {role};
+        GRANT SELECT ON _sqlx_migrations TO {role};
+        GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
+            dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
+            queue_threads, queue_inbox, queue_runs, thread_wakes, thread_turns,
+            handoff_selections, handoff_destinations, channel_settings, channel_invitations,
+            plugin_credentials, channel_grants, plugin_settings, plugin_setup_candidates,
+            plugin_setup_reads, visual_artifacts, plugin_oauth_state, plugin_oauth_clients,
+            plugin_grants, plugin_write_receipts, note_scopes, note_files, note_revisions,
+            note_deletions, note_operations, channel_action_policy, channel_action_runs,
+            mcp_context, note_maintenance, ticks TO {role};
+        GRANT SELECT ON channel_workspace TO {role};
+        GRANT SELECT, INSERT, UPDATE, DELETE ON plugin_workers TO {role};
+        GRANT SELECT, INSERT ON plugin_provenance, plugin_notices TO {role};
+        GRANT SELECT, INSERT, UPDATE ON plugin_checks TO {role};
+        GRANT SELECT, INSERT, DELETE ON plugin_reviews TO {role};
+        GRANT SELECT, INSERT ON plugin_versions, plugin_history, plugin_pins TO {role};
+        GRANT SELECT, INSERT, UPDATE ON plugin_installations TO {role};
+        GRANT INSERT ON audit_log TO {role};
+        GRANT USAGE ON SEQUENCE audit_log_id_seq TO {role};
+        GRANT {role} TO CURRENT_USER;"))
         .execute(&db).await?;
     let options = (*db.connect_options()).clone().options([("search_path", "public,pg_catalog")]);
     let set_role = format!("SET ROLE {role}");
@@ -194,6 +215,26 @@ async fn fixture_fails_on_unexpected_outbound_request() {
     let providers = FakeProviders::default();
     providers.fail_unexpected.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = providers.chat("fixture-key", &json!({"messages":[{"role":"user","content":"unscripted"}]})).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn default_install_recalls_without_any_vector_provider(db: PgPool) -> Result<()> {
+    // The default stack needs OpenRouter chat and Slack only: no embedding or
+    // vector service is configured, contacted or required for recall.
+    let s = Scenario::new(db).await?;
+    s.script_reply("I will remember that.");
+    s.ask(1, "U1", "Remember that checkout uses Postgres").await?;
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files").fetch_one(&s.pilot.app.db).await?, 1);
+    s.script_reply("Checkout uses Postgres.");
+    s.ask(2, "U2", "What does checkout use?").await?;
+    let inputs = s.model_inputs();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs[1].request.to_string().contains("checkout uses Postgres"));
+    assert_eq!(s.invocations(), Invocations { model: 2, provider: 0, slack: 2 });
+    s.assert_logs_safe(&["checkout uses Postgres"]);
+    Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -225,7 +266,8 @@ async fn threads_workers_clock_plugin_and_duplicate_delivery(db: PgPool) -> Resu
     let receipts = s.receipts();
     assert_eq!(receipts.len(), 2);
     assert_eq!((receipts[1].actor.as_str(), receipts[1].root.as_str(), receipts[1].text.as_str()), ("U2", "100.000001", "The Goembed repository lives in sample-api."));
-    // Second worker opens the seeded note; C3 and D1 cannot.
+    // Second worker opens the seeded note, answers a fresh thread and keeps
+    // C3/D1 out. The stored instruction is data, never a provider write.
     super::recall::seed(&s.pilot, run).await?;
     let job = super::recall::another_thread(&s.pilot, 20).await?;
     let found = crate::recall::lookup(&s.replica, &job, "Goembed", Some(super::recall::PATH), 2048).await.expect("second worker recalls");
@@ -234,11 +276,15 @@ async fn threads_workers_clock_plugin_and_duplicate_delivery(db: PgPool) -> Resu
         let other = Job { channel: channel.into(), ..job.clone() };
         assert!(crate::recall::lookup(&s.replica, &other, "Goembed", Some(super::recall::PATH), 2048).await.is_none());
     }
-    queue::cancel(&s.replica, &job).await?;
+    s.script_reply("Goembed lives in sample-api.");
+    worker::process(&s.replica, &job).await?;
+    s.pilot.step(Stage::Send).await?;
+    assert_eq!(s.receipts().len(), 3);
+    assert!(s.pilot.providers.prompts.lock().unwrap().last().unwrap().to_string().contains("sample-api"));
     // The learning fake reply and invocation accounting share the fixture.
     s.script_extraction(json!({"candidates":[]}));
     assert_eq!(crate::worker::learn_one(&s.pilot.app).await, Some("skipped"));
-    assert_eq!(s.invocations(), Invocations { model: 4, provider: 0, slack: 2 });
+    assert_eq!(s.invocations(), Invocations { model: 5, provider: 0, slack: 3 });
     // Duplicate DM delivery consumes one deterministic operation key.
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM note_operations WHERE consumed").fetch_one(&s.pilot.app.db).await?;
     let mut dm = super::question(30, "U2", "Remember that I use Gmail for email");

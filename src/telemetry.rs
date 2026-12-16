@@ -36,6 +36,7 @@ pub const FIELDS: &[&str] = &[
     "reply_mode",
     "mention",
     "chars",
+    "bytes",
     "truncated",
     "suppressed",
     "count",
