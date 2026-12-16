@@ -61,6 +61,8 @@ pub struct FakeSlack {
     pub acknowledgements: Mutex<Vec<(String, String)>>,
     pub reject_reaction: AtomicBool,
     pub rate_limit: AtomicBool,
+    pub audience_limit: AtomicBool,
+    pub audience_calls: AtomicUsize,
     pub label_changed: tokio::sync::Notify,
     pub labels: Mutex<Vec<String>>,
     pub statuses: Mutex<Vec<(String, String, bool)>>,
@@ -189,6 +191,14 @@ impl Slack for FakeSlack {
         })
     }
     async fn channel(&self, id: &str, actor: Option<&str>) -> Result<Channel> {
+        self.audience_calls.fetch_add(1, Ordering::Relaxed);
+        if self.audience_limit.load(Ordering::Relaxed) {
+            return Err(crate::diag::Fault::new(
+                crate::diag::Class::RateLimited,
+                "Slack rate limited",
+            )
+            .into());
+        }
         self.verify().await?;
         ensure!(
             matches!(id, "C1" | "C3") && !self.external.load(Ordering::Relaxed),
@@ -604,6 +614,7 @@ pub fn job(root: &str) -> Job {
         scheduled: false,
         mcp_ticket: None,
         paused: Default::default(),
+        audience: Default::default(),
         recalled: Default::default(),
         id: uuid::Uuid::new_v4(),
         token: uuid::Uuid::new_v4(),

@@ -5,6 +5,10 @@ import { mcpOrigin, mcpRoute, mcpTools } from "./mcp";
 const api = "https://api.linear.app";
 export default defineAccess({
   plugin: "linear",
+  noteLinks: {
+    "https://linear.app/{workspace}/issue/{id}": "Linear issue",
+    "https://linear.app/{workspace}/issue/{id}/{slug}": "Linear issue",
+  },
   origins: [api, mcpOrigin],
   credential: credential.hostAuthorization({ scope: "workspace" }, "access"),
   operations: {

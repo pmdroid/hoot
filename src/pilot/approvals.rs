@@ -778,3 +778,63 @@ async fn thread_wake_respects_mute_and_requester(db: PgPool) -> Result<()> {
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn saved_links_round_trip_in_channel_and_dm(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let url = "https://linear.app/example/issue/PAS-123";
+    let text = format!("Release tracker <{url}> remember this");
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Found it."));
+    p.ask(1, "U2", &text).await?;
+    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Note saved"));
+    let mut e = question(2, "U1", "Find the release tracker");
+    e.root = e.ts.clone();
+    e.mention = true;
+    assert!(queue::admit(&p.app, &e).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    let wire = p.providers.prompts.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(wire.contains("Saved link: Linear issue") && wire.contains(url));
+    p.ask(3, "U2", "forget that link").await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+    let dm = |n, actor, text: &str| Event {
+        channel: "D1".into(),
+        ..question(n, actor, text)
+    };
+    assert!(
+        worker::direct_message(&p.app, &dm(4, "U2", &text))
+            .await
+            .unwrap()
+            .contains("saved")
+    );
+    assert!(
+        !worker::direct_message(&p.app, &dm(5, "U1", "list my notes"))
+            .await
+            .unwrap()
+            .contains(url)
+    );
+    assert!(
+        worker::direct_message(&p.app, &dm(6, "U2", "list my notes"))
+            .await
+            .unwrap()
+            .contains(url)
+    );
+    assert!(
+        worker::direct_message(&p.app, &dm(7, "U2", "forget that link"))
+            .await
+            .unwrap()
+            .contains("Removed")
+    );
+    Ok(())
+}

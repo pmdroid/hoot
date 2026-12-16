@@ -22,6 +22,7 @@ fn audience(scope: &Scope) -> Audience<'_> {
 fn draft(expected: Option<(Uuid, i64)>) -> Draft {
     Draft {
         expected,
+        link: None,
         title: "Checkout ownership".into(),
         markdown: "**Checkout** belongs to the synthetic team.".into(),
         expires_at: Utc::now() + Duration::days(7),

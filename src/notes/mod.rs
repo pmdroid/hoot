@@ -4,6 +4,7 @@
 
 mod crypto;
 pub(crate) mod dashboard;
+pub(crate) mod links;
 pub(crate) mod maintenance;
 pub(crate) mod personal;
 #[cfg(test)]
@@ -73,6 +74,8 @@ pub(crate) struct Version {
     pub revision: i64,
     pub title: String,
     pub markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<links::Link>,
     pub sources: Vec<Source>,
     pub updated_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -196,6 +199,31 @@ impl Audience<'_> {
             return Err(Error::Invalid);
         }
         self.verify(app).await?;
+        self.search_verified(app, query).await
+    }
+
+    pub(crate) async fn recalled(app: &App, job: &crate::Job) -> Result<Vec<File>> {
+        crate::policy::verify_audience(app, job)
+            .await
+            .map_err(|_| Error::Denied)?;
+        let scope = Scope::Channel {
+            channel: job.channel.clone(),
+            revision: job.scope_revision,
+        };
+        let audience = Audience {
+            scope: &scope,
+            actor: &job.actor,
+            pinned: Some(job.grants.as_ref().ok_or(Error::Denied)?.0.as_slice()),
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            audience.search_verified(app, ""),
+        )
+        .await
+        .map_err(|_| Error::Storage)?
+    }
+
+    async fn search_verified(&self, app: &App, query: &str) -> Result<Vec<File>> {
         let key = self.scope.key(&app.config)?;
         let mut tx = app.db.begin().await?;
         // Do not return an old snapshot after a concurrent purge commits.
@@ -229,6 +257,23 @@ impl Audience<'_> {
         });
         files.sort_by(|a, b| a.path.cmp(&b.path));
         tx.commit().await?;
+        if files
+            .iter()
+            .any(|f| f.current.link.is_some() || f.history.iter().any(|v| v.link.is_some()))
+        {
+            let live = crate::registry::load(app, None)
+                .await
+                .map_err(|_| Error::Storage)?;
+            let active = |v: &Version| {
+                v.link
+                    .as_ref()
+                    .is_none_or(|l| l.active(&live.tools.registry, Some(&w.grants)))
+            };
+            files.retain_mut(|f| {
+                f.history.retain(active);
+                active(&f.current)
+            });
+        }
         Ok(files)
     }
 

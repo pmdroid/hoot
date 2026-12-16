@@ -275,7 +275,7 @@ pub(crate) async fn resume(
                     async move {
                         crate::worker::authorized(&s.0, &s.1, &[crate::Operation::ModelInput])
                             .await
-                            .map_err(|_| Failure::Revoked)?;
+                            .map_err(crate::policy::audience::failure)?;
                         s.0.providers
                             .chat(&key, &body)
                             .await

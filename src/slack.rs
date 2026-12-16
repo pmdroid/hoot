@@ -687,7 +687,8 @@ impl Client {
         mut visit: impl FnMut(&Value) -> Result<bool>,
     ) -> Result<()> {
         let mut cursor = String::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let deadline = crate::policy::audience::deadline()
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(12));
         for _ in 0..MAX_PAGES {
             let mut req = self.get(method).query(params).query(&[("limit", "200")]);
             if !cursor.is_empty() {

@@ -1,9 +1,9 @@
 use crate::{
     App, Job,
-    notes::{Audience, File, Scope},
+    notes::{Audience, File},
 };
 use serde_json::{Value, json};
-use std::{cmp::Reverse, collections::BTreeSet, time::Duration};
+use std::{cmp::Reverse, collections::BTreeSet};
 
 fn words(text: &str) -> BTreeSet<String> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -80,7 +80,12 @@ fn ranked(files: Vec<File>, query: &str, configured: &str) -> Vec<File> {
     let mut hits = Vec::new();
     for file in files {
         let v = &file.current;
-        let heading = words(&format!("{} {}", file.path, v.title));
+        let heading = words(&format!(
+            "{} {} {}",
+            file.path,
+            v.title,
+            v.link.as_ref().map_or("", |l| l.label.as_str())
+        ));
         let body = words(&v.markdown);
         let mut exact = false;
         let mut conflict = false;
@@ -108,19 +113,7 @@ pub(crate) async fn visible(app: &App, job: &Job) -> Option<Vec<File>> {
     {
         return None;
     }
-    let scope = Scope::Channel {
-        channel: job.channel.clone(),
-        revision: job.scope_revision,
-    };
-    let audience = Audience {
-        scope: &scope,
-        actor: &job.actor,
-        pinned: Some(&job.grants.as_ref()?.0),
-    };
-    tokio::time::timeout(Duration::from_secs(2), audience.search(app, ""))
-        .await
-        .ok()?
-        .ok()
+    Audience::recalled(app, job).await.ok()
 }
 
 pub(crate) async fn recheck(app: &App, job: &Job) -> anyhow::Result<()> {
@@ -161,7 +154,11 @@ pub(crate) async fn lookup(
         } else {
             v.markdown.len().min(512)
         });
-        entries.push(json!({"path":f.path,"title":v.title,"updated":v.updated_at,"markdown":&v.markdown[..end],"truncated":end<v.markdown.len()}));
+        let mut entry = json!({"path":f.path,"title":v.title,"updated":v.updated_at,"markdown":&v.markdown[..end],"truncated":end<v.markdown.len()});
+        if let Some(link) = v.link {
+            entry["link"] = json!({"label":format!("Saved link: {}",link.label),"url":link.url});
+        }
+        entries.push(entry);
         if render(&entries).len() > limit {
             entries.pop();
             continue;
@@ -210,6 +207,7 @@ mod tests {
                 revision: 1,
                 title: name.into(),
                 markdown: "repository lives in sample-api".into(),
+                link: None,
                 sources: vec![],
                 updated_at: now,
                 expires_at: now,

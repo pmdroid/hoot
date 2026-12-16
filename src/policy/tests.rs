@@ -43,6 +43,7 @@ fn run(w: &Workspace) -> Job {
         scheduled: false,
         mcp_ticket: None,
         paused: Default::default(),
+        audience: Default::default(),
         recalled: Default::default(),
         id: Uuid::nil(),
         token: Uuid::nil(),

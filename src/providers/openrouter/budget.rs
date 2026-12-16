@@ -187,24 +187,27 @@ impl Budget {
         if size + 256 > cap {
             return Err("context_limit");
         }
-        let available = if reserve > 0 { calls } else { 0 };
-        let prompt = &mut body["messages"][0]["content"];
-        let reads = available.min(self.limits.reads - state.ledger.provider_reads);
-        let local = available.min(self.limits.local - state.ledger.local_calls);
-        let report = format!(
-            "Remaining budget: {available} tool calls ({reads} reads, {local} local), {left} model requests including this one, {} s, {tokens} tokens, {micros} micro-USD. Never repeat identical calls.",
-            time.as_secs(),
-        );
-        match prompt {
-            Value::Array(parts) => parts.push(json!({"type":"text","text":report})),
-            Value::String(text) => {
-                text.push('\n');
-                text.push_str(&report);
+        // Only planning turns need counters. A tools-disabled final turn
+        // says nothing about the number of unused tool calls.
+        if reserve > 0 {
+            let prompt = &mut body["messages"][0]["content"];
+            let reads = calls.min(self.limits.reads - state.ledger.provider_reads);
+            let local = calls.min(self.limits.local - state.ledger.local_calls);
+            let report = format!(
+                "Remaining budget: {calls} tool calls ({reads} reads, {local} local), {left} model requests including this one, {} s, {tokens} tokens, {micros} micro-USD. Never repeat identical calls.",
+                time.as_secs(),
+            );
+            match prompt {
+                Value::Array(parts) => parts.push(json!({"type":"text","text":report})),
+                Value::String(text) => {
+                    text.push('\n');
+                    text.push_str(&report);
+                }
+                _ => return Err("invalid_prompt"),
             }
-            _ => return Err("invalid_prompt"),
-        }
-        if body.to_string().len() > cap {
-            return Err("context_limit");
+            if body.to_string().len() > cap {
+                return Err("context_limit");
+            }
         }
         let mut output = MAX_OUTPUT;
         if (final_round || !self.tools) && time >= FINAL_TIME {
@@ -530,10 +533,12 @@ impl Budget {
         let incomplete = match timeout_at(self.deadline, final_call).await {
             Ok(Err(Failure::Revoked)) => return Err(Failure::Revoked),
             Ok(Ok(reply)) => {
-                return Ok(reply["choices"][0]["message"]["content"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned());
+                let summary = reply["choices"][0]["message"]["content"].as_str().unwrap();
+                if matches!(gap, "token_limit" | "token_budget") {
+                    self.stats.partial(gap);
+                    return Ok(format!("Partial answer. {}\n{summary}", stop_reason(gap)));
+                }
+                return Ok(summary.to_owned());
             }
             Ok(Err(Failure::Stopped(Gap::Incomplete))) if Gap::stopped(gap) != Gap::Incomplete => {
                 " The final response was incomplete."
@@ -541,7 +546,7 @@ impl Budget {
             _ => "",
         };
         self.stats.partial(gap);
-        let reason = Gap::stopped(gap).description().1;
+        let reason = stop_reason(gap);
         let detail = if results.is_empty() {
             "I couldn't verify any new results.".to_owned()
         } else {
@@ -575,6 +580,16 @@ impl Budget {
     }
 }
 
+fn stop_reason(gap: &str) -> &'static str {
+    match gap {
+        "token_limit" | "token_budget" => "I reached the token limit for this request.",
+        "request_limit" => "I reached the model request limit.",
+        "call_limit" => "I reached the tool call limit.",
+        "tool_budget" => "I reached a tool operation budget.",
+        _ => Gap::stopped(gap).description().1,
+    }
+}
+
 fn synthesis(
     input: &agent::Input<'_>,
     question: &str,
@@ -585,8 +600,14 @@ fn synthesis(
     let mut body = routing();
     body["model"] = json!(input.model);
     body["max_tokens"] = json!(MAX_OUTPUT);
+    let reason = stop_reason(gap);
+    let instruction = if matches!(gap, "token_limit" | "token_budget") {
+        "Hoot displays this reason separately. Omit budget commentary."
+    } else {
+        "State that reason accurately."
+    };
     let system = format!(
-        "{INSTRUCTIONS}\nAnswer now. No tools are available. Remaining gap ({gap}). Supplied results came from executed tools. Answer from their data even if further calls stopped. Never say a completed lookup did not run. Failed operations: {failed_reads:?}. Explain material gaps alongside the affected finding. Never infer an outage. Use only supplied evidence. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied."
+        "{INSTRUCTIONS}\nSummarize evidence only. Host stop reason ({gap}): {reason} {instruction} Never infer tool availability or remaining counts from this final turn. Supplied results came from executed tools. Answer from their data even if further calls stopped. Never say a completed lookup did not run. Failed operations: {failed_reads:?}. Explain material gaps alongside the affected finding. Never infer an outage. Use only supplied evidence. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied."
     );
     body["messages"] =
         json!([{"role":"system","content":system},{"role":"user","content":question}]);

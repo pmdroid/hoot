@@ -48,6 +48,8 @@ pub(crate) struct Declaration {
     pub version: u32,
     pub plugin: String,
     pub origins: Vec<String>,
+    #[serde(default, rename = "noteLinks")]
+    pub note_links: BTreeMap<String, String>,
     pub credential: Credential,
     pub operations: BTreeMap<String, Operation>,
     #[serde(default, rename = "routeFields")]
@@ -553,6 +555,10 @@ impl Declaration {
         ensure!(self.version == VERSION, "unsupported access manifest");
         ensure!(name(&self.plugin), "invalid plugin id");
         ensure!(!self.origins.is_empty(), "no origins");
+        ensure!(self.note_links.len() <= 24, "too many note links");
+        for (template, label) in &self.note_links {
+            crate::notes::links::validate(template, label)?;
+        }
         for (i, o) in self.origins.iter().enumerate() {
             origin(o)?;
             ensure!(!self.origins[..i].contains(o), "duplicate origin");

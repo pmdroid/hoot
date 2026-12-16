@@ -2834,3 +2834,48 @@ async fn smart_probe_warning_keeps_mentions_available(db: PgPool) -> Result<()> 
     assert!(proof["test_id"].is_string());
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn audience_limits_keep_results_private_and_notify_once(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    for n in 1..=3 {
+        p.slack.audience_limit.store(false, Ordering::Relaxed);
+        let event = Event {
+            mention: true,
+            ..question(n, "U2", "private-question")
+        };
+        assert!(queue::admit(&p.app, &event).await?);
+        if n == 1 {
+            p.slack.audience_limit.store(true, Ordering::Relaxed);
+            assert!(queue::claim(&p.app).await?.is_none());
+        } else {
+            let mut job = p.take(Stage::Read).await?;
+            let calls = p.slack.audience_calls.load(Ordering::Relaxed);
+            for _ in 0..10 {
+                policy::verify_audience(&p.app, &job).await?;
+            }
+            assert_eq!(p.slack.audience_calls.load(Ordering::Relaxed), calls);
+            if n == 2 {
+                job.audience = Default::default();
+                p.slack.audience_limit.store(true, Ordering::Relaxed);
+                worker::process(&p.app, &job).await?;
+            } else {
+                worker::process(&p.app, &job).await?;
+                p.slack.audience_limit.store(true, Ordering::Relaxed);
+                p.step(Stage::Send).await?;
+            }
+        }
+        let messages = p.slack.ephemerals.lock().unwrap();
+        assert_eq!(messages.len(), n as usize);
+        let (channel, actor, text) = messages.last().unwrap();
+        assert_eq!((channel.as_str(), actor.as_str()), ("C1", "U2"));
+        assert!(
+            text.contains("rate-limiting")
+                && text.contains("Reference:")
+                && !text.contains("private-question")
+        );
+        assert!(p.slack.sent.lock().unwrap().is_empty());
+    }
+    Ok(())
+}

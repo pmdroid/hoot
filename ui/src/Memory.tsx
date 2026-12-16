@@ -24,6 +24,7 @@ type Results = {
 };
 type Note = FileInfo & {
   markdown: string;
+  link?: { label: string; url: string };
   learned_at: string;
   source_message_ts: string[];
   revisions: { id: string; updated_at: string }[];
@@ -338,6 +339,14 @@ function Reader({
           </p>
         </div>
         <Markdown text={note.markdown} />
+        {note.link?.url.startsWith("https://") && (
+          <p>
+            Saved link ·{" "}
+            <a href={note.link.url} target="_blank" rel="noreferrer noopener">
+              {note.link.label}
+            </a>
+          </p>
+        )}
       </article>
       <aside className="panel pad stack">
         <div className="tight">

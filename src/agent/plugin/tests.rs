@@ -485,6 +485,7 @@ fn scope(tools: Arc<Catalog>, live: &Workspace) -> Arc<(App, Job)> {
         scheduled: false,
         mcp_ticket: None,
         paused: Default::default(),
+        audience: Default::default(),
         recalled: Default::default(),
         id: uuid::Uuid::new_v4(),
         token: uuid::Uuid::new_v4(),

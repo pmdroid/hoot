@@ -34,6 +34,7 @@ async fn seed(app: &App, source: Source, n: u128) {
         revision,
         title: "Checkout ownership".into(),
         markdown: markdown.into(),
+        link: None,
         sources,
         updated_at: if revision == 1 {
             "2025-01-01T00:00:00Z"

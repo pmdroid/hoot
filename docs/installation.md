@@ -678,3 +678,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON thread_wakes TO hoot_app;
 Workers poll PostgreSQL alongside the normal queue. No cron process or new Slack scope is required. The pending prompt is encrypted with the workspace key. Proposals and active runs follow the regular queue retention rules. A due prompt becomes a normal queued turn in the same transaction that consumes the schedule. If Hoot is offline, a wake can catch up for up to 24 hours. Check `schedule.wake` for the queued count. Zero means the scheduled turn was no longer eligible.
 
 Drain pending schedules and scheduled deliveries before running `migrations/rollback/0041_thread_wakes.sql` in a transaction.
+
+### Saved links in explicit notes
+
+A user can write “Release tracker https://linear.app/example/issue/ENG-42 remember this” or “Remember this https://cursor.com/agents/bc-123”. Use one bare URL or Slack’s angle-bracket form. A short description is optional. Identifiers and digits can appear in the URL. The ordinary note privacy and action filters still apply to the description. Automatic learning never extracts bookmarks.
+
+Install the updated Hoot binary first. For Cursor, review and install the new archive from `extensions/cursor/plugin.hoot` and check channel sharing after the permissions review. Older encrypted notes require no migration. Bookmarks use the normal 30-day lifetime, revision history and author or admin removal rules. “Forget that link” removes a unique bookmark. If several exist, use “forget that” followed by the original URL.
+
+A channel must have a live read grant for the plugin. Hoot checks available grant fields such as repository owner and site. A bookmark is user-supplied data and does not prove the upstream account can access that resource. Personal DM bookmarks stay in that DM and are limited to enabled plugins. Hoot never opens saved links automatically. Use the usual tools and confirmations to act on a reference. HTTPS only, up to 512 bytes, with no userinfo, query, fragment, percent escapes or custom port.

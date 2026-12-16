@@ -301,7 +301,7 @@ impl Offer {
             let (app, job) = &*ctx.scope;
             policy::verify_audience(app, job)
                 .await
-                .map_err(|_| denied())?;
+                .map_err(policy::audience::failure)?;
         }
         let w = dispatch
             .live()

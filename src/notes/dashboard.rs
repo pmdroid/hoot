@@ -243,6 +243,8 @@ struct Document {
     saved_by: Option<String>,
     title: String,
     markdown: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<super::links::Link>,
     learned_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     last_verified_at: Option<DateTime<Utc>>,
@@ -307,6 +309,7 @@ async fn read(
         path: file.path,
         title: version.title.clone(),
         markdown: display(&version.markdown),
+        link: version.link.clone(),
         learned_at: file.learned_at,
         updated_at: version.updated_at,
         last_verified_at: version.sources.iter().map(|s| s.verified_at).max(),

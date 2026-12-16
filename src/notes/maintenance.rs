@@ -19,6 +19,7 @@ pub(crate) struct Ticket {
 pub(crate) struct Draft {
     pub title: String,
     pub markdown: String,
+    pub link: Option<links::Link>,
     pub expected: Option<(Uuid, i64)>,
     pub expires_at: DateTime<Utc>,
 }
@@ -410,6 +411,7 @@ async fn write(
             revision: 1,
             title: draft.title,
             markdown: draft.markdown,
+            link: draft.link,
             sources,
             updated_at: now,
             expires_at,
@@ -488,7 +490,16 @@ pub(crate) async fn purge(app: &App, scope: &Scope) -> Result<()> {
 
 pub(super) fn matching<'a>(files: &'a [File], folder: &str, target: &str) -> Option<&'a File> {
     let mut matches = files.iter().filter(|f| {
-        f.path.starts_with(folder) && f.current.markdown.trim().to_lowercase() == target
+        f.path.starts_with(folder)
+            && (if target == "link" {
+                f.current.link.is_some()
+            } else {
+                f.current.markdown.trim().to_lowercase() == target
+                    || f.current
+                        .link
+                        .as_ref()
+                        .is_some_and(|l| l.url.to_lowercase() == target.trim_matches(['<', '>']))
+            })
     });
     let file = matches.next()?;
     matches.next().is_none().then_some(file)

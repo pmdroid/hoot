@@ -5,7 +5,11 @@ use super::*;
 use crate::Event;
 
 pub(crate) enum Request<'a> {
-    Save { path: String, text: &'a str },
+    Save {
+        path: String,
+        text: &'a str,
+        link: Option<links::Link>,
+    },
     List,
     Forget(String),
 }
@@ -32,6 +36,15 @@ pub(crate) async fn apply(
         account: event.channel.clone(),
     };
     let key = scope.key(&app.config)?;
+    let live = if matches!(request, Request::List | Request::Save { link: Some(_), .. }) {
+        Some(
+            crate::registry::load(app, None)
+                .await
+                .map_err(|_| Error::Storage)?,
+        )
+    } else {
+        None
+    };
     let mut tx = app.db.begin().await?;
     lock(&mut tx, &key).await?;
     let now = clock(&mut tx).await?;
@@ -52,6 +65,12 @@ pub(crate) async fn apply(
     let mut files = load(app, &mut tx, &key).await?;
     let reply = match request {
         Request::List => {
+            files.retain(|f| {
+                f.current.link.as_ref().is_none_or(|l| {
+                    live.as_ref()
+                        .is_some_and(|r| l.active(&r.tools.registry, None))
+                })
+            });
             files.sort_by_key(|f| std::cmp::Reverse(f.current.updated_at));
             if files.is_empty() {
                 "You have no personal notes.".into()
@@ -60,6 +79,9 @@ pub(crate) async fn apply(
                 for f in files {
                     list.push_str("\n• ");
                     list.push_str(&f.current.markdown);
+                    if let Some(link) = f.current.link {
+                        list.push_str(&format!(" — Saved link: {} ({})", link.label, link.url));
+                    }
                 }
                 list
             }
@@ -76,7 +98,14 @@ pub(crate) async fn apply(
                 "I couldn’t find that personal note. Use its exact wording.".into()
             }
         }
-        Request::Save { path, text } => {
+        Request::Save { path, text, link } => {
+            if link.as_ref().is_some_and(|l| {
+                !live
+                    .as_ref()
+                    .is_some_and(|r| l.active(&r.tools.registry, None))
+            }) {
+                return Err(Error::Denied);
+            }
             let full = files.len() >= MAX_FILES;
             let old = files.into_iter().find(|f| f.path == path);
             if old.is_none() && full {
@@ -107,6 +136,7 @@ pub(crate) async fn apply(
                     revision: 1,
                     title: text[..text.floor_char_boundary(80)].into(),
                     markdown: text.into(),
+                    link,
                     sources: vec![source],
                     updated_at: now,
                     expires_at,

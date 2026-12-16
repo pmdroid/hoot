@@ -1525,7 +1525,7 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
                 async move {
                     assert_eq!(headers["authorization"], "Bearer fixture-secret-cursor");
                     assert_eq!(body, json!({
-                        "prompt":{"text":"Add docs"},
+                        "prompt":{"text":"Fix Release CLI run 49722173130 job 153168429900 at apps/cli/src/cli.test.ts:39 and rerun the test"},
                         "repos":[{"url":"https://github.com/example/docs","startingRef":"main"}],
                         "workOnCurrentBranch":false,"autoCreatePR":true
                     }));
@@ -1539,7 +1539,7 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
         ))
         .route("/v1/agents/bc-first/runs/run-one", axum::routing::get(|| async {
             axum::Json(json!({
-                "id":"run-one","agentId":"bc-first","status":"FINISHED","result":"Added docs",
+                "id":"run-one","agentId":"bc-first","status":"FINISHED","result":"Fixed the test",
                 "git":{"branches":[{
                     "repoUrl":"github.com/example/docs",
                     "prUrl":"https://github.com/example/docs/pull/45"
@@ -1556,10 +1556,10 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
     p.post("/api/settings/activate",json!({"revision":paused["revision"],"channel":"C1","sources":[],"plugins":[{"id":"cursor","revision":plugin["revision"],"connection":plugin["connection"],"access":"write"}]})).await?;
     p.providers.choices.lock().unwrap().push_back(batch(&[(
         "cursor_start_task",
-        json!({"prompt":"Add docs","repository":"example/docs","ref":"main"}),
+        json!({"prompt":"Fix Release CLI run 49722173130 job 153168429900 at apps/cli/src/cli.test.ts:39 and rerun the test","repository":"example/docs","ref":"main"}),
     )]));
     let id = p
-        .ask(1, "U2", "Use Cursor to add docs to example/docs")
+        .ask(1, "U2", "Use Cursor to fix Release CLI run 49722173130 job 153168429900 at apps/cli/src/cli.test.ts:39 in example/docs on main")
         .await?;
     assert_eq!(starts.load(Ordering::SeqCst), 0);
     assert!(p.slack.sent.lock().unwrap()[0].3.contains("example/docs"));
@@ -1578,12 +1578,30 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
         smart_reply("Done."),
     ]);
     p.ask(3, "U2", "Check bc-first run-one").await?;
+    let before = p.providers.prompts.lock().unwrap().len();
+    p.ask(
+        4,
+        "U2",
+        "this url works <https://cursor.com/agents/bc-123> remember this",
+    )
+    .await?;
+    assert!(
+        p.slack
+            .sent
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .3
+            .contains("Note saved")
+    );
     let prompts = p.providers.prompts.lock().unwrap();
     assert!(
         prompts.last().unwrap()["messages"]
             .to_string()
             .contains("example/docs/pull/45")
     );
+    assert_eq!(prompts.len(), before);
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret-cursor"));
     server.abort();
     Ok(())

@@ -594,3 +594,24 @@ test("argument paths require plain REST placeholders and cannot replace setup fi
     }),
   ).toThrow("argument paths");
 });
+
+test("note link templates can only add display destinations", () => {
+  const base = {
+    plugin: "sample",
+    origins: [API],
+    credential: keys.credential,
+    operations: { list: http.get(API, "/list") },
+  };
+  const noteLinks = { "https://web.example/items/{id}": "Item" };
+  const access = defineAccess({ ...base, noteLinks });
+  expect(access.origins).toEqual([API]);
+  expect(access.noteLinks).toEqual(noteLinks);
+  for (const bad of [
+    "http://web.example/items",
+    "https://u@web.example/x",
+    "https://web.example/{id}?token=x",
+    "https://web.example/../{id}",
+  ]) {
+    expect(() => defineAccess({ ...base, noteLinks: { [bad]: "Item" } })).toThrow();
+  }
+});
