@@ -487,12 +487,12 @@ test("stateless MCP routes bind a public setup field to the OAuth resource", asy
 test("the MCP SDK always emits the supported version and rejects failed replies", async () => {
   const { mcp } = await import("./index");
   const op = http.mcp("read", API, "/mcp");
-  expect(op.mcp).toBe("2026-07-28");
+  expect(op.mcp).toBe("auto");
   expect(http.mcp("read", API, "/mcp", { mcpTool: "lookup" }).mcp_tool).toBe("lookup");
   expect(() => http.post("read", API, "/", { mcpTool: "lookup" })).toThrow();
   expect(() => http.mcp("read", API, "/mcp", { mcpTool: "*" })).toThrow();
   for (const request of [mcp.listTools(), mcp.callTool("lookup", { key: "one" })]) {
-    expect(request.body.params._meta["io.modelcontextprotocol/protocolVersion"]).toBe(op.mcp);
+    expect(request.body.params._meta["io.modelcontextprotocol/protocolVersion"]).toBe(mcp.version);
     expect(request.body.params._meta["io.modelcontextprotocol/clientCapabilities"]).toEqual({});
   }
   expect(mcp.result({ jsonrpc: "2.0", id: 1, result: { tools: [] } })).toEqual({ tools: [] });
@@ -552,14 +552,14 @@ test("registration pins public S256 clients to reviewed issuer and endpoint orig
 test("hosted MCP pins transport, tool and regional read origins", async () => {
   const { mcp } = await import("./index");
   const eu = "https://eu.fixture.example";
-  const read = http.hostedMcp("read", API, "/mcp", {
+  const read = http.mcp("read", API, "/mcp", {
     mcpTool: "lookup",
     regions: { eu: { origin: eu, link: "" } },
   });
   expect(() => declare({ read })).toThrow();
   expect(declare({ read }, [API, eu]).operations.read).toMatchObject({
     method: "POST",
-    mcp: "streamable-http",
+    mcp: "auto",
     mcp_tool: "lookup",
   });
   expect(mcp.listTools("next").body.params).toMatchObject({ cursor: "next" });
@@ -571,7 +571,7 @@ test("hosted MCP pins transport, tool and regional read origins", async () => {
       ...base,
       operations: {
         ...githubAccess.operations,
-        lookup: http.hostedMcp(access, githubAccess.origins[0], "/mcp", { mcpTool: "lookup" }),
+        lookup: http.mcp(access, githubAccess.origins[0], "/mcp", { mcpTool: "lookup" }),
       },
     });
   expect(app("read").operations.lookup.access).toBe("read");

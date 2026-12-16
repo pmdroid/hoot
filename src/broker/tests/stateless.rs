@@ -304,9 +304,9 @@ async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
         .iter_mut()
         .find(|p| p["plugin"] == plugin)
         .unwrap();
-    entry["operations"]["mcpSearch"]["mcp"] = json!("streamable-http");
+    entry["operations"]["mcpSearch"]["mcp"] = json!("auto");
     assert!(mcp_registry(&manifest, &approval).get(plugin).is_err());
-    approval["plugins"][plugin]["mcp"]["mcpSearch"] = json!("streamable-http");
+    approval["plugins"][plugin]["mcp"]["mcpSearch"] = json!("auto");
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     let http = Router::new()
@@ -316,26 +316,49 @@ async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
             async move {
                 assert_eq!(headers["authorization"],"Bearer authorization_code");
                 assert_eq!(headers["accept"],"application/json, text/event-stream");
-                assert!(!headers.contains_key("mcp-method"));
                 let mut seen = log.lock().unwrap();
                 let req: Value = if method == HttpMethod::DELETE {
                     assert!(bytes.is_empty());
                     json!({"method":"DELETE"})
                 } else { serde_json::from_slice(&bytes).unwrap() };
                 let name = req["method"].as_str().unwrap();
+                if name == "server/discover" {
+                    if seen.len() == 8 {
+                        seen.push(name.to_owned());
+                        return Json(json!({"jsonrpc":"2.0","id":0,"result":{
+                            "acceptedVersion":"2026-07-28","supportedVersions":["2025-11-25","2026-07-28"]
+                        }})).into_response();
+                    }
+                    assert!(seen.is_empty(), "expected a cached revision");
+                    assert_eq!(headers["mcp-method"],"server/discover");
+                    assert_eq!(headers["mcp-protocol-version"],"2026-07-28");
+                    assert!(!headers.contains_key("mcp-name"));
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                if seen.len() >= 9 {
+                    assert_eq!(name,"tools/call");
+                    assert_eq!(headers["mcp-method"],name);
+                    assert_eq!(headers["mcp-name"],"lookup");
+                    assert_eq!(headers["mcp-protocol-version"],"2026-07-28");
+                    assert!(!headers.contains_key("mcp-session-id"));
+                    assert_eq!(req["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"2026-07-28");
+                    seen.push(name.to_owned());
+                    return Json(json!({"jsonrpc":"2.0","id":1,"result":{"items":[{"id":"modern"}]}})).into_response();
+                }
+                assert!(!headers.contains_key("mcp-method"));
                 seen.push(name.to_owned());
                 if name == "initialize" {
                     assert!(!headers.contains_key("mcp-session-id"));
                     assert!(!headers.contains_key("mcp-protocol-version"));
                     assert_eq!(req["params"]["protocolVersion"],"2025-11-25");
-                    let version = if seen.len() > 7 {"unsupported"} else {"2025-06-18"};
+                    let version = if seen.len() > 7 {"2025-06-18"} else {"2025-11-25"};
                     let reply = Json(json!({"jsonrpc":"2.0","id":0,"result":{"protocolVersion":version,"capabilities":{"tools":{}}}}));
                     if seen.len() == 1 {
                         return ([("Mcp-Session-Id","session-one")],reply).into_response();
                     }
                     return reply.into_response();
                 }
-                assert_eq!(headers["mcp-protocol-version"],"2025-06-18");
+                assert_eq!(headers["mcp-protocol-version"],"2025-11-25");
                 if seen.len() <= 4 { assert_eq!(headers["mcp-session-id"],"session-one"); }
                 else { assert!(!headers.contains_key("mcp-session-id")); }
                 match name {
@@ -390,6 +413,15 @@ async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
             .await
             .is_err()
     );
+    // A rejected initialization invalidates the cached revision. A new
+    // request can then discover dual support and use the latest revision.
+    for _ in 0..2 {
+        let reply = b
+            .read_operation(&read(), "mcpSearch", json!({"query":"test"}))
+            .await
+            .unwrap();
+        assert_eq!(reply["items"][0]["id"], "modern");
+    }
     assert_eq!(
         *seen.lock().unwrap(),
         [
@@ -400,7 +432,10 @@ async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
             "initialize",
             "notifications/initialized",
             "tools/call",
-            "initialize"
+            "initialize",
+            "server/discover",
+            "tools/call",
+            "tools/call"
         ]
     );
     server.abort();

@@ -1,4 +1,4 @@
-//! One host-owned Streamable HTTP session per approved operation. A session
+//! Only the previous protocol uses an isolated initialization handshake. A session
 //! never crosses a principal, destination, grant change or retry.
 use super::super::{
     Declaration, Failure, Guard, Planned, ResponseKind, receive_page, response_body, send_failure,
@@ -9,8 +9,8 @@ use reqwest::{RequestBuilder, StatusCode, header::HeaderValue};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub(in crate::broker) const HOSTED: &str = "streamable-http";
-const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+pub(in crate::broker) const AUTO: &str = "auto";
+use super::discovery::{self, PREVIOUS, Revision};
 const SESSION: &str = "mcp-session-id";
 
 fn invalid() -> Failure {
@@ -41,7 +41,7 @@ async fn initialize(mut req: RequestBuilder) -> Result<(RequestBuilder, bool), F
     let mut response = copy(&req)?
         .json(&json!({
             "jsonrpc":"2.0","id":0,"method":"initialize",
-            "params":{"protocolVersion":VERSIONS[0],"capabilities":{},
+            "params":{"protocolVersion":PREVIOUS,"capabilities":{},
                 "clientInfo":{"name":"Hoot","version":env!("CARGO_PKG_VERSION")}}
         }))
         .send()
@@ -55,7 +55,7 @@ async fn initialize(mut req: RequestBuilder) -> Result<(RequestBuilder, bool), F
     let result = &reply["result"];
     let version = result["protocolVersion"]
         .as_str()
-        .filter(|v| VERSIONS.contains(v))
+        .filter(|v| *v == PREVIOUS)
         .ok_or_else(invalid)?;
     if reply["jsonrpc"] != "2.0"
         || reply["id"] != 0
@@ -90,22 +90,33 @@ pub(in crate::broker) async fn hosted(
     plan: &Planned,
 ) -> Result<(Value, String), Failure> {
     let mut body = plan.body.clone().ok_or_else(invalid)?;
-    // The planner uses the current SDK envelope. The negotiated protocol
-    // carries capabilities in initialize and version in HTTP headers.
-    body["params"]
-        .as_object_mut()
-        .ok_or_else(invalid)?
-        .remove("_meta");
     let end = tokio::time::Instant::now() + plan.timeout;
-    let (req, stateful) = tokio::time::timeout_at(end, async {
+    let (req, stateful, key) = tokio::time::timeout_at(end, async {
         if let Some(g) = guard {
             g.check().await.map_err(Failure::Rejected)?;
         }
-        let session = initialize(req).await?;
+        let (revision, key) = discovery::resolve(&req, &plan.plugin).await?;
+        let session = match revision {
+            Revision::Latest => (super::modern_headers(req, Some(&body)), false),
+            Revision::Previous => {
+                let params = body["params"].as_object_mut().ok_or_else(invalid)?;
+                if params.contains_key("requestState") || params.contains_key("inputResponses") {
+                    return Err(invalid());
+                }
+                params.remove("_meta");
+                match initialize(req).await {
+                    Ok(session) => session,
+                    Err(e) => {
+                        discovery::forget(key);
+                        return Err(e);
+                    }
+                }
+            }
+        };
         if let Some(g) = guard {
             g.check().await.map_err(Failure::Rejected)?;
         }
-        Ok::<_, Failure>(session)
+        Ok::<_, Failure>((session.0, session.1, key))
     })
     .await
     .map_err(|_| Failure::Rejected(anyhow!("MCP handshake timed out")))??;
@@ -124,6 +135,10 @@ pub(in crate::broker) async fn hosted(
             .and_then(|c| c.exhausted_header.as_deref()),
     )
     .await;
+    if result.is_err() {
+        // Only the next authorized operation may probe again. Never replay a write.
+        discovery::forget(key);
+    }
     // Session termination is best effort. A 405 or timeout must never
     // change the receipt or trigger another tools/call.
     if stateful {

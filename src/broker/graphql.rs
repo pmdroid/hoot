@@ -79,7 +79,7 @@ async fn send(
     let url = plan.url.as_str();
     #[cfg(test)]
     let url = endpoint.unwrap_or(url);
-    let hosted = plan.mcp.as_deref() == Some(super::mcp::HOSTED);
+    let hosted = plan.mcp.as_deref() == Some(super::mcp::AUTO);
     let mut value = if hosted {
         workflow_bearer(key)?
     } else {
@@ -254,7 +254,7 @@ mod tests {
         let mut d: Declaration = serde_json::from_value(json!({
             "version":1,"plugin":"paired_fixture","origins":["https://fixture.example"],
             "credential":{"kind":"host_authorization","fields":[],"resource":{"scope":"account"}},
-            "operations":{"add":{"access":"write","method":"POST","origin":"https://fixture.example","route":"/mcp","body":true,"mcp":"streamable-http","mcp_tool":"create_issue","steps":{"Add":[0]},"query":[],"max_bytes":1024,"timeout_ms":500}}
+            "operations":{"add":{"access":"write","method":"POST","origin":"https://fixture.example","route":"/mcp","body":true,"mcp":"auto","mcp_tool":"create_issue","steps":{"Add":[0]},"query":[],"max_bytes":1024,"timeout_ms":500}}
         }))?;
         d.check()?;
         let source = Bundle {

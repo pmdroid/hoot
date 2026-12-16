@@ -1,7 +1,8 @@
 //! MCP operation validation and transport. Routing headers come from the validated request.
 //! The caller applies the original HTTP deadline and byte limit to the entire frame.
+mod discovery;
 mod hosted;
-pub(super) use hosted::{HOSTED, hosted};
+pub(super) use hosted::{AUTO, hosted};
 pub(super) const SDK_VERSION: &str = "2026-07-28";
 pub(crate) mod reads;
 use reqwest::RequestBuilder;
@@ -16,10 +17,14 @@ pub(super) fn negotiate(
         return req.header("Accept", "application/json");
     };
     let req = req.header("Accept", "application/json, text/event-stream");
-    if version == HOSTED {
+    if version == AUTO {
         return req;
     }
-    let req = req.header("MCP-Protocol-Version", version);
+    modern_headers(req, body)
+}
+
+fn modern_headers(req: RequestBuilder, body: Option<&Value>) -> RequestBuilder {
+    let req = req.header("MCP-Protocol-Version", SDK_VERSION);
     let Some(body) = body else {
         return req;
     };

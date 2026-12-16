@@ -32,23 +32,20 @@ function canonical(value) {
   return value;
 }
 function init(id, template) {
-  assert(
-    template === undefined || template === "--mcp" || template === "--hosted-mcp",
-    "Unknown template",
-  );
+  assert(template === undefined || template === "--mcp", "Unknown template");
   assert(isPluginId(id), "Expected a plugin id");
   const root = join("plugins", id);
   if (!lstatSync("plugins", { throwIfNoEntry: false })) mkdirSync("plugins");
   assert(lstatSync("plugins").isDirectory());
   mkdirSync(root);
   mkdirSync(join(root, "skills"));
-  const fixtures = join(import.meta.dir, template ? "mcp" : "fixtures");
+  const fixtures = join(import.meta.dir, template === "--mcp" ? "mcp" : "fixtures");
   for (const file of readdirSync(fixtures, { recursive: true })) {
     if (file === "skills") continue;
-    let content = readFileSync(join(fixtures, file), "utf8").replaceAll("sample", id);
-    if (template === "--hosted-mcp" && file === "access.ts")
-      content = content.replace("http.mcp(", "http.hostedMcp(");
-    writeFileSync(join(root, file), content);
+    writeFileSync(
+      join(root, file),
+      readFileSync(join(fixtures, file), "utf8").replaceAll("sample", id),
+    );
   }
   writeFileSync(
     join(root, "package.json"),
@@ -163,4 +160,4 @@ else if (command === "build") {
   writeFileSync(temp, bytes, { flag: "wx" });
   renameSync(temp, "plugin.hoot");
   console.log(digest(bytes) + "  plugin.hoot");
-} else throw Error("Usage: bunx @pmdroid/hoot init <id> [--mcp|--hosted-mcp] | test | build");
+} else throw Error("Usage: bunx @pmdroid/hoot init <id> [--mcp] | test | build");

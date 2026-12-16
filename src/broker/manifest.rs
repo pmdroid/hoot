@@ -487,10 +487,10 @@ impl Operation {
         }
         if let Some(version) = &self.mcp {
             ensure!(
-                (version == super::mcp::SDK_VERSION || version == super::mcp::HOSTED)
+                (version == super::mcp::SDK_VERSION || version == super::mcp::AUTO)
                     && self.method == "POST"
                     && self.graphql.is_none()
-                    && (self.regions.is_empty() || version == super::mcp::HOSTED),
+                    && (self.regions.is_empty() || version == super::mcp::AUTO),
                 "invalid MCP operation"
             );
         }
@@ -593,7 +593,7 @@ impl Declaration {
                             || (op.method == "POST"
                                 && op.access == Access::Read
                                 && (op.graphql.is_some()
-                                    || op.mcp.as_deref() == Some(super::mcp::HOSTED)))
+                                    || op.mcp.as_deref() == Some(super::mcp::AUTO)))
                     })
                     && c.prerequisites.iter().all(|k| {
                         self.operations
@@ -636,7 +636,7 @@ impl Declaration {
             ensure!(fields.is_empty(), "unexpected credential fields");
             for op in self.operations.values() {
                 ensure!(
-                    (op.graphql.is_some() || op.mcp.as_deref() == Some(super::mcp::HOSTED))
+                    (op.graphql.is_some() || op.mcp.as_deref() == Some(super::mcp::AUTO))
                         && !op.steps.is_empty()
                         && op.lookup.as_ref().is_none_or(|l| op.access == Access::Read
                             && name(&l.argument)

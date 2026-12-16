@@ -1015,7 +1015,7 @@ fn shared_connection_graphql_documents_and_shapes_are_pinned() {
     let mut hosted = manifest.clone();
     let op = &mut hosted["plugins"][index]["operations"]["graph"];
     op["graphql"] = Value::Null;
-    op["mcp"] = json!("streamable-http");
+    op["mcp"] = json!("auto");
     op["mcp_tool"] = json!("lookup");
     assert!(check(&hosted).is_ok());
     hosted["plugins"][index]["operations"]["graph"]["access"] = json!("write");

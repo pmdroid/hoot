@@ -915,7 +915,7 @@ impl Broker {
             value.set_sensitive(true);
             req = req.header(name.as_str(), value);
         }
-        if planned.mcp.as_deref() == Some(mcp::HOSTED) {
+        if planned.mcp.as_deref() == Some(mcp::AUTO) {
             return mcp::hosted(
                 self.registry
                     .get(&planned.plugin)
@@ -1060,7 +1060,7 @@ impl Broker {
             value.set_sensitive(true);
             req = req.header(&h.name, value);
         }
-        if plan.mcp.as_deref() == Some(mcp::HOSTED) {
+        if plan.mcp.as_deref() == Some(mcp::AUTO) {
             return mcp::hosted(d, Some(self), req, &plan)
                 .await
                 .map_err(Into::into);
@@ -1213,6 +1213,7 @@ async fn receive(
 
 #[derive(Clone, Copy)]
 enum ResponseKind<'a> {
+    Discovery,
     Handshake,
     Hosted(&'a Declaration),
     Json,
@@ -1343,7 +1344,10 @@ async fn response_body(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
-    let hosted = matches!(kind, ResponseKind::Hosted(_) | ResponseKind::Handshake);
+    let hosted = matches!(
+        kind,
+        ResponseKind::Hosted(_) | ResponseKind::Handshake | ResponseKind::Discovery
+    );
     let mut events = mcp::Events::default();
     let mut body = Vec::new();
     while let Some(chunk) = response
@@ -1369,6 +1373,12 @@ async fn response_body(
     } else {
         serde_json::from_slice(&body).ok()
     };
+    if matches!(kind, ResponseKind::Discovery)
+        && response.status() == reqwest::StatusCode::BAD_REQUEST
+        && !event_stream
+    {
+        return Ok(value.unwrap_or(Value::Null));
+    }
     value.ok_or_else(|| Failure::Unknown(anyhow!("invalid provider response")))
 }
 
