@@ -204,3 +204,14 @@ If a note is rejected, Hoot explains the restriction. Describe your preference i
 Ask Hoot to remember a short note, for example “Remember that I use Gmail for email”. Hoot saves eligible notes directly, without a button. Rig can also save durable facts from the current speaker's message. Hoot acknowledges a save only after the encrypted Markdown file and operation receipt have been committed. A clear request to remember something also triggers a save if the model misses the tool.
 
 The note appears in **Memory**. Only the requester can recall it in other threads in that channel, subject to the original access checks and the 30-day Notes lifetime. A note can help Hoot choose an available tool. It cannot authorize an action, connect an account or override a newer request. Other members still share automatically learned engineering notes.
+
+### Schedule a reply in this thread
+
+Ask Hoot in a channel using a model with tools enabled.
+
+- “@Hoot in 15 minutes remind us to check the rollout.”
+- “@Hoot tomorrow at 09:00 UTC check this deployment again and post the latest status here.”
+
+Review the time and prompt in the private approval message. A relative delay starts when you approve. Hoot schedules one reply up to 30 days ahead. Include the relevant identifiers in the prompt because older turns can expire.
+
+At the scheduled time Hoot starts a fresh turn with the available thread history and current read access. The reply goes to the original thread. Hoot cannot perform writes or create another schedule during that turn. A muted or forgotten thread, changed channel access or a requester who has lost access can prevent delivery.

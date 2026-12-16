@@ -22,6 +22,14 @@ pub(crate) async fn local(
     notes: &Mutex<Notes>,
 ) -> Result<Summary, Failure> {
     use Action::*;
+    if j.scheduled
+        && !matches!(
+            a,
+            SlackThread(_) | SlackSearch(_) | SlackHistory(_) | Connections(_)
+        )
+    {
+        return Err(Failure::Revoked);
+    }
     let op = match a {
         SlackThread(_) => {
             return current_thread(app, j, notes)
@@ -55,6 +63,7 @@ pub(crate) async fn local(
                 .await
                 .map_err(|_| Failure::App("Slack"))?
         }
+        Schedule(s) => queue::wakes::preview(s),
         SaveNote(_) => {
             let prior = notes.lock().unwrap().note_saved;
             let saved = match prior {
@@ -234,7 +243,7 @@ pub(crate) async fn stage_run(
         Action::Plugin(call) if app.tools.workflow(call).is_some() => {
             presentation(call, &target, None).await?.text
         }
-        Action::Plugin(_) | Action::Project(_) => target["summary"]
+        Action::Plugin(_) | Action::Schedule(_) | Action::Project(_) => target["summary"]
             .as_str()
             .context("plugin proposal summary")?
             .to_owned(),
@@ -425,6 +434,9 @@ pub(crate) enum Outcome {
     Changed,
     Failed,
     Unknown,
+    Scheduled {
+        at: chrono::DateTime<chrono::Utc>,
+    },
     Configured,
     Started,
     Succeeded {
@@ -564,6 +576,11 @@ async fn apply_inner(
     let a = replay(app, &p["action"]).await?;
     ensure!(a.valid() && a.preview(), "invalid proposal");
     let target = &p["target"];
+    if let Action::Schedule(s) = &a {
+        return Ok(Outcome::Scheduled {
+            at: queue::wakes::save(app, j, id, s).await?,
+        });
+    }
     if let Action::Project(p) = &a {
         return Ok(
             if queue::history::project::confirm(app, j, p, target).await? {

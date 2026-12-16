@@ -657,3 +657,124 @@ async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn thread_wake_uses_latest_turn_once(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "schedule_thread",
+        json!({"delay_seconds":900,"prompt":"Check the build again"}),
+    )]));
+    let id = p
+        .ask(1, "U2", "Check the build again in 15 minutes")
+        .await?;
+    let count =
+        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM thread_wakes").fetch_one(&p.app.db);
+    assert_eq!(count().await?, 0);
+    assert!(
+        p.slack.sent.lock().unwrap()[0]
+            .3
+            .contains("Check the build again")
+    );
+    p.ask(2, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(count().await?, 1);
+    queue::wakes::enqueue_due(&p.app).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("The build is still running."));
+    p.ask(3, "U1", "Check build number 874").await?;
+    sqlx::query("UPDATE thread_wakes SET due_at=now()-interval '1 second'")
+        .execute(&p.app.db)
+        .await?;
+    tokio::try_join!(
+        queue::wakes::enqueue_due(&p.app),
+        queue::wakes::enqueue_due(&p.app)
+    )?;
+    assert_eq!(count().await?, 0);
+    let job = p.take(Stage::Read).await?;
+    assert!(job.scheduled && job.text.contains("Check the build again"));
+    assert_eq!(job.actor, "U2");
+    assert_eq!(job.root, "100.000001");
+    assert!(queue::claim(&p.app).await?.is_none());
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Build completed."));
+    worker::process(&p.app, &job).await?;
+    p.step(Stage::Send).await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    let prompt = prompts.last().unwrap();
+    assert!(prompt["messages"].to_string().contains("874"));
+    let tools = prompt["tools"].as_array().unwrap();
+    for name in [
+        "schedule_thread",
+        "memory_save",
+        "linear_create_issue",
+        "slack_set_response_mode",
+    ] {
+        assert!(
+            !tools.iter().any(|t| t["function"]["name"] == name),
+            "{name}"
+        );
+    }
+    assert!(
+        p.slack
+            .sent
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .3
+            .contains("Build completed.")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn thread_wake_respects_mute_and_requester(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "schedule_thread",
+        json!({"delay_seconds":60,"prompt":"Remind us to take a break"}),
+    )]));
+    let id = p
+        .ask(1, "U2", "Remind us to take a break in a minute")
+        .await?;
+    let mut wrong = question(2, "U1", &format!("confirm {id}"));
+    wrong.mention = true;
+    assert!(queue::admit(&p.app, &wrong).await?);
+    p.step(Stage::Read).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM thread_wakes")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+    p.ask(3, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(
+        sqlx::query("UPDATE thread_wakes SET due_at=now()")
+            .execute(&p.app.db)
+            .await?
+            .rows_affected(),
+        1
+    );
+    sqlx::query("UPDATE queue_threads SET muted=true")
+        .execute(&p.app.db)
+        .await?;
+    queue::wakes::enqueue_due(&p.app).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM thread_wakes")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+    Ok(())
+}

@@ -337,6 +337,9 @@ where
             (Some(scope), Some(w)) => {
                 let (app, job) = &**scope;
                 app.tools.scoped_offer(w, |plugin, access| {
+                    if job.scheduled && access == crate::Access::Write {
+                        return false;
+                    }
                     let request = crate::policy::Request::plugin(job, plugin, access);
                     let decision = app.policy.decide(w, &request);
                     decision.allowed && decision.revision == job.scope_revision

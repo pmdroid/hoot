@@ -26,6 +26,22 @@ macro_rules! args {
     }
 }
 args!(Empty {});
+args!(Schedule {
+    /// Seconds after approval, from 1 to 2592000. Omit for absolute time.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[schemars(schema_with="schedule_delay")]
+    delay_seconds: Option<i64>,
+    /// Absolute RFC3339 timestamp with UTC offset. Omit for relative delays.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[schemars(with="String",length(min=1,max=48))]
+    at: Option<String>,
+    /// Short self-contained reminder or investigation prompt, with no secrets.
+    #[schemars(length(min = 1, max = 500),extend("x-maxUtf8Bytes"=500))]
+    prompt: String
+});
+fn schedule_delay(_: &mut rig::schemars::SchemaGenerator) -> rig::schemars::Schema {
+    rig::schemars::json_schema!({"type":"integer","minimum":1,"maximum":2592000})
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(crate = "rig::schemars", inline)]
@@ -176,6 +192,7 @@ pub enum Action {
     SlackThread(Empty),
     Project(Project),
     SaveNote(Empty),
+    Schedule(Schedule),
     Behavior(Mode),
     Connections(Empty),
     Manage(Manage),
@@ -191,6 +208,7 @@ impl Action {
             | Self::SlackThread(_)
             | Self::SlackHistory(_)
             | Self::Project(_)
+            | Self::Schedule(_)
             | Self::SaveNote(_)
             | Self::Behavior(_)
             | Self::Connections(_)
@@ -204,7 +222,7 @@ impl Action {
         matches!(self, Self::Plugin(i) if i.writes)
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
-            || matches!(self, Self::Behavior(_))
+            || matches!(self, Self::Schedule(_) | Self::Behavior(_))
     }
     pub fn valid(&self) -> bool {
         let text = |v: &str, max: usize| {
@@ -218,6 +236,7 @@ impl Action {
             | Self::Render(_)
             | Self::SlackThread(_)
             | Self::SlackHistory(_) => true,
+            Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
             Self::Project(p) => p.valid(),
             Self::Behavior(m) => MODES.contains(&m.mode.as_str()),

@@ -40,6 +40,7 @@ fn run(w: &Workspace) -> Job {
         edit_of: None,
         part_id: None,
         slack_parts: None,
+        scheduled: false,
         mcp_ticket: None,
         paused: Default::default(),
         recalled: Default::default(),

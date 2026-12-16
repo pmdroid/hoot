@@ -141,6 +141,9 @@ async fn plugin_scope(
     job: &Job,
     call: &crate::tools::Invocation,
 ) -> Result<crate::Workspace, Failure> {
+    if job.scheduled && call.writes {
+        return Err(Failure::Revoked);
+    }
     let access = if call.writes && !app.tools.watch(call) {
         Access::Write
     } else {
@@ -340,7 +343,7 @@ async fn investigate_with_context(
     if !app.config.limits.accepts(&job.text) {
         return Ok(explain(job, Gap::Size, None));
     }
-    if initial.missing && !queue::history::project::direct(&job.text) {
+    if !job.scheduled && initial.missing && !queue::history::project::direct(&job.text) {
         return Ok(Read::notice("I couldn't read the original Slack post. Could you paste the alert or share the incident time window?".into()));
     }
     let key = settings::run_secret(app, "openrouter", job.scope_revision).await?;
@@ -437,7 +440,10 @@ async fn investigate_with_context(
                 return Ok(explain(job, Gap::Incomplete, None));
             };
             let saved = match notes.note_saved {
-                None if job.watch_parent.is_none() && learning::note_request(&job.text) => {
+                None if !job.scheduled
+                    && job.watch_parent.is_none()
+                    && learning::note_request(&job.text) =>
+                {
                     Some(save_requested_note(app, job).await)
                 }
                 saved => saved,
@@ -529,7 +535,8 @@ impl Read {
 }
 
 async fn acknowledge_message(app: &App, job: &Job) {
-    if job.watch_parent.is_none()
+    if !job.scheduled
+        && job.watch_parent.is_none()
         && !job.ts.starts_with("button:")
         && !matches!(
             timeout(Duration::from_secs(2), app.slack.acknowledge(job)).await,
@@ -728,7 +735,8 @@ async fn read_with_limits(
             }
         }
     }
-    if job.watch_parent.is_none()
+    if !job.scheduled
+        && job.watch_parent.is_none()
         && job.edit_of.is_none()
         && let Some(target) = learning::requested::forget_target(&job.text)
     {
@@ -906,7 +914,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
     let started = std::time::Instant::now();
     match job.stage {
         Stage::Read => {
-            if crate::slack::handoff::requested(job) {
+            if !job.scheduled && crate::slack::handoff::requested(job) {
                 return queue::guard(app, job, Box::pin(crate::slack::handoff::handle(app, job)))
                     .await?;
             }
@@ -1066,6 +1074,9 @@ pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
             _ = drain.changed() => return,
             result = async {
                 queue::edits::sweep(&app).await?;
+                if queue::wakes::enqueue_due(&app).await.is_err() {
+                    tracing::warn!(event="schedule.wake",outcome="failed","could not enqueue due thread wake");
+                }
                 queue::claim(&app).await
             } => result,
         };
