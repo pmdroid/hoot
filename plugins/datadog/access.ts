@@ -44,6 +44,10 @@ export default defineAccess({
     setup_validate: http.get(api, "/api/v2/validate_keys", { regions: regions("") }),
     alerts: { ...monitors, default_read: true },
     monitors,
+    monitor: http.get(api, "/api/v1/monitor/{monitor_id}", {
+      regions: regions("monitors/manage"),
+      query: ["group_states"],
+    }),
     metrics: http.get(api, "/api/v1/query", {
       clock: true,
       regions: regions("metric/explorer"),

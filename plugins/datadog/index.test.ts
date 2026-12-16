@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import plugin from "./index";
+import monitor from "./fixtures/monitor.json";
 import monitors from "./fixtures/monitors.json";
 import metrics from "./fixtures/metrics.json";
 import logs from "./fixtures/logs.json";
 import spans from "./fixtures/spans.json";
+import { iso } from "../window";
 
 const scope = { service: "checkout", environment: "prod", minutes: 30, now: 1765762200 };
 
@@ -35,23 +37,108 @@ test("alert default and monitor searches plan bounded queries", () => {
   expect(plan("monitors", { query: null }).query).toEqual({ query: "", per_page: 10 });
 });
 
-test("monitor summaries keep only id, label and state", () => {
+test("monitor summaries keep only id, label, state and type", () => {
   const data = done("monitors", {}, monitors).data;
   expect(data).toEqual({
     source: "datadog",
     total: 12,
     monitors: [
-      { id: 101, name: "Checkout p99 latency", state: "Alert" },
-      { id: 102, name: "Checkout error rate", state: "Warn" },
+      { id: 101, name: "Checkout p99 latency", state: "Alert", type: "query alert" },
+      { id: 102, name: "Checkout error rate", state: "Warn", type: "metric alert" },
     ],
   });
   expect(JSON.stringify(data)).not.toMatch(PRIVATE);
-  const many = { monitors: Array(15).fill({ id: 1, name: "n".repeat(300), status: "OK" }) };
+  const many = {
+    monitors: Array(15).fill({ id: 1, name: "n".repeat(300), status: "OK", type: "metric alert" }),
+  };
   const bounded = done("alerts", {}, many).data;
   expect(bounded.monitors).toHaveLength(10);
   expect(bounded.monitors[0].name).toHaveLength(120);
   expect(bounded.total).toBeNull();
   expect(done("monitors", {}, { monitors: [] }).data.monitors).toEqual([]);
+});
+
+test("one monitor returns thresholds, alerting groups and safe tags only", () => {
+  expect(run("monitor", { monitor_id: 101 })).toEqual({
+    call: {
+      operation: "monitor",
+      params: { monitor_id: 101 },
+      body: null,
+      query: { group_states: "alert,warn,no data" },
+    },
+  });
+  const data = done("monitor", { monitor_id: 101 }, monitor).data;
+  expect(data).toMatchObject({
+    id: 101,
+    name: "Checkout p99 latency",
+    type: "query alert",
+    state: "Alert",
+    priority: 2,
+    created: "2025-12-01T00:00:00.000Z",
+    modified: "2025-12-15T01:20:00.000Z",
+    thresholds: {
+      critical: 2,
+      warning: 1.5,
+      critical_recovery: 1.8,
+      warning_recovery: 1.2,
+    },
+    partial: true,
+  });
+  expect(data.groups).toHaveLength(10);
+  expect(data.groups[0]).toEqual({
+    status: "Alert",
+    last_triggered: iso(1765761600000),
+    last_resolved: iso(1765750000000),
+    tags: { service: "checkout", env: "prod" },
+    other_tags: false,
+  });
+  expect(data.groups[1]).toMatchObject({
+    status: "Warn",
+    tags: {},
+    other_tags: true,
+  });
+  expect(data.groups[2]).toMatchObject({ tags: {}, other_tags: true });
+  expect(JSON.stringify(data)).not.toMatch(PRIVATE);
+  expect(JSON.stringify(data)).not.toContain("private-host");
+});
+
+test("simple monitors have empty thresholds and groups, and bad monitor responses fail", () => {
+  const simple = done(
+    "monitor",
+    { monitor_id: 102 },
+    {
+      id: 102,
+      name: "Simple",
+      type: "service check",
+      overall_state: "OK",
+      priority: null,
+      created: null,
+      modified: null,
+    },
+  ).data;
+  expect(simple).toEqual({
+    id: 102,
+    name: "Simple",
+    type: "service check",
+    state: "OK",
+    priority: null,
+    created: null,
+    modified: null,
+    thresholds: {},
+    groups: [],
+    partial: false,
+  });
+  for (const monitor_id of [0, -1, 1.5, "101/mute"])
+    expect(() => run("monitor", { monitor_id })).toThrow();
+  for (const bad of [
+    null,
+    { errors: ["Forbidden"] },
+    { error: "private" },
+    { meta: { status: "timeout" } },
+    { name: "x", overall_state: "OK" },
+    { id: 101, name: "x", overall_state: "OK", state: { groups: "private" } },
+  ])
+    expect(() => done("monitor", { monitor_id: 101 }, bad)).toThrow();
 });
 
 test("monitor labels must be present, bounded and free of control characters", () => {

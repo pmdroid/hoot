@@ -532,8 +532,7 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
       fail("OAuth resource must match a bound route");
     if ((op.regions || op.clock || op.default_read) && op.access !== "read")
       fail("read-only option");
-    if (op.regions && (!Object.keys(op.regions).length || op.route.includes("{")))
-      fail("regional route");
+    if (op.regions && !Object.keys(op.regions).length) fail("regional route");
     for (const region of Object.values(op.regions ?? {})) {
       if (!origins.includes(region.origin)) fail("unlisted regional origin");
       if (region.link) endpoint(region.link);

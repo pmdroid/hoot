@@ -40,6 +40,7 @@
     "datadog": {
       "datadog_list_monitors": "monitors",
       "datadog_list_alerting_monitors": "alerts",
+      "datadog_get_monitor": "monitor",
       "datadog_query_metrics": "metrics",
       "datadog_search_logs": "logs",
       "datadog_search_traces": "traces",

@@ -247,6 +247,7 @@
       "operations": {
         "alerts": "read",
         "monitors": "read",
+        "monitor": "read",
         "history": "read",
         "metrics": "read",
         "logs": "read",
@@ -268,6 +269,7 @@
         "setup_validate": "GET /api/v2/validate_keys",
         "alerts": "GET /api/v1/monitor/search",
         "monitors": "GET /api/v1/monitor/search",
+        "monitor": "GET /api/v1/monitor/{monitor_id}",
         "history": "POST /api/v2/events/search",
         "metrics": "GET /api/v1/query",
         "logs": "POST /api/v2/logs/events/search",

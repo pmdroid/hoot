@@ -137,6 +137,7 @@ async fn a_fixture_adds_tools_for_approved_operations_without_rust_tools() {
     assert_eq!(
         names(&offer),
         BTreeSet::from([
+            "datadog_get_monitor",
             "datadog_list_monitors",
             "datadog_list_alerting_monitors",
             "datadog_query_metrics",
@@ -747,7 +748,8 @@ fn datadog_only() -> Workspace {
     granted(w)
 }
 
-const DATADOG: [&str; 9] = [
+const DATADOG: [&str; 10] = [
+    "datadog_get_monitor",
     "datadog_list_monitors",
     "datadog_list_alerting_monitors",
     "datadog_query_metrics",
@@ -778,9 +780,14 @@ fn bundled_datadog_tools_and_instructions_are_what_the_model_receives() {
         }
         assert_eq!(def.parameters["additionalProperties"], false, "{name}");
         assert!(def.description.contains(" Example arguments: {"), "{name}");
-        // No tool needs a configured monitor ID.
+        // Only get_monitor requires a monitor ID.
         if name == "datadog_search_events" {
             assert_eq!(def.parameters["required"], json!(["start", "end"]));
+            continue;
+        }
+        if name == "datadog_get_monitor" {
+            assert_eq!(def.parameters["required"], json!(["monitor_id"]));
+            assert_eq!(def.parameters["properties"]["monitor_id"]["minimum"], 1);
             continue;
         }
         let fields = def.parameters["properties"].as_object().unwrap();

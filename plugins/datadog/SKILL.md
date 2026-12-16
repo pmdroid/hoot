@@ -1,6 +1,6 @@
 # Correlate Datadog signals
 
-For “Which checkout monitors exist?” use `datadog_list_monitors` with plain name words such as `checkout`. It returns up to ten matches in any state. For “What's firing?” use `datadog_list_alerting_monitors` without arguments. Neither result reconstructs past transitions.
+For “Which checkout monitors exist?” use `datadog_list_monitors` with plain name words such as `checkout`. It returns up to ten matches in any state. For “What's firing?” use `datadog_list_alerting_monitors` without arguments. For one monitor's type, thresholds, state and alerting groups use `datadog_get_monitor` with its numeric ID; group names stay private and only safe service/env tags are shown. Neither list reconstructs past transitions.
 
 Resolve the original event time, offset, service and environment. Slack posting time can lag. Ask if unclear. For historical alerts use `datadog_search_events` with the original monitor_id when known. Carry the same start and end into `datadog_query_metrics_range`, `datadog_search_logs_range` and `datadog_search_traces_range`. Compare equal intervals before, during and after onset. Use whole seconds with Z or an offset, up to 24 hours apart. Omit minutes. For current incidents use 1–1440 minutes ending now. If history is unavailable, state the access or retention gap. Never substitute today’s traffic.
 
