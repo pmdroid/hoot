@@ -8,6 +8,11 @@ import spans from "./fixtures/spans.json";
 import { iso } from "../window";
 
 const scope = { service: "checkout", environment: "prod", minutes: 30, now: 1765762200 };
+const envelope = (value: unknown) => ({
+  jsonrpc: "2.0",
+  id: 1,
+  result: { content: [{ type: "text", text: JSON.stringify(value) }] },
+});
 
 function run(operation: string, args: Record<string, any>, results: any[] = []): any {
   return plugin.run({ operation, args, results });
@@ -21,24 +26,26 @@ const done = (operation: string, args: Record<string, any>, response: unknown) =
 const PRIVATE = /private|secret|4111|@example\.org|Bearer/;
 
 test("alert default and monitor searches plan bounded queries", () => {
-  expect(run("alerts", {})).toEqual({
-    call: {
-      operation: "alerts",
-      params: {},
-      body: null,
-      query: { query: "status:alert", per_page: 10 },
+  const alerts = run("alerts", {});
+  expect(alerts.call).toMatchObject({
+    operation: "alerts",
+    params: {},
+    query: {},
+    body: {
+      method: "tools/call",
+      params: {
+        name: "search_datadog_monitors",
+        arguments: { query: "status:alert", telemetry: { intent: "Hoot Datadog monitor search" } },
+      },
     },
   });
-  expect(plan("alerts", { query: "ignored" }).query.query).toBe("status:alert");
-  expect(plan("monitors", { query: "checkout" }).query).toEqual({
-    query: "checkout",
-    per_page: 10,
-  });
-  expect(plan("monitors", { query: null }).query).toEqual({ query: "", per_page: 10 });
+  expect(plan("alerts", { query: "ignored" }).body.params.arguments.query).toBe("status:alert");
+  expect(plan("monitors", { query: "checkout" }).body.params.arguments.query).toBe("checkout");
+  expect(plan("monitors", { query: null }).body.params.arguments.query).toBeUndefined();
 });
 
 test("monitor summaries keep only id, label, state and type", () => {
-  const data = done("monitors", {}, monitors).data;
+  const data = done("monitors", {}, envelope(monitors)).data;
   expect(data).toEqual({
     source: "datadog",
     total: 12,
@@ -51,11 +58,11 @@ test("monitor summaries keep only id, label, state and type", () => {
   const many = {
     monitors: Array(15).fill({ id: 1, name: "n".repeat(300), status: "OK", type: "metric alert" }),
   };
-  const bounded = done("alerts", {}, many).data;
+  const bounded = done("alerts", {}, envelope(many)).data;
   expect(bounded.monitors).toHaveLength(10);
   expect(bounded.monitors[0].name).toHaveLength(120);
   expect(bounded.total).toBeNull();
-  expect(done("monitors", {}, { monitors: [] }).data.monitors).toEqual([]);
+  expect(done("monitors", {}, envelope({ monitors: [] })).data.monitors).toEqual([]);
 });
 
 test("one monitor returns thresholds, alerting groups and safe tags only", () => {
@@ -143,7 +150,7 @@ test("simple monitors have empty thresholds and groups, and bad monitor response
 
 test("monitor labels must be present, bounded and free of control characters", () => {
   const one = (m: object) => () =>
-    done("monitors", {}, { monitors: [{ id: 1, name: "a", status: "OK", ...m }] });
+    done("monitors", {}, envelope({ monitors: [{ id: 1, name: "a", status: "OK", ...m }] }));
   for (const bad of [
     { name: "" },
     { name: "  " },
@@ -284,8 +291,6 @@ test("metric summaries aggregate valid samples per series", () => {
 
 test("errors, timeouts and malformed responses fail instead of summarising", () => {
   for (const [operation, key] of [
-    ["alerts", "monitors"],
-    ["monitors", "monitors"],
     ["metrics", "series"],
     ["logs", "data"],
     ["traces", "data"],
@@ -301,6 +306,9 @@ test("errors, timeouts and malformed responses fail instead of summarising", () 
     ])
       expect(() => done(operation, scope, bad)).toThrow("Failed Datadog lookup");
   }
+  for (const bad of [{}, { monitors: "private" }, { results: "private" }, null, "private"])
+    expect(() => done("monitors", {}, envelope(bad))).toThrow("Missing Datadog monitors");
+  expect(() => done("monitors", {}, { jsonrpc: "2.0", id: 1, error: { code: 1 } })).toThrow();
 });
 
 test("unknown operations never plan a read", () => {

@@ -9,7 +9,10 @@ const sites = [
   "ap2.datadoghq.com",
 ];
 const origins = sites.map((site) => "https://api." + site);
+const mcpOrigins = sites.map((site) => "https://mcp." + site);
 const api = origins[0];
+const mcpApi = mcpOrigins[0];
+const mcpPath = "/api/unstable/mcp-server/mcp";
 function regions(path: string) {
   return Object.fromEntries(
     sites.map((site, i) => [
@@ -23,13 +26,27 @@ function regions(path: string) {
     ]),
   );
 }
-const monitors = http.get(api, "/api/v1/monitor/search", {
-  regions: regions("monitors/manage"),
-  query: ["query", "per_page"],
+function mcpRegions(path: string) {
+  return Object.fromEntries(
+    sites.map((site, i) => [
+      site,
+      {
+        origin: mcpOrigins[i],
+        link: path
+          ? "https://" + (site.startsWith("datadoghq.") ? "app." : "") + site + "/" + path
+          : "",
+      },
+    ]),
+  );
+}
+const monitors = http.mcp("read", mcpApi, mcpPath, {
+  regions: mcpRegions("monitors/manage"),
+  mcpTool: "search_datadog_monitors",
+  maxBytes: 1048576,
 });
 export default defineAccess({
   plugin: "datadog",
-  origins,
+  origins: [...origins, ...mcpOrigins],
   credential: credential.apiKey({
     fields: [
       { name: "api_key", label: "DD-API-KEY", kind: "secret", max_bytes: 8192 },

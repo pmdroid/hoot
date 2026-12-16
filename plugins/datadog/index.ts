@@ -1,6 +1,6 @@
 import { resolveWindow, iso } from "../window";
 import { boundedTelemetry, eventSearch, historicalEvents } from "./history";
-import { defineHttpPlugin } from "../../packages/sdk";
+import { defineHttpPlugin, mcp } from "../../packages/sdk";
 
 type Args = Record<string, any>;
 
@@ -74,24 +74,71 @@ function summary(args: Args, type: string, context: object, rows: unknown[]) {
   };
 }
 
+function mcpJson(reply: any) {
+  const result = mcp.result(reply);
+  if (result.structuredContent && typeof result.structuredContent === "object")
+    return result.structuredContent;
+  const blocks = Array.isArray(result.content) ? result.content : [];
+  const text = blocks.find((block: any) => block?.type === "text")?.text;
+  if (typeof text !== "string") throw new Error("Missing Datadog MCP response");
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("Invalid Datadog MCP response");
+  }
+}
+
+function mcpMonitors(reply: any) {
+  const raw = mcpJson(reply);
+  const rows = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.monitors)
+      ? raw.monitors
+      : Array.isArray(raw?.data)
+        ? raw.data
+        : Array.isArray(raw?.results)
+          ? raw.results
+          : Array.isArray(raw?.monitors?.monitors)
+            ? raw.monitors.monitors
+            : null;
+  if (!rows) throw new Error("Missing Datadog monitors");
+  const total =
+    count(raw?.metadata?.total_count) ??
+    count(raw?.metadata?.total) ??
+    count(raw?.total) ??
+    count(raw?.total_count);
+  return { metadata: { total_count: total }, monitors: rows };
+}
+
 function monitors(plan: (args: Args) => string) {
   return {
-    plan: (args: Args) => ({ query: { query: plan(args), per_page: ROWS } }),
-    project: (data: any) => ({
-      source: "datadog",
-      total: count(data?.metadata?.total_count),
-      monitors: list(data, "monitors")
-        .slice(0, ROWS)
-        .map((m: any) => {
-          if (count(m?.id) === null) throw new Error("Missing monitor id");
-          return {
-            id: m.id,
-            name: chars(label(m.name), 120),
-            state: label(m.status),
-            type: short(m.type),
-          };
-        }),
+    plan: (args: Args) => ({
+      params: {},
+      query: {},
+      body: mcp.callTool("search_datadog_monitors", {
+        ...(plan(args) !== "" ? { query: plan(args) } : {}),
+        telemetry: { intent: "Hoot Datadog monitor search" },
+      }).body,
     }),
+    project: (reply: any) => {
+      const data = mcpMonitors(reply);
+      return {
+        source: "datadog",
+        total: count(data?.metadata?.total_count),
+        monitors: list(data, "monitors")
+          .slice(0, ROWS)
+          .map((m: any) => {
+            const id = m?.id;
+            if (count(id) === null) throw new Error("Missing monitor id");
+            return {
+              id,
+              name: chars(label(m.name), 120),
+              state: label(m.status ?? m.overall_state),
+              type: short(m.type),
+            };
+          }),
+      };
+    },
   };
 }
 
