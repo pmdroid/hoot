@@ -185,7 +185,7 @@ Migration 0023 adds encrypted Markdown files, privacy purge markers and work rec
 
 Default note quotas allow 16 KiB documents, 256-byte titles, 64 files per scope, 64 restrictions per note and 128 revisions; override with `HOOT_NOTE_MAX_BYTES`, `HOOT_NOTE_MAX_TITLE_BYTES`, `HOOT_NOTE_MAX_FILES`, `HOOT_NOTE_MAX_SOURCES` and `HOOT_NOTE_MAX_REVISIONS`. Writes over quota fail without truncating bodies or earlier revisions. Root `MEMORY.md` is reserved for the generated index, and nested lowercase `.md` paths are accepted.
 
-To roll back, stop every newer replica and run [the 0042 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0042_memory_tree.sql), then [the 0023 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0023_notes.sql), with `psql -1` as the migration role. This deletes all notes, revisions and work receipts.
+To roll back, stop every newer replica and run [the 0044 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0044_memory_index.sql), then [the 0042 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0042_memory_tree.sql), then [the 0023 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0023_notes.sql), with `psql -1` as the migration role. This deletes all notes, revisions, the index cache and work receipts.
 
 ### Read-only dashboard memory
 

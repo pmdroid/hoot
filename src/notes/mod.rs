@@ -2,8 +2,9 @@
 //! ever reaches a filesystem. PAS-3951/3953/3954 supply the callers.
 #![allow(dead_code)]
 
-mod crypto;
+pub(crate) mod crypto;
 pub(crate) mod dashboard;
+pub(crate) mod index;
 pub(crate) mod links;
 pub(crate) mod maintenance;
 pub(crate) mod personal;
@@ -301,13 +302,24 @@ impl Audience<'_> {
     }
 
     async fn search_verified(&self, app: &App, query: &str) -> Result<Vec<File>> {
+        Ok(self.authorized(app, query).await?.2)
+    }
+
+    pub(super) async fn authorized(
+        &self,
+        app: &App,
+        query: &str,
+    ) -> Result<(i64, Option<Vec<u8>>, Vec<File>)> {
         let key = self.scope.key(&app.config)?;
         let mut tx = app.db.begin().await?;
         // Do not return an old snapshot after a concurrent purge commits.
-        sqlx::query("SELECT 1 FROM note_scopes WHERE scope=$1 FOR SHARE")
-            .bind(&key)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let marker: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT index_generation,index_sealed FROM note_scopes WHERE scope=$1 FOR SHARE",
+        )
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (generation, sealed) = marker.unwrap_or((0, None));
         let mut files = load(app, &mut tx, &key).await?;
         let w = self.live(app, &mut tx).await?;
         let now = clock(&mut tx).await?;
@@ -345,7 +357,7 @@ impl Audience<'_> {
                 active(&f.current)
             });
         }
-        Ok(files)
+        Ok((generation, sealed, files))
     }
 
     pub async fn read(&self, app: &App, path: &str) -> Result<Option<File>> {
@@ -360,11 +372,7 @@ impl Audience<'_> {
     }
 
     pub async fn index(&self, app: &App) -> Result<String> {
-        let mut markdown = String::from("# MEMORY.md\n");
-        for f in self.search(app, "").await? {
-            markdown.push_str(&format!("- [{}]({})\n", f.current.title, f.path));
-        }
-        Ok(markdown)
+        self.index_within(app, index::MAX_BYTES).await
     }
 }
 

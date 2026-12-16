@@ -605,10 +605,13 @@ pub(crate) async fn purge(app: &App, scope: &Scope) -> Result<()> {
     let key = scope.key(&app.config)?;
     let mut tx = app.db.begin().await?;
     lock(&mut tx, &key).await?;
-    sqlx::query("UPDATE note_scopes SET purged_at=clock_timestamp() WHERE scope=$1")
-        .bind(&key)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE note_scopes SET purged_at=clock_timestamp(),
+            index_generation=index_generation+1,index_sealed=NULL WHERE scope=$1",
+    )
+    .bind(&key)
+    .execute(&mut *tx)
+    .await?;
     for sql in [
         "DELETE FROM note_revisions WHERE scope=$1",
         "DELETE FROM note_deletions WHERE scope=$1",
