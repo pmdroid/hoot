@@ -253,6 +253,7 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    app.work_ready.notify_one();
     let reason = if event.event_id.starts_with("button:") {
         "button"
     } else if event.mention {

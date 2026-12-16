@@ -46,6 +46,7 @@ pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
 #[derive(Clone)]
 pub struct App {
     pub(crate) registry: Arc<registry::Cache>,
+    pub(crate) work_ready: Arc<tokio::sync::Notify>,
     pub db: PgPool,
     pub config: Arc<Config>,
     pub http: reqwest::Client,
@@ -85,6 +86,7 @@ impl App {
         );
         Ok(Self {
             registry: Arc::default(),
+            work_ready: Arc::default(),
             db,
             slack: Arc::new(slack::new(http.clone(), config.clone())),
             providers: Arc::new({

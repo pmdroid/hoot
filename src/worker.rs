@@ -1105,18 +1105,37 @@ pub(crate) async fn settle(
     Ok(())
 }
 
+pub(crate) async fn idle(
+    app: &App,
+    drain: &mut tokio::sync::watch::Receiver<()>,
+    fallback: impl Future<Output = ()>,
+) -> Option<&'static str> {
+    tokio::select! {
+        biased;
+        _ = drain.changed() => None,
+        _ = app.work_ready.notified() => Some("notified"),
+        _ = fallback => Some("poll"),
+    }
+}
+
+pub(crate) async fn poll(app: &App) -> Result<Option<Job>> {
+    queue::edits::sweep(app).await?;
+    if queue::wakes::enqueue_due(app).await.is_err() {
+        tracing::warn!(
+            event = "schedule.wake",
+            outcome = "failed",
+            "could not enqueue due thread wake"
+        );
+    }
+    queue::claim(app).await
+}
+
 pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
     loop {
         let claim = tokio::select! {
             biased;
             _ = drain.changed() => return,
-            result = async {
-                queue::edits::sweep(&app).await?;
-                if queue::wakes::enqueue_due(&app).await.is_err() {
-                    tracing::warn!(event="schedule.wake",outcome="failed","could not enqueue due thread wake");
-                }
-                queue::claim(&app).await
-            } => result,
+            result = poll(&app) => result,
         };
         match claim {
             Ok(Some(job)) => {
@@ -1139,7 +1158,14 @@ pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
                 .await;
                 telemetry::NOISE.reset("queue.claim");
             }
-            Ok(None) => sleep(Duration::from_millis(400)).await,
+            Ok(None) => {
+                if idle(&app, &mut drain, sleep(Duration::from_millis(400)))
+                    .await
+                    .is_none()
+                {
+                    return;
+                }
+            }
             Err(e) => {
                 if let Some(suppressed) = telemetry::NOISE.allow("queue.claim") {
                     let c = telemetry::cause(&e);
