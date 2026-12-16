@@ -260,6 +260,7 @@ async fn large_catalog_expands_only_selected_schemas_across_turns() {
             seen.push(request);
             let mut reply = match turn {
                 0 => batch(&[
+                    (DISCOVER, json!({"query":"Gmail.SendEmail"})),
                     (DISCOVER, json!({"query":"datadog list monitors"})),
                     (LOAD_SKILL, json!({"id":ALERT})),
                 ]),
@@ -297,6 +298,8 @@ async fn large_catalog_expands_only_selected_schemas_across_turns() {
     let omitted = 256 * sample.parameters.to_string().len();
     assert!(initial < 8192 && initial * 20 < omitted);
     assert_eq!(offered(&requests[0]).len(), 2);
+    assert!(requests[1].to_string().contains("available"));
+    assert!(!requests[1].to_string().contains("invalid_arguments"));
     let names = offered(&requests[1]);
     assert_eq!(names.len(), 5);
     assert!(names.iter().any(|n| n == "datadog_list_monitors"));
@@ -328,11 +331,13 @@ async fn discovery_never_authorizes_a_sibling_or_a_revoked_lookup() {
     );
     let w = generic::read_only();
     let offer = Arc::new(paired().offer(&w));
-    for q in ["memo_fixture_save", "../SKILL.md", "  ", "*"] {
+    for q in ["  ", "*", "a\nb", &"a".repeat(129)] {
         assert!(!offer.valid(DISCOVER, &json!({"query":q}).to_string()));
     }
     let host = Host::new(w);
     let defs = offer.tools(&host);
+    assert!(!offer.valid(DISCOVER, r#"{"query":42}"#));
+    assert!(!offer.valid(DISCOVER, r#"{"query":"mail","extra":true}"#));
     let query = json!({"query":"memo_fixture_count_words"});
     call(&defs, DISCOVER, query.clone()).await.unwrap();
     host.workspace
@@ -344,4 +349,117 @@ async fn discovery_never_authorizes_a_sibling_or_a_revoked_lookup() {
     assert!(call(&defs, DISCOVER, query).await.is_err());
     assert_eq!(host.failure.get(), Some(&Failure::Revoked));
     assert!(host.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn discovery_misses_return_guidance_without_repairs_or_new_schemas() {
+    let w = generic::read_only();
+    let offer = Arc::new(paired().offer(&w));
+    let host = Host::new(w);
+    let defs = offer.tools(&host);
+    for q in [
+        "send email",
+        "gmail send",
+        "Gmail.SendEmail",
+        "memo_fixture_save",
+    ] {
+        let args = json!({"query":q});
+        assert!(matches!(
+            offer.validate(DISCOVER, &args.to_string()),
+            Some(Effect::BoundedLocal(skills::MAX_LOADS))
+        ));
+        let out = call(&defs, DISCOVER, args).await.unwrap();
+        let data: Value = serde_json::from_str(out.as_text().unwrap()).unwrap();
+        assert_eq!(data["matches"], json!([]));
+        assert!(
+            data["available"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("memo_fixture_count_words"))
+        );
+        assert!(!data.to_string().contains("memo_fixture_save"));
+    }
+    assert_eq!(offer.discovery_state().unwrap()["active"], json!([]));
+    for q in ["longest word", "measure alert summary"] {
+        let out = call(&defs, DISCOVER, json!({"query":q})).await.unwrap();
+        assert!(out.as_text().unwrap().contains("memo_fixture_count_words"));
+    }
+    assert!(host.calls.lock().unwrap().is_empty());
+    assert!(host.failure.get().is_none());
+}
+
+#[tokio::test]
+async fn cached_names_and_thread_routes_only_reveal_a_pinned_dispatcher() -> Result<()> {
+    use crate::Access::{Read, Write};
+    let archive: Value =
+        serde_json::from_slice(include_bytes!("../../../../tests/fixtures/mcp.hoot"))?;
+    let m = &archive["manifest.json"];
+    let approved = crate::registry::dashboard::approval(m)?;
+    let registry = broker::Registry::new(
+        broker::manifest::parse(&m["access"].to_string())?,
+        &broker::policy::parse(&approved.to_string())?,
+    );
+    registry.get("example")?;
+    let tools = m["tools"].to_string();
+    let manifest = json!({"version":1,"tools_sha256":format!("{:x}",Sha256::digest(&tools)),"plugins":[m["skills"]]});
+    let access = Arc::new(registry);
+    let release = crate::registry::Portable {
+        access: access.clone(),
+        planner: crate::plugins::Planner::new("example", archive["plugin.js"].as_str().unwrap()),
+        digest: format!("{:x}", Sha256::digest(archive.to_string())),
+        revision: 1,
+    };
+    let installed = [("example".to_owned(), Arc::new(release))].into();
+    let catalog = Arc::new(
+        Catalog::build(&tools, access, &installed)?.with_skills(&tools, &manifest.to_string())?,
+    );
+    let mut w = workspace();
+    for (operation, cap) in [(Read, "example"), (Write, "execute")] {
+        w.grants.0.push(crate::Grant {
+            plugin: "example".into(),
+            operation,
+            connection: "shared".into(),
+            approved: true,
+            revision: 1,
+            resource: json!({"gateway":"support"}),
+            capabilities: vec![cap.into()],
+        });
+    }
+    let route = "example_call → Gateway_Use / Gmail.SendEmail";
+    let context = json!({
+        "recent_tool_routes":[{"route":route}],
+        "known_tools":[{"plugin":"example","tool":{"name":"Mail.List","description":"Inspect inbox"}},
+                       {"plugin":"other","tool":{"name":"Other.Lookup"}}]
+    });
+    let mut offer = catalog.offer(&w);
+    offer.set_discovery_context(Some(&context));
+    let host = Host::new(w.clone());
+    let defs = Arc::new(offer).tools(&host);
+    for (query, expected) in [
+        ("gmail send", route),
+        ("Gmail.SendEmail", route),
+        ("inspect inbox", "example_call → Mail.List"),
+    ] {
+        let out = call(&defs, DISCOVER, json!({"query":query})).await.unwrap();
+        let data: Value = serde_json::from_str(out.as_text().unwrap())?;
+        assert_eq!(data["suggested_route"], expected);
+        assert_eq!(data["matches"], json!(["example_call"]));
+    }
+    let miss = call(&defs, DISCOVER, json!({"query":"Other.Lookup"}))
+        .await
+        .unwrap();
+    let data: Value = serde_json::from_str(miss.as_text().unwrap())?;
+    assert_eq!(data["matches"], json!([]));
+    assert_eq!(data["dispatchers"], json!(["example_call"]));
+    assert_eq!(data["skills"], json!(["example/overview"]));
+    assert!(host.calls.lock().unwrap().is_empty());
+    w.grants.0.retain(|g| g.operation != Write);
+    let mut restricted = catalog.offer(&w);
+    restricted.set_discovery_context(Some(&context));
+    let defs = Arc::new(restricted).tools(&Host::new(w));
+    let out = call(&defs, DISCOVER, json!({"query":"Gmail.SendEmail"}))
+        .await
+        .unwrap();
+    assert!(!out.as_text().unwrap().contains("example_call"));
+    Ok(())
 }

@@ -389,7 +389,7 @@ Read the `run.investigate` reason before changing settings.
 
 | Reason | What to check |
 | --- | --- |
-| `missing_context`, `invalid_arguments` | Answer the clarification or narrow the target and time range. Check `model.call` for validation failures and `agent.budget` for exhausted repairs. |
+| `missing_context`, `invalid_arguments` | Clarify the intended app, action or resource. A valid discovery query with no matches does not trigger an input error. Check `model.call` for validation failures and `agent.budget` for exhausted repairs. |
 | `repeated_call` | A duplicate request was stopped. Check earlier tool outcomes before asking for another operation. |
 | `renderer_failed` | Use the text diagram. Check renderer availability before requesting another image. |
 | `deadline`, `call_limit`, `cost_limit`, `context_limit` | Narrow the investigation. Hoot can use remaining time and budget for a final answer with tools disabled. |

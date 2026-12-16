@@ -339,11 +339,13 @@ where
         Arc::new(match (&scope, &live) {
             (Some(scope), Some(w)) => {
                 let (app, job) = &**scope;
-                app.tools.scoped_offer(w, |plugin, access| {
+                let mut offer = app.tools.scoped_offer(w, |plugin, access| {
                     let request = crate::policy::Request::plugin(job, plugin, access);
                     let decision = app.policy.decide(w, &request);
                     decision.allowed && decision.revision == job.scope_revision
-                })
+                });
+                offer.set_discovery_context(input.history.and_then(|h| h.discovery.as_ref()));
+                offer
             }
             (None, _) if tools => Catalog::shared().map(|c| c.probe()).unwrap_or_default(),
             _ => plugin::Offer::default(),

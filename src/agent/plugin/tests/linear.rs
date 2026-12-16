@@ -174,7 +174,8 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
     // The local follow proposal remains available without provider writes.
     let mut read_only = workspace();
     read_only.linear_writes = false;
-    let offer = catalog.offer(&granted(read_only));
+    let live = granted(read_only);
+    let offer = Arc::new(catalog.offer(&live));
     let expected: BTreeSet<&str> = all
         .iter()
         .copied()
@@ -183,7 +184,12 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
     assert_eq!(linear(&offer), expected);
     assert!(offer.guidance().contains("linear/follow"));
     assert!(offer.valid(DISCOVER, r#"{"query":"linear_follow_issue"}"#));
-    assert!(!offer.valid(DISCOVER, r#"{"query":"linear_create_issue"}"#));
+    let args = json!({"query":"linear_create_issue"});
+    assert!(offer.valid(DISCOVER, &args.to_string()));
+    let out = call(&offer.tools(&Host::new(live)), DISCOVER, args)
+        .await
+        .unwrap();
+    assert!(!out.as_text().unwrap().contains("linear_create_issue"));
     assert_eq!(offer.guidance().matches("- linear/linear: ").count(), 1);
     assert!(!offer.guidance().contains("linear/draft_change"));
     assert!(!offer.guidance().contains("a team key alone is enough"));

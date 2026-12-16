@@ -104,7 +104,7 @@ enum Source {
     },
 }
 
-fn approval(m: &Value) -> Result<Value> {
+pub(crate) fn approval(m: &Value) -> Result<Value> {
     let access = &m["access"]["plugins"][0];
     let c = &access["credential"];
     let credential = match c["kind"].as_str() {

@@ -45,7 +45,7 @@ impl Gap {
             ),
             Self::Arguments => (
                 "invalid_arguments",
-                "I couldn't validate the tool inputs. Please specify the target and time range.",
+                "I couldn't find the right tool or validate its inputs. Which app should I use?",
             ),
             Self::Repeated => (
                 "repeated_call",

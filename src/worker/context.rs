@@ -9,7 +9,7 @@ pub(crate) struct Initial {
     thread: Option<Thread>,
     checkpoint: Option<String>,
     project: Option<Value>,
-    discovery: Option<Value>,
+    pub(crate) discovery: Option<Value>,
     gap: bool,
     pub(super) missing: bool,
     count: usize,

@@ -1,6 +1,7 @@
 //! Reviewed SDK bundles are paired with the exact tool build. An offer pins
 //! immutable entries and grants, while only its own run remembers delivery.
 use super::*;
+mod lookup;
 use crate::{Access, Grant, diag, policy};
 use serde::Serialize;
 
@@ -191,6 +192,8 @@ impl Catalog {
 
 #[derive(Default)]
 pub(super) struct Run {
+    dispatchers: HashSet<String>,
+    context: Option<Value>,
     selected: HashMap<String, Arc<Guide>>,
     pinned: HashMap<String, Grant>,
     cache: Mutex<Cache>,
@@ -213,7 +216,7 @@ struct Selection {
 impl Run {
     pub(super) fn discover(
         &mut self,
-        providers: &[Provider],
+        catalog: &Catalog,
         w: &Workspace,
         tools: &[Declared],
         guidance: &mut String,
@@ -225,13 +228,22 @@ impl Run {
                 && allowed(&t.provider, g.operation)
             {
                 self.pinned.insert(t.name.clone(), g.clone());
+                // Only a dynamic tools/call operation can route arbitrary names.
+                if t.writes
+                    && let Ok(plugin) = catalog.registry.get(&t.provider)
+                    && let Some(op) = plugin.operations.get(&t.operation)
+                    && op.mcp.is_some()
+                    && op.mcp_tool.is_none()
+                {
+                    self.dispatchers.insert(t.name.clone());
+                }
             }
         }
         if !self.pinned.is_empty() {
-            guidance.push_str("\n\nFor simple lookups use discover_tools with an operation name or keywords. Batch related discoveries or guide loads together. Wait for the next turn before calling newly offered tools.");
+            guidance.push_str("\n\nUse discover_tools to reveal Hoot plugin operations by name or keywords. For remote MCP tools use the gateway skill and dispatcher. On a miss follow the returned guidance instead of repeating the query. Batch related discoveries or guide loads together. Wait for the next turn before calling newly offered tools.");
         }
         let mut index = String::new();
-        for p in providers {
+        for p in &catalog.providers {
             for guide in &p.guides {
                 let s = &guide.skill;
                 let Some(grants) = s
@@ -271,12 +283,6 @@ impl Run {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Lookup {
-    query: String,
-}
-
 impl Offer {
     pub(crate) fn discovery_state(&self) -> Option<Value> {
         serde_json::to_value(&*self.skills.cache.lock().ok()?).ok()
@@ -307,31 +313,6 @@ impl Offer {
         }
     }
 
-    fn lookup(&self, raw: &str) -> Option<&Declared> {
-        let Lookup { query } = serde_json::from_str(raw).ok()?;
-        let query = query.trim().to_ascii_lowercase();
-        if !raw.trim_start().starts_with('{')
-            || query.is_empty()
-            || query.len() > 64
-            || !query
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_ ".contains(&c))
-        {
-            return None;
-        }
-        if query.contains('_') && !query.contains(' ') {
-            return self
-                .get(&query)
-                .filter(|t| self.skills.pinned.contains_key(&t.name));
-        }
-        let words: Vec<_> = query.split_ascii_whitespace().collect();
-        self.tools
-            .iter()
-            .filter(|t| self.skills.pinned.contains_key(&t.name))
-            .filter(|t| words.iter().all(|w| t.name.contains(w)))
-            .min_by_key(|t| (t.name != query, t.name.len()))
-    }
-
     pub(super) fn still_granted(&self, tool: &Declared, live: &Workspace) -> bool {
         tool.enabled(live)
             && tool
@@ -339,41 +320,20 @@ impl Offer {
                 .is_some_and(|grant| self.skills.pinned.get(&tool.name) == Some(grant))
     }
 
-    pub(super) fn valid_lookup(&self, raw: &str) -> bool {
-        self.lookup(raw).is_some()
-    }
-
     pub(super) fn discovery(self: &Arc<Self>, dispatch: Dispatch) -> Option<DynamicTool> {
         if self.skills.pinned.is_empty() {
             return None;
         }
         let schema = json!({
-            "type":"object", "properties":{"query":{"type":"string","maxLength":64}},
+            "type":"object", "properties":{"query":{"type":"string","minLength":1,"maxLength":128}},
             "required":["query"], "additionalProperties":false
         });
         Some(self.selector(dispatch, DISCOVER,
-            "Reveal one matching operation schema without executing it. Use an exact name or specific keywords such as plugin get issue.",
+            "Reveal one Hoot plugin operation by name or keywords without executing it. This does not search remote MCP servers. Known remote names can suggest a gateway route.",
             schema))
     }
 
-    async fn reveal(&self, dispatch: &Dispatch, args: Value) -> Result<ToolOutput, Failure> {
-        let t = self.lookup(&args.to_string()).ok_or(Failure::Model)?;
-        self.authorize(dispatch, &t.provider, &[&t.name]).await?;
-        let mut cache = self.skills.cache.lock().unwrap();
-        cache.charge()?;
-        Ok(ToolOutput::text(if cache.active.insert(t.name.clone()) {
-            format!("Available next turn: {}", t.name)
-        } else {
-            "Already available.".into()
-        }))
-    }
-
-    async fn authorize(
-        &self,
-        dispatch: &Dispatch,
-        plugin: &str,
-        names: &[&str],
-    ) -> Result<(), Failure> {
+    async fn authorize(&self, dispatch: &Dispatch, names: &[&str]) -> Result<(), Failure> {
         if dispatch.failure().get().is_some() {
             return Err(Failure::Model);
         }
@@ -397,11 +357,12 @@ impl Offer {
         }
         if let Dispatch::Host(ctx) = dispatch {
             let (app, job) = &*ctx.scope;
-            for access in [Access::Read, Access::Write] {
-                if names
-                    .iter()
-                    .any(|n| self.skills.pinned[*n].operation == access)
-                {
+            let mut checked = HashSet::new();
+            for name in names {
+                let grant = &self.skills.pinned[*name];
+                let plugin = grant.plugin.as_str();
+                let access = grant.operation;
+                if checked.insert((plugin, access == Access::Write)) {
                     let grant = w.grant(plugin, access).ok_or_else(denied)?;
                     crate::worker::current_connection(app, &w, grant)
                         .await
@@ -495,7 +456,7 @@ impl Offer {
             )
         };
         let names: Vec<_> = s.tools.iter().map(|r| r.name.as_str()).collect();
-        self.authorize(dispatch, &guide.plugin, &names)
+        self.authorize(dispatch, &names)
             .await
             .inspect_err(|_| log("rejected", Some("scope_changed"), None))?;
         let mut cache = self.skills.cache.lock().unwrap();

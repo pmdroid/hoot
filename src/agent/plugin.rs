@@ -690,13 +690,9 @@ impl Catalog {
             }
             _ => tool.enabled(w),
         });
-        offer.skills.discover(
-            &self.providers,
-            w,
-            &offer.tools,
-            &mut offer.guidance,
-            allowed,
-        );
+        offer
+            .skills
+            .discover(self, w, &offer.tools, &mut offer.guidance, allowed);
         offer
     }
 
