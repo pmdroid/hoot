@@ -304,7 +304,14 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
     .await?;
     let Some(job) = job else { return Ok(None) };
     if job.stage == Stage::Read {
-        let reason = if policy::verify_audience(app, &job).await.is_err() {
+        let reason = if guard(app, &job, policy::verify_audience(app, &job))
+            .await?
+            .is_err()
+        {
+            if job.audience.limited() {
+                audience_limited(app, &job).await?;
+                return Ok(None);
+            }
             Some("audience_unverified")
         } else if !admit_speaker(app, &job).await? {
             Some("thread_closed")
@@ -716,6 +723,29 @@ async fn record_receipt(
 /// Only for retryable reads and *definitive* Slack rejections (e.g. 429).
 pub async fn retry(app: &App, job: &Job) -> Result<()> {
     release(app, job, job.stage.as_str()).await
+}
+
+/// A throttled check never permits delivery of an answer or a shared post.
+/// Only a fixed, private diagnostic may go to the original Slack requester.
+pub(crate) async fn audience_limited(app: &App, job: &Job) -> Result<()> {
+    live_workspace(app, job).await?;
+    cancel(app, job).await?;
+    let message = format!(
+        "Slack is rate-limiting Hoot. I couldn't finish verifying access. Please try again later. Reference: {}",
+        crate::telemetry::reference(job.id)
+    );
+    let notified = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.slack
+                .ephemeral(&job.channel, &job.actor, Some(&job.root), &message)
+        )
+        .await,
+        Ok(Ok(()))
+    );
+    tracing::warn!(event="run.finish", outcome="failed", reason="slack_rate_limited",
+        run_id=%job.id, stage=job.stage.as_str(), notified, "Slack audience verification rate limited");
+    Ok(())
 }
 
 pub async fn cancel(app: &App, job: &Job) -> Result<()> {

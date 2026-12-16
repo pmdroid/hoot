@@ -1,9 +1,9 @@
 use crate::{
     App, Job,
-    notes::{Audience, File, Scope},
+    notes::{Audience, File},
 };
 use serde_json::{Value, json};
-use std::{cmp::Reverse, collections::BTreeSet, time::Duration};
+use std::{cmp::Reverse, collections::BTreeSet};
 
 fn words(text: &str) -> BTreeSet<String> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -108,19 +108,7 @@ pub(crate) async fn visible(app: &App, job: &Job) -> Option<Vec<File>> {
     {
         return None;
     }
-    let scope = Scope::Channel {
-        channel: job.channel.clone(),
-        revision: job.scope_revision,
-    };
-    let audience = Audience {
-        scope: &scope,
-        actor: &job.actor,
-        pinned: Some(&job.grants.as_ref()?.0),
-    };
-    tokio::time::timeout(Duration::from_secs(2), audience.search(app, ""))
-        .await
-        .ok()?
-        .ok()
+    Audience::recalled(app, job).await.ok()
 }
 
 pub(crate) async fn recheck(app: &App, job: &Job) -> anyhow::Result<()> {

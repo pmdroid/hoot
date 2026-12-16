@@ -206,6 +206,8 @@ impl Stage {
 }
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
+    #[sqlx(skip)]
+    pub(crate) audience: std::sync::Arc<crate::policy::audience::Audience>,
     #[sqlx(default)]
     pub scheduled: bool,
     #[sqlx(default)]

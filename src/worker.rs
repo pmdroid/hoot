@@ -72,12 +72,9 @@ pub(crate) async fn query(
                 "connect or reconnect the provider in Apps for this channel's scope",
             )
         })?;
-    policy::verify_audience(app, job).await.map_err(|_| {
-        denied(
-            "audience",
-            "the speaker or channel is no longer eligible, check channel approval",
-        )
-    })?;
+    policy::verify_audience(app, job)
+        .await
+        .map_err(policy::audience::failure)?;
     let w = queue::live_workspace(app, job)
         .await
         .map_err(|_| denied("scope_changed", "channel scope changed, ask again"))?;
@@ -151,7 +148,7 @@ async fn plugin_scope(
     };
     policy::verify_audience(app, job)
         .await
-        .map_err(|_| Failure::Revoked)?;
+        .map_err(policy::audience::failure)?;
     let w = queue::live_workspace(app, job)
         .await
         .map_err(|_| Failure::Revoked)?;
@@ -172,6 +169,9 @@ async fn plugin_scope(
 
 pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Result<()> {
     if let Err(e) = policy::verify_audience(app, job).await {
+        if job.audience.limited() {
+            return Err(e);
+        }
         let c = telemetry::cause(&e);
         tracing::info!(
             event = "policy.deny",
@@ -350,7 +350,7 @@ async fn investigate_with_context(
     let mut limits = limits;
     authorized(app, job, &[Operation::ModelInput])
         .await
-        .map_err(|_| anyhow::anyhow!("job authorization lost"))?;
+        .context("job authorization lost")?;
     match app.providers.model_limits(&key, &job.model).await {
         Ok((window, output)) => {
             limits.context = limits.context.min(window.unwrap_or(usize::MAX));
@@ -387,7 +387,7 @@ async fn investigate_with_context(
                 let (app, job) = &*scope;
                 authorized(app, job, &[Operation::ModelInput])
                     .await
-                    .map_err(|_| Failure::Revoked)?;
+                    .map_err(policy::audience::failure)?;
                 app.providers
                     .chat(&key, &request)
                     .await
@@ -926,6 +926,9 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
             if job.paused.load(std::sync::atomic::Ordering::Acquire) {
                 return Ok(());
             }
+            if job.audience.limited() {
+                return queue::audience_limited(app, job).await;
+            }
             match read {
                 Ok(Read::Edit(outcome)) => queue::edits::finish(app, job, outcome).await,
                 Ok(Read::Answer {
@@ -994,6 +997,9 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 .await?
                 .is_err()
             {
+                if job.audience.limited() {
+                    return queue::audience_limited(app, job).await;
+                }
                 queue::cancel(app, job).await?;
                 finish("cancelled", "delivery_denied", started);
                 return Ok(());

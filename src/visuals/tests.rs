@@ -31,6 +31,7 @@ pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
         scheduled: false,
         mcp_ticket: None,
         paused: Default::default(),
+        audience: Default::default(),
         recalled: Default::default(),
         id: Uuid::new_v4(),
         token: Uuid::new_v4(),

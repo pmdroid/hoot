@@ -196,6 +196,31 @@ impl Audience<'_> {
             return Err(Error::Invalid);
         }
         self.verify(app).await?;
+        self.search_verified(app, query).await
+    }
+
+    pub(crate) async fn recalled(app: &App, job: &crate::Job) -> Result<Vec<File>> {
+        crate::policy::verify_audience(app, job)
+            .await
+            .map_err(|_| Error::Denied)?;
+        let scope = Scope::Channel {
+            channel: job.channel.clone(),
+            revision: job.scope_revision,
+        };
+        let audience = Audience {
+            scope: &scope,
+            actor: &job.actor,
+            pinned: Some(job.grants.as_ref().ok_or(Error::Denied)?.0.as_slice()),
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            audience.search_verified(app, ""),
+        )
+        .await
+        .map_err(|_| Error::Storage)?
+    }
+
+    async fn search_verified(&self, app: &App, query: &str) -> Result<Vec<File>> {
         let key = self.scope.key(&app.config)?;
         let mut tx = app.db.begin().await?;
         // Do not return an old snapshot after a concurrent purge commits.

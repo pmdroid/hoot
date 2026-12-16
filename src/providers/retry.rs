@@ -173,14 +173,19 @@ pub(super) async fn read_page(
             });
         if let Err(e) = &result
             && let Some(temp) = e.downcast_ref::<Temporary>()
-            && wait(
-                operation,
-                attempt,
-                *temp,
-                crate::diag::classify(e).0.label(),
-            )
-            .await
         {
+            let class = crate::diag::classify(e).0;
+            let retry = if operation == "slack"
+                && class == Class::RateLimited
+                && crate::policy::audience::deadline().is_some()
+            {
+                crate::policy::audience::wait(attempt, temp.0).await
+            } else {
+                wait(operation, attempt, *temp, class.label()).await
+            };
+            if !retry {
+                return result;
+            }
             attempt += 1;
         } else {
             return result;

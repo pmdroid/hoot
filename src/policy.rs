@@ -224,22 +224,8 @@ pub(crate) async fn allow<'db>(
     Ok(allowed)
 }
 
-/// Verify the actor, bot and current channel before opening the follow-up
-/// window, then verify again at every provider and delivery boundary.
-pub(crate) async fn verify_audience(app: &App, job: &Job) -> anyhow::Result<()> {
-    let (actor, channel) = tokio::try_join!(
-        app.slack.member(&job.actor),
-        app.slack.channel(&job.channel, Some(&job.actor))
-    )?;
-    anyhow::ensure!(
-        actor.eligible
-            && actor.team_id == job.team_id
-            && actor.id == job.actor
-            && channel.id == job.channel,
-        "unverified audience"
-    );
-    Ok(())
-}
+pub(crate) mod audience;
+pub(crate) use audience::verify_audience;
 
 #[cfg(test)]
 mod tests;

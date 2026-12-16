@@ -215,3 +215,9 @@ Ask Hoot in a channel using a model with tools enabled.
 Review the time and prompt in the private approval message. A relative delay starts when you approve. Hoot schedules one reply up to 30 days ahead. Include the relevant identifiers in the prompt because older turns can expire.
 
 At the scheduled time Hoot starts a fresh turn with the available thread history and current read access. The reply goes to the original thread. Hoot cannot perform writes or create another schedule during that turn. A muted or forgotten thread, changed channel access or a requester who has lost access can prevent delivery.
+
+### Audience throttling
+
+Concurrent reads in one queue lease share a successful Slack membership check for up to 30 seconds. Membership changes can take that long to affect an active read. Delivery and subsequent claims check again. Database grants, connection changes and lease checks remain live.
+
+Audience lookups retry the affected request, including the current roster page, up to three attempts within the deadline. If Slack keeps throttling, Hoot withholds the answer and attempts a private notice with the run reference. Look for `reason="slack_rate_limited"` and `notified=false` if Slack also rejected that notice.
