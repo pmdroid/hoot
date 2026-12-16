@@ -692,12 +692,44 @@ async fn mock_reads(app: &mut App, providers: Arc<FakeProviders>) {
         axum::extract::State(p): axum::extract::State<Arc<FakeProviders>>,
         uri: Uri,
         headers: HeaderMap,
+        body: axum::body::Bytes,
     ) -> axum::response::Response {
-        let key = headers["authorization"]
-            .to_str()
-            .unwrap()
-            .strip_prefix("Bearer ")
-            .unwrap();
+        let auth = headers["authorization"].to_str().unwrap();
+        if uri.path() == "/mcp" {
+            let key = auth.strip_prefix("Sentry-Bearer ").unwrap();
+            if key == "bad" {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            if req["method"] == "server/discover" {
+                return Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{
+                    "resultType":"complete","capabilities":{"tools":{}},"ttlMs":60000,
+                    "cacheScope":"public","acceptedVersion":"2026-07-28",
+                    "supportedVersions":["2026-07-28","2025-11-25"]}}))
+                .into_response();
+            }
+            assert_eq!(req["method"], "tools/call");
+            let name = req["params"]["name"].as_str().unwrap();
+            let payload = match name {
+                "find_organizations" if key == "empty" => {
+                    json!({"organizations":[],"hasMore":false,"nextCursor":null})
+                }
+                "find_organizations" => {
+                    json!({"organizations":[{"slug":"northstar"}],"hasMore":false,"nextCursor":null})
+                }
+                "find_projects" if key == "multiple" => {
+                    json!({"projects":[{"slug":"checkout"},{"slug":"billing"}],"hasMore":false,"nextCursor":null})
+                }
+                "find_projects" => {
+                    json!({"projects":[{"slug":"checkout"}],"hasMore":false,"nextCursor":null})
+                }
+                _ => panic!("unexpected MCP tool {name}"),
+            };
+            return Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{
+                "content":[{"type":"text","text":payload.to_string()}]}}))
+            .into_response();
+        }
+        let key = auth.strip_prefix("Bearer ").unwrap();
         if key == "bad" {
             return StatusCode::FORBIDDEN.into_response();
         }

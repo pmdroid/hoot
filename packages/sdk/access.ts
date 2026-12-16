@@ -48,6 +48,14 @@ export type Access = "read" | "write";
 export const CREDENTIAL_PREFIXES = ["", "Bearer ", "Token ", "Basic ", "Sentry-Bearer "] as const;
 export type CredentialPrefix = (typeof CREDENTIAL_PREFIXES)[number];
 
+function validPrefix(value: unknown): value is Exclude<CredentialPrefix, ""> {
+  return (
+    typeof value === "string" &&
+    value !== "" &&
+    (CREDENTIAL_PREFIXES as readonly string[]).includes(value)
+  );
+}
+
 export interface TextReadOptions {
   /** Exact hosts or `*.suffix` hosts allowed for one follow-up redirect. */
   redirect_hosts: string[];
@@ -193,10 +201,7 @@ function rest(
     (!options.mcp || !/^[a-zA-Z0-9_.-]{1,128}$/.test(options.mcpTool))
   )
     fail("Invalid MCP tool");
-  if (
-    options.credentialPrefix !== undefined &&
-    (!CREDENTIAL_PREFIXES.includes(options.credentialPrefix) || options.credentialPrefix === "")
-  )
+  if (options.credentialPrefix !== undefined && !validPrefix(options.credentialPrefix))
     fail("Invalid credential prefix");
   if (
     options.mcp !== undefined &&
@@ -542,9 +547,7 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
       fail("route field mismatch");
     if (
       op.credential_prefix !== undefined &&
-      (credential.kind !== "api_key" ||
-        !CREDENTIAL_PREFIXES.includes(op.credential_prefix) ||
-        op.credential_prefix === "")
+      (credential.kind !== "api_key" || !validPrefix(op.credential_prefix))
     )
       fail("credential prefix requires an API key");
     if (
