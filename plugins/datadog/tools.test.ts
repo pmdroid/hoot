@@ -57,16 +57,27 @@ test("active alerts and monitor search stay distinct", () => {
   expect(search.description).toMatch(/any state/);
   expect(search.description).toContain("datadog_list_alerting_monitors");
   // The alert lookup ignores any query and always asks for alerting monitors.
-  expect(plugin.run({ operation: "alerts", args: {}, results: [] })).toEqual({
+  expect(plugin.run({ operation: "alerts", args: {}, results: [] })).toMatchObject({
     call: {
       operation: "alerts",
       params: {},
-      body: null,
-      query: { query: "status:alert", per_page: 10 },
+      query: {},
+      body: {
+        method: "tools/call",
+        params: { name: "search_datadog_monitors", arguments: { query: "status:alert" } },
+      },
     },
   });
-  expect(plugin.run({ operation: "monitors", args: {}, results: [] })).toEqual({
-    call: { operation: "monitors", params: {}, body: null, query: { query: "", per_page: 10 } },
+  expect(plugin.run({ operation: "monitors", args: {}, results: [] })).toMatchObject({
+    call: {
+      operation: "monitors",
+      params: {},
+      query: {},
+      body: {
+        method: "tools/call",
+        params: { name: "search_datadog_monitors", arguments: {} },
+      },
+    },
   });
   expect(schema("datadog_list_alerting_monitors").safeParse({ query: "checkout" }).success).toBe(
     false,

@@ -40,6 +40,10 @@ Migration 0009 keeps the site and encrypted keys for existing connections. It re
 
 To rotate either key, select **Manage → Rotate credentials**, enter both current keys and repeat verification. To remove the connection, select **Disconnect** and confirm. Revoke unused keys at Datadog.
 
+## Hosted MCP pilot
+
+Datadog monitors and alerts use the regional hosted MCP endpoint `https://mcp.<site>/api/unstable/mcp-server/mcp` through the existing `DD-API-KEY` and `DD-APPLICATION-KEY` credential pair. The approved site grant selects the regional `mcp.<site>` origin; tools do not fall back to another region. `search_datadog_monitors` is mapped for `datadog_list_alerting_monitors` (`status:alert`) and `datadog_list_monitors`, with only id, bounded name, state and type projected. Monitor detail, logs, metrics, traces and historical events remain REST until their hosted result projections are exercised against a test site. The hosted endpoint accepts the existing hyphenated key headers (`DD-API-KEY`, `DD-APPLICATION-KEY`); service-account bearer tokens remain a separate credential option. Rollback is a reviewed plugin and approval revert to the existing REST monitor routes with no data migration or key change.
+
 ## Generated Apps screen
 
 The Datadog card and setup screen are declared in [plugins/datadog/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/setup.ts) and drawn by the shared Apps renderer. The screen asks for the Datadog site, the API key and the application key. No monitor ID is asked for. **Test connection** validates the key pair. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
