@@ -2387,7 +2387,7 @@ async fn slack_answers_precede_automatic_repository_learning(db: PgPool) -> Resu
         let prompts = pilot.providers.prompts.lock().unwrap();
         let prompt = prompts.last().unwrap();
         let transcript = prompt["messages"][1]["content"].as_str().unwrap();
-        assert!(transcript.starts_with("Checkout lives in example/old."));
+        assert!(transcript.contains("Checkout lives in example/old."));
         assert!(transcript.ends_with(text));
         assert!(!transcript.contains("Thanks"));
         assert_eq!(prompt["messages"].as_array().unwrap().len(), 2);

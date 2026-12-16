@@ -13,19 +13,25 @@ pub(crate) fn reply(batch: Value) -> Value {
 }
 
 async fn mapping(text: &str) -> Result<extract::Batch, Error> {
-    let value = text
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("[e"))
+        .unwrap_or(text);
+    let line = line.split_once("] ").map_or(line, |(_, rest)| rest);
+    let value = line
         .trim_end_matches('.')
         .split_whitespace()
         .last()
         .unwrap();
-    Ok(serde_json::from_value(json!({"candidates":[{"kind":"repository","subject":if text.starts_with("Billing"){"billing"}else{"checkout"},"value":value,"correction":text.contains("moved"),"evidence":text}]})).unwrap())
+    Ok(serde_json::from_value(json!({"candidates":[{"kind":"repository","subject":if line.starts_with("Billing"){"billing"}else{"checkout"},"value":value,"correction":line.contains("moved"),"evidence":line}]})).unwrap())
 }
 
 const OWNER: &str = "By the way, the platform team now owns Goembed";
 const DECISION: &str = "After yesterday’s incident we decided to migrate from Redis to PostgreSQL";
 
 fn check_request(body: &Value, text: &str) {
-    assert_eq!(body["model"], "google/gemini-2.5-flash-lite");
+    assert_eq!(body["model"], extract::model());
     assert_eq!(body["max_tokens"], 256);
     assert_eq!(
         body["provider"],
@@ -38,29 +44,21 @@ fn check_request(body: &Value, text: &str) {
     assert_eq!(body["tool_choice"], "required");
     let tools = &body["tools"];
     assert_eq!(tools.as_array().unwrap().len(), 1);
-    assert!(tools.to_string().len() <= 900);
+    assert!(tools.to_string().len() <= 1400);
     let function = &tools[0]["function"];
     assert_eq!(function["name"], "submit");
     let schema = &function["parameters"];
     assert_eq!(schema["additionalProperties"], false);
-    assert_eq!(schema["properties"]["candidates"]["maxItems"], 2);
-    let candidate = &schema["$defs"]["Candidate"];
-    assert_eq!(candidate["additionalProperties"], false);
+    assert_eq!(schema["properties"]["proposals"]["maxItems"], 4);
+    let proposal = &schema["$defs"]["Proposal"];
+    assert_eq!(proposal["additionalProperties"], false);
+    assert_eq!(proposal["required"], json!(["path", "sources", "markdown"]));
+    assert_eq!(proposal["properties"]["path"]["maxLength"], 240);
+    assert_eq!(proposal["properties"]["sources"]["maxItems"], 8);
+    assert_eq!(proposal["properties"]["markdown"]["maxLength"], 2048);
     assert_eq!(
-        candidate["required"],
-        json!(["kind", "subject", "value", "correction", "evidence"])
-    );
-    assert_eq!(
-        schema["$defs"]["Kind"]["enum"],
-        json!([
-            "repository",
-            "ownership",
-            "decision",
-            "architecture",
-            "convention",
-            "fix",
-            "troubleshooting"
-        ])
+        schema["properties"]["proposals"]["items"]["$ref"],
+        "#/$defs/Proposal"
     );
 }
 
@@ -505,9 +503,10 @@ async fn screened_statements_only_and_no_unvalidated_writes(db: PgPool) {
         let turn = deliver(&app, n as i32 + 1, text).await;
         let result = turn
             .learn(&app, async |original| {
-                assert_eq!(original, text);
+                assert!(original.contains(text));
+                let expected = original.to_owned();
                 extract::run(original, move |body| async move {
-                    check_request(&body, text);
+                    check_request(&body, &expected);
                     Some(reply(json!({"candidates":[]})))
                 })
                 .await
@@ -663,7 +662,12 @@ async fn teammates_and_delivered_investigation_share_one_learning_call(db: PgPoo
     let now = Utc::now().timestamp() as i32;
     let root = format!("{}.000000", now - 10);
     let unrelated = deliver(&app, now - 20, MOVED).await;
-    let empty = async |_: &str| Ok(extract::Batch { candidates: vec![] });
+    let empty = async |_: &str| {
+        Ok(extract::Batch {
+            candidates: vec![],
+            ..Default::default()
+        })
+    };
     unrelated.learn(&app, empty).await.unwrap();
     let first = deliver_in(
         &app,
@@ -716,4 +720,226 @@ async fn teammates_and_delivered_investigation_share_one_learning_call(db: PgPoo
             .iter()
             .any(|f| f.current.markdown == "Reported: platform")
     );
+}
+
+async fn extract_reply(text: &str, batch: Value) -> Result<extract::Batch, Error> {
+    let expected = text.to_owned();
+    extract::run(text, move |body| async move {
+        check_request(&body, &expected);
+        Some(reply(batch))
+    })
+    .await
+}
+
+fn proposal(path: &str, sources: &[&str], markdown: &str) -> Value {
+    json!({"proposals":[{"path":path,"sources":sources,"markdown":markdown}]})
+}
+
+async fn note_count(app: &App) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM note_files")
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unexecuted_proposal_never_becomes_an_applied_fix(db: PgPool) {
+    let app = setup(db).await;
+    let turn = deliver_in(
+        &app,
+        1,
+        "1.000000",
+        "U1",
+        "Checkout timeouts happened.",
+        "Suggested fix: Restart workers would resolve checkout timeouts.",
+    )
+    .await;
+    let result = turn
+        .learn(&app, async |text| {
+            extract_reply(
+                text,
+                proposal(
+                    "incidents/timeouts.md",
+                    &["e2"],
+                    "Applied fix: Restart workers resolved checkout timeouts.",
+                ),
+            )
+            .await
+        })
+        .await;
+    assert_eq!((result, note_count(&app).await), (Ok("skipped"), 0));
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn explicit_correction_supersedes_an_earlier_chunk(db: PgPool) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let app = setup(db).await;
+    let filler = "Checkout service uses Redis cache for ordering and retries.\n".repeat(30);
+    let text = format!(
+        "Checkout lives in example/old.\n{filler}Actually, checkout moved from example/old to example/payments."
+    );
+    let last = deliver_in(&app, 1, "1.000000", "U1", &text, "Noted.").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let outcome = last
+        .learn(&app, async move |text| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let (markdown, needle) = if text.contains("example/payments") {
+                ("Checkout moved to example/payments.", "example/payments")
+            } else {
+                ("Checkout lives in example/old.", "example/old")
+            };
+            let line = text.lines().find(|l| l.contains(needle)).unwrap();
+            let id = line
+                .trim_start_matches('[')
+                .split(']')
+                .next()
+                .unwrap()
+                .to_owned();
+            let prompt = text.to_owned();
+            let expected = prompt.clone();
+            extract::run(&prompt, move |body| async move {
+                check_request(&body, &expected);
+                Some(reply(proposal("services/checkout.md", &[&id], markdown)))
+            })
+            .await
+        })
+        .await;
+    assert_eq!(
+        (outcome, calls.load(Ordering::SeqCst)),
+        (Ok("published"), 2)
+    );
+    let source = last.source(&app).unwrap();
+    let audience = Audience {
+        scope: &source.scope,
+        actor: "U1",
+        pinned: None,
+    };
+    let file = audience
+        .read(&app, "services/checkout.md")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        file.current.markdown.contains("example/payments")
+            && !file.current.markdown.contains("example/old")
+    );
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn repeated_direct_save_keeps_one_revision(db: PgPool) {
+    let app = setup(db).await;
+    async fn job(app: &App, n: i32) -> crate::Job {
+        let event = Event {
+            team_id: "T1".into(),
+            event_id: format!("S{n}"),
+            channel: "C1".into(),
+            actor: "U1".into(),
+            ts: format!("{n}.000000"),
+            root: format!("{n}.000000"),
+            text: "Remember that checkout uses Postgres".into(),
+            mention: true,
+        };
+        assert!(queue::admit(app, &event).await.unwrap());
+        queue::claim(app).await.unwrap().unwrap()
+    }
+    let first = job(&app, 1).await;
+    crate::worker::save_requested_note(&app, &first)
+        .await
+        .unwrap();
+    crate::worker::save_requested_note(&app, &first)
+        .await
+        .unwrap();
+    let second = job(&app, 2).await;
+    crate::worker::save_requested_note(&app, &second)
+        .await
+        .unwrap();
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM note_files), (SELECT max(revision) FROM note_files),
+         (SELECT count(*) FROM note_operations WHERE consumed)",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1, 1));
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn cost_ceiling_stops_additional_chunks(db: PgPool) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let app = setup(db).await;
+    let filler = "Checkout service uses Redis cache for ordering and retries.\n".repeat(58);
+    let turn = deliver_in(&app, 1, "1.000000", "U1", &filler, "Noted.").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let outcome = turn
+        .learn(&app, async move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok(extract::Batch::default())
+        })
+        .await;
+    assert_eq!((outcome, calls.load(Ordering::SeqCst)), (Ok("skipped"), 2));
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn read_only_wake_creates_no_learning_job(db: PgPool) {
+    let app = setup(db).await;
+    let event = Event {
+        team_id: "T1".into(),
+        event_id: "W1".into(),
+        channel: "C1".into(),
+        actor: "U1".into(),
+        ts: "10.000000".into(),
+        root: "10.000000".into(),
+        text: "Checkout uses Redis.".into(),
+        mention: true,
+    };
+    assert!(queue::admit(&app, &event).await.unwrap());
+    let read = queue::claim(&app).await.unwrap().unwrap();
+    assert_eq!(read.stage, crate::Stage::Read);
+    assert!(claim(&app).await.unwrap().is_none());
+    assert_eq!(crate::worker::learn_one(&app).await, None);
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn extractor_timeout_leaves_sent_reply_untouched(db: PgPool) {
+    let providers = std::sync::Arc::new(fixtures::FakeProviders::default());
+    let app = fixtures::app_with_providers(db, providers.clone()).await;
+    sqlx::query(
+        "UPDATE workspace SET active=true,channel='C1',scope_revision=1,project_id='42',
+        tools=true,model='google/flash',openrouter_key_revision=1",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    fixtures::activate_channel(&app).await;
+    crate::settings::fixture_connection(&app, "openrouter")
+        .await
+        .unwrap();
+    *providers.chat_gate.lock().unwrap() = Some(std::sync::Arc::new(tokio::sync::Notify::new()));
+    let turn = deliver(&app, 1, MOVED).await;
+    assert!(super::process(&app, &turn).await.is_err());
+    let (stage, answer): (String, String) =
+        sqlx::query_as("SELECT stage,answer FROM queue_runs WHERE id=$1")
+            .bind(turn.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        (stage.as_str(), answer.as_str()),
+        ("sent", "Unsupported claim about example/other")
+    );
+    assert_eq!(note_count(&app).await, 0);
 }

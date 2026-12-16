@@ -277,6 +277,14 @@ impl Fact {
                                 | "seems"
                                 | "appears"
                                 | "seem"
+                                | "suggest"
+                                | "suggested"
+                                | "propose"
+                                | "proposed"
+                                | "recommend"
+                                | "recommended"
+                                | "plan"
+                                | "planned"
                                 | "possible-cause"
                         )
                 })
