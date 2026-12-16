@@ -302,6 +302,13 @@ fn channel_request(text: &str) -> String {
         .to_owned()
 }
 
+pub(crate) fn stop_run(text: &str) -> bool {
+    matches!(
+        channel_request(text).as_str(),
+        "stop" | "stop working" | "stop this run" | "cancel this run" | "cancel this request"
+    )
+}
+
 pub(crate) fn stop_reading(text: &str) -> bool {
     matches!(
         channel_request(text).as_str(),
@@ -744,6 +751,26 @@ async fn poll(app: &App, j: &Job, parent: Uuid) -> Result<String> {
  .bind(parent).bind(watch).bind(&row.data).bind(done).execute(&app.db).await?;
     ensure!(changed.rows_affected() == 1, "stale watch");
     Ok(format!("{}{}", update.text, action_link(&row.link)))
+}
+
+#[test]
+fn stop_run_is_a_standalone_request() {
+    for text in [
+        "Stop!",
+        "Hoot, please stop working.",
+        "Can you cancel this request?",
+    ] {
+        assert!(stop_run(text));
+    }
+    for text in [
+        "stop reading this channel",
+        "stop the deploy",
+        "cancel 123",
+        "> stop",
+        "don't stop",
+    ] {
+        assert!(!stop_run(text));
+    }
 }
 
 #[test]

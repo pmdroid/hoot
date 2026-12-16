@@ -167,6 +167,32 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
         return Admission::ignored("policy_denied", mode);
     }
 
+    // Fence the previous lease on receipt, even when all workers are busy.
+    // Never interrupt an approval edit, watch or Slack delivery already in flight.
+    if event.root != event.ts && crate::actions::stop_run(&event.text) {
+        let stopped = sqlx::query(
+            "UPDATE queue_runs SET stage='cancelled', token=NULL, lease_until=NULL,
+                text='', answer=NULL, slack_parts=NULL, proposal=NULL, proposal_until=NULL,
+                learn_pending=false, handoff_evidence=false
+             WHERE id=(
+                SELECT id FROM queue_runs
+                WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4
+                  AND scope_revision=$5 AND actor=$6 AND stage IN ('read','send')
+                  AND watch_parent IS NULL AND edit_version IS NULL AND mcp_ticket IS NULL
+                  AND expires_at>now()
+                  AND CASE WHEN ts ~ '^[0-9]{1,12}[.][0-9]{1,6}$' THEN ts::numeric END < $7::text::numeric
+                ORDER BY cutoff DESC LIMIT 1 FOR UPDATE
+             ) AND stage IN ('read','send')"
+        )
+        .bind(&event.team_id).bind(ws.generation).bind(&event.channel).bind(&event.root)
+        .bind(ws.scope_revision).bind(&event.actor).bind(&event.ts)
+        .execute(&mut *tx).await?;
+        if stopped.rows_affected() == 0 {
+            tx.commit().await?;
+            return Admission::ignored("no_active_request", mode);
+        }
+    }
+
     // Reserve a position for overlapping turns. Only a verified speaker may
     // extend the session. Pending predecessors are resolved in cutoff order.
     let allocate = if opens_thread {
@@ -864,6 +890,43 @@ mod tests {
         assert_eq!(out.id, job.id);
         assert!(mark_sending(app, &out).await?);
         confirm(app, &out, ts).await
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn stop_run_fences_only_the_requesters_thread(pool: PgPool) -> Result<()> {
+        let app = active(pool).await?;
+        assert!(admit(&app, &event("U1", "1.0", "1.0")).await?);
+        let first = next(&app, Stage::Read).await?;
+        assert!(admit(&app, &event("U2", "2.0", "1.0")).await?);
+        let other = next(&app, Stage::Read).await?;
+        assert!(admit(&app, &event("U1", "3.0", "3.0")).await?);
+        let separate = next(&app, Stage::Read).await?;
+        let mut stop = event("U1", "4.0", "1.0");
+        stop.text = "please stop!".into();
+        assert!(admit(&app, &stop).await?);
+        assert!(!admit(&app, &stop).await?);
+        assert!(lease::renew(&app, &first).await?.is_none());
+        assert!(complete(&app, &first, "late reply").await.is_err());
+        assert!(lease::renew(&app, &other).await?.is_some());
+        assert!(lease::renew(&app, &separate).await?.is_some());
+        let receipt = next(&app, Stage::Read).await?;
+        assert_eq!(receipt.ts, stop.ts);
+        crate::worker::process(&app, &receipt).await?;
+        let response = next(&app, Stage::Send).await?;
+        assert!(
+            response
+                .answer
+                .as_deref()
+                .unwrap()
+                .starts_with("Stopped your request")
+        );
+        assert!(mark_sending(&app, &response).await?);
+        let mut late = event("U1", "5.0", "1.0");
+        late.text = "stop".into();
+        assert!(!admit(&app, &late).await?);
+        confirm(&app, &response, "6.0").await?;
+        Ok(())
     }
 
     #[sqlx::test(migrations = "./migrations")]

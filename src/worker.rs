@@ -629,6 +629,12 @@ async fn read_with_limits(
         ),
     )
     .await??;
+    if job.root != job.ts && job.watch_parent.is_none() && crate::actions::stop_run(&job.text) {
+        acknowledge_message(app, job).await;
+        return Ok(Read::notice(
+            "Stopped your request. Actions already sent to a service may still complete.".into(),
+        ));
+    }
     if let Some(ticket) = job.mcp_ticket {
         return Box::pin(resume::continue_run(app, job, ticket, deadline, *limits)).await;
     }
