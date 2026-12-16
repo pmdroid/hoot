@@ -24,6 +24,27 @@ pub(super) fn actor_key(config: &Config, scope: &[u8], actor: &str) -> Result<Ve
     tag(config, ("actor", scope, actor))
 }
 
+#[rustfmt::skip]
+fn index_aad(config: &Config, scope: &[u8], generation: i64) -> Result<Vec<u8>> {
+    tag(config, ("index", &config.key_id, scope, generation))
+}
+#[rustfmt::skip]
+pub(super) fn seal_index(config: &Config, scope: &[u8], generation: i64, bytes: &[u8]) -> Result<Vec<u8>> {
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let mut sealed = nonce.to_vec();
+    sealed.extend(XChaCha20Poly1305::new((&config.key).into())
+        .encrypt(&nonce, Payload { msg: bytes, aad: &index_aad(config, scope, generation)? })
+        .map_err(|_| Error::Storage)?);
+    Ok(sealed)
+}
+#[rustfmt::skip]
+pub(super) fn open_index(config: &Config, scope: &[u8], generation: i64, sealed: &[u8]) -> Result<Vec<u8>> {
+    let (nonce, msg) = sealed.split_at_checked(24).ok_or(Error::Storage)?;
+    XChaCha20Poly1305::new((&config.key).into())
+        .decrypt(XNonce::from_slice(nonce), Payload { msg, aad: &index_aad(config, scope, generation)? })
+        .map_err(|_| Error::Storage)
+}
+
 #[derive(sqlx::FromRow)]
 pub(super) struct Row {
     pub id: Uuid,

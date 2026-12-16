@@ -127,10 +127,9 @@ async fn index_history_and_live_restrictions(db: PgPool) {
     assert_eq!(file.current.revision, head.1);
     assert_eq!(file.current.sources.len(), 7);
     assert_eq!(file.history[0].revision, head.1 - 1);
-    assert_eq!(
-        a.index(&app).await.unwrap(),
-        "# MEMORY.md\n- [Checkout ownership](services/goembed.md)\n"
-    );
+    let index = a.index(&app).await.unwrap();
+    assert!(index.starts_with("# MEMORY.md\n- [Checkout ownership](services/goembed.md)"));
+    assert!(index.contains("topic: services") && index.contains("Checkout"));
     assert_eq!(a.search(&app, "SYNTHETIC").await.unwrap().len(), 1);
     let other = scope("C3", 2);
     assert!(audience(&other).search(&app, "").await.unwrap().is_empty());
@@ -238,10 +237,14 @@ async fn tampering_fails_closed_and_rollback_removes_storage(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(audience(&s.scope).index(&app).await, Err(Error::Storage));
-    sqlx::raw_sql(include_str!("../../migrations/rollback/0023_notes.sql"))
-        .execute(&app.db)
-        .await
-        .unwrap();
+    sqlx::raw_sql(concat!(
+        include_str!("../../migrations/rollback/0044_memory_index.sql"),
+        "\n",
+        include_str!("../../migrations/rollback/0023_notes.sql")
+    ))
+    .execute(&app.db)
+    .await
+    .unwrap();
     crate::MIGRATIONS.run(&app.db).await.unwrap();
     assert_eq!(
         audience(&s.scope).index(&app).await.unwrap(),
@@ -591,7 +594,9 @@ async fn channel_writes_are_attributed_and_personal_paths_never_leak(db: PgPool)
     for actor in ["U1", "U2"] {
         assert!(audience_as(&channel, actor).read(&app, "personal/gmail.md").await.unwrap().is_none());
     }
-    assert_eq!(audience(&channel).index(&app).await.unwrap(), "# MEMORY.md\n- [Checkout ownership](services/goembed.md)\n");
+    let index = audience(&channel).index(&app).await.unwrap();
+    assert!(index.starts_with("# MEMORY.md\n- [Checkout ownership](services/goembed.md)"));
+    assert!(!index.contains("personal/gmail.md"));
 }
 
 #[sqlx::test]
@@ -695,4 +700,163 @@ async fn temporary_slack_errors_withhold_results_without_revoking_grants(db: PgP
     assert_eq!(after, before);
     slack.offline.store(false, std::sync::atomic::Ordering::Relaxed);
     assert!(audience(&s.scope).read(&app, PATH).await.unwrap().is_some());
+}
+
+#[rustfmt::skip]
+async fn write_at(app: &App, s: &Source, path: &str, title: &str, markdown: &str, expected: Option<(Uuid, i64)>) -> (Uuid, i64) {
+    let a = audience(&s.scope);
+    let t = WORKER.admit(app, &a, path, s.clone()).await.unwrap();
+    let d = Draft { title: title.into(), markdown: markdown.into(), link: None, expected, expires_at: Utc::now() + Duration::days(7) };
+    WORKER.publish(app, &a, &t, d).await.unwrap()
+}
+#[rustfmt::skip]
+fn destinations(markdown: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, Parser, Tag};
+    Parser::new(markdown).filter_map(|event| match event {
+        Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.to_string()),
+        _ => None,
+    }).collect()
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn cold_rebuild_lists_legacy_document_once(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let scope = s.scope.clone();
+    let key = scope.key(&app.config).unwrap();
+    let now = Utc::now();
+    for path in ["z/last.md", "a/first.md"] {
+        seed_legacy(&app, &key, &legacy_file(path, "", s.clone(), now)).await;
+    }
+    let index = audience(&scope).index(&app).await.unwrap();
+    assert_eq!(index.matches("a/first.md").count(), 1);
+    assert_eq!(index.matches("z/last.md").count(), 1);
+    assert!(index.find("a/first.md").unwrap() < index.find("z/last.md").unwrap());
+    assert!(index.contains("— Legacy"));
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn identical_inputs_produce_identical_ordering(db: PgPool) {
+    let (app, s) = setup(db).await;
+    for path in ["zeta/one.md", "alpha/two.md", "mid/three.md"] {
+        write_at(&app, &s, path, "Title", "Body text", None).await;
+    }
+    let a = audience(&s.scope);
+    let first = a.index(&app).await.unwrap();
+    let second = a.index(&app).await.unwrap();
+    assert_eq!(first, second);
+    assert!(first.find("alpha/two.md").unwrap() < first.find("mid/three.md").unwrap());
+    assert!(first.find("mid/three.md").unwrap() < first.find("zeta/one.md").unwrap());
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn smaller_token_allowance_wins_over_byte_cap(db: PgPool) {
+    let (app, s) = setup(db).await;
+    for path in ["services/a.md", "services/b.md", "services/c.md"] {
+        write_at(&app, &s, path, "Title", "Body text", None).await;
+    }
+    let a = audience(&s.scope);
+    let full = a.index(&app).await.unwrap();
+    let bounded = a.index_within(&app, 150).await.unwrap();
+    assert!(full.len() > 150);
+    assert!(bounded.len() <= 150, "{} bytes", bounded.len());
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn unicode_heading_is_never_split_mid_character(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let scope = s.scope.clone();
+    let key = scope.key(&app.config).unwrap();
+    let now = Utc::now();
+    let mut file = legacy_file("services/unicode.md", "説明文", s.clone(), now);
+    file.current.title = "見".repeat(40);
+    seed_legacy(&app, &key, &file).await;
+    let index = audience(&scope).index(&app).await.unwrap();
+    assert!(!index.contains('\u{FFFD}'));
+    assert_eq!(index.matches('見').count(), 26);
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn overflow_pages_reach_every_visible_entry(db: PgPool) {
+    let (app, s) = setup(db).await;
+    for path in ["services/a.md", "services/b.md", "decisions/c.md", "runbooks/d.md"] {
+        write_at(&app, &s, path, "Title", "Body text", None).await;
+    }
+    let a = audience(&s.scope);
+    let root = a.index_within(&app, 300).await.unwrap();
+    assert!(root.len() <= 300 && root.contains("topics/"));
+    let mut pending = destinations(&root);
+    let mut seen = Vec::new();
+    while let Some(dest) = pending.pop() {
+        if dest.starts_with("topics/") {
+            let page = a.index_page(&app, &dest, 300).await.unwrap().expect("overflow page");
+            pending.extend(destinations(&page));
+        } else if !seen.contains(&dest) {
+            seen.push(dest);
+        }
+    }
+    seen.sort();
+    let mut expected: Vec<String> = a.search(&app, "").await.unwrap().into_iter().map(|f| f.path).collect();
+    expected.sort();
+    assert_eq!(seen, expected);
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn crafted_title_cannot_introduce_another_markdown_destination(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let scope = s.scope.clone();
+    let key = scope.key(&app.config).unwrap();
+    let mut file = legacy_file("services/crafted.md", "Body [evil](https://evil.example/summary)", s.clone(), Utc::now());
+    file.current.title = "Safe](https://evil.example/other) [x\n# Fake".into();
+    seed_legacy(&app, &key, &file).await;
+    let index = audience(&scope).index(&app).await.unwrap();
+    assert_eq!(destinations(&index), vec!["services/crafted.md"]);
+    assert_eq!(index.lines().count(), 2);
+    assert!(!index.contains("](https://evil.example"));
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn second_replica_drops_moved_path(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let scope = s.scope.clone();
+    let a = audience(&scope);
+    write(&app, &s, None).await;
+    let replica = fixtures::app(app.db.clone()).await;
+    assert!(a.index(&replica).await.unwrap().contains(PATH));
+    let file = a.read(&app, PATH).await.unwrap().unwrap();
+    Store::new(&app, &a, s.clone())
+        .move_file(Uuid::new_v4(), PATH, "services/moved.md", (file.id, file.current.revision))
+        .await.unwrap();
+    let after = a.index(&replica).await.unwrap();
+    assert!(!after.contains(PATH));
+    assert!(after.contains("services/moved.md"));
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn forgetting_during_rebuild_prevents_stale_publication(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let scope = s.scope.clone();
+    let a = audience(&scope);
+    let key = scope.key(&app.config).unwrap();
+    write(&app, &s, None).await;
+    let (generation, stale) = index::snapshot(&app, &a).await.unwrap();
+    purge(&app, &scope).await.unwrap();
+    assert!(!index::publish(&app, &key, generation, &stale).await.unwrap());
+    assert_eq!(a.index(&app).await.unwrap(), "# MEMORY.md\n");
+    assert!(a.index_at(&app, generation, 64).await.unwrap().is_none());
 }
