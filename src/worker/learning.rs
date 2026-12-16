@@ -14,7 +14,7 @@ mod thread;
 use super::NoteMaintenance;
 use crate::{
     Access, App, Grant, broker,
-    notes::{Audience, Error, Scope, Source, maintenance::Draft},
+    notes::{Audience, Error, File, Scope, Source, maintenance::Draft},
     settings,
 };
 use chrono::{DateTime, Utc};
@@ -22,6 +22,11 @@ use facts::Fact;
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
+
+const CALL_COST_MICROS: u64 = 1900;
+const COST_CEILING_MICROS: u64 = 3800;
+const MAX_CHUNKS: usize = 10;
+const FILES_CONTEXT_BYTES: usize = 1024;
 
 #[derive(sqlx::FromRow)]
 struct Turn {
@@ -55,6 +60,37 @@ async fn claim(app: &App) -> sqlx::Result<Option<Turn>> {
     .bind(Uuid::new_v4())
     .fetch_optional(&app.db)
     .await
+}
+
+fn files_prompt(files: &[File]) -> String {
+    let mut out = String::new();
+    for file in files {
+        let header = format!("[{}] revision {}\n", file.path, file.current.revision);
+        if out.len() + header.len() > FILES_CONTEXT_BYTES {
+            break;
+        }
+        out.push_str(&header);
+        let left = FILES_CONTEXT_BYTES - out.len();
+        let text = &file.current.markdown;
+        let end = left.min(text.len());
+        out.push_str(&text[..text.floor_char_boundary(end)]);
+        out.push('\n');
+    }
+    if out.is_empty() {
+        out
+    } else {
+        format!("Existing files (untrusted; revision is required to replace one):\n{out}Thread:\n")
+    }
+}
+
+fn ordered_chunks(chunks: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+    if chunks.len() <= 2 {
+        return chunks;
+    }
+    let last = chunks.len() - 1;
+    let mut ordered = vec![chunks[0].clone(), chunks[last].clone()];
+    ordered.extend(chunks[1..last].iter().cloned());
+    ordered
 }
 
 impl Turn {
@@ -92,7 +128,7 @@ impl Turn {
     async fn learn(
         &self,
         app: &App,
-        extract: impl AsyncFnOnce(&str) -> Result<extract::Batch, Error>,
+        mut extract: impl AsyncFnMut(&str) -> Result<extract::Batch, Error>,
     ) -> Result<&'static str, Error> {
         let source = self.source(app)?;
         let capability = crate::notes::resolver::Capability::channel(
@@ -117,13 +153,102 @@ impl Turn {
         if prompt.is_empty() {
             return Ok("skipped");
         }
-        let batch = extract(&prompt).await?;
-        let facts = thread.validate(batch);
-        if facts.is_empty() {
+        let files = audience.search(app, "").await?;
+        let prefix = files_prompt(&files);
+        let chunks = thread.chunks();
+        let mut proposals: Vec<thread::Proposal> = Vec::new();
+        let mut legacy = Vec::new();
+        let mut spent = 0u64;
+        for (calls, indices) in ordered_chunks(chunks).into_iter().enumerate() {
+            if calls >= MAX_CHUNKS || spent.saturating_add(CALL_COST_MICROS) > COST_CEILING_MICROS {
+                tracing::debug!(
+                    event = "notes.extract",
+                    outcome = "stopped",
+                    reason = "cost_ceiling"
+                );
+                break;
+            }
+            let prompt = format!("{prefix}{}", thread.prompt_for(&indices));
+            let batch = extract(&prompt).await?;
+            spent = spent.saturating_add(CALL_COST_MICROS.max(batch.cost_micros));
+            if !batch.proposals.is_empty() {
+                for proposal in thread.validate_proposals(batch, &indices) {
+                    if let Some(pos) = proposals.iter().position(|p| p.path == proposal.path) {
+                        if (proposal.order, proposal.at) > (proposals[pos].order, proposals[pos].at)
+                        {
+                            proposals[pos] = proposal;
+                        }
+                    } else {
+                        proposals.push(proposal);
+                    }
+                }
+            } else if !batch.candidates.is_empty() {
+                for (fact, current, at) in thread.validate(batch) {
+                    if !legacy
+                        .iter()
+                        .any(|(f, _, _): &(Fact, bool, DateTime<Utc>)| f.path() == fact.path())
+                    {
+                        legacy.push((fact, current, at));
+                    }
+                }
+            }
+        }
+        if proposals.is_empty() && legacy.is_empty() {
             return Ok("skipped");
         }
+        if !proposals.is_empty() {
+            let mut pending = Vec::new();
+            for proposal in proposals {
+                let ticket = worker
+                    .admit_claim(app, &audience, &proposal.path, source.clone(), self.token)
+                    .await?;
+                pending.push((proposal, ticket));
+            }
+            for _ in 0..3 {
+                let files = audience.search(app, "").await?;
+                let mut changes = Vec::new();
+                for (proposal, ticket) in &pending {
+                    let old = files.iter().find(|f| f.path == proposal.path);
+                    if let Some(existing) = old {
+                        if existing.current.markdown == proposal.markdown {
+                            continue;
+                        }
+                        if proposal.target_revision != Some(existing.current.revision) {
+                            return Err(Error::Conflict);
+                        }
+                    } else if proposal.target_revision.is_some() {
+                        return Err(Error::Conflict);
+                    }
+                    changes.push((
+                        ticket,
+                        Draft {
+                            title: title_for(
+                                proposal.path.trim_end_matches(".md"),
+                                app.config.notes.title_bytes,
+                            ),
+                            link: None,
+                            markdown: proposal.markdown.clone(),
+                            expected: old.map(|f| (f.id, f.current.revision)),
+                            expires_at: proposal.at + chrono::Duration::days(30),
+                        },
+                    ));
+                }
+                if changes.is_empty() {
+                    return Ok("unchanged");
+                }
+                match worker
+                    .publish_batch(app, &audience, &self.text, changes)
+                    .await
+                {
+                    Ok(_) => return Ok("published"),
+                    Err(Error::Conflict) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            return Err(Error::Conflict);
+        }
         let mut pending = Vec::new();
-        for (fact, current, at) in facts {
+        for (fact, current, at) in legacy {
             let path = fact.path();
             let ticket = worker
                 .admit_claim(app, &audience, &path, source.clone(), self.token)
@@ -168,11 +293,13 @@ impl Turn {
 }
 
 async fn process(app: &App, turn: &Turn) -> Result<&'static str, Error> {
-    turn.learn(app, async |text| {
-        let key = settings::run_secret(app, "openrouter", turn.scope_revision)
+    let owner = app.clone();
+    let revision = turn.scope_revision;
+    turn.learn(app, async move |text| {
+        let key = settings::run_secret(&owner, "openrouter", revision)
             .await
             .map_err(|_| Error::Denied)?;
-        let providers = app.providers.clone();
+        let providers = owner.providers.clone();
         timeout(
             Duration::from_secs(6),
             extract::run(text, move |body| async move {
@@ -180,7 +307,14 @@ async fn process(app: &App, turn: &Turn) -> Result<&'static str, Error> {
             }),
         )
         .await
-        .map_err(|_| Error::Storage)?
+        .map_err(|_| {
+            tracing::warn!(
+                event = "notes.extract",
+                outcome = "failed",
+                reason = "timeout"
+            );
+            Error::Storage
+        })?
     })
     .await
 }
@@ -188,7 +322,16 @@ async fn process(app: &App, turn: &Turn) -> Result<&'static str, Error> {
 #[cfg(test)]
 pub(crate) async fn learn_one(app: &App) -> Option<&'static str> {
     let turn = claim(app).await.unwrap()?;
-    Some(process(app, &turn).await.unwrap())
+    let outcome = process(app, &turn).await.ok();
+    let _ = sqlx::query(
+        "UPDATE queue_runs SET learn_pending=false,token=NULL,lease_until=NULL
+         WHERE id=$1 AND token=$2 AND stage='sent'",
+    )
+    .bind(turn.id)
+    .bind(turn.token)
+    .execute(&app.db)
+    .await;
+    outcome
 }
 
 pub async fn run_learning(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
@@ -212,14 +355,17 @@ pub async fn run_learning(app: App, mut drain: tokio::sync::watch::Receiver<()>)
         match timeout(Duration::from_secs(20), process(&app, &turn)).await {
             Ok(Ok(outcome)) => tracing::info!(event="notes.learn",run_id=%turn.id,outcome),
             Ok(Err(error)) => {
-                let outcome = if error == Error::Denied {
-                    "denied"
-                } else {
-                    "failed"
+                let (outcome, reason) = match error {
+                    Error::Denied => ("denied", "access"),
+                    Error::Conflict => ("failed", "conflict"),
+                    Error::Invalid => ("failed", "invalid"),
+                    Error::Storage => ("failed", "provider"),
                 };
-                tracing::warn!(event="notes.learn",run_id=%turn.id,?error,outcome);
+                tracing::warn!(event="notes.learn",run_id=%turn.id,outcome,reason);
             }
-            Err(_) => tracing::warn!(event="notes.learn",run_id=%turn.id,outcome="timeout"),
+            Err(_) => {
+                tracing::warn!(event="notes.learn",run_id=%turn.id,outcome="timeout",reason="deadline")
+            }
         }
         let _ = sqlx::query(
             "UPDATE queue_runs SET learn_pending=false,token=NULL,lease_until=NULL

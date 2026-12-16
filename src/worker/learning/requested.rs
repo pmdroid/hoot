@@ -323,10 +323,6 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
     };
     let path = path_for("channel", note, link.as_ref());
     let worker = NoteMaintenance(());
-    let ticket = worker
-        .admit_direct(app, &audience, &path, source, j.token)
-        .await
-        .map_err(failure)?;
     let draft = Draft {
         title: title_for(note, 80),
         markdown: note.into(),
@@ -334,6 +330,16 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
         expected: None,
         expires_at,
     };
+    if let Ok(Some(existing)) = audience.read(app, &path).await
+        && existing.current.markdown == draft.markdown
+        && existing.current.link == draft.link
+    {
+        return Ok(());
+    }
+    let ticket = worker
+        .admit_direct(app, &audience, &path, source, j.token)
+        .await
+        .map_err(failure)?;
     let (file, revision) = worker
         .publish(app, &audience, &ticket, draft)
         .await
