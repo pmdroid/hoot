@@ -296,6 +296,8 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
              proposal_until=CASE WHEN r.stage='read' THEN NULL ELSE r.proposal_until END,
              attempts=r.attempts+1
          FROM candidate WHERE r.id=candidate.id RETURNING r.*,
+             (1000 * extract(epoch FROM clock_timestamp()-r.received_at))::bigint AS claim_ms,
+             greatest(0,1000 * extract(epoch FROM r.ready_at-r.received_at))::bigint AS delay_ms,
              least(r.expires_at,clock_timestamp() + interval '8 minutes') AS deadline",
     )
     .bind(&app.config.team_id)
@@ -303,7 +305,8 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
     .bind(Uuid::new_v4())
     .fetch_optional(&app.db)
     .await?;
-    let Some(job) = job else { return Ok(None) };
+    let Some(mut job) = job else { return Ok(None) };
+    job.claimed = Some(std::time::Instant::now());
     if job.stage == Stage::Read {
         let reason = if guard(app, &job, policy::verify_audience(app, &job))
             .await?

@@ -665,7 +665,7 @@ impl Client {
             .bearer_auth(&self.config.bot_token)
     }
 
-    async fn add_owl(&self, channel: &str, ts: &str) -> Result<()> {
+    async fn add_owl(&self, channel: &str, ts: &str) -> Result<bool> {
         let req = self
             .http
             .post(format!("{}/reactions.add", self.api()))
@@ -677,7 +677,7 @@ impl Client {
             status.is_success() && (data["ok"] == true || data["error"] == "already_reacted"),
             "Slack reaction unavailable"
         );
-        Ok(())
+        Ok(data["ok"] == true)
     }
 
     async fn pages(
@@ -950,7 +950,7 @@ impl Slack for Client {
         Ok(result)
     }
 
-    async fn acknowledge(&self, job: &Job) -> Result<()> {
+    async fn acknowledge(&self, job: &Job) -> Result<bool> {
         ensure!(
             job.team_id == self.config.team_id
                 && job.generation == self.config.generation

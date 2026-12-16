@@ -33,6 +33,8 @@ pub const FIELDS: &[&str] = &[
     "elapsed_ms",
     "attempt",
     "delay_ms",
+    "api_ms",
+    "claim_source",
     "reply_mode",
     "mention",
     "chars",

@@ -552,21 +552,30 @@ impl Read {
 }
 
 async fn acknowledge_message(app: &App, job: &Job) {
-    if !job.scheduled
-        && job.watch_parent.is_none()
-        && !job.ts.starts_with("button:")
-        && !matches!(
-            timeout(Duration::from_secs(2), app.slack.acknowledge(job)).await,
-            Ok(Ok(()))
-        )
-    {
-        tracing::warn!(
+    if job.scheduled || job.watch_parent.is_some() || job.ts.starts_with("button:") {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let result = timeout(Duration::from_secs(2), app.slack.acknowledge(job)).await;
+    let api_ms = telemetry::ms(started.elapsed());
+    match result {
+        Ok(Ok(added)) => tracing::info!(
+            event = "slack.reaction",
+            outcome = if added { "added" } else { "already_reacted" },
+            elapsed_ms = job
+                .claimed
+                .map(|t| job.claim_ms + t.elapsed().as_millis() as i64),
+            api_ms,
+            "Slack owl reaction confirmed"
+        ),
+        _ => tracing::warn!(
+            api_ms,
             event = "slack.reaction",
             outcome = "failed",
             reason = "reaction_unavailable",
             cause = "Check the reactions:write scope",
             "Slack owl reaction unavailable"
-        );
+        ),
     }
 }
 
@@ -663,11 +672,7 @@ async fn read_with_limits(
         return Box::pin(resume::continue_run(app, job, ticket, deadline, *limits)).await;
     }
     if let Some((id, cancel)) = crate::actions::decision(job) {
-        let acknowledge = async {
-            if !job.ts.starts_with("button:") {
-                let _ = timeout(Duration::from_secs(2), app.slack.acknowledge(job)).await;
-            }
-        };
+        let acknowledge = acknowledge_message(app, job);
         let decide = Box::pin(crate::actions::decide(app, job, id, cancel, deadline));
         let (_, result) = tokio::join!(acknowledge, decide);
         return result;
@@ -1131,6 +1136,7 @@ pub(crate) async fn poll(app: &App) -> Result<Option<Job>> {
 }
 
 pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
+    let mut claim_source = "startup";
     loop {
         let claim = tokio::select! {
             biased;
@@ -1141,7 +1147,15 @@ pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
             Ok(Some(job)) => {
                 let span = telemetry::run_span(&job);
                 async {
-                    tracing::info!(event = "queue.claim", outcome = "claimed", "run claimed");
+                    let first = job.stage == Stage::Read && job.attempts == 1;
+                    tracing::info!(
+                        event = "queue.claim",
+                        outcome = "claimed",
+                        claim_source,
+                        elapsed_ms = first.then_some(job.claim_ms),
+                        delay_ms = first.then_some(job.delay_ms),
+                        "run claimed"
+                    );
                     if let Err(e) = process(&app, &job).await {
                         let c = telemetry::cause(&e);
                         tracing::warn!(
@@ -1156,15 +1170,15 @@ pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
                 }
                 .instrument(span)
                 .await;
+                claim_source = "busy";
                 telemetry::NOISE.reset("queue.claim");
             }
             Ok(None) => {
-                if idle(&app, &mut drain, sleep(Duration::from_millis(400)))
-                    .await
-                    .is_none()
-                {
+                let Some(source) = idle(&app, &mut drain, sleep(Duration::from_millis(400))).await
+                else {
                     return;
-                }
+                };
+                claim_source = source;
             }
             Err(e) => {
                 if let Some(suppressed) = telemetry::NOISE.allow("queue.claim") {
@@ -1179,6 +1193,7 @@ pub async fn run(app: App, mut drain: tokio::sync::watch::Receiver<()>) {
                         "queue unavailable"
                     );
                 }
+                claim_source = "recovery";
                 sleep(Duration::from_secs(3)).await;
             }
         }

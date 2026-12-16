@@ -206,6 +206,12 @@ impl Stage {
 }
 #[derive(Clone, sqlx::FromRow)]
 pub struct Job {
+    #[sqlx(default)]
+    pub(crate) claim_ms: i64,
+    #[sqlx(default)]
+    pub(crate) delay_ms: i64,
+    #[sqlx(skip)]
+    pub(crate) claimed: Option<std::time::Instant>,
     #[sqlx(skip)]
     pub(crate) audience: std::sync::Arc<crate::policy::audience::Audience>,
     #[sqlx(default)]
@@ -344,7 +350,8 @@ pub trait Slack: Send + Sync {
     async fn member(&self, id: &str) -> anyhow::Result<Member>;
     async fn channel(&self, id: &str, actor: Option<&str>) -> anyhow::Result<Channel>; // verify actor channel membership too if Some
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
-    async fn acknowledge(&self, job: &Job) -> anyhow::Result<()>;
+    /// True if Slack added the reaction, false if it was already present.
+    async fn acknowledge(&self, job: &Job) -> anyhow::Result<bool>;
     async fn working(&self, job: &Job, status: &str) -> anyhow::Result<()>;
     async fn replace_login(&self, hook: &str, status: &str) -> bool;
     async fn update_private(
