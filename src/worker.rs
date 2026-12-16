@@ -142,7 +142,7 @@ async fn plugin_scope(
     job: &Job,
     call: &crate::tools::Invocation,
 ) -> Result<crate::Workspace, Failure> {
-    if job.scheduled && call.writes {
+    if (job.scheduled || job.watch_parent.is_some()) && call.writes {
         return Err(Failure::Revoked);
     }
     let access = if call.writes && !app.tools.watch(call) {

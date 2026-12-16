@@ -118,6 +118,7 @@ impl NoteMaintenance {
         let mut tx = app.db.begin().await?;
         lock(&mut tx, &key).await?;
         let w = audience.live(app, &mut tx).await?;
+        audience.workspace_publisher(app, &mut tx).await?;
         let now = clock(&mut tx).await?;
         if !audience.permits(app, &w, std::slice::from_ref(&source), now) {
             return Err(Error::Denied);
@@ -273,6 +274,7 @@ impl NoteMaintenance {
         let mut tx = app.db.begin().await?;
         lock(&mut tx, &key).await?;
         let w = audience.live(app, &mut tx).await?;
+        audience.workspace_publisher(app, &mut tx).await?;
         let mut result = None;
         for (item, draft) in changes {
             if item.source != ticket.source

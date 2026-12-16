@@ -316,6 +316,48 @@ async fn native_result_rechecks_access_before_result_prompt(db: PgPool) -> Resul
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn revoked_member_receives_no_derived_answer(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.connected().await?;
+    recall::seed(&p, uuid::Uuid::new_v4()).await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Goembed lives in sample-api."));
+    p.app.policy = Arc::new(RevokeAfterSelection {
+        after: p.providers.prompts.lock().unwrap().len() + 1,
+        providers: p.providers.clone(),
+        operation: Operation::Deliver,
+    });
+    let event = question(1, "U2", "Where does Goembed live?");
+    assert!(queue::admit(&p.app, &event).await?);
+    p.step(Stage::Read).await?;
+    assert!(
+        p.providers
+            .prompts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("sample-api")
+    );
+    p.step(Stage::Send).await?;
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    let cancelled: bool = sqlx::query_scalar(
+        "SELECT stage='cancelled' AND answer IS NULL FROM queue_runs
+         WHERE actor='U2' AND channel='C1' AND ts=$1",
+    )
+    .bind(&event.ts)
+    .fetch_one(&p.app.db)
+    .await?;
+    assert!(cancelled);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     assert!(queue::admit(&p.app, &question(1, "U2", "Any checkout errors?")).await?);

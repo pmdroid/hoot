@@ -13,12 +13,15 @@ fn scope(channel: &str, revision: i64) -> Scope {
         revision,
     }
 }
-fn audience(scope: &Scope) -> Audience<'_> {
+fn audience_as<'a>(scope: &'a Scope, actor: &'a str) -> Audience<'a> {
     Audience {
         scope,
-        actor: "U2",
+        actor,
         pinned: None,
     }
+}
+fn audience(scope: &Scope) -> Audience<'_> {
+    audience_as(scope, "U2")
 }
 fn draft(expected: Option<(Uuid, i64)>) -> Draft {
     Draft {
@@ -550,4 +553,146 @@ async fn documented_grants_suffice_for_publication_lock(db: PgPool) {
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM note_files").fetch_one(&mut *tx).await.unwrap();
     assert_eq!(count, 1);
     tx.rollback().await.unwrap();
+}
+
+#[test]
+fn forged_scope_arguments_are_rejected() {
+    assert!(!crate::agent::valid_arguments(
+        "memory_read",
+        &format!(r#"{{"path":"{PATH}","channel":"C3"}}"#)
+    ));
+    assert!(!crate::agent::valid_arguments(
+        "memory_search",
+        r#"{"query":"checkout","scope":"workspace"}"#
+    ));
+}
+
+#[rustfmt::skip]
+fn legacy_file(path: &str, markdown: &str, source: Source, now: DateTime<Utc>) -> File {
+    File { id: Uuid::new_v4(), path: path.into(), learned_at: now,
+        current: Version { revision: 1, title: "Legacy".into(), markdown: markdown.into(), link: None,
+            sources: vec![source], updated_at: now, expires_at: now + Duration::days(1) }, history: vec![] }
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn channel_writes_are_attributed_and_personal_paths_never_leak(db: PgPool) {
+    let (app, mut s) = setup(db).await;
+    let channel = s.scope.clone();
+    s.actor = Some("U1".into()); s.run = Uuid::new_v4();
+    let writer = audience_as(&channel, "U1");
+    let ticket = WORKER.admit(&app, &writer, PATH, s.clone()).await.unwrap();
+    WORKER.publish(&app, &writer, &ticket, draft(None)).await.unwrap();
+    let file = audience(&channel).read(&app, PATH).await.unwrap().unwrap();
+    assert_eq!(file.current.sources[0].actor.as_deref(), Some("U1"));
+    let key = channel.key(&app.config).unwrap();
+    seed_legacy(&app, &key, &legacy_file("personal/gmail.md", "I prefer Gmail", Source { scope: channel.clone(), ..s.clone() }, Utc::now())).await;
+    for actor in ["U1", "U2"] {
+        assert!(audience_as(&channel, actor).read(&app, "personal/gmail.md").await.unwrap().is_none());
+    }
+    assert_eq!(audience(&channel).index(&app).await.unwrap(), "# MEMORY.md\n- [Checkout ownership](services/goembed.md)\n");
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn origin_resolution_fails_closed_and_scheduled_wakes_are_read_only(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let event = |channel: &str| crate::Event { event_id: "Ev1".into(), team_id: "T1".into(),
+        channel: channel.into(), root: "1.0".into(), actor: "U2".into(), ts: "1.0".into(),
+        text: "remember".into(), mention: true };
+    let channel = resolver::Capability::event(&app, &event("C1")).await.unwrap();
+    assert_eq!(channel.scope, s.scope);
+    assert!(channel.allows(resolver::Action::Write));
+    let personal = resolver::Capability::event(&app, &event("D1")).await.unwrap();
+    assert_eq!(personal.origin, resolver::Origin::DirectMessage);
+    for forged in ["C1 ", "C999999999999999999999999999999999", "G1", ""] {
+        assert_eq!(resolver::Capability::event(&app, &event(forged)).await, Err(Error::Denied), "{forged}");
+    }
+    assert_eq!(personal::apply(&app, &event("C1"), personal::Request::List).await, Err(Error::Denied));
+    let mut job = fixtures::job("1.0");
+    job.scheduled = true;
+    let scheduled = resolver::Capability::job(&app, &job).unwrap();
+    assert!(scheduled.allows(resolver::Action::Read) && !scheduled.allows(resolver::Action::Write));
+    job.scheduled = false; job.watch_parent = Some(Uuid::new_v4());
+    assert!(!resolver::Capability::job(&app, &job).unwrap().allows(resolver::Action::Write));
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn workspace_publication_requires_opt_in_and_admin(db: PgPool) {
+    let (app, s) = setup(db).await;
+    assert_eq!(resolver::Capability::workspace_publisher(&app, "U1").await, Err(Error::Denied));
+    sqlx::query("INSERT INTO dashboard_owner(team_id,actor,name) VALUES('T1','U1','one')").execute(&app.db).await.unwrap();
+    assert_eq!(resolver::set_workspace_memory(&app, "U2", true).await, Err(Error::Denied));
+    resolver::set_workspace_memory(&app, "U1", true).await.unwrap();
+    assert_eq!(resolver::Capability::workspace_publisher(&app, "U2").await, Err(Error::Denied));
+    let publisher = resolver::Capability::workspace_publisher(&app, "U1").await.unwrap();
+    assert!(publisher.allows(resolver::Action::PublishWorkspace));
+    let published = publisher.audience(None);
+    let now = Utc::now();
+    let path = "workspace/email.md";
+    let source = Source { scope: publisher.scope.clone(), run: Uuid::new_v4(), actor: Some("U1".into()),
+        grants: vec![], team_id: "T1".into(), app_id: "A1".into(), generation: 1, event_micros: None,
+        verified_at: now, expires_at: now + Duration::days(1) };
+    assert!(matches!(WORKER.admit(&app, &audience_as(&publisher.scope, "U2"), path, source.clone()).await, Err(Error::Denied)));
+    let ticket = WORKER.admit(&app, &published, path, source).await.unwrap();
+    WORKER.publish(&app, &published, &ticket, Draft { title: "Email guide".into(), markdown: "Use Gmail.".into(),
+        link: None, expected: None, expires_at: now + Duration::days(1) }).await.unwrap();
+    let reader = resolver::Capability::workspace_reader(&app, "U2").await.unwrap();
+    assert!(reader.audience(None).read(&app, path).await.unwrap().is_some());
+    assert!(audience(&s.scope).read(&app, path).await.unwrap().is_none());
+    let personal_scope = Scope::Personal { sender: "U2".into(), account: "D2".into() };
+    let key = personal_scope.key(&app.config).unwrap();
+    seed_legacy(&app, &key, &legacy_file("personal/gmail.md", "I prefer Gmail", s.clone(), now)).await;
+    let files = reader.audience(None).search(&app, "").await.unwrap();
+    assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), [path]);
+    resolver::set_workspace_memory(&app, "U1", false).await.unwrap();
+    assert!(matches!(reader.audience(None).read(&app, path).await, Err(Error::Denied)));
+    assert!(matches!(published.read(&app, path).await, Err(Error::Denied)));
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn generation_changes_invalidate_cached_visibility(db: PgPool) {
+    let (app, s) = setup(db).await;
+    write(&app, &s, None).await;
+    let base = resolver::Capability::channel(&app, "U2", "C1", 1, false).unwrap();
+    let actor = resolver::Capability::channel(&app, "U1", "C1", 1, false).unwrap();
+    let other = resolver::Capability::channel(&app, "U2", "C3", 2, false).unwrap();
+    let keys = [base.cache_key(&app.config).unwrap(), actor.cache_key(&app.config).unwrap(), other.cache_key(&app.config).unwrap()];
+    assert_ne!(keys[0], keys[1]); assert_ne!(keys[0], keys[2]);
+    let mut config = fixtures::config(); config.generation = 2;
+    let mut next_app = App::new(app.db.clone(), config).unwrap();
+    next_app.slack = std::sync::Arc::new(fixtures::FakeSlack::default());
+    crate::initialize(&next_app).await.unwrap();
+    sqlx::raw_sql("UPDATE workspace SET active=true,channel='C1',scope_revision=1,linear_scope='workspace',project_id='42',tools=true WHERE team_id='T1';
+         INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
+         VALUES ('T1',2,'C1','one',true,1,'mentions','{}')").execute(&next_app.db).await.unwrap();
+    let next = resolver::Capability::channel(&next_app, "U2", "C1", 1, false).unwrap();
+    assert_ne!(base.cache_key(&app.config).unwrap(), next.cache_key(&next_app.config).unwrap());
+    assert!(next.audience(None).read(&next_app, PATH).await.unwrap().is_none());
+    assert!(base.audience(None).read(&next_app, PATH).await.unwrap().is_none());
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn temporary_slack_errors_withhold_results_without_revoking_grants(db: PgPool) {
+    let (mut app, s) = setup(db).await;
+    let slack = std::sync::Arc::new(fixtures::FakeSlack::default());
+    app.slack = slack.clone();
+    write(&app, &s, None).await;
+    let grants = "SELECT coalesce(jsonb_agg(to_jsonb(g) ORDER BY g.channel,g.plugin_id,g.connection_id,g.operation),'[]'::jsonb)::text FROM channel_grants g";
+    let before: String = sqlx::query_scalar(grants).fetch_one(&app.db).await.unwrap();
+    slack.offline.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(audience(&s.scope).read(&app, PATH).await, Err(Error::Denied)));
+    assert!(matches!(audience(&s.scope).index(&app).await, Err(Error::Denied)));
+    let after: String = sqlx::query_scalar(grants).fetch_one(&app.db).await.unwrap();
+    assert_eq!(after, before);
+    slack.offline.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(audience(&s.scope).read(&app, PATH).await.unwrap().is_some());
 }

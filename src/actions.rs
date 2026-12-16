@@ -22,7 +22,7 @@ pub(crate) async fn local(
     notes: &Mutex<Notes>,
 ) -> Result<Summary, Failure> {
     use Action::*;
-    if j.scheduled
+    if (j.scheduled || j.watch_parent.is_some())
         && !matches!(
             a,
             SlackThread(_) | SlackSearch(_) | SlackHistory(_) | Connections(_)

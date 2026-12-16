@@ -59,6 +59,7 @@ impl<'a> Store<'a> {
         let mut tx = self.app.db.begin().await?;
         lock(&mut tx, &scope).await?;
         let w = self.audience.live(self.app, &mut tx).await?;
+        self.audience.workspace_publisher(self.app, &mut tx).await?;
         let now = clock(&mut tx).await?;
         if !self.audience.permits(self.app, &w, std::slice::from_ref(&self.source), now) {
             return Err(Error::Denied);

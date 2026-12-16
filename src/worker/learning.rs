@@ -95,6 +95,14 @@ impl Turn {
         extract: impl AsyncFnOnce(&str) -> Result<extract::Batch, Error>,
     ) -> Result<&'static str, Error> {
         let source = self.source(app)?;
+        let capability = crate::notes::resolver::Capability::channel(
+            app,
+            &self.actor,
+            &self.channel,
+            self.scope_revision,
+            false,
+        )?;
+        capability.authorize(crate::notes::resolver::Action::Write)?;
         let audience = Audience {
             scope: &source.scope,
             actor: &self.actor,

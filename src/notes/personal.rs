@@ -36,6 +36,12 @@ pub(crate) async fn apply(
     {
         return Err(Error::Invalid);
     }
+    let capability = resolver::Capability::event(app, event).await?;
+    if capability.origin != resolver::Origin::DirectMessage
+        || !capability.allows(resolver::Action::Write)
+    {
+        return Err(Error::Denied);
+    }
     let scope = Scope::Personal {
         sender: actor.clone(),
         account: event.channel.clone(),

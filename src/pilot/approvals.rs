@@ -591,6 +591,7 @@ async fn channel_note_revisions_and_forget(db: PgPool) -> Result<()> {
 #[ignore = "requires disposable PostgreSQL"]
 async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
+    p.connected().await?;
     let dm = |n, actor: &str, text: &str| {
         let mut e = question(n, actor, text);
         e.channel = "D1".into();
@@ -613,6 +614,22 @@ async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
     );
     assert!(
         worker::direct_message(&p.app, &dm(3, "U2", list))
+            .await
+            .unwrap()
+            .contains("Gmail")
+    );
+    let grants = "SELECT coalesce(jsonb_agg(to_jsonb(g) ORDER BY g.channel,g.plugin_id,g.connection_id,g.operation),'[]'::jsonb)::text FROM channel_grants g";
+    let before: String = sqlx::query_scalar(grants).fetch_one(&p.app.db).await?;
+    p.slack.offline.store(true, Ordering::Relaxed);
+    let withheld = worker::direct_message(&p.app, &dm(7, "U2", list))
+        .await
+        .unwrap();
+    assert!(withheld.contains("couldn’t complete") && !withheld.contains("Gmail"));
+    let after: String = sqlx::query_scalar(grants).fetch_one(&p.app.db).await?;
+    assert_eq!(after, before);
+    p.slack.offline.store(false, Ordering::Relaxed);
+    assert!(
+        worker::direct_message(&p.app, &dm(8, "U2", list))
             .await
             .unwrap()
             .contains("Gmail")

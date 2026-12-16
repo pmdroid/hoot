@@ -185,7 +185,7 @@ macro_rules! tools{
                         self.0.invoke(Action::$variant(args)).await
                     }
                 }
-                if !ctx.scope.1.scheduled || scheduled_read($name) {
+                if !(ctx.scope.1.scheduled || ctx.scope.1.watch_parent.is_some()) || scheduled_read($name) {
                     builder=builder.tool(Handler(ctx.clone()));
                 }
             })?)*
