@@ -1,6 +1,17 @@
 import { coverage, iso, resolveWindow } from "../window";
-import { definePlugin, defineRestPlugin, type Invocation, type Step } from "../../packages/sdk";
+import {
+  definePlugin,
+  defineRestPlugin,
+  mcp,
+  type Invocation,
+  type Step,
+} from "../../packages/sdk";
 const text = (value: unknown) => (typeof value === "string" ? value : null);
+const hasControls = (value: string) =>
+  Array.from(value).some((ch) => {
+    const code = ch.codePointAt(0)!;
+    return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+  });
 export const VERSION = new RegExp(String.raw`^(?!\.\.?$)[^/\\\x00-\x1f\x7f-\x9f]{1,200}$`, "u");
 const versionOf = (value: unknown) =>
   typeof value === "string" && VERSION.test(value) ? value : null;
@@ -98,6 +109,20 @@ function frames(event: any) {
 function list(value: unknown, what: string): any[] {
   if (!Array.isArray(value)) throw new Error(`invalid ${what}`);
   return value;
+}
+
+function mcpData(reply: unknown): any {
+  const result = mcp.result(reply) as any;
+  if (result.structuredContent && typeof result.structuredContent === "object")
+    return result.structuredContent;
+  const blocks = Array.isArray(result.content) ? result.content : [];
+  const block = blocks.find((item: any) => item?.type === "text");
+  if (typeof block?.text !== "string") throw new Error("Invalid Sentry MCP response");
+  try {
+    return JSON.parse(block.text);
+  } catch {
+    throw new Error("Invalid Sentry MCP response");
+  }
 }
 
 // Apps setup discovery (plugins/sentry/setup.ts). Each returns one page in the
@@ -288,6 +313,79 @@ function positive(n: unknown) {
 }
 const done = (data: unknown, link = ""): Step => ({ done: { data, link } });
 
+const MCP_SETUP = {
+  setup_organizations: "find_organizations",
+  setup_projects: "find_projects",
+} as const;
+
+function setupMcp({ operation, args, results }: Invocation): Step {
+  check(operation === "setup_organizations" || operation === "setup_projects");
+  const cursor = typeof args.cursor === "string" ? args.cursor : undefined;
+  if (cursor !== undefined)
+    check(cursor.length > 0 && cursor.length <= 4096 && !hasControls(cursor));
+  const query = typeof args.query === "string" ? args.query : undefined;
+  if (query !== undefined) check(query.length <= 256 && !hasControls(query));
+  if (!results.length) {
+    if (operation === "setup_organizations") {
+      const variables = { ...(cursor ? { cursor } : {}), ...(query ? { query } : {}) };
+      return {
+        call: {
+          operation,
+          params: {},
+          query: {},
+          body: mcp.callTool(MCP_SETUP.setup_organizations, variables).body,
+        },
+      } as Step;
+    }
+    const organizationSlug = text(args.organization) ?? "";
+    check(segment(organizationSlug) && organization(organizationSlug));
+    const variables = {
+      organizationSlug,
+      ...(cursor ? { cursor } : {}),
+      ...(query ? { query } : {}),
+    };
+    return {
+      call: {
+        operation,
+        params: {},
+        query: {},
+        body: mcp.callTool(MCP_SETUP.setup_projects, variables).body,
+      },
+    } as Step;
+  }
+  const payload = mcpData(results[0]);
+  const limit = Number.isSafeInteger(args.limit)
+    ? Math.min(args.limit as number, OPTIONS)
+    : OPTIONS;
+  const lower = (query ?? "").toLowerCase();
+  const rows =
+    operation === "setup_organizations"
+      ? list(payload?.organizations, "organizations")
+          .map((row: any) => text(row?.slug))
+          .filter(
+            (slug): slug is string =>
+              slug !== null &&
+              SLUG.test(slug) &&
+              organization(slug) &&
+              (!lower || slug.toLowerCase().includes(lower)),
+          )
+      : list(payload?.projects, "projects")
+          .map((row: any) => text(row?.slug))
+          .filter(
+            (slug): slug is string =>
+              slug !== null && SLUG.test(slug) && (!lower || slug.toLowerCase().includes(lower)),
+          );
+  const items = rows.slice(0, limit).map((slug) => ({ slug, name: slug }));
+  check(typeof payload?.hasMore === "boolean");
+  const next = payload.hasMore ? text(payload?.nextCursor) : null;
+  check(
+    !payload.hasMore ||
+      (next !== null && next.length > 0 && next.length <= 4096 && !hasControls(next)),
+  );
+  const complete = next === null && rows.length <= limit;
+  return done(next === null ? { items, complete } : { items, cursor: next, complete });
+}
+
 function scoped({ resource, operation, args, results, now, links = [] }: Invocation): Step {
   check(resource && Number.isSafeInteger(now));
   if (operation === "verify")
@@ -301,16 +399,43 @@ function scoped({ resource, operation, args, results, now, links = [] }: Invocat
     params: Record<string, string>,
     query: Record<string, string | number | string[]> = {},
   ) {
-    if (index === results.length)
+    if (index === results.length) {
+      if (name === "organizations" || name === "projects") {
+        const cursor = typeof query.cursor === "string" ? query.cursor : undefined;
+        const variables =
+          name === "organizations"
+            ? cursor
+              ? { cursor }
+              : {}
+            : { organizationSlug: params.org, ...(cursor ? { cursor } : {}) };
+        const tool = name === "organizations" ? "find_organizations" : "find_projects";
+        throw new RequestStep({
+          call: {
+            operation: name,
+            params: {},
+            query: {},
+            body: mcp.callTool(tool, variables).body,
+          },
+        });
+      }
       throw new RequestStep({ call: { operation: name, params, query, body: null } });
+    }
     return results[index++];
   }
   function directory(name: string, params: Record<string, string>) {
     const values = new Set<string>();
     let cursor = "";
     for (let page = 0; page < 20; page++) {
-      const rows = read(name, params, cursor ? { cursor } : {});
-      for (const row of list(rows, name)) {
+      const response = read(name, params, cursor ? { cursor } : {});
+      const hosted = name === "organizations" || name === "projects";
+      const data = hosted ? mcpData(response) : response;
+      const rows =
+        name === "organizations"
+          ? list(data?.organizations, "organizations")
+          : name === "projects"
+            ? list(data?.projects, "projects")
+            : list(data, name);
+      for (const row of rows) {
         const value = name === "environments" ? row.name : row.slug;
         check(typeof value === "string");
         if (
@@ -321,7 +446,19 @@ function scoped({ resource, operation, args, results, now, links = [] }: Invocat
           values.add(value);
       }
       check(values.size <= 2000);
-      cursor = nextCursor(links[index - 1] ?? "") ?? "";
+      if (hosted) {
+        check(typeof data?.hasMore === "boolean");
+        const next = data.hasMore ? text(data?.nextCursor) : null;
+        if (data.hasMore)
+          check(
+            next !== null &&
+              next.length > 0 &&
+              next.length <= 512 &&
+              !hasControls(next) &&
+              encodeURIComponent(next).replace(/%../g, "x").length <= 512,
+          );
+        cursor = next ?? "";
+      } else cursor = nextCursor(links[index - 1] ?? "") ?? "";
       if (!cursor) return [...values].sort();
     }
     throw new Error("Incomplete directory");
@@ -669,6 +806,11 @@ export default definePlugin({
       }
       return done({ label: "Sentry issues" });
     }
+    if (
+      !input.resource &&
+      (input.operation === "setup_organizations" || input.operation === "setup_projects")
+    )
+      return setupMcp(input);
     if (!input.resource) return projection.run(input);
     try {
       return scoped(input);

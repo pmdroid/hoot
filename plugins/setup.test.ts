@@ -217,24 +217,48 @@ test("Sentry discovers organizations, projects and environments with no required
   expect(required("one")).toEqual(["scope", "project", "environment"]);
   expect(field(sentry, "scope").default).toBe("all");
 
-  const orgs = read(sentryPlanner, "setup_organizations", { limit: 50 }, [
-    { slug: "acme", name: "Acme", id: "1", features: ["x"] },
-    { slug: "../evil", name: "Bad" },
-  ]);
-  expect(orgs.options).toEqual({ limit: 50 });
-  expect(orgs.data).toEqual({ items: [{ slug: "acme", name: "Acme" }] });
+  const envelope = (value: unknown) => ({
+    jsonrpc: "2.0",
+    id: 1,
+    result: { content: [{ type: "text", text: JSON.stringify(value) }] },
+  });
+  const orgs = read(
+    sentryPlanner,
+    "setup_organizations",
+    { limit: 50 },
+    envelope({
+      organizations: [
+        { slug: "acme", name: "Acme", id: "1", features: ["x"] },
+        { slug: "../evil", name: "Bad" },
+      ],
+      hasMore: false,
+      nextCursor: null,
+    }),
+  );
+  expect(orgs.options).toBeUndefined();
+  expect(orgs.data).toEqual({
+    items: [{ slug: "acme", name: "acme" }],
+    complete: true,
+  });
 
   const projects = read(
     sentryPlanner,
     "setup_projects",
     { organization: "acme", query: "AP", limit: 50 },
-    [
-      { slug: "api", name: "API" },
-      { slug: "web", name: "Web" },
-    ],
+    envelope({
+      projects: [
+        { slug: "api", name: "API" },
+        { slug: "web", name: "Web" },
+      ],
+      hasMore: false,
+      nextCursor: null,
+    }),
   );
-  expect(projects.options).toEqual({ org: "acme", limit: 50, query: "AP" });
-  expect(projects.data).toEqual({ items: [{ slug: "api", name: "API" }] });
+  expect(projects.options).toBeUndefined();
+  expect(projects.data).toEqual({
+    items: [{ slug: "api", name: "api" }],
+    complete: true,
+  });
 
   const environments = read(
     sentryPlanner,

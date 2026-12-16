@@ -44,6 +44,10 @@ export const MAX_TIMEOUT_MS = 30_000;
 
 export type Access = "read" | "write";
 
+/** Fixed authorization scheme prefixes a reviewed credential placement may use. */
+export const CREDENTIAL_PREFIXES = ["", "Bearer ", "Token ", "Basic ", "Sentry-Bearer "] as const;
+export type CredentialPrefix = (typeof CREDENTIAL_PREFIXES)[number];
+
 export interface TextReadOptions {
   /** Exact hosts or `*.suffix` hosts allowed for one follow-up redirect. */
   redirect_hosts: string[];
@@ -56,6 +60,8 @@ export interface OperationOptions {
   mcp?: typeof mcp.version | "auto";
   /** Bind tools/call to one reviewed remote tool. Unbound reads only list tools. */
   mcpTool?: string;
+  /** Override the credential header prefix for this operation only. */
+  credentialPrefix?: Exclude<CredentialPrefix, "">;
   /** Exact regional destinations selected by the approved site grant. */
   regions?: Record<string, { origin: string; link: string }>;
   /** Allow the bare plugin name to select this no-argument read in text-only mode. */
@@ -188,6 +194,11 @@ function rest(
   )
     fail("Invalid MCP tool");
   if (
+    options.credentialPrefix !== undefined &&
+    (!CREDENTIAL_PREFIXES.includes(options.credentialPrefix) || options.credentialPrefix === "")
+  )
+    fail("Invalid credential prefix");
+  if (
     options.mcp !== undefined &&
     ((options.mcp !== mcp.version && options.mcp !== "auto") || method !== "POST")
   )
@@ -197,6 +208,7 @@ function rest(
     method,
     ...(options.mcpTool && { mcp_tool: options.mcpTool }),
     ...(options.mcp && { mcp: options.mcp }),
+    ...(options.credentialPrefix && { credential_prefix: options.credentialPrefix }),
     origin: origin(base),
     route: route(path),
     body: method !== "GET" && method !== "DELETE",
@@ -303,7 +315,7 @@ export interface HeaderPlacement {
   /** Credential field whose value fills the header. */
   field: string;
   /** Optional fixed prefix such as `Bearer ` or `Token `. */
-  prefix?: "" | "Bearer " | "Token " | "Basic ";
+  prefix?: CredentialPrefix;
 }
 
 function placement(headers: HeaderPlacement[], fields: CredentialField[]) {
@@ -317,7 +329,7 @@ function placement(headers: HeaderPlacement[], fields: CredentialField[]) {
       RESERVED.has(name.toLowerCase()) ||
       !target ||
       target.kind === "file" ||
-      !["", "Bearer ", "Token ", "Basic "].includes(prefix)
+      !CREDENTIAL_PREFIXES.includes(prefix)
     )
       fail(`credential header ${name}`);
     return { name, field: source, prefix };
@@ -528,6 +540,13 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
     const names = [...route(op.route).matchAll(PLACEHOLDER)].map((m) => m[1]);
     if (bound.length && (names.length !== bound.length || names.some((n) => !bound.includes(n))))
       fail("route field mismatch");
+    if (
+      op.credential_prefix !== undefined &&
+      (credential.kind !== "api_key" ||
+        !CREDENTIAL_PREFIXES.includes(op.credential_prefix) ||
+        op.credential_prefix === "")
+    )
+      fail("credential prefix requires an API key");
     if (
       op.mcp !== undefined &&
       ((op.mcp !== mcp.version && op.mcp !== "auto") ||

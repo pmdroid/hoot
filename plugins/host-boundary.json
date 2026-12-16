@@ -27,5 +27,6 @@
   "ui/src/main.tsx": 20,
   "ui/src/setup.ts": 2,
   "ui/src/shared.tsx": 39,
-  "ui/src/types.ts": 13
+  "ui/src/types.ts": 13,
+  "src/broker/manifest.rs": 1
 }

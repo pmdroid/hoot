@@ -84,6 +84,12 @@ Ask `@Hoot find checkout errors in the last hour and show the in-app stack for t
 
 Live event searches cover 1–1,440 minutes and return up to ten error events. Live project release queries filter the first 25 releases by creation time over up to 30 days and return up to ten. Release versions apply across environments. Verify Discover and release access separately if the token can read issues but those queries fail.
 
+## Hosted MCP discovery
+
+Organization and project discovery use Sentry's hosted MCP endpoint at `https://mcp.sentry.dev/mcp` with the existing token sent as `Authorization: Sentry-Bearer <token>`. REST operations on `sentry.io` keep `Authorization: Bearer <token>`. Hoot's per-operation credential prefix keeps the same encrypted token field and never exposes the token to the plugin.
+
+The reviewed tools are `find_organizations` and `find_projects` for Apps setup and the organization/project directory reads used by all-project channels. Environment discovery and all scoped issue, event, stack trace and release reads remain REST because the hosted tools use short issue/project identifiers rather than Hoot's current numeric Sentry IDs. A cursor is accepted only from the same MCP response and is bounded before reuse. Rollback reverts the plugin/approval entries and removes the `credential_prefix` maps; no stored credential changes.
+
 ## Generated Apps screen
 
 The Sentry card and setup screen are declared in [plugins/sentry/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/sentry/setup.ts) and drawn by the shared Apps renderer. The screen asks for a token and **All accessible projects** by default. For one project and environment, Hoot lists organizations, projects and environments from the token, so no ID is typed. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.

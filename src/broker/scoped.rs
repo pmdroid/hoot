@@ -48,8 +48,11 @@ impl Scope {
     }
 
     fn check(&self, name: &str, op: &Operation, call: &Value, grant: Option<&Grant>) -> Result<()> {
+        let mcp = op.method == "POST"
+            && op.access == Access::Read
+            && op.mcp.as_deref() == Some(super::mcp::AUTO);
         ensure!(
-            op.method == "GET"
+            (op.method == "GET" || mcp)
                 && op.access == Access::Read
                 && self.routes.get(name) == Some(&op.route),
             "unapproved read"
@@ -117,7 +120,6 @@ impl Broker {
             "invalid credential"
         );
         let h = &headers[0];
-        let auth = [(h.name.clone(), Zeroizing::new(format!("{}{key}", h.prefix)))];
         let mut input = json!({"operation":operation,"args":args,"resource":resource,"now":chrono::Utc::now().timestamp_millis(),"results":[],"links":[]});
         for count in 0..=120 {
             self.check().await?;
@@ -155,6 +157,8 @@ impl Broker {
                 .get(&name)
                 .context("undeclared operation")?;
             policy.check(&name, op, &step["call"], grant)?;
+            let prefix = op.credential_prefix.as_deref().unwrap_or(&h.prefix);
+            let auth = [(h.name.clone(), Zeroizing::new(format!("{prefix}{key}")))];
             let plan = Self::validate(
                 &self.resource,
                 declaration,

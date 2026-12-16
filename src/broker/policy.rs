@@ -38,6 +38,8 @@ pub(crate) struct Approval {
     pub routes: BTreeMap<String, String>,
     pub mcp: BTreeMap<String, String>,
     pub mcp_tools: BTreeMap<String, String>,
+    #[serde(default)]
+    pub credential_prefix: BTreeMap<String, String>,
     /// Reviewed shared GraphQL documents by operation. Reviewers must check
     /// that each document reads the connection resource variable; the host
     /// validates that variable at runtime but does not parse the document.
@@ -123,6 +125,10 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
         ensure!(
             op.mcp_tool.as_ref() == approval.mcp_tools.get(name),
             "unapproved MCP tool"
+        );
+        ensure!(
+            op.credential_prefix.as_ref() == approval.credential_prefix.get(name),
+            "unapproved credential prefix"
         );
         ensure!(
             op.text.as_ref() == approval.text.get(name),

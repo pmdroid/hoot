@@ -14,6 +14,11 @@ const issue = {
 };
 const run = (operation: string, args: Record<string, unknown>, results: unknown[] = []) =>
   plugin.run({ operation, args, resource, now, results });
+const envelope = (value: unknown) => ({
+  jsonrpc: "2.0",
+  id: 1,
+  result: { content: [{ type: "text", text: JSON.stringify(value) }] },
+});
 
 test("scoped issues request one short window and expose only five generic categories", () => {
   const args = { minutes: 25 };
@@ -86,8 +91,12 @@ test("verification pins the stable ID and requires environment and issue access"
 
 test("setup returns ambiguous choices before testing a complete target", () => {
   const input = { operation: "configure", resource: {}, now, args: {} };
-  const orgs = [{ slug: "shops" }];
-  const projects = [{ slug: "checkout" }, { slug: "billing" }];
+  const orgs = envelope({ organizations: [{ slug: "shops" }], hasMore: false, nextCursor: null });
+  const projects = envelope({
+    projects: [{ slug: "checkout" }, { slug: "billing" }],
+    hasMore: false,
+    nextCursor: null,
+  });
   expect(plugin.run({ ...input, results: [orgs, projects] })).toEqual({
     done: {
       data: { choose: "project", options: ["billing", "checkout"], scope: { org: "shops" } },
@@ -105,7 +114,7 @@ test("setup returns ambiguous choices before testing a complete target", () => {
       ...input,
       results: [
         orgs,
-        [projects[0]],
+        envelope({ projects: [{ slug: "checkout" }], hasMore: false, nextCursor: null }),
         [{ name: "prod" }],
         { slug: "checkout", id: "21", organization: { slug: "shops" } },
         { name: "prod" },
@@ -116,46 +125,47 @@ test("setup returns ambiguous choices before testing a complete target", () => {
 });
 
 test("directory pagination reuses only the bounded cursor, never the supplied URL", () => {
-  const page = (header: string) =>
+  const cursor = "a".repeat(511) + "=";
+  const page = (nextCursor: unknown) =>
     plugin.run({
       operation: "configure",
       resource: {},
       now,
       args: {},
-      results: [[]],
-      links: [header],
+      results: [envelope({ organizations: [], hasMore: true, nextCursor })],
     });
-  const cursor = "a".repeat(511) + "=";
-  for (const quote of ["", '"']) {
-    expect(
-      page(`<https://wrong.invalid/>; rel=next; results=true; cursor=${quote}${cursor}${quote}`),
-    ).toEqual({
-      call: { operation: "organizations", params: {}, query: { cursor }, body: null },
-    });
-  }
-  expect(() =>
-    page(`<https://wrong.invalid/>; rel=next; results=true; cursor=${cursor}x`),
-  ).toThrow();
+  expect(page(cursor)).toMatchObject({
+    call: {
+      operation: "organizations",
+      params: {},
+      query: {},
+      body: { params: { name: "find_organizations", arguments: { cursor } } },
+    },
+  });
+  for (const bad of [null, "", cursor + "x", "bad\u0000cursor", 4])
+    expect(() => page(bad)).toThrow();
 });
 
-test("generated setup projects only the next cursor from broker Link headers", () => {
-  const page = (links: string) =>
+test("generated setup projects only the next cursor from the MCP response", () => {
+  const page = (value: unknown) =>
     plugin.run({
       operation: "setup_organizations",
       args: {},
-      results: [{ rows: [{ slug: "northstar" }], links }],
+      results: [envelope(value)],
     });
   expect(
-    page(
-      '<https://other.invalid/>; rel="previous"; cursor="old",<https://other.invalid/>; rel="next"; results="true"; cursor="next="',
-    ),
+    page({ organizations: [{ slug: "northstar" }], hasMore: true, nextCursor: "next=" }),
   ).toEqual({
     done: {
-      data: { items: [{ slug: "northstar", name: "northstar" }], complete: true, cursor: "next=" },
+      data: {
+        items: [{ slug: "northstar", name: "northstar" }],
+        complete: false,
+        cursor: "next=",
+      },
       link: "",
     },
   });
-  expect(() => page('<https://other.invalid/>; rel="next"; results="true"')).toThrow();
+  expect(() => page({ organizations: [], hasMore: true, nextCursor: null })).toThrow();
 });
 
 const version = "checkout@1.2.3";
