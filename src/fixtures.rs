@@ -221,7 +221,7 @@ impl Slack for FakeSlack {
     async fn channels(&self) -> Result<Vec<Channel>> {
         Ok(vec![self.channel("C1", None).await?])
     }
-    async fn acknowledge(&self, j: &Job) -> Result<()> {
+    async fn acknowledge(&self, j: &Job) -> Result<bool> {
         if j.root == j.ts {
             self.roots.lock().unwrap().insert(
                 j.root.clone(),
@@ -236,7 +236,7 @@ impl Slack for FakeSlack {
             !self.reject_reaction.load(Ordering::Relaxed),
             "missing scope"
         );
-        Ok(())
+        Ok(true)
     }
     async fn working(&self, j: &Job, status: &str) -> Result<()> {
         self.labels.lock().unwrap().push(status.into());
@@ -674,6 +674,9 @@ pub fn job(root: &str) -> Job {
         scheduled: false,
         mcp_ticket: None,
         paused: Default::default(),
+        claim_ms: 0,
+        delay_ms: 0,
+        claimed: None,
         audience: Default::default(),
         recalled: Default::default(),
         id: uuid::Uuid::new_v4(),

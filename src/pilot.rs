@@ -13,6 +13,7 @@ use tower::ServiceExt;
 
 mod approvals;
 mod checkpoints;
+mod idle;
 mod projects;
 mod scenario;
 mod signals;

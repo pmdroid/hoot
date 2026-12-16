@@ -516,8 +516,8 @@ async fn web_api_verifies_paginated_membership_for_bot_and_actor(db: sqlx::PgPoo
         .await
     });
     client.verify().await?;
-    client.add_owl("C1", TS).await?;
-    client.add_owl("C1", ROOT).await?;
+    assert!(client.add_owl("C1", TS).await?);
+    assert!(!client.add_owl("C1", ROOT).await?);
     assert!(client.add_owl("C1", "100.000003").await.is_err());
     let hits = client.recent("C1", "checkout").await?;
     assert_eq!(
