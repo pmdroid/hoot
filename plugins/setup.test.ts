@@ -60,6 +60,17 @@ test("every bundled provider declares its Apps entry from the SDK", () => {
   }
 });
 
+test("Datadog and Sentry declare their plugin icons", () => {
+  expect(entry(datadog).icon).toEqual({
+    path: expect.stringContaining("M19.57 17.04"),
+    color: "#632CA6",
+  });
+  expect(entry(sentry).icon).toEqual({
+    path: expect.stringContaining("M13.91 2.505"),
+    color: "#362D59",
+  });
+});
+
 test("Linear keeps OAuth, the API key path and write consent", () => {
   expect(auth(linear)).toEqual([
     ["linear", "oauth2"],
