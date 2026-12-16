@@ -4,6 +4,7 @@ import { Memory, description } from "./Memory";
 import { Activation } from "./Activation";
 import { Admins } from "./Admins";
 import { OpenRouter } from "./OpenRouter";
+import { InstallApps } from "./InstallApps";
 import { Apps, Overview } from "./Overview";
 import { AppSetup } from "./AppSetup";
 import { client } from "./api";
@@ -28,6 +29,8 @@ function content(page: Page) {
       return <OpenRouter />;
     case "home":
       return <Overview />;
+    case "plugins":
+      return <InstallApps />;
     case "apps":
       return <Apps />;
     case "activation":
@@ -65,6 +68,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
   const signal = controller.signal;
   const request = useMemo(() => client(signal, session.csrf), [signal, session.csrf]);
   const selected =
+    page === "plugins" ||
     page === "github" ||
     page === "openrouter" ||
     page === "sentry" ||
@@ -87,6 +91,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
       : ["Welcome, " + session.name.split(" ")[0], "Set up Hoot for " + session.team + "."],
     memory: ["Memory", description],
     projects: ["Projects", projectDescription],
+    plugins: ["Plugins", session.team + " · Installation and channel access"],
     apps: ["Apps", session.team + " · Shared workspace connections"],
     activation: [active ? "Team replies" : "Activate Hoot", session.team + " · Slack channels"],
     admins: ["Hoot admins", session.team + " · Dashboard roles"],
@@ -183,7 +188,9 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
       <main key={view.key}>
         <div className="banner">
           <div className="row">
-            {selected !== page && !appId(page) && <Mark name={page} size={42} />}
+            {selected !== page && page !== "plugins" && !appId(page) && (
+              <Mark name={page} size={42} />
+            )}
             <Heading>{heading}</Heading>
           </div>
           <p>{subtitle}</p>

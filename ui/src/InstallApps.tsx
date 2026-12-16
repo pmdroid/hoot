@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { encode, safeLocation, type RegistrationReview } from "./setup";
-import { Notice, PluginMark, useDashboard } from "./shared";
+import { Badge, Notice, PluginMark, useDashboard } from "./shared";
 
 type Pending = { id: string; plugin: string; source: string };
 type Evidence = { account?: string; integrity?: string; reference?: string; notes?: string };
@@ -271,7 +271,7 @@ function ReviewDetails({
 }
 
 export function InstallApps() {
-  const { request, settings, write, busy, reload } = useDashboard();
+  const { request, settings, write, busy, reload, navigate } = useDashboard();
   const [inventory, setInventory] = useState<Inventory>();
   const [review, setReview] = useState<Review>();
   const [error, setError] = useState<unknown>();
@@ -312,26 +312,36 @@ export function InstallApps() {
     setInventory(await request<Inventory>("apps/installs"));
     await inspect(id);
   }
-  function commit(input: object) {
+  function commit(input: object, destination: "apps" | "plugins" = "plugins") {
     void run(async () => {
       await request("apps/installs", input);
-      reload("Plugin change committed.", "apps");
+      reload("Plugin change committed.", destination);
     });
   }
   return (
-    <section className="panel pad stack" aria-label="Plugin installation">
-      <div className="between">
-        <h2>Installed plugins</h2>
-        <button
-          className="button"
-          disabled={busy}
-          onClick={() => {
-            setOpen(!open);
-            setReview(undefined);
-          }}
-        >
-          {open ? "Close" : "Install or update"}
+    <section className="stack" aria-label="Plugin installation">
+      <div className="between actions">
+        <button className="link" disabled={busy} onClick={() => navigate("apps")}>
+          ← Back to apps
         </button>
+        <div className="actions">
+          {((inventory?.installed.length ?? 0) > 0 || error != null) && (
+            <button className="button" disabled={busy} onClick={() => reload(undefined, "plugins")}>
+              Refresh status
+            </button>
+          )}
+          <button
+            className="button primary"
+            aria-expanded={open}
+            disabled={busy}
+            onClick={() => {
+              setOpen(!open);
+              setReview(undefined);
+            }}
+          >
+            {open ? "Close" : "Install or update"}
+          </button>
+        </div>
       </div>
       {matches && (
         <details>
@@ -380,11 +390,6 @@ export function InstallApps() {
             {!matches.length && <p>No matching plugins</p>}
           </div>
         </details>
-      )}
-      {((inventory?.installed.length ?? 0) > 0 || error != null) && (
-        <button className="button" disabled={busy} onClick={() => reload(undefined, "apps")}>
-          Refresh status
-        </button>
       )}
       {error != null && <Notice error={error} />}
       <fieldset className="stack" disabled={busy}>
@@ -477,15 +482,20 @@ export function InstallApps() {
               setOpen(false);
             }}
             onApprove={() =>
-              commit({
-                action: "approve",
-                id: review.id,
-                digest: review.digest,
-                approve_capabilities: true,
-              })
+              commit(
+                {
+                  action: "approve",
+                  id: review.id,
+                  digest: review.digest,
+                  approve_capabilities: true,
+                },
+                review.action === "install" ? "apps" : "plugins",
+              )
             }
           />
         )}
+        {inventory && <h2>Installed plugins</h2>}
+        {inventory?.installed.length === 0 && <p>No plugins installed yet.</p>}
         {inventory?.installed.map((item) => {
           const { plugin, revision, connection } = item;
           const enabled = item.state === "enabled";
@@ -493,22 +503,33 @@ export function InstallApps() {
           const pending = inventory.workers.filter(
             (w) => w && (enabled ? w[plugin] !== revision : plugin in w),
           ).length;
+          const entry = inventory.discovery?.find(
+            (d) => d.plugin === plugin && d.digest === item.digest,
+          );
           return (
-            <div className="stack divider" key={plugin}>
-              <strong>
-                {plugin} {item.version} · {item.source}
-              </strong>
-              <span>
-                Committed revision {revision} · {item.state} ·{" "}
-                {!inventory.workers.length
-                  ? "Waiting for workers"
-                  : pending
-                    ? pending + " pending activation"
-                    : !incompatible
-                      ? "Workers current"
-                      : ""}{" "}
-                {incompatible ? incompatible + " incompatible or unavailable workers" : ""}
-              </span>
+            <div className="panel pad stack" key={plugin}>
+              <div className="between actions">
+                <div className="row">
+                  <PluginMark icon={entry?.icon} name={plugin} />
+                  <div className="tight">
+                    <strong>
+                      {entry?.name || plugin} {item.version}
+                    </strong>
+                    <small>
+                      {item.source} · Committed revision {revision} ·{" "}
+                      {!inventory.workers.length
+                        ? "Waiting for workers"
+                        : pending
+                          ? pending + " pending activation"
+                          : !incompatible
+                            ? "Workers current"
+                            : ""}{" "}
+                      {incompatible ? incompatible + " incompatible or unavailable workers" : ""}
+                    </small>
+                  </div>
+                </div>
+                <Badge on={enabled}>{item.state}</Badge>
+              </div>
               {item.update?.failed && (
                 <p>
                   Update check failed. Hoot will retry automatically. Any displayed update is
@@ -531,7 +552,106 @@ export function InstallApps() {
                   </button>
                 </div>
               )}
-              <div className="row">
+              <div className="between actions divider">
+                <div className="tight">
+                  <strong>Channel access</strong>
+                  <small>
+                    {item.channels.length
+                      ? "Approved channels · " +
+                        item.channels
+                          .map((id) => {
+                            const name = settings.channels?.find((c) => c.id === id)?.name;
+                            const access = item.write_channels?.includes(id)
+                              ? "read and write"
+                              : "read only";
+                            return (name ? "#" + name : id) + " (" + access + ")";
+                          })
+                          .join(", ")
+                      : "No channel access"}
+                  </small>
+                </div>
+                {enabled && connection && item.writes && item.oauth && (
+                  <button
+                    className="button"
+                    onClick={() =>
+                      void run(async () => {
+                        if (
+                          item.channels.length &&
+                          !window.confirm(
+                            "Reauthorizing can change the connected account. You’ll need to reapprove " +
+                              plugin +
+                              " in " +
+                              item.channels.join(", ") +
+                              ". Continue?",
+                          )
+                        )
+                          return;
+                        const { location } = await request<{ location: string }>(
+                          "plugins/" + encodeURIComponent(plugin) + "/authorize",
+                          { writes: true, redirect: true },
+                        );
+                        const destination = safeLocation(location);
+                        if (!destination) throw new Error("Invalid authorization destination.");
+                        window.location.assign(destination);
+                      })
+                    }
+                  >
+                    Authorize writes with OAuth
+                  </button>
+                )}
+              </div>
+              {enabled && connection && (
+                <form
+                  className="actions plugin-access"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const data = new FormData(e.currentTarget);
+                    const channel = String(data.get("channel")).trim();
+                    const access = String(data.get("access"));
+                    const message =
+                      access === "disabled"
+                        ? "Disable " + plugin + " in " + channel + "?"
+                        : "Allow everyone in " +
+                          channel +
+                          " to use " +
+                          plugin +
+                          (access === "write"
+                            ? " for reads and confirmed writes"
+                            : " for reads only") +
+                          "? This activates Hoot in this channel.";
+                    if (window.confirm(message))
+                      void run(async () => {
+                        await request("settings/activate", {
+                          revision: settings.revision,
+                          channel,
+                          plugin: { id: plugin, revision, connection, access },
+                        });
+                        reload("Channel access updated.", "plugins");
+                      });
+                  }}
+                >
+                  <label>
+                    Slack channel ID
+                    <input
+                      required
+                      pattern="C[A-Z0-9]+"
+                      name="channel"
+                      list="plugin-channels"
+                      placeholder="C012345"
+                    />
+                  </label>
+                  <label>
+                    Channel access
+                    <select aria-label="Channel access" name="access" defaultValue="read">
+                      <option value="disabled">Disabled</option>
+                      <option value="read">Read only</option>
+                      {item.writes && <option value="write">Read and write</option>}
+                    </select>
+                  </label>
+                  <button className="button">Save channel access</button>
+                </form>
+              )}
+              <div className="actions divider">
                 <button
                   className="button"
                   onClick={() =>
@@ -568,100 +688,6 @@ export function InstallApps() {
                   Uninstall
                 </button>
               </div>
-              <small>
-                {item.channels.length
-                  ? "Approved channels · " +
-                    item.channels
-                      .map(
-                        (id) =>
-                          id +
-                          (item.write_channels?.includes(id)
-                            ? " (read and write)"
-                            : " (read only)"),
-                      )
-                      .join(", ")
-                  : "No channel access"}
-              </small>
-              {enabled && connection && item.writes && item.oauth && (
-                <button
-                  className="button"
-                  onClick={() =>
-                    void run(async () => {
-                      if (
-                        item.channels.length &&
-                        !window.confirm(
-                          "Reauthorizing can change the connected account. You’ll need to reapprove " +
-                            plugin +
-                            " in " +
-                            item.channels.join(", ") +
-                            ". Continue?",
-                        )
-                      )
-                        return;
-                      const { location } = await request<{ location: string }>(
-                        "plugins/" + encodeURIComponent(plugin) + "/authorize",
-                        { writes: true, redirect: true },
-                      );
-                      const destination = safeLocation(location);
-                      if (!destination) throw new Error("Invalid authorization destination.");
-                      window.location.assign(destination);
-                    })
-                  }
-                >
-                  Authorize writes with OAuth
-                </button>
-              )}
-              {enabled && connection && (
-                <form
-                  className="row"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const data = new FormData(e.currentTarget);
-                    const channel = String(data.get("channel")).trim();
-                    const access = String(data.get("access"));
-                    const message =
-                      access === "disabled"
-                        ? "Disable " + plugin + " in " + channel + "?"
-                        : "Allow everyone in " +
-                          channel +
-                          " to use " +
-                          plugin +
-                          (access === "write"
-                            ? " for reads and confirmed writes"
-                            : " for reads only") +
-                          "? This activates Hoot in this channel.";
-                    if (window.confirm(message))
-                      void run(async () => {
-                        await request("settings/activate", {
-                          revision: settings.revision,
-                          channel,
-                          plugin: { id: plugin, revision, connection, access },
-                        });
-                        reload("Channel access updated.", "apps");
-                      });
-                  }}
-                >
-                  <label>
-                    Slack channel ID
-                    <input
-                      required
-                      pattern="C[A-Z0-9]+"
-                      name="channel"
-                      list="plugin-channels"
-                      placeholder="C012345"
-                    />
-                  </label>
-                  <label>
-                    Channel access
-                    <select aria-label="Channel access" name="access" defaultValue="read">
-                      <option value="disabled">Disabled</option>
-                      <option value="read">Read only</option>
-                      {item.writes && <option value="write">Read and write</option>}
-                    </select>
-                  </label>
-                  <button className="button">Save channel access</button>
-                </form>
-              )}
             </div>
           );
         })}

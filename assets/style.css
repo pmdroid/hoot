@@ -190,6 +190,8 @@ nav button[aria-current], nav button:hover { color: var(--accent); border-color:
 .cards section { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; padding: 20px }
 .cards section p { flex: 1; font-size: 13px }
 .cards .between { width: 100% }
+.plugin-access { align-items: end }
+.plugin-access label { min-width: 0; max-width: 100% }
 form { margin: 0 }
 fieldset { border: none; padding: 0; margin: 0; min-width: 0 }
 label, .label { font-weight: 600; font-size: 13px }
