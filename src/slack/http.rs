@@ -29,7 +29,7 @@ fn verified(headers: &HeaderMap, secret: &str, body: &[u8]) -> Option<()> {
         return None;
     }
     let mut tag = [0; 32];
-    for (byte, pair) in tag.iter_mut().zip(hex.chunks_exact(2)) {
+    for (byte, pair) in tag.iter_mut().zip(hex.as_chunks::<2>().0) {
         *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).ok()?;
