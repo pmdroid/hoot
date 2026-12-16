@@ -32,14 +32,21 @@ export default defineHttpPlugin("cursor", {
     }),
   },
   repositories: {
-    project: (d) => {
+    project: (d, a) => {
+      const target = a.repository ? required(a.repository, repo).toLowerCase() : null;
       const items = rows(d)
         .map((r) => r.url)
         .filter(
           (u) =>
-            typeof u === "string" && u.startsWith("https://github.com/") && repo.test(u.slice(19)),
+            typeof u === "string" &&
+            u.startsWith("https://github.com/") &&
+            repo.test(u.slice(19)) &&
+            (!target || u.slice(19).toLowerCase() === target),
         );
-      return { repositories: items.slice(0, 100), more: items.length > 100 };
+      return {
+        repositories: items.slice(0, 100),
+        more: items.length > 100 || Boolean(d.nextCursor || d.hasMore || d.partial),
+      };
     },
   },
   agents: {

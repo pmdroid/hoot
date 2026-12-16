@@ -9,6 +9,10 @@ Install this plugin on a Hoot release with SDK argument paths. It uses [Cloud Ag
 3. Open the Cursor Cloud Agents card in Apps. Paste the API key, test it and save. The test lists models and starts no work.
 4. Share the connection with the intended Slack channel. Read access allows listing repositories, models and recent agents and checking a run. Write access also allows launching, following up and cancelling. Keep confirmation enabled for billable operations.
 
+## CI fixes
+
+For an explicit handoff with a known repository, job and failing location, Hoot can propose a task directly. Cursor checks access on launch. The optional `repository` filter on `cursor_list_repositories` matches owner/repo case-insensitively across the returned response before applying the 100-row limit. Missing entries do not establish access denial.
+
 ## Slack examples
 
 - “@Hoot use Cursor to add setup instructions to example/docs from main. Run the docs tests and open a PR.”

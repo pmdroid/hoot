@@ -1,6 +1,10 @@
 import { definePlugin, defineSkill } from "@pmdroid/hoot";
 import { defineTools, tool, utf8, z } from "@pmdroid/hoot/tools";
 import plugin from "./index.js";
+const repository = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/)
+  .describe("Exact GitHub owner/repo, without URL prefix.");
 const agent_id = z
   .string()
   .regex(/^bc-[A-Za-z0-9_-]{1,77}$/)
@@ -27,7 +31,7 @@ const tools = defineTools({
   displayName: "Cursor Cloud Agents",
   description: "Delegate coding work on GitHub repositories and track Cursor runs.",
   instructions:
-    "Use Cursor only for explicit coding delegation. Confirm repository and task. Report the agent and run IDs. Never claim a PR exists without a verified result.",
+    "Use Cursor only for explicit coding delegation. For delegated CI fixes, propose start_task as soon as the repository and failure location are known. Skip repository listing and source searches. Report the agent and run IDs. Never claim a PR exists without a verified result.",
   tools: [
     tool({
       ...read,
@@ -43,8 +47,8 @@ const tools = defineTools({
       name: "list_repositories",
       operation: "repositories",
       description:
-        "Find GitHub repositories available to the Cursor account. Rate limited. Skip for an explicit repository.",
-      input: z.strictObject({}),
+        "Discover repositories. Optional owner/repo filter runs before the 100-row cap. A miss cannot establish denial. Skip this lookup for a known launch target.",
+      input: z.strictObject({ repository: repository.optional() }),
       example: {},
       output: z.strictObject({
         repositories: z.array(z.string().max(180)).max(100),
@@ -84,12 +88,9 @@ const tools = defineTools({
       name: "start_task",
       operation: "launch",
       description:
-        "Start a billable Cursor Cloud Agent in a new branch with automatic PR creation. Use only for explicit implementation requests.",
+        "Start a billable Cursor Cloud Agent in a new branch with automatic PR creation. For explicit CI fixes pass the known repo, failing job and file:line directly. Cursor checks access and reads the code.",
       input: z.strictObject({
-        repository: z
-          .string()
-          .regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/)
-          .describe("Exact GitHub owner/repo, without URL prefix."),
+        repository,
         prompt,
         ref: z
           .string()
