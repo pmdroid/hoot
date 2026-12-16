@@ -38,7 +38,7 @@ pub(crate) async fn local(
                     data,
                     link: String::new(),
                 })
-                .map_err(|_| Failure::Revoked);
+                .map_err(crate::policy::audience::failure);
         }
         SlackSearch(_) | SlackHistory(_) => Operation::SlackRead,
         Mockup(_) | Render(_) => Operation::Upload,
@@ -46,7 +46,7 @@ pub(crate) async fn local(
     };
     worker::authorized(app, j, &[op])
         .await
-        .map_err(|_| Failure::Revoked)?;
+        .map_err(crate::policy::audience::failure)?;
     let w = queue::live_workspace(app, j)
         .await
         .map_err(|_| Failure::Revoked)?;
