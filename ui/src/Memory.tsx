@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError } from "./api";
 import { Markdown } from "./Markdown";
 import type { Request } from "./types";
@@ -14,6 +14,7 @@ type FileInfo = {
   path: string;
   channel: string;
   updated_at: string;
+  revision?: number;
 };
 type Results = {
   items: (FileInfo & { snippet: string })[];
@@ -27,15 +28,17 @@ type Note = FileInfo & {
   link?: { label: string; url: string };
   learned_at: string;
   source_message_ts: string[];
-  revisions: { id: string; updated_at: string }[];
+  revisions: { id: string; revision?: number; updated_at: string }[];
 };
 
 function date(value: string) {
   return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
+type Loaded = { request: Request; path: string; data?: Results | Note; error?: string };
+
 function useMemory(request: Request, path: string) {
-  const [result, setResult] = useState<{ path: string; data?: Results | Note; error?: string }>();
+  const [result, setResult] = useState<Loaded>();
   const [attempt, retry] = useState(0);
   useEffect(() => {
     let controller: AbortController;
@@ -54,13 +57,14 @@ function useMemory(request: Request, path: string) {
       )
         .then((data) => {
           if (signal.aborted) return;
-          setResult({ path, data });
+          setResult({ request, path, data });
           timer = window.setTimeout(() => load(false), 60000);
         })
         .catch((error) => {
           if (signal.aborted) return;
           const status = error instanceof ApiError ? error.status : 0;
           setResult({
+            request,
             path,
             error:
               status === 404
@@ -86,17 +90,24 @@ function useMemory(request: Request, path: string) {
       document.removeEventListener("visibilitychange", refresh);
     };
   }, [request, path, attempt]);
-  return { ...(result?.path === path ? result : {}), retry: () => retry((n) => n + 1) };
+  const current = result && result.request === request && result.path === path ? result : undefined;
+  return { ...current, retry: () => retry((n) => n + 1) };
 }
 
-const empty = { q: "", topic: "", channel: "", offset: 0 };
+const empty = { q: "", topic: "", channel: "", path: "", offset: 0 };
 type Filters = typeof empty;
 
-function listing({ q, channel, topic, offset }: Filters) {
+function initialFilters(): Filters {
+  const path = new URLSearchParams(location.search).get("path") || "";
+  return path ? { ...empty, path } : empty;
+}
+
+function listing({ q, channel, topic, path, offset }: Filters) {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (q) params.set("q", q);
   if (channel) params.set("channel", channel);
   if (topic) params.set("topic", topic);
+  if (path) params.set("path", path);
   return "memory?" + params;
 }
 
@@ -107,8 +118,15 @@ function destination() {
 
 export function Memory({ request }: { request: Request }) {
   const [{ id, revision }, select] = useState(destination);
-  const [filters, setFilters] = useState(empty);
+  const [filters, setFilters] = useState(initialFilters);
   const [search, setSearch] = useState("");
+  const [resolving, setResolving] = useState<{
+    request: Request;
+    path: string;
+    error?: string;
+  }>();
+  const pathController = useRef<AbortController | undefined>(undefined);
+  const resolution = resolving?.request === request ? resolving : undefined;
   const reading = !!(id || revision);
   const valid = uuid.test(id) && (!revision || uuid.test(revision));
   const path = reading
@@ -127,6 +145,7 @@ export function Memory({ request }: { request: Request }) {
       : "/?memory";
     history.replaceState(null, "", next);
   }, [id, revision]);
+  useEffect(() => () => pathController.current?.abort(), [request]);
   useEffect(() => {
     const timeout = window.setTimeout(
       () => setFilters((f) => (f.q === search ? f : { ...f, q: search, offset: 0 })),
@@ -134,10 +153,46 @@ export function Memory({ request }: { request: Request }) {
     );
     return () => window.clearTimeout(timeout);
   }, [search]);
-
   function open(id = "", revision = "") {
+    pathController.current?.abort();
+    setResolving(undefined);
     select({ id, revision });
     window.scrollTo(0, 0);
+  }
+  function filterPath(next: string) {
+    setFilters((f) => ({ ...f, path: next, offset: 0 }));
+  }
+  async function openPath(logical: string) {
+    pathController.current?.abort();
+    const controller = new AbortController();
+    pathController.current = controller;
+    setResolving({ request, path: logical });
+    try {
+      const page = await request<Results>(
+        "memory?" + new URLSearchParams({ path: logical, limit: "1", offset: "0" }),
+        undefined,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
+      );
+      if (controller.signal.aborted) return;
+      const item = page.items.find((candidate) => candidate.path === logical);
+      if (!item || !uuid.test(item.id)) {
+        setResolving({ request, path: logical, error: "This note is unavailable." });
+        return;
+      }
+      setResolving(undefined);
+      open(item.id);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const status = error instanceof ApiError ? error.status : 0;
+      setResolving({
+        request,
+        path: logical,
+        error:
+          status === 401 || status === 403
+            ? "Memory access has ended. Sign in again or check your Slack access."
+            : "This note is unavailable.",
+      });
+    }
   }
   function filter(key: "topic" | "channel", label: string) {
     const choices = Object.keys(
@@ -149,7 +204,9 @@ export function Memory({ request }: { request: Request }) {
         {label}
         <select
           value={selected}
-          onChange={(event) => setFilters({ ...filters, [key]: event.target.value, offset: 0 })}
+          onChange={(event) =>
+            setFilters({ ...filters, [key]: event.target.value, path: "", offset: 0 })
+          }
         >
           <option value="">All {key}s</option>
           {selected && !choices.includes(selected) && (
@@ -162,7 +219,7 @@ export function Memory({ request }: { request: Request }) {
       </label>
     );
   }
-  const filtered = !!(search || filters.channel || filters.topic);
+  const filtered = !!(search || filters.channel || filters.topic || filters.path);
   return (
     <section className="stack memory" aria-label="Notes">
       {reading ? (
@@ -216,22 +273,180 @@ export function Memory({ request }: { request: Request }) {
       ) : !data ? (
         <p role="status">Loading notes…</p>
       ) : results ? (
-        <Index
-          results={results}
-          filtered={filtered}
-          open={open}
-          offset={filters.offset}
-          turn={(offset) => {
-            setFilters({ ...filters, offset });
-            window.scrollTo(0, 0);
-          }}
-        />
+        <>
+          <Overview
+            results={results}
+            filters={filters}
+            filterPath={filterPath}
+            openPath={openPath}
+            resolving={resolution}
+          />
+          <Index
+            results={results}
+            filtered={filtered}
+            open={open}
+            offset={filters.offset}
+            turn={(offset) => {
+              setFilters({ ...filters, offset });
+              window.scrollTo(0, 0);
+            }}
+          />
+        </>
       ) : (
         "markdown" in data &&
         data.id === id && (
           <Reader note={data} revision={revision} choose={(value) => open(id, value)} />
         )
       )}
+    </section>
+  );
+}
+
+type Branch = { count: number; files: Results["items"]; dirs: Map<string, Branch> };
+
+function branches(results: Results) {
+  const root: Branch = { count: results.total, files: [], dirs: new Map() };
+  for (const [topic, count] of Object.entries(results.topics)) {
+    let node = root;
+    for (const part of topic.split("/").filter(Boolean)) {
+      let child = node.dirs.get(part);
+      if (!child) {
+        child = { count: 0, files: [], dirs: new Map() };
+        node.dirs.set(part, child);
+      }
+      node = child;
+    }
+    node.count += count;
+  }
+  for (const item of results.items) {
+    const parts = item.path.split("/").slice(0, -1);
+    let node = root;
+    for (const part of parts) {
+      let child = node.dirs.get(part);
+      if (!child) {
+        child = { count: 0, files: [], dirs: new Map() };
+        node.dirs.set(part, child);
+      }
+      node = child;
+    }
+    node.files.push(item);
+  }
+  return root;
+}
+
+function TreeBranch({
+  name,
+  prefix,
+  node,
+  depth,
+  filters,
+  filterPath,
+  openPath,
+  resolving,
+}: {
+  name: string;
+  prefix: string;
+  node: Branch;
+  depth: number;
+  filters: Filters;
+  filterPath: (path: string) => void;
+  openPath: (path: string) => void;
+  resolving?: { path: string; error?: string };
+}) {
+  return (
+    <li>
+      <div className="row">
+        <button
+          className="link"
+          aria-label={prefix}
+          aria-pressed={filters.path === prefix}
+          onClick={() => filterPath(prefix)}
+        >
+          {name}
+        </button>
+        {depth === 0 && node.count > 0 && <small>{node.count}</small>}
+      </div>
+      {(node.dirs.size > 0 || node.files.length > 0) && (
+        <ul className="plain stack memory-branch">
+          {Array.from(node.dirs, ([child, branch]) => (
+            <TreeBranch
+              key={prefix + "/" + child}
+              name={child}
+              prefix={prefix + "/" + child}
+              node={branch}
+              depth={depth + 1}
+              filters={filters}
+              filterPath={filterPath}
+              openPath={openPath}
+              resolving={resolving}
+            />
+          ))}
+          {node.files.map((file) => (
+            <li key={file.id}>
+              <a
+                href={"?memory&path=" + encodeURIComponent(file.path)}
+                aria-label={file.title + " — " + file.path}
+                aria-disabled={resolving?.path === file.path}
+                onClick={(event) => {
+                  event.preventDefault();
+                  openPath(file.path);
+                }}
+              >
+                <code>{file.path}</code>
+              </a>
+            </li>
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+function Overview({
+  results,
+  filters,
+  filterPath,
+  openPath,
+  resolving,
+}: {
+  results: Results;
+  filters: Filters;
+  filterPath: (path: string) => void;
+  openPath: (path: string) => void;
+  resolving?: { path: string; error?: string };
+}) {
+  const root = branches(results);
+  return (
+    <section className="panel pad stack memory-overview" aria-label="MEMORY.md overview">
+      <div className="between">
+        <div className="tight">
+          <h2>MEMORY.md</h2>
+          <p>Visible notes by topic. Open a logical path to resolve its authorized file.</p>
+        </div>
+        {filters.path && (
+          <button className="link" onClick={() => filterPath("")}>
+            All topics
+          </button>
+        )}
+      </div>
+      <nav aria-label="Memory topic tree">
+        <ul className="plain stack">
+          {Array.from(root.dirs, ([topic, branch]) => (
+            <TreeBranch
+              key={topic}
+              name={topic}
+              prefix={topic}
+              node={branch}
+              depth={0}
+              filters={filters}
+              filterPath={filterPath}
+              openPath={openPath}
+              resolving={resolving}
+            />
+          ))}
+        </ul>
+      </nav>
+      {resolving?.error && <p role="alert">{resolving.error}</p>}
     </section>
   );
 }
@@ -325,6 +540,10 @@ function Reader({
   revision: string;
   choose: (id: string) => void;
 }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    heading.current?.focus({ preventScroll: true });
+  }, [note.id, note.updated_at, revision]);
   const sources = /^C[A-Z0-9]{1,63}$/.test(note.channel)
     ? note.source_message_ts.filter((ts) => /^\d{1,12}\.\d{6}$/.test(ts))
     : [];
@@ -333,16 +552,25 @@ function Reader({
       <article className="panel pad stack">
         <div className="tight">
           <code>{note.path}</code>
-          <h2>{note.title}</h2>
+          <h2 ref={heading} tabIndex={-1}>
+            {note.title}
+          </h2>
           <p>
-            {revision ? "Previous revision" : "Current version"} · Updated {date(note.updated_at)}
+            {revision ? "Previous revision" : "Current version"}
+            {note.revision !== undefined && ` · Revision ${note.revision}`} · Updated{" "}
+            {date(note.updated_at)}
           </p>
         </div>
         <Markdown text={note.markdown} />
         {note.link?.url.startsWith("https://") && (
           <p>
             Saved link ·{" "}
-            <a href={note.link.url} target="_blank" rel="noreferrer noopener">
+            <a
+              href={note.link.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              referrerPolicy="no-referrer"
+            >
               {note.link.label}
             </a>
           </p>
@@ -358,8 +586,15 @@ function Reader({
               ask Hoot in this channel to “forget that” followed by the exact note.
             </p>
           ) : (
-            <p>Learned {date(note.learned_at)}</p>
+            <p>
+              Learned {date(note.learned_at)}. The author or a Hoot admin can ask Hoot in this
+              channel to “forget that” followed by the exact note.
+            </p>
           )}
+          <p>
+            When someone corrects Hoot in a Slack conversation, Hoot revises this note. Earlier
+            versions stay readable under Revision history.
+          </p>
         </div>
         <div className="tight divider">
           <h3>Source conversations</h3>
@@ -388,6 +623,7 @@ function Reader({
               disabled={item.id === revision}
               onClick={() => choose(item.id)}
             >
+              {item.revision !== undefined && `Revision ${item.revision} · `}
               {date(item.updated_at)}
             </button>
           ))}

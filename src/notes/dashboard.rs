@@ -24,6 +24,7 @@ struct Filters {
     q: Option<String>,
     channel: Option<String>,
     topic: Option<String>,
+    path: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -178,6 +179,7 @@ async fn list(
         return Err(invalid());
     }
     let query = query.trim().to_lowercase();
+    let path_filter = filters.path.as_deref().unwrap_or_default();
     let mut items = Vec::new();
     let mut channels = BTreeMap::new();
     let mut topics = BTreeMap::new();
@@ -193,7 +195,16 @@ async fn list(
             continue;
         };
         if filters.channel.as_ref().is_some_and(|c| c != &channel)
-            || filters.topic.as_deref().is_some_and(|t| t != topic)
+            || filters
+                .topic
+                .as_deref()
+                .is_some_and(|t| t != topic && !file.path.starts_with(&format!("{t}/")))
+            || (!path_filter.is_empty()
+                && if path_filter.ends_with(".md") {
+                    file.path != path_filter
+                } else {
+                    file.path != path_filter && !file.path.starts_with(&format!("{path_filter}/"))
+                })
         {
             continue;
         }
@@ -226,6 +237,7 @@ async fn list(
 #[derive(Serialize)]
 struct Revision {
     id: String,
+    revision: i64,
     updated_at: DateTime<Utc>,
 }
 
@@ -237,6 +249,7 @@ struct Document {
     #[serde(skip_serializing_if = "Option::is_none")]
     saved_by: Option<String>,
     title: String,
+    revision: i64,
     markdown: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     link: Option<super::links::Link>,
@@ -292,6 +305,7 @@ async fn read(
         }
         revisions.push(Revision {
             id,
+            revision: version.revision,
             updated_at: version.updated_at,
         });
     }
@@ -303,6 +317,7 @@ async fn read(
         saved_by: author(&file.path, version),
         path: file.path,
         title: version.title.clone(),
+        revision: version.revision,
         markdown: display(&version.markdown),
         link: version.link.clone(),
         learned_at: file.learned_at,

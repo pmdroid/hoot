@@ -28,6 +28,7 @@ type Api = {
   logout: boolean;
   note: typeof fixture.document;
   many: boolean;
+  nested: boolean;
 };
 const test = base.extend<{ api: Api }>({
   api: async ({ page, baseURL }, use) => {
@@ -38,6 +39,7 @@ const test = base.extend<{ api: Api }>({
       logout: false,
       note: fixture.document,
       many: false,
+      nested: false,
     };
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -110,10 +112,40 @@ const test = base.extend<{ api: Api }>({
           last_updated: runbook.updated_at,
         });
       }
+      const page = api.nested
+        ? {
+            ...fixture.page,
+            items: [
+              {
+                ...fixture.page.items[0],
+                title: "Nested checkout",
+                path: "services/nested/checkout.md",
+              },
+            ],
+            total: 1,
+            channels: { C1: 1 },
+            topics: { services: 1 },
+          }
+        : list;
+      if (params.has("path")) {
+        const wanted = params.get("path")!;
+        const items = page.items.filter(
+          (item: { path: string }) =>
+            item.path === wanted || (!wanted.endsWith(".md") && item.path.startsWith(wanted + "/")),
+        );
+        return json({
+          ...page,
+          items,
+          total: items.length,
+          last_updated: items[0]?.updated_at ?? null,
+          channels: items.length ? page.channels : {},
+          topics: items.length ? page.topics : {},
+        });
+      }
       if (params.get("q") === "unknown") return json(fixture.empty);
       if (params.get("q") === "checkout" || params.has("channel") || params.has("topic"))
-        return json(fixture.page);
-      return json(list);
+        return json(api.nested ? page : fixture.page);
+      return json(page);
     });
     await use(api);
     expect(errors).toEqual([]);
@@ -295,4 +327,54 @@ test("a reviewed bookmark stays separate from Markdown and is never prefetched",
   await page.reload();
   await expect(page.locator("article")).toBeVisible();
   await expect(bookmark).toHaveCount(0);
+});
+
+test("a nested topic resolves through the API and focuses the reader heading", async ({
+  page,
+  api,
+}) => {
+  api.nested = true;
+  api.note = {
+    ...fixture.document,
+    path: "services/nested/checkout.md",
+    title: "Nested checkout",
+  };
+  await page.goto("/?memory");
+  const path = page.getByRole("link", { name: "services/nested/checkout.md" });
+  await path.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "Nested checkout" })).toBeFocused();
+  await expect(page.locator("article strong")).toHaveText("Checkout");
+  expect(api.reads.some((read) => read.includes("path=services%2Fnested%2Fcheckout.md"))).toBe(
+    true,
+  );
+  expect(page.url()).toContain("memory=" + fixture.document.id);
+  await readOnly(page);
+});
+
+test("a path filter requests only the selected page", async ({ page, api }) => {
+  await page.goto("/?memory");
+  await page.getByRole("button", { name: "runbooks", exact: true }).click();
+  await expect.poll(() => api.reads.at(-1)).toContain("path=runbooks");
+  expect(api.reads.at(-1)).toContain("limit=10&offset=0");
+  await expect(page.getByText("Worker recovery")).toBeVisible();
+  await expect(page.getByText("Checkout ownership")).toHaveCount(0);
+});
+
+test("long code blocks stay inside a narrow viewport", async ({ page, api }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  api.note = {
+    ...fixture.document,
+    markdown: "```\n" + "x".repeat(400) + "\n```",
+  };
+  await page.goto("/?memory=" + fixture.document.id);
+  await expect(page.locator("pre code")).toHaveText("x".repeat(400));
+  const fit = await page.evaluate(() => ({
+    viewport: innerWidth,
+    page: document.documentElement.scrollWidth,
+    block: document.querySelector("pre")!.getBoundingClientRect().right,
+  }));
+  expect(fit.page).toBeLessThanOrEqual(fit.viewport);
+  expect(fit.block).toBeLessThanOrEqual(fit.viewport);
+  await expect(page.getByRole("heading", { name: "Checkout ownership" })).toBeFocused();
 });
