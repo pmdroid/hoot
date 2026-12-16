@@ -1490,7 +1490,9 @@ async fn adding_sources_preserves_live_channel_until_individual_approval(db: PgP
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool) -> Result<()> {
+async fn socket_and_http_buttons_validate_receipt_actor_expiry_and_first_click(
+    db: PgPool,
+) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
     for (i, verb) in ["confirm", "cancel", "expired"].into_iter().enumerate() {
@@ -1525,7 +1527,7 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
             .bind(id)
             .execute(&p.app.db)
             .await?;
-            slack::commit(&p.app, &click("U2", &ts, "confirm")).await?;
+            slack::tests::click(&p.app, &click("U2", &ts, "confirm")).await;
             assert!(queue::claim(&p.app).await?.is_none());
             continue;
         }
@@ -1535,12 +1537,19 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
         forged["payload"]["container"]["is_ephemeral"] = json!(false);
         forged["payload"]["message"] = json!({"is_ephemeral":true});
         slack::commit(&p.app, &forged).await?;
-        slack::commit(&p.app, &click("U1", &ts, "confirm")).await?;
+        slack::tests::click(&p.app, &click("U1", &ts, "confirm")).await;
         slack::commit(&p.app, &click("U2", "999.000001", "confirm")).await?;
         assert!(queue::claim(&p.app).await?.is_none());
         let first = click("U2", &ts, verb);
-        tokio::try_join!(slack::commit(&p.app, &first), slack::commit(&p.app, &first))?;
-        slack::commit(&p.app, &click("U2", &ts, "confirm")).await?;
+        if verb == "confirm" {
+            tokio::join!(
+                slack::tests::click(&p.app, &first),
+                slack::tests::click(&p.app, &first)
+            );
+        } else {
+            tokio::try_join!(slack::commit(&p.app, &first), slack::commit(&p.app, &first))?;
+        }
+        slack::tests::click(&p.app, &click("U2", &ts, "confirm")).await;
         let read = p.take(Stage::Read).await?;
         worker::process(&p.app, &read).await?;
         if verb == "confirm" {
@@ -1557,7 +1566,7 @@ async fn socket_buttons_validate_receipt_actor_expiry_and_first_click(db: PgPool
         }
         p.step(Stage::Send).await?;
         assert!(queue::edits::update(&p.app, &read).await.is_err());
-        slack::commit(&p.app, &click("U2", &ts, "confirm")).await?;
+        slack::tests::click(&p.app, &click("U2", &ts, "confirm")).await;
         assert!(queue::claim(&p.app).await?.is_none());
         assert_eq!(p.slack.sent.lock().unwrap().len(), i + 1);
         let updates = p.slack.updates.lock().unwrap();

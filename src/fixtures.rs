@@ -18,7 +18,7 @@ pub fn config() -> Config {
         app_id: "A1".into(),
         bot_user_id: "UHOOT".into(),
         generation: 1,
-        app_token: "socket-test".into(),
+        transport: crate::config::SlackTransport::Socket("socket-test".into()),
         bot_token: "bot-test".into(),
         client_id: "client".into(),
         linear_client: Some(("test-client".into(), "test-secret".into())),

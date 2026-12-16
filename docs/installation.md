@@ -282,7 +282,7 @@ If a reverse proxy terminates HTTPS, forward requests to the loopback address, p
 ## 4. Connect the workspace
 
 1. Follow [Set up Slack](slack.md) for the app, scopes, redirect URL and all eight `SLACK_` variables. The bot token, app-level token and sign-in client secret serve different purposes.
-2. Run `hoot check`. It checks database migrations, the Slack bot and saved credentials. A fresh installation also checks the Socket Mode handshake. A passed check still requires a browser login to verify the redirect and sign-in credentials.
+2. Run `hoot check`. It checks database migrations, the Slack bot and saved credentials. A fresh Socket Mode installation also checks the Socket Mode handshake. A passed check still requires a browser login to verify the redirect and sign-in credentials.
 3. Start one instance with `hoot serve`. Open `HOOT_PUBLIC_URL`. Choose **Sign in with Slack** as an active Slack workspace owner or admin and confirm **Claim ownership**. Hoot starts paused.
 4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one data source. Choose an installed plugin or a bundled app such as [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
 5. Invite Hoot to each channel. Open the setup link or **Activation → Add channel**, verify the channel and select its sources. Select **Activate Hoot**. OpenRouter can charge for setup probes and answers.
@@ -337,6 +337,8 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 
 | Event | Outcomes and reasons |
 | --- | --- |
+| `slack.ack` | Acknowledgement time in `elapsed_ms` by `transport` and HTTP `status` when applicable. |
+| `slack.reaction` | The worker reports `added`, `already_reacted` or `failed` for the owl reaction. |
 | `slack.socket` | `connected`, `disconnected` (`refresh_requested`, `slack_warning`, `closed`), `failed` with `attempt` and `delay_ms`, `recovered`, `waiting` (`workspace_not_claimed`). |
 | `slack.admission` | `enqueued` with the new `run_id` (`mention`, `follow_up`, `ambient`, `button`). `ignored`: `channel_not_active`, `mentions_only`, `not_in_thread`, `thread_inactive`, `duplicate`, `policy_denied`, `other_workspace`. `failed`: Slack redelivers the event. |
 | `queue.claim` | `claimed` by a worker. A failed claim names the database `reason`. |
@@ -346,7 +348,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `run.investigate` | `failed` or `partial` with a fixed reason listed below. Failure replies end with `Reference: <first 8 characters of run_id>`. |
 | `run.confirm` | `confirmed`, `cancelled` or `ignored` for a proposal button or command. |
 | `slack.reply` | `sent`, `retry` (`rate_limited`), `rejected` (`slack_error` with Slack's `code`, `reply_too_long`, `stale_installation`) or `uncertain`. A truncated reply has `reason="truncated"`. |
-| `slack.receipt` | The reply was `confirmed` by the API `response` or the Socket Mode `echo`. |
+| `slack.receipt` | The reply was `confirmed` by the API `response` or the Slack `echo`. |
 | `queue.retry` | `scheduled` with `delay_ms`, or `waiting` for a Slack receipt. Hoot never posts the same reply twice. |
 | `queue.lease`, `run.interrupted` | A worker stopped after a lost claim or changed scope (`lease_or_scope_lost`), a deadline (`lease_deadline`), or a database failure (`renew_database`, `renew_timeout`). |
 | `run.finish` | Terminal state: `sent`, `silent`, `cancelled`, `failed`, `exhausted`, `unconfirmed` or `expired` (after 24 hours). |
@@ -522,7 +524,7 @@ To remove the tables, stop newer replicas and run [the handoff rollback](https:/
 
 ### Approved handoff delivery
 
-Apply migration 0028 before enabling handoffs and upgrade all workers together. It extends the existing tables and retains encrypted drafts until the source run is removed. Only eligible answers completed after this migration can supply source evidence. Keep the encryption key consistent across replicas. Enable Socket Mode interactivity and message events for confirmations and delivery receipts.
+Apply migration 0028 before enabling handoffs and upgrade all workers together. It extends the existing tables and retains encrypted drafts until the source run is removed. Only eligible answers completed after this migration can supply source evidence. Keep the encryption key consistent across replicas. Enable Slack interactivity and message events for confirmations and delivery receipts.
 
 A preview parks its source run until a click or expiry. Before calling Slack the worker records `reconcile` in `handoff_destinations`. A successful response or verified bot echo records the reply timestamp. Only a definite rate limit permits another dispatch. If the result remains unknown, check the destination in Slack before starting a new request. Never reset a pending send manually. Keep message text, links and approval identifiers out of diagnostics.
 
@@ -648,7 +650,7 @@ To roll back, stop all replicas and back up the table securely. Run `psql -v ON_
 
 ### Resume Slack requests after MCP login (0038)
 
-Run `hoot migrate` before starting the updated workers. Drain older workers before enabling this flow. All replicas need the same encryption key and status configuration. Enable Slack interactivity with Socket Mode. No public callback URL is required.
+Run `hoot migrate` before starting the updated workers. Drain older workers before enabling this flow. All replicas need the same encryption key and status configuration. Enable interactivity for the configured transport in the [Slack guide](slack.md).
 
 When a gateway sends a structured URL challenge, the requester sees private sign-in links, **I’ve signed in** and **Cancel** in the original thread. Only that requester can use the controls. Access acquired through the gateway can be shared by the channel. If you use only gateway OAuth, click **I’ve signed in** after completing all links. Hoot keeps the original question and tool arguments.
 

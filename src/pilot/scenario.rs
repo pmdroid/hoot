@@ -289,8 +289,8 @@ async fn threads_workers_clock_plugin_and_duplicate_delivery(db: PgPool) -> Resu
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM note_operations WHERE consumed").fetch_one(&s.pilot.app.db).await?;
     let mut dm = super::question(30, "U2", "Remember that I use Gmail for email");
     dm.channel = "D1".into();
-    assert!(worker::direct_message(&s.pilot.app, &dm).await.unwrap().contains("saved"));
-    assert!(worker::direct_message(&s.replica, &dm).await.is_none());
+    assert!(worker::direct_message(&s.pilot.app, &dm).await?.unwrap().contains("saved"));
+    assert!(worker::direct_message(&s.replica, &dm).await?.is_none());
     let after: i64 = sqlx::query_scalar("SELECT count(*) FROM note_operations WHERE consumed").fetch_one(&s.pilot.app.db).await?;
     assert_eq!(after, before + 1);
     // Advancing fixture time excludes the expired file.

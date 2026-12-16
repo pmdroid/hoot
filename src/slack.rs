@@ -13,15 +13,16 @@ pub mod handoff;
 mod markdown;
 mod thread;
 pub use thread::Thread;
-mod socket;
+pub(crate) mod http;
+mod ingress;
 #[cfg(test)]
-pub(crate) use socket::commit;
+pub(crate) use ingress::commit;
 #[cfg(test)]
-pub(crate) use socket::send_invitation;
-pub use socket::{invitations, run};
+pub(crate) use ingress::send_invitation;
+pub use ingress::{invitations, run};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const API: &str = "https://slack.com/api";
 const MAX_PAGES: usize = 100;
@@ -892,8 +893,11 @@ impl Slack for Client {
     }
 
     async fn verify_socket(&self) -> Result<()> {
-        let stream = socket::open(&self.http, &self.config.app_token).await?;
-        socket::probe(stream, &self.config.app_id).await
+        let crate::config::SlackTransport::Socket(token) = &self.config.transport else {
+            return Ok(());
+        };
+        let stream = ingress::open(&self.http, token).await?;
+        ingress::probe(stream, &self.config.app_id).await
     }
 
     async fn member(&self, id: &str) -> Result<Member> {

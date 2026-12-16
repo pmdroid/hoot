@@ -29,6 +29,7 @@ pub const FIELDS: &[&str] = &[
     "cause",
     "code",
     "status",
+    "transport",
     "operation",
     "elapsed_ms",
     "attempt",

@@ -112,7 +112,15 @@ async fn guide(Path(name): Path<String>) -> Response {
 }
 
 pub fn router(app: App) -> Router {
-    Router::new()
+    let mut router = Router::new();
+    if matches!(app.config.transport, crate::config::SlackTransport::Http(_)) {
+        use crate::slack::http;
+        use axum::routing::post;
+        router = router
+            .route("/slack/events", post(http::events))
+            .route("/slack/interactions", post(http::interactions));
+    }
+    router
         .route(
             "/",
             get(|| async { Html(include_str!("../assets/index.html")) }),
