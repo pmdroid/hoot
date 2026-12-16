@@ -204,6 +204,77 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
     Ok(())
 }
 
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn in_run_edit_refreshes_memory_snapshot(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    seed(&p, uuid::Uuid::new_v4()).await?;
+    let job = another_thread(&p, 2).await?;
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(
+            "memory_edit",
+            json!({"path":PATH,"old":"sample-api","new":"new-api","revision":1}),
+        )]),
+        smart_reply("Updated."),
+    ]);
+    worker::process(&p.app, &job).await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].to_string().contains("sample-api"));
+    let recalled = prompts[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("\"MEMORY.md\""))
+        })
+        .unwrap()
+        .to_string();
+    assert!(recalled.contains("new-api") && !recalled.contains("sample-api"));
+    assert_eq!(job.recalled.lock().unwrap()[0].1, 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn revocation_before_resume_removes_restricted_context(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    seed(&p, uuid::Uuid::new_v4()).await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_create_issue",
+        json!({"team":"ENG","title":"Confidential title"}),
+    )]));
+    let id = p.ask(1, "U2", "Create a test issue").await?;
+    assert!(
+        p.providers.prompts.lock().unwrap()[0]
+            .to_string()
+            .contains("sample-api")
+    );
+    sqlx::query("DELETE FROM note_files")
+        .execute(&p.app.db)
+        .await?;
+    let mut event = question(2, "U2", &format!("confirm {id}"));
+    event.mention = true;
+    event.ts = "300.000002".into();
+    assert!(queue::admit(&p.app, &event).await?);
+    let job = p.take(Stage::Read).await?;
+    p.providers.prompts.lock().unwrap().clear();
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("The tracker returned ENG-42 after approval."));
+    worker::process(&p.app, &job).await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(!prompts[0].to_string().contains("sample-api"));
+    Ok(())
+}
+
 #[test]
 fn memory_tools_reject_scope_and_mutation() {
     for (name, args) in [

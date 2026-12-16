@@ -8,6 +8,7 @@ pub(super) struct Context {
     pub(super) scope: Arc<(App, Job)>,
     pub(super) notes: Shared,
     pub(super) failure: Arc<OnceLock<Failure>>,
+    pub(super) recall: Arc<crate::recall::Session>,
 }
 
 impl Context {
@@ -103,6 +104,9 @@ impl Context {
                 }
                 Ok(None) => {}
             }
+        }
+        if matches!(action, Action::SaveNote(_)) {
+            self.recall.invalidate();
         }
         let mut notes = self.notes.lock().unwrap();
         if matches!(

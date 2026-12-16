@@ -100,6 +100,17 @@ impl Initial {
     // Attach only after tool schemas and independently scoped Notes are on
     // the wire. The original user message may include explicit lookup data.
     pub(crate) fn attach(&self, job: &Job, body: &mut Value, cap: usize, smart: bool) {
+        self.attach_with(job, body, cap, smart, None);
+    }
+
+    pub(crate) fn attach_with(
+        &self,
+        job: &Job,
+        body: &mut Value,
+        cap: usize,
+        smart: bool,
+        history_tokens: Option<usize>,
+    ) {
         if (smart || self.discovery.is_none())
             && self.project.is_none()
             && self.thread.is_none()
@@ -167,7 +178,7 @@ impl Initial {
         let (count, tokens) = if smart {
             (self.count.min(3), 800)
         } else {
-            (self.count, summary::RECENT)
+            (self.count, history_tokens.unwrap_or(summary::RECENT))
         };
         let mut checkpoint = self.checkpoint.as_ref().filter(|_| !smart);
         let mut fallback = None;

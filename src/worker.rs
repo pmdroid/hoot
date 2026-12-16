@@ -479,7 +479,14 @@ async fn investigate_with_context(
                 }
                 return Ok(Read::notice(format!("{text}\n\n{receipt}")));
             }
-            if learning::promise(&text) {
+            let claimed = learning::promise(&text)
+                || (notes.memory_failed && !notes.memory_saved && {
+                    let lower = text.to_ascii_lowercase();
+                    ["saved", "stored", "remembered"]
+                        .iter()
+                        .any(|word| lower.contains(word))
+                });
+            if claimed && !notes.memory_saved {
                 text = "I didn’t save anything. This applies only to this thread.".into();
             }
             if notes.setup {

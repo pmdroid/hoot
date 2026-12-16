@@ -80,6 +80,7 @@ pub(crate) struct Budget {
     stats: Arc<agent::Stats>,
     pub(crate) history: Option<Arc<crate::worker::Initial>>,
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
+    pub(crate) recall_session: Option<Arc<crate::recall::Session>>,
 }
 
 impl Budget {
@@ -89,10 +90,15 @@ impl Budget {
             state: Mutex::default(),
             history: None,
             recall: None,
+            recall_session: None,
             deadline,
             tools,
             stats,
         }
+    }
+
+    pub(crate) fn targets(&self) -> crate::recall::Targets {
+        crate::recall::Targets::for_model(self.limits.context, MAX_OUTPUT as usize + 256)
     }
 
     pub(crate) fn snapshot(&self) -> Option<Value> {
@@ -182,7 +188,12 @@ impl Budget {
         } else {
             self.limits.cap()
         };
-        compact::request(body, cap.saturating_sub(256));
+        let target = cap.saturating_sub(256);
+        crate::recall::fit(body, target);
+        compact::request(body, target);
+        if body.to_string().len() > target {
+            trim_system(body, target);
+        }
         let size = body.to_string().len();
         if size + 256 > cap {
             return Err("context_limit");
@@ -206,7 +217,10 @@ impl Budget {
                 _ => return Err("invalid_prompt"),
             }
             if body.to_string().len() > cap {
-                return Err("context_limit");
+                trim_system(body, cap);
+                if body.to_string().len() > cap {
+                    return Err("context_limit");
+                }
             }
         }
         let mut output = MAX_OUTPUT;
@@ -255,6 +269,7 @@ impl Budget {
         {
             return Err(Failure::Model);
         }
+        let targets = self.targets();
         if !final_round && let Some(scope) = &self.recall {
             let cap = self.limits.cap().saturating_sub(256);
             if body.to_string().len() > cap
@@ -266,14 +281,19 @@ impl Budget {
                         .is_some_and(|s| s.starts_with("memory_"))
                 });
             }
-            crate::recall::attach(&scope.0, &scope.1, &mut body, cap).await;
+            if let Some(session) = &self.recall_session {
+                crate::recall::attach_session(session, &scope.0, &scope.1, &mut body, cap, targets)
+                    .await;
+            } else {
+                crate::recall::attach(&scope.0, &scope.1, &mut body, cap).await;
+            }
         }
         if let (Some(initial), Some(scope)) = (&self.history, &self.recall) {
             let mut cap = self.limits.cap().saturating_sub(256);
             if final_round {
                 cap = cap.min(FINAL_BYTES.saturating_sub(256));
             }
-            initial.attach(&scope.1, &mut body, cap, false);
+            initial.attach_with(&scope.1, &mut body, cap, false, Some(targets.history));
         }
         // Registered tool names from Rig's request, never model text.
         let tools = body["tools"].clone();
@@ -577,6 +597,51 @@ impl Budget {
         Ok(format!(
             "Partial answer. {reason}{incomplete} {detail}{missing}"
         ))
+    }
+}
+
+/// A tiny model window keeps the current request intact by shortening trusted
+/// system text only as a last resort after optional context and history.
+fn trim_system(body: &mut Value, max: usize) {
+    loop {
+        let total = body.to_string().len();
+        if total <= max {
+            return;
+        }
+        let excess = total - max;
+        let Some(messages) = body["messages"].as_array_mut() else {
+            return;
+        };
+        let Some(system) = messages.first_mut() else {
+            return;
+        };
+        let changed = match &mut system["content"] {
+            Value::String(text) if !text.is_empty() => {
+                let len = text.len().saturating_sub(excess);
+                let end = text.floor_char_boundary(len);
+                text.truncate(end);
+                true
+            }
+            Value::Array(parts) => {
+                let mut changed = false;
+                for part in parts.iter_mut() {
+                    if let Some(text) = part["text"].as_str()
+                        && !text.is_empty()
+                    {
+                        let len = text.len().saturating_sub(excess);
+                        let end = text.floor_char_boundary(len);
+                        part["text"] = json!(&text[..end]);
+                        changed = true;
+                        break;
+                    }
+                }
+                changed
+            }
+            _ => false,
+        };
+        if !changed {
+            return;
+        }
     }
 }
 
