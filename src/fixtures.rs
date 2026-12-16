@@ -773,7 +773,7 @@ async fn mock_reads(app: &mut App, providers: Arc<FakeProviders>) {
         Json(data).into_response()
     }
     let router = Router::new()
-        .fallback(axum::routing::get(serve))
+        .fallback(axum::routing::get(serve).post(serve))
         .with_state(providers);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     app.http = crate::broker::tests::client();
