@@ -4,6 +4,7 @@ const runs = "/v1/agents/{agent_id}/runs";
 const run = runs + "/{run_id}";
 export default defineAccess({
   plugin: "cursor",
+  noteLinks: { "https://cursor.com/agents/bc-{id}": "Cursor agent run" },
   origins: [api],
   credential: credential.apiKey({
     fields: [{ name: "api_key", kind: "secret", label: "API key", max_bytes: 4096 }],

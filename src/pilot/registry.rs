@@ -1578,12 +1578,30 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
         smart_reply("Done."),
     ]);
     p.ask(3, "U2", "Check bc-first run-one").await?;
+    let before = p.providers.prompts.lock().unwrap().len();
+    p.ask(
+        4,
+        "U2",
+        "this url works <https://cursor.com/agents/bc-123> remember this",
+    )
+    .await?;
+    assert!(
+        p.slack
+            .sent
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .3
+            .contains("Note saved")
+    );
     let prompts = p.providers.prompts.lock().unwrap();
     assert!(
         prompts.last().unwrap()["messages"]
             .to_string()
             .contains("example/docs/pull/45")
     );
+    assert_eq!(prompts.len(), before);
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret-cursor"));
     server.abort();
     Ok(())

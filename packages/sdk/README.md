@@ -376,3 +376,9 @@ Declare both IDs as required strings on the tool. Leave `params` out of the plan
 The broker reads each placeholder from the same-named argument and accepts 1–128 ASCII letters, digits, underscores or hyphens. The reviewed path and HTTP method stay fixed. A write confirmation binds the resolved URL and body.
 
 Use this only for identifiers within a connection whose entire resource set is shared. It cannot replace channel resource restrictions or admin-bound `routeFields`. See the [Cursor plugin](https://github.com/pmdroid/hoot/tree/main/extensions/cursor).
+
+### Saved service links
+
+Use `noteLinks` in `defineAccess` when a service has web URLs distinct from its API. For example, `noteLinks: { "https://web.example/items/{number}": "Work item" }` lets people bookmark one item. The dashboard shows these patterns at install review. They grant no outbound HTTP access. Keep labels plain and declare only stable resource pages, never redirects, signed URLs, login flows or credentials.
+
+Patterns use exact HTTPS origins and slash-separated paths. A placeholder matches one nonempty path segment, optionally after a literal prefix. Use `{number}` for decimal IDs. A matching named field in a channel grant constrains the placeholder. Existing declared read-only GET routes on API origins are eligible too. The host revalidates links on recall. No DNS or service request is needed to save or recall a link.

@@ -136,6 +136,10 @@ impl Registry {
         }))
     }
 
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = &Declaration> {
+        self.declarations.values().map(Arc::as_ref)
+    }
+
     pub fn get(&self, plugin: &str) -> Result<&Declaration> {
         self.declarations
             .get(plugin)

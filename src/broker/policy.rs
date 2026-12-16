@@ -31,6 +31,8 @@ pub(crate) struct Approval {
     pub scoped: Option<super::scoped::Scope>,
     /// HTTPS origins the plugin may call.
     pub origins: Vec<String>,
+    #[serde(default, rename = "noteLinks")]
+    pub note_links: BTreeMap<String, String>,
     pub link_origins: Vec<String>,
     /// Ordered fields in an encrypted legacy colon-separated connection.
     pub legacy_fields: Vec<String>,
@@ -114,6 +116,10 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
     ensure!(
         declaration.route_fields == approval.route_fields,
         "unapproved route fields"
+    );
+    ensure!(
+        declaration.note_links == approval.note_links,
+        "unapproved note links"
     );
     for origin in &declaration.origins {
         ensure!(approval.origins.contains(origin), "unapproved origin");

@@ -11,6 +11,12 @@ const list = (path: string) => get(repo + path, "per_page", "state", "sort");
 const pages = (path: string) => get(path, "per_page", "page");
 export default defineAccess({
   plugin: "github",
+  noteLinks: {
+    "https://github.com/{owner}/{repo}/pull/{number}": "GitHub pull request",
+    "https://github.com/{owner}/{repo}/issues/{number}": "GitHub issue",
+    "https://github.com/{owner}/{repo}/actions/runs/{number}": "GitHub workflow run",
+    "https://github.com/{owner}/{repo}": "GitHub repository",
+  },
   origins: [origin, mcpOrigin],
   credential: credential.privateKey({
     issuerLabel: "App ID",

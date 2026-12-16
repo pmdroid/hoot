@@ -44,6 +44,7 @@ type Release = {
   access: {
     origins: string[];
     routeFields?: string[];
+    noteLinks?: Record<string, string>;
     operations: Record<
       string,
       {
@@ -90,6 +91,7 @@ type Review = Pending & {
 function permissions(r: Release) {
   return [
     ...(r.access.routeFields ?? []).map((name) => "Route setting " + name),
+    ...Object.keys(r.access.noteLinks ?? {}).map((url) => "Saved link " + url),
     ...r.access.origins.map((o) => "Destination " + o),
     ...Object.entries(r.access.operations).map(
       ([name, op]) =>
@@ -190,6 +192,11 @@ function ReviewDetails({
       {candidate.auth?.[0]?.oauth && (
         <RegistrationDetails review={candidate.auth[0].oauth} callback={review.callback} />
       )}
+      {Object.entries(candidate.access.noteLinks ?? {}).map(([url, label]) => (
+        <div key={url}>
+          Saved link · {label} · {url}
+        </div>
+      ))}
       {candidate.access.routeFields?.length ? (
         <div>Route settings · {candidate.access.routeFields.join(", ")}</div>
       ) : null}

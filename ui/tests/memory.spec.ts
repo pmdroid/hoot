@@ -277,3 +277,22 @@ test("a channel note shows the author, time and how to forget it", async ({ page
   await page.goto("/?memory=" + api.note.id);
   await expect(page.getByText(/Saved by @U42 on/)).toContainText("forget that");
 });
+
+test("a reviewed bookmark stays separate from Markdown and is never prefetched", async ({
+  page,
+  api,
+}) => {
+  const url = "https://approved.example/items/42";
+  api.note = { ...fixture.document, link: { label: "Release tracker", url } };
+  await page.goto("/?memory=" + api.note.id);
+  const bookmark = page.getByRole("link", { name: "Release tracker" });
+  await expect(bookmark).toHaveAttribute("href", url);
+  await expect(bookmark).toHaveAttribute("rel", "noreferrer noopener");
+  api.note = {
+    ...fixture.document,
+    link: { label: "Release tracker", url: "javascript:alert(1)" },
+  };
+  await page.reload();
+  await expect(page.locator("article")).toBeVisible();
+  await expect(bookmark).toHaveCount(0);
+});

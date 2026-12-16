@@ -4,6 +4,7 @@
 
 mod crypto;
 pub(crate) mod dashboard;
+pub(crate) mod links;
 pub(crate) mod maintenance;
 pub(crate) mod personal;
 #[cfg(test)]
@@ -73,6 +74,8 @@ pub(crate) struct Version {
     pub revision: i64,
     pub title: String,
     pub markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<links::Link>,
     pub sources: Vec<Source>,
     pub updated_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -254,6 +257,23 @@ impl Audience<'_> {
         });
         files.sort_by(|a, b| a.path.cmp(&b.path));
         tx.commit().await?;
+        if files
+            .iter()
+            .any(|f| f.current.link.is_some() || f.history.iter().any(|v| v.link.is_some()))
+        {
+            let live = crate::registry::load(app, None)
+                .await
+                .map_err(|_| Error::Storage)?;
+            let active = |v: &Version| {
+                v.link
+                    .as_ref()
+                    .is_none_or(|l| l.active(&live.tools.registry, Some(&w.grants)))
+            };
+            files.retain_mut(|f| {
+                f.history.retain(active);
+                active(&f.current)
+            });
+        }
         Ok(files)
     }
 

@@ -305,6 +305,15 @@ fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
     ))
 }
 
+fn note_receipt(job: &Job) -> String {
+    format!(
+        "Note saved for #{} by @{} at {} UTC. Everyone in this channel can use it for up to 30 days.",
+        job.channel,
+        job.actor,
+        chrono::Utc::now().format("%Y-%m-%d %H:%M")
+    )
+}
+
 fn follow_up(job: &Job) -> bool {
     job.ts != job.root && job.watch_parent.is_none() && !job.ts.starts_with("button:")
 }
@@ -460,12 +469,7 @@ async fn investigate_with_context(
                     }
                     return Ok(Read::notice(format!("I couldn’t save that note. {advice}")));
                 }
-                let receipt = format!(
-                    "Note saved for #{} by @{} at {} UTC. Everyone in this channel can use it for up to 30 days.",
-                    job.channel,
-                    job.actor,
-                    chrono::Utc::now().format("%Y-%m-%d %H:%M")
-                );
+                let receipt = note_receipt(job);
                 if learning::note_request(&job.text) || learning::promise(&text) {
                     return Ok(Read::notice(receipt));
                 }
@@ -744,6 +748,21 @@ async fn read_with_limits(
         return Ok(Read::notice(
             learning::requested::forget(app, job, &target).await,
         ));
+    }
+    // A bookmark needs no provider lookup. Validate the original Slack
+    // text before it can be interpreted as an instruction to open the URL.
+    if !job.scheduled
+        && job.watch_parent.is_none()
+        && job.edit_of.is_none()
+        && job.text.contains("://")
+        && learning::note_request(&job.text)
+    {
+        authorized(app, job, &[Operation::Configure]).await?;
+        acknowledge_message(app, job).await;
+        return Ok(Read::notice(match save_requested_note(app, job).await {
+            Ok(()) => note_receipt(job),
+            Err(reason) => format!("I couldn’t save that note. {}", learning::guidance(reason)),
+        }));
     }
     // Visual buttons: a private download finishes here without a thread post.
     // Regenerate continues as the original request with the same checks.

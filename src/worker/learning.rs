@@ -130,6 +130,7 @@ impl Turn {
                         ticket,
                         Draft {
                             title: fact.title(),
+                            link: None,
                             markdown,
                             expected: old.map(|f| (f.id, f.current.revision)),
                             expires_at: *at + chrono::Duration::days(30),

@@ -476,6 +476,8 @@ export interface AccessDeclaration<
   operations: Ops;
   /** Required public setup fields bound by the host to same-named path segments. */
   routeFields?: string[];
+  /** Display-only note URL templates and plain labels. Never HTTP permissions. */
+  noteLinks?: Record<string, string>;
   /** Reviewed sequence for an existing shared connection. The host supplies
    * the resource and authorization mode, never the secret. */
   connection?: {
@@ -495,7 +497,15 @@ export interface AccessDeclaration<
   };
 }
 
-const ACCESS_KEYS = ["plugin", "origins", "credential", "operations", "connection", "routeFields"];
+const ACCESS_KEYS = [
+  "plugin",
+  "origins",
+  "credential",
+  "operations",
+  "connection",
+  "routeFields",
+  "noteLinks",
+];
 
 /** Declare a plugin's network access. Every operation must use a listed origin. */
 export function defineAccess<const Ops extends Record<string, Operation>>(
@@ -510,6 +520,23 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
   if (!Array.isArray(origins) || !origins.length || new Set(origins).size !== origins.length)
     fail("origins");
   origins.forEach(origin);
+  if (declaration.noteLinks !== undefined) {
+    const links = declaration.noteLinks;
+    if (!object(links) || Object.keys(links).length > 24) fail("note links");
+    for (const [template, label] of Object.entries(links)) {
+      const [host, ...path] = template.slice(8).split("/");
+      origin("https://" + host);
+      if (
+        !template.startsWith("https://") ||
+        template.length > 384 ||
+        !path.length ||
+        path.some((p) => !/^(?:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]*\{[a-z_]+\})$/.test(p)) ||
+        typeof label !== "string" ||
+        !/^[a-zA-Z][a-zA-Z0-9 -]{0,59}$/.test(label)
+      )
+        fail("note link");
+    }
+  }
   const names = Object.keys(operations);
   if (!names.length || names.some((n) => !OPERATION.test(n))) fail("operation names");
   if (Object.values(operations).filter((op) => op.default_read).length > 1)

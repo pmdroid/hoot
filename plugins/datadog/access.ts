@@ -46,6 +46,20 @@ const monitors = http.mcp("read", mcpApi, mcpPath, {
 });
 export default defineAccess({
   plugin: "datadog",
+  noteLinks: {
+    "https://app.datadoghq.com/dashboard/{id}": "Datadog dashboard",
+    "https://app.datadoghq.com/dashboard/{id}/{slug}": "Datadog dashboard",
+    "https://us3.datadoghq.com/dashboard/{id}": "Datadog dashboard",
+    "https://us3.datadoghq.com/dashboard/{id}/{slug}": "Datadog dashboard",
+    "https://us5.datadoghq.com/dashboard/{id}": "Datadog dashboard",
+    "https://us5.datadoghq.com/dashboard/{id}/{slug}": "Datadog dashboard",
+    "https://app.datadoghq.eu/dashboard/{id}": "Datadog dashboard",
+    "https://app.datadoghq.eu/dashboard/{id}/{slug}": "Datadog dashboard",
+    "https://ap1.datadoghq.com/dashboard/{id}": "Datadog dashboard",
+    "https://ap1.datadoghq.com/dashboard/{id}/{slug}": "Datadog dashboard",
+    "https://ap2.datadoghq.com/dashboard/{id}": "Datadog dashboard",
+    "https://ap2.datadoghq.com/dashboard/{id}/{slug}": "Datadog dashboard",
+  },
   origins: [...origins, ...mcpOrigins],
   credential: credential.apiKey({
     fields: [

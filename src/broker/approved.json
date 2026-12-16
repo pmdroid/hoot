@@ -2,6 +2,12 @@
   "version": 1,
   "plugins": {
     "github": {
+      "noteLinks": {
+        "https://github.com/{owner}/{repo}/pull/{number}": "GitHub pull request",
+        "https://github.com/{owner}/{repo}/issues/{number}": "GitHub issue",
+        "https://github.com/{owner}/{repo}/actions/runs/{number}": "GitHub workflow run",
+        "https://github.com/{owner}/{repo}": "GitHub repository"
+      },
       "oauth": {
         "github_oauth": {
           "authorization_url": "https://github.com/login/oauth/authorize",
@@ -291,6 +297,10 @@
       }
     },
     "linear": {
+      "noteLinks": {
+        "https://linear.app/{workspace}/issue/{id}": "Linear issue",
+        "https://linear.app/{workspace}/issue/{id}/{slug}": "Linear issue"
+      },
       "oauth": {
         "linear": {
           "authorization_url": "https://linear.app/oauth/authorize",
@@ -354,6 +364,20 @@
       }
     },
     "datadog": {
+      "noteLinks": {
+        "https://app.datadoghq.com/dashboard/{id}": "Datadog dashboard",
+        "https://app.datadoghq.com/dashboard/{id}/{slug}": "Datadog dashboard",
+        "https://us3.datadoghq.com/dashboard/{id}": "Datadog dashboard",
+        "https://us3.datadoghq.com/dashboard/{id}/{slug}": "Datadog dashboard",
+        "https://us5.datadoghq.com/dashboard/{id}": "Datadog dashboard",
+        "https://us5.datadoghq.com/dashboard/{id}/{slug}": "Datadog dashboard",
+        "https://app.datadoghq.eu/dashboard/{id}": "Datadog dashboard",
+        "https://app.datadoghq.eu/dashboard/{id}/{slug}": "Datadog dashboard",
+        "https://ap1.datadoghq.com/dashboard/{id}": "Datadog dashboard",
+        "https://ap1.datadoghq.com/dashboard/{id}/{slug}": "Datadog dashboard",
+        "https://ap2.datadoghq.com/dashboard/{id}": "Datadog dashboard",
+        "https://ap2.datadoghq.com/dashboard/{id}/{slug}": "Datadog dashboard"
+      },
       "origins": [
         "https://api.datadoghq.com",
         "https://api.us3.datadoghq.com",
