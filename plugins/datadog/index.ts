@@ -84,9 +84,93 @@ function monitors(plan: (args: Args) => string) {
         .slice(0, ROWS)
         .map((m: any) => {
           if (count(m?.id) === null) throw new Error("Missing monitor id");
-          return { id: m.id, name: chars(label(m.name), 120), state: label(m.status) };
+          return {
+            id: m.id,
+            name: chars(label(m.name), 120),
+            state: label(m.status),
+            type: short(m.type),
+          };
         }),
     }),
+  };
+}
+
+const GROUP_VALUE = /^[A-Za-z0-9._-]{1,60}$/;
+function epochSecond(value: unknown) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) return null;
+  return iso(value * 1000);
+}
+function groupTags(name: string) {
+  const tags: { service?: string; env?: string } = {};
+  let other = false;
+  for (const part of name.split(",")) {
+    const colon = part.indexOf(":");
+    const key = colon > 0 ? part.slice(0, colon) : "";
+    const value = colon > 0 ? part.slice(colon + 1) : "";
+    if ((key === "service" || key === "env") && GROUP_VALUE.test(value) && tags[key] === undefined)
+      tags[key] = value;
+    else other = true;
+  }
+  return other ? { tags: {}, other_tags: true } : { tags, other_tags: false };
+}
+function monitorDetail(data: any) {
+  if (
+    typeof data !== "object" ||
+    data === null ||
+    Array.isArray(data) ||
+    data.error != null ||
+    data.errors != null ||
+    data.meta?.status === "timeout"
+  )
+    throw new Error("Failed Datadog lookup");
+  const id = count(data.id);
+  if (id === null) throw new Error("Missing monitor id");
+  const rawGroups = data.state?.groups;
+  if (rawGroups != null && (typeof rawGroups !== "object" || Array.isArray(rawGroups)))
+    throw new Error("Failed Datadog lookup");
+  const entries: { row: any; triggered: number; index: number }[] = [];
+  for (const [name, raw] of Object.entries<any>(rawGroups ?? {})) {
+    if (raw?.status === "OK") continue;
+    const parsed = groupTags(name);
+    const triggered =
+      typeof raw?.last_triggered_ts === "number" && Number.isSafeInteger(raw.last_triggered_ts)
+        ? raw.last_triggered_ts
+        : -Infinity;
+    entries.push({
+      index: entries.length,
+      triggered,
+      row: {
+        status: label(raw?.status),
+        last_triggered: epochSecond(raw?.last_triggered_ts),
+        last_resolved: epochSecond(raw?.last_resolved_ts),
+        tags: parsed.tags,
+        other_tags: parsed.other_tags,
+      },
+    });
+  }
+  const groups = entries
+    .sort((a, b) => b.triggered - a.triggered || a.index - b.index)
+    .slice(0, ROWS)
+    .map((entry) => entry.row);
+  const thresholds: Record<string, number> = {};
+  const rawThresholds = data.options?.thresholds;
+  if (typeof rawThresholds === "object" && rawThresholds !== null && !Array.isArray(rawThresholds))
+    for (const key of ["critical", "warning", "critical_recovery", "warning_recovery"]) {
+      const value = rawThresholds[key];
+      if (typeof value === "number" && Number.isFinite(value)) thresholds[key] = value;
+    }
+  const warnings = Array.isArray(data.meta?.warnings) && data.meta.warnings.length > 0;
+  return {
+    id,
+    name: chars(label(data.name), 120),
+    type: short(data.type),
+    state: label(data.overall_state ?? data.status),
+    priority: count(data.priority),
+    created: short(data.created),
+    modified: short(data.modified),
+    thresholds,
+    groups,
+    partial: entries.length > ROWS || warnings,
   };
 }
 
@@ -201,6 +285,21 @@ export default defineHttpPlugin("datadog", {
   // The default connection summary: monitors that are currently alerting.
   alerts: monitors(() => "status:alert"),
   monitors: monitors((args) => (typeof args.query === "string" ? args.query : "")),
+  monitor: {
+    plan: (args) => {
+      if (
+        typeof args.monitor_id !== "number" ||
+        !Number.isSafeInteger(args.monitor_id) ||
+        args.monitor_id < 1
+      )
+        throw new Error("Invalid monitor ID");
+      return {
+        params: { monitor_id: args.monitor_id },
+        query: { group_states: "alert,warn,no data" },
+      };
+    },
+    project: (data) => monitorDetail(data),
+  },
   history: {
     plan: (args) => ({ body: eventSearch(args, interval(args)) }),
     project: (data, args) => historicalEvents(args, interval(args), data),

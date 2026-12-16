@@ -45,11 +45,42 @@ const monitorOutput = z.strictObject({
         id: z.number().int(),
         name: z.string().max(120),
         state: z.string().max(512),
+        type: z.string().max(100).nullable(),
       }),
     )
     .max(10),
 });
 const metadata = z.string().max(100).nullable();
+const monitorDetailOutput = z.strictObject({
+  id: z.number().int(),
+  name: z.string().max(120),
+  type: z.string().max(100).nullable(),
+  state: z.string().max(512),
+  priority: z.number().int().nullable(),
+  created: metadata,
+  modified: metadata,
+  thresholds: z.strictObject({
+    critical: z.number().optional(),
+    warning: z.number().optional(),
+    critical_recovery: z.number().optional(),
+    warning_recovery: z.number().optional(),
+  }),
+  groups: z
+    .array(
+      z.strictObject({
+        status: z.string().max(512),
+        last_triggered: z.string().max(32).nullable(),
+        last_resolved: z.string().max(32).nullable(),
+        tags: z.strictObject({
+          service: z.string().max(60).optional(),
+          env: z.string().max(60).optional(),
+        }),
+        other_tags: z.boolean(),
+      }),
+    )
+    .max(10),
+  partial: z.boolean(),
+});
 const context = {
   source: z.string(),
   type: z.string(),
@@ -189,11 +220,29 @@ const tools = defineTools({
       access: "read",
       capabilities: read,
       description:
-        "Browse up to ten monitors in any state, or filter them by name keywords. Omit query to list the first ten. Returns ID, name and state. For currently alerting monitors use datadog_list_alerting_monitors. For log or span evidence use datadog_search_logs or datadog_search_traces.",
+        "Browse up to ten monitors in any state, or filter them by name keywords. Omit query to list the first ten. Returns ID, name, state and type. For currently alerting monitors use datadog_list_alerting_monitors. For log or span evidence use datadog_search_logs or datadog_search_traces.",
       input: z.strictObject({
         query: words("Monitor name keywords, such as checkout latency").optional(),
       }),
       example: { query: "checkout" },
+    }),
+    tool({
+      name: "get_monitor",
+      operation: "monitor",
+      output: monitorDetailOutput,
+      access: "read",
+      capabilities: read,
+      description:
+        "Read one monitor by positive numeric monitor_id: type, state, priority, created and modified times, thresholds and up to ten alerting groups with status, last triggered/resolved times and safe service/env tags. Never returns query, message, notifications or other tags. partial is true when more than ten groups are not OK.",
+      input: z.strictObject({
+        monitor_id: z
+          .number()
+          .int()
+          .min(1)
+          .max(Number.MAX_SAFE_INTEGER)
+          .describe("Positive integer Datadog monitor ID, such as 101. Never a URL or mute ID."),
+      }),
+      example: { monitor_id: 101 },
     }),
     ...telemetryTools,
     ...historical,
@@ -248,6 +297,7 @@ export default definePlugin({
       tools: [
         "datadog_list_monitors",
         "datadog_list_alerting_monitors",
+        "datadog_get_monitor",
         "datadog_query_metrics",
         "datadog_search_logs",
         "datadog_search_traces",
@@ -264,6 +314,7 @@ export default definePlugin({
       instructions: "./skills/investigate-alert.md",
       tools: [
         "datadog_list_alerting_monitors",
+        "datadog_get_monitor",
         "datadog_search_logs",
         "datadog_search_events",
         "datadog_search_logs_range",

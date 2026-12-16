@@ -19,7 +19,8 @@
       "status": "Warn",
       "query": "sum(last_5m):errors{service:checkout} > 10",
       "message": "private-monitor-message",
-      "tags": []
+      "tags": [],
+      "type": "metric alert"
     }
   ]
 }

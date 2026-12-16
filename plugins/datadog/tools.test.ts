@@ -10,6 +10,7 @@ const schema = (name: string) => z.fromJSONSchema(byName().get(name).parameters)
 test("the public Datadog tools and the Apps test bind to the reviewed planner operations", () => {
   expect(manifest().tools.map((t: any) => [t.name, t.operation, t.access, t.capabilities])).toEqual(
     [
+      ["datadog_get_monitor", "monitor", "read", ["datadog"]],
       ["datadog_list_alerting_monitors", "alerts", "read", ["datadog"]],
       ["datadog_list_monitors", "monitors", "read", ["datadog"]],
       ["datadog_query_metrics", "metrics", "read", ["datadog"]],
@@ -26,6 +27,7 @@ test("the public Datadog tools and the Apps test bind to the reviewed planner op
     "history",
     "logs",
     "metrics",
+    "monitor",
     "monitors",
     "setup_validate",
     "traces",
@@ -72,18 +74,21 @@ test("active alerts and monitor search stay distinct", () => {
   expect(schema("datadog_list_monitors").safeParse({}).success).toBe(true);
 });
 
-test("no Datadog tool needs a configured monitor ID", () => {
+test("only get_monitor requires a monitor ID", () => {
   for (const t of manifest().tools) {
     const fields = Object.keys(t.parameters.properties);
     expect(
       fields.some(
         (f) =>
           /monitor|_id$|^id$/.test(f) &&
-          !(f === "monitor_id" && t.name === "datadog_search_events"),
+          !(
+            f === "monitor_id" && ["datadog_search_events", "datadog_get_monitor"].includes(t.name)
+          ),
       ),
       t.name,
     ).toBe(false);
-    expect(t.parameters.required ?? [], t.name).not.toContain("monitor_id");
+    if (t.name === "datadog_get_monitor") expect(t.parameters.required).toEqual(["monitor_id"]);
+    else expect(t.parameters.required ?? [], t.name).not.toContain("monitor_id");
   }
 });
 
@@ -114,6 +119,7 @@ test("descriptions and instructions explain units, filters, trace IDs and aggreg
 
 test("typed schemas reject calls the host would reject", () => {
   const valid: [string, unknown][] = [
+    ["datadog_get_monitor", { monitor_id: 101 }],
     ["datadog_list_alerting_monitors", {}],
     ["datadog_list_monitors", { query: "checkout latency" }],
     ["datadog_search_logs", { query: "", minutes: 1440, environment: "prod" }],
@@ -121,6 +127,10 @@ test("typed schemas reject calls the host would reject", () => {
     ["datadog_query_metrics", { metric: "a.b_c", aggregation: "sum", minutes: 1, service: "api" }],
   ];
   const invalid: [string, unknown][] = [
+    ["datadog_get_monitor", { monitor_id: 0 }],
+    ["datadog_get_monitor", { monitor_id: -1 }],
+    ["datadog_get_monitor", { monitor_id: 1.5 }],
+    ["datadog_get_monitor", { monitor_id: "101/mute" }],
     ["datadog_list_alerting_monitors", { monitor_id: 1 }],
     ["datadog_list_monitors", { query: "status:alert" }],
     ["datadog_search_logs", { query: "x", minutes: 1.5 }],

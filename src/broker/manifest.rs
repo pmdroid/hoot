@@ -449,10 +449,7 @@ impl Operation {
             "invalid default read"
         );
         if !self.regions.is_empty() {
-            ensure!(
-                self.access == Access::Read && placeholders(&self.route)?.is_empty(),
-                "regional reads require fixed routes"
-            );
+            ensure!(self.access == Access::Read, "regional reads must be reads");
             for (site, region) in &self.regions {
                 ensure!(
                     !site.is_empty() && origins.contains(&region.origin),

@@ -15,15 +15,16 @@ Connecting a new source leaves Hoot active. The new connection stays private unt
 
 With any chat model, use `@Hoot datadog` to check for alerting monitors. Hoot returns up to ten results and links to Datadog. A tool-capable model can also search monitors by name and query telemetry with optional service and environment filters. Try `@Hoot compare checkout timeout logs and traces in prod over the last 30 minutes`.
 
-A tool-capable model gets these read-only tools while Datadog is shared with the channel. None needs a monitor ID.
+A tool-capable model gets these read-only tools while Datadog is shared with the channel. Only `datadog_get_monitor` needs a monitor ID; setup does not.
 
-| Tool | Use it for |
-| --- | --- |
-| `datadog_list_alerting_monitors` | Monitors that are alerting now. Takes no arguments. This is the same summary as `@Hoot datadog`. |
-| `datadog_list_monitors` | Browsing up to ten monitors in any state, or finding monitors by name keywords. |
-| `datadog_search_logs` | Log metadata matching a phrase. |
-| `datadog_search_traces` | Indexed APM spans matching a phrase, or one trace by its hexadecimal trace ID. |
-| `datadog_query_metrics` | A summary of one metric, combined across matching series with `avg`, `sum`, `min` or `max`. |
+| Tool | Permission | Use it for |
+| --- | --- | --- |
+| `datadog_list_alerting_monitors` | `monitors_read` | Monitors that are alerting now. Takes no arguments. This is the same summary as `@Hoot datadog`. |
+| `datadog_list_monitors` | `monitors_read` | Browsing up to ten monitors in any state, or finding monitors by name keywords. |
+| `datadog_get_monitor` | `monitors_read` | Reading one monitor's type, threshold values, state, priority, alerting groups and group trigger/resolution times. Never returns its query, message, notification handles, creator or free tags; group tags keep only safe service and env values. |
+| `datadog_search_logs` | `logs_read_data` | Log metadata matching a phrase. |
+| `datadog_search_traces` | `apm_read` | Indexed APM spans matching a phrase, or one trace by its hexadecimal trace ID. |
+| `datadog_query_metrics` | `timeseries_query` | A summary of one metric, combined across matching series with `avg`, `sum`, `min` or `max`. |
 
 Live log, trace and metric tools take a window in minutes ending now, from 1 to 1,440. Service and environment are optional exact tag values and never part of the search text. Search text allows letters, digits, spaces, dots, underscores and hyphens, without Datadog query syntax.
 

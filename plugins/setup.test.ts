@@ -115,6 +115,10 @@ test("Linear team discovery pages through the saved grant", () => {
 });
 
 test("GitHub keeps the App with its PEM upload, installation and user OAuth", () => {
+  expect(entry(github).icon).toEqual({
+    path: expect.stringContaining("M12 .297c-6.63"),
+    color: "#181717",
+  });
   expect(auth(github)).toEqual([
     ["github_app", "githubApp"],
     ["github_oauth", "oauth2"],
