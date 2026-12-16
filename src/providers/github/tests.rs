@@ -219,9 +219,9 @@ async fn app_installation_uses_jwt_and_read_only_tokens() -> Result<()> {
                 assert_eq!(auth, "Bearer installation-test");
                 Json(json!({"repositories":[{"name":"hoot","owner":{"login":"acme"}}]}))
             }
-            (Method::GET, "/repos/acme/hoot/issues/7") => {
+            (Method::GET, "/repos/acme/hoot/labels") => {
                 assert_eq!(auth, "Bearer installation-test");
-                Json(json!({"number":7,"title":"Bug","body":"Steps","user":{"login":"octo"}}))
+                Json(json!([{"name":"bug","description":"Broken"}]))
             }
             _ => panic!("unexpected GitHub request"),
         }
@@ -253,12 +253,11 @@ async fn app_installation_uses_jwt_and_read_only_tokens() -> Result<()> {
     );
     let result = query(&client, &key, "repositories", json!({})).await?;
     assert_eq!(result.data["repositories"][0]["repo"], "hoot");
-    let result = query(&client, &key, "issue", json!({"repo":"hoot","number":7})).await?;
-    assert_eq!(result.data["summary"]["author"], "octo");
-    assert_eq!(result.data["body"], "Steps");
-    assert_eq!(result.link, "https://github.com/acme/hoot/issues/7");
+    let result = query(&client, &key, "labels", json!({"repo":"hoot"})).await?;
+    assert_eq!(result.data["labels"][0]["name"], "bug");
+    assert_eq!(result.link, "https://github.com/acme/hoot");
     assert!(
-        query(&client, &key, "issue", json!({"repo":"private","number":7}))
+        query(&client, &key, "labels", json!({"repo":"private"}))
             .await
             .is_err()
     );
@@ -451,9 +450,9 @@ async fn access_revoked_between_calls_is_rechecked_in_both_modes() -> Result<()>
                     Method::GET,
                     "/user/installations/7/repositories" | "/installation/repositories",
                 ) => repos,
-                (Method::GET, "/repos/acme/hoot/issues/7") => {
+                (Method::GET, "/repos/acme/hoot/labels") => {
                     reads.fetch_add(1, Ordering::SeqCst);
-                    json!({"number":7,"title":"Bug","body":"Steps"})
+                    json!([{"name":"bug","description":"Broken"}])
                 }
                 _ => panic!("unexpected GitHub request"),
             })
@@ -467,18 +466,18 @@ async fn access_revoked_between_calls_is_rechecked_in_both_modes() -> Result<()>
             .await
             .unwrap()
     });
-    let issue = json!({"repo":"hoot","number":7});
+    let labels = json!({"repo":"hoot"});
     let app = crate::broker::connection::prepare(&client, "github", "acme", "123", &pem).await?;
     for key in ["Bearer github-test", app.as_str()] {
         revoked.store(false, Ordering::SeqCst);
         let before = reads.load(Ordering::SeqCst);
         assert_eq!(
-            query(&client, key, "issue", issue.clone()).await?.data["body"],
-            "Steps"
+            query(&client, key, "labels", labels.clone()).await?.data["labels"][0]["name"],
+            "bug"
         );
         // The repository leaves the installation before the next call.
         revoked.store(true, Ordering::SeqCst);
-        assert!(query(&client, key, "issue", issue.clone()).await.is_err());
+        assert!(query(&client, key, "labels", labels.clone()).await.is_err());
         assert_eq!(reads.load(Ordering::SeqCst), before + 1);
         // A restricted path is refused before any request.
         assert!(
