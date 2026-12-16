@@ -15,7 +15,8 @@ pub(crate) struct Ticket {
 }
 
 /// The worker supplies distilled facts only. Never pass a conversation,
-/// provider response, credential or unfiltered model output.
+/// provider response, credential or unfiltered model output. The shared
+/// validator rejects secrets such as xoxb- or github_pat_ values.
 pub(crate) struct Draft {
     pub title: String,
     pub markdown: String,
@@ -37,34 +38,8 @@ impl Draft {
                 .chars()
                 .all(|c| c.is_alphanumeric() || " .,-_()/".contains(c))
             && !self.markdown.trim().is_empty()
-            && self.markdown.len() <= quotas.document_bytes
-            && !self.markdown.chars().any(|c| c.is_control() && c != '\n')
-            && [&self.markdown, &self.title].iter().all(|s| {
-                let lower = s.to_lowercase();
-                ![
-                    "xoxb-",
-                    "xoxp-",
-                    "xapp-",
-                    "ghp_",
-                    "github_pat_",
-                    "sk-proj-",
-                    "sk-or-",
-                    "authorization:",
-                    "ghs_",
-                    "gho_",
-                    "api_key=",
-                    "api-key:",
-                    "bearer ",
-                    "private key",
-                    "password=",
-                    "token=",
-                    "<@",
-                    "user:",
-                    "assistant:",
-                ]
-                .iter()
-                .any(|pattern| lower.contains(pattern))
-            })
+            && crate::worker::validate_note(&self.title, quotas.title_bytes).is_ok()
+            && crate::worker::validate_note(&self.markdown, quotas.document_bytes).is_ok()
     }
 }
 

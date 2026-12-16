@@ -1,15 +1,60 @@
-// Screen each complete evidence excerpt. Punctuation is deliberately limited to short prose.
+use super::content;
+
+// Screen each complete evidence excerpt for source privacy and uncertainty.
+// Durable content validation is shared; engineering vocabulary and punctuation
+// are not allowlisted.
 pub(super) fn eligible(text: &str) -> bool {
-    screened(text, false).is_some_and(|prose| {
-        prose
-            .trim_end_matches(['.', '。'])
-            .split(['.', '。'])
-            .all(statement)
-    })
+    source(text).is_some()
 }
 pub(super) fn safe_note(text: &str) -> bool {
-    screened(text, true).is_some()
+    content::validate_note(text, 384).is_ok()
 }
+fn source(text: &str) -> Option<String> {
+    if content::validate_note(text, 384).is_err() || content::negative_intent(text) {
+        return None;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(['>', '“', '‘', '"'])
+        || text.lines().any(|line| line.trim_start().starts_with('>'))
+    {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let prose = lower.trim_start_matches(' ');
+    let prose = prose
+        .strip_prefix("quick correction: ")
+        .or_else(|| prose.strip_prefix("correction: "))
+        .unwrap_or(prose);
+    let compact: String = prose.chars().filter(|c| c.is_alphanumeric()).collect();
+    if MARKERS
+        .split_whitespace()
+        .filter(|marker| !matches!(*marker, "http" | "remember" | "email"))
+        .any(|marker| compact.contains(marker))
+    {
+        return None;
+    }
+    let mut any = false;
+    for word in prose
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .map(|word| word.trim_matches('-'))
+        .filter(|word| !word.is_empty())
+    {
+        any = true;
+        if BLOCKED
+            .split_ascii_whitespace()
+            .chain(HAZARDS.split_ascii_whitespace())
+            .any(|term| term == word)
+        {
+            return None;
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some(prose.into())
+}
+#[allow(dead_code)]
 fn screened(text: &str, requester_only: bool) -> Option<String> {
     if text.len() > 384 {
         return None;
@@ -100,6 +145,7 @@ indicate indicates means fixed fix resolved solves solved prevents mitigates tim
 incident outage crash build tests pipeline release production staging cluster redis postgres
 postgresql kafka équipe equipo squadra";
 
+#[allow(dead_code)]
 fn statement(s: &str) -> bool {
     let words: Vec<_> = s
         .split([' ', ',', '，', '、'])
@@ -152,26 +198,22 @@ perhaps unlikely supposedly speculative conjecture";
 
 /// Never truncate an assertion, strip negation or concatenate separate messages.
 pub(super) fn statements(text: &str) -> Vec<&str> {
-    if text.len() > 65536 || text.contains("```") {
+    if text.len() > 65536 {
         return vec![];
     }
     let lower = text.to_lowercase();
     let compact: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
     if MARKERS
         .split_whitespace()
-        .filter(|m| *m != "http")
+        .filter(|m| !matches!(*m, "http" | "remember" | "email"))
         .any(|m| compact.contains(m))
         || lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
             HAZARDS
                 .split_ascii_whitespace()
                 .any(|hazard| hazard == word)
         })
-        || text.contains(['{', '}', '=', '@'])
     {
         return vec![];
-    }
-    if eligible(text) {
-        return vec![text];
     }
     text.lines()
         .flat_map(|line| {
@@ -192,9 +234,7 @@ pub(super) fn statements(text: &str) -> Vec<&str> {
             .map(|rest| rest.trim_start_matches('*').trim())
             .unwrap_or(line);
             let line = line.trim_matches('*');
-            // Only split long prose at sentence boundaries, never inside
-            // a URL, host name, code span or inline payload.
-            if line.contains(['`', '>', '<', ':', '?', '[', ']']) || line.contains("..") {
+            if line.starts_with('>') {
                 return Vec::new();
             }
             if eligible(line) {

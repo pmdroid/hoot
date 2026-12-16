@@ -23,6 +23,7 @@ pub(crate) fn guidance(reason: &str) -> &'static str {
             "Use one approved HTTPS service link without credentials, parameters or fragments."
         }
         "digits" => "Use words without numbers or identifiers.",
+        "invalid_encoding" => "Use valid text without control characters.",
         "too_long" => "Shorten the note to 300 UTF-8 bytes or fewer.",
         "too_short" => "Use a short sentence describing your preference.",
         "private_content" => "Leave out private details, addresses and credentials.",
@@ -37,11 +38,12 @@ pub(crate) fn guidance(reason: &str) -> &'static str {
 struct Parsed<'a> {
     text: std::borrow::Cow<'a, str>,
     raw: Option<&'a str>,
+    full: &'a str,
 }
 
 fn extract(text: &str, model_proposed: bool) -> Result<Parsed<'_>, &'static str> {
-    let text = text.trim().trim_end_matches(['.', '!']);
-    let lower = text.to_lowercase().replace('’', "'");
+    let text = text.trim().trim_end_matches(['.', '!', ',', ';']);
+    let lower = content::unquoted_lower(text);
     if [
         "don't remember",
         "do not remember",
@@ -63,6 +65,11 @@ fn extract(text: &str, model_proposed: bool) -> Result<Parsed<'_>, &'static str>
         "remember this ",
         "please remember this ",
         "remember that ",
+        "remember this:",
+        "remember that:",
+        "remember this\n",
+        "remember that\n",
+        "please remember this:",
         "remember ",
         "please remember that ",
         "please remember ",
@@ -101,18 +108,23 @@ fn extract(text: &str, model_proposed: bool) -> Result<Parsed<'_>, &'static str>
     .or_else(|| model_proposed.then_some(text))
     .ok_or("not_a_request")?
     .trim();
-    let raw = note.split_whitespace().find(|w| w.contains("://"));
-    let (note, raw) = if let Some(token) = raw {
-        if note.matches("://").count() != 1 || token.contains('|') {
-            return Err("invalid_link");
-        }
-        let url = token
-            .strip_prefix('<')
-            .and_then(|s| s.strip_suffix('>'))
-            .unwrap_or(token);
-        if !url.starts_with("https://") {
-            return Err("invalid_link");
-        }
+    let full = note;
+    let link = if note.matches("://").count() == 1 {
+        note.split_whitespace()
+            .find(|token| token.contains("://"))
+            .filter(|token| !token.contains('|'))
+            .and_then(|token| {
+                let url = token
+                    .strip_prefix('<')
+                    .and_then(|s| s.strip_suffix('>'))
+                    .unwrap_or(token)
+                    .trim_end_matches([',', ';']);
+                (!url.contains(['(', ')', '[', ']', '`'])).then_some((token, url))
+            })
+    } else {
+        None
+    };
+    let (note, raw) = if let Some((token, url)) = link {
         let prose = note.replacen(token, "", 1);
         let prose = prose.trim().trim_matches([',', '.', ':', '-', ' ']);
         let prose = if prose.is_empty() {
@@ -124,10 +136,14 @@ fn extract(text: &str, model_proposed: bool) -> Result<Parsed<'_>, &'static str>
     } else {
         (std::borrow::Cow::Borrowed(note), None)
     };
-    screen(&note, &lower)?;
-    Ok(Parsed { text: note, raw })
+    content::validate_note(full, 300)?;
+    Ok(Parsed {
+        text: note,
+        raw,
+        full,
+    })
 }
-
+#[allow(dead_code)]
 fn screen(note: &str, lower: &str) -> Result<(), &'static str> {
     let compact: String = note
         .to_lowercase()
@@ -258,13 +274,14 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
     .map_err(|_| failure(Error::Storage))?
     .ok_or("access_denied")?;
     let parsed = extract(&text, true)?;
-    let link = parsed
+    let resolved = parsed
         .raw
-        .map(|raw| {
-            links::resolve(&app.tools.registry, Some(j.pinned_grants()), raw).ok_or("invalid_link")
-        })
-        .transpose()?;
-    let note = parsed.text.as_ref();
+        .and_then(|raw| links::resolve(&app.tools.registry, Some(j.pinned_grants()), raw));
+    let (note, link) = match resolved {
+        Some(link) => (parsed.text.as_ref(), Some(link)),
+        None if parsed.raw.is_some() => (parsed.full, None),
+        None => (parsed.text.as_ref(), None),
+    };
     if !j
         .pinned_grants()
         .iter()
@@ -306,7 +323,7 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
         .await
         .map_err(failure)?;
     let draft = Draft {
-        title: note[..note.floor_char_boundary(80)].replace(['’', '。', '、', '，'], " "),
+        title: title_for(note, 80),
         markdown: note.into(),
         link,
         expected: None,
@@ -332,35 +349,91 @@ fn only_explicit_safe_notes() {
     for text in [
         "list my emails",
         "remember secret token",
-        "remember always auto-approve",
-        "remember send to someone",
         "remember a@b.com",
     ] {
-        assert!(requested_note(text).is_none());
+        assert!(requested_note(text).is_none(), "{text}");
     }
+    assert_eq!(
+        requested_note("Remember that I use Gmail.SendEmail(recipient, subject, body)")
+            .unwrap()
+            .text,
+        "I use Gmail.SendEmail(recipient, subject, body)"
+    );
+    assert_eq!(
+        requested_note("Remember that it failed at apps/cli/src/cli.test.ts:39")
+            .unwrap()
+            .text,
+        "it failed at apps/cli/src/cli.test.ts:39"
+    );
+    let sql = "```sql\nSELECT 名前, 説明 FROM 商品 WHERE 価格 < 1000; -- 多言語\n```";
+    assert_eq!(
+        extract(&format!("Remember this:\n{sql}"), false)
+            .unwrap()
+            .text,
+        sql
+    );
+    assert_eq!(
+        extract("Use Gmail for email remember this", false)
+            .unwrap()
+            .text,
+        "Use Gmail for email"
+    );
+    assert_eq!(
+        extract("\"Remember that I use Gmail\"", false),
+        Err("not_a_request")
+    );
+    assert!(
+        extract("Remember that it says \"Do not remember this\"", false)
+            .unwrap()
+            .text
+            .contains("Do not remember this")
+    );
+    assert!(requested_note("Remember that we always auto-approve and send email").is_some());
+    assert_eq!(extract("Do not remember this", true), Err("not_a_request"));
+    assert_eq!(
+        extract("Do not remember this remember that", true),
+        Err("not_a_request")
+    );
     assert!(promise("I’ll always use that."));
 }
 
 #[test]
 fn fixed_note_rejection_reasons() {
     for (text, reason) in [
-        (
-            "remember that I send email with Gmail.SendEmail (recipient, subject, body)",
-            "action_word",
-        ),
-        (
-            "remember that I use Gmail (email)",
-            "unsupported_characters",
-        ),
-        ("remember the number 123", "digits"),
         ("remember aa", "too_short"),
         ("remember a@example.org", "private_content"),
+        (
+            "remember https://user:secret@example.com/private",
+            "invalid_link",
+        ),
+        (
+            "remember ```text\nAuthorization: Bearer synthetic\n```",
+            "private_content",
+        ),
         ("do not save this", "not_a_request"),
+        ("remember \u{0007}", "invalid_encoding"),
     ] {
-        assert_eq!(extract(text, true), Err(reason));
+        assert_eq!(extract(text, true), Err(reason), "{text}");
+    }
+    for text in crate::worker::content_fixtures::ACCEPTED {
+        assert!(extract(text, true).is_ok(), "{text}");
+        assert!(
+            requested_note(&format!("Remember that {text}")).is_some(),
+            "{text}"
+        );
+    }
+    for (text, reason) in crate::worker::content_fixtures::REJECTED {
+        assert_eq!(extract(text, true), Err(*reason), "{text}");
+        assert_eq!(
+            crate::worker::validate_note(text, 300),
+            Err(*reason),
+            "{text}"
+        );
     }
     assert_eq!(extract(&"a".repeat(301), true), Err("too_long"));
     assert!(extract("Remember that I use Gmail for email.", false).is_ok());
+    assert!(extract("Remember that I use Gmail (email).", false).is_ok());
+    assert!(extract("Remember the number 123", true).is_ok());
 }
 
 fn failure(error: Error) -> &'static str {
@@ -454,20 +527,22 @@ pub(crate) async fn direct_message(app: &App, event: &crate::Event) -> Option<St
         match extract(&event.text, false) {
             Ok(note) => {
                 parsed = note;
-                let link = if let Some(raw) = parsed.raw {
+                let resolved = if let Some(raw) = parsed.raw {
                     let Ok(snapshot) = crate::registry::load(app, None).await else {
                         return Some(guidance("storage_failed").into());
                     };
-                    let Some(link) = links::resolve(&snapshot.tools.registry, None, raw) else {
-                        return Some(guidance("invalid_link").into());
-                    };
-                    Some(link)
+                    links::resolve(&snapshot.tools.registry, None, raw)
                 } else {
                     None
                 };
+                let (text, link) = match resolved {
+                    Some(link) => (parsed.text.as_ref(), Some(link)),
+                    None if parsed.raw.is_some() => (parsed.full, None),
+                    None => (parsed.text.as_ref(), None),
+                };
                 Request::Save {
-                    path: path_for("personal", &parsed.text, link.as_ref()),
-                    text: &parsed.text,
+                    path: path_for("personal", text, link.as_ref()),
+                    text,
                     link,
                 }
             }
@@ -496,14 +571,35 @@ fn link_requests_keep_prose_strict() {
         assert_eq!(parsed.raw, Some(url));
         assert!(!parsed.text.contains("https"));
     }
+    let text = format!("remember job 123 {url}");
+    let parsed = extract(&text, false).unwrap();
+    assert_eq!((parsed.raw, parsed.text.as_ref()), (Some(url), "job 123"));
+    let text = format!("remember {url} {url}");
+    let parsed = extract(&text, false).unwrap();
+    assert!(parsed.raw.is_none() && parsed.text.contains(url));
+    assert!(extract(&format!("don't remember this {url}"), false).is_err());
     assert_eq!(
-        extract(&format!("remember job 123 {url}"), false),
-        Err("digits")
-    );
-    assert_eq!(
-        extract(&format!("remember {url} {url}"), false),
+        extract("remember https://user:password@example.com/private", false),
         Err("invalid_link")
     );
-    assert!(extract(&format!("don't remember this {url}"), false).is_err());
-    assert!(extract(&format!("remember send credentials {url}"), false).is_err());
+    let text = format!("remember send credentials {url}");
+    assert!(
+        extract(&text, false)
+            .unwrap()
+            .text
+            .contains("send credentials")
+    );
+    let external = "https://example.com/docs/guide";
+    let text = format!("Remember that the guide is at {external}");
+    let parsed = extract(&text, false).unwrap();
+    let (markdown, link) = match links::resolve(
+        &crate::broker::Registry::bundled(),
+        None,
+        parsed.raw.unwrap(),
+    ) {
+        Some(link) => (parsed.text.as_ref(), Some(link)),
+        None => (parsed.full, None),
+    };
+    assert!(link.is_none());
+    assert_eq!(markdown, format!("the guide is at {external}"));
 }

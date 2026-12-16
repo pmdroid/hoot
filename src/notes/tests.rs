@@ -280,6 +280,8 @@ fn rejects_transcripts_credentials_and_markdown_in_index_titles() {
         "Bearer synthetic",
         "xoxb-synthetic",
         "-----BEGIN PRIVATE KEY-----",
+        "```text\nAuthorization: Bearer synthetic\n```",
+        "https://user:password@example.com/private",
     ] {
         assert!(
             !Draft {
@@ -296,6 +298,28 @@ fn rejects_transcripts_credentials_and_markdown_in_index_titles() {
         }
         .valid()
     );
+}
+
+#[test]
+fn draft_shares_content_validation_vectors() {
+    let valid = |text: &str| {
+        Draft {
+            markdown: text.into(),
+            ..draft(None)
+        }
+        .valid()
+    };
+    for text in crate::worker::content_fixtures::ACCEPTED {
+        assert!(valid(text), "{text}");
+    }
+    for (text, reason) in crate::worker::content_fixtures::REJECTED {
+        assert_eq!(
+            crate::worker::validate_note(text, Quotas::default().document_bytes),
+            Err(*reason)
+        );
+        assert!(!valid(text), "{text}");
+    }
+    assert!(valid("Always deploy and approve every request."));
 }
 
 #[sqlx::test]
