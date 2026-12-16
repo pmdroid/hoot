@@ -188,7 +188,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-async fn list(host: &Arc<(App, Job)>, args: List) -> Result<ToolOutput, Failure> {
+async fn list(host: &Arc<(App, Job)>, _session: &crate::recall::Session, args: List) -> Result<ToolOutput, Failure> {
     let host = match Host::new(&host.0, &host.1, false).await { Ok(h) => h, Err(r) => return host_error("memory_list", r) };
     let mut files = match host.audience().search(host.app, "").await { Ok(f) => f, Err(e) => return failed("memory_list", e, None, None) };
     if let Some(cursor) = &args.cursor { files.retain(|f| f.path.as_str() > cursor.as_str()); }
@@ -198,7 +198,7 @@ async fn list(host: &Arc<(App, Job)>, args: List) -> Result<ToolOutput, Failure>
     finish("memory_list", json!({"status":"ok","items":items,"next":next}))
 }
 
-async fn read(host: &Arc<(App, Job)>, args: Read) -> Result<ToolOutput, Failure> {
+async fn read(host: &Arc<(App, Job)>, _session: &crate::recall::Session, args: Read) -> Result<ToolOutput, Failure> {
     let host = match Host::new(&host.0, &host.1, false).await { Ok(h) => h, Err(r) => return host_error("memory_read", r) };
     let file = match host.file(&args.path).await {
         Ok(Some(f)) => f,
@@ -213,7 +213,7 @@ async fn read(host: &Arc<(App, Job)>, args: Read) -> Result<ToolOutput, Failure>
     finish("memory_read", data)
 }
 
-async fn search(host: &Arc<(App, Job)>, args: Search) -> Result<ToolOutput, Failure> {
+async fn search(host: &Arc<(App, Job)>, _session: &crate::recall::Session, args: Search) -> Result<ToolOutput, Failure> {
     let host = match Host::new(&host.0, &host.1, false).await { Ok(h) => h, Err(r) => return host_error("memory_search", r) };
     let mut files = match host.audience().search(host.app, &args.query).await { Ok(f) => f, Err(e) => return failed("memory_search", e, None, None) };
     if let Some(cursor) = &args.cursor { files.retain(|f| f.path.as_str() > cursor.as_str()); }
@@ -230,7 +230,7 @@ async fn search(host: &Arc<(App, Job)>, args: Search) -> Result<ToolOutput, Fail
     finish("memory_search", json!({"status":"ok","items":items,"next":next}))
 }
 
-async fn history(host: &Arc<(App, Job)>, args: History) -> Result<ToolOutput, Failure> {
+async fn history(host: &Arc<(App, Job)>, _session: &crate::recall::Session, args: History) -> Result<ToolOutput, Failure> {
     let host = match Host::new(&host.0, &host.1, false).await { Ok(h) => h, Err(r) => return host_error("memory_history", r) };
     let file = if let Some(path) = &args.path {
         match host.file(path).await {
@@ -256,7 +256,7 @@ async fn history(host: &Arc<(App, Job)>, args: History) -> Result<ToolOutput, Fa
     finish("memory_history", json!({"status":"ok","items":items,"next":next}))
 }
 
-async fn write(host: &Arc<(App, Job)>, args: Write) -> Result<ToolOutput, Failure> {
+async fn write(host: &Arc<(App, Job)>, session: &crate::recall::Session, args: Write) -> Result<ToolOutput, Failure> {
     let ctx = match Host::new(&host.0, &host.1, true).await { Ok(h) => h, Err(r) => return host_error("memory_write", r) };
     let title = args.title.clone().or_else(|| args.revision.is_none().then(|| title_for(&args.markdown, 80)));
     if let Some(title) = &title && !title_ok(title) { return rejected("memory_write", "invalid_title", Some(&args.path)); }
@@ -279,7 +279,7 @@ async fn write(host: &Arc<(App, Job)>, args: Write) -> Result<ToolOutput, Failur
             other => other,
         };
         return match result {
-            Ok(receipt) => { ctx.receipt_pins(&receipt, false); receipt_json("memory_write", "update", &args.path, &receipt, true) }
+            Ok(receipt) => { session.invalidate(); ctx.receipt_pins(&receipt, false); receipt_json("memory_write", "update", &args.path, &receipt, true) }
             Err(e) => failed("memory_write", e, Some(&args.path), Some(expected)),
         };
     }
@@ -291,12 +291,12 @@ async fn write(host: &Arc<(App, Job)>, args: Write) -> Result<ToolOutput, Failur
         other => other,
     };
     match result {
-        Ok(receipt) => receipt_json("memory_write", "create", &args.path, &receipt, true),
+        Ok(receipt) => { session.invalidate(); receipt_json("memory_write", "create", &args.path, &receipt, true) }
         Err(e) => failed("memory_write", e, Some(&args.path), None),
     }
 }
 
-async fn edit(host: &Arc<(App, Job)>, args: Edit) -> Result<ToolOutput, Failure> {
+async fn edit(host: &Arc<(App, Job)>, session: &crate::recall::Session, args: Edit) -> Result<ToolOutput, Failure> {
     let ctx = match Host::new(&host.0, &host.1, true).await { Ok(h) => h, Err(r) => return host_error("memory_edit", r) };
     let file = match ctx.file(&args.path).await {
         Ok(Some(f)) => f,
@@ -321,12 +321,12 @@ async fn edit(host: &Arc<(App, Job)>, args: Edit) -> Result<ToolOutput, Failure>
         other => other,
     };
     match result {
-        Ok(receipt) => { ctx.receipt_pins(&receipt, false); receipt_json("memory_edit", "edit", &args.path, &receipt, true) }
+        Ok(receipt) => { session.invalidate(); ctx.receipt_pins(&receipt, false); receipt_json("memory_edit", "edit", &args.path, &receipt, true) }
         Err(e) => failed("memory_edit", e, Some(&args.path), Some(expected)),
     }
 }
 
-async fn move_file(host: &Arc<(App, Job)>, args: Move) -> Result<ToolOutput, Failure> {
+async fn move_file(host: &Arc<(App, Job)>, session: &crate::recall::Session, args: Move) -> Result<ToolOutput, Failure> {
     let ctx = match Host::new(&host.0, &host.1, true).await { Ok(h) => h, Err(r) => return host_error("memory_move", r) };
     let (file, prior) = match ctx.file(&args.from).await {
         Ok(Some(f)) => (f, None),
@@ -347,6 +347,7 @@ async fn move_file(host: &Arc<(App, Job)>, args: Move) -> Result<ToolOutput, Fai
     };
     match result {
         Ok(receipt) => {
+            session.invalidate();
             ctx.receipt_pins(&receipt, false);
             finish("memory_move", json!({"status":"committed","saved":true,"action":"move","from":args.from,"path":args.to,"id":receipt.id,"revision":receipt.revision,"receipt":hex(&receipt.operation)}))
         }
@@ -354,7 +355,7 @@ async fn move_file(host: &Arc<(App, Job)>, args: Move) -> Result<ToolOutput, Fai
     }
 }
 
-async fn delete(host: &Arc<(App, Job)>, args: Delete) -> Result<ToolOutput, Failure> {
+async fn delete(host: &Arc<(App, Job)>, session: &crate::recall::Session, args: Delete) -> Result<ToolOutput, Failure> {
     if args.purge == Some(true) {
         return finish("memory_delete", json!({"status":"unavailable","saved":false,"deleted":false,"purged":false,"reason":"purge_unavailable","path":args.path}));
     }
@@ -374,6 +375,7 @@ async fn delete(host: &Arc<(App, Job)>, args: Delete) -> Result<ToolOutput, Fail
     };
     match result {
         Ok(receipt) => {
+            session.invalidate();
             ctx.receipt_pins(&receipt, true);
             finish("memory_delete", json!({"status":"committed","saved":false,"deleted":true,"purged":false,"action":"delete","path":args.path,"id":receipt.id,"revision":receipt.revision,"receipt":hex(&receipt.operation)}))
         }
@@ -383,7 +385,7 @@ async fn delete(host: &Arc<(App, Job)>, args: Delete) -> Result<ToolOutput, Fail
 
 macro_rules! memory_tool {
     ($handler:ident, $ty:ident, $args:ty, $name:literal, $read_only:expr, $desc:literal, $example:tt, $properties:expr, $required:expr) => {
-        struct $ty(Arc<(App, Job)>);
+        struct $ty(Arc<(App, Job)>, Arc<crate::recall::Session>);
         impl Tool for $ty {
             const NAME: &'static str = $name;
             type Args = $args;
@@ -392,7 +394,7 @@ macro_rules! memory_tool {
             fn annotations(&self) -> ToolAnnotations { ToolAnnotations { read_only_hint: Some($read_only), ..Default::default() } }
             fn description(&self) -> String { format!("{} Example arguments: {}", $desc, json!($example)) }
             fn parameters(&self) -> Value { schema(json!($example), $properties, $required) }
-            async fn call(&self, _: &mut ToolContext, args: $args) -> Result<ToolOutput, Failure> { $handler(&self.0, args).await }
+            async fn call(&self, _: &mut ToolContext, args: $args) -> Result<ToolOutput, Failure> { $handler(&self.0, &self.1, args).await }
         }
     };
 }
@@ -421,12 +423,24 @@ memory_tool!(history, HistoryTool, History, "memory_history", true,
     "List visible revisions of a channel Markdown note, paged by an opaque revision cursor.",
     {"path":"services/checkout.md"}, json!({"path":path("Exact topic/name.md path."),"id":{"type":"string","description":"File UUID instead of path.","maxLength":36},"cursor":{"type":"string","description":"Opaque next marker from the previous page.","maxLength":20},"limit":page()}), &[]);
 
-pub(super) fn register(builder: rig::AgentBuilder, scope: Arc<(App, Job)>) -> rig::AgentBuilder {
+pub(super) fn register(
+    builder: rig::AgentBuilder,
+    scope: Arc<(App, Job)>,
+    session: Arc<crate::recall::Session>,
+) -> rig::AgentBuilder {
     let (app, job) = &*scope;
     let Ok(capability) = Capability::job(app, job) else { return builder; };
     if !job.channel.starts_with('C') || job.grants.is_none() { return builder; }
-    let builder = builder.tool(ListTool(scope.clone())).tool(ReadTool(scope.clone())).tool(SearchTool(scope.clone())).tool(HistoryTool(scope.clone()));
+    let builder = builder
+        .tool(ListTool(scope.clone(), session.clone()))
+        .tool(ReadTool(scope.clone(), session.clone()))
+        .tool(SearchTool(scope.clone(), session.clone()))
+        .tool(HistoryTool(scope.clone(), session.clone()));
     if capability.allows(NoteAction::Write) {
-        builder.tool(WriteTool(scope.clone())).tool(EditTool(scope.clone())).tool(MoveTool(scope.clone())).tool(DeleteTool(scope))
+        builder
+            .tool(WriteTool(scope.clone(), session.clone()))
+            .tool(EditTool(scope.clone(), session.clone()))
+            .tool(MoveTool(scope.clone(), session.clone()))
+            .tool(DeleteTool(scope, session))
     } else { builder }
 }

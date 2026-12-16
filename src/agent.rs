@@ -27,6 +27,8 @@ pub(crate) struct Notes {
     pub links: std::collections::BTreeMap<String, String>,
     pub setup: bool,
     pub note_saved: Option<Result<(), &'static str>>,
+    pub memory_saved: bool,
+    pub memory_failed: bool,
     pub gap: Option<Gap>,
     pub clarification: Option<String>,
     pub draft: Option<(crate::tools::Action, Value)>,
@@ -192,7 +194,7 @@ pub(crate) fn argument_hint(code: &str) -> &'static str {
 
 // Rig normally lets the model recover from tool errors. A failed or denied
 // read must end this investigation without sending the error back for repair.
-struct StopOnToolFailure(Arc<openrouter::Budget>);
+struct StopOnToolFailure(Arc<openrouter::Budget>, Shared);
 
 impl AgentHook for StopOnToolFailure {
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
@@ -200,7 +202,20 @@ impl AgentHook for StopOnToolFailure {
             let Some(result) = event.tool_result().filter(|r| r.is_success()) else {
                 return OutcomeAction::stop("Tool unavailable");
             };
-            if !memory::owned(name) && name != LOAD_SKILL {
+            if memory::owned(name) {
+                if matches!(
+                    name,
+                    "memory_write" | "memory_edit" | "memory_move" | "memory_delete"
+                ) && let Ok(v) = serde_json::from_str::<Value>(&result.output().render())
+                {
+                    let mut notes = self.1.lock().unwrap();
+                    if v["saved"] == true || v["deleted"] == true {
+                        notes.memory_saved = true;
+                    } else {
+                        notes.memory_failed = true;
+                    }
+                }
+            } else if name != LOAD_SKILL {
                 self.0.record(name, result.output().render());
             }
         }
@@ -395,8 +410,10 @@ where
             Some(effect)
         })
     };
+    let session = crate::recall::Session::new();
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
     budget.recall = recall_scope;
+    budget.recall_session = budget.recall.as_ref().map(|_| session.clone());
     budget.history = input.history.cloned();
     let saved = match continuing {
         Some(saved) => Some(
@@ -427,11 +444,12 @@ where
     let mut remote_dispatch = None;
     if tools {
         if let Some(scope) = scope {
-            builder = memory::register(builder, scope.clone());
+            builder = memory::register(builder, scope.clone(), session.clone());
             let ctx = extra::Context {
                 scope,
                 notes: notes.clone(),
                 failure: failure.clone(),
+                recall: session.clone(),
             };
             builder = extra::register(builder, &ctx);
             remote_dispatch = Some(plugin::Dispatch::Host(ctx.clone()));
@@ -462,7 +480,7 @@ where
         failure: failure.clone(),
         started: Default::default(),
     })
-    .add_hook(StopOnToolFailure(budget.clone()))
+    .add_hook(StopOnToolFailure(budget.clone(), notes.clone()))
     .max_turns(if tools { input.limits.attempts } else { 1 })
     .tool_concurrency(1)
     .max_invalid_tool_call_retries(0)

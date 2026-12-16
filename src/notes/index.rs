@@ -149,6 +149,9 @@ fn layout(entries: &[Entry], tokens: usize) -> (String, Vec<Page>) {
 pub(super) fn root(entries: &[Entry], tokens: usize) -> String {
     layout(entries, tokens).0
 }
+pub(crate) fn from_files(files: &[File], bytes: usize) -> String {
+    root(&build(files), bytes)
+}
 pub(super) fn page(entries: &[Entry], path: &str, tokens: usize) -> Option<String> {
     layout(entries, tokens)
         .1

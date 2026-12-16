@@ -247,6 +247,7 @@ pub(crate) async fn resume(
     job.edit_of = Some(id);
     job.mcp_ticket = None;
     *job.recalled.lock().unwrap() = saved.pins.clone();
+    crate::recall::reconcile(app, &job).await;
     app.config
         .limits
         .resume(&mut saved.limits, &mut saved.spare_time);
