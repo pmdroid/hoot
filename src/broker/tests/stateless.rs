@@ -85,15 +85,6 @@ fn mcp_options_must_match_review_and_public_clients_require_pkce() {
         *entry.pointer_mut(path).unwrap() = value;
         assert!(mcp_registry(&changed, &approval).get(plugin).is_err());
     }
-    for payload in [
-        "data: 1\n\n",
-        "data: {}\n",
-        "data: nope\n\n",
-        "data: {}\n\ndata: {}\n\n",
-        ": comment\n\n",
-    ] {
-        assert!(mcp::single_event(payload.as_bytes()).is_none());
-    }
 }
 
 #[tokio::test]
@@ -245,7 +236,7 @@ async fn public_token(headers: HeaderMap, body: Bytes) -> Json<Value> {
 }
 
 async fn mcp_reply(headers: HeaderMap, Json(req): Json<Value>) -> Response {
-    assert_eq!(headers["accept"], "application/json, text/event-stream");
+    assert_eq!(headers["accept"], "text/event-stream, application/json");
     assert_eq!(headers["mcp-protocol-version"], "2026-07-28");
     assert_eq!(
         req["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
@@ -255,8 +246,8 @@ async fn mcp_reply(headers: HeaderMap, Json(req): Json<Value>) -> Response {
     assert_eq!(headers["mcp-method"], "tools/call");
     assert_eq!(headers["mcp-name"], "lookup");
     match req["params"]["arguments"]["query"].as_str().unwrap() {
-        "error" => (StatusCode::BAD_REQUEST,Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32020,"message":"leak-marker"}}))).into_response(),
-        "legacy" => (StatusCode::BAD_REQUEST,Json(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32042,"message":"leak-marker","data":{"elicitations":[{"mode":"url","url":"https://api.fixture.example/login?code=leak-marker"}]}}}))).into_response(),
+        "error" => (StatusCode::BAD_REQUEST,Json(json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32020,"message":"leak-marker"}}))).into_response(),
+        "legacy" => (StatusCode::BAD_REQUEST,Json(json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32042,"message":"leak-marker","data":{"elicitations":[{"mode":"url","url":"https://api.fixture.example/login?code=leak-marker"}]}}}))).into_response(),
         q @ ("untrusted"|"form"|"http"|"userinfo") => {
             let url=match q {
                 "untrusted"=>"https://api.fixture.example.evil.example/login",
@@ -265,13 +256,13 @@ async fn mcp_reply(headers: HeaderMap, Json(req): Json<Value>) -> Response {
                 _=>"https://api.fixture.example/login"
             };
             let mode=if q=="form" {"form"} else {"url"};
-            Json(json!({"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required","inputRequests":{"auth":{"method":"elicitation/create","params":{"mode":mode,"url":url}}}}})).into_response()
+            Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"resultType":"input_required","inputRequests":{"auth":{"method":"elicitation/create","params":{"mode":mode,"url":url}}}}})).into_response()
         }
         "stream" => {
             assert_eq!(headers["authorization"], "Bearer authorization_code");
             let stream = concat!(
                 ": ping\r\n\r\nevent: message\r\n",
-                "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":\r\n",
+                "data: {\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"items\":\r\n",
                 "data: [{\"id\":\"streamed\"}]}}\r\n\r\n"
             );
             (
@@ -289,7 +280,7 @@ async fn mcp_reply(headers: HeaderMap, Json(req): Json<Value>) -> Response {
         }
         _ => {
             assert_eq!(headers["authorization"], "Bearer refresh_token");
-            Json(json!({"jsonrpc":"2.0","id":1,"result":{"items":[{"id":"json"}]}})).into_response()
+            Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"items":[{"id":"json"}]}})).into_response()
         }
     }
 }
@@ -315,7 +306,8 @@ async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
             let log = log.clone();
             async move {
                 assert_eq!(headers["authorization"],"Bearer authorization_code");
-                assert_eq!(headers["accept"],"application/json, text/event-stream");
+                if method==HttpMethod::POST {assert_eq!(headers["accept"],"text/event-stream, application/json");}
+                if method == HttpMethod::GET {return StatusCode::METHOD_NOT_ALLOWED.into_response();}
                 let mut seen = log.lock().unwrap();
                 let req: Value = if method == HttpMethod::DELETE {
                     assert!(bytes.is_empty());
@@ -323,9 +315,9 @@ async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
                 } else { serde_json::from_slice(&bytes).unwrap() };
                 let name = req["method"].as_str().unwrap();
                 if name == "server/discover" {
-                    if seen.len() == 8 {
+                    if matches!(seen.len(), 8 | 11) {
                         seen.push(name.to_owned());
-                        return Json(json!({"jsonrpc":"2.0","id":0,"result":{
+                        return Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"resultType":"complete","capabilities":{"tools":{}},"ttlMs":60000,"cacheScope":"public",
                             "acceptedVersion":"2026-07-28","supportedVersions":["2025-11-25","2026-07-28"]
                         }})).into_response();
                     }
@@ -343,7 +335,7 @@ async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
                     assert!(!headers.contains_key("mcp-session-id"));
                     assert_eq!(req["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"2026-07-28");
                     seen.push(name.to_owned());
-                    return Json(json!({"jsonrpc":"2.0","id":1,"result":{"items":[{"id":"modern"}]}})).into_response();
+                    return Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"items":[{"id":"modern"}]}})).into_response();
                 }
                 assert!(!headers.contains_key("mcp-method"));
                 seen.push(name.to_owned());
@@ -352,7 +344,7 @@ async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
                     assert!(!headers.contains_key("mcp-protocol-version"));
                     assert_eq!(req["params"]["protocolVersion"],"2025-11-25");
                     let version = if seen.len() > 7 {"2025-06-18"} else {"2025-11-25"};
-                    let reply = Json(json!({"jsonrpc":"2.0","id":0,"result":{"protocolVersion":version,"capabilities":{"tools":{}}}}));
+                    let reply = Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"serverInfo":{"name":"fixture","version":"1"},"protocolVersion":version,"capabilities":{"tools":{}}}}));
                     if seen.len() == 1 {
                         return ([("Mcp-Session-Id","session-one")],reply).into_response();
                     }
@@ -367,14 +359,14 @@ async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
                         StatusCode::ACCEPTED.into_response()
                     }
                     "tools/call" => {
-                        assert!(req["params"].get("_meta").is_none());
+                        assert!(req["params"]["_meta"].get("io.modelcontextprotocol/protocolVersion").is_none());
                         assert_eq!(req["params"]["name"],"lookup");
                         assert_eq!(req["params"]["arguments"]["query"],"test");
                         ([("content-type","text/event-stream")],concat!(
                             ": keepalive\r\n\r\n",
                             "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n",
-                            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[{\"id\":\"found\"}]}}\n\n"
-                        )).into_response()
+                            "data: {\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"items\":[{\"id\":\"found\"}]}}\n\n"
+                        ).replace("\"id\":0", &format!("\"id\":{}",req["id"]))).into_response()
                     }
                     "DELETE" => StatusCode::METHOD_NOT_ALLOWED.into_response(),
                     _ => panic!("unexpected MCP method")
@@ -438,5 +430,32 @@ async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
             "tools/call"
         ]
     );
+
+    // Even with a valid credential and a successful discovery, revoking
+    // the grant while connecting must prevent the actual tools/call.
+    struct Revoked(Arc<Mutex<Vec<String>>>);
+    #[async_trait::async_trait]
+    impl Guard for Revoked {
+        async fn check(&self) -> Result<()> {
+            ensure!(self.0.lock().unwrap().len() == 11, "grant revoked");
+            Ok(())
+        }
+    }
+    let plan = b
+        .plan(plugin, "mcpSearch", json!({"query":"test"}))
+        .await
+        .unwrap();
+    let mut token = reqwest::header::HeaderValue::from_static("Bearer authorization_code");
+    token.set_sensitive(true);
+    let mut extra = reqwest::header::HeaderValue::from_static("new-connection");
+    extra.set_sensitive(true);
+    let req = client()
+        .post(format!("{url}/mcp/my-gateway"))
+        .header("authorization", token)
+        .header("x-fixture", extra);
+    let guard = Revoked(seen.clone());
+    let result = mcp::hosted(b.registry.get(plugin).unwrap(), Some(&guard), req, &plan).await;
+    assert!(matches!(result,Err(Failure::Rejected(e)) if e.to_string()=="grant revoked"));
+    assert_eq!(&seen.lock().unwrap()[11..], ["server/discover"]);
     server.abort();
 }

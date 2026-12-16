@@ -186,7 +186,12 @@ A server's list of tools does not grant access to them.
 
 ### Protocol negotiation
 
-Hoot supports exactly two MCP revisions. It sends a read-only
+Hoot uses Rig's `McpConnection` with the official Rust MCP SDK (`rmcp`).
+The broker approves each operation and checks the live grant again after
+connection setup. Only the approved request goes to the SDK. Server tool
+descriptions and instructions cannot change grants or bypass a write preview.
+
+Hoot supports exactly two MCP revisions. The SDK sends a read-only
 `server/discover` probe before the first operation and prefers `2026-07-28`
 when both revisions are advertised. It uses `result.supportedVersions`
 or the supported list in a version error (`-32022`). A server with no
@@ -199,8 +204,9 @@ compatible revision cannot run tools.
   Each operation gets an isolated session with best-effort cleanup.
 
 Hoot caches only the revision in memory for up to 15 minutes per plugin,
-endpoint and credential headers. Discovery and initialization responses
-are limited to 64 KiB each. The operation deadline covers all three steps.
+endpoint and credential headers. The operation's response limit applies to
+each JSON body and each SSE event, including during setup. The operation
+deadline covers negotiation and dispatch. Session recovery is disabled.
 Hoot never replays a write to negotiate a version. Existing approved bundles
 pinned to `2026-07-28` continue using that revision without discovery.
 Rebuild and review the bundle to opt into negotiation.

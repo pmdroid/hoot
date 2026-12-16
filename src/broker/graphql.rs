@@ -87,11 +87,7 @@ async fn send(
     };
     value.set_sensitive(true);
     let req = http.post(url).header("Authorization", value);
-    let req = if hosted {
-        super::mcp::negotiate(req, plan.mcp.as_deref(), plan.body.as_ref())
-    } else {
-        req.json(&plan.body)
-    };
+    let req = if hosted { req } else { req.json(&plan.body) };
     let start = Instant::now();
     let read = plan.access == Access::Read;
     let mut attempt = 1;

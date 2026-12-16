@@ -28,6 +28,10 @@ pub fn after(response: &Response) -> Duration {
     else {
         return Duration::ZERO;
     };
+    after_value(value)
+}
+
+pub(crate) fn after_value(value: &str) -> Duration {
     if let Ok(seconds) = value.parse() {
         return Duration::from_secs(seconds);
     }
