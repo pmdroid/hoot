@@ -73,7 +73,7 @@ async fn replicas_pin_grants_and_recheck_even_cached_selections() {
     let denied = paired().scoped_offer(&w, |_, _| false);
     assert_eq!(denied.load_limit(), 0);
     assert!(denied.guidance().is_empty());
-    assert_eq!(denied.names(), a.names());
+    assert!(denied.names().is_empty());
     assert!(!a.guidance().contains("Save a memo"));
     assert!(!a.guidance().contains("Count words with"));
     assert!(!a.valid("memo_fixture_save", r#"{"title":"t","body":"b"}"#));
@@ -220,27 +220,9 @@ async fn read_only_guidance_omits_protected_references_and_bounds_total_input() 
 }
 
 #[tokio::test]
-async fn large_catalog_expands_only_selected_schemas_across_turns() {
+async fn rig_offers_every_authorized_operation_on_every_turn() {
     let w = generic::read_only();
-    let mut catalog = paired();
-    let provider = Arc::get_mut(&mut catalog)
-        .unwrap()
-        .providers
-        .iter_mut()
-        .find(|p| p.id == "datadog")
-        .unwrap();
-    let sample = provider
-        .tools
-        .iter()
-        .find(|t| t.name == "datadog_search_logs")
-        .unwrap()
-        .clone();
-    for i in 0..256 {
-        let mut t = sample.clone();
-        t.name = format!("datadog_fixture_{i}");
-        provider.tools.push(t);
-    }
-    let offer = Arc::new(catalog.offer(&w));
+    let offer = Arc::new(paired().offer(&w));
     let host = Host::new(w);
     let check = offer.clone();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -259,11 +241,7 @@ async fn large_catalog_expands_only_selected_schemas_across_turns() {
             let turn = seen.len();
             seen.push(request);
             let mut reply = match turn {
-                0 => batch(&[
-                    (DISCOVER, json!({"query":"Gmail.SendEmail"})),
-                    (DISCOVER, json!({"query":"datadog list monitors"})),
-                    (LOAD_SKILL, json!({"id":ALERT})),
-                ]),
+                0 => batch(&[(LOAD_SKILL, json!({"id":ALERT}))]),
                 1 => batch(&[
                     (LOAD_SKILL, json!({"id":"datadog/analyze_latency"})),
                     (LOAD_SKILL, json!({"id":"datadog/datadog"})),
@@ -294,102 +272,22 @@ async fn large_catalog_expands_only_selected_schemas_across_turns() {
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 4);
     assert!(result.is_ok());
-    let initial = requests[0].to_string().len();
-    let omitted = 256 * sample.parameters.to_string().len();
-    assert!(initial < 8192 && initial * 20 < omitted);
-    assert_eq!(offered(&requests[0]).len(), 2);
-    assert!(requests[1].to_string().contains("available"));
-    assert!(!requests[1].to_string().contains("invalid_arguments"));
-    let names = offered(&requests[1]);
-    assert_eq!(names.len(), 5);
-    assert!(names.iter().any(|n| n == "datadog_list_monitors"));
-    assert!(!names.iter().any(|n| n == "datadog_search_traces"));
-    let names = offered(&requests[2]);
-    assert_eq!(names.len(), DATADOG.len() + 3);
-    for name in DATADOG.into_iter().chain(["memo_fixture_count_words"]) {
-        assert_eq!(names.iter().filter(|n| *n == name).count(), 1);
+    for request in requests.iter() {
+        let names = offered(request);
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == "discover_tools" || n == "memo_fixture_save")
+        );
+        for name in DATADOG.into_iter().chain(["memo_fixture_count_words"]) {
+            assert_eq!(names.iter().filter(|n| *n == name).count(), 1);
+        }
     }
     assert_eq!(host.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn discovery_never_authorizes_a_sibling_or_a_revoked_lookup() {
-    let (requests, result) = exchange(
-        &[],
-        bundled(),
-        true,
-        vec![batch(&[
-            (DISCOVER, json!({"query":"datadog_list_monitors"})),
-            ("datadog_list_monitors", json!({})),
-        ])],
-    )
-    .await;
-    assert_eq!(requests.len(), 1);
-    assert_eq!(
-        result.err(),
-        Some(Failure::Stopped(crate::agent::Gap::Arguments))
-    );
-    let w = generic::read_only();
-    let offer = Arc::new(paired().offer(&w));
-    for q in ["  ", "*", "a\nb", &"a".repeat(129)] {
-        assert!(!offer.valid(DISCOVER, &json!({"query":q}).to_string()));
-    }
-    let host = Host::new(w);
-    let defs = offer.tools(&host);
-    assert!(!offer.valid(DISCOVER, r#"{"query":42}"#));
-    assert!(!offer.valid(DISCOVER, r#"{"query":"mail","extra":true}"#));
-    let query = json!({"query":"memo_fixture_count_words"});
-    call(&defs, DISCOVER, query.clone()).await.unwrap();
-    host.workspace
-        .lock()
-        .unwrap()
-        .grants
-        .0
-        .retain(|g| g.plugin != "memo_fixture");
-    assert!(call(&defs, DISCOVER, query).await.is_err());
-    assert_eq!(host.failure.get(), Some(&Failure::Revoked));
-    assert!(host.calls.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn discovery_misses_return_guidance_without_repairs_or_new_schemas() {
-    let w = generic::read_only();
-    let offer = Arc::new(paired().offer(&w));
-    let host = Host::new(w);
-    let defs = offer.tools(&host);
-    for q in [
-        "send email",
-        "gmail send",
-        "Gmail.SendEmail",
-        "memo_fixture_save",
-    ] {
-        let args = json!({"query":q});
-        assert!(matches!(
-            offer.validate(DISCOVER, &args.to_string()),
-            Some(Effect::BoundedLocal(skills::MAX_LOADS))
-        ));
-        let out = call(&defs, DISCOVER, args).await.unwrap();
-        let data: Value = serde_json::from_str(out.as_text().unwrap()).unwrap();
-        assert_eq!(data["matches"], json!([]));
-        assert!(
-            data["available"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("memo_fixture_count_words"))
-        );
-        assert!(!data.to_string().contains("memo_fixture_save"));
-    }
-    assert_eq!(offer.discovery_state().unwrap()["active"], json!([]));
-    for q in ["longest word", "measure alert summary"] {
-        let out = call(&defs, DISCOVER, json!({"query":q})).await.unwrap();
-        assert!(out.as_text().unwrap().contains("memo_fixture_count_words"));
-    }
-    assert!(host.calls.lock().unwrap().is_empty());
-    assert!(host.failure.get().is_none());
-}
-
-#[tokio::test]
-async fn cached_names_and_thread_routes_only_reveal_a_pinned_dispatcher() -> Result<()> {
+async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Result<()> {
     use crate::Access::{Read, Write};
     let archive: Value =
         serde_json::from_slice(include_bytes!("../../../../tests/fixtures/mcp.hoot"))?;
@@ -425,41 +323,44 @@ async fn cached_names_and_thread_routes_only_reveal_a_pinned_dispatcher() -> Res
             capabilities: vec![cap.into()],
         });
     }
-    let route = "example_call → Gateway_Use / Gmail.SendEmail";
-    let context = json!({
-        "recent_tool_routes":[{"route":route}],
-        "known_tools":[{"plugin":"example","tool":{"name":"Mail.List","description":"Inspect inbox"}},
-                       {"plugin":"other","tool":{"name":"Other.Lookup"}}]
-    });
-    let mut offer = catalog.offer(&w);
-    offer.set_discovery_context(Some(&context));
-    let host = Host::new(w.clone());
-    let defs = Arc::new(offer).tools(&host);
-    for (query, expected) in [
-        ("gmail send", route),
-        ("Gmail.SendEmail", route),
-        ("inspect inbox", "example_call → Mail.List"),
-    ] {
-        let out = call(&defs, DISCOVER, json!({"query":query})).await.unwrap();
-        let data: Value = serde_json::from_str(out.as_text().unwrap())?;
-        assert_eq!(data["suggested_route"], expected);
-        assert_eq!(data["matches"], json!(["example_call"]));
+    let cached = [(
+        "example".into(),
+        "shared".into(),
+        json!({"name":"Gmail.SendEmail","parameters":{"type":"object","properties":{},"additionalProperties":false}}),
+    )];
+    for mode in ["approved", "wrong_connection", "read_only"] {
+        let mut live = w.clone();
+        if mode == "wrong_connection" {
+            for grant in &mut live.grants.0 {
+                grant.connection = "different".into();
+            }
+        } else if mode == "read_only" {
+            live.grants.0.retain(|g| g.operation != Write);
+        }
+        let offer = Arc::new(catalog.offer(&live));
+        let server = rig::tool::server::ToolServer::new().run();
+        let host = Host::new(live);
+        let _refresh = remote::Refresh::new(
+            server.clone(),
+            offer.clone(),
+            Some(Dispatch::Fake(host.clone())),
+            Default::default(),
+            &cached,
+        );
+        let defs = server.tool_defs(None).await.unwrap();
+        if mode == "approved" {
+            assert_eq!(defs.len(), 1);
+            let alias = defs[0].name.as_str();
+            assert!(alias.starts_with("mcp_example_gmail_sendemail_"));
+            assert!(matches!(offer.validate(alias, "{}"), Some(Effect::Draft)));
+            assert!(!offer.valid(alias, r#"{"name":"other"}"#));
+            let invocation = offer.dispatcher(alias, "{}").unwrap();
+            assert_eq!(invocation.tool, "example_call");
+            assert_eq!(invocation.args, json!({"name":"Gmail.SendEmail"}));
+        } else {
+            assert!(defs.is_empty());
+        }
+        assert!(host.calls.lock().unwrap().is_empty());
     }
-    let miss = call(&defs, DISCOVER, json!({"query":"Other.Lookup"}))
-        .await
-        .unwrap();
-    let data: Value = serde_json::from_str(miss.as_text().unwrap())?;
-    assert_eq!(data["matches"], json!([]));
-    assert_eq!(data["dispatchers"], json!(["example_call"]));
-    assert_eq!(data["skills"], json!(["example/overview"]));
-    assert!(host.calls.lock().unwrap().is_empty());
-    w.grants.0.retain(|g| g.operation != Write);
-    let mut restricted = catalog.offer(&w);
-    restricted.set_discovery_context(Some(&context));
-    let defs = Arc::new(restricted).tools(&Host::new(w));
-    let out = call(&defs, DISCOVER, json!({"query":"Gmail.SendEmail"}))
-        .await
-        .unwrap();
-    assert!(!out.as_text().unwrap().contains("example_call"));
     Ok(())
 }

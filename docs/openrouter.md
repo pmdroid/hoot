@@ -47,11 +47,13 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 ## Investigation limits
 
+Hoot registers all authorized plugin tools with Rig on each tool-enabled request. This removes a discovery round trip and increases prompt size. Quick defaults to a 192 KiB request limit to accommodate the bundled catalog. Existing environment overrides, model context limits and spending caps still apply.
+
 For tool-enabled questions Hoot asks the selected model to choose Quick, Investigation or Deep dive. This tools-disabled classification has a five-second timeout and falls back to Quick. Smart mode decides whether to engage first. Classification, Smart decisions, retries, corrections and synthesis share the request allowance. On approval Hoot restores the spent budget and can extend the profile by up to three tool calls, three model requests and 30 seconds of active time per continuation. The global ceilings still apply across the chain. Token and cost reservations carry over. Human wait time does not consume active model time. The approval and sign-in tickets have separate expiry deadlines.
 
 | Effort | Calls | Seconds | Model requests | Serialized request |
 | --- | ---: | ---: | ---: | ---: |
-| Quick | 10 | 60 | 11 | 64 KiB |
+| Quick | 10 | 60 | 11 | 192 KiB |
 | Investigation | 25 | 180 | 26 | 256 KiB |
 | Deep dive | 50 | 480 | 51 | 512 KiB |
 

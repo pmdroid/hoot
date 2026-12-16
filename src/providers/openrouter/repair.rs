@@ -129,11 +129,7 @@ impl Ledger {
             causes.push(None);
             if let Effect::BoundedLocal(max) = effect {
                 // Repeated local operations must recheck authorization before cache access.
-                let key = if name == agent::DISCOVER {
-                    agent::LOAD_SKILL.into()
-                } else {
-                    name
-                };
+                let key = name;
                 let count = bounded.entry(key).or_default();
                 *count += 1;
                 if *count > max {
@@ -250,7 +246,7 @@ mod tests {
         let mut messages = json!([]);
         let check = |_: &str, _: &str| Some(Effect::Read);
         let limits = crate::limits::Policy::default().resolve("quick");
-        for (id, name) in [("a", agent::DISCOVER), ("b", "selected")] {
+        for (id, name) in [("a", agent::LOAD_SKILL), ("b", "selected")] {
             let mut batch =
                 vec![json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}})];
             assert!(matches!(
@@ -268,7 +264,7 @@ mod tests {
             ledger
                 .prepare(
                     &mut stale,
-                    &[agent::DISCOVER],
+                    &[agent::LOAD_SKILL],
                     &check,
                     &mut messages,
                     limits

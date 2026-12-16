@@ -1,11 +1,9 @@
 //! Reviewed SDK bundles are paired with the exact tool build. An offer pins
 //! immutable entries and grants, while only its own run remembers delivery.
 use super::*;
-mod lookup;
 use crate::{Access, Grant, diag, policy};
 use serde::Serialize;
 
-pub(crate) const DISCOVER: &str = "discover_tools";
 pub(crate) const NAME: &str = "load_skill";
 pub(crate) const MAX_LOADS: usize = 6;
 const MAX_INPUT: usize = 32 * 1024;
@@ -192,16 +190,14 @@ impl Catalog {
 
 #[derive(Default)]
 pub(super) struct Run {
-    dispatchers: HashSet<String>,
-    context: Option<Value>,
+    pub(super) dispatchers: HashSet<String>,
     selected: HashMap<String, Arc<Guide>>,
-    pinned: HashMap<String, Grant>,
+    pub(super) pinned: HashMap<String, Grant>,
     cache: Mutex<Cache>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Cache {
-    active: HashSet<String>,
     calls: usize,
     loaded: HashSet<String>,
     bytes: usize,
@@ -220,12 +216,10 @@ impl Run {
         w: &Workspace,
         tools: &[Declared],
         guidance: &mut String,
-        allowed: impl Fn(&str, Access) -> bool,
     ) {
         for t in tools {
             if let Some(g) = t.grant(w)
                 && !g.connection.is_empty()
-                && allowed(&t.provider, g.operation)
             {
                 self.pinned.insert(t.name.clone(), g.clone());
                 // Only a dynamic tools/call operation can route arbitrary names.
@@ -238,9 +232,6 @@ impl Run {
                     self.dispatchers.insert(t.name.clone());
                 }
             }
-        }
-        if !self.pinned.is_empty() {
-            guidance.push_str("\n\nUse discover_tools to reveal Hoot plugin operations by name or keywords. For remote MCP tools use the gateway skill and dispatcher. On a miss follow the returned guidance instead of repeating the query. Batch related discoveries or guide loads together. Wait for the next turn before calling newly offered tools.");
         }
         let mut index = String::new();
         for p in &catalog.providers {
@@ -289,28 +280,9 @@ impl Offer {
     }
 
     pub(crate) fn restore_discovery(&self, state: Value) -> Option<()> {
-        let mut cache: Cache = serde_json::from_value(state).ok()?;
-        // Schemas and grants come from the new offer. Only restore the
-        // intersection with the old run's discovered names and usage.
-        cache.active.retain(|name| self.get(name).is_some());
+        let cache: Cache = serde_json::from_value(state).ok()?;
         *self.skills.cache.lock().ok()? = cache;
         Some(())
-    }
-
-    // Rig registers the dispatcher once. Only the active subset crosses
-    // the transport, before context accounting and reply validation.
-    pub(crate) fn filter_schemas(&self, body: &mut Value) {
-        let cache = self.skills.cache.lock().unwrap();
-        if let Some(defs) = body["tools"].as_array_mut() {
-            defs.retain(|d| {
-                d["function"]["name"].as_str().is_some_and(|name| {
-                    matches!(name, NAME | DISCOVER)
-                        || extra::host_owned(name)
-                        || memory::owned(name)
-                        || cache.active.contains(name)
-                })
-            });
-        }
     }
 
     pub(super) fn still_granted(&self, tool: &Declared, live: &Workspace) -> bool {
@@ -318,19 +290,6 @@ impl Offer {
             && tool
                 .grant(live)
                 .is_some_and(|grant| self.skills.pinned.get(&tool.name) == Some(grant))
-    }
-
-    pub(super) fn discovery(self: &Arc<Self>, dispatch: Dispatch) -> Option<DynamicTool> {
-        if self.skills.pinned.is_empty() {
-            return None;
-        }
-        let schema = json!({
-            "type":"object", "properties":{"query":{"type":"string","minLength":1,"maxLength":128}},
-            "required":["query"], "additionalProperties":false
-        });
-        Some(self.selector(dispatch, DISCOVER,
-            "Reveal one Hoot plugin operation by name or keywords without executing it. This does not search remote MCP servers. Known remote names can suggest a gateway route.",
-            schema))
     }
 
     async fn authorize(&self, dispatch: &Dispatch, names: &[&str]) -> Result<(), Failure> {
@@ -393,38 +352,22 @@ impl Offer {
             "type":"object", "properties":{"id":{"type":"string","maxLength":97}},
             "required":["id"], "additionalProperties":false
         });
-        self.selector(
-            dispatch,
-            NAME,
-            "Load one listed plugin/skill guide by exact id and reveal its operation schemas.",
-            schema,
-        )
-    }
-
-    fn selector(
-        self: &Arc<Self>,
-        dispatch: Dispatch,
-        name: &'static str,
-        description: &'static str,
-        schema: Value,
-    ) -> DynamicTool {
         let offer = self.clone();
         DynamicTool::new(
-            ToolName::new(name).unwrap(),
-            description,
+            ToolName::new(NAME).unwrap(),
+            "Read an optional plugin guide by exact ID. Operations are already available.",
             schema,
             move |args| {
                 let offer = offer.clone();
                 let dispatch = dispatch.clone();
                 Box::pin(async move {
-                    match name {
-                        DISCOVER => offer.reveal(&dispatch, args).await,
-                        _ => offer.load(&dispatch, args).await,
-                    }
-                    .inspect_err(|e| {
-                        let _ = dispatch.failure().set(*e);
-                    })
-                    .map_err(ToolExecutionError::from_error)
+                    offer
+                        .load(&dispatch, args)
+                        .await
+                        .inspect_err(|e| {
+                            let _ = dispatch.failure().set(*e);
+                        })
+                        .map_err(ToolExecutionError::from_error)
                 })
             },
         )
@@ -471,7 +414,6 @@ impl Offer {
             log("rejected", Some("input_budget"), None);
             return Ok(ToolOutput::text("Guide exceeds remaining input budget."));
         }
-        cache.active.extend(names.into_iter().map(str::to_owned));
         cache.loaded.insert(s.id.clone());
         cache.bytes += s.bytes;
         log("loaded", None, Some(guide.body.chars().count()));

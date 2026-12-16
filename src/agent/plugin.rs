@@ -10,6 +10,7 @@
 //! through approved channel grants. Read and write access, capabilities and
 //! confirmation are enforced by the host, never the plugin, and are checked
 //! again at every call, replay and confirmation.
+pub(super) mod remote;
 pub(crate) mod skills;
 use std::collections::{HashMap, HashSet};
 
@@ -684,15 +685,19 @@ impl Catalog {
         w: &Workspace,
         allowed: impl Fn(&str, crate::Access) -> bool,
     ) -> Offer {
-        let mut offer = self.select(|tool| match &tool.host {
-            Host::Generic { .. } if self.registry.get(&tool.provider).is_ok() => {
-                self.http_grant(tool, w).is_some()
-            }
-            _ => tool.enabled(w),
+        let mut offer = self.select(|tool| {
+            tool.grant(w)
+                .is_some_and(|g| !g.connection.is_empty() && allowed(&tool.provider, g.operation))
+                && match &tool.host {
+                    Host::Generic { .. } if self.registry.get(&tool.provider).is_ok() => {
+                        self.http_grant(tool, w).is_some()
+                    }
+                    _ => tool.enabled(w),
+                }
         });
         offer
             .skills
-            .discover(self, w, &offer.tools, &mut offer.guidance, allowed);
+            .discover(self, w, &offer.tools, &mut offer.guidance);
         offer
     }
 
@@ -793,6 +798,7 @@ impl Catalog {
         };
         Offer {
             skills: Default::default(),
+            remote: Default::default(),
             #[cfg(test)]
             catalog: Some(self.clone()),
             tools,
@@ -832,7 +838,7 @@ fn validate_tool(
     );
     ensure!(
         name != skills::NAME
-            && name != skills::DISCOVER
+            && name != "discover_tools"
             && !super::extra::host_owned(&name)
             && !name.starts_with("memory_"),
         "{name} is a host-owned tool"
@@ -1081,6 +1087,7 @@ fn declare(
 #[derive(Default)]
 pub(crate) struct Offer {
     skills: skills::Run,
+    remote: Mutex<HashMap<String, Arc<remote::Route>>>,
     #[cfg(test)]
     catalog: Option<Arc<Catalog>>,
     tools: Vec<Declared>,
@@ -1101,25 +1108,19 @@ impl Offer {
     /// their schema and binding. A declared tool this channel was not offered
     /// is never valid. Only host tools can bypass manifest lookup.
     pub(super) fn dispatcher(&self, name: &str, raw: &str) -> Option<Invocation> {
-        match self.get(name)?.accept(raw)? {
+        match self.resolve(name, raw)? {
             Call::Plugin(c) if c.writes => Some(c),
             _ => None,
         }
     }
     pub(super) fn validate(&self, name: &str, raw: &str) -> Option<Effect> {
-        if name == skills::DISCOVER {
-            return self
-                .valid_lookup(raw)
-                .then_some(Effect::BoundedLocal(skills::MAX_LOADS));
-        }
         if name == skills::NAME {
             return self
                 .skills
                 .valid(raw)
                 .then_some(Effect::BoundedLocal(self.load_limit()));
         }
-        if let Some(tool) = self.get(name) {
-            let call = tool.accept(raw)?;
+        if let Some(call) = self.resolve(name, raw) {
             return Some(if call.confirms() {
                 Effect::Draft
             } else {
@@ -1155,13 +1156,10 @@ impl Offer {
     /// Register every offered tool with Rig through one dispatcher.
     pub(super) fn register(
         self: &Arc<Self>,
-        mut builder: rig::AgentBuilder,
+        builder: rig::AgentBuilder,
         dispatch: Dispatch,
     ) -> rig::AgentBuilder {
-        for tool in self.definitions(dispatch) {
-            builder = builder.dynamic_tool(tool);
-        }
-        builder
+        builder.dynamic_tools(self.definitions(dispatch))
     }
 
     fn definitions(self: &Arc<Self>, dispatch: Dispatch) -> Vec<DynamicTool> {
@@ -1197,7 +1195,6 @@ impl Offer {
                 )
             })
             .chain(loader)
-            .chain(self.discovery(dispatch.clone()))
             .collect()
     }
 

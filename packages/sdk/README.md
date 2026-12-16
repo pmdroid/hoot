@@ -111,18 +111,19 @@ Cargo watches the plugin and SDK directories and generates `skills.json` alongsi
 
 Use `eligibleSkills(bundle, offered)` for descriptions and `loadSkill(bundle, pinnedRevision, id, offered)` for each selected body. Pass a fresh set of authorized public tool names each time. All referenced tools must be available. The host still checks live grants and requester confirmation on execution. Rig lists only eligible IDs and descriptions. For a migrated plugin this replaces both inline instruction fields. Put write details only in a guide that declares its write tool. Keep descriptions safe to show before selection. A guide cannot change the approved connection, grant access, or bypass confirmation.
 
-### How Rig selects schemas
+### How Rig receives tools
 
-The first request includes host tools, eligible guide descriptions and discovery controls. Plugin operation schemas stay hidden until selected. A text-only model receives no tool schemas or guide catalog.
+Hoot registers each authorized plugin operation as a Rig `DynamicTool` before the first model request. The model can call it immediately and on later turns. A fresh Slack message rebuilds the registry from current grants. Text-only requests have no tools.
 
-- For an investigation, call `load_skill` with an exact ID such as `{"id":"datadog/investigate_alert"}`. The next request includes the Markdown and the guide’s declared schemas. Selecting another specialist, the default guide or a different plugin adds to the active set. Each body appears once.
-- For a direct lookup, call `discover_tools` with `{"query":"linear_get_issue"}` or keywords such as `{"query":"linear get issue"}`. The host reveals one authorized Hoot operation. It searches names, descriptions and eligible skill metadata. Exact Hoot names take priority.
-- For a remote name such as `Gmail.SendEmail`, discovery can suggest an authorized dispatcher from recent thread routes or cached MCP metadata. It never queries a remote server itself. A miss returns `matches: []`, available operations and gateway guidance. Load the relevant guide or use the plugin’s list operation before trying a remote call. A miss spends a local call without consuming a schema repair.
-- Batch independent selections to save model requests. Wait for the next turn to call a newly visible operation. Discovery runs no provider operation and cannot approve a change. The host pins grants and rechecks authorization even on repeat selections. Each new investigation starts over.
+`load_skill` supplies optional Markdown guidance, for example `{"id":"datadog/investigate_alert"}`. It never changes tool availability. Each load counts against local and total call limits. The 4 KiB guide index counts toward the combined 32 KiB guide budget. Each body is delivered once per run.
 
-Both selectors share the existing skill load allowance. Each selection spends a local call and a total call slot, leaving the provider read count untouched. All turns share request, cost, deadline and context limits. Hoot reserves the last request for an answer and excludes discovery results and guides from fallback evidence. The 4 KiB description index counts toward a 32 KiB combined index and Markdown budget. A guide that exceeds the remaining budget is skipped whole. Look for `skill.load` events to distinguish offers, loads, repeats and rejections.
+### MCP tools
 
-The offline `large_catalog_expands_only_selected_schemas_across_turns` test adds 256 log search schemas. It checks that the first serialized model request stays below 8 KiB and under 5% of the omitted parameters alone. Two batched selection rounds, one read and one answer take four model requests.
+For a gateway that lists remote tools, declare one dynamic MCP call operation with a string `name` field. To support inputs, accept a JSON string in `arguments` or `arguments_json`. Hoot registers up to 32 remote tools per run under names prefixed with `mcp_`. Each call goes through the original plugin planner, live grant checks, broker and approval policy.
+
+- A successful list response can supply tools for the next Rig turn. A cold cache can require a plugin list call. Hoot reuses compatible direct tool schemas from the encrypted discovery cache for up to 45 minutes, subject to the original scope and revision checks.
+- Include an explicit object `inputSchema` even for a zero-argument operation. Hoot supports bounded nested objects, arrays and scalar fields. It excludes defaults and examples. Incomplete or unsupported schemas, ambiguous dispatchers and operations outside the registration limits remain accessible through the authorized plugin tools.
+- A recommendation requiring a selection ID can expose a tool during the current run. The selection ID stays out of the reusable cache. A new run must obtain a fresh selection. Cached metadata never grants read permission or waives confirmation.
 
 ### Tool fields
 

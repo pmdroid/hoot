@@ -43,21 +43,21 @@ async fn sdk_tools_keep_host_policy_confirmation_and_revocation_across_instances
     p.ask(1, "U1", "Investigate timeouts").await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();
-        assert!(offered(&prompts[0]).contains(&"discover_tools".to_owned()));
-        let names = offered(&prompts[1]);
+        let names = offered(&prompts[0]);
+        assert!(!names.contains(&"discover_tools".to_owned()));
         for name in ["datadog_recent_errors", "linear_find_issues"] {
             assert!(names.iter().any(|n| n == name), "{name}");
         }
         for legacy in ["linear_search_issue_titles", "linear_get_issue"] {
             assert!(!names.iter().any(|n| n == legacy), "{legacy}");
         }
-        assert!(!names.iter().any(|n| n == "linear_draft_comment"));
+        assert!(names.iter().any(|n| n == "linear_draft_comment"));
         assert_eq!(
             names
                 .iter()
                 .filter(|n| *n == "datadog_list_alerting_monitors")
                 .count(),
-            0
+            1
         );
         let system = prompts[0]["messages"][0].to_string();
         assert_eq!(system.matches("- Linear: ").count(), 1);
@@ -178,7 +178,7 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
     assert_eq!(instructions(0), instructions(1));
     assert!(instructions(1).contains("- linear/linear: "));
     assert!(
-        !offered(&prompts[1])
+        offered(&prompts[1])
             .iter()
             .any(|n| n == "linear_add_comment")
     );
@@ -226,7 +226,7 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
     p.ask(1, "U1", "Check and comment").await?;
     assert!(p.providers.reads.lock().unwrap().is_empty());
     let prompts = p.providers.prompts.lock().unwrap();
-    let replay = prompts[2]["messages"].to_string();
+    let replay = prompts[1]["messages"].to_string();
     assert!(replay.contains("batch_skipped"));
     assert!(!replay.contains("Please review"));
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
@@ -240,22 +240,20 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn discovery_and_forty_nine_reads_and_a_refused_extra_call_produce_one_slack_answer(
-    db: PgPool,
-) -> Result<()> {
+async fn fifty_reads_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     {
         let mut choices = p.providers.choices.lock().unwrap();
         *p.providers.effort.lock().unwrap() = Some("DEEP".into());
         // Classification now uses one request. Batch two reads so all
-        // 49 still fit alongside discovery and the reserved answer.
+        // 50 still fit alongside classification and the reserved answer.
         let mut first = batch(&[
             ("sentry_list_issues", json!({"minutes":1})),
             ("sentry_list_issues", json!({"minutes":2})),
         ]);
         first["message"]["tool_calls"][1]["id"] = json!("lookup-2");
         choices.push_back(first);
-        for n in 3..=49 {
+        for n in 3..=50 {
             let mut read = batch(&[("sentry_list_issues", json!({"minutes":n}))]);
             read["message"]["tool_calls"][0]["id"] = json!(format!("lookup-{n}"));
             choices.push_back(read);
@@ -263,7 +261,7 @@ async fn discovery_and_forty_nine_reads_and_a_refused_extra_call_produce_one_sla
         choices.push_back(batch(&[("hoot_list_connections", json!({}))]));
     }
     p.ask(1, "U1", "Deep dive into timeouts").await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 49);
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 50);
     assert!(p.providers.calls.lock().unwrap().is_empty());
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 50);
@@ -303,8 +301,8 @@ async fn repeated_draft_is_previewed_once_and_never_committed(db: PgPool) -> Res
     assert_eq!(posts.len(), 1);
     assert!(posts[0].3.contains("Please review"));
     let prompts = p.providers.prompts.lock().unwrap();
-    // Discovery and the draft. No synthesis or duplicate before approval.
-    assert_eq!(prompts.len(), 2);
-    assert!(!prompts[1].to_string().contains("Please review"));
+    // The draft goes first. No synthesis or duplicate before approval.
+    assert_eq!(prompts.len(), 1);
+    assert!(!prompts[0].to_string().contains("Please review"));
     Ok(())
 }

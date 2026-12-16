@@ -101,10 +101,6 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
     assert_eq!(tiny, json!({"messages":[{},{}]}));
     p.providers.choices.lock().unwrap().extend([
         batch(&[
-            (
-                "discover_tools",
-                json!({"query":"linear_search_issue_titles"}),
-            ),
             ("memory_search", json!({"query":"Goembed"})),
             ("memory_read", json!({"path":PATH})),
         ]),

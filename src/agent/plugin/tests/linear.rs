@@ -183,13 +183,8 @@ async fn disconnected_unapproved_and_read_only_channels_get_only_their_tools() {
         .collect();
     assert_eq!(linear(&offer), expected);
     assert!(offer.guidance().contains("linear/follow"));
-    assert!(offer.valid(DISCOVER, r#"{"query":"linear_follow_issue"}"#));
-    let args = json!({"query":"linear_create_issue"});
-    assert!(offer.valid(DISCOVER, &args.to_string()));
-    let out = call(&offer.tools(&Host::new(live)), DISCOVER, args)
-        .await
-        .unwrap();
-    assert!(!out.as_text().unwrap().contains("linear_create_issue"));
+    assert!(offer.get("linear_follow_issue").is_some());
+    assert!(offer.get("linear_create_issue").is_none());
     assert_eq!(offer.guidance().matches("- linear/linear: ").count(), 1);
     assert!(!offer.guidance().contains("linear/draft_change"));
     assert!(!offer.guidance().contains("a team key alone is enough"));

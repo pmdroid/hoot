@@ -9,7 +9,8 @@ pub(crate) struct Initial {
     thread: Option<Thread>,
     checkpoint: Option<String>,
     project: Option<Value>,
-    pub(crate) discovery: Option<Value>,
+    discovery: Option<Value>,
+    pub(crate) remote: Vec<(String, String, Value)>,
     gap: bool,
     pub(super) missing: bool,
     count: usize,
@@ -25,7 +26,7 @@ pub(super) async fn initial(app: &App, job: &Job) -> Result<Arc<Initial>> {
     }
     let page = queue::history::read(app, job, None, 50, Some(summary::FORMAT)).await?;
     context.project = page.project;
-    context.discovery = match discovery::context(app, job).await {
+    context.discovery = match discovery::context(app, job, &mut context.remote).await {
         Ok(data) => data,
         Err(_) => {
             tracing::warn!(event = "plugin.discovery", reason = "cache_unavailable");

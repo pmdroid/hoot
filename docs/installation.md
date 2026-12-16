@@ -389,7 +389,7 @@ Read the `run.investigate` reason before changing settings.
 
 | Reason | What to check |
 | --- | --- |
-| `missing_context`, `invalid_arguments` | Clarify the intended app, action or resource. A valid discovery query with no matches does not trigger an input error. Check `model.call` for validation failures and `agent.budget` for exhausted repairs. |
+| `missing_context`, `invalid_arguments` | Clarify the intended app, action or resource. Check that the channel has access to the requested tool. Check `model.call` for validation failures and `agent.budget` for exhausted repairs. |
 | `repeated_call` | A duplicate request was stopped. Check earlier tool outcomes before asking for another operation. |
 | `renderer_failed` | Use the text diagram. Check renderer availability before requesting another image. |
 | `deadline`, `call_limit`, `cost_limit`, `context_limit` | Narrow the investigation. Hoot can use remaining time and budget for a final answer with tools disabled. |
@@ -659,7 +659,7 @@ Apply migration 0040 before starting the updated workers. Grant the runtime role
 GRANT SELECT, INSERT, UPDATE, DELETE ON mcp_context TO hoot_app;
 ```
 
-Hoot keeps encrypted discovery metadata for up to 45 minutes. The cache is shared by workers for the same workspace, channel, grants, connection and installed revision. A gateway sign-in invalidates older discovery for that plugin. The host stores only tool names, short descriptions, input field names, types, required flags and standard boolean annotations. It excludes result content, input values, examples, defaults and selection IDs.
+Hoot keeps encrypted discovery metadata for up to 45 minutes. The cache is shared by workers for the same workspace, channel, grants, connection and installed revision. A gateway sign-in invalidates older discovery for that plugin. The host stores tool names, short descriptions, input field names, types, required flags, standard boolean annotations and supported schema constraints such as size and numeric limits. Rig registers up to 32 compatible remote operations on the next turn and restores direct tools on subsequent messages. Older records without schemas remain routing hints until the gateway lists the tools again. It excludes result content, input values, examples, defaults and selection IDs.
 
 The separate encrypted route for a completed call contains only the dispatcher and remote tool names. Hoot loads up to six recent routes from that thread. Private receipts stay scoped to the requester. Expired or forgotten runs cannot supply context. Cached data helps the model select a route. A new run still needs fresh evidence for read-only passthrough and may need a new selection ID.
 
