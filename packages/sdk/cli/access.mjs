@@ -60,6 +60,7 @@ export function permissions(input, setup) {
       "mcp_tool",
       "origin",
       "route",
+      "argument_path",
       "body",
       "graphql",
       "query",

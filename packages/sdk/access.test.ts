@@ -577,3 +577,20 @@ test("hosted MCP pins transport, tool and regional read origins", async () => {
   expect(app("read").operations.lookup.access).toBe("read");
   expect(() => app("write")).toThrow();
 });
+
+test("argument paths require plain REST placeholders and cannot replace setup fields", () => {
+  const run = http.get(API, "/agents/{agent_id}/runs/{run_id}", { argumentPath: true });
+  expect(declare({ run }).operations.run.argument_path).toBe(true);
+  expect(() => declare({ run: http.get(API, "/agents", { argumentPath: true }) })).toThrow(
+    "argument paths",
+  );
+  expect(() =>
+    defineAccess({
+      plugin: "sample",
+      origins: [API],
+      operations: { run },
+      credential: declare({ run }).credential,
+      routeFields: ["agent_id", "run_id"],
+    }),
+  ).toThrow("argument paths");
+});

@@ -18,6 +18,8 @@ Start with installation, then connect Slack, OpenRouter and at least one of GitH
 | [Linear](docs/linear.md) | Project search, confirmed issue changes and follow-ups |
 | [Datadog](docs/datadog.md) | Monitor discovery, logs, metrics and APM |
 
+For optional coding delegation, install the [Cursor Cloud Agents plugin](extensions/cursor/README.md) from its local archive.
+
 ## Build and test
 
 Install stable Rust via rustup, Make, a C toolchain, system CA certificates, Bun 1.3 and Node.js 22.12 or newer with npm. The repository pins Node 24 in `mise.toml`. On Debian, install `build-essential`, `binutils`, `pkg-config` and `ca-certificates`. Rustup reads [rust-toolchain.toml](rust-toolchain.toml).

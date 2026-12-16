@@ -50,6 +50,7 @@ type Release = {
         access: string;
         method: string;
         route: string;
+        argument_path?: boolean;
         origin: string;
         mcp?: string;
         mcp_tool?: string;
@@ -196,6 +197,7 @@ function ReviewDetails({
         <div key={id}>
           {id} · {op.access} · {op.method} {op.origin}
           {op.route}
+          {op.argument_path && " · IDs supplied by tool arguments"}
           {op.mcp &&
             " · MCP " +
               op.mcp +

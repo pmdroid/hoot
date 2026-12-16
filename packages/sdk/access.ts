@@ -64,6 +64,8 @@ export interface OperationOptions {
   clock?: boolean;
   /** Query parameter names the plan may set. Values are scalars. */
   query?: string[];
+  /** Bind each route placeholder to the same-named ID in the tool input. */
+  argumentPath?: boolean;
   /** Largest accepted response in bytes. Defaults to 256 KiB. */
   maxBytes?: number;
   /** Whole-request deadline. Defaults to 12 seconds. */
@@ -195,6 +197,7 @@ function rest(
   return {
     access,
     method,
+    ...(options.argumentPath && { argument_path: true }),
     ...(options.mcpTool && { mcp_tool: options.mcpTool }),
     ...(options.mcp && { mcp: options.mcp }),
     origin: origin(base),
@@ -526,6 +529,19 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
   }
   for (const op of Object.values(operations)) {
     const names = [...route(op.route).matchAll(PLACEHOLDER)].map((m) => m[1]);
+    if (
+      op.argument_path &&
+      (!names.length ||
+        bound.length ||
+        declaration.connection ||
+        credential.kind !== "api_key" ||
+        op.regions ||
+        op.mcp ||
+        op.graphql ||
+        op.clock ||
+        op.text)
+    )
+      fail("argument paths require an unscoped API-key REST operation with placeholders");
     if (bound.length && (names.length !== bound.length || names.some((n) => !bound.includes(n))))
       fail("route field mismatch");
     if (

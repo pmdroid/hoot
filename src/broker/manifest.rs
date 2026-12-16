@@ -175,6 +175,8 @@ fn valid_redirect_host(raw: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Operation {
     #[serde(default)]
+    pub argument_path: bool,
+    #[serde(default)]
     pub regions: BTreeMap<String, Region>,
     #[serde(default)]
     pub default_read: bool,
@@ -562,6 +564,20 @@ impl Declaration {
         for (name, op) in &self.operations {
             ensure!(operation_name(name), "invalid operation name");
             op.check(&self.origins)?;
+            if op.argument_path {
+                ensure!(
+                    self.route_fields.is_empty()
+                        && self.connection.is_none()
+                        && matches!(self.credential, Credential::ApiKey { .. })
+                        && !placeholders(&op.route)?.is_empty()
+                        && op.regions.is_empty()
+                        && !op.clock
+                        && op.text.is_none()
+                        && op.mcp.is_none()
+                        && op.graphql.is_none(),
+                    "invalid argument path"
+                );
+            }
             if !self.route_fields.is_empty() {
                 let params = placeholders(&op.route)?;
                 ensure!(
