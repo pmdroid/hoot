@@ -31,6 +31,11 @@ pub(crate) async fn apply(
     if !member.eligible || member.team_id != event.team_id || member.id != *actor {
         return Err(Error::Denied);
     }
+    if let Request::Save { path, .. } = &request
+        && !valid_path(path)
+    {
+        return Err(Error::Invalid);
+    }
     let scope = Scope::Personal {
         sender: actor.clone(),
         account: event.channel.clone(),
@@ -88,11 +93,17 @@ pub(crate) async fn apply(
         }
         Request::Forget(target) => {
             if let Some(file) = matching(&files, "personal/", &target) {
-                sqlx::query("DELETE FROM note_files WHERE scope=$1 AND id=$2")
-                    .bind(&key)
-                    .bind(file.id)
-                    .execute(&mut *tx)
-                    .await?;
+                for sql in [
+                    "DELETE FROM note_revisions WHERE scope=$1 AND file_id=$2",
+                    "DELETE FROM note_deletions WHERE scope=$1 AND file_id=$2",
+                    "DELETE FROM note_files WHERE scope=$1 AND id=$2",
+                ] {
+                    sqlx::query(sql)
+                        .bind(&key)
+                        .bind(file.id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 "Removed your personal note and its revision history.".into()
             } else {
                 "I couldn’t find that personal note. Use its exact wording.".into()
@@ -106,7 +117,7 @@ pub(crate) async fn apply(
             }) {
                 return Err(Error::Denied);
             }
-            let full = files.len() >= MAX_FILES;
+            let full = files.len() >= app.config.notes.files;
             let old = files.into_iter().find(|f| f.path == path);
             if old.is_none() && full {
                 return Err(Error::Conflict);

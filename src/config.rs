@@ -85,6 +85,7 @@ pub struct Config {
     pub(crate) mcp_reads: crate::broker::mcp::reads::Policy,
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
     pub threads: Threads,
+    pub notes: crate::notes::Quotas,
     pub limits: crate::limits::Policy,
     pub team_id: String,
     pub app_id: String,
@@ -142,6 +143,7 @@ impl Config {
             .ok_or_else(|| anyhow!("HOOT_ENCRYPTION_KEY must be 32 bytes in standard Base64"))?;
         Ok(Self {
             threads: Threads::parse(|name| env::var_os(name))?,
+            notes: crate::notes::Quotas::from_env()?,
             limits: crate::limits::Policy::from_env()?,
             database_url,
             generation,

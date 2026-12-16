@@ -26,15 +26,18 @@ pub(crate) struct Draft {
 
 impl Draft {
     pub(super) fn valid(&self) -> bool {
+        self.valid_with(Quotas::default())
+    }
+
+    pub(super) fn valid_with(&self, quotas: Quotas) -> bool {
         !self.title.trim().is_empty()
-            && self.title.len() <= 96
+            && self.title.len() <= quotas.title_bytes
             && self
                 .title
                 .chars()
                 .all(|c| c.is_alphanumeric() || " .,-_()/".contains(c))
             && !self.markdown.trim().is_empty()
-            && self.markdown.len() <= 4096
-            && self.markdown.lines().count() <= 32
+            && self.markdown.len() <= quotas.document_bytes
             && !self.markdown.chars().any(|c| c.is_control() && c != '\n')
             && [&self.markdown, &self.title].iter().all(|s| {
                 let lower = s.to_lowercase();
@@ -233,6 +236,9 @@ impl NoteMaintenance {
         source: Source,
         token: Uuid,
     ) -> Result<Ticket> {
+        if !valid_path(path) {
+            return Err(Error::Invalid);
+        }
         // Direct saves reserve and consume in the publication transaction.
         // Validation failure or a lost lease rolls the reservation back too.
         let key = audience.scope.key(&app.config)?;
@@ -281,6 +287,12 @@ impl NoteMaintenance {
         changes: Vec<(&Ticket, Draft)>,
     ) -> Result<(Uuid, i64)> {
         let ticket = changes.first().ok_or(Error::Invalid)?.0;
+        if changes
+            .iter()
+            .any(|(item, draft)| !valid_path(&item.path) || !draft.valid_with(app.config.notes))
+        {
+            return Err(Error::Invalid);
+        }
         audience.verify(app).await?;
         let key = audience.scope.key(&app.config)?;
         let mut tx = app.db.begin().await?;
@@ -288,9 +300,6 @@ impl NoteMaintenance {
         let w = audience.live(app, &mut tx).await?;
         let mut result = None;
         for (item, draft) in changes {
-            if !draft.valid() || !valid_path(&item.path) {
-                return Err(Error::Invalid);
-            }
             if item.source != ticket.source
                 || item.lease != ticket.lease
                 || key != item.key
@@ -371,7 +380,7 @@ async fn write(
         return Err(Error::Conflict);
     }
     let files = load(app, &mut *db, key).await?;
-    let full = files.len() >= MAX_FILES;
+    let full = files.len() >= app.config.notes.files;
     let old = files.into_iter().find(|f| f.path == ticket.path);
 
     let now = clock(&mut *db).await?;
@@ -398,7 +407,10 @@ async fn write(
         }
         expires_at = expires_at.min(f.current.expires_at);
     }
-    if sources.len() > 64 || expires_at <= now || !audience.permits(app, w, &sources, now) {
+    if sources.len() > app.config.notes.sources
+        || expires_at <= now
+        || !audience.permits(app, w, &sources, now)
+    {
         return Err(Error::Denied);
     }
     store(
@@ -420,6 +432,64 @@ async fn write(
     .await
 }
 
+async fn revision_row(
+    app: &App,
+    db: &mut PgConnection,
+    key: &[u8],
+    file_id: Uuid,
+    path_key: &[u8],
+    version: &Version,
+    ignore_conflict: bool,
+) -> Result<bool> {
+    let row = crypto::RevisionRow::seal(&app.config, key, file_id, path_key.to_vec(), version)?;
+    let source = version.sources.first();
+    let actor = match source.and_then(|s| s.actor.as_deref()) {
+        Some(actor) => Some(crypto::actor_key(&app.config, key, actor)?),
+        None => None,
+    };
+    let sql = if ignore_conflict {
+        "INSERT INTO note_revisions(scope,file_id,revision,path_key,source_run,actor,
+             generation,updated_at,expires_at,sealed)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         ON CONFLICT(scope,file_id,revision) DO NOTHING"
+    } else {
+        "INSERT INTO note_revisions(scope,file_id,revision,path_key,source_run,actor,
+             generation,updated_at,expires_at,sealed)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
+    };
+    let result = sqlx::query(sql)
+        .bind(key)
+        .bind(file_id)
+        .bind(row.revision)
+        .bind(&row.path_key)
+        .bind(source.map(|s| s.run))
+        .bind(actor)
+        .bind(source.map_or(app.config.generation, |s| s.generation))
+        .bind(version.updated_at)
+        .bind(row.expires_at)
+        .bind(&row.sealed)
+        .execute(&mut *db)
+        .await;
+    match result {
+        Ok(written) => Ok(written.rows_affected() == 1),
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23505") => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) async fn backfill_revisions(
+    app: &App,
+    db: &mut PgConnection,
+    key: &[u8],
+    file: &File,
+    path_key: &[u8],
+) -> Result<()> {
+    for version in std::iter::once(&file.current).chain(file.history.iter()) {
+        revision_row(app, db, key, file.id, path_key, version, true).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn store(
     app: &App,
     db: &mut PgConnection,
@@ -428,6 +498,10 @@ pub(super) async fn store(
     old: Option<File>,
     mut current: Version,
 ) -> Result<(Uuid, i64)> {
+    if !valid_path(path) {
+        return Err(Error::Invalid);
+    }
+    let path_key = crypto::path_key(&app.config, key, path)?;
     let mut history = Vec::new();
     let (id, learned_at) = if let Some(f) = old {
         if let (Some(new), Some(last)) = (
@@ -438,34 +512,114 @@ pub(super) async fn store(
         {
             return Err(Error::Conflict);
         }
+        if f.history.len() + 2 > app.config.notes.revisions {
+            return Err(Error::Conflict);
+        }
+        let old_key = crypto::path_key(&app.config, key, &f.path)?;
+        backfill_revisions(app, db, key, &f, &old_key).await?;
         current.revision = f.current.revision + 1;
         history.push(f.current);
-        history.extend(f.history.into_iter().take(MAX_HISTORY - 1));
+        history.extend(f.history);
         (f.id, f.learned_at)
     } else {
         (Uuid::new_v4(), current.updated_at)
     };
     let revision = current.revision;
     let expires_at = current.expires_at;
-    let file = File {
+    let duplicate: Option<Uuid> = sqlx::query_scalar(
+        "SELECT f.id FROM note_files f WHERE f.scope=$1 AND f.path_key=$2 AND f.id<>$3
+           AND NOT EXISTS (SELECT 1 FROM note_deletions d WHERE d.scope=f.scope AND d.file_id=f.id)
+         LIMIT 1",
+    )
+    .bind(key)
+    .bind(&path_key)
+    .bind(id)
+    .fetch_optional(&mut *db)
+    .await?;
+    if duplicate.is_some() {
+        return Err(Error::Conflict);
+    }
+    let sealed = File {
         id,
         path: path.into(),
         learned_at,
-        history,
-        current,
+        current: current.clone(),
+        history: Vec::new(),
     };
-    let row = crypto::Row::seal(&app.config, key, &file)?;
+    let row = crypto::Row::seal(&app.config, key, &sealed)?;
     let written = sqlx::query(
-            "INSERT INTO note_files(scope,id,revision,expires_at,sealed)
-            SELECT $1,$2,$3,$4,$5 WHERE $4>clock_timestamp()
-            ON CONFLICT(scope,id) DO UPDATE SET revision=excluded.revision,expires_at=excluded.expires_at,sealed=excluded.sealed
-            WHERE note_files.revision=excluded.revision-1",
-        )
-            .bind(key).bind(id).bind(revision).bind(expires_at).bind(row.sealed).execute(&mut *db).await?;
+        "INSERT INTO note_files(scope,id,revision,expires_at,sealed,path_key)
+         SELECT $1,$2,$3,$4,$5,$6 WHERE $4>clock_timestamp()
+         ON CONFLICT(scope,id) DO UPDATE SET revision=excluded.revision,
+             expires_at=excluded.expires_at,sealed=excluded.sealed,path_key=excluded.path_key
+         WHERE note_files.revision=excluded.revision-1",
+    )
+    .bind(key)
+    .bind(id)
+    .bind(revision)
+    .bind(expires_at)
+    .bind(row.sealed)
+    .bind(&path_key)
+    .execute(&mut *db)
+    .await?;
     if written.rows_affected() != 1 {
         return Err(Error::Conflict);
     }
+    if !revision_row(app, db, key, id, &path_key, &current, false).await? {
+        return Err(Error::Conflict);
+    }
     Ok((id, revision))
+}
+
+pub(crate) async fn rebuild(app: &App, scope: &Scope) -> Result<()> {
+    let key = scope.key(&app.config)?;
+    let mut tx = app.db.begin().await?;
+    lock(&mut tx, &key).await?;
+    let rows = sqlx::query_as::<_, crypto::Row>(
+        "SELECT f.id, f.revision, f.expires_at, f.sealed FROM note_files f
+         WHERE f.scope=$1 AND NOT EXISTS
+           (SELECT 1 FROM note_deletions d WHERE d.scope=f.scope AND d.file_id=f.id)",
+    )
+    .bind(&key)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut pending = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    for row in rows {
+        let file = row.open(&app.config, &key)?;
+        let path_key = crypto::path_key(&app.config, &key, &file.path)?;
+        if seen.insert(path_key.clone(), file.id).is_some() {
+            return Err(Error::Conflict);
+        }
+        pending.push((path_key, file));
+    }
+    for (path_key, file) in pending {
+        let other: Option<Uuid> = sqlx::query_scalar(
+            "SELECT f.id FROM note_files f WHERE f.scope=$1 AND f.path_key=$2 AND f.id<>$3
+               AND NOT EXISTS (SELECT 1 FROM note_deletions d WHERE d.scope=f.scope AND d.file_id=f.id)
+             LIMIT 1",
+        )
+        .bind(&key)
+        .bind(&path_key)
+        .bind(file.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if other.is_some() {
+            return Err(Error::Conflict);
+        }
+        sqlx::query(
+            "UPDATE note_files SET path_key=$3 WHERE scope=$1 AND id=$2
+               AND path_key IS DISTINCT FROM $3",
+        )
+        .bind(&key)
+        .bind(file.id)
+        .bind(&path_key)
+        .execute(&mut *tx)
+        .await?;
+        backfill_revisions(app, &mut tx, &key, &file, &path_key).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Internal privacy invalidation works even after membership or access is lost.
@@ -479,6 +633,8 @@ pub(crate) async fn purge(app: &App, scope: &Scope) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     for sql in [
+        "DELETE FROM note_revisions WHERE scope=$1",
+        "DELETE FROM note_deletions WHERE scope=$1",
         "DELETE FROM note_files WHERE scope=$1",
         "DELETE FROM note_operations WHERE scope=$1",
     ] {
@@ -542,6 +698,18 @@ pub(crate) async fn forget_channel(app: &App, j: &crate::Job, target: &str) -> R
         AND r.expires_at>clock_timestamp() AND r.cutoff>t.forgotten_through AND NOT t.muted FOR UPDATE OF r,t)")
         .bind(&key).bind(file.id).bind(j.id).bind(j.token).bind(&j.actor).bind(&j.text).bind(&j.channel)
         .bind(&j.team_id).bind(j.generation).bind(j.scope_revision).execute(&mut *tx).await?;
+    if deleted.rows_affected() == 1 {
+        sqlx::query("DELETE FROM note_revisions WHERE scope=$1 AND file_id=$2")
+            .bind(&key)
+            .bind(file.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM note_deletions WHERE scope=$1 AND file_id=$2")
+            .bind(&key)
+            .bind(file.id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(deleted.rows_affected() == 1)
 }

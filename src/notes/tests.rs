@@ -1,5 +1,6 @@
 mod dashboard;
-use super::maintenance::{Draft, purge};
+use super::maintenance::{Draft, purge, rebuild};
+use super::store::Store;
 use super::*;
 use crate::{fixtures, worker::TEST_MAINTENANCE as WORKER};
 use chrono::Duration;
@@ -114,14 +115,14 @@ async fn index_history_and_live_restrictions(db: PgPool) {
     let channel = s.scope.clone();
     let a = audience(&channel);
     let mut head = write(&app, &s, None).await;
-    for _ in 0..MAX_HISTORY + 1 {
+    for _ in 0..6 {
         s.run = Uuid::new_v4();
         head = write(&app, &s, Some(head)).await;
     }
     let file = a.read(&app, PATH).await.unwrap().unwrap();
-    assert_eq!(file.history.len(), MAX_HISTORY);
+    assert_eq!(file.history.len(), 6);
     assert_eq!(file.current.revision, head.1);
-    assert_eq!(file.current.sources.len(), MAX_HISTORY + 2);
+    assert_eq!(file.current.sources.len(), 7);
     assert_eq!(file.history[0].revision, head.1 - 1);
     assert_eq!(
         a.index(&app).await.unwrap(),
@@ -333,4 +334,196 @@ async fn pending_work_survives_restart_without_widening_its_sources(db: PgPool) 
         ..a
     };
     assert_eq!(pinned.index(&app).await.unwrap(), "# MEMORY.md\n");
+}
+
+#[rustfmt::skip]
+fn d(markdown: &str, expires: DateTime<Utc>) -> Draft {
+    Draft { title: "Test document title".into(), markdown: markdown.into(), link: None, expected: None, expires_at: expires }
+}
+#[rustfmt::skip]
+async fn seed_legacy(app: &App, key: &[u8], file: &File) {
+    let row = crypto::Row::seal(&app.config, key, file).unwrap();
+    sqlx::query("INSERT INTO note_scopes(scope) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(key).execute(&app.db).await.unwrap();
+    sqlx::query("INSERT INTO note_files(scope,id,revision,expires_at,sealed) VALUES ($1,$2,$3,$4,$5)")
+        .bind(key).bind(row.id).bind(row.revision).bind(row.expires_at).bind(row.sealed)
+        .execute(&app.db).await.unwrap();
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn nested_8k_unicode_roundtrip_rejects_bad_paths_and_hides_plaintext(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let scope = s.scope.clone();
+    let a = audience(&scope);
+    let store = Store::new(&app, &a, s.clone());
+    let expires = Utc::now() + Duration::days(7);
+    for path in ["../escape.md", "a/../../b.md", "/absolute/path.md", "services//empty.md",
+        "services/secret-token.md", "MEMORY.md"] {
+        let r = store.create(Uuid::new_v4(), path, d("body", expires)).await;
+        assert!(matches!(r, Err(Error::Invalid)), "{path}");
+    }
+    assert!(matches!(WORKER.admit_direct(&app, &a, "MEMORY.md", s.clone(), Uuid::new_v4()).await, Err(Error::Invalid)));
+    for sql in ["SELECT count(*) FROM note_scopes", "SELECT count(*) FROM note_files",
+        "SELECT count(*) FROM note_revisions", "SELECT count(*) FROM note_operations"] {
+        let n: i64 = sqlx::query_scalar(sql).fetch_one(&app.db).await.unwrap();
+        assert_eq!(n, 0, "{sql}");
+    }
+    let path = "platform/payments/checkout-notes.md";
+    let markdown = "é".repeat(4096);
+    assert_eq!(markdown.len(), 8192);
+    let r = store.create(Uuid::new_v4(), path, d(&markdown, expires)).await.unwrap();
+    assert_eq!(r.revision, 1);
+    let file = store.read(path).await.unwrap().unwrap();
+    assert_eq!((file.id, file.path.as_str(), file.current.markdown.as_str()), (r.id, path, markdown.as_str()));
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as("SELECT coalesce(path_key,''::bytea),sealed FROM note_files")
+        .fetch_all(&app.db).await.unwrap();
+    let revs: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as("SELECT path_key,sealed FROM note_revisions")
+        .fetch_all(&app.db).await.unwrap();
+    for (key, sealed) in rows.into_iter().chain(revs) {
+        for needle in [path.as_bytes(), markdown.as_bytes(), b"Test document title".as_slice()] {
+            assert!(!key.windows(needle.len()).any(|w| w == needle));
+            assert!(!sealed.windows(needle.len()).any(|w| w == needle));
+        }
+    }
+    let plaintext: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns WHERE table_name IN
+         ('note_files','note_revisions','note_operations') AND column_name IN ('path','markdown','title')")
+        .fetch_one(&app.db).await.unwrap();
+    assert_eq!(plaintext, 0);
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn concurrent_create_cas_retry_and_atomic_move(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let replica = fixtures::app(app.db.clone()).await;
+    let scope = s.scope.clone();
+    let a1 = audience(&scope);
+    let a2 = audience(&scope);
+    let one = Store::new(&app, &a1, s.clone());
+    let two = Store::new(&replica, &a2, s.clone());
+    let expires = Utc::now() + Duration::days(7);
+    let path = "services/race.md";
+    let (c1, c2) = tokio::join!(
+        one.create(Uuid::new_v4(), path, d("first", expires)),
+        two.create(Uuid::new_v4(), path, d("second", expires))
+    );
+    let created = match (&c1, &c2) {
+        (Ok(r), Err(Error::Conflict)) | (Err(Error::Conflict), Ok(r)) => r.clone(),
+        _ => panic!("expected one create winner"),
+    };
+    assert_eq!(created.revision, 1);
+    let file = one.read(path).await.unwrap().unwrap();
+    assert!(matches!(file.current.markdown.as_str(), "first" | "second"));
+    let (u1, u2) = tokio::join!(
+        one.update(Uuid::new_v4(), path, (file.id, file.current.revision), d("winner-one", expires)),
+        two.update(Uuid::new_v4(), path, (file.id, file.current.revision), d("winner-two", expires))
+    );
+    assert!(matches!((&u1, &u2), (Ok(r), Err(Error::Conflict)) | (Err(Error::Conflict), Ok(r)) if r.revision == 2));
+    let after = one.read(path).await.unwrap().unwrap();
+    assert_eq!((after.current.revision, after.history.len()), (2, 1));
+    assert!(matches!(after.current.markdown.as_str(), "winner-one" | "winner-two"));
+    let retry = "services/retry.md";
+    let op = Uuid::new_v4();
+    let first = one.create(op, retry, d("body", expires)).await.unwrap();
+    assert_eq!(one.create(op, retry, d("body", expires)).await.unwrap(), first);
+    assert!(matches!(one.create(op, retry, d("different", expires)).await, Err(Error::Conflict)));
+    let up_op = Uuid::new_v4();
+    let expected = (first.id, first.revision);
+    let updated = one.update(up_op, retry, expected, d("updated", expires)).await.unwrap();
+    assert_eq!(updated.revision, 2);
+    assert_eq!(one.update(up_op, retry, expected, d("updated", expires)).await.unwrap(), updated);
+    assert!(matches!(one.update(up_op, retry, expected, d("other", expires)).await, Err(Error::Conflict)));
+    assert_eq!(one.read(retry).await.unwrap().unwrap().current.markdown, "updated");
+    let from = "services/from.md";
+    let dest = "services/to.md";
+    one.create(Uuid::new_v4(), from, d("source body", expires)).await.unwrap();
+    one.create(Uuid::new_v4(), dest, d("dest body", expires)).await.unwrap();
+    let source = one.read(from).await.unwrap().unwrap();
+    assert!(matches!(one.move_file(Uuid::new_v4(), from, dest, (source.id, source.current.revision)).await, Err(Error::Conflict)));
+    let kept = one.read(from).await.unwrap().unwrap();
+    assert_eq!((kept.id, kept.current.revision, kept.current.markdown.as_str()), (source.id, 1, "source body"));
+    assert_eq!(one.read(dest).await.unwrap().unwrap().current.markdown, "dest body");
+    let moved_to = "services/moved.md";
+    let moved = one.move_file(Uuid::new_v4(), from, moved_to, (source.id, source.current.revision)).await.unwrap();
+    assert_eq!((moved.id, moved.revision), (source.id, 2));
+    assert!(one.read(from).await.unwrap().is_none());
+    let reopened = one.read(moved_to).await.unwrap().unwrap();
+    assert_eq!((reopened.path.as_str(), reopened.current.markdown.as_str(), reopened.history.len()), (moved_to, "source body", 1));
+    assert_eq!(reopened.history[0].markdown, "source body");
+    let listed = one.list(None, Some(1)).await.unwrap();
+    assert_eq!(listed.items.len(), 1);
+    assert!(listed.next.is_some());
+    assert_eq!(one.history(source.id, None, Some(10)).await.unwrap().items.len(), 2);
+    let deleted = one.delete(Uuid::new_v4(), moved_to, (source.id, 2)).await.unwrap();
+    assert_eq!(deleted.revision, 2);
+    assert!(one.read(moved_to).await.unwrap().is_none());
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn legacy_bookmark_upgrade_preserves_audience_and_rejects_collisions(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let scope = s.scope.clone();
+    let a = audience(&scope);
+    let key = scope.key(&app.config).unwrap();
+    let link = links::Link { plugin: "linear".into(), label: "Linear issue".into(),
+        url: "https://linear.app/example/issue/PAS-1".into() };
+    let version = |revision| Version { revision, title: "Saved tracker".into(), markdown: "Tracker link".into(),
+        link: Some(link.clone()), sources: vec![s.clone()], updated_at: Utc::now(), expires_at: s.expires_at };
+    let file = File { id: Uuid::new_v4(), path: "services/legacy-link.md".into(), learned_at: s.verified_at,
+        current: version(2), history: vec![version(1)] };
+    seed_legacy(&app, &key, &file).await;
+    rebuild(&app, &scope).await.unwrap();
+    rebuild(&app, &scope).await.unwrap();
+    let store = Store::new(&app, &a, s.clone());
+    let reopened = store.read(&file.path).await.unwrap().unwrap();
+    assert_eq!((reopened.id, reopened.current.revision, reopened.history.len()), (file.id, 2, 1));
+    assert_eq!(reopened.current.link, Some(link));
+    assert!(reopened.current.sources == file.current.sources);
+    let denied = Audience { scope: &scope, actor: "U2", pinned: Some(&[]) };
+    assert!(denied.read(&app, &file.path).await.unwrap().is_none());
+    let path_key: Vec<u8> = sqlx::query_scalar("SELECT path_key FROM note_files WHERE id=$1")
+        .bind(file.id).fetch_one(&app.db).await.unwrap();
+    assert!(!path_key.windows(file.path.len()).any(|w| w == file.path.as_bytes()));
+    let collision_scope = Scope::Channel { channel: "C3".into(), revision: 2 };
+    let collision_key = collision_scope.key(&app.config).unwrap();
+    for _ in 0..2 {
+        let duplicate = File { id: Uuid::new_v4(), path: "services/duplicate.md".into(), learned_at: s.verified_at,
+            current: Version { revision: 1, title: "Duplicate".into(), markdown: "Collision".into(), link: None,
+                sources: vec![s.clone()], updated_at: s.verified_at, expires_at: s.expires_at }, history: Vec::new() };
+        seed_legacy(&app, &collision_key, &duplicate).await;
+    }
+    assert_eq!(rebuild(&app, &collision_scope).await, Err(Error::Conflict));
+    let keyed: i64 = sqlx::query_scalar("SELECT count(*) FROM note_files WHERE scope=$1 AND path_key IS NOT NULL")
+        .bind(&collision_key).fetch_one(&app.db).await.unwrap();
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM note_files WHERE scope=$1")
+        .bind(&collision_key).fetch_one(&app.db).await.unwrap();
+    assert_eq!((keyed, total), (0, 2));
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn documented_grants_suffice_for_publication_lock(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let scope = s.scope.clone();
+    let key = scope.key(&app.config).unwrap();
+    let mut tx = app.db.begin().await.unwrap();
+    let role = format!("notes_app_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(&format!("CREATE ROLE {role} NOLOGIN;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON note_scopes, note_files,
+            note_operations, note_revisions, note_deletions TO {role};
+        SET LOCAL ROLE {role}")).execute(&mut *tx).await.unwrap();
+    maintenance::lock(&mut tx, &key).await.unwrap();
+    maintenance::store(&app, &mut tx, &key, "services/granted.md", None, Version {
+        revision: 1, title: "Granted".into(), markdown: "Published".into(), link: None,
+        sources: vec![s.clone()], updated_at: Utc::now(), expires_at: s.expires_at }).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM note_files").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(count, 1);
+    tx.rollback().await.unwrap();
 }

@@ -7,6 +7,7 @@ pub(crate) mod dashboard;
 pub(crate) mod links;
 pub(crate) mod maintenance;
 pub(crate) mod personal;
+pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 
@@ -16,8 +17,35 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-const MAX_FILES: usize = 64;
-const MAX_HISTORY: usize = 5;
+#[rustfmt::skip]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quotas {
+    pub document_bytes: usize, pub title_bytes: usize, pub files: usize, pub sources: usize, pub revisions: usize,
+}
+#[rustfmt::skip]
+impl Default for Quotas {
+    fn default() -> Self {
+        Self { document_bytes: 16 * 1024, title_bytes: 256, files: 64, sources: 64, revisions: 128 }
+    }
+}
+#[rustfmt::skip]
+impl Quotas {
+    pub(crate) fn from_env() -> anyhow::Result<Self> {
+        fn setting(name: &str, default: usize, min: usize, max: usize) -> anyhow::Result<usize> {
+            let Some(raw) = std::env::var_os(name) else { return Ok(default); };
+            let n = raw.to_string_lossy().parse::<usize>().map_err(|_| anyhow::anyhow!("Invalid {name}"))?;
+            anyhow::ensure!((min..=max).contains(&n), "{name} outside supported range");
+            Ok(n)
+        }
+        Ok(Self {
+            document_bytes: setting("HOOT_NOTE_MAX_BYTES", 16 * 1024, 64, 256 * 1024)?,
+            title_bytes: setting("HOOT_NOTE_MAX_TITLE_BYTES", 256, 16, 1024)?,
+            files: setting("HOOT_NOTE_MAX_FILES", 64, 1, 4096)?,
+            sources: setting("HOOT_NOTE_MAX_SOURCES", 64, 1, 1024)?,
+            revisions: setting("HOOT_NOTE_MAX_REVISIONS", 128, 1, 10000)?,
+        })
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Error {
@@ -69,7 +97,7 @@ pub(crate) struct Source {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Version {
     pub revision: i64,
     pub title: String,
@@ -81,7 +109,7 @@ pub(crate) struct Version {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct File {
     pub id: Uuid,
     pub path: String,
@@ -90,16 +118,31 @@ pub(crate) struct File {
     pub history: Vec<Version>,
 }
 
+#[rustfmt::skip]
 pub(crate) fn valid_path(path: &str) -> bool {
     fn slug(s: &str) -> bool {
-        (1..=48).contains(&s.len())
-            && s.as_bytes()[0].is_ascii_lowercase()
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        (1..=48).contains(&s.len()) && s.as_bytes()[0].is_ascii_lowercase()
+            && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     }
-    path.strip_suffix(".md")
-        .and_then(|p| p.split_once('/'))
-        .is_some_and(|(topic, name)| slug(topic) && slug(name))
+    fn sensitive(s: &str) -> bool {
+        ["xoxb-","xoxp-","xapp-","ghp_",concat!("git","hub_pat_"),"sk-proj-","sk-or-","authorization:","ghs_","gho_",
+         "api_key=","api-key:","bearer ","private key","password=","token=","secret","password","token",
+         "api-key","apikey","credential"].iter().any(|p| s.contains(p))
+    }
+    if path.len() > 240 || !path.ends_with(".md") || path.contains('\\') { return false; }
+    let lower = path.to_ascii_lowercase();
+    if lower == "memory.md" || lower == "skill.md" { return false; }
+    let mut parts = path.split('/').peekable();
+    let mut count = 0;
+    while let Some(segment) = parts.next() {
+        count += 1;
+        if count > 16 || segment.is_empty() { return false; }
+        let stem = if parts.peek().is_some() { segment } else {
+            match segment.strip_suffix(".md") { Some(s) => s, None => return false }
+        };
+        if !slug(stem) || sensitive(stem) || stem == "skill" { return false; }
+    }
+    true
 }
 
 impl Audience<'_> {
@@ -303,23 +346,41 @@ async fn clock(db: &mut PgConnection) -> Result<DateTime<Utc>> {
         .await?)
 }
 
+#[rustfmt::skip]
 async fn load(app: &App, db: &mut PgConnection, key: &[u8]) -> Result<Vec<File>> {
-    sqlx::query_as::<_, crypto::Row>(
-        "SELECT id, revision, expires_at, sealed FROM note_files
-         WHERE scope=$1 AND expires_at>clock_timestamp() LIMIT $2",
-    )
-    .bind(key)
-    .bind(MAX_FILES as i64)
-    .fetch_all(db)
-    .await?
-    .into_iter()
-    .map(|row| row.open(&app.config, key))
-    .collect()
+    let mut files: Vec<File> = sqlx::query_as::<_, crypto::Row>(
+        "SELECT f.id, f.revision, f.expires_at, f.sealed FROM note_files f
+         WHERE f.scope=$1 AND f.expires_at>clock_timestamp()
+           AND NOT EXISTS (SELECT 1 FROM note_deletions d WHERE d.scope=f.scope AND d.file_id=f.id)
+         LIMIT $2",
+    ).bind(key).bind(app.config.notes.files as i64).fetch_all(&mut *db).await?
+        .into_iter().map(|row| row.open(&app.config, key)).collect::<Result<_>>()?;
+    let rows = sqlx::query_as::<_, crypto::RevisionRow>(
+        "SELECT file_id, revision, path_key, expires_at, sealed FROM note_revisions
+         WHERE scope=$1 AND expires_at>clock_timestamp() ORDER BY file_id, revision DESC",
+    ).bind(key).fetch_all(&mut *db).await?;
+    let mut grouped: std::collections::HashMap<Uuid, Vec<Version>> = std::collections::HashMap::new();
+    for row in rows {
+        let id = row.file_id;
+        grouped.entry(id).or_default().push(row.open(&app.config, key)?);
+    }
+    for file in &mut files {
+        if let Some(mut versions) = grouped.remove(&file.id) {
+            versions.sort_by_key(|v| std::cmp::Reverse(v.revision));
+            if versions.first().is_some_and(|v| v.revision == file.current.revision) {
+                file.current = versions.remove(0);
+                file.history = versions;
+            }
+        }
+    }
+    Ok(files)
 }
 
 pub(crate) async fn cleanup(db: &PgPool) -> Result<()> {
     for sql in [
+        "DELETE FROM note_revisions WHERE expires_at<=now()",
         "DELETE FROM note_files WHERE expires_at<=now()",
+        "DELETE FROM note_deletions d WHERE NOT EXISTS (SELECT FROM note_files f WHERE f.scope=d.scope AND f.id=d.file_id)",
         "DELETE FROM note_operations WHERE expires_at<=now()",
     ] {
         sqlx::query(sql).execute(db).await?;

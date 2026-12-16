@@ -10,6 +10,7 @@ use std::sync::{
 pub fn config() -> Config {
     Config {
         threads: Default::default(),
+        notes: Default::default(),
         limits: Default::default(),
         team_id: "T1".into(),
         app_id: "A1".into(),

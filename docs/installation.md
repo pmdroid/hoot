@@ -40,7 +40,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     queue_threads, queue_inbox, queue_runs, thread_wakes, thread_turns, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
     plugin_settings, plugin_setup_candidates, plugin_setup_reads,
     visual_artifacts, plugin_oauth_state, plugin_oauth_clients, plugin_grants, plugin_write_receipts,
-    note_scopes, note_files, note_operations, channel_action_policy, channel_action_runs, mcp_context TO hoot_app;
+    note_scopes, note_files, note_revisions, note_deletions, note_operations, channel_action_policy, channel_action_runs, mcp_context TO hoot_app;
 GRANT SELECT ON channel_workspace TO hoot_app;
 GRANT SELECT,INSERT,UPDATE,DELETE ON plugin_workers TO hoot_app;
 GRANT SELECT,INSERT ON plugin_provenance,plugin_notices TO hoot_app;
@@ -181,9 +181,11 @@ Migration 0025 records opaque note IDs and revisions with queued answers so anot
 
 Note publication locks the mutable installation row. The documented `SELECT, INSERT` privileges on `plugin_pins` are sufficient. After upgrading all workers, if you granted a column-level workaround solely for this issue, run `REVOKE UPDATE (run_id) ON plugin_pins FROM hoot_app;` as the grantor. Check `notes.save` and `notes.learn` for the error variant when troubleshooting. See [Slack notes setup](slack.md) for optional DM access.
 
-Migration 0023 adds encrypted Markdown files, privacy purge markers and work receipts. Reapply the grants above before restarting Hoot. Keep the installation key and key ID with your backups. Changing the key without migrating the notes makes them inaccessible. The migration leaves chat retention unchanged.
+Migration 0023 adds encrypted Markdown files, privacy purge markers and work receipts. Migration 0042 extends notes with keyed path lookups, immutable revision rows, soft-delete tombstones and replayable operation receipts. Reapply the grants above before restarting Hoot. Existing envelopes remain readable and `notes` rebuilds path keys idempotently without overwriting collisions. Keep the installation key and key ID with your backups. Changing the key without migrating the notes makes them inaccessible. The migrations leave chat retention unchanged.
 
-To roll back, stop every newer replica and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0023_notes.sql) with `psql -1` as the migration role. This deletes all notes, revisions and work receipts.
+Default note quotas allow 16 KiB documents, 256-byte titles, 64 files per scope, 64 restrictions per note and 128 revisions; override with `HOOT_NOTE_MAX_BYTES`, `HOOT_NOTE_MAX_TITLE_BYTES`, `HOOT_NOTE_MAX_FILES`, `HOOT_NOTE_MAX_SOURCES` and `HOOT_NOTE_MAX_REVISIONS`. Writes over quota fail without truncating bodies or earlier revisions. Root `MEMORY.md` is reserved for the generated index, and nested lowercase `.md` paths are accepted.
+
+To roll back, stop every newer replica and run [the 0042 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0042_memory_tree.sql), then [the 0023 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0023_notes.sql), with `psql -1` as the migration role. This deletes all notes, revisions and work receipts.
 
 ### Read-only dashboard memory
 
