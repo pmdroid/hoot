@@ -32,6 +32,7 @@ const live = { ...configured, revision: 4, channel: channel.id, active: true };
 type Api = {
   role: LoginSession["role"];
   settings: Settings;
+  extraAdmin?: boolean;
   expectPost: (path: string, body: object | null, response: object | null, status?: number) => void;
 };
 
@@ -125,7 +126,12 @@ const test = base.extend<{ api: Api }>({
                   team: "Northstar",
                   csrf: "test-csrf",
                   slack_role: role === "claim" ? "Workspace owner or admin" : "Workspace member",
-                  admins: role === "owner" ? [owner] : [],
+                  admins:
+                    role === "owner"
+                      ? api.extraAdmin
+                        ? [owner, { actor: "U2", name: "Sam Lee", role: "admin" }]
+                        : [owner]
+                      : [],
                 },
         });
       }
@@ -658,4 +664,60 @@ test("unsupported request controls explain their managed source", async ({ page,
   await expect(page.getByRole("combobox", { name: "Request cost" })).toBeDisabled();
   await expect(page.getByRole("combobox", { name: "Chat timeout" })).toBeDisabled();
   await expect(page.getByText(/HOOT_PROVIDER_TIMEOUT_SECS/)).toBeVisible();
+});
+
+test("admin role changes stage a confirmation and cancel preserves membership", async ({
+  page,
+  api,
+}) => {
+  api.extraAdmin = true;
+  await page.goto("/?settings=administrators");
+  const role = page.getByRole("combobox", { name: "Role for Sam Lee" });
+  await expect(role).toBeVisible();
+  await role.selectOption("remove");
+  await expect(page.getByText("Remove admin?", { exact: true })).toBeVisible();
+  await expect(page.getByText(/^This ends their dashboard sessions immediately/)).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("combobox", { name: "Role for Sam Lee" })).toBeVisible();
+});
+
+test("transferring ownership requires a fresh Slack sign-in", async ({ page, api }) => {
+  api.extraAdmin = true;
+  await page.goto("/?settings=administrators");
+  await page.getByRole("combobox", { name: "Role for Sam Lee" }).selectOption("transfer");
+  await expect(page.getByText("Transfer ownership?")).toBeVisible();
+  await expect(page.getByRole("link", { name: /Sign in again/ })).toHaveAttribute(
+    "href",
+    "/auth/slack",
+  );
+});
+
+test("only the owner can open the administrators controls", async ({ page, api }) => {
+  api.role = "admin";
+  await page.goto("/?settings=administrators");
+  await expect(page.getByText("Only the workspace owner can manage administrators.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Look up member" })).toHaveCount(0);
+});
+
+test("removing an admin performs only the confirmed write", async ({ page, api }) => {
+  api.extraAdmin = true;
+  await page.goto("/?settings=administrators");
+  await page.getByRole("combobox", { name: "Role for Sam Lee" }).selectOption("remove");
+  api.expectPost("admins", { action: "remove", actor: "U2" }, null);
+  await page.getByRole("button", { name: "Remove admin" }).click();
+  await expect(page.getByText("Dashboard roles updated.")).toBeVisible();
+});
+
+test("a stale owner loses privileged access", async ({ page, api }) => {
+  api.extraAdmin = true;
+  await page.goto("/?settings=administrators");
+  await page.getByRole("combobox", { name: "Role for Sam Lee" }).selectOption("remove");
+  api.expectPost(
+    "admins",
+    { action: "remove", actor: "U2" },
+    { error: "Dashboard access required." },
+    403,
+  );
+  await page.getByRole("button", { name: "Remove admin" }).click();
+  await expect(page.getByText("Dashboard access required.")).toBeVisible();
 });

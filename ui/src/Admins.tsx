@@ -113,19 +113,24 @@ export function Admins() {
                     <Badge on={owner}>{owner ? "Owner" : "Admin"}</Badge>
                   </div>
                   {!owner && (
-                    <div className="actions">
-                      {(["transfer", "remove"] as const).map((action) => (
-                        <button
-                          type="button"
-                          className="button"
-                          key={action}
-                          disabled={busy || checking}
-                          onClick={() => review({ action, target: member })}
-                        >
-                          {changes[action].label}
-                        </button>
-                      ))}
-                    </div>
+                    <label className="tight">
+                      Role for {member.name || member.actor}
+                      <select
+                        value=""
+                        disabled={busy || checking}
+                        onChange={(event) => {
+                          const action = event.target.value as "transfer" | "remove" | "";
+                          event.target.value = "";
+                          // Selecting a role only stages intent; the write
+                          // happens after the confirmation below.
+                          if (action) review({ action, target: member });
+                        }}
+                      >
+                        <option value="">Change role…</option>
+                        <option value="transfer">Transfer ownership</option>
+                        <option value="remove">Remove admin</option>
+                      </select>
+                    </label>
                   )}
                 </div>
               );
@@ -171,6 +176,10 @@ export function Admins() {
       </section>
       <section className="panel pad stack">
         <h2>Who manages Hoot?</h2>
+        <p>
+          Removing an admin or transferring ownership ends their dashboard sessions immediately.
+          They must sign in with Slack again.
+        </p>
         <div className="tight">
           <strong>Owner</strong>
           <p>Manage apps and replies, appoint admins and transfer ownership.</p>
