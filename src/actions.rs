@@ -89,23 +89,25 @@ pub(crate) async fn local(
             json!({"model":w.model,"reply_mode":w.reply_mode,"apps":apps})
         }
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => json!({}),
-        Behavior(m) if m.mode == w.reply_mode => {
-            json!({"clarification":format!("This channel is already using {} mode.",w.reply_mode)})
-        }
-        Behavior(m) if m.mode == "mentions" => json!({"revision":w.revision}),
-        Manage(_) | Behavior(_) => {
+        Behavior(m) if m.mode == "inspect" => crate::channels::slack_inspect(app, j)
+            .await
+            .map_err(Failure::App)?,
+        Behavior(m) => match crate::channels::slack_plan(app, j, m).await {
+            Ok(target) => target,
+            Err(message) => {
+                return Ok(Summary {
+                    data: json!({"clarification":message}),
+                    link,
+                });
+            }
+        },
+        Manage(_) => {
             let allowed = admin(
                 &mut *app.db.acquire().await.map_err(|_| Failure::Revoked)?,
                 j,
             )
             .await
             .map_err(|_| Failure::Revoked)?;
-            if !allowed && matches!(a, Behavior(_)) {
-                return Ok(Summary {
-                    data: json!({"clarification":"A Hoot admin needs to request and confirm this change in the channel."}),
-                    link,
-                });
-            }
             if !allowed {
                 return Err(Failure::App("Hoot admin operation"));
             }
@@ -210,6 +212,11 @@ pub(crate) async fn stage_run(
             _ => false,
         };
         if direct {
+            if mode.mode == "mentions" && stop_reading(&j.text) {
+                return crate::channels::slack_stop_reading(app, j)
+                    .await
+                    .map_err(|message| anyhow::anyhow!(message));
+            }
             return configure(app, j, &a, &target).await;
         }
     }
@@ -218,24 +225,10 @@ pub(crate) async fn stage_run(
             "Disconnect {}, delete the stored credentials and pause Hoot. Reactivate in the dashboard. This stops Slack replies immediately.",
             m.provider
         ),
-        Action::Behavior(m) if matches!(m.mode.as_str(), "smart" | "all") => format!(
-            "Set this channel to {}. Eligible human posts and replies will go to OpenRouter even without a mention, which can increase costs. {} Anyone can say “stop reading this channel” to return to mentions only.",
-            m.mode,
-            if m.mode == "smart" {
-                "Hoot reads new messages and replies only when useful."
-            } else {
-                "Hoot answers every message."
-            }
-        ),
-        Action::Behavior(m) => format!(
-            "Set response mode to {} for this {}.",
-            m.mode,
-            if matches!(m.mode.as_str(), "quiet" | "resume") {
-                "thread"
-            } else {
-                "channel"
-            }
-        ),
+        Action::Behavior(_) => target["preview_text"]
+            .as_str()
+            .unwrap_or("Update channel behavior.")
+            .to_owned(),
         Action::Plugin(call) if app.tools.workflow(call).is_some() => {
             presentation(call, &target, None).await?.text
         }
@@ -250,8 +243,37 @@ pub(crate) async fn stage_run(
     } else {
         None
     };
+    // Keep instruction text out of the plaintext proposal row. The target
+    // already carries the authenticated ciphertext for confirmation.
+    let stored_action = match &a {
+        Action::Behavior(m) if m.instructions.is_some() => {
+            let origin = target["origin_run"]
+                .as_str()
+                .and_then(|v| uuid::Uuid::parse_str(v).ok())
+                .or(j.edit_of)
+                .unwrap_or(j.id);
+            let sealed = crate::visuals::seal(
+                &app.config,
+                origin,
+                "behavior_instructions",
+                m.instructions.as_deref().unwrap_or_default().as_bytes(),
+            )?;
+            Action::Behavior(crate::tools::Mode {
+                mode: m.mode.clone(),
+                instructions: Some(format!(
+                    "sealed:{}",
+                    base64::Engine::encode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        sealed
+                    )
+                )),
+                clear_instructions: m.clear_instructions,
+            })
+        }
+        _ => a.clone(),
+    };
     let result=sqlx::query("UPDATE queue_runs SET proposal=$3,proposal_until=now()+interval '10 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
- .bind(j.id).bind(j.token).bind(json!({"action":a,"target":target,"always":always,"rig_run":checkpoint,"ephemeral":true})).execute(&app.db).await?;
+ .bind(j.id).bind(j.token).bind(json!({"action":stored_action,"target":target,"always":always,"rig_run":checkpoint,"ephemeral":true})).execute(&app.db).await?;
     ensure!(result.rows_affected() == 1, "expired");
     Ok(format!(
         "Proposed action\n{detail}\nOnly you can approve or cancel this request within 10 minutes."
@@ -357,19 +379,26 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         }
         let action = Action::Behavior(crate::tools::Mode {
             mode: "smart".into(),
+            instructions: None,
+            clear_instructions: None,
         });
-        return stage(app, j, action, json!({"revision":w.revision}))
-            .await
-            .map(Some);
+        let target = crate::channels::slack_plan(
+            app,
+            j,
+            match &action {
+                Action::Behavior(m) => m,
+                _ => unreachable!(),
+            },
+        )
+        .await
+        .map_err(|message| anyhow::anyhow!(message))?;
+        return stage(app, j, action, target).await.map(Some);
     }
     if !j.tools && stop_reading(text) {
-        let action = Action::Behavior(crate::tools::Mode {
-            mode: "mentions".into(),
-        });
-        let w = queue::live_workspace(app, j).await?;
-        return configure(app, j, &action, &json!({"revision":w.revision}))
+        return crate::channels::slack_stop_reading(app, j)
             .await
-            .map(Some);
+            .map(Some)
+            .map_err(|message| anyhow::anyhow!(message));
     }
     if !j.tools
         && matches!(
@@ -676,50 +705,29 @@ async fn configure(app: &App, j: &Job, a: &Action, target: &Value) -> Result<Str
         Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => {
             mute(app, j, m.mode == "quiet").await
         }
-        Behavior(_) | Manage(_) => {
+        Behavior(m) => {
+            worker::authorized(app, j, &[Operation::Configure]).await?;
+            if m.mode == "mentions" && stop_reading(&j.text) {
+                return crate::channels::slack_stop_reading(app, j)
+                    .await
+                    .map_err(|message| anyhow::anyhow!(message));
+            }
+            crate::channels::slack_commit(app, j, m, target)
+                .await
+                .map_err(|message| anyhow::anyhow!(message))
+        }
+        Manage(_) => {
             worker::authorized(app, j, &[Operation::Configure]).await?;
             let mut tx = app.db.begin().await?;
-            let restrict = matches!(a, Behavior(m) if m.mode == "mentions");
-            ensure!(restrict || admin(&mut tx, j).await?, "admin required");
+            ensure!(admin(&mut tx, j).await?, "admin required");
             let revision = target["revision"].as_i64().context("revision")?;
-            if let Manage(m) = a {
-                settings::remove_connection(app, &mut tx, &j.actor, revision, &m.provider)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("stale settings"))?;
-                tx.commit().await?;
-                // Scope invalidation prevents any further delivery, including this job.
-                anyhow::bail!("workspace paused")
-            }
-            let Behavior(m) = a else { unreachable!() };
-            let changed=sqlx::query("WITH bumped AS (
-                UPDATE workspace SET reply_mode=CASE WHEN channel=$4 THEN $1 ELSE reply_mode END,revision=revision+1
-                WHERE team_id=$2 AND generation=$3 AND active AND revision=$5 RETURNING team_id)
-                UPDATE channel_settings SET reply_mode=$1 WHERE team_id IN (SELECT team_id FROM bumped)
-                AND generation=$3 AND channel=$4 AND scope_revision=$6 AND active")
-                .bind(&m.mode).bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(revision).bind(j.scope_revision).execute(&mut *tx).await?;
-            ensure!(changed.rows_affected() == 1, "stale settings");
-            if restrict {
-                // Fence ambient jobs already queued or in flight, even after a
-                // later re-enable. Leave explicit mentions and watches alone.
-                sqlx::query("UPDATE queue_runs SET stage='cancelled', token=NULL, lease_until=NULL,
-                     text='', answer=NULL, proposal=NULL, proposal_until=NULL
-                     WHERE team_id=$1 AND generation=$2 AND channel=$3 AND scope_revision=$4
-                     AND id<>$5 AND NOT mention AND watch_parent IS NULL AND stage IN ('read','send')")
-                    .bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(j.scope_revision)
-                    .bind(j.id).execute(&mut *tx).await?;
-            }
-            crate::audit(
-                &mut tx,
-                &j.team_id,
-                &j.actor,
-                &format!("settings.reply_mode.{}", m.mode),
-            )
-            .await?;
+            let Manage(m) = a else { unreachable!() };
+            settings::remove_connection(app, &mut tx, &j.actor, revision, &m.provider)
+                .await
+                .map_err(|_| anyhow::anyhow!("stale settings"))?;
             tx.commit().await?;
-            if restrict {
-                return Ok("I’ll only respond to @Hoot mentions in this channel. An admin can mention me to turn Smart mode back on.".into());
-            }
-            Ok(format!("Channel response mode is now {}.", m.mode))
+            // Scope invalidation prevents any further delivery, including this job.
+            anyhow::bail!("workspace paused")
         }
         _ => anyhow::bail!("invalid action"),
     }

@@ -1,0 +1,239 @@
+import { resolve } from "node:path";
+import { expect, test as base } from "@playwright/test";
+
+type Mode = "member" | "locked" | "unauthorized";
+
+const test = base.extend<{ mode: Mode; writes: unknown[] }>({
+  mode: "member",
+  writes: async ({ browserName }, use) => {
+    void browserName;
+    await use([]);
+  },
+  page: async ({ page, baseURL, mode, writes }, use) => {
+    const origin = new URL(baseURL!).origin;
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    let currentMode: Mode = mode;
+    let anonymous = false;
+    let revision = 1;
+    let instructions = "";
+    const detail = () => ({
+      id: "C123",
+      name: "engineering",
+      active: true,
+      mode: "mentions",
+      sleep_after_seconds: 604800,
+      last_engagement_at: "2026-12-16T10:00:00Z",
+      behavior_revision: revision,
+      locks: {
+        mode: false,
+        instructions: currentMode === "locked",
+      },
+      capabilities: {
+        edit_mode: currentMode !== "locked",
+        edit_instructions: currentMode !== "locked",
+        edit_locks: false,
+        manage_access: false,
+      },
+      is_admin: false,
+      instructions,
+      workspace_guidance: { revision: 2, instructions: "Use the team runbook." },
+    });
+    await page.route("**/*", async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const path = url.pathname;
+      if (url.origin !== origin) return route.abort();
+      if (path === "/" || /^\/assets\/[\w-]+\.(js|css|png)$/.test(path)) {
+        if (path === "/") {
+          const forced = url.searchParams.get("test-mode");
+          if (forced === "locked" || forced === "unauthorized") currentMode = forced;
+          else if (forced === "member" || forced === "anonymous") currentMode = "member";
+          if (forced === "anonymous") anonymous = true;
+        }
+        return route.fulfill({
+          path: resolve(
+            process.cwd(),
+            path === "/"
+              ? "../assets/index.html"
+              : path === "/assets/app.js"
+                ? "dist/app.js"
+                : ".." + path,
+          ),
+        });
+      }
+      if (path === "/auth/slack") {
+        anonymous = false;
+        return route.fulfill({
+          contentType: "text/html",
+          body: '<meta http-equiv="refresh" content="0;url=/">',
+        });
+      }
+      if (path === "/api/session")
+        return route.fulfill({
+          json: anonymous
+            ? { role: "anonymous", team_id: "T1" }
+            : {
+                role: "denied",
+                team: "Northstar",
+                name: "Maya Chen",
+                team_id: "T1",
+                actor: "U2",
+                admins: [],
+                csrf: "test-csrf",
+                slack_role: "Workspace member",
+              },
+        });
+      if (path === "/api/settings") return route.abort();
+      if (path === "/api/channels" && req.method() === "GET") {
+        const q = (url.searchParams.get("q") ?? "").toLowerCase();
+        const rows = q === "missing" ? [] : [{ ...detail() }];
+        return route.fulfill({ json: { channels: rows, next_cursor: null } });
+      }
+      if (path === "/api/channels/C123" && req.method() === "GET") {
+        if (currentMode === "unauthorized")
+          return route.fulfill({ status: 403, json: { error: "Channel unavailable." } });
+        return route.fulfill({ json: detail() });
+      }
+      if (path === "/api/channels/C123/behavior" && req.method() === "POST") {
+        const body = req.postDataJSON() as {
+          revision: number;
+          mode?: string;
+          instructions?: string;
+        };
+        writes.push(body);
+        if (body.mode) revision += 1;
+        if (body.instructions !== undefined) {
+          instructions = body.instructions;
+          revision += 1;
+        }
+        return route.fulfill({ json: { ...detail(), mode: body.mode ?? "mentions" } });
+      }
+      if (path === "/api/channels/C123/access")
+        return route.fulfill({
+          json: {
+            entries: [
+              {
+                plugin: "linear",
+                name: "Linear",
+                connection: "shared",
+                resource: { scope: "workspace" },
+                operations: ["issue"],
+                approval_required: false,
+                source: { label: "Approved for this channel", revision: 2 },
+                freshness: "2026-12-16T10:00:00Z",
+                status: "approved",
+              },
+            ],
+            destinations: [{ host: "api.linear.app", port: 443, plugins: [{ name: "Linear" }] }],
+            links: [{ host: "linear.app", port: 443, responsible_plugin: "linear" }],
+          },
+        });
+      if (path === "/api/channels/C123/scheduled") return route.fulfill({ json: { items: [] } });
+      if (path === "/api/channels/C123/triggers") return route.fulfill({ json: { items: [] } });
+      if (path === "/api/channels/C123/artifacts")
+        return route.fulfill({ json: { items: [], next_cursor: null } });
+      if (path === "/api/channels/C123/activity") {
+        if (currentMode === "unauthorized")
+          return route.fulfill({ status: 403, json: { error: "Channel unavailable." } });
+        return route.fulfill({
+          json: {
+            groups: [
+              {
+                root: "100.000001",
+                thread_link: "https://slack.com/archives/C123/p100000001",
+                requests: [
+                  {
+                    id: "11111111-1111-1111-1111-111111111111",
+                    status: "complete",
+                    category: "mention",
+                    actor: "U1",
+                    started_at: "2026-12-16T10:00:00Z",
+                    duration_ms: null,
+                    reference: "R-ABC123",
+                  },
+                ],
+              },
+            ],
+            next_cursor: null,
+          },
+        });
+      }
+      if (path === "/api/memory")
+        return route.fulfill({
+          json: {
+            items: [
+              {
+                id: "11111111-1111-4111-8111-111111111111",
+                channel: "C123",
+                path: "services/checkout.md",
+                title: "Checkout",
+                updated_at: "2026-12-16T10:00:00Z",
+                snippet: "Checkout notes",
+              },
+            ],
+            total: 1,
+            last_updated: "2026-12-16T10:00:00Z",
+            channels: { C123: 1 },
+            topics: { services: 1 },
+          },
+        });
+      errors.push("Unexpected " + req.method() + " " + path);
+      return route.abort();
+    });
+    await use(page);
+    expect(errors).toEqual([]);
+  },
+});
+
+test("member opens channel without settings, previews scope, saves and navigates tabs", async ({
+  page,
+  writes,
+}) => {
+  await page.goto("/?channels");
+  await expect(page.getByRole("heading", { name: "Channels" })).toBeVisible();
+  await page.getByRole("link", { name: /#engineering/ }).click();
+  await expect(page).toHaveURL(/channel=C123&tab=general/);
+  await expect(page.getByRole("heading", { name: "#engineering" })).toBeVisible();
+  await page.getByLabel("Smart — sleeps after inactivity").check();
+  await expect(page.getByText(/Before saving:/)).toContainText("sleep after 7 inactive days");
+  await page.getByLabel("Channel instructions").fill("😀");
+  await expect(page.getByText("1 / 8,192 characters")).toBeVisible();
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText("Changes saved.")).toBeVisible();
+  expect(writes).toContainEqual({ revision: 1, mode: "smart_sleeping", instructions: "😀" });
+
+  await page.getByRole("link", { name: "Tools & access" }).click();
+  await expect(page.getByText("Linear", { exact: true })).toBeVisible();
+  await expect(page.getByText("api.linear.app:443")).toBeVisible();
+  await page.getByRole("link", { name: "Memory" }).click();
+  await expect(page.getByRole("button", { name: /Checkout Checkout notes/ })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Channel", exact: true })).toHaveCount(0);
+  await page.getByRole("link", { name: "Artifacts" }).click();
+  await expect(page.getByText("No delivered artifacts")).toBeVisible();
+  await page.getByRole("link", { name: "Activity" }).click();
+  await expect(page.getByText("R-ABC123")).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/tab=artifacts/);
+  await page.goForward();
+  await expect(page).toHaveURL(/tab=activity/);
+});
+
+test("locked instructions stay disabled for members", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=locked");
+  await expect(page.getByLabel("Channel instructions")).toBeDisabled();
+  await expect(page.getByText(/Channel instructions are locked by a Hoot admin/)).toBeVisible();
+});
+
+test("unauthorized deep link shows no channel data", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=unauthorized");
+  await expect(page.getByRole("heading", { name: "Channel unavailable" })).toBeVisible();
+  await expect(page.getByText("#engineering")).toHaveCount(0);
+});
+
+test("Slack login returns to selected channel tab", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=access&test-mode=anonymous");
+  await page.getByRole("link", { name: "Sign in with Slack" }).click();
+  await expect(page).toHaveURL(/channel=C123&tab=access/);
+  await expect(page.getByRole("heading", { name: "Effective access" })).toBeVisible();
+});

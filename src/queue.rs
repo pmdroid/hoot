@@ -126,6 +126,26 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     let ws = ws.for_channel();
     let mode = Some(ws.reply_mode.as_str());
 
+    let sleeping = if ws.reply_mode == "smart_sleeping" {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT clock_timestamp() >= last_engagement_at + sleep_after_seconds * interval '1 second'
+             FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3
+               AND scope_revision=$4",
+        )
+        .bind(&event.team_id)
+        .bind(ws.generation)
+        .bind(&event.channel)
+        .bind(ws.scope_revision)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    if sleeping && !event.mention {
+        return Admission::ignored("smart_sleeping", mode);
+    }
+
     let project_reply= !event.mention && event.root!=event.ts && matches!(ws.reply_mode.as_str(),"mentions"|"threads")
         && sqlx::query_scalar::<_,bool>(concat!(include_str!("queue/access.sql"),
             "SELECT EXISTS(SELECT FROM queue_threads t JOIN thread_access a USING(team_id,generation,channel,scope_revision)
@@ -139,7 +159,8 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     }
     let opens_thread = event.mention
         || project_reply
-        || matches!(ws.reply_mode.as_str(), "all" | "smart")
+        || matches!(ws.reply_mode.as_str(), "all" | "smart" | "smart_sleeping")
+        || (ws.reply_mode == "every_conversation" && event.root == event.ts)
         || crate::actions::stop_reading(&event.text);
     if !opens_thread && event.root == event.ts {
         return Admission::ignored("not_in_thread", mode);
@@ -166,6 +187,18 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     if !policy::allow(app, &ws, &request, &mut *tx).await? {
         tx.commit().await?;
         return Admission::ignored("policy_denied", mode);
+    }
+    if event.mention && ws.reply_mode == "smart_sleeping" {
+        sqlx::query(
+            "UPDATE channel_settings SET last_engagement_at=greatest(last_engagement_at,clock_timestamp())
+             WHERE team_id=$1 AND generation=$2 AND channel=$3 AND scope_revision=$4",
+        )
+        .bind(&event.team_id)
+        .bind(ws.generation)
+        .bind(&event.channel)
+        .bind(ws.scope_revision)
+        .execute(&mut *tx)
+        .await?;
     }
 
     // Fence the previous lease on receipt, even when all workers are busy.
@@ -353,8 +386,8 @@ async fn admit_speaker(app: &App, job: &Job) -> Result<bool> {
              AND w.active AND (w.team_id,w.generation,w.channel,w.scope_revision)
                = (r.team_id,r.generation,r.channel,r.scope_revision)
              AND (NOT r.scheduled OR NOT t.muted)
-             AND (r.mention OR (NOT t.muted AND (r.watch_parent IS NOT NULL OR (r.project_reply AND t.project_state='active' AND (t.project_until IS NULL OR t.project_until>clock_timestamp())) OR w.reply_mode IN ('all','smart') OR (w.reply_mode='threads' AND ($4 OR r.admitted OR t.active_until > r.received_at)))))
-             RETURNING r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.received_at, (r.project_reply OR (NOT r.mention AND w.reply_mode='smart')) AS triage
+             AND (r.mention OR (NOT t.muted AND (r.watch_parent IS NOT NULL OR (r.project_reply AND t.project_state='active' AND (t.project_until IS NULL OR t.project_until>clock_timestamp())) OR w.reply_mode IN ('all','smart','smart_sleeping') OR (w.reply_mode='every_conversation' AND r.root=r.ts) OR (w.reply_mode IN ('threads','every_conversation') AND ($4 OR r.admitted OR t.active_until > r.received_at)))))
+             RETURNING r.team_id,r.generation,r.channel,r.root,r.scope_revision,r.received_at, (r.project_reply OR (NOT r.mention AND w.reply_mode IN ('smart','smart_sleeping'))) AS triage
         )
         UPDATE queue_threads t
            SET active_until=CASE WHEN $3 OR a.triage THEN t.active_until ELSE greatest(t.active_until,a.received_at + interval '30 minutes') END
@@ -719,6 +752,16 @@ async fn record_receipt(
     if result.rows_affected() == 0 {
         return Ok(None);
     }
+    sqlx::query(
+        "UPDATE channel_settings c SET last_engagement_at=greatest(c.last_engagement_at,clock_timestamp())
+         FROM queue_runs r
+         WHERE r.id=$1 AND c.team_id=r.team_id AND c.generation=r.generation AND c.channel=r.channel
+           AND c.scope_revision=r.scope_revision AND c.reply_mode='smart_sleeping'
+           AND r.watch_parent IS NULL AND NOT r.scheduled AND r.ts NOT LIKE 'button:%'",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     history::append(app, &mut tx, id).await?;
     tx.commit().await?;
     Ok(Some(Receipt::Complete(id)))
@@ -867,7 +910,7 @@ pub(crate) async fn check_thread(app: &App, job: &Job) -> Result<()> {
         WHERE r.id=$1 AND r.token=$2 AND r.team_id=$3 AND r.generation=$4
           AND r.channel=$5 AND r.root=$6 AND r.ts=$7 AND r.actor=$8
           AND r.stage='read' AND r.admitted AND w.active
-          AND (r.mention OR (NOT t.muted AND (r.project_reply OR w.reply_mode IN ('threads','all','smart'))))
+          AND (r.mention OR (NOT t.muted AND (r.project_reply OR w.reply_mode IN ('threads','all','smart','smart_sleeping','every_conversation'))))
           AND r.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()",
     )
     .bind(job.id)

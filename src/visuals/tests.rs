@@ -214,6 +214,8 @@ async fn renderer_failure_and_pending_proposals_stop_safely() {
     drafted.lock().unwrap().draft = Some((
         crate::tools::Action::Behavior(crate::tools::Mode {
             mode: "smart".into(),
+            instructions: None,
+            clear_instructions: None,
         }),
         json!({}),
     ));

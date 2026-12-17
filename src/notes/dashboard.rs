@@ -16,6 +16,12 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/memory", get(list))
         .route("/api/memory/{id}", get(document))
         .route("/api/memory/{id}/revisions/{revision}", get(revision))
+        .route("/api/channels/{channel}/memory", get(scoped_list))
+        .route("/api/channels/{channel}/memory/{id}", get(scoped_document))
+        .route(
+            "/api/channels/{channel}/memory/{id}/revisions/{revision}",
+            get(scoped_revision),
+        )
 }
 
 #[derive(Deserialize)]
@@ -171,8 +177,29 @@ async fn list(
     headers: HeaderMap,
     filters: Result<Query<Filters>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Page>, ApiError> {
+    let Query(filters) = filters.map_err(|_| ApiError::bad("Invalid memory filters."))?;
+    list_impl(app, headers, filters).await
+}
+
+async fn scoped_list(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(channel): Path<String>,
+    filters: Result<Query<Filters>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Page>, ApiError> {
+    if !matches!(channel.as_str(), c if crate::slack::valid_id(c, "C")) {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Memory unavailable."));
+    }
+    let Query(mut filters) = filters.map_err(|_| ApiError::bad("Invalid memory filters."))?;
+    if filters.channel.as_deref().is_some_and(|c| c != channel) {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Memory unavailable."));
+    }
+    filters.channel = Some(channel);
+    list_impl(app, headers, filters).await
+}
+
+async fn list_impl(app: App, headers: HeaderMap, filters: Filters) -> Result<Json<Page>, ApiError> {
     let invalid = || ApiError::bad("Invalid memory filters.");
-    let Query(filters) = filters.map_err(|_| invalid())?;
     let limit = filters.limit.unwrap_or(25);
     let query = filters.q.unwrap_or_default();
     if !(1..=100).contains(&limit) || query.len() > 256 {
@@ -260,20 +287,44 @@ struct Document {
     revisions: Vec<Revision>,
 }
 
+async fn scoped_document(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path((channel, id)): Path<(String, String)>,
+) -> Result<Json<Document>, ApiError> {
+    read(&app, &headers, id, None, Some(channel)).await
+}
+
+async fn scoped_revision(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path((channel, id, revision)): Path<(String, String, String)>,
+) -> Result<Json<Document>, ApiError> {
+    read(&app, &headers, id, Some(revision), Some(channel)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeQuery {
+    channel: Option<String>,
+}
+
 async fn document(
     State(app): State<App>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<ScopeQuery>,
 ) -> Result<Json<Document>, ApiError> {
-    read(&app, &headers, id, None).await
+    read(&app, &headers, id, None, query.channel).await
 }
 
 async fn revision(
     State(app): State<App>,
     headers: HeaderMap,
     Path((id, revision)): Path<(String, String)>,
+    Query(query): Query<ScopeQuery>,
 ) -> Result<Json<Document>, ApiError> {
-    read(&app, &headers, id, Some(revision)).await
+    read(&app, &headers, id, Some(revision), query.channel).await
 }
 
 async fn read(
@@ -281,6 +332,7 @@ async fn read(
     headers: &HeaderMap,
     id: String,
     requested: Option<String>,
+    required_channel: Option<String>,
 ) -> Result<Json<Document>, ApiError> {
     let missing = || ApiError::new(StatusCode::NOT_FOUND, "Memory unavailable.");
     let Visible {
@@ -290,7 +342,12 @@ async fn read(
     } = visible(app, headers)
         .await?
         .into_iter()
-        .find(|v| v.file.id.to_string() == id)
+        .find(|v| {
+            v.file.id.to_string() == id
+                && required_channel
+                    .as_deref()
+                    .is_none_or(|channel| channel == v.channel)
+        })
         .ok_or_else(missing)?;
     let mut revisions = Vec::new();
     let mut selected = requested.is_none().then_some(&file.current);

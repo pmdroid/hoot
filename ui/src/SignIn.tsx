@@ -130,6 +130,7 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
             Hoot first.
           </p>
           <p>You can still ask @Hoot in the active channel.</p>
+          <a href="/?channels">Channels</a>
           {notice}
           {login("Use another Slack account")}
           {memory}

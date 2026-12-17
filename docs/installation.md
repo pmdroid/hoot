@@ -713,3 +713,15 @@ A user can write “Release tracker https://linear.app/example/issue/ENG-42 reme
 Install the updated Hoot binary first. For Cursor, review and install the new archive from `extensions/cursor/plugin.hoot` and check channel sharing after the permissions review. Older encrypted notes require no migration. Bookmarks use durable Notes retention, revision history and author or admin removal rules. “Forget that link” removes a unique bookmark. If several match, Hoot asks for clarification without deleting either candidate; use “forget that” followed by the original URL.
 
 A channel must have a live read grant for the plugin. Hoot checks available grant fields such as repository owner and site. A bookmark is user-supplied data and does not prove the upstream account can access that resource. Personal DM bookmarks stay in that DM and are limited to enabled plugins. Hoot never opens saved links automatically. Use the usual tools and confirmations to act on a reference. HTTPS only, up to 512 bytes, with no userinfo, query, fragment, percent escapes or custom port.
+
+### Channel behavior, guidance and locks (0047)
+
+Apply additive migration 0047 with `hoot migrate` before starting the updated binary. It adds the behavior revision, sleeping Smart idle clock, per-field member-edit locks, encrypted channel instructions and workspace guidance, plus the content-free `channel_behavior_audit` table. Existing channel rows keep admin-only member-edit locks during the upgrade; newly activated channels start unlocked with that policy shown during setup. Reapply the runtime grants as the schema owner:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON channel_behavior_audit TO hoot_app;
+```
+
+Instructions and workspace guidance use the existing workspace encryption key and key ID with authenticated encryption. Raw tables, audit rows, queue proposals and logs contain ciphertext or changed field names, never instruction text. Keep backups and the key protected together. Changing the key without re-encrypting makes guidance unreadable.
+
+**Rolling upgrade and rollback.** Apply 0047 first, then start all replicas on the new release. Older replicas may ignore the new rows and keep using legacy reply modes; drain queued turns and pending approvals before switching traffic if all replicas must agree on new modes. To roll back, stop newer replicas, back up PostgreSQL, and run [the 0047 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0047_channel_behavior.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary. The rollback maps sleeping Smart and every-conversation channels back to legacy Smart settings and removes encrypted guidance. Restore from backup if you need to retain the new tables. Restricted service grants for tables introduced after 0016 remain additive; no provider-specific migration is required for installed plugins or hosted MCP apps.

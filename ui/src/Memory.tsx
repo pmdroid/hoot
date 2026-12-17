@@ -97,9 +97,9 @@ function useMemory(request: Request, path: string) {
 const empty = { q: "", topic: "", channel: "", path: "", offset: 0 };
 type Filters = typeof empty;
 
-function initialFilters(): Filters {
+function initialFilters(channel = ""): Filters {
   const path = new URLSearchParams(location.search).get("path") || "";
-  return path ? { ...empty, path } : empty;
+  return { ...empty, channel, ...(path ? { path } : {}) };
 }
 
 function listing({ q, channel, topic, path, offset }: Filters) {
@@ -116,9 +116,15 @@ function destination() {
   return { id: params.get("memory") || "", revision: params.get("revision") || "" };
 }
 
-export function Memory({ request }: { request: Request }) {
+function scoped(path: string, channel?: string) {
+  if (!channel) return path;
+  const separator = path.includes("?") ? "&" : "?";
+  return path + separator + "channel=" + encodeURIComponent(channel);
+}
+
+export function Memory({ request, lockedChannel }: { request: Request; lockedChannel?: string }) {
   const [{ id, revision }, select] = useState(destination);
-  const [filters, setFilters] = useState(initialFilters);
+  const [filters, setFilters] = useState(() => initialFilters(lockedChannel));
   const [search, setSearch] = useState("");
   const [resolving, setResolving] = useState<{
     request: Request;
@@ -131,20 +137,27 @@ export function Memory({ request }: { request: Request }) {
   const valid = uuid.test(id) && (!revision || uuid.test(revision));
   const path = reading
     ? valid
-      ? "memory/" + id + (revision ? "/revisions/" + revision : "")
+      ? scoped("memory/" + id + (revision ? "/revisions/" + revision : ""), lockedChannel)
       : ""
-    : listing(filters);
+    : listing({ ...filters, channel: lockedChannel || filters.channel });
   const { data, error: failure, retry } = useMemory(request, path);
   const error = path ? failure : "This note or revision is unavailable.";
   const results = data && "items" in data ? data : undefined;
   useEffect(() => {
+    if (lockedChannel) {
+      const params = new URLSearchParams({ channel: lockedChannel, tab: "memory" });
+      if (id) params.set("memory", id);
+      if (revision) params.set("revision", revision);
+      history.replaceState(null, "", "/?" + params);
+      return;
+    }
     const next = id
       ? "/?memory=" +
         encodeURIComponent(id) +
         (revision ? "&revision=" + encodeURIComponent(revision) : "")
       : "/?memory";
     history.replaceState(null, "", next);
-  }, [id, revision]);
+  }, [id, revision, lockedChannel]);
   useEffect(() => () => pathController.current?.abort(), [request]);
   useEffect(() => {
     const timeout = window.setTimeout(
@@ -168,8 +181,10 @@ export function Memory({ request }: { request: Request }) {
     pathController.current = controller;
     setResolving({ request, path: logical });
     try {
+      const params = new URLSearchParams({ path: logical, limit: "1", offset: "0" });
+      if (lockedChannel) params.set("channel", lockedChannel);
       const page = await request<Results>(
-        "memory?" + new URLSearchParams({ path: logical, limit: "1", offset: "0" }),
+        "memory?" + params,
         undefined,
         AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
       );
@@ -246,14 +261,14 @@ export function Memory({ request }: { request: Request }) {
               onChange={(event) => setSearch(event.target.value)}
             />
           </label>
-          {filter("channel", "Channel")}
+          {!lockedChannel && filter("channel", "Channel")}
           {filter("topic", "Topic")}
           {filtered && (
             <button
               className="link"
               onClick={() => {
                 setSearch("");
-                setFilters(empty);
+                setFilters({ ...empty, channel: lockedChannel || "" });
               }}
             >
               Clear filters

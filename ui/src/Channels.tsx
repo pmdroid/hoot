@@ -1,0 +1,1442 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent, ReactNode } from "react";
+import { ApiError, client } from "./api";
+import { Memory } from "./Memory";
+import { Brand, Heading, Mark, Person } from "./shared";
+import type { Session } from "./types";
+
+export const TAB_IDS = [
+  "general",
+  "access",
+  "memory",
+  "scheduled",
+  "triggers",
+  "artifacts",
+  "activity",
+] as const;
+export type Tab = (typeof TAB_IDS)[number];
+export type ChannelDestination =
+  | { kind: "channels" }
+  | { kind: "channel"; channel: string; tab: Tab };
+
+const CHANNEL_ID = /^C[A-Z0-9]{1,63}$/;
+const DESTINATION_KEY = "hoot-channel-destination";
+
+export function parseTab(value: string | null): Tab {
+  return TAB_IDS.includes(value as Tab) ? (value as Tab) : "general";
+}
+
+export function destinationFromSearch(search = location.search): ChannelDestination | undefined {
+  const query = new URLSearchParams(search);
+  if (query.has("channels")) return { kind: "channels" };
+  const channel = query.get("channel");
+  if (channel && CHANNEL_ID.test(channel)) {
+    return { kind: "channel", channel, tab: parseTab(query.get("tab")) };
+  }
+  return undefined;
+}
+
+export function rememberDestination(destination: ChannelDestination) {
+  try {
+    sessionStorage.setItem(DESTINATION_KEY, JSON.stringify(destination));
+  } catch {
+    /* storage may be blocked */
+  }
+}
+
+export function savedDestination(): ChannelDestination | undefined {
+  try {
+    const raw = sessionStorage.getItem(DESTINATION_KEY);
+    if (!raw) return undefined;
+    const value = JSON.parse(raw) as Partial<ChannelDestination>;
+    if (value.kind === "channels") return { kind: "channels" };
+    if (
+      value.kind === "channel" &&
+      typeof value.channel === "string" &&
+      CHANNEL_ID.test(value.channel)
+    ) {
+      return { kind: "channel", channel: value.channel, tab: parseTab(value.tab ?? null) };
+    }
+  } catch {
+    /* ignore corrupt storage */
+  }
+  return undefined;
+}
+
+export function clearSavedDestination() {
+  try {
+    sessionStorage.removeItem(DESTINATION_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function destinationUrl(destination: ChannelDestination) {
+  if (destination.kind === "channels") return "/?channels";
+  return "/?" + new URLSearchParams({ channel: destination.channel, tab: destination.tab });
+}
+
+function message(error: unknown, fallback = "Could not load channel.") {
+  if (error instanceof ApiError) {
+    if (error.status === 403 || error.status === 404)
+      return "This channel is unavailable or your access has ended.";
+    if (error.status === 503)
+      return "Channel access is temporarily unavailable. Access is unknown until Slack can be checked.";
+    return error.message || fallback;
+  }
+  return fallback;
+}
+
+function denied(error: unknown) {
+  return error instanceof ApiError && (error.status === 403 || error.status === 404);
+}
+
+const emptyDraft = {
+  mode: "",
+  instructions: "",
+  sleepDays: "",
+  lockMode: false,
+  lockInstructions: false,
+};
+
+type Summary = {
+  id: string;
+  name: string;
+  active: boolean;
+  paused?: boolean;
+  mode: string;
+  state?: string;
+  sleep_state?: string;
+  sleeping?: boolean;
+  sleep_after_seconds?: number;
+  last_engagement_at?: string;
+  behavior_revision: number;
+  locks?: { mode?: boolean; instructions?: boolean };
+  capabilities?: Record<string, boolean>;
+  instructions?: string | null;
+  channel_instructions?: string | null;
+  is_admin?: boolean;
+  can_edit_mode?: boolean;
+  can_edit_instructions?: boolean;
+  can_manage_access?: boolean;
+  workspace_guidance?:
+    | string
+    | {
+        revision?: number;
+        instructions?: string | null;
+        text?: string | null;
+        updated_by?: string | null;
+      };
+  sleep_after_days?: number;
+};
+
+const stateLabels: Record<string, string> = {
+  active: "Active",
+  paused: "Paused",
+  sleeping: "Sleeping",
+  locked: "Locked",
+};
+
+function stateOf(row: Summary) {
+  if (row.state) return row.state;
+  if (row.paused || row.active === false) return "paused";
+  if (row.sleeping) return "sleeping";
+  return "active";
+}
+
+function ChannelShell({
+  session,
+  children,
+  onGlobal,
+}: {
+  session: Session;
+  children: ReactNode;
+  onGlobal?: () => void;
+}) {
+  return (
+    <>
+      <header>
+        <Brand />
+        <nav aria-label="Channels">
+          <a href="/?channels">Channels</a>
+          {session.role === "owner" || session.role === "admin" ? (
+            <a href="/" onClick={() => clearSavedDestination()}>
+              Workspace
+            </a>
+          ) : null}
+        </nav>
+        <div className="row account">
+          <Person user={session} caption={session.team + " · " + session.slack_role} />
+          {onGlobal ? (
+            <button className="link" onClick={onGlobal}>
+              Workspace
+            </button>
+          ) : null}
+        </div>
+      </header>
+      <main>{children}</main>
+    </>
+  );
+}
+
+export function ChannelApp({
+  session,
+  initial,
+  onGlobal,
+}: {
+  session: Session;
+  initial: ChannelDestination;
+  onGlobal?: () => void;
+}) {
+  const [destination, setDestination] = useState(initial);
+  const csrf = session.csrf;
+  useEffect(() => {
+    const onPop = () => {
+      const next = destinationFromSearch();
+      if (next) setDestination(next);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  function go(next: ChannelDestination) {
+    history.pushState(null, "", destinationUrl(next));
+    rememberDestination(next);
+    setDestination(next);
+  }
+  if (destination.kind === "channels")
+    return (
+      <ChannelShell session={session} onGlobal={onGlobal}>
+        <ChannelsDirectory
+          csrf={csrf}
+          onOpen={(channel) => go({ kind: "channel", channel, tab: "general" })}
+        />
+      </ChannelShell>
+    );
+  return (
+    <ChannelShell session={session} onGlobal={onGlobal}>
+      <ChannelPage
+        key={destination.channel}
+        csrf={csrf}
+        channel={destination.channel}
+        tab={destination.tab}
+        onNavigate={(tab) => go({ kind: "channel", channel: destination.channel, tab })}
+        onBack={() => go({ kind: "channels" })}
+      />
+    </ChannelShell>
+  );
+}
+
+function ChannelsDirectory({ csrf, onOpen }: { csrf: string; onOpen: (channel: string) => void }) {
+  const [query, setQuery] = useState("");
+  const [rows, setRows] = useState<Summary[]>();
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string>();
+  const [append, setAppend] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const request = client(controller.signal, csrf);
+    // oxlint-disable-next-line react/set-state-in-effect -- Loading is the external sync for a new query.
+    setLoading(true);
+    // oxlint-disable-next-line react/set-state-in-effect -- Clearing the prior query error is the external sync.
+    setError(undefined);
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams();
+      if (query.trim()) params.set("q", query.trim());
+      request<{ channels: Summary[]; next_cursor?: string | null }>("channels?" + params)
+        .then((data) => {
+          if (controller.signal.aborted) return;
+          setRows(data.channels);
+          setNextCursor(data.next_cursor ?? null);
+          setAppend(false);
+          setLoading(false);
+        })
+        .catch((e) => {
+          if (controller.signal.aborted) return;
+          setRows(undefined);
+          setNextCursor(null);
+          setError(message(e, "Could not load channels."));
+          setLoading(false);
+        });
+    }, 200);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [csrf, query]);
+
+  async function more() {
+    if (!nextCursor || append) return;
+    setAppend(true);
+    try {
+      const params = new URLSearchParams({ cursor: nextCursor });
+      if (query.trim()) params.set("q", query.trim());
+      const data = await client(
+        new AbortController().signal,
+        csrf,
+      )<{
+        channels: Summary[];
+        next_cursor?: string | null;
+      }>("channels?" + params);
+      setRows((current) => [...(current ?? []), ...data.channels]);
+      setNextCursor(data.next_cursor ?? null);
+    } catch (e) {
+      setError(message(e, "Could not load more channels."));
+    } finally {
+      setAppend(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="banner">
+        <div className="row">
+          <Mark name="slack" size={42} />
+          <Heading>Channels</Heading>
+        </div>
+        <p>Choose a Slack channel to review Hoot’s behavior, context and effective access.</p>
+      </div>
+      <div className="content stack channels">
+        <label className="tight">
+          Search channels
+          <input
+            type="search"
+            autoComplete="off"
+            placeholder="Search by channel name or ID"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </label>
+        {error ? (
+          <p role="alert">{error}</p>
+        ) : rows === undefined || (loading && !append) ? (
+          <p role="status">Loading channels…</p>
+        ) : rows.length === 0 ? (
+          <p>No authorized channels match.</p>
+        ) : (
+          <ul className="plain stack channel-list">
+            {rows.map((row) => {
+              const state = stateOf(row);
+              const locked = !!(row.locks?.mode || row.locks?.instructions);
+              return (
+                <li key={row.id}>
+                  <a
+                    href={destinationUrl({ kind: "channel", channel: row.id, tab: "general" })}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      onOpen(row.id);
+                    }}
+                  >
+                    <strong>#{row.name}</strong> <code>{row.id}</code>{" "}
+                    <span className="badge">{stateLabels[state] ?? state}</span>
+                    {locked && state !== "locked" ? (
+                      <span className="badge">Locked fields</span>
+                    ) : null}
+                    <small>{row.mode?.replaceAll("_", " ")}</small>
+                  </a>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {nextCursor ? (
+          <button className="button" disabled={append} onClick={more}>
+            {append ? "Loading…" : "More channels"}
+          </button>
+        ) : null}
+      </div>
+    </>
+  );
+}
+
+type ResourceState<T> = {
+  data?: T;
+  error?: string;
+  loading: boolean;
+  cursor: string | null;
+  setCursor: (cursor: string | null) => void;
+  retry: () => void;
+};
+
+function useChannelResource<T>(
+  csrf: string,
+  path: string,
+  cursor: string | null,
+  onDenied: (error: unknown) => void,
+): ResourceState<T> {
+  const [data, setData] = useState<T>();
+  const [error, setError] = useState<string>();
+  const [loading, setLoading] = useState(true);
+  const [attempt, setAttempt] = useState(0);
+  const deniedRef = useRef(onDenied);
+  useEffect(() => {
+    deniedRef.current = onDenied;
+  }, [onDenied]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const request = client(controller.signal, csrf);
+    // oxlint-disable-next-line react/set-state-in-effect -- Starting a scoped resource request resets previous page data.
+    setData(undefined);
+    // oxlint-disable-next-line react/set-state-in-effect -- Starting a scoped resource request clears the previous error.
+    setError(undefined);
+    // oxlint-disable-next-line react/set-state-in-effect -- Starting a scoped resource request marks loading in the UI.
+    setLoading(true);
+    const full = cursor
+      ? path + (path.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(cursor)
+      : path;
+    request<T>(full)
+      .then((value) => {
+        if (controller.signal.aborted) return;
+        setData(value);
+        setLoading(false);
+      })
+      .catch((e) => {
+        if (controller.signal.aborted) return;
+        setData(undefined);
+        setError(message(e));
+        setLoading(false);
+        if (denied(e)) deniedRef.current(e);
+      });
+    return () => controller.abort();
+  }, [csrf, path, cursor, attempt]);
+  const [, setCursorState] = useState<string | null>(cursor);
+  return {
+    data,
+    error,
+    loading,
+    cursor,
+    setCursor: (next) => {
+      setCursorState(next);
+    },
+    retry: () => setAttempt((n) => n + 1),
+  };
+}
+
+// Cursor-based tabs keep their own cursor state and pass it into a resource
+// whose path includes it, so each page request is explicit and abortable.
+function usePagedResource<T extends { next_cursor?: string | null }>(
+  csrf: string,
+  basePath: string,
+  onDenied: (error: unknown) => void,
+) {
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [history, setHistory] = useState<(string | null)[]>([]);
+  const result = useChannelResource<T>(csrf, basePath, cursor, onDenied);
+  return {
+    ...result,
+    next: () => {
+      if (!result.data?.next_cursor) return;
+      setHistory((h) => [...h, cursor]);
+      setCursor(result.data?.next_cursor ?? null);
+    },
+    previous: () => {
+      if (!history.length) return;
+      const prior = history[history.length - 1];
+      setHistory((h) => h.slice(0, -1));
+      setCursor(prior);
+    },
+    hasPrevious: history.length > 0,
+  };
+}
+
+function ChannelPage({
+  csrf,
+  channel,
+  tab,
+  onNavigate,
+  onBack,
+}: {
+  csrf: string;
+  channel: string;
+  tab: Tab;
+  onNavigate: (tab: Tab) => void;
+  onBack: () => void;
+}) {
+  const [detail, setDetail] = useState<Summary>();
+  const [draft, setDraft] = useState(emptyDraft);
+  const [error, setError] = useState<string>();
+  const [unavailable, setUnavailable] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [attempt, setAttempt] = useState(0);
+  const sequence = useRef(0);
+  const memory = useMemo(() => {
+    const controller = new AbortController();
+    return { controller, request: client(controller.signal, csrf) };
+  }, [csrf]);
+  useEffect(() => () => memory.controller.abort(), [memory]);
+
+  function syncDraft(row: Summary) {
+    setDraft({
+      mode: row.mode,
+      instructions: row.channel_instructions ?? row.instructions ?? "",
+      sleepDays: String(row.sleep_after_days ?? (row.sleep_after_seconds ?? 604800) / 86400),
+      lockMode: !!row.locks?.mode,
+      lockInstructions: !!row.locks?.instructions,
+    });
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const request = client(controller.signal, csrf);
+    const id = ++sequence.current;
+    // oxlint-disable-next-line react/set-state-in-effect -- Loading a channel resets the current detail request state.
+    setLoading(true);
+    // oxlint-disable-next-line react/set-state-in-effect -- Clearing the previous channel error is the external sync.
+    setError(undefined);
+    request<Summary>("channels/" + encodeURIComponent(channel))
+      .then((row) => {
+        if (controller.signal.aborted || id !== sequence.current) return;
+        setUnavailable(false);
+        setDetail(row);
+        syncDraft(row);
+        setLoading(false);
+      })
+      .catch((e) => {
+        if (controller.signal.aborted || id !== sequence.current) return;
+        setDetail(undefined);
+        setDraft(emptyDraft);
+        if (denied(e)) setUnavailable(true);
+        else setError(message(e));
+        setLoading(false);
+      });
+    return () => controller.abort();
+  }, [channel, tab, csrf, attempt]);
+
+  function revoked() {
+    sequence.current++;
+    setDetail(undefined);
+    setDraft(emptyDraft);
+    setUnavailable(true);
+    setError(undefined);
+    setLoading(false);
+  }
+
+  if (unavailable)
+    return (
+      <>
+        <div className="banner">
+          <Heading>Channel unavailable</Heading>
+          <p>No channel data is shown because your access could not be verified.</p>
+        </div>
+        <div className="content stack">
+          <button className="button" onClick={onBack}>
+            Back to Channels
+          </button>
+        </div>
+      </>
+    );
+
+  if (!detail)
+    return (
+      <>
+        <div className="banner">
+          <Heading>Channel</Heading>
+          <p>Checking authorized channel access…</p>
+        </div>
+        <div className="content stack">
+          {error ? (
+            <>
+              <p role="alert">{error}</p>
+              <button className="button" onClick={() => setAttempt((n) => n + 1)}>
+                Try again
+              </button>
+              <button className="button" onClick={onBack}>
+                Back to Channels
+              </button>
+            </>
+          ) : (
+            <p role="status">Loading channel…</p>
+          )}
+        </div>
+      </>
+    );
+
+  const labels: [Tab, string][] = [
+    ["general", "General"],
+    ["access", "Tools & access"],
+    ["memory", "Memory"],
+    ["scheduled", "Scheduled tasks"],
+    ["triggers", "Triggers"],
+    ["artifacts", "Artifacts"],
+    ["activity", "Activity"],
+  ];
+  return (
+    <>
+      <div className="banner channel-header">
+        <div className="row">
+          <Mark name="slack" size={42} />
+          <Heading>{detail.name ? "#" + detail.name : "Channel"}</Heading>
+        </div>
+        <p>
+          <code>{channel}</code>{" "}
+          <span className="badge">{stateLabels[stateOf(detail)] ?? stateOf(detail)}</span>
+        </p>
+        {loading ? <p role="status">Refreshing channel…</p> : null}
+        {error ? <p role="alert">{error}</p> : null}
+      </div>
+      <div className="content stack channels">
+        <nav className="channel-tabs" aria-label="Channel tabs">
+          {labels.map(([id, label]) => (
+            <a
+              key={id}
+              href={destinationUrl({ kind: "channel", channel, tab: id })}
+              aria-current={tab === id ? "page" : undefined}
+              onClick={(event) => {
+                event.preventDefault();
+                onNavigate(id);
+              }}
+            >
+              {label}
+            </a>
+          ))}
+        </nav>
+        {tab === "general" && (
+          <General
+            csrf={csrf}
+            detail={detail}
+            draft={draft}
+            setDraft={setDraft}
+            onSaved={(row) => {
+              setDetail(row);
+              syncDraft(row);
+            }}
+            onDenied={revoked}
+          />
+        )}
+        {tab === "access" && <AccessTab csrf={csrf} channel={channel} onDenied={revoked} />}
+        {tab === "memory" && <Memory request={memory.request} lockedChannel={channel} />}
+        {tab === "scheduled" && <ScheduledTab csrf={csrf} channel={channel} onDenied={revoked} />}
+        {tab === "triggers" && <TriggersTab csrf={csrf} channel={channel} onDenied={revoked} />}
+        {tab === "artifacts" && <ArtifactsTab csrf={csrf} channel={channel} onDenied={revoked} />}
+        {tab === "activity" && <ActivityTab csrf={csrf} channel={channel} onDenied={revoked} />}
+      </div>
+    </>
+  );
+}
+
+const MODES = [
+  {
+    value: "mentions",
+    label: "Mentions",
+    help: "Hoot replies only when someone @mentions it.",
+  },
+  {
+    value: "smart_sleeping",
+    label: "Smart — sleeps after inactivity",
+    help: "Hoot selectively triages eligible human messages, then sleeps after inactivity. An eligible mention wakes it.",
+  },
+  {
+    value: "smart",
+    label: "Smart — always awake",
+    help: "Hoot continuously evaluates new messages and selects useful ones indefinitely.",
+  },
+  {
+    value: "every_conversation",
+    label: "Every conversation",
+    help: "Every eligible top-level human message starts one conversation; replies follow ordinary active-thread rules.",
+  },
+  {
+    value: "threads",
+    label: "Threads (legacy)",
+    help: "Legacy thread participation: Hoot follows replies in active threads.",
+  },
+  {
+    value: "all",
+    label: "All messages (legacy)",
+    help: "Legacy broad participation: Hoot answers every eligible message and reply.",
+  },
+] as const;
+
+function scopePreview(mode: string, seconds: number) {
+  switch (mode) {
+    case "mentions":
+      return "Hoot will only accept explicit @mentions in this channel.";
+    case "threads":
+      return "Hoot will follow eligible replies in active threads plus explicit mentions.";
+    case "all":
+      return "Hoot will accept eligible human posts and replies even without a mention, which can increase model calls and cost.";
+    case "smart":
+      return "Hoot will selectively triage eligible human posts and replies indefinitely, even without a mention.";
+    case "smart_sleeping":
+      return `Hoot will selectively triage eligible human posts and replies, then sleep after ${Math.round(seconds / 86400)} inactive days. Ambient messages while sleeping make no model calls; an eligible mention wakes it.`;
+    case "every_conversation":
+      return "Every eligible top-level human post starts one conversation; replies follow ordinary active-thread rules. No extra root is started for replies.";
+    default:
+      return "Review how the new participation scope affects eligible messages before saving.";
+  }
+}
+
+function General({
+  csrf,
+  detail,
+  draft,
+  setDraft,
+  onSaved,
+  onDenied,
+}: {
+  csrf: string;
+  detail: Summary;
+  draft: typeof emptyDraft;
+  setDraft: (draft: typeof emptyDraft) => void;
+  onSaved: (row: Summary) => void;
+  onDenied: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
+  const [conflict, setConflict] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [reloading, setReloading] = useState(false);
+  const caps = detail.capabilities ?? {};
+  const isAdmin = Boolean(
+    detail.is_admin ||
+    caps.edit_locks ||
+    caps.edit_workspace_guidance ||
+    caps.manage_access ||
+    detail.can_manage_access,
+  );
+  const canMode =
+    caps.edit_mode !== false && detail.can_edit_mode !== false && (isAdmin || !detail.locks?.mode);
+  const canInstructions =
+    caps.edit_instructions !== false &&
+    detail.can_edit_instructions !== false &&
+    (isAdmin || !detail.locks?.instructions);
+  const savedInstructions = detail.channel_instructions ?? detail.instructions ?? "";
+  const instructionCount = [...draft.instructions].length;
+  const instructionsTooLong = instructionCount > 8192;
+  const sleepSeconds = Math.round(Number(draft.sleepDays || "7") * 86400);
+  const modeChanged = draft.mode !== detail.mode;
+  const instructionsChanged = draft.instructions !== savedInstructions;
+  const sleepChanged =
+    Number.isFinite(sleepSeconds) &&
+    sleepSeconds > 0 &&
+    sleepSeconds !== (detail.sleep_after_seconds ?? 604800);
+  const locksChanged =
+    isAdmin &&
+    (draft.lockMode !== !!detail.locks?.mode ||
+      draft.lockInstructions !== !!detail.locks?.instructions);
+  const changed = modeChanged || instructionsChanged || sleepChanged || locksChanged;
+  const workspace = detail.workspace_guidance;
+  const workspaceText =
+    typeof workspace === "string" ? workspace : (workspace?.instructions ?? workspace?.text ?? "");
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (busy || !changed || instructionsTooLong) return;
+    setBusy(true);
+    setError(undefined);
+    setNotice(undefined);
+    setConflict(false);
+    const body: Record<string, unknown> = { revision: detail.behavior_revision };
+    if (modeChanged) body.mode = draft.mode;
+    if (instructionsChanged) body.instructions = draft.instructions;
+    if (sleepChanged) body.sleep_after_seconds = sleepSeconds;
+    if (locksChanged)
+      body.locks = {
+        mode: draft.lockMode,
+        instructions: draft.lockInstructions,
+      };
+    try {
+      const row = await client(new AbortController().signal, csrf)<Summary>(
+        "channels/" + encodeURIComponent(detail.id) + "/behavior",
+        body,
+      );
+      onSaved(row);
+      setNotice("Changes saved.");
+    } catch (e) {
+      if (denied(e)) {
+        onDenied();
+        return;
+      }
+      if (e instanceof ApiError && e.status === 409) {
+        setConflict(true);
+        setError(
+          "This channel changed elsewhere. Your draft is still here. Reload the latest revision before saving again.",
+        );
+      } else setError(message(e, "Could not save channel behavior."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function reload() {
+    setReloading(true);
+    setError(undefined);
+    setConflict(false);
+    try {
+      const row = await client(
+        new AbortController().signal,
+        csrf,
+      )<Summary>("channels/" + encodeURIComponent(detail.id));
+      onSaved(row);
+      setNotice("Loaded the latest channel settings.");
+    } catch (e) {
+      if (denied(e)) onDenied();
+      else setError(message(e, "Could not reload channel."));
+    } finally {
+      setReloading(false);
+    }
+  }
+
+  async function copy() {
+    try {
+      await navigator.clipboard?.writeText(detail.id);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  return (
+    <section className="panel pad stack channel-general" aria-label="General">
+      <div className="row wrap channel-meta">
+        <div>
+          <strong>Channel</strong>
+          <div>
+            #{detail.name} <code>{detail.id}</code>
+          </div>
+        </div>
+        <button type="button" className="button" onClick={copy}>
+          {copied ? "Copied channel ID" : "Copy channel ID"}
+        </button>
+      </div>
+      <p className="muted">
+        Last engagement:{" "}
+        {detail.last_engagement_at
+          ? new Date(detail.last_engagement_at).toLocaleString()
+          : "No qualifying engagement yet."}
+        {detail.mode === "smart_sleeping"
+          ? " · " + (detail.sleep_state === "sleeping" || detail.sleeping ? "Sleeping" : "Awake")
+          : ""}
+      </p>
+      <form className="stack" onSubmit={save}>
+        <fieldset className="stack" disabled={busy || !canMode}>
+          <legend>Participation</legend>
+          {!canMode && (
+            <p className="locked-reason">
+              Participation is locked by a Hoot admin, so only an admin can change this field.
+            </p>
+          )}
+          {MODES.map((option) => (
+            <label key={option.value} className="tight radio-row">
+              <input
+                type="radio"
+                name="mode"
+                value={option.value}
+                checked={draft.mode === option.value}
+                disabled={busy || !canMode}
+                onChange={() => setDraft({ ...draft, mode: option.value })}
+              />
+              <span>
+                <strong>{option.label}</strong>
+                <small>{option.help}</small>
+              </span>
+            </label>
+          ))}
+        </fieldset>
+        {draft.mode === "smart_sleeping" && (
+          <label className="tight">
+            Sleep after inactivity (days)
+            <input
+              type="number"
+              min="1"
+              step="1"
+              value={draft.sleepDays}
+              disabled={busy || !canMode}
+              onChange={(event) => setDraft({ ...draft, sleepDays: event.target.value })}
+            />
+          </label>
+        )}
+        {modeChanged && (
+          <p role="status" className="preview-scope">
+            Before saving:{" "}
+            {scopePreview(draft.mode, Number.isFinite(sleepSeconds) ? sleepSeconds : 604800)}
+          </p>
+        )}
+        <div className="guidance-box">
+          <strong>Workspace guidance</strong>
+          <p>{workspaceText || "No workspace guidance is set."}</p>
+          <small>
+            Workspace guidance bounds channel guidance. Administrators edit it in workspace
+            settings; it is context, never authorization.
+          </small>
+        </div>
+        <label className="tight">
+          Channel instructions
+          <textarea
+            rows={5}
+            value={draft.instructions}
+            disabled={busy || !canInstructions}
+            aria-invalid={instructionsTooLong}
+            onChange={(event) => setDraft({ ...draft, instructions: event.target.value })}
+          />
+          <small className={instructionsTooLong ? "error" : undefined}>
+            {instructionCount.toLocaleString()} / 8,192 characters
+          </small>
+        </label>
+        {!canInstructions && (
+          <p className="locked-reason">
+            Channel instructions are locked by a Hoot admin. Ask an admin to unlock this field.
+          </p>
+        )}
+        {instructionsTooLong && (
+          <p role="alert" className="error">
+            Instructions must be at most 8,192 characters.
+          </p>
+        )}
+        {isAdmin && (
+          <fieldset className="stack lock-controls">
+            <legend>Member-edit locks</legend>
+            <label className="tight">
+              <input
+                type="checkbox"
+                checked={draft.lockMode}
+                disabled={busy}
+                onChange={(event) => setDraft({ ...draft, lockMode: event.target.checked })}
+              />
+              Lock participation for members
+            </label>
+            <label className="tight">
+              <input
+                type="checkbox"
+                checked={draft.lockInstructions}
+                disabled={busy}
+                onChange={(event) => setDraft({ ...draft, lockInstructions: event.target.checked })}
+              />
+              Lock channel instructions for members
+            </label>
+          </fieldset>
+        )}
+        <p className="muted">
+          Guidance describes preferences only and cannot grant tools, change recipients, skip write
+          approvals or widen permissions. Host policy and approvals remain authoritative.
+        </p>
+        {error && (
+          <div role="alert" className="error stack">
+            <p>{error}</p>
+            {conflict && (
+              <button type="button" className="button" disabled={reloading} onClick={reload}>
+                {reloading ? "Reloading…" : "Reload latest revision"}
+              </button>
+            )}
+          </div>
+        )}
+        {notice && <p role="status">{notice}</p>}
+        <div className="actions">
+          <button
+            className="button primary"
+            type="submit"
+            disabled={busy || !changed || instructionsTooLong}
+          >
+            {busy ? "Saving…" : "Save changes"}
+          </button>
+        </div>
+      </form>
+    </section>
+  );
+}
+
+type AccessEntry = {
+  plugin: string;
+  name: string;
+  connection?: string;
+  connection_alias?: string;
+  resource?: unknown;
+  operations?: string[];
+  canonical_operation?: string;
+  capabilities?: string[];
+  approval_required?: boolean;
+  approval?: string;
+  write_approval?: string;
+  source?: { kind?: string; label?: string; revision?: number };
+  freshness?: string;
+  status?: string;
+  approved?: boolean;
+  unknown?: boolean;
+};
+
+function AccessTab({
+  csrf,
+  channel,
+  onDenied,
+}: {
+  csrf: string;
+  channel: string;
+  onDenied: () => void;
+}) {
+  const path = "channels/" + encodeURIComponent(channel) + "/access";
+  const { data, error, loading, retry } = useChannelResource<{
+    entries?: AccessEntry[];
+    destinations?: Array<{
+      host?: string;
+      port?: number;
+      scheme?: string;
+      plugins?: Array<{ plugin?: string; name?: string; operation?: string }>;
+    }>;
+    links?: Array<{ host?: string; port?: number; responsible_plugin?: string }>;
+    unknown?: boolean;
+  }>(csrf, path, null, onDenied);
+  if (loading) return <p role="status">Loading effective access…</p>;
+  if (error)
+    return (
+      <div className="stack">
+        <p role="alert">{error}</p>
+        <p>Access is unknown. Hoot never treats an unavailable resolver response as permission.</p>
+        <button className="button" onClick={retry}>
+          Retry access
+        </button>
+      </div>
+    );
+  const entries = data?.entries ?? [];
+  return (
+    <section className="stack" aria-label="Tools and access">
+      <h2>Effective access</h2>
+      <p className="muted">
+        {data?.unknown
+          ? "Access state is unknown. Check policy configuration before relying on these entries."
+          : "Approved grants are shown with their source and approval requirement. Unknown state is never permission."}
+      </p>
+      {entries.length === 0 ? (
+        <p>No tools or access are currently approved for this channel.</p>
+      ) : (
+        <ul className="plain stack access-list">
+          {entries.map((entry, index) => (
+            <li key={`${entry.plugin}-${entry.connection}-${index}`} className="panel pad stack">
+              <div className="row wrap">
+                <strong>{entry.name}</strong>
+                <span className="badge">
+                  {entry.status === "approved"
+                    ? "Approved"
+                    : entry.status === "excluded"
+                      ? "Excluded"
+                      : "Unknown"}
+                </span>
+              </div>
+              <p>
+                Connection:{" "}
+                <code>{entry.connection_alias ?? entry.connection ?? "unavailable"}</code>
+              </p>
+              {entry.resource != null && (
+                <p>
+                  Resource: <code>{JSON.stringify(entry.resource)}</code>
+                </p>
+              )}
+              <p>
+                Operations:{" "}
+                {entry.operations?.length
+                  ? entry.operations.join(", ")
+                  : (entry.canonical_operation ?? "unavailable")}
+              </p>
+              <p>
+                Approval:{" "}
+                {entry.approval_required
+                  ? "Write approval required for this request; write access does not mean auto-approve."
+                  : "Read access; no write approval is implied."}
+              </p>
+              <p>
+                Source: {entry.source?.label ?? "Approved grant"}
+                {entry.source?.revision != null ? ` (revision ${entry.source.revision})` : ""}
+                {entry.freshness ? " · checked " + new Date(entry.freshness).toLocaleString() : ""}
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
+      <h2>Request destinations</h2>
+      {data?.destinations?.length ? (
+        <ul className="plain stack">
+          {data.destinations.map((destination) => (
+            <li key={destination.host + ":" + destination.port}>
+              <code>
+                {destination.scheme ?? "https"}://{destination.host}:{destination.port}
+              </code>{" "}
+              —{" "}
+              {destination.plugins
+                ?.map(
+                  (plugin) =>
+                    (plugin.name ?? plugin.plugin ?? "Plugin") +
+                    (plugin.operation ? ` (${plugin.operation})` : ""),
+                )
+                .join(", ")}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p>No outbound request destinations are approved for this channel.</p>
+      )}
+      <h2>Links</h2>
+      {data?.links?.length ? (
+        <ul className="plain stack">
+          {data.links.map((link, index) => (
+            <li key={link.host + ":" + (link.port ?? index)}>
+              <code>
+                {link.host}:{link.port}
+              </code>{" "}
+              — responsible plugin {link.responsible_plugin}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p>No documentation links are attached to approved access.</p>
+      )}
+    </section>
+  );
+}
+
+type ListResponse<T> = { items?: T[]; next_cursor?: string | null };
+
+function ScheduledTab({
+  csrf,
+  channel,
+  onDenied,
+}: {
+  csrf: string;
+  channel: string;
+  onDenied: () => void;
+}) {
+  const { data, error, loading, retry } = useChannelResource<
+    ListResponse<{ id: string; due_at?: string; status?: string; thread_link?: string }>
+  >(csrf, "channels/" + encodeURIComponent(channel) + "/scheduled", null, onDenied);
+  if (loading) return <p role="status">Loading scheduled tasks…</p>;
+  if (error)
+    return (
+      <div className="stack">
+        <p role="alert">{error}</p>
+        <button className="button" onClick={retry}>
+          Retry
+        </button>
+      </div>
+    );
+  const items = data?.items ?? [];
+  return (
+    <section className="stack" aria-label="Scheduled tasks">
+      <h2>Scheduled tasks</h2>
+      {items.length === 0 ? (
+        <p>No scheduled tasks are set for this channel.</p>
+      ) : (
+        <ul className="plain stack">
+          {items.map((item) => (
+            <li key={item.id} className="panel pad">
+              <strong>{item.status ?? "scheduled"}</strong>{" "}
+              {item.due_at ? new Date(item.due_at).toLocaleString() : "Due time unavailable"}{" "}
+              {item.thread_link ? <a href={item.thread_link}>Open thread</a> : null}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function TriggersTab({
+  csrf,
+  channel,
+  onDenied,
+}: {
+  csrf: string;
+  channel: string;
+  onDenied: () => void;
+}) {
+  const { data, error, loading, retry } = useChannelResource<
+    ListResponse<{
+      id: string;
+      kind?: string;
+      status?: string;
+      started_at?: string;
+      next_check?: string;
+      thread_link?: string;
+    }>
+  >(csrf, "channels/" + encodeURIComponent(channel) + "/triggers", null, onDenied);
+  if (loading) return <p role="status">Loading triggers…</p>;
+  if (error)
+    return (
+      <div className="stack">
+        <p role="alert">{error}</p>
+        <button className="button" onClick={retry}>
+          Retry
+        </button>
+      </div>
+    );
+  const items = data?.items ?? [];
+  return (
+    <section className="stack" aria-label="Triggers">
+      <h2>Triggers</h2>
+      {items.length === 0 ? (
+        <p>No active triggers are watching this channel.</p>
+      ) : (
+        <ul className="plain stack">
+          {items.map((item) => (
+            <li key={item.id} className="panel pad">
+              <strong>{item.kind ?? "watch"}</strong> · {item.status ?? "watching"}{" "}
+              {item.next_check ? "· next check " + new Date(item.next_check).toLocaleString() : ""}{" "}
+              {item.thread_link ? <a href={item.thread_link}>Open thread</a> : null}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+type Artifact = {
+  id: string;
+  version?: number;
+  version_id?: string;
+  current?: boolean;
+  title?: string;
+  alt_text?: string;
+  image_url?: string;
+  thumbnail_url?: string;
+  created_at?: string;
+  creator?: string;
+  thread_link?: string;
+  type?: string;
+};
+
+function ArtifactsTab({
+  csrf,
+  channel,
+  onDenied,
+}: {
+  csrf: string;
+  channel: string;
+  onDenied: () => void;
+}) {
+  const resource = usePagedResource<ListResponse<Artifact>>(
+    csrf,
+    "channels/" + encodeURIComponent(channel) + "/artifacts",
+    onDenied,
+  );
+  if (resource.loading && !resource.data) return <p role="status">Loading artifacts…</p>;
+  if (resource.error)
+    return (
+      <div className="stack">
+        <p role="alert">{resource.error}</p>
+        <button className="button" onClick={resource.retry}>
+          Retry
+        </button>
+      </div>
+    );
+  const items = resource.data?.items ?? [];
+  return (
+    <section className="stack" aria-label="Artifacts">
+      <h2>Artifacts</h2>
+      {items.length === 0 ? (
+        <p>No delivered artifacts are retained for this channel.</p>
+      ) : (
+        <ul className="plain stack artifact-grid">
+          {items.map((item) => (
+            <li key={item.version_id ?? item.id} className="panel pad stack">
+              <img
+                src={
+                  item.thumbnail_url ??
+                  item.image_url ??
+                  `/api/channels/${channel}/artifacts/${item.id}/image`
+                }
+                alt={item.alt_text ?? item.title ?? "Delivered artifact"}
+                loading="lazy"
+              />
+              <strong>{item.title ?? "Artifact"}</strong>
+              <small>
+                {item.type ?? "image/png"} · v{item.version ?? 1}
+                {item.current ? " · current" : ""}
+                {item.created_at ? " · " + new Date(item.created_at).toLocaleString() : ""}
+                {item.creator ? " · " + item.creator : ""}
+              </small>
+              {item.thread_link ? <a href={item.thread_link}>Open originating thread</a> : null}
+            </li>
+          ))}
+        </ul>
+      )}
+      {(resource.hasPrevious || resource.data?.next_cursor) && (
+        <div className="actions">
+          {resource.hasPrevious && (
+            <button className="button" onClick={resource.previous}>
+              Previous
+            </button>
+          )}
+          {resource.data?.next_cursor && (
+            <button className="button" onClick={resource.next}>
+              Next page
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+type ActivityRequest = {
+  id: string;
+  reference?: string;
+  status?: string;
+  category?: string;
+  initiation?: string;
+  actor?: string;
+  started_at?: string;
+  duration_ms?: number | null;
+  slack_link?: string;
+};
+
+function ActivityTab({
+  csrf,
+  channel,
+  onDenied,
+}: {
+  csrf: string;
+  channel: string;
+  onDenied: () => void;
+}) {
+  const resource = usePagedResource<{
+    groups?: Array<{ root: string; thread_link?: string; requests?: ActivityRequest[] }>;
+    next_cursor?: string | null;
+  }>(csrf, "channels/" + encodeURIComponent(channel) + "/activity", onDenied);
+  if (resource.loading && !resource.data) return <p role="status">Loading activity…</p>;
+  if (resource.error)
+    return (
+      <div className="stack">
+        <p role="alert">{resource.error}</p>
+        <button className="button" onClick={resource.retry}>
+          Retry
+        </button>
+      </div>
+    );
+  const groups = resource.data?.groups ?? [];
+  return (
+    <section className="stack" aria-label="Activity">
+      <h2>Activity</h2>
+      <p className="muted">
+        Safe summaries only. Private prompts, proposals, credentials and raw payloads are never
+        shown.
+      </p>
+      {groups.length === 0 ? (
+        <p>No retained activity for this channel.</p>
+      ) : (
+        <ul className="plain stack">
+          {groups.map((group) => (
+            <li key={group.root} className="panel pad stack">
+              <div className="row wrap">
+                <strong>Thread {group.root}</strong>
+                {group.thread_link ? <a href={group.thread_link}>Open thread</a> : null}
+              </div>
+              <ul className="plain stack">
+                {(group.requests ?? []).map((request) => (
+                  <li key={request.id}>
+                    <span className="badge">{request.status ?? "unknown"}</span>{" "}
+                    {request.category ?? "request"} {request.actor ? `· ${request.actor}` : ""}{" "}
+                    {request.started_at ? "· " + new Date(request.started_at).toLocaleString() : ""}{" "}
+                    {request.duration_ms != null
+                      ? `· ${request.duration_ms} ms`
+                      : "· duration unavailable"}{" "}
+                    {request.reference ? <code>{request.reference}</code> : null}
+                  </li>
+                ))}
+              </ul>
+            </li>
+          ))}
+        </ul>
+      )}
+      {(resource.hasPrevious || resource.data?.next_cursor) && (
+        <div className="actions">
+          {resource.hasPrevious && (
+            <button className="button" onClick={resource.previous}>
+              Previous
+            </button>
+          )}
+          {resource.data?.next_cursor && (
+            <button className="button" onClick={resource.next}>
+              Next page
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// Admin workspace settings card. Initial values arrive in the admin settings
+// response; edits use the versioned command endpoint.
+export function WorkspaceGuidance({
+  csrf,
+  initial,
+}: {
+  csrf: string;
+  initial?: { revision?: number; instructions?: string | null };
+}) {
+  const [data, setData] = useState({
+    revision: initial?.revision ?? 1,
+    instructions: initial?.instructions ?? "",
+  });
+  const [text, setText] = useState(initial?.instructions ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
+  async function save(clear = false) {
+    if (busy) return;
+    setBusy(true);
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      const row = await client(new AbortController().signal, csrf)<{
+        revision?: number;
+        instructions?: string | null;
+      }>(
+        "settings/workspace-guidance",
+        clear
+          ? { revision: data.revision, clear: true }
+          : { revision: data.revision, instructions: text },
+      );
+      const next = {
+        revision: row.revision ?? data.revision + 1,
+        instructions: row.instructions ?? "",
+      };
+      setData(next);
+      setText(next.instructions);
+      setNotice(clear ? "Workspace guidance cleared." : "Workspace guidance saved.");
+    } catch (e) {
+      setError(message(e, "Could not save workspace guidance."));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const count = [...text].length;
+  return (
+    <section className="panel pad stack" aria-label="Workspace guidance">
+      <h2>Workspace guidance</h2>
+      <p className="muted">
+        Workspace guidance bounds channel guidance. Guidance is context only and cannot change
+        tools, recipients, approvals or permissions.
+      </p>
+      <label className="tight">
+        Workspace guidance
+        <textarea
+          rows={6}
+          value={text}
+          aria-label="Workspace guidance"
+          onChange={(event) => setText(event.target.value)}
+        />
+      </label>
+      <small>{count.toLocaleString()} / 8,192 characters</small>
+      {error && <p role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
+      <div className="actions">
+        <button
+          className="button primary"
+          disabled={busy || count > 8192}
+          onClick={() => save(false)}
+        >
+          Save workspace guidance
+        </button>
+        <button className="button" disabled={busy || !data.instructions} onClick={() => save(true)}>
+          Clear workspace guidance
+        </button>
+      </div>
+    </section>
+  );
+}
+
+export function useWorkspaceGuidance() {
+  return WorkspaceGuidance;
+}

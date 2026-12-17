@@ -2,10 +2,19 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { client } from "./api";
 import { Dashboard } from "./Dashboard";
+import {
+  ChannelApp,
+  clearSavedDestination,
+  destinationFromSearch,
+  destinationUrl,
+  rememberDestination,
+  savedDestination,
+} from "./Channels";
+import type { ChannelDestination } from "./Channels";
 import { SignIn } from "./SignIn";
 import { Mark } from "./shared";
 import { PLUGIN_ID } from "./setup";
-import type { Page, Settings, LoginSession } from "./types";
+import type { Page, Settings, LoginSession, Session } from "./types";
 
 const invited = new URLSearchParams(location.search).get("setup_channel");
 if (invited && /^C[A-Z0-9]{1,63}$/.test(invited)) {
@@ -31,6 +40,23 @@ function appDestination(): { page: Page; message?: string } | undefined {
           ? "The connection was not completed. Check the app's settings and try again."
           : undefined,
   };
+}
+
+function initialChannelDestination(): ChannelDestination | undefined {
+  const current = destinationFromSearch();
+  if (current) {
+    rememberDestination(current);
+    return current;
+  }
+  // Keep any setup, member or OAuth callback query intact; restore a saved
+  // channel destination only after Slack returns to the bare root URL.
+  if (location.pathname !== "/" || location.search !== "") return undefined;
+  const saved = savedDestination();
+  if (saved) {
+    history.replaceState(null, "", destinationUrl(saved));
+    return saved;
+  }
+  return undefined;
 }
 
 type Destination = { page: Page; message?: string; failedLogin: boolean };
@@ -69,6 +95,9 @@ function App() {
       failedLogin: new URLSearchParams(location.search).get("auth") === "denied",
     };
   });
+  const [channelDestination, setChannelDestination] = useState<ChannelDestination | undefined>(
+    initialChannelDestination,
+  );
   const [status, setStatus] = useState<State>();
   const [controller] = useState(() => new AbortController());
   useEffect(() => () => controller.abort(), [controller]);
@@ -85,7 +114,11 @@ function App() {
     const request = client(signal);
     async function load() {
       const session = await request<LoginSession>("session");
-      const allowed = !failedLogin && (session.role === "owner" || session.role === "admin");
+      if (session.role !== "anonymous") clearSavedDestination();
+      const allowed =
+        !channelDestination &&
+        !failedLogin &&
+        (session.role === "owner" || session.role === "admin");
       const settings = allowed ? await request<Settings>("settings") : undefined;
       if (!signal.aborted) setStatus({ session, settings });
     }
@@ -93,7 +126,7 @@ function App() {
       if (!signal.aborted) setStatus({ error });
     });
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- Run once with the initial OAuth return parameters.
-  }, [destination, controller, failedLogin]);
+  }, [destination, controller, failedLogin, channelDestination]);
 
   function reload(message?: string, page: Page = "home") {
     setStatus(undefined);
@@ -107,6 +140,21 @@ function App() {
         <p role="status">Opening your workspace…</p>
       </main>
     );
+  if ("session" in status && channelDestination && status.session.role !== "anonymous") {
+    const signed = status.session as Session;
+    return (
+      <ChannelApp
+        session={signed}
+        initial={channelDestination}
+        onGlobal={() => {
+          clearSavedDestination();
+          setChannelDestination(undefined);
+          history.replaceState(null, "", "/");
+          reload();
+        }}
+      />
+    );
+  }
   if ("session" in status && status.settings && status.session.role !== "anonymous") {
     const saved = sessionStorage.getItem("hoot-app");
     sessionStorage.removeItem("hoot-app");

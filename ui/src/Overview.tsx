@@ -1,4 +1,5 @@
 import { AppCards, useApps } from "./AppSetup";
+import { WorkspaceGuidance } from "./Channels";
 import { Badge, Guide, Mark, Preview, names, useDashboard } from "./shared";
 import type { Page, Provider } from "./types";
 
@@ -33,9 +34,20 @@ function useConnections(): ConnectionInfo[] {
 }
 export function Overview() {
   const {
-    settings: { channels, channel, active, github, linear, datadog, sentry, plugins },
+    settings: {
+      channels,
+      channel,
+      active,
+      github,
+      linear,
+      datadog,
+      sentry,
+      plugins,
+      workspace_guidance,
+    },
     navigate,
     busy,
+    session,
   } = useDashboard();
   const connected = plugins?.filter((p) => p.connection).map((p) => p.name || p.plugin) ?? [];
   const steps = [
@@ -102,6 +114,9 @@ export function Overview() {
         </div>
       </section>
       <Preview />
+      {(session.role === "owner" || session.role === "admin") && (
+        <WorkspaceGuidance csrf={session.csrf} initial={workspace_guidance} />
+      )}
     </div>
   );
 }

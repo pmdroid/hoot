@@ -129,7 +129,7 @@ function ChannelEditor({ channel }: { channel: string }) {
           const item = await request<Channel>("channel", { channel });
           if (current) setVerified(item);
         } else {
-          const data = await request<{ channels: Channel[] }>("channels");
+          const data = await request<{ channels: Channel[] }>("channels?slack=1");
           if (!current) return;
           setChannels(
             data.channels.filter(
@@ -265,6 +265,10 @@ function ChannelEditor({ channel }: { channel: string }) {
                 : ""
           }
         />
+        <small>
+          Channel behavior starts unlocked: members can edit participation and instructions unless a
+          Hoot admin locks either field in Channels.
+        </small>
         {!active && !loading && (!channel || !verified) && (
           <form className="stack" autoComplete="off" onSubmit={submit}>
             <fieldset className="stack" disabled={busy || verifying}>
