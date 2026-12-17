@@ -371,50 +371,59 @@ async fn save(app: &App, j: &Job) -> Result<String, &'static str> {
     }
     let label = normalize::label(&member.name, &j.actor);
     let files = audience.search(app, "").await.map_err(failure)?;
-    let topic = normalize::topic(note);
     let mut path = path_for("channel", note, link.as_ref());
-    let alternate = format!(
-        "channel/{}/{}",
-        j.actor.to_ascii_lowercase(),
-        &path["channel/".len()..]
-    );
-    if files.iter().any(|f| {
-        f.path == alternate
-            || (f.path == path
-                && f.current
-                    .sources
-                    .iter()
-                    .any(|s| s.actor.as_ref() != Some(&j.actor)))
-    }) {
-        path = alternate;
-    }
-    let old = files.iter().find(|f| f.path == path);
     let worker = NoteMaintenance(());
-    let mut ticket = worker
-        .admit_direct(app, &audience, &path, source, j.token)
+    let ticket = worker
+        .admit_direct(app, &audience, &path, source.clone(), j.token)
         .await
         .map_err(failure)?;
     let check = || crate::worker::authorized(app, j, &[crate::Operation::ModelInput]);
     check().await.map_err(|_| "access_denied")?;
-    let (file, revision, fact) = if let Some(receipt) = worker
+    let (file, revision, fact, path) = if let Some(receipt) = worker
         .start_direct(app, &ticket, &files, &text)
         .await
         .map_err(failure)?
     {
         receipt
     } else {
-        let fact = if link.is_some() {
-            note.to_owned()
+        let rewrite = if link.is_none() {
+            normalize::channel(app, j, note, &files, &label).await
         } else {
-            normalize::channel(app, j, note, &topic, &label)
-                .await
-                .unwrap_or_else(|| note.to_owned())
+            None
         };
         check().await.map_err(|_| "access_denied")?;
+        let (fact, replace) = if let Some(r) = rewrite {
+            path = format!("channel/{}.md", r.topic);
+            (r.fact, r.replace)
+        } else {
+            (note.to_owned(), None)
+        };
+        let alternate = format!(
+            "channel/{}/{}",
+            j.actor.to_ascii_lowercase(),
+            &path["channel/".len()..]
+        );
+        if files.iter().any(|f| {
+            f.path == alternate
+                || (f.path == path
+                    && f.current
+                        .sources
+                        .iter()
+                        .any(|s| s.actor.as_ref() != Some(&j.actor)))
+        }) {
+            path = alternate;
+        }
+        let old = files.iter().find(|f| f.path == path);
+        // Operation identity is bound to scope and run. Rebind only its target
+        // after inference. Publication checks the final path's forget fence.
+        let mut ticket = worker
+            .admit_direct(app, &audience, &path, source, j.token)
+            .await
+            .map_err(failure)?;
         ticket.fact = Some(fact.clone());
         let draft = Draft {
             title: title_for(&fact, 80),
-            markdown: normalize::merge(old, &fact, note),
+            markdown: normalize::merge(old, &fact, replace.as_deref()),
             link,
             expected: old.map(|f| (f.id, f.current.revision)),
             expires_at,
@@ -423,7 +432,7 @@ async fn save(app: &App, j: &Job) -> Result<String, &'static str> {
             .publish_batch(app, &audience, &text, vec![(&ticket, draft)])
             .await
             .map_err(failure)?;
-        (file, revision, fact)
+        (file, revision, fact, path)
     };
     let mut pins = j.recalled.lock().unwrap();
     if let Some(pin) = pins.iter_mut().find(|p| p.0 == file) {
@@ -539,7 +548,30 @@ fn failure(error: Error) -> &'static str {
 }
 
 fn note_path(folder: &str, note: &str) -> String {
-    format!("{folder}/{}.md", normalize::topic(note))
+    // Literal saves have no inferred taxonomy. Preserve the private
+    // preference key used by existing offline DM notes.
+    let lower = note.to_lowercase();
+    let subject = if folder == "personal" {
+        lower
+            .rsplit_once(" for ")
+            .map_or(lower.as_str(), |(_, purpose)| purpose)
+    } else {
+        &lower
+    };
+    let stem = subject
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|w| w.len() > 2)
+        .unwrap_or("notes");
+    let path = format!("{folder}/{stem}.md");
+    if crate::notes::valid_path(&path) {
+        path
+    } else {
+        format!("{folder}/notes.md")
+    }
+}
+
+pub(crate) fn original_matches(message: &str, target: &str) -> bool {
+    extract(message, true).is_ok_and(|p| p.full.to_lowercase() == target)
 }
 
 pub(crate) fn forget_target(text: &str) -> Option<String> {
@@ -585,18 +617,14 @@ pub(crate) async fn direct_message(
         .trim_end_matches(['?', '.'])
         .to_lowercase();
     let parsed;
-    let normalized;
+
     let request = if matches!(
         lower.as_str(),
         "what do you remember about me" | "show my notes" | "list my notes" | "what are my notes"
     ) {
         Request::List
     } else if let Some(target) = forget_target(&event.text) {
-        Request::Forget(
-            normalize::personal(&target)
-                .unwrap_or(target)
-                .to_lowercase(),
-        )
+        Request::Forget(target)
     } else {
         match extract(&event.text, false) {
             Ok(note) => {
@@ -613,10 +641,10 @@ pub(crate) async fn direct_message(
                     Some(link) => (parsed.text.as_ref(), Some(link)),
                     None => (parsed.full.as_ref(), None),
                 };
-                normalized = normalize::personal(text);
+
                 Request::Save {
                     path: path_for("personal", text, link.as_ref()),
-                    text: normalized.as_deref().unwrap_or(text),
+                    text,
                     link,
                 }
             }

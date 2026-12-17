@@ -140,7 +140,16 @@ pub(crate) async fn apply(
                 verified_at: now,
                 expires_at,
             };
-            let markdown = crate::worker::merge_note(old.as_ref(), text, &event.text);
+            let replacement = old.as_ref().and_then(|f| {
+                let body = &f.current.markdown;
+                let (before, purpose) = body.rsplit_once(" for ")?;
+                let (after, new_purpose) = text.rsplit_once(" for ")?;
+                (!body.contains('\n')
+                    && purpose == new_purpose
+                    && before.rsplit_once(' ')?.0 == after.rsplit_once(' ')?.0)
+                    .then_some(body.as_str())
+            });
+            let markdown = crate::worker::merge_note(old.as_ref(), text, replacement);
             crate::worker::validate_note(&markdown, app.config.notes.document_bytes)
                 .map_err(|_| Error::Invalid)?;
             store(
