@@ -2,6 +2,7 @@
 //! as background learning. Only a verified speaker can supply the text.
 use super::*;
 use crate::{Job, notes::links};
+use std::borrow::Cow;
 
 #[cfg(test)]
 fn requested_note(text: &str) -> Option<Parsed<'_>> {
@@ -36,9 +37,9 @@ pub(crate) fn guidance(reason: &str) -> &'static str {
 // the fallback when the model missed the tool.
 #[derive(Debug, PartialEq)]
 struct Parsed<'a> {
-    text: std::borrow::Cow<'a, str>,
+    text: Cow<'a, str>,
     raw: Option<&'a str>,
-    full: &'a str,
+    full: Cow<'a, str>,
 }
 
 fn extract(text: &str, model_proposed: bool) -> Result<Parsed<'_>, &'static str> {
@@ -108,41 +109,69 @@ fn extract(text: &str, model_proposed: bool) -> Result<Parsed<'_>, &'static str>
     .or_else(|| model_proposed.then_some(text))
     .ok_or("not_a_request")?
     .trim();
-    let full = note;
-    let link = if note.matches("://").count() == 1 {
-        note.split_whitespace()
-            .find(|token| token.contains("://"))
-            .filter(|token| !token.contains('|'))
-            .and_then(|token| {
-                let url = token
-                    .strip_prefix('<')
-                    .and_then(|s| s.strip_suffix('>'))
-                    .unwrap_or(token)
-                    .trim_end_matches([',', ';']);
-                (!url.contains(['(', ')', '[', ']', '`'])).then_some((token, url))
-            })
-    } else {
-        None
+    content::validate_note(note, 300)?;
+    let Some((token, url)) = bookmark(note) else {
+        return Ok(Parsed {
+            text: Cow::Borrowed(note),
+            raw: None,
+            full: Cow::Borrowed(note),
+        });
     };
-    let (note, raw) = if let Some((token, url)) = link {
-        let prose = note.replacen(token, "", 1);
-        let prose = prose.trim().trim_matches([',', '.', ':', '-', ' ']);
-        let prose = if prose.is_empty() {
-            "Saved link"
-        } else {
-            prose
-        };
-        (std::borrow::Cow::Owned(prose.to_owned()), Some(url))
-    } else {
-        (std::borrow::Cow::Borrowed(note), None)
-    };
-    content::validate_note(full, 300)?;
+    let prose = note.replacen(token, "", 1);
+    let prose = prose.trim().trim_matches([',', '.', ':', '-', ' ']);
     Ok(Parsed {
-        text: note,
-        raw,
-        full,
+        text: if prose.is_empty() {
+            Cow::Borrowed("Saved link")
+        } else {
+            Cow::Owned(prose.to_owned())
+        },
+        raw: Some(url),
+        full: if token.starts_with('<') {
+            Cow::Owned(note.replacen(token, url, 1))
+        } else {
+            Cow::Borrowed(note)
+        },
     })
 }
+
+// A Slack label can contain spaces or look like another URL. Only count
+// additional URLs outside the label, and never split pipes in bare text.
+fn bookmark(note: &str) -> Option<(&str, &str)> {
+    let (before, _) = note.split_once("://")?;
+    let scheme = before.rsplit(char::is_whitespace).next()?;
+    let start = before.len() - scheme.len();
+    let rest = &note[start..];
+    let (token, target, after) = if let Some(inner) = rest.strip_prefix('<') {
+        let (body, after) = inner.split_once('>')?;
+        if body.contains('<') || !after.is_empty() && !after.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let target = match body.split_once('|') {
+            Some((_, label)) if label.contains('|') => return None,
+            Some((target, _)) => target,
+            None => body,
+        };
+        (&rest[..rest.len() - after.len()], target, after)
+    } else {
+        let token = rest.split_whitespace().next()?;
+        (
+            token,
+            token.trim_end_matches([',', ';']),
+            &rest[token.len()..],
+        )
+    };
+    let path = target.strip_prefix("https://")?;
+    if path.is_empty()
+        || path.contains("://")
+        || after.contains("://")
+        || target.contains(char::is_whitespace)
+        || target.contains(['<', '>', '|', '(', ')', '[', ']', '`'])
+    {
+        return None;
+    }
+    Some((token, target))
+}
+
 #[allow(dead_code)]
 fn screen(note: &str, lower: &str) -> Result<(), &'static str> {
     let compact: String = note
@@ -279,8 +308,7 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
         .and_then(|raw| links::resolve(&app.tools.registry, Some(j.pinned_grants()), raw));
     let (note, link) = match resolved {
         Some(link) => (parsed.text.as_ref(), Some(link)),
-        None if parsed.raw.is_some() => (parsed.full, None),
-        None => (parsed.text.as_ref(), None),
+        None => (parsed.full.as_ref(), None),
     };
     if !j
         .pinned_grants()
@@ -558,8 +586,7 @@ pub(crate) async fn direct_message(
                 };
                 let (text, link) = match resolved {
                     Some(link) => (parsed.text.as_ref(), Some(link)),
-                    None if parsed.raw.is_some() => (parsed.full, None),
-                    None => (parsed.text.as_ref(), None),
+                    None => (parsed.full.as_ref(), None),
                 };
                 Request::Save {
                     path: path_for("personal", text, link.as_ref()),
@@ -588,7 +615,43 @@ pub(crate) async fn direct_message(
 
 #[test]
 fn link_requests_keep_prose_strict() {
-    let url = "https://cursor.com/agents/bc-12345";
+    let url = "https://cursor.com/agents/bc-12345678-90ab-cdef-1234-567890abcdef";
+    for label in [
+        "cursor.com/agents/bc-123…",
+        "https://example.com/other",
+        "Other job",
+    ] {
+        let text = format!("remember Build details <{url}|{label}>");
+        let parsed = extract(&text, false).unwrap();
+        assert_eq!(parsed.raw, Some(url));
+        assert_eq!(parsed.text, "Build details");
+        assert_eq!(parsed.full, format!("Build details {url}"));
+    }
+    for body in [
+        format!("<{url}|unfinished"),
+        format!("{url}|raw"),
+        format!("<{url}|one|two>"),
+        format!("<{url}>>"),
+        format!("<<{url}>"),
+        format!("<{url}|job> {url}"),
+        format!("{url} <{url}|job>"),
+        format!("[job]({url})"),
+    ] {
+        let parsed = extract(&body, true).unwrap();
+        assert_eq!(parsed.raw, None, "{body}");
+        assert_eq!(parsed.full, body);
+    }
+    assert_eq!(
+        extract(
+            "remember <https://user:password@example.com/private|safe>",
+            false
+        ),
+        Err("invalid_link")
+    );
+    assert_eq!(
+        extract("remember <https://example.com/token=hidden|safe>", false),
+        Err("private_content")
+    );
     for text in [
         format!("remember this {url}"),
         format!("this url works <{url}> remember this"),
@@ -625,7 +688,7 @@ fn link_requests_keep_prose_strict() {
         parsed.raw.unwrap(),
     ) {
         Some(link) => (parsed.text.as_ref(), Some(link)),
-        None => (parsed.full, None),
+        None => (parsed.full.as_ref(), None),
     };
     assert!(link.is_none());
     assert_eq!(markdown, format!("the guide is at {external}"));

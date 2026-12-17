@@ -1000,13 +1000,60 @@ async fn thread_wake_respects_mute_and_requester(db: PgPool) -> Result<()> {
     Ok(())
 }
 
+async fn stored_bookmarks(p: &Pilot, personal: bool) -> Result<Vec<notes::Version>> {
+    let scope = if personal {
+        notes::Scope::Personal {
+            sender: "U2".into(),
+            account: "D1".into(),
+        }
+    } else {
+        notes::Scope::Channel {
+            channel: "C1".into(),
+            revision: workspace(&p.app).await?.scope_revision,
+        }
+    };
+    let key = scope.key(&p.app.config).unwrap();
+    let mut db = p.app.db.acquire().await?;
+    Ok(notes::load(&p.app, &mut db, &key)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|file| file.current)
+        .collect())
+}
+
+const TRACKER: &str = "https://linear.app/example/issue/PAS-123";
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unshared_slack_link_stays_plain(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.configure(json!({"provider":"linear","key":"fixture-secret-linear:writer"}))
+        .await?;
+    p.ask(
+        1,
+        "U2",
+        &format!("Remember Release tracker <{TRACKER}|Wrong issue>"),
+    )
+    .await?;
+    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Note saved"));
+    let files = stored_bookmarks(&p, false).await?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].markdown, format!("Release tracker {TRACKER}"));
+    assert!(files[0].link.is_none());
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn saved_links_round_trip_in_channel_and_dm(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
-    let url = "https://linear.app/example/issue/PAS-123";
-    let text = format!("Release tracker <{url}> remember this");
+    let url = TRACKER;
+    let text = format!("Release tracker <{url}|https://example.org/wrong> remember this");
+    let bare = notes::links::resolve(&p.app.tools.registry, None, url).unwrap();
+    p.providers.external.lock().unwrap().clear();
+    p.providers.calls.lock().unwrap().clear();
     p.providers
         .choices
         .lock()
@@ -1014,6 +1061,10 @@ async fn saved_links_round_trip_in_channel_and_dm(db: PgPool) -> Result<()> {
         .push_back(smart_reply("Found it."));
     p.ask(1, "U2", &text).await?;
     assert!(p.slack.sent.lock().unwrap()[0].3.contains("Note saved"));
+    let files = stored_bookmarks(&p, false).await?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].markdown, "Release tracker");
+    assert_eq!(files[0].link.as_ref(), Some(&bare));
     let mut e = question(2, "U1", "Find the release tracker");
     e.root = e.ts.clone();
     e.mention = true;
@@ -1039,6 +1090,10 @@ async fn saved_links_round_trip_in_channel_and_dm(db: PgPool) -> Result<()> {
             .unwrap()
             .contains("saved")
     );
+    let files = stored_bookmarks(&p, true).await?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].markdown, "Release tracker");
+    assert_eq!(files[0].link.as_ref(), Some(&bare));
     assert!(
         !worker::direct_message(&p.app, &dm(5, "U1", "list my notes"))
             .await?
@@ -1057,5 +1112,15 @@ async fn saved_links_round_trip_in_channel_and_dm(db: PgPool) -> Result<()> {
             .unwrap()
             .contains("Removed")
     );
+    for (n, body) in [
+        (8, format!("Malformed <{url}|one|two>")),
+        (9, format!("Multiple {url} https://example.org/other")),
+    ] {
+        p.ask(n, "U2", &format!("Remember {body}")).await?;
+        let files = stored_bookmarks(&p, false).await?;
+        assert!(files.iter().any(|v| v.markdown == body && v.link.is_none()));
+    }
+    assert!(p.providers.external.lock().unwrap().is_empty());
+    assert!(p.providers.calls.lock().unwrap().is_empty());
     Ok(())
 }
