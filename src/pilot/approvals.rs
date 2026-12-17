@@ -432,15 +432,21 @@ async fn successive_plugin_writes_get_distinct_private_approvals(db: PgPool) -> 
 #[ignore = "requires disposable PostgreSQL"]
 async fn rig_saves_notes_for_channel_members(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .extend([batch(&[("memory_save", json!({}))]), smart_reply("Done.")]);
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("memory_save", json!({}))]),
+        batch(&[(
+            "submit",
+            json!({"fact":"I use Gmail for email","topic":"email"}),
+        )]),
+        smart_reply("Done."),
+    ]);
     let id = p.ask(1, "U2", "I use Gmail for email").await?;
     let count =
         || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files").fetch_one(&p.app.db);
-    assert!(p.slack.sent.lock().unwrap()[0].3.contains("Note saved"));
+    assert_eq!(
+        p.slack.sent.lock().unwrap()[0].3,
+        "Note saved: U2 uses Gmail for email (channel/email.md)."
+    );
     assert!(
         sqlx::query_scalar::<_, bool>("SELECT proposal IS NULL FROM queue_runs WHERE id=$1")
             .bind(id)
@@ -589,7 +595,7 @@ async fn channel_note_revisions_and_forget(db: PgPool) -> Result<()> {
         p.ask(n, "U2", text).await?;
         let sent = p.slack.sent.lock().unwrap();
         assert!(
-            sent.last().unwrap().3.contains("by @U2"),
+            sent.last().unwrap().3.contains("(channel/checkout.md)"),
             "{:?}",
             sent.last()
         );
@@ -805,6 +811,18 @@ async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
         e.channel = "D1".into();
         e
     };
+    let before = p.providers.prompts.lock().unwrap().len();
+    let saved = worker::direct_message(&p.app, &dm(31, "U2", "Remember also kyoto is my dog"))
+        .await?
+        .unwrap();
+    assert!(saved.contains("The requester’s dog is named Kyoto. (personal/pets.md)"));
+    assert!(
+        worker::direct_message(&p.app, &dm(32, "U2", "Forget that kyoto is my dog"))
+            .await?
+            .unwrap()
+            .contains("Removed")
+    );
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), before);
     let first = dm(1, "U2", "Remember that I use Gmail for email");
     let list = "What do you remember about me?";
     assert!(
@@ -1122,5 +1140,96 @@ async fn saved_links_round_trip_in_channel_and_dm(db: PgPool) -> Result<()> {
     }
     assert!(p.providers.external.lock().unwrap().is_empty());
     assert!(p.providers.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn attributed_topics_are_shared_but_edits_are_speaker_scoped(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.providers.prompts.lock().unwrap().clear();
+    *p.slack.display_name.lock().unwrap() = Some("Pascal".into());
+    let scope = crate::notes::Scope::Channel {
+        channel: "C1".into(),
+        revision: workspace(&p.app).await?.scope_revision,
+    };
+    let reader = crate::notes::Audience {
+        scope: &scope,
+        actor: "U3",
+        pinned: None,
+    };
+    for (n, actor, fact) in [
+        (1, "U2", "kyoto is my dog"),
+        (2, "U2", "Milo is my cat"),
+        (3, "U2", "Nova is my dog"),
+        (4, "U3", "Nero is my dog"),
+    ] {
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(batch(&[("submit", json!({"topic":"pets","fact":fact}))]));
+        let prefix = if n == 3 { "actually," } else { "also" };
+        p.ask(n, actor, &format!("Remember {prefix} {fact}"))
+            .await?;
+        let file = reader
+            .read(&p.app, "channel/pets.md")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(file.current.revision, n.min(3) as i64);
+        let body = &file.current.markdown;
+        if n == 1 {
+            assert_eq!(body, "Pascal (U2)’s dog is named Kyoto.");
+            assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
+        }
+        if n >= 3 {
+            assert!(body.contains("Nova") && body.contains("Milo") && !body.contains("Kyoto"));
+            assert!(
+                !p.slack
+                    .sent
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .3
+                    .contains("Milo")
+            );
+        }
+    }
+    let mut event = question(5, "U1", "Whose dog is Nova?");
+    event.root = event.ts.clone();
+    event.mention = true;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Pascal (U2)."));
+    assert!(queue::admit(&p.app, &event).await?);
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    assert!(
+        p.providers.prompts.lock().unwrap().last().unwrap()["messages"]
+            .to_string()
+            .contains("Pascal (U2)’s dog is named Nova.")
+    );
+    let provenance = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM note_operations WHERE octet_length(request)>32",
+        )
+        .fetch_one(&p.app.db)
+    };
+    p.ask(6, "U3", "Forget the note channel/pets.md").await?;
+    assert_eq!(provenance().await?, 4);
+    p.ask(7, "U2", "Forget the note channel/pets.md").await?;
+    assert_eq!(provenance().await?, 1);
+    let remaining = reader.search(&p.app, "").await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert!(
+        remaining[0]
+            .current
+            .markdown
+            .contains("Pascal (U3)’s dog is named Nero.")
+    );
     Ok(())
 }

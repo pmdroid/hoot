@@ -12,6 +12,7 @@ pub(crate) struct Ticket {
     source: Source,
     lease: Option<Uuid>,
     direct: Option<Uuid>,
+    pub(crate) fact: Option<String>,
     consolidation: Option<Uuid>,
 }
 
@@ -157,6 +158,8 @@ pub(super) async fn mark_forgotten(
     .bind(path_key)
     .execute(&mut *db)
     .await?;
+    sqlx::query("UPDATE note_operations SET request=NULL WHERE scope=$1 AND file_id=$2 AND octet_length(request)>32")
+        .bind(key).bind(file.id).execute(&mut *db).await?;
     sqlx::query(
         "UPDATE note_scopes SET index_generation=index_generation+1,index_sealed=NULL
          WHERE scope=$1",
@@ -200,6 +203,7 @@ impl NoteMaintenance {
             source,
             lease: None,
             direct: None,
+            fact: None,
             consolidation: None,
         })
     }
@@ -273,6 +277,53 @@ impl NoteMaintenance {
         Ok(())
     }
 
+    pub(crate) async fn start_direct(
+        &self,
+        app: &App,
+        ticket: &Ticket,
+        files: &[File],
+        original: &str,
+    ) -> Result<Option<(Uuid, i64, String)>> {
+        let Ticket {
+            key,
+            operation,
+            source,
+            ..
+        } = ticket;
+        let mut tx = app.db.begin().await?;
+        lock(&mut tx, key).await?;
+        type DirectRow = (Option<Uuid>, Option<i64>, Option<Vec<u8>>);
+        let previous: Option<DirectRow> = sqlx::query_as(
+            "SELECT file_id,revision,request FROM note_operations WHERE scope=$1 AND operation=$2
+             AND expires_at>clock_timestamp() AND restrictions=$3",
+        )
+        .bind(key)
+        .bind(operation)
+        .bind(crypto::tag(&app.config, ("restrictions", source))?)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(previous) = previous {
+            let (Some(id), Some(revision), Some(sealed)) = previous else {
+                return Err(Error::Conflict);
+            };
+            let file = files
+                .iter()
+                .find(|f| f.id == id && f.current.revision == revision && f.path == ticket.path)
+                .ok_or(Error::Conflict)?;
+            let aad = crypto::tag(&app.config, ("direct receipt", key, operation, id))?;
+            let bytes = crypto::open_index(&app.config, &aad, revision, &sealed)?;
+            let (message, fact): (String, String) =
+                serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
+            if message != original || !file.current.markdown.contains(&fact) {
+                return Err(Error::Conflict);
+            }
+            return Ok(Some((id, revision, fact)));
+        }
+        reserve(&mut tx, app, key, operation, source, &ticket.path).await?;
+        tx.commit().await?;
+        Ok(None)
+    }
+
     pub(crate) async fn admit_direct(
         &self,
         app: &App,
@@ -284,10 +335,8 @@ impl NoteMaintenance {
         if !valid_path(path) {
             return Err(Error::Invalid);
         }
-        // Direct saves reserve and consume in the publication transaction.
-        // Validation failure or a lost lease rolls the reservation back too.
         let key = audience.scope.key(&app.config)?;
-        let operation = crypto::tag(&app.config, ("operation", &key, source.run, path))?;
+        let operation = crypto::tag(&app.config, ("direct", &key, source.run))?;
         Ok(Ticket {
             key,
             operation,
@@ -295,6 +344,7 @@ impl NoteMaintenance {
             source,
             lease: None,
             direct: Some(token),
+            fact: None,
             consolidation: None,
         })
     }
@@ -326,7 +376,7 @@ impl NoteMaintenance {
         if !audience.source_live(&source, now) || !audience.permits(app, &w, std::slice::from_ref(&source), now) { return Err(Error::Denied); }
         reserve(&mut tx, app, &key, &operation, &source, path).await?;
         tx.commit().await?;
-        Ok(Ticket { key, operation, path: path.into(), source, lease: None, direct: None, consolidation: Some(token) })
+        Ok(Ticket { key, operation, path: path.into(), source, lease: None, direct: None, fact:None, consolidation: Some(token) })
     }
 
     pub(crate) async fn publish(
@@ -388,7 +438,9 @@ impl NoteMaintenance {
         }
         let mut result = None;
         for (item, draft) in changes {
-            let expected_operation = if let Some(token) = item.consolidation {
+            let expected_operation = if item.direct.is_some() {
+                crypto::tag(&app.config, ("direct", &key, item.source.run))?
+            } else if let Some(token) = item.consolidation {
                 crypto::tag(&app.config, ("consolidation", &key, token, &item.path))?
             } else { crypto::tag(&app.config, ("operation", &key, item.source.run, &item.path))? };
             if item.source != ticket.source
@@ -428,14 +480,20 @@ impl NoteMaintenance {
         }
         if let Some(token) = ticket.direct {
             check_installations(&mut tx, audience, &ticket.source).await?;
-            let owned=sqlx::query("SELECT 1 FROM queue_runs r JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
+            let owned=sqlx::query_as::<_,(String,DateTime<Utc>)>("SELECT r.text,r.expires_at FROM queue_runs r JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
                 WHERE r.id=$1 AND r.token=$2 AND r.actor=$3 AND r.stage='read' AND r.admitted
                 AND r.lease_until>clock_timestamp() AND r.expires_at>clock_timestamp()
                 AND r.cutoff>t.forgotten_through AND NOT t.muted FOR UPDATE OF r,t")
                 .bind(ticket.source.run).bind(token).bind(audience.actor).fetch_optional(&mut *tx).await?;
-            if owned.is_none() {
-                return Err(Error::Denied);
-            }
+            let (message,expiry) = owned.ok_or(Error::Denied)?;
+            let (id, revision) = result.ok_or(Error::Invalid)?;
+            let aad = crypto::tag(&app.config, ("direct receipt", &key, &ticket.operation, id))?;
+            if message!=original {return Err(Error::Denied);}
+            let bytes = serde_json::to_vec(&(message,ticket.fact.as_ref().ok_or(Error::Invalid)?)).map_err(|_| Error::Storage)?;
+            let sealed = crypto::seal_index(&app.config,&aad,revision,&bytes)?;
+            sqlx::query("UPDATE note_operations SET request=$3,file_id=$4,revision=$5,expires_at=least(expires_at,$6)
+                WHERE scope=$1 AND operation=$2 AND consumed")
+                .bind(&key).bind(&ticket.operation).bind(sealed).bind(id).bind(revision).bind(expiry).execute(&mut *tx).await?;
         }
         if let Some(token) = ticket.lease {
             check_installations(&mut tx, audience, &ticket.source).await?;
@@ -519,10 +577,16 @@ async fn write(
     {
         return Err(Error::Denied);
     }
-    if ticket.direct.is_none() && old.as_ref().map(|f| (f.id, f.current.revision)) != draft.expected
+    if old.as_ref().map(|f| (f.id, f.current.revision)) != draft.expected
         || (old.is_none() && full)
     {
         return Err(Error::Conflict);
+    }
+    if ticket.direct.is_some() && let Some(file)=&old {
+        if file.current.sources.iter().any(|s| s.actor!=ticket.source.actor) || file.current.link!=draft.link {
+            return Err(Error::Conflict);
+        }
+        if file.current.markdown==draft.markdown {return Ok((file.id,file.current.revision));}
     }
     let mut sources = vec![ticket.source.clone()];
     for source in carry { if !sources.contains(source) { sources.push(source.clone()); } }
@@ -790,7 +854,13 @@ pub(super) fn match_one<'a>(files: &'a [File], folder: &str, target: &str) -> Ma
             && (if target == "link" {
                 f.current.link.is_some()
             } else {
-                f.current.markdown.trim().to_lowercase() == target
+                f.current
+                    .markdown
+                    .trim()
+                    .trim_end_matches('.')
+                    .to_lowercase()
+                    == target.trim_end_matches('.')
+                    || f.path == target
                     || f.current
                         .link
                         .as_ref()
@@ -863,7 +933,20 @@ pub(crate) async fn forget_channel(
     lock(&mut tx, &key).await?;
     let w = audience.live(app, &mut tx).await?;
     let files = load(app, &mut tx, &key).await?;
-    let file = match match_one(&files, "channel/", target) {
+    let mut matched = match_one(&files, "channel/", target);
+    if matches!(matched,Match::None) && let Some(fact)=crate::worker::attributed(target,"") {
+        let marker=format!("({})", j.actor);
+        let mut own=files.iter().filter(|f| {
+            let body=&f.current.markdown;
+            f.path.starts_with("channel/") && f.current.sources[0].actor.as_ref()==Some(&j.actor)
+                && !body.contains('\n') && body.strip_prefix(&j.actor).or_else(||body.split_once(&marker).map(|(_,tail)|tail))
+                    .is_some_and(|tail| tail.to_lowercase()==fact.to_lowercase())
+        });
+        if let Some(first)=own.next() {
+            matched=if own.next().is_some() {Match::Ambiguous} else {Match::One(first)};
+        }
+    }
+    let file = match matched {
         Match::None => return Ok(ForgetOutcome::NotFound),
         Match::Ambiguous => return Ok(ForgetOutcome::Ambiguous),
         Match::One(file) => file,

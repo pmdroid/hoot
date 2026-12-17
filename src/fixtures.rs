@@ -56,6 +56,7 @@ pub async fn activate_channel(app: &App) {
 }
 #[derive(Default)]
 pub struct FakeSlack {
+    pub display_name: Mutex<Option<String>>,
     pub channel_members: Mutex<Option<Vec<(String, String)>>>,
     pub roots: Mutex<std::collections::HashMap<String, Value>>,
     pub thread_page: Mutex<Option<Value>>,
@@ -190,7 +191,12 @@ impl Slack for FakeSlack {
         ensure!(!self.offline.load(Ordering::Relaxed), "Slack offline");
         Ok(Member {
             id: id.to_owned(),
-            name: id.to_owned(),
+            name: self
+                .display_name
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| id.to_owned()),
             team_id: "T1".into(),
             eligible: matches!(id, "U1" | "U2" | "U3"),
             admin: matches!(id, "U1" | "U3"),

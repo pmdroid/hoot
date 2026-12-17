@@ -19,6 +19,7 @@ use crate::{
 mod learning;
 #[cfg(test)]
 pub(crate) use learning::fixtures as content_fixtures;
+pub(crate) use learning::normalize::{attributed, merge as merge_note};
 pub(crate) use learning::requested::direct_message;
 pub(crate) use learning::{guidance as note_guidance, save_requested_note, validate_note};
 mod status;
@@ -312,15 +313,6 @@ fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
     ))
 }
 
-fn note_receipt(job: &Job) -> String {
-    format!(
-        "Note saved for #{} by @{} at {} UTC. Everyone in this channel can use it until it is forgotten.",
-        job.channel,
-        job.actor,
-        chrono::Utc::now().format("%Y-%m-%d %H:%M")
-    )
-}
-
 fn follow_up(job: &Job) -> bool {
     job.ts != job.root && job.watch_parent.is_none() && !job.ts.starts_with("button:")
 }
@@ -417,6 +409,11 @@ async fn investigate_with_context(
     match result {
         Ok(answer) => {
             let notes = answer.notes;
+            if let Some(saved) = notes.note_saved {
+                return Ok(Read::notice(saved.unwrap_or_else(|reason| {
+                    format!("I couldn’t save that note. {}", learning::guidance(reason))
+                })));
+            }
             if notes.render_failed {
                 return Ok(explain(
                     job,
@@ -455,33 +452,6 @@ async fn investigate_with_context(
             ) else {
                 return Ok(explain(job, Gap::Incomplete, None));
             };
-            let saved = match notes.note_saved {
-                None if !job.scheduled
-                    && job.watch_parent.is_none()
-                    && learning::note_request(&job.text) =>
-                {
-                    Some(save_requested_note(app, job).await)
-                }
-                saved => saved,
-            };
-            if let Some(result) = saved {
-                if let Err(reason) = result {
-                    let advice = learning::guidance(reason);
-                    if notes.note_saved.is_some()
-                        && !learning::promise(&text)
-                        && text.to_lowercase().contains("try")
-                        && text.to_lowercase().contains("save")
-                    {
-                        return Ok(Read::notice(text));
-                    }
-                    return Ok(Read::notice(format!("I couldn’t save that note. {advice}")));
-                }
-                let receipt = note_receipt(job);
-                if learning::note_request(&job.text) || learning::promise(&text) {
-                    return Ok(Read::notice(receipt));
-                }
-                return Ok(Read::notice(format!("{text}\n\n{receipt}")));
-            }
             let claimed = learning::promise(&text)
                 || (notes.memory_failed && !notes.memory_saved && {
                     let lower = text.to_ascii_lowercase();
@@ -772,18 +742,16 @@ async fn read_with_limits(
             learning::requested::forget(app, job, &target).await,
         ));
     }
-    // A bookmark needs no provider lookup. Validate the original Slack
-    // text before it can be interpreted as an instruction to open the URL.
+    // Screen explicit requests before any general investigation.
     if !job.scheduled
         && job.watch_parent.is_none()
         && job.edit_of.is_none()
-        && job.text.contains("://")
         && learning::note_request(&job.text)
     {
         authorized(app, job, &[Operation::Configure]).await?;
         acknowledge_message(app, job).await;
         return Ok(Read::notice(match save_requested_note(app, job).await {
-            Ok(()) => note_receipt(job),
+            Ok(receipt) => receipt,
             Err(reason) => format!("I couldn’t save that note. {}", learning::guidance(reason)),
         }));
     }

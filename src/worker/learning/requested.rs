@@ -33,8 +33,7 @@ pub(crate) fn guidance(reason: &str) -> &'static str {
         _ => "Storage is unavailable or full. Try again later.",
     }
 }
-// Rig may recognize a request in any language. Only explicit phrases trigger
-// the fallback when the model missed the tool.
+// Rig may recognize requests in any language. Only explicit phrases trigger a direct save.
 #[derive(Debug, PartialEq)]
 struct Parsed<'a> {
     text: Cow<'a, str>,
@@ -43,7 +42,15 @@ struct Parsed<'a> {
 }
 
 fn extract(text: &str, model_proposed: bool) -> Result<Parsed<'_>, &'static str> {
-    let text = text.trim().trim_end_matches(['.', '!', ',', ';']);
+    let text = text.trim();
+    let text = if text.to_ascii_lowercase().contains("verbatim")
+        || text.contains('`')
+        || text.to_ascii_lowercase().contains("exactly")
+    {
+        text
+    } else {
+        text.trim_end_matches(['.', '!', ',', ';'])
+    };
     let lower = content::unquoted_lower(text);
     if [
         "don't remember",
@@ -248,7 +255,7 @@ fn path_for(folder: &str, note: &str, link: Option<&links::Link>) -> String {
         Some(link) => {
             use sha2::{Digest, Sha256};
             let digest = format!("{:x}", Sha256::digest(link.url.as_bytes()));
-            format!("{folder}/n{digest:.32}.md")
+            format!("{folder}/bookmark-{digest:.12}.md")
         }
         None => note_path(folder, note),
     }
@@ -272,16 +279,16 @@ pub(crate) fn promise(text: &str) -> bool {
     .any(|s| text.contains(s))
 }
 
-pub(crate) async fn save_requested_note(app: &App, j: &Job) -> Result<(), &'static str> {
-    let result = save(app, j).await;
+pub(crate) async fn save_requested_note(app: &App, j: &Job) -> Result<String, &'static str> {
+    let result = Box::pin(save(app, j)).await;
     match result {
-        Ok(()) => tracing::info!(event = "notes.save", outcome = "saved"),
+        Ok(_) => tracing::info!(event = "notes.save", outcome = "saved"),
         Err(reason) => tracing::warn!(event = "notes.save", outcome = "rejected", reason),
     }
     result
 }
 
-async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
+async fn save(app: &App, j: &Job) -> Result<String, &'static str> {
     let id = j.id;
     let (text, received_at, micros): (String, DateTime<Utc>, i64) = sqlx::query_as(
         "SELECT text,received_at,(ts::numeric*1000000)::bigint FROM queue_runs
@@ -302,6 +309,9 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
     .await
     .map_err(|_| failure(Error::Storage))?
     .ok_or("access_denied")?;
+    if text != j.text {
+        return Err("access_denied");
+    }
     let parsed = extract(&text, true)?;
     let resolved = parsed
         .raw
@@ -350,37 +360,80 @@ async fn save(app: &App, j: &Job) -> Result<(), &'static str> {
         verified_at: received_at,
         expires_at: source_expires,
     };
-    let path = path_for("channel", note, link.as_ref());
-    let worker = NoteMaintenance(());
-    let draft = Draft {
-        title: title_for(note, 80),
-        markdown: note.into(),
-        link,
-        expected: None,
-        expires_at,
-    };
-    if let Ok(Some(existing)) = audience.read(app, &path).await
-        && existing.current.markdown == draft.markdown
-        && existing.current.link == draft.link
-    {
-        return Ok(());
+    content::validate_note(note, 300)?;
+    let member = app
+        .slack
+        .member(&j.actor)
+        .await
+        .map_err(|_| "access_denied")?;
+    if !member.eligible || member.id != j.actor || member.team_id != j.team_id {
+        return Err("access_denied");
     }
-    let ticket = worker
+    let label = normalize::label(&member.name, &j.actor);
+    let files = audience.search(app, "").await.map_err(failure)?;
+    let topic = normalize::topic(note);
+    let mut path = path_for("channel", note, link.as_ref());
+    let alternate = format!(
+        "channel/{}/{}",
+        j.actor.to_ascii_lowercase(),
+        &path["channel/".len()..]
+    );
+    if files.iter().any(|f| {
+        f.path == alternate
+            || (f.path == path
+                && f.current
+                    .sources
+                    .iter()
+                    .any(|s| s.actor.as_ref() != Some(&j.actor)))
+    }) {
+        path = alternate;
+    }
+    let old = files.iter().find(|f| f.path == path);
+    let worker = NoteMaintenance(());
+    let mut ticket = worker
         .admit_direct(app, &audience, &path, source, j.token)
         .await
         .map_err(failure)?;
-    let (file, revision) = worker
-        .publish(app, &audience, &ticket, draft)
+    let check = || crate::worker::authorized(app, j, &[crate::Operation::ModelInput]);
+    check().await.map_err(|_| "access_denied")?;
+    let (file, revision, fact) = if let Some(receipt) = worker
+        .start_direct(app, &ticket, &files, &text)
         .await
-        .map_err(failure)?;
-    // The just-replaced revision was authorized and carried forward. Keep
-    // every other recall pin intact and recheck the new one before delivery.
-    for pin in j.recalled.lock().unwrap().iter_mut() {
-        if pin.0 == file && pin.1 + 1 == revision {
+        .map_err(failure)?
+    {
+        receipt
+    } else {
+        let fact = if link.is_some() {
+            note.to_owned()
+        } else {
+            normalize::channel(app, j, note, &topic, &label)
+                .await
+                .unwrap_or_else(|| note.to_owned())
+        };
+        check().await.map_err(|_| "access_denied")?;
+        ticket.fact = Some(fact.clone());
+        let draft = Draft {
+            title: title_for(&fact, 80),
+            markdown: normalize::merge(old, &fact, note),
+            link,
+            expected: old.map(|f| (f.id, f.current.revision)),
+            expires_at,
+        };
+        let (file, revision) = worker
+            .publish_batch(app, &audience, &text, vec![(&ticket, draft)])
+            .await
+            .map_err(failure)?;
+        (file, revision, fact)
+    };
+    let mut pins = j.recalled.lock().unwrap();
+    if let Some(pin) = pins.iter_mut().find(|p| p.0 == file) {
+        if pin.1 + 1 == revision {
             pin.1 = revision;
         }
+    } else {
+        pins.push((file, revision));
     }
-    Ok(())
+    Ok(format!("Note saved: {fact} ({path})."))
 }
 
 #[test]
@@ -485,41 +538,8 @@ fn failure(error: Error) -> &'static str {
     }
 }
 
-// Only coalesce recognizable subject/predicate pairs. Don't let the model
-// choose a path or replace unrelated facts by fuzzy matching.
 fn note_path(folder: &str, note: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let normalized = note
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    let mut topic = normalized.clone();
-    for verb in [
-        " is ",
-        " are ",
-        " uses ",
-        " use ",
-        " belongs to ",
-        " lives in ",
-        " runs on ",
-        " prefers ",
-        " prefer ",
-    ] {
-        if let Some((subject, value)) = normalized.split_once(verb) {
-            if let Some((_, purpose)) = value.rsplit_once(" for ") {
-                topic = format!("{subject}{verb}for {purpose}");
-            } else if !matches!(
-                subject,
-                "we" | "i" | "you" | "it" | "they" | "this" | "that"
-            ) {
-                topic = format!("{subject}{verb}");
-            }
-            break;
-        }
-    }
-    let digest = format!("{:x}", Sha256::digest(topic));
-    format!("{folder}/n{digest:.32}.md")
+    format!("{folder}/{}.md", normalize::topic(note))
 }
 
 pub(crate) fn forget_target(text: &str) -> Option<String> {
@@ -565,13 +585,18 @@ pub(crate) async fn direct_message(
         .trim_end_matches(['?', '.'])
         .to_lowercase();
     let parsed;
+    let normalized;
     let request = if matches!(
         lower.as_str(),
         "what do you remember about me" | "show my notes" | "list my notes" | "what are my notes"
     ) {
         Request::List
     } else if let Some(target) = forget_target(&event.text) {
-        Request::Forget(target)
+        Request::Forget(
+            normalize::personal(&target)
+                .unwrap_or(target)
+                .to_lowercase(),
+        )
     } else {
         match extract(&event.text, false) {
             Ok(note) => {
@@ -588,9 +613,10 @@ pub(crate) async fn direct_message(
                     Some(link) => (parsed.text.as_ref(), Some(link)),
                     None => (parsed.full.as_ref(), None),
                 };
+                normalized = normalize::personal(text);
                 Request::Save {
                     path: path_for("personal", text, link.as_ref()),
-                    text,
+                    text: normalized.as_deref().unwrap_or(text),
                     link,
                 }
             }

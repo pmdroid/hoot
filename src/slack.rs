@@ -252,7 +252,7 @@ fn sections(
 }
 
 pub(crate) fn multipart(job: &Job, text: &str, dashboard: &str) -> Option<Vec<Vec<String>>> {
-    if text.starts_with("Proposed action\n") {
+    if text.starts_with("Proposed action\n") || text.starts_with("Note saved: ") {
         return None;
     }
     let sections = sections(
@@ -299,7 +299,7 @@ fn reply(
     }
     let mut blocks = Vec::new();
     // Show the exact proposed payload, including literal Markdown punctuation.
-    let literal = text.starts_with("Proposed action\n");
+    let literal = text.starts_with("Proposed action\n") || text.starts_with("Note saved: ");
     if literal {
         for chars in text.chars().collect::<Vec<_>>().chunks(3000) {
             let part: String = chars.iter().collect();
