@@ -8,6 +8,7 @@ import { InstallApps } from "./InstallApps";
 import { Apps, Overview } from "./Overview";
 import { AppSetup } from "./AppSetup";
 import { SettingsPage } from "./Settings";
+import { Dialog } from "./controls";
 import { client } from "./api";
 import { destinationFromSearch, rememberDestination } from "./Channels";
 import type { ChannelDestination } from "./Channels";
@@ -77,6 +78,7 @@ export function Dashboard({
   });
   const [busy, setBusy] = useState(false);
   const [pausing, setPausing] = useState(false);
+  const [confirmPause, setConfirmPause] = useState(false);
   const [error, setError] = useState<unknown>();
   const writing = useRef(false);
   const { settings, page, message } = view;
@@ -248,7 +250,7 @@ export function Dashboard({
             </div>
             <p>{subtitle}</p>
             {active && page !== "projects" && page !== "memory" && (
-              <button className="button pause" onClick={pause}>
+              <button className="button pause" onClick={() => setConfirmPause(true)}>
                 Pause Hoot
               </button>
             )}
@@ -264,6 +266,29 @@ export function Dashboard({
             )}
           </div>
         </main>
+        {confirmPause && (
+          <Dialog title="Pause Hoot everywhere?" onClose={() => setConfirmPause(false)}>
+            <p>
+              Pausing stops replies in every channel. Channels that are already paused stay paused,
+              and resuming the workspace later does not resume them.
+            </p>
+            <div className="actions">
+              <button type="button" className="button" onClick={() => setConfirmPause(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="button danger"
+                onClick={() => {
+                  setConfirmPause(false);
+                  pause();
+                }}
+              >
+                Pause workspace
+              </button>
+            </div>
+          </Dialog>
+        )}
       </Shell>
     </DashboardContext.Provider>
   );

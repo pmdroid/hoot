@@ -257,6 +257,7 @@ test("a saved Sentry project stays paused until a verified channel is activated"
   await button(page, /Activate Hoot/).click();
   await expect(page.getByText("Hoot is live")).toBeVisible();
   await button(page, /Pause Hoot/).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Pause workspace" }).click();
   await expect(page.getByText(/Hoot is paused/)).toBeVisible();
 });
 
@@ -720,4 +721,64 @@ test("a stale owner loses privileged access", async ({ page, api }) => {
   );
   await page.getByRole("button", { name: "Remove admin" }).click();
   await expect(page.getByText("Dashboard access required.")).toBeVisible();
+});
+
+test("pausing the workspace names the impact and cancel changes nothing", async ({ page, api }) => {
+  api.settings = live;
+  await page.goto("/?settings=security");
+  const security = page.getByRole("region", { name: "Workspace security" });
+  await security.getByRole("button", { name: "Pause Hoot" }).click();
+  const dialog = page.getByRole("dialog", { name: "Pause Hoot everywhere?" });
+  await expect(dialog).toContainText("stops replies in every channel");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  api.expectPost("settings/pause", {}, { ...live, active: false, revision: 5 });
+  await security.getByRole("button", { name: "Pause Hoot" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Pause workspace" }).click();
+  await expect(page.getByText(/Hoot is paused/)).toBeVisible();
+});
+
+test("resuming the workspace preserves individually paused channels", async ({ page, api }) => {
+  const pausedChannels = [
+    { id: "C123", name: "engineering", active: false },
+    { id: "C456", name: "ops", active: false },
+  ];
+  api.settings = {
+    ...live,
+    active: false,
+    revision: 6,
+    channels: pausedChannels,
+  };
+  const pausedWrites: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/api/settings/pause-channel")) pausedWrites.push(request.url());
+  });
+  await page.route("**/api/settings/activate", async (route) => {
+    api.settings = { ...api.settings, active: true, revision: 7 };
+    await route.fulfill({ json: api.settings });
+  });
+  await page.goto("/?settings=security");
+  await expect(page.getByText("Workspace paused")).toBeVisible();
+  await button(page, /Resume Hoot/).click();
+  await expect(page.getByText(/Hoot resumed/)).toBeVisible();
+  await expect(page.getByText("Workspace active")).toBeVisible();
+  expect(api.settings.channels).toEqual(pausedChannels);
+  expect(pausedWrites).toEqual([]);
+});
+
+test("managed security fields cannot be submitted", async ({ page, api }) => {
+  api.settings = live;
+  await page.goto("/?settings=security");
+  const security = page.getByRole("region", { name: "Workspace security" });
+  await expect(security.getByRole("combobox", { name: "Write approval default" })).toBeDisabled();
+  await expect(security.getByRole("combobox", { name: "New connections" })).toBeDisabled();
+  await expect(security.getByRole("combobox", { name: "Activity retention" })).toBeDisabled();
+  await expect(security.getByText(/Retention is deployment-managed/)).toBeVisible();
+});
+
+test("members cannot invoke privileged security mutations", async ({ page, api }) => {
+  api.role = "denied";
+  await page.goto("/?settings=security");
+  await expect(page.getByText("Dashboard access required")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Pause Hoot" })).toHaveCount(0);
 });
