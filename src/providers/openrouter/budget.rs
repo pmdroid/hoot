@@ -72,6 +72,30 @@ impl Limits {
         self.debit(self.phase_cap(true, true), MAX_OUTPUT)
             .saturating_add(self.synthesis_debit())
     }
+    /// Remaining input after `used` run tokens, framing, schemas, output
+    /// and, for planning turns, the held-back synthesis.
+    pub(crate) fn allowance(
+        self,
+        used: usize,
+        schema_bytes: usize,
+        output: u64,
+        hold: bool,
+    ) -> Allowance {
+        let output = usize::try_from(output).unwrap_or(usize::MAX);
+        let overhead = FRAMING.saturating_add(schema_bytes).saturating_add(output);
+        let held = if hold { self.synthesis_debit() } else { 0 };
+        let tokens = self
+            .tokens
+            .saturating_sub(used)
+            .saturating_sub(held)
+            .min(self.context)
+            .saturating_sub(overhead);
+        let bytes = self
+            .cap()
+            .min(self.context.saturating_sub(output))
+            .saturating_sub(FRAMING.saturating_add(schema_bytes));
+        Allowance { bytes, tokens }
+    }
     /// Choose the output for a request whose input estimate is `input`.
     /// Planning turns are not priced here; their reported cost is checked.
     fn output(
@@ -240,30 +264,16 @@ impl Budget {
         self.state.lock().unwrap().gap = Some(reason);
     }
 
-    // Debit a full generation before dispatch, including retries. Only a
-    // validated usage report can release the unused portion.
-    /// The preflight input allowance for the compaction owner. It is
-    /// advisory; reserve() still checks the serialized request.
-    #[allow(dead_code)]
+    /// The preflight input allowance for one planning turn. reserve()
+    /// derives its compaction target from the same calculation.
+    #[cfg(test)]
     pub(crate) fn allowance(&self, schema_bytes: usize, output: u64) -> Allowance {
         let used = self.state.lock().unwrap().tokens;
-        let output = usize::try_from(output).unwrap_or(usize::MAX);
-        let overhead = FRAMING.saturating_add(schema_bytes).saturating_add(output);
-        let tokens = self
-            .limits
-            .tokens
-            .saturating_sub(used)
-            .saturating_sub(self.limits.synthesis_debit())
-            .min(self.limits.context)
-            .saturating_sub(overhead);
-        let bytes = self
-            .limits
-            .cap()
-            .min(self.limits.context.saturating_sub(output))
-            .saturating_sub(FRAMING.saturating_add(schema_bytes));
-        Allowance { bytes, tokens }
+        self.limits.allowance(used, schema_bytes, output, true)
     }
 
+    // Debit a full generation before dispatch, including retries. Only a
+    // validated usage report can release the unused portion.
     fn reserve(&self, body: &mut Value, final_round: bool) -> Result<Grant, &'static str> {
         let mut state = self.state.lock().unwrap();
         let left = self.limits.attempts - state.requests;
@@ -307,8 +317,22 @@ impl Budget {
         let answer = final_round || !self.tools;
         let cap = self.limits.phase_cap(answer, final_round);
         let target = cap.saturating_sub(FRAMING);
-        crate::recall::fit(body, target);
-        compact::request(body, target);
+        // Schemas are part of the serialized body, so none are added here.
+        // The output floor is the least output() would accept.
+        let room = self.limits.allowance(
+            state.tokens,
+            0,
+            MAX_OUTPUT.min(self.limits.model_output),
+            reserve > 0,
+        );
+        let limit = compact::Limit {
+            bytes: target.min(room.bytes),
+            tokens: room.tokens,
+        };
+        crate::recall::fit(body, limit.bytes.min(limit.tokens));
+        compact::request(body, limit);
+        // Trusted instructions yield only to the byte ceiling. Token pressure
+        // that compaction cannot relieve ends in synthesis via output().
         if body.to_string().len() > target {
             trim_system(body, target);
         }
@@ -334,6 +358,8 @@ impl Budget {
                 }
                 _ => return Err("invalid_prompt"),
             }
+            // Recheck both bounds now that counters are part of the body.
+            compact::request(body, limit);
             if body.to_string().len() + FRAMING > cap {
                 trim_system(body, cap.saturating_sub(FRAMING));
                 if body.to_string().len() + FRAMING > cap {
@@ -1106,4 +1132,168 @@ fn exported_allowance_shrinks_with_overhead_and_never_underflows() {
     // the run reserve is spent, independent of the byte ceiling.
     budget.state.lock().unwrap().tokens = quick.tokens - held;
     assert_eq!(budget.allowance(0, MAX_OUTPUT).tokens, 0);
+}
+
+/// A budget whose ledger already holds the dispatched batches in `body`.
+#[cfg(test)]
+fn replayed(limits: Limits, body: &Value) -> Budget {
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    let mut state = budget.state.lock().unwrap();
+    for message in body["messages"].as_array().unwrap() {
+        if let Some(batch) = message["tool_calls"].as_array() {
+            let effect = |_: &str, _: &str| Some(agent::Effect::Read);
+            let mut batch = batch.clone();
+            let offered = ["ci_read_job"];
+            let decision =
+                state
+                    .ledger
+                    .prepare(&mut batch, &offered, &effect, &mut json!([]), limits);
+            assert!(matches!(decision, Ok(repair::Decision::Dispatch)));
+        }
+    }
+    drop(state);
+    budget
+}
+
+// Run 594e20eb grew 3–9k tokens per round. Eleven ~9 kB rounds stay far
+// below the byte ceiling, yet must shrink once the run's tokens bind.
+#[tokio::test]
+async fn token_pressure_below_the_byte_ceiling_compacts_before_transmission() {
+    let limits = Limits {
+        calls: 20,
+        reads: 20,
+        attempts: 30,
+        ..crate::limits::Policy::default().resolve("quick")
+    };
+    let body = compact::rounds(11, 3000);
+    let size = body.to_string().len();
+    assert!((90_000..limits.cap() - 64_000).contains(&size));
+    let usage = json!({"prompt_tokens":100,"completion_tokens":10,"cost":0.001});
+
+    // Fitting both bounds passes through with only the counters appended.
+    let budget = replayed(limits, &body);
+    let (sent, result) = wire(&budget, body.clone(), false, usage.clone(), "stop").await;
+    assert!(result.is_ok());
+    let sent = sent.unwrap();
+    assert_eq!(
+        sent["messages"].as_array().unwrap()[1..],
+        body["messages"].as_array().unwrap()[1..]
+    );
+
+    // The run has spent enough that only ~40k tokens remain for input.
+    let budget = replayed(limits, &body);
+    let spent = limits.tokens - limits.synthesis_debit() - 40_000;
+    budget.state.lock().unwrap().tokens = spent;
+    let room = budget.allowance(0, MAX_OUTPUT).tokens;
+    let (sent, result) = wire(&budget, body.clone(), false, usage.clone(), "stop").await;
+    assert!(result.is_ok());
+    let sent = sent.unwrap();
+    assert!(sent.to_string().len() <= room && room < size);
+    assert_eq!(sent["messages"].as_array().unwrap().len(), 24);
+    assert_eq!(sent["messages"][23], body["messages"][23]);
+    let text = sent.to_string();
+    for kept in ["job-0", "src/budget.rs:311", "2 of 3 shards", "[truncated]"] {
+        assert!(text.contains(kept), "{kept}");
+    }
+    // Rig's history and the ledger are untouched by wire compaction.
+    assert!(
+        budget
+            .state
+            .lock()
+            .unwrap()
+            .ledger
+            .matches_history(&body["messages"])
+    );
+    assert!(
+        budget
+            .state
+            .lock()
+            .unwrap()
+            .ledger
+            .matches_history(&sent["messages"])
+    );
+
+    // Fabricated or reordered results fail ledger validation unsent.
+    let mut forged = body.clone();
+    let messages = forged["messages"].as_array_mut().unwrap();
+    let mut fake = messages[2].clone();
+    fake["tool_calls"][0]["id"] = json!("call-forged");
+    messages.insert(4, fake);
+    messages.insert(
+        5,
+        json!({"role":"tool","tool_call_id":"call-forged","content":"{}"}),
+    );
+    let mut reordered = body.clone();
+    reordered["messages"].as_array_mut().unwrap()[2..6].rotate_left(2);
+    for bad in [forged, reordered] {
+        let budget = replayed(limits, &body);
+        let (sent, result) = wire(&budget, bad, false, usage.clone(), "stop").await;
+        assert!(sent.is_none() && result.is_err());
+    }
+
+    // When compaction cannot fit, the turn ends in synthesis without a
+    // request and without spending one.
+    let budget = replayed(limits, &body);
+    budget.state.lock().unwrap().tokens = limits.tokens - limits.synthesis_debit() - 4_000;
+    let (sent, result) = wire(&budget, body.clone(), false, usage, "stop").await;
+    assert!(sent.is_none() && result.is_err());
+    let state = budget.state.lock().unwrap();
+    assert_eq!((state.requests, state.gap), (0, Some("token_limit")));
+}
+
+#[tokio::test]
+async fn resumed_runs_cannot_replay_writes_and_revoked_evidence_is_never_summarized() {
+    let quick = crate::limits::Policy::default().resolve("quick");
+    let first = Budget::new(quick, Instant::now() + quick.duration, true, Arc::default());
+    let write = |id: &str| {
+        vec![json!({"id":id,"type":"function","function":{"name":"write","arguments":"{}"}})]
+    };
+    let stage = |_: &str, _: &str| Some(agent::Effect::Stage);
+    let mut history = json!([]);
+    let mut prepare = |budget: &Budget, id| {
+        budget
+            .state
+            .lock()
+            .unwrap()
+            .ledger
+            .prepare(&mut write(id), &["write"], &stage, &mut history, quick)
+            .map(|_| ())
+            .map_err(|r| r.reason)
+    };
+    assert_eq!(prepare(&first, "w1"), Ok(()));
+    let mut resumed = Budget::new(quick, Instant::now() + quick.duration, true, Arc::default());
+    resumed.restore(first.snapshot().unwrap()).unwrap();
+    assert_eq!(prepare(&resumed, "w2"), Err("repeated_call"));
+
+    // A compacted approval receipt still says it ran and must not repeat.
+    let result = json!({"status":"executed","result":{"body":"⏱".repeat(4000)},
+        "note":"Executed after approval. Use this data. Do not repeat this action."});
+    let clipped = compact::evidence(&result.to_string(), 600);
+    assert!(clipped.contains("Do not repeat this action.") && clipped.contains("executed"));
+
+    resumed.record("ci_read_job", json!({"job_id":"job-1"}).to_string());
+    let input = agent::Input {
+        limits: quick,
+        deadline: Instant::now() + quick.duration,
+        model: "provider/test",
+        tools: true,
+        question: "q",
+        history: None,
+        explicit: None,
+    };
+    let sent = Mutex::new(0);
+    let send = |_: Value| {
+        *sent.lock().unwrap() += 1;
+        std::future::ready(Err(Failure::Model))
+    };
+    let answer = resumed
+        .finish(&input, "q", &send, Some(Failure::Revoked))
+        .await;
+    assert!(matches!(answer, Err(Failure::Revoked)));
+    assert_eq!(*sent.lock().unwrap(), 0);
 }
