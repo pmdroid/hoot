@@ -414,3 +414,48 @@ fn unsupported_grants_and_absent_bundle_never_offer_source_access() {
     assert!(github(&offer).is_empty());
     assert!(!offer.guidance().contains("GitHub"));
 }
+
+/// The full bundled catalog before and after per-round selection. The
+/// scripted transport reports fixed usage, so serialized bytes are the measure.
+/// Measured on this fixture: 74 tools and 86,355 schema bytes (96,636 request
+/// bytes) before, 21 tools and 16,000 schema bytes (26,396) after.
+#[tokio::test]
+async fn the_first_request_offers_a_bounded_selection_of_the_full_catalog() {
+    let mut first = vec![];
+    for catalog in [catalog(&serde_json::from_str(BUNDLED).unwrap()), bundled()] {
+        let (requests, result) =
+            exchange_in(&[], connected(), "Investigate", catalog, true, vec![text()]).await;
+        result.unwrap();
+        first.push(requests[0].clone());
+    }
+    let (before, after) = (offered(&first[0]), offered(&first[1]));
+    let bytes = |r: &Value| (r["tools"].to_string().len(), r.to_string().len());
+    let ((tools_before, all_before), (tools_after, all_after)) =
+        (bytes(&first[0]), bytes(&first[1]));
+    assert!(
+        before.len() >= 70 && after.len() <= 24,
+        "{} {}",
+        before.len(),
+        after.len()
+    );
+    assert!(
+        tools_after * 4 < tools_before,
+        "{tools_after} {tools_before}"
+    );
+    assert!(all_after * 3 < all_before, "{all_after} {all_before}");
+    assert!(after.iter().all(|n| n == LOAD_SKILL || before.contains(n)));
+    // Core controls and the guide catalog remain; GitHub waits for its guide.
+    for name in [
+        LOAD_SKILL,
+        "slack_read_thread",
+        "memory_search",
+        "hoot_list_connections",
+    ] {
+        assert!(after.iter().any(|n| n == name), "{name}");
+    }
+    assert!(NAMES.iter().all(|n| !after.iter().any(|a| a == n)));
+    let system = first[1]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(system.contains("- github/github: "));
+}
