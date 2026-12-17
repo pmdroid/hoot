@@ -47,6 +47,30 @@ pub(crate) fn routes() -> Router<App> {
         )
         .route("/api/channels/{id}/scheduled", get(scheduled))
         .route("/api/channels/{id}/triggers", get(triggers))
+        .route(
+            "/api/workspace/network",
+            get(get_workspace_network).post(update_workspace_network),
+        )
+        .route(
+            "/api/workspace/network/preview",
+            post(preview_workspace_network),
+        )
+        .route(
+            "/api/settings/network",
+            get(get_workspace_network).post(update_workspace_network),
+        )
+        .route(
+            "/api/settings/network/preview",
+            post(preview_workspace_network),
+        )
+        .route(
+            "/api/channels/{id}/network",
+            get(get_channel_network).post(update_channel_network),
+        )
+        .route(
+            "/api/channels/{id}/network/preview",
+            post(preview_channel_network),
+        )
 }
 
 fn unavailable() -> ApiError {
@@ -861,6 +885,41 @@ async fn access(
         .filter_map(|v| Some((v["plugin"].as_str()?.to_owned(), v)))
         .collect();
     let manifest = &app.tools.registry;
+    let workspace_origins: BTreeSet<String> = rules_for(&app, "workspace_network_rules", None)
+        .await?
+        .into_iter()
+        .collect();
+    let channel_origins: BTreeSet<String> = rules_for(&app, "channel_network_rules", Some(&id))
+        .await?
+        .into_iter()
+        .collect();
+    let workspace_network_revision = network_revision(&app, None).await?;
+    let channel_network_revision = network_revision(&app, Some(&id)).await?;
+    let available_network = approved_network_origins(&app);
+    let effective_network_origins: Vec<String> = available_network
+        .iter()
+        .filter(|origin| {
+            (workspace_origins.is_empty() || workspace_origins.contains(*origin))
+                && (channel_origins.is_empty() || channel_origins.contains(*origin))
+        })
+        .cloned()
+        .collect();
+    let network_policy = json!({
+        "ownership": if !channel_origins.is_empty() { "channel+workspace" } else if !workspace_origins.is_empty() { "workspace" } else { "approved_plugins" },
+        "workspace": {
+            "restricted": !workspace_origins.is_empty(),
+            "revision": workspace_network_revision,
+            "origins": workspace_origins,
+        },
+        "channel": {
+            "restricted": !channel_origins.is_empty(),
+            "revision": channel_network_revision,
+            "origins": channel_origins,
+        },
+        "effective_origins": effective_network_origins,
+        "available_origins": available_network,
+        "policy_source": "Intersection of approved plugin operations, workspace restrictions and channel restrictions; a deny wins.",
+    });
     let mut entries = Vec::new();
     let mut destinations = BTreeMap::new();
     let mut links: Vec<Value> = Vec::new();
@@ -964,9 +1023,25 @@ async fn access(
                 }
             }
             for origin in all {
+                let canonical = canonical_network_origin(&origin).unwrap_or_else(|| origin.clone());
+                let workspace_allowed =
+                    workspace_origins.is_empty() || workspace_origins.contains(&canonical);
+                let channel_allowed =
+                    channel_origins.is_empty() || channel_origins.contains(&canonical);
+                let allowed = workspace_allowed && channel_allowed;
+                if !allowed && !admin {
+                    continue;
+                }
                 let Some(origin_info) = host_port(&origin) else {
                     continue;
                 };
+                let mut denied_by: Vec<&str> = Vec::new();
+                if !workspace_allowed {
+                    denied_by.push("workspace");
+                }
+                if !channel_allowed {
+                    denied_by.push("channel");
+                }
                 destinations
                     .entry(origin.clone())
                     .or_insert_with(|| {
@@ -974,6 +1049,20 @@ async fn access(
                         d["origin"] = json!(origin);
                         d["plugins"] = json!([]);
                         d["purpose"] = json!("request_destination");
+                        d["policy"] = json!({
+                            "allowed": allowed,
+                            "denied_by": denied_by,
+                            "workspace": {
+                                "restricted": !workspace_origins.is_empty(),
+                                "allowed": workspace_allowed,
+                                "revision": workspace_network_revision,
+                            },
+                            "channel": {
+                                "restricted": !channel_origins.is_empty(),
+                                "allowed": channel_allowed,
+                                "revision": channel_network_revision,
+                            },
+                        });
                         d
                     })["plugins"]
                     .as_array_mut()
@@ -1020,6 +1109,7 @@ async fn access(
         "entries": entries,
         "destinations": request_destinations,
         "links": links,
+        "policy": network_policy,
         "unknown": false,
         "admin": admin,
         "checked_at": Utc::now(),
@@ -1883,6 +1973,606 @@ pub(crate) async fn slack_stop_reading(app: &App, job: &Job) -> Result<String, S
         .await
         .map_err(|_| "Channel behavior is unavailable.".to_owned())?;
     Ok("I’ll only respond to @Hoot mentions in this channel. An admin can mention me to turn Smart mode back on.".into())
+}
+
+// ---------------- Optional outbound network restrictions ----------------
+
+pub(crate) fn canonical_network_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+        || url.host_str().is_none()
+    {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    origin.starts_with("https://").then_some(origin)
+}
+
+fn approved_network_origins(app: &App) -> BTreeSet<String> {
+    let mut origins = BTreeSet::new();
+    for declaration in app.tools.registry.declarations() {
+        for operation in declaration.operations.values() {
+            if let Some(origin) = canonical_network_origin(&operation.origin) {
+                origins.insert(origin);
+            }
+            for region in operation.regions.values() {
+                if let Some(origin) = canonical_network_origin(&region.origin) {
+                    origins.insert(origin);
+                }
+            }
+        }
+    }
+    origins
+}
+
+pub(crate) async fn network_allowed(
+    app: &App,
+    team: &str,
+    generation: i64,
+    channel: &str,
+    origin: &str,
+) -> Result<bool, sqlx::Error> {
+    let (workspace, channel_ok): (bool, bool) = sqlx::query_as(
+        "SELECT\n            (NOT EXISTS (SELECT 1 FROM workspace_network_rules WHERE team_id=$1 AND generation=$2)\n             OR EXISTS (SELECT 1 FROM workspace_network_rules WHERE team_id=$1 AND generation=$2 AND origin=$4)),\n            (NOT EXISTS (SELECT 1 FROM channel_network_rules WHERE team_id=$1 AND generation=$2 AND channel=$3)\n             OR EXISTS (SELECT 1 FROM channel_network_rules WHERE team_id=$1 AND generation=$2 AND channel=$3 AND origin=$4))",
+    )
+    .bind(team)
+    .bind(generation)
+    .bind(channel)
+    .bind(origin)
+    .fetch_one(&app.db)
+    .await?;
+    Ok(workspace && channel_ok)
+}
+
+pub(crate) async fn audit_network_denied(
+    app: &App,
+    job: &crate::Job,
+    reason: &'static str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = app.db.begin().await?;
+    sqlx::query(
+        "INSERT INTO network_policy_audit(team_id,generation,channel,actor,revision,outcome,reason)\n         SELECT $1,$2,$3,$4,COALESCE((SELECT network_revision FROM channel_settings\n             WHERE team_id=$1 AND generation=$2 AND channel=$3),1),'denied',$5",
+    )
+    .bind(&job.team_id)
+    .bind(job.generation)
+    .bind(&job.channel)
+    .bind(&job.actor)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(team_id,actor,action,run_id,scope_revision,operation,reason)\n         VALUES($1,$2,'network.deny',$3,$4,'Network','destination_restricted')",
+    )
+    .bind(&job.team_id)
+    .bind(&job.actor)
+    .bind(job.id)
+    .bind(job.scope_revision)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+async fn rules_for(
+    app: &App,
+    table: &'static str,
+    channel: Option<&str>,
+) -> Result<Vec<String>, ApiError> {
+    let rows: Vec<String> = if let Some(channel) = channel {
+        sqlx::query_scalar(&format!(
+            "SELECT origin FROM {table} WHERE team_id=$1 AND generation=$2 AND channel=$3 ORDER BY origin"
+        ))
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(channel)
+        .fetch_all(&app.db)
+        .await?
+    } else {
+        sqlx::query_scalar(&format!(
+            "SELECT origin FROM {table} WHERE team_id=$1 AND generation=$2 ORDER BY origin"
+        ))
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .fetch_all(&app.db)
+        .await?
+    };
+    Ok(rows)
+}
+
+async fn network_revision(app: &App, channel: Option<&str>) -> Result<i64, ApiError> {
+    Ok(if let Some(channel) = channel {
+        sqlx::query_scalar(
+            "SELECT network_revision FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(channel)
+        .fetch_optional(&app.db)
+        .await?
+        .ok_or_else(forbidden)?
+    } else {
+        sqlx::query_scalar(
+            "SELECT network_revision FROM workspace WHERE team_id=$1 AND generation=$2",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .fetch_one(&app.db)
+        .await?
+    })
+}
+
+async fn channel_names(
+    app: &App,
+    channel: Option<&str>,
+) -> Result<Vec<(String, String)>, ApiError> {
+    if let Some(channel) = channel {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT channel,name FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(channel)
+        .fetch_optional(&app.db)
+        .await?;
+        return Ok(row.into_iter().collect());
+    }
+    Ok(sqlx::query_as(
+        "SELECT channel,name FROM channel_settings WHERE team_id=$1 AND generation=$2 ORDER BY name,channel",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_all(&app.db)
+    .await?)
+}
+
+fn effective_network(origins: &BTreeSet<String>, available: &BTreeSet<String>) -> BTreeSet<String> {
+    if origins.is_empty() {
+        available.clone()
+    } else {
+        origins.intersection(available).cloned().collect()
+    }
+}
+
+async fn network_preview(
+    app: &App,
+    channel: Option<&str>,
+    current: &BTreeSet<String>,
+    proposed: &BTreeSet<String>,
+    available: &BTreeSet<String>,
+) -> Result<Value, ApiError> {
+    let before = effective_network(current, available);
+    let after = effective_network(proposed, available);
+    let changed: BTreeSet<String> = before.symmetric_difference(&after).cloned().collect();
+    let mut plugins = BTreeSet::new();
+    for declaration in app.tools.registry.declarations() {
+        let hit = declaration.operations.values().any(|operation| {
+            changed.contains(&operation.origin)
+                || operation
+                    .regions
+                    .values()
+                    .any(|region| changed.contains(&region.origin))
+        });
+        if hit {
+            plugins.insert(declaration.plugin.clone());
+        }
+    }
+    let installed: BTreeMap<String, Value> = crate::registry::dashboard::installed_apps(app)
+        .await
+        .map_err(|_| ApiError::internal())?
+        .into_iter()
+        .filter_map(|v| Some((v["plugin"].as_str()?.to_owned(), v)))
+        .collect();
+    let affected_plugins: Vec<Value> = plugins
+        .iter()
+        .map(|plugin| {
+            json!({
+                "plugin": plugin,
+                "name": installed.get(plugin).and_then(|v| v["name"].as_str()).unwrap_or(plugin),
+                "icon": installed.get(plugin).and_then(|v| v.get("icon")).cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    let mut affected_channels: Vec<Value> = Vec::new();
+    if !plugins.is_empty() {
+        let plugin_list: Vec<String> = plugins.iter().cloned().collect();
+        for (id, name) in channel_names(app, channel).await? {
+            let has_grant: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM channel_grants
+                 WHERE team_id=$1 AND generation=$2 AND channel=$3 AND approved
+                   AND plugin_id = ANY($4))",
+            )
+            .bind(&app.config.team_id)
+            .bind(app.config.generation)
+            .bind(&id)
+            .bind(&plugin_list)
+            .fetch_one(&app.db)
+            .await?;
+            if has_grant {
+                affected_channels.push(json!({"id": id, "name": name}));
+            }
+        }
+    }
+    let added: Vec<String> = after.difference(&before).cloned().collect();
+    let removed: Vec<String> = before.difference(&after).cloned().collect();
+    Ok(json!({
+        "preview": true,
+        "ownership": if channel.is_some() { "channel" } else { "workspace" },
+        "channel": channel,
+        "origins": proposed,
+        "restricted": !proposed.is_empty(),
+        "unrestricted": proposed.is_empty(),
+        "effective_origins": after,
+        "affected_plugins": affected_plugins,
+        "affected_channels": affected_channels,
+        "added_origins": added,
+        "removed_origins": removed,
+        "available_origins": available,
+    }))
+}
+
+fn parse_network_origins(
+    raw: &[String],
+    available: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, ApiError> {
+    let mut origins = BTreeSet::new();
+    for value in raw {
+        let Some(origin) = canonical_network_origin(value) else {
+            return Err(ApiError::bad(
+                "Restrictions accept only exact HTTPS origins with optional port.",
+            ));
+        };
+        if !available.contains(&origin) {
+            return Err(ApiError::bad(
+                "That origin is not approved for any plugin operation.",
+            ));
+        }
+        origins.insert(origin);
+    }
+    Ok(origins)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkChange {
+    revision: i64,
+    origins: Option<Vec<String>>,
+    allowed_origins: Option<Vec<String>>,
+    preview: Option<bool>,
+}
+
+pub(crate) async fn workspace_network_json(app: &App) -> Result<Value, ApiError> {
+    let available = approved_network_origins(app);
+    let origins: BTreeSet<String> = rules_for(app, "workspace_network_rules", None)
+        .await?
+        .into_iter()
+        .collect();
+    let revision = network_revision(app, None).await?;
+    Ok(json!({
+        "ownership": "workspace",
+        "revision": revision,
+        "origins": origins,
+        "restricted": !origins.is_empty(),
+        "unrestricted": origins.is_empty(),
+        "effective_origins": effective_network(&origins, &available),
+        "available_origins": available,
+    }))
+}
+
+async fn get_workspace_network(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (_, admin) = member(&app, &headers, false).await?;
+    if !admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Only a Hoot admin can manage network restrictions.",
+        ));
+    }
+    Ok(Json(workspace_network_json(&app).await?))
+}
+
+async fn preview_workspace_network(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Result<Json<NetworkChange>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (actor, admin) = member(&app, &headers, true).await?;
+    if !admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Only a Hoot admin can manage network restrictions.",
+        ));
+    }
+    let Json(change) = body.map_err(|_| ApiError::bad("Invalid network policy request."))?;
+    workspace_network_change(&app, &actor, change, true).await
+}
+
+async fn update_workspace_network(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Result<Json<NetworkChange>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (actor, admin) = member(&app, &headers, true).await?;
+    if !admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Only a Hoot admin can manage network restrictions.",
+        ));
+    }
+    let Json(change) = body.map_err(|_| ApiError::bad("Invalid network policy request."))?;
+    workspace_network_change(&app, &actor, change, false).await
+}
+
+async fn workspace_network_change(
+    app: &App,
+    actor: &str,
+    change: NetworkChange,
+    force_preview: bool,
+) -> Result<Json<Value>, ApiError> {
+    let raw = change
+        .origins
+        .or(change.allowed_origins)
+        .ok_or_else(|| ApiError::bad("Provide the allowed origins list."))?;
+    let available = approved_network_origins(app);
+    let proposed = parse_network_origins(&raw, &available)?;
+    let current_revision = network_revision(app, None).await?;
+    if change.revision != current_revision {
+        return Err(conflict());
+    }
+    let current: BTreeSet<String> = rules_for(app, "workspace_network_rules", None)
+        .await?
+        .into_iter()
+        .collect();
+    let mut preview = network_preview(app, None, &current, &proposed, &available).await?;
+    preview["revision"] = json!(current_revision);
+    if force_preview || change.preview == Some(true) {
+        return Ok(Json(preview));
+    }
+    let mut tx = app.db.begin().await?;
+    let locked: i64 = sqlx::query_scalar(
+        "SELECT network_revision FROM workspace WHERE team_id=$1 AND generation=$2 FOR UPDATE",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_one(&mut *tx)
+    .await?;
+    if locked != current_revision {
+        return Err(conflict());
+    }
+    sqlx::query("DELETE FROM workspace_network_rules WHERE team_id=$1 AND generation=$2")
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .execute(&mut *tx)
+        .await?;
+    for origin in &proposed {
+        sqlx::query(
+            "INSERT INTO workspace_network_rules(team_id,generation,origin) VALUES($1,$2,$3)",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(origin)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let revision: i64 = sqlx::query_scalar(
+        "UPDATE workspace SET network_revision=network_revision+1 WHERE team_id=$1 AND generation=$2 RETURNING network_revision",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO network_policy_audit(team_id,generation,actor,revision,outcome,reason)\n         VALUES($1,$2,$3,$4,'updated','workspace')",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(actor)
+    .bind(revision)
+    .execute(&mut *tx)
+    .await?;
+    audit(
+        &mut tx,
+        &app.config.team_id,
+        actor,
+        "network.policy.workspace",
+    )
+    .await?;
+    tx.commit().await?;
+    preview["preview"] = json!(false);
+    preview["revision"] = json!(revision);
+    preview["effective_origins"] = json!(effective_network(&proposed, &available));
+    preview["unrestricted"] = json!(proposed.is_empty());
+    preview["restricted"] = json!(!proposed.is_empty());
+    Ok(Json(preview))
+}
+
+async fn get_channel_network(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (_, admin) = member(&app, &headers, false).await?;
+    if !admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Only a Hoot admin can manage network restrictions.",
+        ));
+    }
+    load_channel(&app, &id).await?.ok_or_else(forbidden)?;
+    let available = approved_network_origins(&app);
+    let workspace_origins: BTreeSet<String> = rules_for(&app, "workspace_network_rules", None)
+        .await?
+        .into_iter()
+        .collect();
+    let channel_origins: BTreeSet<String> = rules_for(&app, "channel_network_rules", Some(&id))
+        .await?
+        .into_iter()
+        .collect();
+    let workspace_revision = network_revision(&app, None).await?;
+    let channel_revision = network_revision(&app, Some(&id)).await?;
+    let effective = effective_network(&workspace_origins, &available)
+        .intersection(&effective_network(&channel_origins, &available))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    Ok(Json(json!({
+        "ownership": "channel",
+        "channel": id,
+        "revision": channel_revision,
+        "origins": channel_origins,
+        "restricted": !channel_origins.is_empty(),
+        "unrestricted": channel_origins.is_empty(),
+        "workspace": {
+            "revision": workspace_revision,
+            "origins": workspace_origins,
+            "restricted": !workspace_origins.is_empty(),
+        },
+        "effective_origins": effective,
+        "available_origins": available,
+        "policy_source": "Channel restrictions override within workspace limits; deny wins.",
+    })))
+}
+
+async fn preview_channel_network(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<NetworkChange>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (actor, admin) = member(&app, &headers, true).await?;
+    if !admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Only a Hoot admin can manage network restrictions.",
+        ));
+    }
+    let Json(change) = body.map_err(|_| ApiError::bad("Invalid network policy request."))?;
+    channel_network_change(&app, &actor, &id, change, true).await
+}
+
+async fn update_channel_network(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<NetworkChange>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (actor, admin) = member(&app, &headers, true).await?;
+    if !admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Only a Hoot admin can manage network restrictions.",
+        ));
+    }
+    let Json(change) = body.map_err(|_| ApiError::bad("Invalid network policy request."))?;
+    channel_network_change(&app, &actor, &id, change, false).await
+}
+
+async fn channel_network_change(
+    app: &App,
+    actor: &str,
+    id: &str,
+    change: NetworkChange,
+    force_preview: bool,
+) -> Result<Json<Value>, ApiError> {
+    load_channel(app, id).await?.ok_or_else(forbidden)?;
+    let raw = change
+        .origins
+        .or(change.allowed_origins)
+        .ok_or_else(|| ApiError::bad("Provide the allowed origins list."))?;
+    let available = approved_network_origins(app);
+    let proposed = parse_network_origins(&raw, &available)?;
+    let current_revision = network_revision(app, Some(id)).await?;
+    if change.revision != current_revision {
+        return Err(conflict());
+    }
+    let current: BTreeSet<String> = rules_for(app, "channel_network_rules", Some(id))
+        .await?
+        .into_iter()
+        .collect();
+    let workspace_origins: BTreeSet<String> = rules_for(app, "workspace_network_rules", None)
+        .await?
+        .into_iter()
+        .collect();
+    let mut preview = network_preview(app, Some(id), &current, &proposed, &available).await?;
+    preview["revision"] = json!(current_revision);
+    preview["workspace"] = json!({
+        "origins": workspace_origins,
+        "restricted": !workspace_origins.is_empty(),
+    });
+    preview["effective_origins"] = json!(effective_network(
+        &effective_network(&proposed, &available),
+        &effective_network(&workspace_origins, &available),
+    ));
+    if force_preview || change.preview == Some(true) {
+        return Ok(Json(preview));
+    }
+    let mut tx = app.db.begin().await?;
+    let locked: i64 = sqlx::query_scalar(
+        "SELECT network_revision FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR UPDATE",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(forbidden)?;
+    if locked != current_revision {
+        return Err(conflict());
+    }
+    sqlx::query(
+        "DELETE FROM channel_network_rules WHERE team_id=$1 AND generation=$2 AND channel=$3",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    for origin in &proposed {
+        sqlx::query(
+            "INSERT INTO channel_network_rules(team_id,generation,channel,origin) VALUES($1,$2,$3,$4)",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(id)
+        .bind(origin)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let revision: i64 = sqlx::query_scalar(
+        "UPDATE channel_settings SET network_revision=network_revision+1\n         WHERE team_id=$1 AND generation=$2 AND channel=$3 RETURNING network_revision",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO network_policy_audit(team_id,generation,channel,actor,revision,outcome,reason)\n         VALUES($1,$2,$3,$4,$5,'updated','channel')",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(id)
+    .bind(actor)
+    .bind(revision)
+    .execute(&mut *tx)
+    .await?;
+    audit(
+        &mut tx,
+        &app.config.team_id,
+        actor,
+        "network.policy.channel",
+    )
+    .await?;
+    tx.commit().await?;
+    preview["preview"] = json!(false);
+    preview["revision"] = json!(revision);
+    preview["unrestricted"] = json!(proposed.is_empty());
+    preview["restricted"] = json!(!proposed.is_empty());
+    Ok(Json(preview))
 }
 
 #[cfg(test)]

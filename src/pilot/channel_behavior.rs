@@ -431,3 +431,177 @@ async fn sleeping_smart_and_every_conversation_admission(db: PgPool) -> Result<(
     assert_eq!(runs, 2);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn network_restrictions_preview_version_intersection_and_access(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let u1 = auth::test_headers(&p.app, "U1").await;
+    let u2 = auth::test_headers(&p.app, "U2").await;
+    let workspace_allows_api =
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app").await?;
+    assert!(
+        workspace_allows_api,
+        "no restrictions preserves approved behavior"
+    );
+    // Member cannot read or edit admin-only restrictions.
+    let (status, _, _) = call(&p.app, &u2, Method::GET, "/api/workspace/network", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Unapproved origins cannot be added.
+    let (status, bad, _) = call(
+        &p.app,
+        &u1,
+        Method::POST,
+        "/api/workspace/network",
+        Some(json!({"revision": 1, "origins": ["https://evil.example"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    // Exploring a different port is not approved and is rejected by the editor.
+    let (status, bad_port, _) = call(
+        &p.app,
+        &u1,
+        Method::POST,
+        "/api/workspace/network",
+        Some(json!({"revision": 1, "origins": ["https://api.linear.app:8443"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_port}");
+    // Preview shows affected plugins and channels without persisting.
+    let (status, preview, _) = call(
+        &p.app,
+        &u1,
+        Method::POST,
+        "/api/workspace/network/preview",
+        Some(json!({"revision": 1, "origins": ["https://mcp.linear.app"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["preview"], true);
+    assert_eq!(preview["revision"], 1);
+    assert!(
+        preview["affected_plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["plugin"] == "linear")
+    );
+    assert!(
+        preview["affected_channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "C1")
+    );
+    assert!(
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?,
+        "preview must not persist"
+    );
+    // Commit workspace restriction; unrelated approved origins become denied.
+    let (status, workspace, _) = call(
+        &p.app,
+        &u1,
+        Method::POST,
+        "/api/workspace/network",
+        Some(
+            json!({"revision": 1, "origins": ["https://api.linear.app", "https://mcp.linear.app"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{workspace}");
+    assert_eq!(workspace["revision"], 2);
+    assert_eq!(workspace["restricted"], true);
+    assert!(
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app").await?
+    );
+    assert!(!crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?);
+    assert!(
+        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app:8443")
+            .await?
+    );
+    // Channel restriction intersects workspace; channel deny wins.
+    let (status, channel, _) = call(
+        &p.app,
+        &u1,
+        Method::POST,
+        "/api/channels/C1/network",
+        Some(json!({"revision": 1, "origins": ["https://mcp.linear.app"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{channel}");
+    assert_eq!(channel["revision"], 2);
+    assert!(
+        !crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app").await?
+    );
+    assert!(
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://mcp.linear.app").await?
+    );
+    // Stale policy preview cannot commit.
+    let (status, stale, _) = call(
+        &p.app,
+        &u1,
+        Method::POST,
+        "/api/channels/C1/network",
+        Some(json!({"revision": 1, "origins": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    // Access view agrees with policy: member sees only effective destination;
+    // admin sees the denied one with policy provenance.
+    let (status, member_view, _) =
+        call(&p.app, &u2, Method::GET, "/api/channels/C1/access", None).await;
+    assert_eq!(status, StatusCode::OK, "{member_view}");
+    let member_dest = member_view["destinations"].as_array().unwrap();
+    assert!(member_dest.iter().any(|d| d["host"] == "mcp.linear.app"));
+    assert!(member_dest.iter().all(|d| d["host"] != "api.linear.app"));
+    assert_eq!(member_view["policy"]["channel"]["restricted"], true);
+    assert_eq!(member_view["policy"]["workspace"]["restricted"], true);
+    let (status, admin_view, _) =
+        call(&p.app, &u1, Method::GET, "/api/channels/C1/access", None).await;
+    assert_eq!(status, StatusCode::OK, "{admin_view}");
+    let denied = admin_view["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["host"] == "api.linear.app")
+        .expect("admin sees denied destination");
+    assert_eq!(denied["policy"]["allowed"], false);
+    assert!(
+        denied["policy"]["denied_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "channel")
+    );
+    // Removing restrictions broadens only within the approved ceiling.
+    let (status, cleared_channel, _) = call(
+        &p.app,
+        &u1,
+        Method::POST,
+        "/api/channels/C1/network",
+        Some(json!({"revision": 2, "origins": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared_channel}");
+    assert!(
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app").await?
+    );
+    let (status, cleared_workspace, _) = call(
+        &p.app,
+        &u1,
+        Method::POST,
+        "/api/workspace/network",
+        Some(json!({"revision": 2, "origins": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared_workspace}");
+    assert!(crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://sentry.io").await?);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM network_policy_audit WHERE team_id='T1' AND outcome='updated'",
+    )
+    .fetch_one(&p.app.db)
+    .await?;
+    assert!(audits >= 4);
+    Ok(())
+}

@@ -725,3 +725,18 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON channel_behavior_audit TO hoot_app;
 Instructions and workspace guidance use the existing workspace encryption key and key ID with authenticated encryption. Raw tables, audit rows, queue proposals and logs contain ciphertext or changed field names, never instruction text. Keep backups and the key protected together. Changing the key without re-encrypting makes guidance unreadable.
 
 **Rolling upgrade and rollback.** Apply 0047 first, then start all replicas on the new release. Older replicas may ignore the new rows and keep using legacy reply modes; drain queued turns and pending approvals before switching traffic if all replicas must agree on new modes. To roll back, stop newer replicas, back up PostgreSQL, and run [the 0047 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0047_channel_behavior.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary. The rollback maps sleeping Smart and every-conversation channels back to legacy Smart settings and removes encrypted guidance. Restore from backup if you need to retain the new tables. Restricted service grants for tables introduced after 0016 remain additive; no provider-specific migration is required for installed plugins or hosted MCP apps.
+
+### Optional outbound destination restrictions (0048)
+
+Migration 0048 adds workspace and channel network rule tables plus content-free policy audit rows. Empty rule sets preserve the existing approved plugin behavior. When a workspace rule set is present, only listed exact HTTPS origins may be called; when a channel rule set is present, it intersects the workspace set and an omitted origin is denied even if the workspace allows it. Origins must match an approved plugin operation origin; documentation links are never accepted as network grants.
+
+Apply 0048 with `hoot migrate` and add the runtime grants:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON workspace_network_rules, channel_network_rules TO hoot_app;
+GRANT SELECT, INSERT ON network_policy_audit TO hoot_app;
+```
+
+The broker checks the actual outbound origin before every send and allowed text redirect hop, including retries and hosted MCP, against live rules. OAuth sign-in and installation traffic stay separate and continue to use their existing reviewed destinations. Admin previews show affected plugins and channels; committing requires the current policy revision, so a stale preview cannot overwrite a newer change. Audit rows contain only fixed outcomes/reasons, actor, revision and safe references, never URLs or payloads.
+
+To roll back, stop newer replicas and run [the 0048 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0048_channel_network_policy.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary. Removing restrictions returns to the approved plugin ceiling; it never expands beyond reviewed grants and origins.

@@ -41,6 +41,27 @@ impl broker::Guard for Scope {
         }
         Ok(())
     }
+
+    async fn check_target(&self, url: &url::Url) -> Result<()> {
+        let origin = url.origin().ascii_serialization();
+        if crate::channels::network_allowed(
+            &self.app,
+            &self.job.team_id,
+            self.job.generation,
+            &self.job.channel,
+            &origin,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        let _ =
+            crate::channels::audit_network_denied(&self.app, &self.job, "destination_restricted")
+                .await;
+        Err(anyhow::anyhow!(
+            "destination restricted by workspace or channel policy"
+        ))
+    }
 }
 
 /// The encrypted field set and the channel approval must refer to the same

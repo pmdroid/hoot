@@ -74,6 +74,14 @@ export type Settings = {
     text?: string | null;
     updated_by?: string | null;
   };
+  workspace_network?: {
+    revision?: number;
+    origins?: string[];
+    restricted?: boolean;
+    available_origins?: string[];
+    effective_origins?: string[];
+  };
+  network_policy?: Settings["workspace_network"];
   linear?: string | null;
   datadog?: string | null;
   sentry: Source | null;

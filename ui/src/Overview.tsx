@@ -1,5 +1,5 @@
 import { AppCards, useApps } from "./AppSetup";
-import { WorkspaceGuidance } from "./Channels";
+import { NetworkPolicyEditor, WorkspaceGuidance } from "./Channels";
 import { Badge, Guide, Mark, Preview, names, useDashboard } from "./shared";
 import type { Page, Provider } from "./types";
 
@@ -44,11 +44,14 @@ export function Overview() {
       sentry,
       plugins,
       workspace_guidance,
+      workspace_network,
+      network_policy,
     },
     navigate,
     busy,
     session,
   } = useDashboard();
+  const networkSettings = workspace_network ?? network_policy;
   const connected = plugins?.filter((p) => p.connection).map((p) => p.name || p.plugin) ?? [];
   const steps = [
     ...useConnections(),
@@ -115,7 +118,27 @@ export function Overview() {
       </section>
       <Preview />
       {(session.role === "owner" || session.role === "admin") && (
-        <WorkspaceGuidance csrf={session.csrf} initial={workspace_guidance} />
+        <>
+          <WorkspaceGuidance csrf={session.csrf} initial={workspace_guidance} />
+          {networkSettings?.available_origins && (
+            <section className="panel pad stack" aria-label="Network restrictions">
+              <h2>Network restrictions</h2>
+              <p className="muted">
+                Restrict approved plugin destinations for every channel. Empty means approved plugin
+                operations remain allowed.
+              </p>
+              <NetworkPolicyEditor
+                key={"workspace-" + (networkSettings.revision ?? 0)}
+                csrf={session.csrf}
+                scope="workspace"
+                label="Workspace network restriction"
+                revision={networkSettings.revision ?? 1}
+                origins={networkSettings.origins ?? []}
+                available={networkSettings.available_origins}
+              />
+            </section>
+          )}
+        </>
       )}
     </div>
   );

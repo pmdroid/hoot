@@ -938,6 +938,34 @@ function General({
   );
 }
 
+type NetworkRuleState = {
+  restricted?: boolean;
+  revision?: number;
+  origins?: string[];
+};
+
+type NetworkPolicyData = {
+  ownership?: string;
+  policy_source?: string;
+  workspace?: NetworkRuleState;
+  channel?: NetworkRuleState;
+  effective_origins?: string[];
+  available_origins?: string[];
+};
+
+type AccessDestination = {
+  host?: string;
+  port?: number;
+  scheme?: string;
+  plugins?: Array<{ plugin?: string; name?: string; operation?: string }>;
+  policy?: {
+    allowed?: boolean;
+    denied_by?: string[];
+    workspace?: { restricted?: boolean; allowed?: boolean; revision?: number };
+    channel?: { restricted?: boolean; allowed?: boolean; revision?: number };
+  };
+};
+
 type AccessEntry = {
   plugin: string;
   name: string;
@@ -969,13 +997,10 @@ function AccessTab({
   const path = "channels/" + encodeURIComponent(channel) + "/access";
   const { data, error, loading, retry } = useChannelResource<{
     entries?: AccessEntry[];
-    destinations?: Array<{
-      host?: string;
-      port?: number;
-      scheme?: string;
-      plugins?: Array<{ plugin?: string; name?: string; operation?: string }>;
-    }>;
+    destinations?: AccessDestination[];
     links?: Array<{ host?: string; port?: number; responsible_plugin?: string }>;
+    policy?: NetworkPolicyData;
+    admin?: boolean;
     unknown?: boolean;
   }>(csrf, path, null, onDenied);
   if (loading) return <p role="status">Loading effective access…</p>;
@@ -1044,6 +1069,57 @@ function AccessTab({
           ))}
         </ul>
       )}
+      {data?.policy && (
+        <section className="panel pad stack" aria-label="Network policy">
+          <h2>Network policy</h2>
+          <p className="muted">
+            {data.policy.policy_source ??
+              "Approved plugin operations are narrowed by workspace and channel restrictions; a deny wins."}
+          </p>
+          <p>
+            Ownership: {data.policy.ownership ?? "approved plugins"} · Workspace{" "}
+            {data.policy.workspace?.restricted ? "restricted" : "unrestricted"} · Channel{" "}
+            {data.policy.channel?.restricted ? "restricted" : "unrestricted"}
+          </p>
+          {data.admin && data.policy.available_origins && (
+            <div className="stack">
+              <NetworkPolicyEditor
+                key={
+                  "channel-" +
+                  channel +
+                  "-" +
+                  (data.policy.channel?.revision ?? 0) +
+                  "-" +
+                  (data.policy.workspace?.revision ?? 0)
+                }
+                csrf={csrf}
+                scope="channel"
+                channel={channel}
+                label="Channel restriction"
+                revision={data.policy.channel?.revision ?? 1}
+                origins={data.policy.channel?.origins ?? []}
+                available={data.policy.available_origins}
+                onChanged={retry}
+              />
+              <NetworkPolicyEditor
+                key={
+                  "workspace-" +
+                  (data.policy.workspace?.revision ?? 0) +
+                  "-" +
+                  (data.policy.channel?.revision ?? 0)
+                }
+                csrf={csrf}
+                scope="workspace"
+                label="Workspace restriction"
+                revision={data.policy.workspace?.revision ?? 1}
+                origins={data.policy.workspace?.origins ?? []}
+                available={data.policy.available_origins}
+                onChanged={retry}
+              />
+            </div>
+          )}
+        </section>
+      )}
       <h2>Request destinations</h2>
       {data?.destinations?.length ? (
         <ul className="plain stack">
@@ -1059,7 +1135,14 @@ function AccessTab({
                     (plugin.name ?? plugin.plugin ?? "Plugin") +
                     (plugin.operation ? ` (${plugin.operation})` : ""),
                 )
-                .join(", ")}
+                .join(", ")}{" "}
+              {destination.policy ? (
+                <span className="badge">
+                  {destination.policy.allowed === false
+                    ? "Restricted by " + (destination.policy.denied_by?.join(" and ") || "policy")
+                    : "Allowed by policy"}
+                </span>
+              ) : null}
             </li>
           ))}
         </ul>
@@ -1353,6 +1436,154 @@ function ActivityTab({
         </div>
       )}
     </section>
+  );
+}
+
+export function NetworkPolicyEditor({
+  csrf,
+  scope,
+  channel,
+  label,
+  revision,
+  origins,
+  available,
+  onChanged,
+}: {
+  csrf: string;
+  scope: "workspace" | "channel";
+  channel?: string;
+  label: string;
+  revision: number;
+  origins: string[];
+  available: string[];
+  onChanged?: () => void;
+}) {
+  const [selected, setSelected] = useState<string[]>(origins);
+  const [currentRevision, setCurrentRevision] = useState(revision);
+  const [preview, setPreview] = useState<{
+    affected_plugins?: Array<{ plugin?: string; name?: string }>;
+    affected_channels?: Array<{ id?: string; name?: string }>;
+    added_origins?: string[];
+    removed_origins?: string[];
+    revision?: number;
+  }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
+  const base =
+    scope === "workspace"
+      ? "workspace/network"
+      : `channels/${encodeURIComponent(channel ?? "")}/network`;
+  function toggle(origin: string) {
+    setPreview(undefined);
+    setNotice(undefined);
+    setSelected((current) =>
+      current.includes(origin) ? current.filter((o) => o !== origin) : [...current, origin].sort(),
+    );
+  }
+  async function requestPreview() {
+    if (busy) return;
+    setBusy(true);
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      const result = await client(new AbortController().signal, csrf)<typeof preview>(
+        base + "/preview",
+        { revision: currentRevision, origins: selected },
+      );
+      setPreview(result);
+    } catch (e) {
+      setPreview(undefined);
+      if (e instanceof ApiError && e.status === 409) {
+        setError("Network policy changed elsewhere. Reload to get the latest revision.");
+      } else setError(message(e, "Could not preview network restriction."));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function confirm() {
+    if (busy) return;
+    setBusy(true);
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      const result = await client(new AbortController().signal, csrf)<{
+        revision?: number;
+        preview?: boolean;
+      }>(base, { revision: currentRevision, origins: selected });
+      setCurrentRevision(result.revision ?? currentRevision + 1);
+      setPreview(undefined);
+      setNotice("Network restriction saved.");
+      onChanged?.();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        setError("Network policy changed elsewhere. Reload before confirming again.");
+      } else setError(message(e, "Could not save network restriction."));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <details className="network-editor">
+      <summary>{label}</summary>
+      <p className="muted">
+        {selected.length
+          ? "Only checked approved origins are permitted. Workspace and channel restrictions intersect; a deny wins."
+          : "No restriction here: approved plugin origins remain allowed (subject to the other scope)."}
+      </p>
+      <div className="stack">
+        {available.map((origin) => (
+          <label key={origin} className="tight">
+            <input
+              type="checkbox"
+              checked={selected.includes(origin)}
+              disabled={busy}
+              onChange={() => toggle(origin)}
+            />{" "}
+            <code>{origin}</code>
+          </label>
+        ))}
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
+      <div className="actions">
+        <button type="button" className="button" disabled={busy} onClick={requestPreview}>
+          Preview restriction change
+        </button>
+      </div>
+      {preview && (
+        <div className="stack preview-scope" role="status">
+          <strong>Preview revision {preview.revision}</strong>
+          <p>
+            Affected plugins:{" "}
+            {preview.affected_plugins?.length
+              ? preview.affected_plugins.map((plugin) => plugin.name ?? plugin.plugin).join(", ")
+              : "none"}
+          </p>
+          <p>
+            Affected channels:{" "}
+            {preview.affected_channels?.length
+              ? preview.affected_channels
+                  .map((item) => "#" + (item.name ?? item.id) + " (" + item.id + ")")
+                  .join(", ")
+              : "none"}
+          </p>
+          <div className="actions">
+            <button type="button" className="button primary" disabled={busy} onClick={confirm}>
+              Confirm restriction change
+            </button>
+            <button
+              type="button"
+              className="button"
+              disabled={busy}
+              onClick={() => setPreview(undefined)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+    </details>
   );
 }
 

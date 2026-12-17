@@ -341,6 +341,9 @@ impl std::error::Error for Uncertain {}
 #[async_trait::async_trait]
 pub(crate) trait Guard: Send + Sync {
     async fn check(&self) -> Result<()>;
+    async fn check_target(&self, _url: &Url) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) struct Broker {
@@ -450,6 +453,13 @@ impl Broker {
         Ok(())
     }
 
+    async fn check_target(&self, url: &Url) -> Result<()> {
+        if let Some(guard) = &self.guard {
+            guard.check_target(url).await?;
+        }
+        Ok(())
+    }
+
     async fn accept_step(&self) -> Result<()> {
         if let Some(runtime) = &self.runtime {
             runtime.check().await?;
@@ -514,7 +524,9 @@ impl Broker {
         let input = json!({"operation": operation, "args": args, "results": []});
         let step = source.run(input.clone()).await?;
         self.accept_step().await?;
-        Self::validate(resource, declaration, operation, op, step, input, source)
+        let planned = Self::validate(resource, declaration, operation, op, step, input, source)?;
+        self.check_target(&planned.url).await?;
+        Ok(planned)
     }
 
     fn validate(
@@ -727,6 +739,7 @@ impl Broker {
             .context("undeclared operation")?;
         loop {
             self.check().await?;
+            self.check_target(&planned.url).await?;
             let headers = credential::headers_for(
                 self,
                 declaration,
@@ -888,6 +901,7 @@ impl Broker {
         receipt: &str,
         headers: &[(String, Zeroizing<String>)],
     ) -> Result<Value> {
+        self.check_target(&planned.url).await?;
         self.store()?
             .begin_write(&Receipt {
                 id: receipt,
@@ -935,6 +949,9 @@ impl Broker {
         planned: &Planned,
         headers: &[(String, Zeroizing<String>)],
     ) -> Result<(Value, String), Failure> {
+        self.check_target(&planned.url)
+            .await
+            .map_err(Failure::Rejected)?;
         let mut req = self
             .http
             .request(planned.method.clone(), self.wire(&planned.url))
@@ -1007,6 +1024,9 @@ impl Broker {
                     .and_then(|value| value.to_str().ok())
                     .and_then(|location| redirect_target(location, text))
                     .ok_or_else(|| Failure::Unknown(anyhow!("unauthorized redirect")))?;
+                self.check_target(&target)
+                    .await
+                    .map_err(Failure::Rejected)?;
                 if let Some(runtime) = &self.runtime {
                     runtime.check().await.map_err(Failure::Rejected)?;
                 }

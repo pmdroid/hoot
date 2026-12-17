@@ -108,6 +108,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
         .collect();
     let forms = credentials::forms(app).await?;
     let workspace_guidance = crate::channels::workspace_guidance_json(app).await?;
+    let workspace_network = crate::channels::workspace_network_json(app).await?;
     let configured = |id: &str| {
         forms
             .iter()
@@ -116,6 +117,8 @@ async fn response(app: &App, w: &Workspace) -> Response {
     Ok(Json(json!({
         "credential_forms":forms,
         "workspace_guidance": workspace_guidance,
+        "workspace_network": workspace_network,
+        "network_policy": workspace_network,
         "plugins":plugins,
         "channels":channels,
         "revision": w.revision,

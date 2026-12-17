@@ -125,8 +125,23 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
                 status: "approved",
               },
             ],
-            destinations: [{ host: "api.linear.app", port: 443, plugins: [{ name: "Linear" }] }],
+            destinations: [
+              {
+                host: "api.linear.app",
+                port: 443,
+                plugins: [{ name: "Linear" }],
+                policy: { allowed: true },
+              },
+            ],
             links: [{ host: "linear.app", port: 443, responsible_plugin: "linear" }],
+            admin: false,
+            policy: {
+              ownership: "approved_plugins",
+              workspace: { restricted: false, revision: 1, origins: [] },
+              channel: { restricted: false, revision: 1, origins: [] },
+              effective_origins: ["https://api.linear.app"],
+              available_origins: ["https://api.linear.app"],
+            },
           },
         });
       if (path === "/api/channels/C123/scheduled") return route.fulfill({ json: { items: [] } });

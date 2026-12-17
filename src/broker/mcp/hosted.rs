@@ -206,6 +206,7 @@ async fn dispatch(
 ) -> Result<Value, Failure> {
     if let Some(g) = guard {
         g.check().await.map_err(Failure::Rejected)?;
+        g.check_target(&plan.url).await.map_err(Failure::Rejected)?;
     }
     let mut body = plan.body.clone().ok_or_else(invalid)?;
     let params = body["params"].as_object_mut().ok_or_else(invalid)?;

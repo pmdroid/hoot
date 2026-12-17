@@ -485,3 +485,9 @@ input[type=file] { padding: 8px }
   .channel-tabs a { flex: 1 1 calc(50% - 0.35rem); text-align: center; }
   .channel-list small { margin-left: 0; width: 100%; }
 }
+
+.network-editor summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+.network-editor { padding: 0.5rem 0; }

@@ -395,3 +395,72 @@ async fn changed_write_or_reconnected_account_requires_fresh_approval(db: PgPool
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn network_restrictions_gate_broker_transport_and_channel_deny_wins(
+    db: PgPool,
+) -> Result<()> {
+    let (p, _, log) = fixture(db).await?;
+    // A workspace restriction that excludes the plugin origin stops the request
+    // before any outbound transport.
+    sqlx::query(
+        "INSERT INTO workspace_network_rules(team_id,generation,origin)\n         VALUES('T1',1,'https://blocked.example')",
+    )
+    .execute(&p.app.db)
+    .await?;
+    choose(&p, "http_fixture_items", json!({"project":"p1"}));
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("No access."));
+    p.ask(1, "U1", "List items").await?;
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "denied origin made a request"
+    );
+    // Allow the exact approved origin and confirm the request proceeds.
+    sqlx::query("DELETE FROM workspace_network_rules WHERE team_id='T1'")
+        .execute(&p.app.db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO workspace_network_rules(team_id,generation,origin)\n         VALUES('T1',1,'https://api.fixture.example')",
+    )
+    .execute(&p.app.db)
+    .await?;
+    choose(&p, "http_fixture_items", json!({"project":"p1"}));
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Listed."));
+    p.ask(2, "U1", "List items again").await?;
+    let before_deny = log.lock().unwrap().len();
+    assert!(before_deny >= 1);
+    // A different port is denied by the channel restriction and deny wins over
+    // the workspace allowance.
+    sqlx::query(
+        "INSERT INTO channel_network_rules(team_id,generation,channel,origin)\n         VALUES('T1',1,'C1','https://api.fixture.example:8443')",
+    )
+    .execute(&p.app.db)
+    .await?;
+    choose(&p, "http_fixture_items", json!({"project":"p1"}));
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Blocked."));
+    p.ask(3, "U1", "List items blocked").await?;
+    assert_eq!(
+        log.lock().unwrap().len(),
+        before_deny,
+        "channel deny must win"
+    );
+    let denied: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM network_policy_audit WHERE outcome='denied'")
+            .fetch_one(&p.app.db)
+            .await?;
+    assert!(denied >= 2);
+    Ok(())
+}
