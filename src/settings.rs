@@ -63,7 +63,6 @@ pub fn routes() -> Router<App> {
         .route("/api/apps", get(apps::list))
         .route("/api/channel", post(preview))
         .route("/api/channel/actions", post(approvals::configure))
-        .route("/api/channels", get(channels))
         .route("/api/models", post(models))
         .route("/api/settings/credentials", post(credentials::save))
         .route("/api/settings/test", post(test))
@@ -92,7 +91,7 @@ fn stale() -> ApiError {
 }
 
 async fn response(app: &App, w: &Workspace) -> Response {
-    let channels:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',channel,'name',name,'active',active,'reply_mode',reply_mode,'pending_sources',pending_sources)
+    let channels:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',channel,'name',name,'active',active,'reply_mode',reply_mode,'pending_sources',pending_sources,'lock_mode',lock_mode,'lock_instructions',lock_instructions)
         FROM channel_settings WHERE team_id=$1 AND generation=$2 ORDER BY name,channel")
         .bind(&w.team_id).bind(w.generation).fetch_all(&app.db).await?;
     let plugins: Vec<_> = crate::registry::dashboard::installed_apps(app)
@@ -108,6 +107,8 @@ async fn response(app: &App, w: &Workspace) -> Response {
         })
         .collect();
     let forms = credentials::forms(app).await?;
+    let workspace_guidance = crate::channels::workspace_guidance_json(app).await?;
+    let workspace_network = crate::channels::workspace_network_json(app).await?;
     let configured = |id: &str| {
         forms
             .iter()
@@ -115,6 +116,9 @@ async fn response(app: &App, w: &Workspace) -> Response {
     };
     Ok(Json(json!({
         "credential_forms":forms,
+        "workspace_guidance": workspace_guidance,
+        "workspace_network": workspace_network,
+        "network_policy": workspace_network,
         "plugins":plugins,
         "channels":channels,
         "revision": w.revision,
@@ -928,14 +932,6 @@ struct ChannelRequest {
     channel: String,
 }
 
-async fn channels(State(app): State<App>, headers: HeaderMap) -> Response {
-    auth::require(&app, &headers, false).await?;
-    let channels = app.slack.channels().await.map_err(|_| {
-        ApiError::bad("Could not list Slack channels. Enter an internal public channel ID.")
-    })?;
-    Ok(Json(json!({ "channels": channels })))
-}
-
 async fn channel(app: &App, id: &str) -> Result<crate::Channel, ApiError> {
     app.slack
         .channel(id, None)
@@ -1133,8 +1129,8 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(stale)?;
-    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
-        VALUES($1,$2,$3,$4,true,$5,$6,$7) ON CONFLICT(team_id,generation,channel)
+    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources,lock_mode,lock_instructions,last_engagement_at)
+        VALUES($1,$2,$3,$4,true,$5,$6,$7,false,false,clock_timestamp()) ON CONFLICT(team_id,generation,channel)
         DO UPDATE SET active=true,name=excluded.name,scope_revision=excluded.scope_revision,
         reply_mode=excluded.reply_mode,pending_sources=excluded.pending_sources")
         .bind(&saved.team_id).bind(saved.generation).bind(&saved.channel).bind(verified.name)

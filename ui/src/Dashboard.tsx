@@ -176,6 +176,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
               {label}
             </button>
           ))}
+          <a href="/?channels">Channels</a>
           <Guide />
         </nav>
         <div className="row account">

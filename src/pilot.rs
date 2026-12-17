@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 use tower::ServiceExt;
 
 mod approvals;
+mod channel_behavior;
 mod checkpoints;
 mod idle;
 mod plans;
@@ -1987,7 +1988,17 @@ async fn slack_channel_read_request_uses_native_behavior_tool_and_button(db: PgP
             .unwrap();
         assert_eq!(
             tool["function"]["parameters"]["properties"]["mode"]["enum"],
-            json!(["smart", "mentions", "all", "threads", "quiet", "resume"])
+            json!([
+                "smart",
+                "mentions",
+                "all",
+                "threads",
+                "quiet",
+                "resume",
+                "smart_sleeping",
+                "every_conversation",
+                "inspect"
+            ])
         );
     }
     let mut click = json!({"type":"interactive","envelope_id":"approval","payload":{

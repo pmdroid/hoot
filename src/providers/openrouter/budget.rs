@@ -81,6 +81,7 @@ pub(crate) struct Budget {
     pub(crate) history: Option<Arc<crate::worker::Initial>>,
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
     pub(crate) recall_session: Option<Arc<crate::recall::Session>>,
+    pub(crate) behavior_guidance: Option<String>,
 }
 
 impl Budget {
@@ -91,6 +92,7 @@ impl Budget {
             history: None,
             recall: None,
             recall_session: None,
+            behavior_guidance: None,
             deadline,
             tools,
             stats,

@@ -13,7 +13,7 @@ export type Page =
   | AppPage;
 export type Member = { actor: string; name: string; role?: string };
 export type Session = Member & {
-  role: "owner" | "admin" | "claim" | "denied";
+  role: "owner" | "admin" | "member" | "claim" | "denied";
   csrf: string;
   admins: Member[];
   team: string;
@@ -50,7 +50,13 @@ export type ChannelPlugin = {
 export type Settings = {
   plugins?: ChannelPlugin[];
   credential_forms?: CredentialForm[];
-  channels?: (Channel & { active: boolean; reply_mode: string; pending_sources: Provider[] })[];
+  channels?: (Channel & {
+    active: boolean;
+    reply_mode: string;
+    pending_sources: Provider[];
+    lock_mode?: boolean;
+    lock_instructions?: boolean;
+  })[];
   pending_sources?: Provider[];
   active: boolean;
   revision: number;
@@ -61,7 +67,21 @@ export type Settings = {
   linear_oauth_available?: boolean;
   linear_oauth?: boolean;
   linear_writes?: boolean;
-  reply_mode?: "smart" | "mentions" | "threads" | "all";
+  reply_mode?: "smart" | "mentions" | "threads" | "all" | "smart_sleeping" | "every_conversation";
+  workspace_guidance?: {
+    revision?: number;
+    instructions?: string | null;
+    text?: string | null;
+    updated_by?: string | null;
+  };
+  workspace_network?: {
+    revision?: number;
+    origins?: string[];
+    restricted?: boolean;
+    available_origins?: string[];
+    effective_origins?: string[];
+  };
+  network_policy?: Settings["workspace_network"];
   linear?: string | null;
   datadog?: string | null;
   sentry: Source | null;

@@ -262,3 +262,25 @@ At the scheduled time Hoot starts a fresh turn with the available thread history
 Concurrent reads in one queue lease share a successful Slack membership check for up to 30 seconds. Membership changes can take that long to affect an active read. Delivery and subsequent claims check again. Database grants, connection changes and lease checks remain live.
 
 Audience lookups retry the affected request, including the current roster page, up to three attempts within the deadline. If Slack keeps throttling, Hoot withholds the answer and attempts a private notice with the run reference. Look for `reason="slack_rate_limited"` and `notified=false` if Slack also rejected that notice.
+
+### Channel behavior, instructions and effective access
+
+Open **Channels** from the dashboard, or follow a stable link such as `/?channel=C123&tab=general`. Authorized channel members can view channel context and edit unlocked participation or channel instructions without loading global workspace settings. Workspace owners and admins can edit workspace guidance in **Workspace settings**, change per-field locks, and inspect excluded access entries. Admins without Slack channel membership still retain setup rights but cannot see member-only channel content.
+
+Participation modes:
+
+- **Mentions** remains the default: Hoot replies only when mentioned, except immediate stop-reading and explicit thread rules.
+- **Smart — always awake** preserves the existing continuously evaluated selective triage; legacy Smart upgrades map to this mode without changing intake.
+- **Smart — sleeps after inactivity** performs selective Smart triage until the configured inactivity window (seven days by default) elapses. An eligible explicit mention wakes it and refreshes the engagement clock. Ambient chatter cannot extend the window; declined responses, retries, reactions, scheduled prompts and watches do not refresh it. While sleeping, ambient messages are ignored before model calls, thread fetches, progress updates or reactions. Scheduled reminders and immediate opt-out still work.
+- **Every conversation** starts one run for each eligible top-level human message and then follows ordinary active-thread rules for replies. A reply does not start a second root.
+- **Threads** and **All** retain their legacy scopes; changing modes can increase model calls and cost.
+
+Channel instructions are encrypted at rest and are context for the next authorized run, including follow-ups, summaries, scheduled reads and event-driven turns. Workspace guidance bounds channel guidance. Both are labeled lower-trust context and can never add tools, change recipients, skip write approvals or widen permissions; host policy and the current human request remain authoritative. Saving a preview in Slack keeps the requester as the only person who can confirm it, uses private review details, and fails if another edit or an admin lock changed the revision. Clearing channel instructions retains workspace guidance.
+
+The **Tools & access** tab shows approved grants with source, freshness, resource scope and whether writes need requester confirmation. It lists outbound request destinations separately from declared documentation links, exposes excluded entries only to admins, and shows an explicit unknown state instead of claiming access when policy or capability resolution fails. Excluded project names and credential values are never returned. **Memory** stays fixed to the selected channel for lists, direct notes and revisions. **Artifacts** lists delivered images with authenticated image routes and private no-store cache controls; raw HTML is never rendered. **Scheduled tasks**, **Triggers** and **Activity** show safe scoped metadata and never private prompts or raw payloads.
+
+### Optional network restrictions
+
+Owners and admins can optionally narrow approved plugin destinations by exact HTTPS origin (host and port) for the workspace or one channel in **Channels → Tools & access** or **Workspace settings → Network restrictions**. With no rules, approved plugin behavior is unchanged. A non-empty workspace rule set and a non-empty channel rule set intersect; a channel denial always wins. The editor accepts only origins already approved for a plugin operation, never documentation links, wildcard hosts or arbitrary URLs. Preview shows affected plugins and channels before confirmation and a stale preview fails if policy changed.
+
+The same live policy is enforced before preview planning and every outbound transport send, including retries, hosted MCP and allowed text redirect hops. OAuth and installation traffic remain separately classified. A denied request makes no outbound call and records a fixed safe reason. Clearing a restriction broadens access only within the parent ceiling and still requires confirmation.

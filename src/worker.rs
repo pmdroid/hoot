@@ -687,8 +687,8 @@ async fn read_with_limits(
     if !job.mention
         && job.watch_parent.is_none()
         && !crate::actions::stop_reading(&job.text)
-        && let Some(workspace) =
-            Some(queue::live_workspace(app, job).await?).filter(|w| w.reply_mode == "smart")
+        && let Some(workspace) = Some(queue::live_workspace(app, job).await?)
+            .filter(|w| matches!(w.reply_mode.as_str(), "smart" | "smart_sleeping"))
         && !(follow_up(job) && initial.active() && learning::note_request(&job.text))
         && !addressed(app, job, &initial).await?
     {

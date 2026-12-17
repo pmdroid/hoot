@@ -92,15 +92,33 @@ impl Project {
             })
     }
 }
-const MODES: [&str; 6] = ["smart", "mentions", "all", "threads", "quiet", "resume"];
+const MODES: [&str; 9] = [
+    "smart",
+    "mentions",
+    "all",
+    "threads",
+    "quiet",
+    "resume",
+    "smart_sleeping",
+    "every_conversation",
+    "inspect",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(crate = "rig::schemars")]
 pub struct Mode {
-    /// Channel modes are smart (observe new messages and help selectively), mentions (wait for tags), all (answer every message) and threads (30-minute follow-ups). Thread-only modes are quiet (mute) and resume (unmute).
+    /// Channel modes are smart (observe new messages and help selectively), smart_sleeping (smart until inactivity sleeps it), every_conversation (start a thread for each eligible top-level message), mentions (wait for tags), all (answer every message), threads (30-minute follow-ups) and inspect (read current behavior). Thread-only modes are quiet (mute) and resume (unmute).
     #[schemars(extend("enum" = MODES))]
     pub mode: String,
+    /// Optional replacement channel guidance. At most 8,192 characters; no credentials or secrets. Requires confirmation for channel members unless locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", length(max = 8192), extend("x-maxUtf8Bytes" = 8192))]
+    pub instructions: Option<String>,
+    /// Clear channel guidance instead of replacing it. Cannot be combined with instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub clear_instructions: Option<bool>,
 }
 fn connections() -> Vec<&'static str> {
     [
@@ -224,7 +242,8 @@ impl Action {
         matches!(self, Self::Plugin(i) if i.writes)
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
-            || matches!(self, Self::Schedule(_) | Self::Behavior(_))
+            || matches!(self, Self::Schedule(_))
+            || matches!(self, Self::Behavior(m) if m.mode != "inspect")
     }
     pub fn valid(&self) -> bool {
         let text = |v: &str, max: usize| {
@@ -242,7 +261,13 @@ impl Action {
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
             Self::Project(p) => p.valid(),
-            Self::Behavior(m) => MODES.contains(&m.mode.as_str()),
+            Self::Behavior(m) => {
+                MODES.contains(&m.mode.as_str())
+                    && m.instructions
+                        .as_ref()
+                        .is_none_or(|v| v.chars().count() <= 8192 && v.len() <= 32768)
+                    && !(m.instructions.is_some() && m.clear_instructions == Some(true))
+            }
             Self::Manage(m) => {
                 connections().contains(&m.provider.as_str())
                     && OPERATIONS.contains(&m.operation.as_str())

@@ -412,6 +412,9 @@ where
     };
     let session = crate::recall::Session::new();
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
+    if let Some(scope) = scope.as_ref() {
+        budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
+    }
     budget.recall = recall_scope;
     budget.recall_session = budget.recall.as_ref().map(|_| session.clone());
     budget.history = input.history.cloned();

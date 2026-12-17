@@ -94,6 +94,7 @@ async fn send(
     let result = loop {
         if let Some(g) = guard {
             g.check().await?;
+            g.check_target(&plan.url).await?;
         }
         let request = req.try_clone().context("invalid workflow request")?;
         let response = if hosted {
