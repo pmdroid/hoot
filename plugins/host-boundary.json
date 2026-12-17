@@ -20,6 +20,7 @@
   "src/web.rs": 2,
   "ui/src/Activation.tsx": 38,
   "ui/src/AppSetup.tsx": 1,
+  "ui/src/Connections.tsx": 8,
   "ui/src/Dashboard.tsx": 12,
   "ui/src/ModelPicker.tsx": 1,
   "ui/src/OpenRouter.tsx": 3,
