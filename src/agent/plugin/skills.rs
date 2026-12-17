@@ -188,6 +188,18 @@ impl Catalog {
     }
 }
 
+#[cfg(test)]
+impl Catalog {
+    /// Guide IDs naming `tool`, root guides first, for scripted models.
+    pub(crate) fn guides_naming(&self, tool: &str) -> Vec<String> {
+        let mut guides: Vec<_> = (self.providers.iter().flat_map(|p| &p.guides))
+            .filter(|g| g.skill.tools.iter().any(|r| r.name == tool))
+            .collect();
+        guides.sort_by_key(|g| !g.skill.default);
+        guides.into_iter().map(|g| g.skill.id.clone()).collect()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Run {
     pub(super) dispatchers: HashSet<String>,

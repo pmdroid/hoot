@@ -97,8 +97,9 @@ async fn saved_pair_survives_restart_and_revocation_removes_the_tools(db: PgPool
     for value in ["AQAAAYvLog1", "AwAAAYvSpan1", "latest_ms_value"] {
         assert!(messages.contains(value), "{value}");
     }
-    for value in ["private", "fixture-secret", "41111111"] {
-        assert!(!messages.contains(value));
+    // The loaded Datadog guide may say "private"; fixture values are `private-…`.
+    for value in ["private-", "fixture-secret", "41111111"] {
+        assert!(!messages.contains(value), "{value}");
     }
     sqlx::query(
         "UPDATE channel_grants SET approved=false WHERE plugin_id='datadog' AND channel='C1'",

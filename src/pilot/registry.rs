@@ -856,6 +856,13 @@ async fn embedded_read_upgrade_keeps_grants_and_secrets(db: PgPool) -> Result<()
     Ok(())
 }
 
+/// Poll a run from a spawned task's shallow stack. The guide load adds a Rig
+/// round, which pushes this large debug test future past the default stack.
+async fn spawned(app: &App, job: &Job) -> Result<()> {
+    let (app, job) = (app.clone(), job.clone());
+    tokio::spawn(async move { worker::process(&app, &job).await }).await?
+}
+
 /// Built with the packaged CLI via `hoot init example --mcp` and `hoot build`.
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
@@ -1087,7 +1094,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         batch(&[("example_list", json!({}))]),
         batch(&[("example_call", json!({"name":"login"}))]),
     ]);
-    worker::process(&worker, &job).await?;
+    spawned(&worker, &job).await?;
     let send = queue::claim(&worker).await?.unwrap();
     assert!(queue::mark_sending(&worker, &send).await?);
     queue::confirm(&worker, &send, "100.000002").await?;
@@ -1095,7 +1102,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     event.mention = true;
     assert!(queue::admit(&worker, &event).await?);
     let confirm = queue::claim(&worker).await?.unwrap();
-    worker::process(&worker, &confirm).await?;
+    spawned(&worker, &confirm).await?;
     let (ticket, sealed): (uuid::Uuid, Vec<u8>) =
         sqlx::query_as("SELECT mcp_ticket,mcp_sealed FROM queue_runs WHERE id=$1")
             .bind(confirm.id)
@@ -1126,7 +1133,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         .extend([lookup, smart_reply("The authorized step finished.")]);
     let resumed = queue::claim(&worker).await?.unwrap();
     assert_eq!(resumed.id, confirm.id);
-    worker::process(&worker, &resumed).await?;
+    spawned(&worker, &resumed).await?;
     assert_eq!(
         sqlx::query_scalar::<_, String>(
             "SELECT status FROM plugin_write_receipts WHERE receipt_id=$1"
@@ -1147,7 +1154,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     crate::worker::resume::click(&worker, &click).await?;
     let delivery = queue::claim(&worker).await?.unwrap();
     assert_eq!(delivery.stage, Stage::Send);
-    worker::process(&worker, &delivery).await?;
+    spawned(&worker, &delivery).await?;
     assert!(queue::claim(&worker).await?.is_none());
     {
         let edits = p.slack.updates.lock().unwrap();
@@ -1200,7 +1207,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .await?;
         let poll = queue::claim(&worker).await?.unwrap();
         assert_eq!(poll.id, list_job.id);
-        worker::process(&worker, &poll).await?;
+        spawned(&worker, &poll).await?;
         if attempt == 0 {
             assert!(poll.paused.load(Ordering::Acquire));
         }
@@ -1220,7 +1227,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     assert!(!prompt.contains("sensitive-marker") && !prompt.contains("login-secret"));
     let send = queue::claim(&worker).await?.unwrap();
     assert_eq!(send.stage, Stage::Send);
-    worker::process(&worker, &send).await?;
+    spawned(&worker, &send).await?;
     for (n, cancel) in [(7, true), (9, false)] {
         let mut event = question(n, "U1", "inspect the gateway");
         event.mention = true;
@@ -1250,7 +1257,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         click["actions"][0]["action_id"] = json!("hoot_mcp_resume");
         crate::worker::resume::click(&worker, &click).await?;
         let stopped = queue::claim(&worker).await?.unwrap();
-        worker::process(&worker, &stopped).await?;
+        spawned(&worker, &stopped).await?;
         assert!(
             sqlx::query_scalar::<_, bool>(
                 "SELECT mcp_sealed IS NULL AND stage='cancelled' FROM queue_runs WHERE id=$1"
@@ -1285,7 +1292,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         batch(&[(&search, json!({}))]),
         smart_reply("Both reads completed."),
     ]);
-    worker::process(&worker, &job).await?;
+    spawned(&worker, &job).await?;
     let send = queue::claim(&worker).await?.unwrap();
     assert!(send.proposal.is_none());
     assert!(
@@ -1304,7 +1311,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .count(),
         2
     );
-    worker::process(&worker, &send).await?;
+    spawned(&worker, &send).await?;
     assert_eq!(
         sqlx::query_scalar::<_, i64>(receipts)
             .fetch_one(&db)
@@ -1340,7 +1347,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .lock()
             .unwrap()
             .push_back(smart_reply("Try the lookup."));
-        worker::process(&worker, &next).await?;
+        spawned(&worker, &next).await?;
         let prompt = p.providers.prompts.lock().unwrap().last().unwrap().clone();
         let input = prompt["messages"]
             .as_array()
@@ -1364,7 +1371,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
         assert_eq!(input.contains("example_call → search"), same_thread);
         assert!(!input.contains("sensitive-marker"));
         let send = queue::claim(&worker).await?.unwrap();
-        worker::process(&worker, &send).await?;
+        spawned(&worker, &send).await?;
     }
     for mode in ["read", "disabled", "read"] {
         change["revision"] = json!(workspace(&p.app).await?.revision);
