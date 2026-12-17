@@ -168,8 +168,7 @@ test("restricted admin searches and filters only authorized topics and channels"
   page,
   api,
 }) => {
-  await page.goto("/");
-  await page.getByRole("link", { name: "Memory" }).click();
+  await page.goto("/?memory");
   await expect(page.getByText("2 visible notes · 2 channels")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Runbooks" })).toBeVisible();
   await expect(page.locator("main")).not.toContainText(/restricted|C3/);

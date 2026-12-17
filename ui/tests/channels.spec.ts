@@ -446,8 +446,12 @@ test("unsaved channel edits are guarded before leaving", async ({ page }) => {
 test("mobile navigation closes on Escape and restores focus", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?channels");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
   const menu = page.getByRole("button", { name: "Menu" });
-  await menu.click();
+  await menu.focus();
+  await page.keyboard.press("Enter");
   await expect(menu).toHaveAttribute("aria-expanded", "true");
   await page.keyboard.press("Escape");
   await expect(menu).toHaveAttribute("aria-expanded", "false");
@@ -799,4 +803,17 @@ test("switching channel resets memory queries and details", async ({ page }) => 
   await page.getByRole("link", { name: "Memory" }).click();
   await expect(page.getByRole("button", { name: /Ops runbook/ })).toBeVisible();
   await expect(page.getByRole("heading", { level: 2, name: "Checkout" })).toHaveCount(0);
+});
+
+test("legacy channel tabs refresh safely", async ({ page }) => {
+  const routes: [string, RegExp][] = [
+    ["/?channel=C123&tab=scheduled", /first page/],
+    ["/?channel=C123&tab=triggers", /first watch/],
+    ["/?channel=C123&tab=artifacts", /No delivered artifacts/],
+    ["/?channel=C123&tab=activity", /R-ABC123/],
+  ];
+  for (const [url, text] of routes) {
+    await page.goto(url);
+    await expect(page.getByText(text).first()).toBeVisible();
+  }
 });

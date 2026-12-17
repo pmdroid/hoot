@@ -541,6 +541,18 @@ To roll back, stop workers, let outstanding approvals expire and run [the outbox
 
 Stop older workers before enabling multipart delivery. Apply migration 0029 with the migration role and restart all replicas on the same release. The existing queue_runs privileges cover the remaining rendered sections and per-part receipts. For rollback, drain pending multipart replies first, stop workers and run migrations/rollback/0029_slack_parts.sql with psql -1. The script refuses to discard pending parts.
 
+## Dashboard destinations
+
+The dashboard has one sidebar for Slack channels and workspace settings. Channel pages use
+`?channel=<id>&tab=<tab>` with General, Tools & access, Memory, Automations and Activity.
+The workspace has Connections (`?connections`) and Settings (`?settings=<section>`) with
+General, Intelligence, Administrators, Security and Advanced sections.
+
+Old links keep working on refresh: `?activation`, `?apps`, `?admins`, `?memory`, `?projects`
+and the channel tabs `scheduled`, `triggers` and `artifacts` all resolve to their replacement
+view. The sidebar remembers recently visited channels per team and signed-in actor, and clears
+them on sign-out.
+
 ## Install a plugin from Apps
 
 Apply migrations through 0031 and the service grants above on the shared database.
