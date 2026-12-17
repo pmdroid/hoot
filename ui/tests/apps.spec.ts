@@ -231,7 +231,7 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
     "M12 1L23 12L12 23L1 12Z",
   );
   await card(page, "Sample Agent").getByRole("button", { name: "Connect" }).click();
-  await expect(page).toHaveURL(/\/\?app=sample_agent$/);
+  await expect(page).toHaveURL(/connection=plugin(%3A|:)sample_agent/);
   await expect(page.locator('path[fill="#8056E5"]')).toBeVisible();
   for (const step of sample.guide) await expect(page.getByText(step)).toBeVisible();
   await expect(picker(page, "Organization")).toBeDisabled();
@@ -239,7 +239,10 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
   await expect(picker(page, "Repository")).toContainText("Choose organization first");
 
   // Validation runs before anything is sent and focuses the first problem.
-  await button(page, "Connect").click();
+  await page
+    .getByRole("dialog", { name: "Manage Sample Agent" })
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
   await expect(page.getByText("API key is required.")).toBeVisible();
   await expect(page.getByText("Organization is required.")).toBeVisible();
   await expect(page.getByText("Channel is required.")).toBeVisible();
@@ -321,7 +324,10 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
   await picker(page, "Channel").click();
   await page.getByRole("option", { name: "#incidents" }).click();
 
-  await button(page, "Connect").click();
+  await page
+    .getByRole("dialog", { name: "Manage Sample Agent" })
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
   await expect(page.getByText("Time limit in minutes must be between 5 and 120.")).toBeVisible();
   await page.getByLabel(/Time limit in minutes/).fill("45");
   await shot(page, "setup-desktop");
@@ -333,7 +339,10 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
     response: save.response,
     after: () => api.set(save.response as AppState),
   });
-  await button(page, "Connect").click();
+  await page
+    .getByRole("dialog", { name: "Manage Sample Agent" })
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
   await expect(page.getByText(/Sample Agent settings saved/)).toBeVisible();
   await expect(page.getByText("Stored ••••", { exact: true })).toBeVisible();
   const storage = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
@@ -1213,8 +1222,54 @@ test("manage keeps a stable connection destination across refresh", async ({ pag
   await page.goto("/");
   await page.getByRole("link", { name: "Connections" }).click();
   await card(page, "Sample Agent").getByRole("button", { name: "Connect" }).click();
-  await expect(page).toHaveURL(/[?&]app=sample_agent$/);
+  await expect(page).toHaveURL(/connection=plugin(%3A|:)sample_agent/);
   await page.reload();
-  await expect(page).toHaveURL(/[?&]app=sample_agent$/);
-  await expect(page.locator('path[fill="#8056E5"]')).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Manage Sample Agent" })).toBeVisible();
+});
+
+test("the connection drawer closes on Escape and restores focus", async ({ page, api }) => {
+  expect(api.apps.plugins.length).toBeGreaterThan(0);
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  const manage = card(page, "Sample Agent").getByRole("button", { name: "Connect" });
+  await manage.click();
+  const drawer = page.getByRole("dialog", { name: "Manage Sample Agent" });
+  await expect(drawer).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(drawer).toHaveCount(0);
+  await expect(manage).toBeFocused();
+});
+
+test("the drawer selection survives refresh", async ({ page, api }) => {
+  expect(api.apps.plugins.length).toBeGreaterThan(0);
+  await page.goto("/?connections&connection=plugin%3Asample_agent");
+  await expect(page.getByRole("dialog", { name: "Manage Sample Agent" })).toBeVisible();
+});
+
+test("uninstall cancellation retains the plugin", async ({ page, api }) => {
+  const installed = {
+    plugin: "queue",
+    source: "Local archive",
+    version: "2.0.0",
+    revision: 2,
+    state: "enabled",
+    channels: [],
+    writes: true,
+    oauth: true,
+    write_channels: [],
+    previous: "first",
+    connection: 1,
+  };
+  await page.route("**/api/apps/installs", (route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({ json: { pending: [], installed: [installed], workers: [] } })
+      : route.fallback(),
+  );
+  expect(api.apps.plugins.length).toBeGreaterThan(0);
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  await button(page, "Manage plugins").click();
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await button(page, "Uninstall").click();
+  await expect(button(page, "Uninstall")).toBeVisible();
 });
