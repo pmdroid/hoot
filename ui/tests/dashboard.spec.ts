@@ -740,8 +740,8 @@ test("pausing the workspace names the impact and cancel changes nothing", async 
 
 test("resuming the workspace preserves individually paused channels", async ({ page, api }) => {
   const pausedChannels = [
-    { id: "C123", name: "engineering", active: false },
-    { id: "C456", name: "ops", active: false },
+    { id: "C123", name: "engineering", active: false, reply_mode: "mentions", pending_sources: [] },
+    { id: "C456", name: "ops", active: false, reply_mode: "mentions", pending_sources: [] },
   ];
   api.settings = {
     ...live,
