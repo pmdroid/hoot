@@ -184,11 +184,11 @@ test("Slack sign-in still requires explicit confirmation to become owner", async
   await page.goto("/");
   await page.getByRole("link", { name: "Sign in with Slack" }).click();
   await expect(page.getByText("Become Hoot owner")).toBeVisible();
-  await expect(page.getByRole("link", { name: "Administrators" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Settings" })).toHaveCount(0);
   api.expectPost("claim", null, null);
   await button(page, /Claim ownership/).click();
   await expect(page.getByText("Setup checklist")).toBeVisible();
-  await expect(page.getByRole("link", { name: "Administrators" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Settings" })).toBeVisible();
 });
 
 test("a member without dashboard access cannot load workspace settings", async ({ page, api }) => {
@@ -280,7 +280,7 @@ test("admins can change the model without replacing the saved key or managing ow
   );
   await page.goto("/");
   await expect(page.getByText("Hoot is live")).toBeVisible();
-  await expect(page.getByRole("link", { name: "Administrators" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Settings" })).toBeVisible();
   await button(page, /OpenRouter/).click();
   await button(page, /Gemini Flash/).click();
   await button(page, /DeepSeek R1/).click();
@@ -781,4 +781,47 @@ test("members cannot invoke privileged security mutations", async ({ page, api }
   await page.goto("/?settings=security");
   await expect(page.getByText("Dashboard access required")).toBeVisible();
   await expect(page.getByRole("button", { name: "Pause Hoot" })).toHaveCount(0);
+});
+
+test("historical workspace links refresh to a safe page", async ({ page, api }) => {
+  api.settings = live;
+  const routes: [string, RegExp][] = [
+    ["/?connections", /^Connections/],
+    ["/?settings=general", /Workspace defaults/],
+    ["/?settings=intelligence", /^Connection$/],
+    ["/?settings=administrators", /Who manages Hoot\?/],
+    ["/?settings=security", /Workspace security/],
+    ["/?settings=advanced", /^Advanced$/],
+    ["/?activation", /Team replies/],
+  ];
+  for (const [url, text] of routes) {
+    if (url.includes("intelligence")) api.expectPost("models", {}, { models: [] });
+    await page.goto(url);
+    await expect(page.getByText(text).first()).toBeVisible();
+  }
+});
+
+test("workspace pages fit a phone", async ({ page, api }) => {
+  api.settings = live;
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const url of ["/?connections", "/?settings=general", "/?settings=security"]) {
+    await page.goto(url);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+      url,
+    ).toBe(true);
+  }
+});
+
+test("keyboard navigation reaches the workspace destinations", async ({ page, api }) => {
+  api.settings = live;
+  await page.goto("/?settings=general");
+  const labels: string[] = [];
+  for (let i = 0; i < 30 && !(labels.includes("Connections") && labels.includes("Settings")); i++) {
+    await page.keyboard.press("Tab");
+    const name = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
+    if (name) labels.push(name);
+  }
+  expect(labels).toContain("Connections");
+  expect(labels).toContain("Settings");
 });

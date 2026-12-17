@@ -230,13 +230,6 @@ export function Dashboard({
         channels={channels}
         current={current}
         workspace
-        more={[
-          ...(session.role === "owner"
-            ? [{ id: "admins", label: "Administrators", href: "/?settings=administrators" }]
-            : []),
-          { id: "memory", label: "Memory", href: "/?memory" },
-          { id: "projects", label: "Projects", href: "/?projects" },
-        ]}
         onNavigate={shellNavigate}
         onSignOut={logout}
       >
