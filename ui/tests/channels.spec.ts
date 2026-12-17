@@ -17,6 +17,10 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
     let anonymous = false;
     let revision = 1;
     let instructions = "";
+    let grants: Record<string, "disabled" | "read" | "write"> = {
+      linear: "read",
+      github: "read",
+    };
     const detail = () => ({
       id: "C123",
       name: "engineering",
@@ -96,7 +100,28 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
               { id: "C123", name: "engineering", active: true },
               { id: "C456", name: "ops", active: true },
             ],
-            plugins: [{ plugin: "linear", name: "Linear", channels: ["C123"], writes: false }],
+            plugins: [
+              {
+                plugin: "linear",
+                name: "Linear",
+                revision: 2,
+                connection: 3,
+                oauth: false,
+                writes: true,
+                channels: grants.linear === "disabled" ? [] : ["C123"],
+                write_channels: grants.linear === "write" ? ["C123"] : [],
+              },
+              {
+                plugin: "github",
+                name: "GitHub",
+                revision: 2,
+                connection: 4,
+                oauth: true,
+                writes: true,
+                channels: grants.github === "disabled" ? [] : ["C123"],
+                write_channels: grants.github === "write" ? ["C123"] : [],
+              },
+            ],
             openrouter: { model: "test/model", tools: true },
             sentry: null,
           },
@@ -110,11 +135,32 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
         return route.fulfill({ json: { revision: 8, active: true } });
       }
       if (path === "/api/settings/activate" && req.method() === "POST") {
-        const body = req.postDataJSON();
-        writes.push({ resume: body });
+        const body = req.postDataJSON() as {
+          channel: string;
+          plugin?: { id: string; access: "disabled" | "read" | "write" };
+        };
+        if (body.plugin) {
+          writes.push({ grant: body });
+          grants = { ...grants, [body.plugin.id]: body.plugin.access };
+        } else writes.push({ resume: body });
         return route.fulfill({
-          json: { revision: 8, active: true, channel: (body as { channel: string }).channel },
+          json: { revision: 8, active: true, channel: body.channel },
         });
+      }
+      if (path === "/api/workspace/network/preview" && req.method() === "POST") {
+        writes.push({ networkPreview: req.postDataJSON() });
+        return route.fulfill({
+          json: {
+            revision: 2,
+            affected_plugins: [{ name: "Linear" }],
+            affected_channels: [{ id: "C123", name: "engineering" }],
+            added_origins: ["https://api.linear.app"],
+          },
+        });
+      }
+      if (path === "/api/workspace/network" && req.method() === "POST") {
+        writes.push({ network: req.postDataJSON() });
+        return route.fulfill({ json: { revision: 2 } });
       }
       if (path === "/api/channels" && req.method() === "GET") {
         if (url.searchParams.get("slack")) {
@@ -178,19 +224,18 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
       if (path === "/api/channels/C123/access")
         return route.fulfill({
           json: {
-            entries: [
-              {
-                plugin: "linear",
-                name: "Linear",
-                connection: "shared",
-                resource: { scope: "workspace" },
-                operations: ["issue"],
-                approval_required: false,
-                source: { label: "Approved for this channel", revision: 2 },
-                freshness: "2026-12-16T10:00:00Z",
-                status: "approved",
-              },
-            ],
+            entries: Object.keys(grants).map((id) => ({
+              plugin: id,
+              name: id === "linear" ? "Linear" : "GitHub",
+              connection: "shared",
+              resource: { scope: "workspace" },
+              operations: ["issue"],
+              capabilities: ["read"],
+              approval_required: grants[id] === "write",
+              source: { label: "Approved for this channel", revision: 2 },
+              freshness: "2026-12-16T10:00:00Z",
+              status: grants[id] === "disabled" ? "excluded" : "approved",
+            })),
             destinations: [
               {
                 host: "api.linear.app",
@@ -200,7 +245,7 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
               },
             ],
             links: [{ host: "linear.app", port: 443, responsible_plugin: "linear" }],
-            admin: false,
+            admin: currentMode === "admin",
             policy: {
               ownership: "approved_plugins",
               workspace: { restricted: false, revision: 1, origins: [] },
@@ -285,7 +330,7 @@ test("member opens channel without settings, previews scope, saves and navigates
   expect(writes).toContainEqual({ revision: 1, mode: "smart_sleeping", instructions: "😀" });
 
   await page.getByRole("link", { name: "Tools & access" }).click();
-  await expect(page.getByText("Linear", { exact: true })).toBeVisible();
+  await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
   await expect(page.getByText("api.linear.app:443")).toBeVisible();
   await page.getByRole("link", { name: "Memory" }).click();
   await expect(page.getByRole("button", { name: /Checkout Checkout notes/ })).toBeVisible();
@@ -457,7 +502,7 @@ test("manage access opens the same channel", async ({ page }) => {
   await page.getByRole("button", { name: "Manage access for this channel" }).click();
   await expect(page).toHaveURL(/channel=C123&tab=access/);
   await expect(page.getByRole("heading", { name: "Effective access" })).toBeVisible();
-  await expect(page.getByText("Linear", { exact: true })).toBeVisible();
+  await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
 });
 
 test("an admin adds and activates a channel from the directory", async ({ page, writes }) => {
@@ -509,4 +554,67 @@ test("a new workspace is guided to connect a model before activation", async ({ 
   await page.getByRole("button", { name: "Add channel" }).click();
   await expect(page.getByRole("button", { name: "Connect a model" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Activate Hoot" })).toBeDisabled();
+});
+
+test("changing one grant preserves the other connections", async ({ page, writes }) => {
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  const linear = page.getByRole("combobox", { name: "Linear channel access" });
+  await expect(linear).toHaveValue("read");
+  await linear.selectOption("write");
+  await page.getByRole("button", { name: "Preview access change" }).click();
+  await expect(page.getByText(/changes only this connection/)).toBeVisible();
+  await page.getByRole("button", { name: "Confirm access change" }).click();
+  await expect(page.getByText("Channel access updated.")).toBeVisible();
+  expect(writes).toContainEqual({
+    grant: {
+      revision: 7,
+      channel: "C123",
+      plugin: { id: "linear", revision: 2, connection: 3, access: "write" },
+    },
+  });
+  await expect(page.getByRole("combobox", { name: "Linear channel access" })).toHaveValue("write");
+  await expect(page.getByRole("combobox", { name: "GitHub channel access" })).toHaveValue("read");
+});
+
+test("a write upgrade requiring OAuth stops for authorization", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  await page.getByRole("combobox", { name: "GitHub channel access" }).selectOption("write");
+  await page.getByRole("button", { name: "Preview access change" }).click();
+  await expect(page.getByRole("button", { name: "Authorize writes in Apps" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Confirm access change" })).toBeDisabled();
+});
+
+test("a rejected grant review makes no mutation", async ({ page, writes }) => {
+  await page.route("**/api/settings/activate", (route) =>
+    route.fulfill({ status: 409, json: { error: "Access changed elsewhere." } }),
+  );
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  await page.getByRole("combobox", { name: "Linear channel access" }).selectOption("write");
+  await page.getByRole("button", { name: "Preview access change" }).click();
+  await page.getByRole("button", { name: "Confirm access change" }).click();
+  await expect(page.getByRole("alert")).toContainText("Channel access changed elsewhere.");
+  expect(
+    writes.filter((write) => !!write && typeof write === "object" && "grant" in write),
+  ).toEqual([]);
+});
+
+test("a member sees grant readouts without an editor", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=access");
+  await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: /channel access/ })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Channel grants" })).toHaveCount(0);
+});
+
+test("network policy retains preview and confirmation", async ({ page, writes }) => {
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  const workspace = page.locator("details").filter({ hasText: "Workspace restriction" });
+  await workspace.locator("summary").click();
+  await workspace.getByRole("checkbox", { name: "https://api.linear.app" }).check();
+  await workspace.getByRole("button", { name: "Preview restriction change" }).click();
+  await expect(page.getByText(/Preview revision 2/)).toBeVisible();
+  await workspace.getByRole("button", { name: "Confirm restriction change" }).click();
+  expect(writes).toContainEqual({
+    networkPreview: { revision: 1, origins: ["https://api.linear.app"] },
+  });
+  expect(writes).toContainEqual({ network: { revision: 1, origins: ["https://api.linear.app"] } });
 });

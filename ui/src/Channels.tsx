@@ -2,11 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, client } from "./api";
 import { Memory } from "./Memory";
-import { Heading, Mark } from "./shared";
+import { Heading, Mark, PluginMark } from "./shared";
 import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
 import { SaveBar, useDraft } from "./controls";
 import { useUnsavedChanges } from "./guard";
-import type { Session, Settings } from "./types";
+import type { ChannelPlugin, Session, Settings } from "./types";
 
 export const TAB_IDS = [
   "general",
@@ -220,6 +220,7 @@ export function ChannelApp({
           }}
           onNavigate={(tab) => go({ kind: "channel", channel: destination.channel, tab })}
           onBack={() => go({ kind: "channels" })}
+          onGlobal={onGlobal}
         />
       )}
     </Shell>
@@ -662,6 +663,7 @@ function ChannelPage({
   onNavigate,
   onBack,
   onKnown,
+  onGlobal,
 }: {
   csrf: string;
   channel: string;
@@ -669,6 +671,7 @@ function ChannelPage({
   onNavigate: (tab: Tab) => void;
   onBack: () => void;
   onKnown?: (channel: ShellChannel) => void;
+  onGlobal: (href: string) => void;
 }) {
   const [detail, setDetail] = useState<Summary>();
   const [draft, setDraft] = useState(emptyDraft);
@@ -827,7 +830,9 @@ function ChannelPage({
             onOpenAccess={() => onNavigate("access")}
           />
         )}
-        {tab === "access" && <AccessTab csrf={csrf} channel={channel} onDenied={revoked} />}
+        {tab === "access" && (
+          <AccessTab csrf={csrf} channel={channel} onDenied={revoked} onGlobal={onGlobal} />
+        )}
         {tab === "memory" && <Memory request={memory.request} lockedChannel={channel} />}
         {tab === "scheduled" && <ScheduledTab csrf={csrf} channel={channel} onDenied={revoked} />}
         {tab === "triggers" && <TriggersTab csrf={csrf} channel={channel} onDenied={revoked} />}
@@ -1329,10 +1334,12 @@ function AccessTab({
   csrf,
   channel,
   onDenied,
+  onGlobal,
 }: {
   csrf: string;
   channel: string;
   onDenied: () => void;
+  onGlobal: (href: string) => void;
 }) {
   const path = "channels/" + encodeURIComponent(channel) + "/access";
   const { data, error, loading, retry } = useChannelResource<{
@@ -1343,6 +1350,25 @@ function AccessTab({
     admin?: boolean;
     unknown?: boolean;
   }>(csrf, path, null, onDenied);
+  const [settings, setSettings] = useState<{ revision?: number; plugins?: ChannelPlugin[] }>();
+  const [settingsAttempt, setSettingsAttempt] = useState(0);
+  const [grantNotice, setGrantNotice] = useState<string>();
+  const admin = !!data?.admin;
+  useEffect(() => {
+    if (!admin) return;
+    const controller = new AbortController();
+    client(
+      controller.signal,
+      csrf,
+    )<{ revision?: number; plugins?: ChannelPlugin[] }>("settings")
+      .then((value) => {
+        if (!controller.signal.aborted) setSettings(value);
+      })
+      .catch(() => {
+        /* the editor stays read-only without the workspace revision */
+      });
+    return () => controller.abort();
+  }, [admin, csrf, settingsAttempt]);
   if (loading) return <p role="status">Loading effective access…</p>;
   if (error)
     return (
@@ -1409,6 +1435,22 @@ function AccessTab({
           ))}
         </ul>
       )}
+      {admin && (
+        <GrantEditor
+          csrf={csrf}
+          channel={channel}
+          entries={entries}
+          plugins={settings?.plugins ?? []}
+          revision={settings?.revision}
+          onChanged={(message) => {
+            setGrantNotice(message);
+            retry();
+            setSettingsAttempt((value) => value + 1);
+          }}
+          onGlobal={onGlobal}
+        />
+      )}
+      {grantNotice && <p role="status">{grantNotice}</p>}
       {data?.policy && (
         <section className="panel pad stack" aria-label="Network policy">
           <h2>Network policy</h2>
@@ -1508,8 +1550,196 @@ function AccessTab({
   );
 }
 
-type ListResponse<T> = { items?: T[]; next_cursor?: string | null };
+type GrantAccess = "disabled" | "read" | "write";
+const grantLabels: Record<GrantAccess, string> = {
+  disabled: "Off",
+  read: "Read only",
+  write: "Read and write",
+};
 
+/** The typed interface the future Manage drawer uses to mount grant editing. */
+export type GrantEditorProps = {
+  csrf: string;
+  channel: string;
+  entries: AccessEntry[];
+  plugins: ChannelPlugin[];
+  /** Workspace settings revision. The editor is read-only until it loads. */
+  revision?: number;
+  onChanged: (message?: string) => void;
+  onGlobal: (href: string) => void;
+};
+
+/**
+ * One editor for channel grants, keyed by channel and connection. It writes a
+ * single plugin at a time through activation so other connections keep their
+ * access, shows a preview before confirming and re-fetches effective access.
+ */
+export function GrantEditor({
+  csrf,
+  channel,
+  entries,
+  plugins,
+  revision,
+  onChanged,
+  onGlobal,
+}: GrantEditorProps) {
+  const [changes, setChanges] = useState<Record<string, GrantAccess>>({});
+  const [preview, setPreview] = useState<{ item: ChannelPlugin; access: GrantAccess }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
+  function current(item: ChannelPlugin): GrantAccess {
+    return item.write_channels.includes(channel)
+      ? "write"
+      : item.channels.includes(channel)
+        ? "read"
+        : "disabled";
+  }
+  const rows = entries
+    .map((entry) => ({ entry, item: plugins.find((plugin) => plugin.plugin === entry.plugin) }))
+    .filter(
+      (row): row is { entry: AccessEntry; item: ChannelPlugin } =>
+        !!row.item && row.item.connection != null,
+    );
+  if (!rows.length) return null;
+  async function confirm() {
+    if (!preview || revision == null) return;
+    const { item, access } = preview;
+    setBusy(true);
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      await client(new AbortController().signal, csrf)("settings/activate", {
+        revision,
+        channel,
+        plugin: {
+          id: item.plugin,
+          revision: item.revision,
+          connection: item.connection,
+          access,
+        },
+      });
+      setChanges((value) => {
+        const next = { ...value };
+        delete next[item.plugin];
+        return next;
+      });
+      setPreview(undefined);
+      setNotice("Channel access updated.");
+      onChanged("Channel access updated.");
+    } catch (e) {
+      if (denied(e)) setError("Channel access has ended.");
+      else if (e instanceof ApiError && e.status === 409)
+        setError("Channel access changed elsewhere. Reload the latest access before trying again.");
+      else setError(message(e, "Could not change channel access."));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="panel pad stack" aria-label="Channel grants">
+      <h2>Channel grants</h2>
+      <p className="muted">
+        Change one connection at a time. Access changes start fresh thread context and expire
+        pending replies and proposals. Write access does not approve individual writes.
+      </p>
+      {rows.map(({ entry, item }) => {
+        const value = changes[item.plugin] ?? current(item);
+        const changed =
+          changes[item.plugin] !== undefined && changes[item.plugin] !== current(item);
+        return (
+          <div key={item.plugin} className="stack grant-row">
+            <div className="row wrap">
+              <PluginMark icon={item.icon} name={entry.name} size={22} />
+              <strong>{entry.name}</strong>
+              <span className="badge">
+                {entry.approval_required ? "Write approval required" : "Read only"}
+              </span>
+            </div>
+            <small>
+              Source: {entry.source?.label ?? "Approved grant"}
+              {entry.source?.revision != null ? ` · revision ${entry.source.revision}` : ""}
+            </small>
+            <small>
+              Limits: {entry.operations?.join(", ") || "unavailable"}
+              {entry.capabilities?.length ? " · " + entry.capabilities.join(", ") : ""}
+            </small>
+            <label className="tight">
+              Channel access
+              <select
+                aria-label={entry.name + " channel access"}
+                value={value}
+                onChange={(event) =>
+                  setChanges({ ...changes, [item.plugin]: event.target.value as GrantAccess })
+                }
+              >
+                <option value="disabled">Off</option>
+                <option value="read">Read only</option>
+                {item.writes && <option value="write">Read and write</option>}
+              </select>
+            </label>
+            {changed && (
+              <button
+                type="button"
+                className="button"
+                onClick={() => setPreview({ item, access: value })}
+              >
+                Preview access change
+              </button>
+            )}
+          </div>
+        );
+      })}
+      {preview && (
+        <div className="preview-scope stack" role="status">
+          <strong>
+            Preview · {preview.item.name || preview.item.plugin} · {grantLabels[preview.access]}
+          </strong>
+          <p>
+            This changes only this connection for #{channel}. Other connections keep their access.
+          </p>
+          <p>
+            Changing access starts fresh thread context and expires pending replies and proposals.
+          </p>
+          {preview.access === "write" && preview.item.oauth && (
+            <p className="locked-reason">
+              This connection must be authorized for writes first.{" "}
+              <button
+                type="button"
+                className="link"
+                onClick={() => onGlobal("/?app=" + preview.item.plugin)}
+              >
+                Authorize writes in Apps
+              </button>
+            </p>
+          )}
+          {revision == null && (
+            <p className="locked-reason">Workspace settings are still loading.</p>
+          )}
+          <div className="actions">
+            <button type="button" className="button" onClick={() => setPreview(undefined)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="button primary"
+              disabled={
+                busy || revision == null || (preview.access === "write" && preview.item.oauth)
+              }
+              onClick={() => void confirm()}
+            >
+              {busy ? "Saving…" : "Confirm access change"}
+            </button>
+          </div>
+        </div>
+      )}
+      {error && <p role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
+    </section>
+  );
+}
+
+type ListResponse<T> = { items?: T[]; next_cursor?: string | null };
 function ScheduledTab({
   csrf,
   channel,
