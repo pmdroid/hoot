@@ -957,14 +957,28 @@ async fn repeated_direct_save_keeps_one_revision(db: PgPool) {
     .await
     .unwrap();
     assert_eq!(counts, (1, 1, 2));
-    let mut slow = job(&app, 3).await;
+    providers.choices.lock().unwrap().push_back(
+        reply(json!({
+            "topic":"persistence", "fact":"Postgres powers checkout.", "replace":0
+        }))["choices"][0]
+            .clone(),
+    );
+    let custom = job(&app, 3).await;
+    for _ in 0..2 {
+        assert_eq!(
+            save_requested_note(&app, &custom).await.unwrap(),
+            "Note saved: Postgres powers checkout. (channel/persistence.md)."
+        );
+    }
+    assert_eq!(providers.prompts.lock().unwrap().len(), 3);
+    let mut slow = job(&app, 4).await;
     slow.deadline = Utc::now() + chrono::Duration::milliseconds(1400);
     providers
         .slow_chat
         .store(true, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(save_requested_note(&app, &slow).await.unwrap(), receipt);
     assert_eq!(save_requested_note(&app, &slow).await.unwrap(), receipt);
-    let stale = job(&app, 4).await;
+    let stale = job(&app, 5).await;
     let invalidate = async {
         tokio::time::sleep(Duration::from_millis(300)).await;
         sqlx::query("UPDATE queue_runs SET lease_until=now() WHERE id=$1")

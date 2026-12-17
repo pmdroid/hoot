@@ -436,7 +436,7 @@ async fn rig_saves_notes_for_channel_members(db: PgPool) -> Result<()> {
         batch(&[("memory_save", json!({}))]),
         batch(&[(
             "submit",
-            json!({"fact":"I use Gmail for email","topic":"email"}),
+            json!({"fact":"{speaker} uses Gmail for email","topic":"email","replace":0}),
         )]),
         smart_reply("Done."),
     ]);
@@ -591,7 +591,7 @@ async fn channel_note_revisions_and_forget(db: PgPool) -> Result<()> {
             .choices
             .lock()
             .unwrap()
-            .push_back(smart_reply("Done."));
+            .push_back(batch(&[("submit",json!({"topic":"checkout","fact":text.strip_prefix("Remember that ").unwrap(),"replace":n-1}))]));
         p.ask(n, "U2", text).await?;
         let sent = p.slack.sent.lock().unwrap();
         assert!(
@@ -812,10 +812,10 @@ async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
         e
     };
     let before = p.providers.prompts.lock().unwrap().len();
-    let saved = worker::direct_message(&p.app, &dm(31, "U2", "Remember also kyoto is my dog"))
+    let saved = worker::direct_message(&p.app, &dm(31, "U2", "Remember kyoto is my dog"))
         .await?
         .unwrap();
-    assert!(saved.contains("The requester’s dog is named Kyoto. (personal/pets.md)"));
+    assert!(saved.contains("kyoto is my dog (personal/kyoto.md)"));
     assert!(
         worker::direct_message(&p.app, &dm(32, "U2", "Forget that kyoto is my dog"))
             .await?
@@ -1158,17 +1158,21 @@ async fn attributed_topics_are_shared_but_edits_are_speaker_scoped(db: PgPool) -
         actor: "U3",
         pinned: None,
     };
-    for (n, actor, fact) in [
-        (1, "U2", "kyoto is my dog"),
-        (2, "U2", "Milo is my cat"),
-        (3, "U2", "Nova is my dog"),
-        (4, "U3", "Nero is my dog"),
+    for (n, actor, fact, rewrite) in [
+        (
+            1,
+            "U2",
+            "kyoto is my dog",
+            "{speaker}’s dog is named Kyoto.",
+        ),
+        (2, "U2", "Milo is my cat", "{speaker}’s cat is named Milo."),
+        (3, "U2", "Nova is my dog", "{speaker}’s dog is named Nova."),
+        (4, "U3", "Nero is my dog", "{speaker}’s dog is named Nero."),
     ] {
-        p.providers
-            .choices
-            .lock()
-            .unwrap()
-            .push_back(batch(&[("submit", json!({"topic":"pets","fact":fact}))]));
+        p.providers.choices.lock().unwrap().push_back(batch(&[(
+            "submit",
+            json!({"topic":"pets","fact":rewrite,"replace":usize::from(n==3)}),
+        )]));
         let prefix = if n == 3 { "actually," } else { "also" };
         p.ask(n, actor, &format!("Remember {prefix} {fact}"))
             .await?;
@@ -1230,6 +1234,44 @@ async fn attributed_topics_are_shared_but_edits_are_speaker_scoped(db: PgPool) -
             .current
             .markdown
             .contains("Pascal (U3)’s dog is named Nero.")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn note_rewrite_uses_rig_wording_and_new_topic(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.prompts.lock().unwrap().clear();
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "submit",
+        json!({
+            "topic":"release-rotation","fact":"{speaker} coordinates Thursday releases.","replace":0
+        }),
+    )]));
+    p.ask(
+        1,
+        "U2",
+        "Remember that on Thursday the releases are coordinated by me",
+    )
+    .await?;
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
+    assert_eq!(
+        p.slack.sent.lock().unwrap().last().unwrap().3,
+        "Note saved: U2 coordinates Thursday releases. (channel/release-rotation.md)."
+    );
+    p.ask(
+        2,
+        "U2",
+        "Forget that on Thursday the releases are coordinated by me",
+    )
+    .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
     );
     Ok(())
 }

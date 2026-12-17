@@ -283,7 +283,7 @@ impl NoteMaintenance {
         ticket: &Ticket,
         files: &[File],
         original: &str,
-    ) -> Result<Option<(Uuid, i64, String)>> {
+    ) -> Result<Option<(Uuid, i64, String, String)>> {
         let Ticket {
             key,
             operation,
@@ -308,7 +308,7 @@ impl NoteMaintenance {
             };
             let file = files
                 .iter()
-                .find(|f| f.id == id && f.current.revision == revision && f.path == ticket.path)
+                .find(|f| f.id == id && f.current.revision == revision)
                 .ok_or(Error::Conflict)?;
             let aad = crypto::tag(&app.config, ("direct receipt", key, operation, id))?;
             let bytes = crypto::open_index(&app.config, &aad, revision, &sealed)?;
@@ -317,7 +317,7 @@ impl NoteMaintenance {
             if message != original || !file.current.markdown.contains(&fact) {
                 return Err(Error::Conflict);
             }
-            return Ok(Some((id, revision, fact)));
+            return Ok(Some((id, revision, fact, file.path.clone())));
         }
         reserve(&mut tx, app, key, operation, source, &ticket.path).await?;
         tx.commit().await?;
@@ -912,6 +912,58 @@ async fn cleanup_after_forget(app: &App) {
     }
 }
 
+// Use encrypted receipts instead of trying to reverse a paraphrase. Only a
+// single-fact current revision may be forgotten by its original wording.
+async fn match_original<'a>(
+    app: &App,
+    db: &mut PgConnection,
+    key: &[u8],
+    files: &'a [File],
+    actor: &str,
+    target: &str,
+) -> Result<Match<'a>> {
+    let mut eligible = std::collections::HashMap::new();
+    for f in files {
+        let Some(source) = f.current.sources.first() else {
+            continue;
+        };
+        if f.path.starts_with("channel/")
+            && !f.current.markdown.contains('\n')
+            && source.actor.as_deref() == Some(actor)
+        {
+            let operation = crypto::tag(&app.config, ("direct", key, source.run))?;
+            eligible.insert(operation, f);
+        }
+    }
+    if eligible.is_empty() {
+        return Ok(Match::None);
+    }
+    let receipts=sqlx::query_as::<_,(Vec<u8>,Uuid,i64,Vec<u8>)>("SELECT operation,file_id,revision,request FROM note_operations
+        WHERE scope=$1 AND operation=ANY($2) AND consumed AND file_id IS NOT NULL AND revision IS NOT NULL
+        AND expires_at>clock_timestamp() AND octet_length(request)>32")
+        .bind(key).bind(eligible.keys().cloned().collect::<Vec<_>>()).fetch_all(db).await?;
+    let mut matched = Match::None;
+    for (operation, id, revision, sealed) in receipts {
+        let Some(&file) = eligible.get(&operation) else {
+            continue;
+        };
+        if file.id != id || file.current.revision != revision {
+            continue;
+        }
+        let aad = crypto::tag(&app.config, ("direct receipt", key, &operation, id))?;
+        let bytes = crypto::open_index(&app.config, &aad, revision, &sealed)?;
+        let (message, fact): (String, String) =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
+        if fact == file.current.markdown && crate::worker::original_matches(&message, target) {
+            if !matches!(matched, Match::None) {
+                return Ok(Match::Ambiguous);
+            }
+            matched = Match::One(file);
+        }
+    }
+    Ok(matched)
+}
+
 #[rustfmt::skip]
 pub(crate) async fn forget_channel(
     app: &App,
@@ -934,17 +986,8 @@ pub(crate) async fn forget_channel(
     let w = audience.live(app, &mut tx).await?;
     let files = load(app, &mut tx, &key).await?;
     let mut matched = match_one(&files, "channel/", target);
-    if matches!(matched,Match::None) && let Some(fact)=crate::worker::attributed(target,"") {
-        let marker=format!("({})", j.actor);
-        let mut own=files.iter().filter(|f| {
-            let body=&f.current.markdown;
-            f.path.starts_with("channel/") && f.current.sources[0].actor.as_ref()==Some(&j.actor)
-                && !body.contains('\n') && body.strip_prefix(&j.actor).or_else(||body.split_once(&marker).map(|(_,tail)|tail))
-                    .is_some_and(|tail| tail.to_lowercase()==fact.to_lowercase())
-        });
-        if let Some(first)=own.next() {
-            matched=if own.next().is_some() {Match::Ambiguous} else {Match::One(first)};
-        }
+    if matches!(matched, Match::None) {
+        matched=match_original(app,&mut tx,&key,&files,&j.actor,target).await?;
     }
     let file = match matched {
         Match::None => return Ok(ForgetOutcome::NotFound),
