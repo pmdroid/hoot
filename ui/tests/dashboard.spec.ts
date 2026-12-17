@@ -528,3 +528,14 @@ test("review and revoke channel write exceptions", async ({ page, api }) => {
   await save.click();
   await expect(page.getByText("Write approvals saved.")).toBeVisible();
 });
+
+test("a member never loads the connections inventory", async ({ page, api }) => {
+  api.role = "denied";
+  const asked: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/api/apps/")) asked.push(request.url());
+  });
+  await page.goto("/?connections");
+  await expect(page.getByText("Dashboard access required")).toBeVisible();
+  expect(asked).toEqual([]);
+});

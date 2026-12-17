@@ -1133,3 +1133,88 @@ test("registration details precede consent and metadata verification is explicit
   await button(page, "Connect").click();
   await expect(page.getByText("Manual login failed.")).toBeVisible();
 });
+
+test("bundled and installed records merge into one connection", async ({ page, api }) => {
+  expect(api.apps.plugins.filter((item) => item.setup.id === "sample_agent")).toHaveLength(1);
+  await page.route("**/api/apps/installs", (route) =>
+    route.fulfill({
+      json: {
+        installed: [
+          {
+            plugin: "sample_agent",
+            version: "1.2.3",
+            state: "enabled",
+            source: "npm",
+            connection: 3,
+            channels: [],
+            write_channels: [],
+            writes: true,
+            oauth: false,
+          },
+        ],
+        pending: [],
+        workers: [],
+      },
+    }),
+  );
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  await expect(card(page, "Sample Agent")).toHaveCount(1);
+  await expect(card(page, "Sample Agent")).toContainText("v1.2.3");
+});
+
+test("connection search matches display name and service", async ({ page, api }) => {
+  expect(api.apps.plugins.length).toBeGreaterThan(1);
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  const search = page.getByLabel("Search connections");
+  await search.fill("Sample Agent");
+  await expect(card(page, "Sample Agent")).toBeVisible();
+  await expect(card(page, "GitHub")).toHaveCount(0);
+  await search.fill("sample_agent");
+  await expect(card(page, "Sample Agent")).toBeVisible();
+  await search.fill("");
+  await expect(card(page, "Sample Agent")).toContainText("0 shared channels");
+  await search.fill("nothing-matches");
+  await expect(page.getByText("No connections match.")).toBeVisible();
+});
+
+test("reconnect is distinct from disabled", async ({ page, api }) => {
+  api.set({ ...state(sample), needs_review: true });
+  await page.route("**/api/apps/installs", (route) =>
+    route.fulfill({
+      json: {
+        installed: [
+          {
+            plugin: "beacon_ops",
+            version: "0.1.0",
+            state: "disabled",
+            source: "npm",
+            connection: 9,
+            channels: [],
+            write_channels: [],
+            writes: false,
+            oauth: false,
+          },
+        ],
+        pending: [],
+        workers: [],
+      },
+    }),
+  );
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  await expect(card(page, "Sample Agent")).toContainText("Reconnect");
+  await expect(card(page, "Beacon Ops")).toContainText("Disabled");
+});
+
+test("manage keeps a stable connection destination across refresh", async ({ page, api }) => {
+  expect(api.apps.plugins.some((item) => item.setup.id === "sample_agent")).toBe(true);
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  await card(page, "Sample Agent").getByRole("button", { name: "Connect" }).click();
+  await expect(page).toHaveURL(/[?&]app=sample_agent$/);
+  await page.reload();
+  await expect(page).toHaveURL(/[?&]app=sample_agent$/);
+  await expect(page.locator('path[fill="#8056E5"]')).toBeVisible();
+});

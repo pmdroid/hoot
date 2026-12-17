@@ -1,6 +1,6 @@
-import { AppCards, useApps } from "./AppSetup";
+import { Connections } from "./Connections";
 import { NetworkPolicyEditor, WorkspaceGuidance } from "./Channels";
-import { Badge, Guide, Mark, Preview, names, useDashboard } from "./shared";
+import { Badge, Mark, Preview, useDashboard } from "./shared";
 import type { Page, Provider } from "./types";
 
 type ConnectionInfo = {
@@ -144,40 +144,5 @@ export function Overview() {
   );
 }
 export function Apps() {
-  const { settings, navigate, busy } = useDashboard();
-  const apps = useApps();
-  const providers = useConnections();
-  return (
-    <div className="stack">
-      <div className="between actions">
-        <h2>Connections</h2>
-        <button className="button" disabled={busy} onClick={() => navigate("plugins")}>
-          Manage plugins
-        </button>
-      </div>
-      <div className="cards">
-        {providers.map((item) => (
-          <section key={item.id} className="panel pad">
-            <div className="between">
-              <Mark name={item.id} />
-              <Badge on={item.done}>{item.done ? "Connected" : "Set up"}</Badge>
-            </div>
-            <h2>{names[item.id]}</h2>
-            <p>{item.detail}</p>
-            <Guide provider={item.id} />
-            <button className="button" disabled={busy} onClick={() => navigate(item.page)}>
-              {item.id === "slack" ? "Choose channel" : item.done ? "Manage" : "Connect"}
-            </button>
-          </section>
-        ))}
-        <AppCards apps={apps} />
-      </div>
-      <div className="between divider">
-        <p>{settings.active ? "Hoot is active." : "Saving credentials leaves Hoot paused."}</p>
-        <button className="button primary" disabled={busy} onClick={() => navigate("activation")}>
-          Review activation →
-        </button>
-      </div>
-    </div>
-  );
+  return <Connections />;
 }
