@@ -713,3 +713,13 @@ A user can write “Release tracker https://linear.app/example/issue/ENG-42 reme
 Install the updated Hoot binary first. For Cursor, review and install the new archive from `extensions/cursor/plugin.hoot` and check channel sharing after the permissions review. Older encrypted notes require no migration. Bookmarks use durable Notes retention, revision history and author or admin removal rules. “Forget that link” removes a unique bookmark. If several match, Hoot asks for clarification without deleting either candidate; use “forget that” followed by the original URL.
 
 A channel must have a live read grant for the plugin. Hoot checks available grant fields such as repository owner and site. A bookmark is user-supplied data and does not prove the upstream account can access that resource. Personal DM bookmarks stay in that DM and are limited to enabled plugins. Hoot never opens saved links automatically. Use the usual tools and confirmations to act on a reference. HTTPS only, up to 512 bytes, with no userinfo, query, fragment, percent escapes or custom port.
+
+### Slack native status and live plans (0048)
+
+Apply migration 0048 before starting workers that publish native Slack agent-session status or editable plan checklists. Grant the runtime role access to the new tables as the migration owner.
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON queue_plans, slack_thread_status TO hoot_app;
+```
+
+`queue_plans` stores one encrypted latest progress snapshot per logical request plus metadata, revisions, the Slack plan message timestamp and bounded retry fields. The snapshot content is authenticated encryption; task labels are not stored in plaintext. `slack_thread_status` stores only the latest lifecycle state per thread so replicas serialize transitions. Plans follow the originating queue run's expiry and are removed by normal queue cleanup. Existing Slack scopes (`chat:write`) are enough. Optional native Stop requires subscribing to the `agent_session_stopped` event; without that subscription Slack shows a noninteractive indicator and Hoot retains ordinary text Stop. Drain pending plan deliveries before running `migrations/rollback/0048_slack_plans.sql`; rolling back discards encrypted checklist rows and status serialization rows without changing final answer receipts.

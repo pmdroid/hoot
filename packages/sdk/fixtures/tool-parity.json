@@ -18,7 +18,8 @@
     "memory_search",
     "memory_read",
     "artifact_create_html",
-    "artifact_render_png"
+    "artifact_render_png",
+    "update_plan"
   ],
   "removed": [
     "artifact_upload",

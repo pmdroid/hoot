@@ -213,6 +213,8 @@ async fn park(app: &App, job: &Job, poll: bool) -> Result<()> {
     .await?;
     ensure!(res.rows_affected() == 1, "lost pause lease");
     job.paused.store(true, Ordering::Release);
+    let _ = crate::plan::waiting(app, job).await;
+    super::session_status(app, job, "suspended").await;
     Ok(())
 }
 
@@ -366,6 +368,8 @@ pub(super) async fn continue_run(
         return Ok(stop(Outcome::Cancelled));
     }
     super::discovery::signed_in(app, job, &call.plugin).await?;
+    let _ = crate::plan::active(app, job).await;
+    super::session_status(app, job, "processing").await;
     tracing::info!(event="plugin.mcp",reason="resumed",automatic=choice.is_none(),run_id=%job.id,"MCP authorization resumed");
     if let Some(parent) = job.edit_of {
         let proposal: Option<Value> = sqlx::query_scalar(

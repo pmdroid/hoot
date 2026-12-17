@@ -253,6 +253,8 @@ pub(crate) async fn stage_run(
     let result=sqlx::query("UPDATE queue_runs SET proposal=$3,proposal_until=now()+interval '10 minutes' WHERE id=$1 AND token=$2 AND stage='read' AND lease_until>now()")
  .bind(j.id).bind(j.token).bind(json!({"action":a,"target":target,"always":always,"rig_run":checkpoint,"ephemeral":true})).execute(&app.db).await?;
     ensure!(result.rows_affected() == 1, "expired");
+    let _ = crate::plan::waiting(app, j).await;
+    crate::worker::session_status(app, j, "suspended").await;
     Ok(format!(
         "Proposed action\n{detail}\nOnly you can approve or cancel this request within 10 minutes."
     ))
@@ -521,6 +523,8 @@ async fn continue_after(
     }
     let mut original = String::new();
     let approved = data.is_some();
+    crate::worker::session_status(app, j, "processing").await;
+    let _ = crate::plan::active(app, j).await;
     let cutoff = deadline - std::time::Duration::from_secs(3);
     let outcome = tokio::time::timeout_at(
         cutoff,
@@ -537,6 +541,13 @@ async fn continue_after(
     .await;
     let reason = match outcome {
         Ok(Ok(())) => {
+            if approved {
+                let _ = crate::plan::done(app, j).await;
+                crate::worker::reconcile_session_status(app, j).await;
+            } else {
+                let _ = crate::plan::stopped(app, j).await;
+                crate::worker::reconcile_session_status(app, j).await;
+            }
             tracing::info!(event = "agent.resume", outcome = "resumed");
             return;
         }
@@ -544,6 +555,8 @@ async fn continue_after(
         Ok(Err(_)) => "continuation_failed",
     };
     tracing::warn!(event = "agent.resume", outcome = "unavailable", reason);
+    let _ = crate::plan::failed(app, j).await;
+    crate::worker::reconcile_session_status(app, j).await;
     if approved {
         let mut notice = String::from(
             "I couldn’t continue after your approval. Check what already ran before asking again to finish.",
