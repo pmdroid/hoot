@@ -202,6 +202,9 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
       }
       if (path === "/api/channels/C789" && req.method() === "GET")
         return route.fulfill({ json: { ...detail(), id: "C789", name: "ops" } });
+      if (path === "/api/channels/C456" && req.method() === "GET")
+        return route.fulfill({ json: { ...detail(), id: "C456", name: "ops" } });
+      if (path === "/api/channels/C123/artifacts/A1/image") return route.fulfill({ status: 204 });
       if (path === "/api/channels/C123" && req.method() === "GET") {
         if (currentMode === "unauthorized")
           return route.fulfill({ status: 403, json: { error: "Channel unavailable." } });
@@ -255,9 +258,24 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
             },
           },
         });
-      if (path === "/api/channels/C123/scheduled") return route.fulfill({ json: { items: [] } });
-      if (path === "/api/channels/C123/triggers") return route.fulfill({ json: { items: [] } });
-      if (path === "/api/channels/C123/artifacts")
+      if (path === "/api/channels/C123/scheduled")
+        return route.fulfill({
+          json:
+            url.searchParams.get("cursor") === "s1"
+              ? { items: [{ id: "SCH2", status: "second page" }], next_cursor: null }
+              : {
+                  items: [{ id: "SCH1", status: "first page" }],
+                  next_cursor: "s1",
+                },
+        });
+      if (path === "/api/channels/C123/triggers")
+        return route.fulfill({
+          json:
+            url.searchParams.get("cursor") === "t1"
+              ? { items: [{ id: "TR2", kind: "second watch" }], next_cursor: null }
+              : { items: [{ id: "TR1", kind: "first watch" }], next_cursor: "t1" },
+        });
+      if (path === "/api/channels/C123/artifacts" || path === "/api/channels/C456/artifacts")
         return route.fulfill({ json: { items: [], next_cursor: null } });
       if (path === "/api/channels/C123/activity") {
         if (currentMode === "unauthorized")
@@ -335,14 +353,11 @@ test("member opens channel without settings, previews scope, saves and navigates
   await page.getByRole("link", { name: "Memory" }).click();
   await expect(page.getByRole("button", { name: /Checkout Checkout notes/ })).toBeVisible();
   await expect(page.getByRole("combobox", { name: "Channel", exact: true })).toHaveCount(0);
-  await page.getByRole("link", { name: "Artifacts" }).click();
-  await expect(page.getByText("No delivered artifacts")).toBeVisible();
   await page.getByRole("link", { name: "Activity" }).click();
-  await expect(page.getByText("R-ABC123")).toBeVisible();
-  await page.goBack();
-  await expect(page).toHaveURL(/tab=artifacts/);
-  await page.goForward();
   await expect(page).toHaveURL(/tab=activity/);
+  await expect(page.getByText("R-ABC123")).toBeVisible();
+  await page.getByRole("button", { name: "Artifacts" }).click();
+  await expect(page.getByText("No delivered artifacts")).toBeVisible();
   await page.reload();
   await expect(page).toHaveURL(/tab=activity/);
   await expect(page.getByText("R-ABC123")).toBeVisible();
@@ -617,4 +632,67 @@ test("network policy retains preview and confirmation", async ({ page, writes })
     networkPreview: { revision: 1, origins: ["https://api.linear.app"] },
   });
   expect(writes).toContainEqual({ network: { revision: 1, origins: ["https://api.linear.app"] } });
+});
+
+test("a legacy triggers link selects event watches", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=triggers");
+  await expect(page.getByRole("button", { name: "Event watches" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByText("first watch")).toBeVisible();
+  await expect(page.getByText("first page")).toBeHidden();
+});
+
+test("schedules and watches retain independent cursors", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=automations");
+  const schedules = page.locator('section[aria-label="Scheduled tasks"]');
+  const watches = page.locator('section[aria-label="Triggers"]');
+  await expect(schedules.getByText("first page")).toBeVisible();
+  await schedules.getByRole("button", { name: "Next page" }).click();
+  await expect(schedules.getByText("second page")).toBeVisible();
+  await page.getByRole("button", { name: "Event watches" }).click();
+  await expect(watches.getByText("first watch")).toBeVisible();
+  await watches.getByRole("button", { name: "Next page" }).click();
+  await expect(watches.getByText("second watch")).toBeVisible();
+  await page.getByRole("button", { name: "Schedules" }).click();
+  await expect(schedules.getByText("second page")).toBeVisible();
+});
+
+test("artifact details stay in the selected channel", async ({ page }) => {
+  await page.route("**/api/channels/C123/artifacts", (route) =>
+    route.fulfill({
+      json: { items: [{ id: "A1", version_id: "V1", title: "Chart" }], next_cursor: null },
+    }),
+  );
+  await page.goto("/?channel=C123&tab=artifacts");
+  await expect(page.getByRole("img", { name: "Chart" })).toHaveAttribute(
+    "src",
+    "/api/channels/C123/artifacts/A1/image",
+  );
+});
+
+test("a missing history capability has an explanatory state", async ({ page }) => {
+  await page.route("**/api/channels/C123/activity", (route) =>
+    route.fulfill({ status: 404, json: { error: "Not found." } }),
+  );
+  await page.goto("/?channel=C123&tab=activity");
+  await expect(page.getByText(/History is not available for this channel/)).toBeVisible();
+});
+
+test("changing channels discards in-flight results", async ({ page }) => {
+  await page.route("**/api/channels/C456/activity", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    await route
+      .fulfill({ json: { groups: [{ root: "C456-SECRET", requests: [] }], next_cursor: null } })
+      .catch(() => {});
+  });
+  await page.goto("/?channel=C456&tab=general&test-mode=admin");
+  await expect(page.getByRole("heading", { name: "#ops" })).toBeVisible();
+  await page.goto("/?channel=C123&tab=general&test-mode=admin");
+  await page.getByRole("link", { name: "#ops" }).click();
+  await page.getByRole("link", { name: "Activity" }).click();
+  await page.getByRole("link", { name: "#engineering" }).click();
+  await page.waitForTimeout(1500);
+  await expect(page.getByText("C456-SECRET")).toHaveCount(0);
 });

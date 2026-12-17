@@ -12,10 +12,12 @@ export const TAB_IDS = [
   "general",
   "access",
   "memory",
+  "automations",
+  "activity",
+  // Legacy tab ids stay valid so old links reach the grouped views.
   "scheduled",
   "triggers",
   "artifacts",
-  "activity",
 ] as const;
 export type Tab = (typeof TAB_IDS)[number];
 export type ChannelDestination =
@@ -569,6 +571,8 @@ function ChannelOnboarding({
 type ResourceState<T> = {
   data?: T;
   error?: string;
+  /** HTTP status of a failed request, when the host answered. */
+  status?: number;
   loading: boolean;
   cursor: string | null;
   setCursor: (cursor: string | null) => void;
@@ -583,6 +587,7 @@ function useChannelResource<T>(
 ): ResourceState<T> {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<string>();
+  const [status, setStatus] = useState<number>();
   const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
   const deniedRef = useRef(onDenied);
@@ -596,6 +601,8 @@ function useChannelResource<T>(
     setData(undefined);
     // oxlint-disable-next-line react/set-state-in-effect -- Starting a scoped resource request clears the previous error.
     setError(undefined);
+    // oxlint-disable-next-line react/set-state-in-effect -- A new request replaces the previous status.
+    setStatus(undefined);
     // oxlint-disable-next-line react/set-state-in-effect -- Starting a scoped resource request marks loading in the UI.
     setLoading(true);
     const full = cursor
@@ -611,8 +618,11 @@ function useChannelResource<T>(
         if (controller.signal.aborted) return;
         setData(undefined);
         setError(message(e));
+        setStatus(e instanceof ApiError ? e.status : undefined);
         setLoading(false);
-        if (denied(e)) deniedRef.current(e);
+        // A 403 ends access. A 404 on a tab after the channel loaded means the
+        // capability is absent, not that membership was revoked.
+        if (e instanceof ApiError && e.status === 403) deniedRef.current(e);
       });
     return () => controller.abort();
   }, [csrf, path, cursor, attempt]);
@@ -620,6 +630,7 @@ function useChannelResource<T>(
   return {
     data,
     error,
+    status,
     loading,
     cursor,
     setCursor: (next) => {
@@ -781,9 +792,7 @@ function ChannelPage({
     ["general", "General"],
     ["access", "Tools & access"],
     ["memory", "Memory"],
-    ["scheduled", "Scheduled tasks"],
-    ["triggers", "Triggers"],
-    ["artifacts", "Artifacts"],
+    ["automations", "Automations"],
     ["activity", "Activity"],
   ];
   return (
@@ -834,10 +843,22 @@ function ChannelPage({
           <AccessTab csrf={csrf} channel={channel} onDenied={revoked} onGlobal={onGlobal} />
         )}
         {tab === "memory" && <Memory request={memory.request} lockedChannel={channel} />}
-        {tab === "scheduled" && <ScheduledTab csrf={csrf} channel={channel} onDenied={revoked} />}
-        {tab === "triggers" && <TriggersTab csrf={csrf} channel={channel} onDenied={revoked} />}
-        {tab === "artifacts" && <ArtifactsTab csrf={csrf} channel={channel} onDenied={revoked} />}
-        {tab === "activity" && <ActivityTab csrf={csrf} channel={channel} onDenied={revoked} />}
+        {(tab === "automations" || tab === "scheduled" || tab === "triggers") && (
+          <AutomationsTab
+            csrf={csrf}
+            channel={channel}
+            onDenied={revoked}
+            initial={tab === "triggers" ? "watches" : tab === "scheduled" ? "schedules" : undefined}
+          />
+        )}
+        {(tab === "activity" || tab === "artifacts") && (
+          <ActivityHub
+            csrf={csrf}
+            channel={channel}
+            onDenied={revoked}
+            initial={tab === "artifacts" ? "artifacts" : undefined}
+          />
+        )}
       </div>
     </>
   );
@@ -1740,6 +1761,99 @@ export function GrantEditor({
 }
 
 type ListResponse<T> = { items?: T[]; next_cursor?: string | null };
+/**
+ * One Automations destination: schedules and event watches keep their own
+ * cursors because both bodies stay mounted while the filter changes.
+ */
+function AutomationsTab({
+  csrf,
+  channel,
+  onDenied,
+  initial,
+}: {
+  csrf: string;
+  channel: string;
+  onDenied: () => void;
+  /** Legacy links choose a view without changing the body. */
+  initial?: "schedules" | "watches";
+}) {
+  const [view, setView] = useState<"schedules" | "watches">(initial ?? "schedules");
+  return (
+    <section className="stack" aria-label="Automations">
+      <div className="actions" role="group" aria-label="Automation type">
+        <button
+          type="button"
+          className={view === "schedules" ? "button primary" : "button"}
+          aria-pressed={view === "schedules"}
+          onClick={() => setView("schedules")}
+        >
+          Schedules
+        </button>
+        <button
+          type="button"
+          className={view === "watches" ? "button primary" : "button"}
+          aria-pressed={view === "watches"}
+          onClick={() => setView("watches")}
+        >
+          Event watches
+        </button>
+      </div>
+      <div hidden={view !== "schedules"}>
+        <ScheduledTab csrf={csrf} channel={channel} onDenied={onDenied} />
+      </div>
+      <div hidden={view !== "watches"}>
+        <TriggersTab csrf={csrf} channel={channel} onDenied={onDenied} />
+      </div>
+    </section>
+  );
+}
+
+/**
+ * One Activity destination: delivered artifacts and retained run history.
+ * Both bodies stay mounted so each keeps its cursor.
+ */
+function ActivityHub({
+  csrf,
+  channel,
+  onDenied,
+  initial,
+}: {
+  csrf: string;
+  channel: string;
+  onDenied: () => void;
+  initial?: "artifacts" | "runs";
+}) {
+  const [view, setView] = useState<"artifacts" | "runs">(initial ?? "runs");
+  return (
+    <section className="stack" aria-label="Activity">
+      <div className="actions" role="group" aria-label="Activity type">
+        <button
+          type="button"
+          className={view === "runs" ? "button primary" : "button"}
+          aria-pressed={view === "runs"}
+          onClick={() => setView("runs")}
+        >
+          Runs
+        </button>
+        <button
+          type="button"
+          className={view === "artifacts" ? "button primary" : "button"}
+          aria-pressed={view === "artifacts"}
+          onClick={() => setView("artifacts")}
+        >
+          Artifacts
+        </button>
+      </div>
+      <div hidden={view !== "runs"}>
+        <ActivityTab csrf={csrf} channel={channel} onDenied={onDenied} />
+      </div>
+      <div hidden={view !== "artifacts"}>
+        <ArtifactsTab csrf={csrf} channel={channel} onDenied={onDenied} />
+      </div>
+    </section>
+  );
+}
+
 function ScheduledTab({
   csrf,
   channel,
@@ -1749,9 +1863,9 @@ function ScheduledTab({
   channel: string;
   onDenied: () => void;
 }) {
-  const { data, error, loading, retry } = useChannelResource<
+  const { data, error, loading, retry, next, previous, hasPrevious } = usePagedResource<
     ListResponse<{ id: string; due_at?: string; status?: string; thread_link?: string }>
-  >(csrf, "channels/" + encodeURIComponent(channel) + "/scheduled", null, onDenied);
+  >(csrf, "channels/" + encodeURIComponent(channel) + "/scheduled", onDenied);
   if (loading) return <p role="status">Loading scheduled tasks…</p>;
   if (error)
     return (
@@ -1779,6 +1893,20 @@ function ScheduledTab({
           ))}
         </ul>
       )}
+      {(hasPrevious || data?.next_cursor) && (
+        <div className="actions">
+          {hasPrevious && (
+            <button className="button" onClick={previous}>
+              Previous
+            </button>
+          )}
+          {data?.next_cursor && (
+            <button className="button" onClick={next}>
+              Next page
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 }
@@ -1792,7 +1920,7 @@ function TriggersTab({
   channel: string;
   onDenied: () => void;
 }) {
-  const { data, error, loading, retry } = useChannelResource<
+  const { data, error, loading, retry, next, previous, hasPrevious } = usePagedResource<
     ListResponse<{
       id: string;
       kind?: string;
@@ -1801,7 +1929,7 @@ function TriggersTab({
       next_check?: string;
       thread_link?: string;
     }>
-  >(csrf, "channels/" + encodeURIComponent(channel) + "/triggers", null, onDenied);
+  >(csrf, "channels/" + encodeURIComponent(channel) + "/triggers", onDenied);
   if (loading) return <p role="status">Loading triggers…</p>;
   if (error)
     return (
@@ -1828,6 +1956,20 @@ function TriggersTab({
             </li>
           ))}
         </ul>
+      )}
+      {(hasPrevious || data?.next_cursor) && (
+        <div className="actions">
+          {hasPrevious && (
+            <button className="button" onClick={previous}>
+              Previous
+            </button>
+          )}
+          {data?.next_cursor && (
+            <button className="button" onClick={next}>
+              Next page
+            </button>
+          )}
+        </div>
       )}
     </section>
   );
@@ -1867,6 +2009,12 @@ function ArtifactsTab({
     return (
       <div className="stack">
         <p role="alert">{resource.error}</p>
+        {resource.status === 404 && (
+          <p>
+            History is not available for this channel. It may not be enabled on this Hoot server, or
+            your access may have ended.
+          </p>
+        )}
         <button className="button" onClick={resource.retry}>
           Retry
         </button>
@@ -1951,6 +2099,12 @@ function ActivityTab({
     return (
       <div className="stack">
         <p role="alert">{resource.error}</p>
+        {resource.status === 404 && (
+          <p>
+            History is not available for this channel. It may not be enabled on this Hoot server, or
+            your access may have ended.
+          </p>
+        )}
         <button className="button" onClick={resource.retry}>
           Retry
         </button>
