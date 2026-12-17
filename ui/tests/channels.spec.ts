@@ -303,25 +303,89 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
           },
         });
       }
-      if (path === "/api/memory")
-        return route.fulfill({
-          json: {
-            items: [
-              {
+      if (path === "/api/memory") {
+        const wanted = url.searchParams.get("channel") ?? "C123";
+        const item =
+          wanted === "C456"
+            ? {
+                id: "22222222-2222-4222-8222-222222222222",
+                channel: "C456",
+                path: "ops/runbook.md",
+                title: "Ops runbook",
+                updated_at: "2026-12-16T10:00:00Z",
+                snippet: "Ops notes",
+              }
+            : {
                 id: "11111111-1111-4111-8111-111111111111",
                 channel: "C123",
                 path: "services/checkout.md",
                 title: "Checkout",
                 updated_at: "2026-12-16T10:00:00Z",
                 snippet: "Checkout notes",
+              };
+        return route.fulfill({
+          json: {
+            // The second record deliberately belongs to another channel; the
+            // scoped view must never render it.
+            items: [
+              item,
+              {
+                id: "33333333-3333-4333-8333-333333333333",
+                channel: "C2",
+                path: "personal/secret.md",
+                title: "Personal secret",
+                updated_at: "2026-12-16T10:00:00Z",
+                snippet: "Private notes",
               },
             ],
-            total: 1,
-            last_updated: "2026-12-16T10:00:00Z",
-            channels: { C123: 1 },
-            topics: { services: 1 },
+            total: 2,
+            last_updated: item.updated_at,
+            channels: { [wanted]: 1, C2: 1 },
+            topics: wanted === "C456" ? { ops: 1 } : { services: 1 },
           },
         });
+      }
+      if (path.startsWith("/api/memory/"))
+        return route.fulfill({
+          json: {
+            id: path.split("/")[3],
+            channel: "C123",
+            path: "services/checkout.md",
+            title: "Checkout",
+            markdown: "Checkout body",
+            learned_at: "2026-12-16T10:00:00Z",
+            updated_at: "2026-12-16T10:00:00Z",
+            source_message_ts: [],
+            revisions: [],
+          },
+        });
+      if (path === "/api/projects" && req.method() === "GET")
+        return route.fulfill({
+          json: [
+            {
+              channel: "C123",
+              root: "100.1",
+              version: "v1",
+              state: "active",
+              quiet: false,
+              until: null,
+              board: { goal: "Checkout migration", decisions: [], tasks: [] },
+            },
+            {
+              channel: "C456",
+              root: "100.2",
+              version: "v2",
+              state: "active",
+              quiet: false,
+              until: null,
+              board: { goal: "Ops cleanup", decisions: [], tasks: [] },
+            },
+          ],
+        });
+      if (path === "/api/projects" && req.method() === "POST") {
+        writes.push({ project: req.postDataJSON() });
+        return route.fulfill({ json: [] });
+      }
       errors.push("Unexpected " + req.method() + " " + path);
       return route.abort();
     });
@@ -695,4 +759,44 @@ test("changing channels discards in-flight results", async ({ page }) => {
   await page.getByRole("link", { name: "#engineering" }).click();
   await page.waitForTimeout(1500);
   await expect(page.getByText("C456-SECRET")).toHaveCount(0);
+});
+
+test("channel memory never mixes channels or personal records", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=memory");
+  await expect(page.getByRole("button", { name: /Checkout/ })).toBeVisible();
+  await expect(page.getByText("Personal secret")).toHaveCount(0);
+});
+
+test("memory deep links restore the file and revision", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=memory");
+  await page.getByRole("button", { name: /Checkout/ }).click();
+  await expect(page).toHaveURL(/memory=[0-9a-f-]+/);
+  await page.reload();
+  await expect(page.getByRole("heading", { level: 2, name: "Checkout" })).toBeVisible();
+});
+
+test("canceling Forget has no side effects", async ({ page, writes }) => {
+  await page.goto("/?channel=C123&tab=memory");
+  await page.getByRole("button", { name: "Projects" }).click();
+  await expect(page.getByRole("heading", { name: "Checkout migration" })).toBeVisible();
+  await expect(page.getByText("Ops cleanup")).toHaveCount(0);
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "Forget project" }).click();
+  await page.waitForTimeout(200);
+  expect(writes).toEqual([]);
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Forget project" }).click();
+  await expect.poll(() => writes).toContainEqual({ project: { version: "v1", change: "forget" } });
+});
+
+test("switching channel resets memory queries and details", async ({ page }) => {
+  await page.goto("/?channel=C456&tab=memory");
+  await expect(page.getByRole("button", { name: /Ops runbook/ })).toBeVisible();
+  await page.goto("/?channel=C123&tab=memory");
+  await page.getByRole("button", { name: /Checkout/ }).click();
+  await expect(page.getByRole("heading", { level: 2, name: "Checkout" })).toBeVisible();
+  await page.getByRole("link", { name: "#ops" }).click();
+  await page.getByRole("link", { name: "Memory" }).click();
+  await expect(page.getByRole("button", { name: /Ops runbook/ })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 2, name: "Checkout" })).toHaveCount(0);
 });

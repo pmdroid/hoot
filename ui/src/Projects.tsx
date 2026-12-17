@@ -13,7 +13,7 @@ type Project = {
 
 export const projectDescription = "Shared Slack threads in channels you belong to.";
 
-export function Projects({ request }: { request: Request }) {
+export function Projects({ request, channel }: { request: Request; channel?: string }) {
   const [items, setItems] = useState<Project[]>();
   const [failure, setFailure] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -29,6 +29,8 @@ export function Projects({ request }: { request: Request }) {
   }, [request, revision]);
 
   async function change(item: Project, action: "end" | "forget") {
+    // A channel-scoped view can only act on that channel's project.
+    if (channel && item.channel !== channel) return;
     const detail =
       action === "end"
         ? "End project participation and return to channel rules? The project remains available until expiry or forget."
@@ -46,6 +48,7 @@ export function Projects({ request }: { request: Request }) {
     }
   }
 
+  const visible = items?.filter((item) => !channel || item.channel === channel);
   return (
     <section className="stack" aria-label="Projects">
       <p>
@@ -67,10 +70,10 @@ export function Projects({ request }: { request: Request }) {
         </div>
       ) : !items ? (
         <p role="status">{pending ? "Saving…" : "Loading projects…"}</p>
-      ) : items.length === 0 ? (
-        <p>No projects visible.</p>
+      ) : !visible?.length ? (
+        <p>{channel ? "No projects visible in this channel." : "No projects visible."}</p>
       ) : (
-        items.map((item) => (
+        visible.map((item) => (
           <article key={item.version} className="panel stack">
             <h2>{item.board.goal}</h2>
             <p>

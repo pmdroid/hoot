@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError } from "./api";
 import { SearchField, SelectRow } from "./controls";
 import { Markdown } from "./Markdown";
+import { Projects } from "./Projects";
 import type { Request } from "./types";
 
 export const description =
@@ -123,7 +124,16 @@ function scoped(path: string, channel?: string) {
   return path + separator + "channel=" + encodeURIComponent(channel);
 }
 
-export function Memory({ request, lockedChannel }: { request: Request; lockedChannel?: string }) {
+export function Memory({
+  request,
+  lockedChannel,
+  onAllMemory,
+}: {
+  request: Request;
+  lockedChannel?: string;
+  onAllMemory?: () => void;
+}) {
+  const [view, setView] = useState<"notes" | "projects">("notes");
   const [{ id, revision }, select] = useState(destination);
   const [filters, setFilters] = useState(() => initialFilters(lockedChannel));
   const [search, setSearch] = useState("");
@@ -144,6 +154,12 @@ export function Memory({ request, lockedChannel }: { request: Request; lockedCha
   const { data, error: failure, retry } = useMemory(request, path);
   const error = path ? failure : "This note or revision is unavailable.";
   const results = data && "items" in data ? data : undefined;
+  // Defense in depth: a channel-scoped view never renders another channel's
+  // record, even if a listing leaks one.
+  const shown =
+    results && lockedChannel
+      ? { ...results, items: results.items.filter((item) => item.channel === lockedChannel) }
+      : results;
   useEffect(() => {
     if (lockedChannel) {
       const params = new URLSearchParams({ channel: lockedChannel, tab: "memory" });
@@ -211,9 +227,7 @@ export function Memory({ request, lockedChannel }: { request: Request; lockedCha
     }
   }
   function filter(key: "topic" | "channel", label: string) {
-    const choices = Object.keys(
-      key === "topic" ? (results?.topics ?? {}) : (results?.channels ?? {}),
-    );
+    const choices = Object.keys(key === "topic" ? (shown?.topics ?? {}) : (shown?.channels ?? {}));
     const selected = filters[key];
     return (
       <SelectRow
@@ -233,8 +247,41 @@ export function Memory({ request, lockedChannel }: { request: Request; lockedCha
     );
   }
   const filtered = !!(search || filters.channel || filters.topic || filters.path);
+  const tabs = lockedChannel ? (
+    <div className="actions" role="group" aria-label="Memory view">
+      <button
+        type="button"
+        className={view === "notes" ? "button primary" : "button"}
+        aria-pressed={view === "notes"}
+        onClick={() => setView("notes")}
+      >
+        Notes
+      </button>
+      <button
+        type="button"
+        className={view === "projects" ? "button primary" : "button"}
+        aria-pressed={view === "projects"}
+        onClick={() => setView("projects")}
+      >
+        Projects
+      </button>
+      {onAllMemory && (
+        <button type="button" className="link" onClick={onAllMemory}>
+          All memory
+        </button>
+      )}
+    </div>
+  ) : null;
+  if (view === "projects")
+    return (
+      <section className="stack memory" aria-label="Projects view">
+        {tabs}
+        <Projects request={request} channel={lockedChannel} />
+      </section>
+    );
   return (
     <section className="stack memory" aria-label="Notes">
+      {tabs}
       {reading ? (
         <div className="actions">
           <button className="link" onClick={() => open()}>
@@ -284,14 +331,14 @@ export function Memory({ request, lockedChannel }: { request: Request; lockedCha
       ) : results ? (
         <>
           <Overview
-            results={results}
+            results={shown ?? results}
             filters={filters}
             filterPath={filterPath}
             openPath={openPath}
             resolving={resolution}
           />
           <Index
-            results={results}
+            results={shown ?? results}
             filtered={filtered}
             open={open}
             offset={filters.offset}
