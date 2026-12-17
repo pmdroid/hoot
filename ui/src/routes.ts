@@ -8,6 +8,7 @@ import type { Page } from "./types";
 export function workspacePageFromSearch(search: string): Page {
   const query = new URLSearchParams(search);
   if (query.has("connections")) return "apps";
+  if (query.has("activation")) return "activation";
   const settings = query.get("settings");
   if (settings === "intelligence") return "openrouter";
   if (settings === "administrators") return "admins";
@@ -25,6 +26,7 @@ export function workspaceUrl(page: Page): string | undefined {
   if (page === "projects") return "/?projects";
   if (page.startsWith("app:")) return "/?app=" + encodeURIComponent(page.slice(4));
   if (page === "apps" || page === "plugins") return "/?connections";
+  if (page === "activation") return "/?activation";
   if (page === "admins") return "/?settings=administrators";
   if (page === "openrouter") return "/?settings=intelligence";
   if (page === "home") return "/?settings=general";

@@ -76,7 +76,7 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
           json: anonymous
             ? { role: "anonymous", team_id: "T1" }
             : {
-                role: "denied",
+                role: currentMode === "admin" ? "admin" : "denied",
                 team: "Northstar",
                 name: "Maya Chen",
                 team_id: "T1",
@@ -97,7 +97,7 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
               { id: "C456", name: "ops", active: true },
             ],
             plugins: [{ plugin: "linear", name: "Linear", channels: ["C123"], writes: false }],
-            openrouter: null,
+            openrouter: { model: "test/model", tools: true },
             sentry: null,
           },
         });
@@ -117,10 +117,45 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
         });
       }
       if (path === "/api/channels" && req.method() === "GET") {
+        if (url.searchParams.get("slack")) {
+          if (currentMode !== "admin")
+            return route.fulfill({ status: 403, json: { error: "Dashboard access required." } });
+          return route.fulfill({
+            json: {
+              channels: [
+                { id: "C123", name: "engineering" },
+                { id: "C789", name: "ops" },
+              ],
+            },
+          });
+        }
         const q = (url.searchParams.get("q") ?? "").toLowerCase();
+        if (q === "more") {
+          return route.fulfill({
+            json:
+              url.searchParams.get("cursor") === "1"
+                ? {
+                    channels: [{ ...detail() }, { ...detail(), id: "C456", name: "ops" }],
+                    next_cursor: null,
+                  }
+                : { channels: [{ ...detail() }], next_cursor: "1" },
+          });
+        }
         const rows = q === "missing" ? [] : [{ ...detail() }];
         return route.fulfill({ json: { channels: rows, next_cursor: null } });
       }
+      if (path === "/api/channel" && req.method() === "POST") {
+        const body = req.postDataJSON() as { channel: string };
+        writes.push({ verify: body });
+        return route.fulfill({
+          json:
+            body.channel === "C789"
+              ? { id: "C789", name: "ops" }
+              : { id: "C123", name: "engineering" },
+        });
+      }
+      if (path === "/api/channels/C789" && req.method() === "GET")
+        return route.fulfill({ json: { ...detail(), id: "C789", name: "ops" } });
       if (path === "/api/channels/C123" && req.method() === "GET") {
         if (currentMode === "unauthorized")
           return route.fulfill({ status: 403, json: { error: "Channel unavailable." } });
@@ -423,4 +458,55 @@ test("manage access opens the same channel", async ({ page }) => {
   await expect(page).toHaveURL(/channel=C123&tab=access/);
   await expect(page.getByRole("heading", { name: "Effective access" })).toBeVisible();
   await expect(page.getByText("Linear", { exact: true })).toBeVisible();
+});
+
+test("an admin adds and activates a channel from the directory", async ({ page, writes }) => {
+  await page.goto("/?channels&test-mode=admin");
+  await page.getByRole("button", { name: "Add channel" }).click();
+  await page.getByRole("combobox", { name: "Slack channel", exact: true }).selectOption("C789");
+  await page.getByRole("button", { name: "Verify channel" }).click();
+  await expect(page.getByText("#ops", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Activate Hoot" }).click();
+  await expect(page).toHaveURL(/channel=C789&tab=general/);
+  expect(writes).toContainEqual({ verify: { channel: "C789" } });
+  expect(writes).toContainEqual({ resume: { channel: "C789", revision: 7 } });
+});
+
+test("a member cannot add or enumerate channels", async ({ page }) => {
+  const asked: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("slack=1")) asked.push(request.url());
+  });
+  await page.goto("/?channels");
+  await expect(page.getByRole("heading", { name: "Channels" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Add channel" })).toHaveCount(0);
+  expect(asked).toEqual([]);
+});
+
+test("search loads additional pages without duplicates", async ({ page }) => {
+  await page.goto("/?channels");
+  await page.getByLabel("Search channels").fill("more");
+  await expect(page.getByRole("link", { name: /#engineering/ })).toHaveCount(1);
+  await page.getByRole("button", { name: "More channels" }).click();
+  await expect(page.getByRole("link", { name: /#ops/ })).toBeVisible();
+  await expect(page.getByRole("link", { name: /#engineering/ })).toHaveCount(1);
+});
+
+test("a returning workspace restores its most recent channel", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general");
+  await page.goto("/");
+  await expect(page).toHaveURL(/channel=C123&tab=general/);
+  await expect(page.getByRole("heading", { name: "#engineering" })).toBeVisible();
+});
+
+test("a new workspace is guided to connect a model before activation", async ({ page }) => {
+  await page.route("**/api/settings", (route) =>
+    route.fulfill({
+      json: { revision: 3, active: false, channels: [], openrouter: null, sentry: null },
+    }),
+  );
+  await page.goto("/?channels&test-mode=admin");
+  await page.getByRole("button", { name: "Add channel" }).click();
+  await expect(page.getByRole("button", { name: "Connect a model" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Activate Hoot" })).toBeDisabled();
 });
