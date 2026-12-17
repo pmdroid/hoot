@@ -6,7 +6,7 @@ import { Heading, Mark } from "./shared";
 import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
 import { SaveBar, useDraft } from "./controls";
 import { useUnsavedChanges } from "./guard";
-import type { Session } from "./types";
+import type { Session, Settings } from "./types";
 
 export const TAB_IDS = [
   "general",
@@ -202,6 +202,8 @@ export function ChannelApp({
       {destination.kind === "channels" ? (
         <ChannelsDirectory
           csrf={csrf}
+          session={session}
+          onGlobal={onGlobal}
           onOpen={(channel) => go({ kind: "channel", channel, tab: "general" })}
         />
       ) : (
@@ -224,7 +226,19 @@ export function ChannelApp({
   );
 }
 
-function ChannelsDirectory({ csrf, onOpen }: { csrf: string; onOpen: (channel: string) => void }) {
+function ChannelsDirectory({
+  csrf,
+  session,
+  onGlobal,
+  onOpen,
+}: {
+  csrf: string;
+  session: Session;
+  onGlobal: (href: string) => void;
+  onOpen: (channel: string) => void;
+}) {
+  const admin = session.role === "owner" || session.role === "admin";
+  const [adding, setAdding] = useState(false);
   const [query, setQuery] = useState("");
   const [rows, setRows] = useState<Summary[]>();
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -277,7 +291,10 @@ function ChannelsDirectory({ csrf, onOpen }: { csrf: string; onOpen: (channel: s
         channels: Summary[];
         next_cursor?: string | null;
       }>("channels?" + params);
-      setRows((current) => [...(current ?? []), ...data.channels]);
+      setRows((current) => {
+        const seen = new Set((current ?? []).map((row) => row.id));
+        return [...(current ?? []), ...data.channels.filter((row) => !seen.has(row.id))];
+      });
       setNextCursor(data.next_cursor ?? null);
     } catch (e) {
       setError(message(e, "Could not load more channels."));
@@ -296,6 +313,25 @@ function ChannelsDirectory({ csrf, onOpen }: { csrf: string; onOpen: (channel: s
         <p>Choose a Slack channel to review Hoot’s behavior, context and effective access.</p>
       </div>
       <div className="content stack channels">
+        {admin && (
+          <div className="between actions">
+            <p>You can review any channel you belong to, or add one Hoot was invited to.</p>
+            <button className="button primary" onClick={() => setAdding(!adding)}>
+              {adding ? "Close add channel" : "Add channel"}
+            </button>
+          </div>
+        )}
+        {adding && admin && (
+          <ChannelOnboarding
+            csrf={csrf}
+            onCancel={() => setAdding(false)}
+            onDone={(channel) => {
+              setAdding(false);
+              onOpen(channel);
+            }}
+            onGlobal={onGlobal}
+          />
+        )}
         <label className="tight">
           Search channels
           <input
@@ -345,6 +381,187 @@ function ChannelsDirectory({ csrf, onOpen }: { csrf: string; onOpen: (channel: s
         ) : null}
       </div>
     </>
+  );
+}
+
+type SlackChannel = { id: string; name: string };
+
+/**
+ * The directory onboarding flow: verify the Slack channel Hoot was invited to,
+ * check the required model, then activate. Sharing sources stays in the full
+ * Activation editor, which this panel links to.
+ */
+function ChannelOnboarding({
+  csrf,
+  onDone,
+  onCancel,
+  onGlobal,
+}: {
+  csrf: string;
+  onDone: (channel: string) => void;
+  onCancel: () => void;
+  onGlobal: (href: string) => void;
+}) {
+  const [settings, setSettings] = useState<Settings>();
+  const [available, setAvailable] = useState<SlackChannel[]>();
+  const [id, setId] = useState("");
+  const [verified, setVerified] = useState<SlackChannel>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const request = client(controller.signal, csrf);
+    request<Settings>("settings")
+      .then((data) => {
+        if (!controller.signal.aborted) setSettings(data);
+      })
+      .catch(() => {});
+    request<{ channels: SlackChannel[] }>("channels?slack=1")
+      .then((data) => {
+        if (!controller.signal.aborted) setAvailable(data.channels);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [csrf]);
+
+  async function verify(target: string) {
+    if (!target || busy) return;
+    setBusy(true);
+    setError(undefined);
+    setNotice(undefined);
+    setVerified(undefined);
+    try {
+      const row = await client(new AbortController().signal, csrf)<SlackChannel>("channel", {
+        channel: target,
+      });
+      setVerified(row);
+      setId(row.id);
+    } catch (e) {
+      setError(message(e, "Could not verify that channel."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function activate() {
+    if (!verified || settings?.revision == null || busy) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await client(new AbortController().signal, csrf)("settings/activate", {
+        channel: verified.id,
+        revision: settings.revision,
+      });
+      setNotice("Hoot is active in #" + verified.name + ".");
+      onDone(verified.id);
+    } catch (e) {
+      setError(message(e, "Could not activate this channel."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const model = settings?.openrouter;
+  return (
+    <section className="panel pad stack" aria-label="Add channel">
+      <div className="between">
+        <h2>Add a channel</h2>
+        <button type="button" className="link" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+      <p className="muted">
+        Invite @Hoot to the channel in Slack first. Hoot verifies your access before anything is
+        activated.
+      </p>
+      {available?.length ? (
+        <label className="tight">
+          Slack channel
+          <select
+            value={id}
+            onChange={(event) => {
+              setId(event.target.value);
+              setVerified(undefined);
+            }}
+          >
+            <option value="">Choose a channel…</option>
+            {available.map((item) => (
+              <option key={item.id} value={item.id}>
+                #{item.name} · {item.id}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
+      <label className="tight">
+        Slack channel ID
+        <input
+          value={id}
+          placeholder="C…"
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => {
+            setId(event.target.value);
+            setVerified(undefined);
+          }}
+        />
+      </label>
+      {!verified ? (
+        <button
+          type="button"
+          className="button"
+          disabled={busy || !id.trim()}
+          onClick={() => void verify(id.trim())}
+        >
+          {busy ? "Verifying…" : "Verify channel"}
+        </button>
+      ) : (
+        <div className="tight">
+          <strong>#{verified.name}</strong>
+          <code>{verified.id}</code>
+        </div>
+      )}
+      <div className="tight">
+        <strong>Chat model</strong>
+        {model ? (
+          <small>{model.model} is ready.</small>
+        ) : (
+          <>
+            <small>Connect a model before activating Hoot.</small>
+            <button
+              type="button"
+              className="button"
+              onClick={() => onGlobal("/?settings=intelligence")}
+            >
+              Connect a model
+            </button>
+          </>
+        )}
+      </div>
+      {settings?.pending_sources?.length ? (
+        <p className="locked-reason">
+          {settings.pending_sources.length} saved source
+          {settings.pending_sources.length === 1 ? " is" : "s are"} waiting for channel approval.
+          Review them in{" "}
+          <button type="button" className="link" onClick={() => onGlobal("/?activation")}>
+            Activation
+          </button>
+          .
+        </p>
+      ) : null}
+      {error && <p role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
+      <button
+        type="button"
+        className="button primary"
+        disabled={busy || !verified || !model}
+        onClick={() => void activate()}
+      >
+        {busy ? "Activating…" : "Activate Hoot"}
+      </button>
+    </section>
   );
 }
 
