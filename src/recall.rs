@@ -344,6 +344,24 @@ impl Session {
     }
 }
 
+fn include_origins(entry: &mut Value, version: &crate::notes::Version, end: usize, room: usize) {
+    let visible = version.markdown[..end].lines().count();
+    let mut origins = Vec::new();
+    for origin in version.origins.iter().filter(|o| o.line <= visible) {
+        origins.push(origin);
+        entry["origins"] = json!(origins);
+        if entry.to_string().len() > room {
+            origins.pop();
+            if origins.is_empty() {
+                entry.as_object_mut().unwrap().remove("origins");
+            } else {
+                entry["origins"] = json!(origins);
+            }
+            break;
+        }
+    }
+}
+
 async fn build_snapshot(app: &App, job: &Job, id: &Identity, targets: Targets) -> Option<Snapshot> {
     let mut files = visible(app, job).await?;
     let selected = rank_with_semantic(app, job, &mut files, &job.text).await?;
@@ -367,10 +385,11 @@ async fn build_snapshot(app: &App, job: &Job, id: &Identity, targets: Targets) -
                 "markdown": &v.markdown[..end],
                 "truncated": end < v.markdown.len()
             });
-            if let Some(link) = v.link {
+            if let Some(link) = &v.link {
                 entry["link"] =
                     json!({"label": format!("Saved link: {}", link.label), "url": link.url});
             }
+            include_origins(&mut entry, &v, end, detail_bytes.saturating_sub(used));
             let size = entry.to_string().len();
             if used.saturating_add(size) > detail_bytes {
                 break;
@@ -462,9 +481,15 @@ pub(crate) async fn lookup(
             v.markdown.len().min(512)
         });
         let mut entry = json!({"path":f.path,"title":v.title,"updated":v.updated_at,"markdown":&v.markdown[..end],"truncated":end<v.markdown.len()});
-        if let Some(link) = v.link {
+        if let Some(link) = &v.link {
             entry["link"] = json!({"label":format!("Saved link: {}",link.label),"url":link.url});
         }
+        include_origins(
+            &mut entry,
+            &v,
+            end,
+            limit.saturating_sub(render(&entries).len() + 8),
+        );
         entries.push(entry);
         if render(&entries).len() > limit {
             entries.pop();
@@ -715,7 +740,7 @@ mod tests {
             path: format!("services/{name}.md"),
             learned_at: now,
             history: vec![],
-            current: Version {
+            current: Version { origins: vec![],
                 revision: 1,
                 title: name.into(),
                 markdown: "repository lives in sample-api".into(),

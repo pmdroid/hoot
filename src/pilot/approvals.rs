@@ -570,6 +570,11 @@ async fn broken_checkpoint_reports_the_gap_privately(db: PgPool) -> Result<()> {
     assert!(
         last["blocks"]
             .to_string()
+            .contains("approved action ran successfully")
+    );
+    assert!(
+        last["blocks"]
+            .to_string()
             .contains("continue after your approval")
     );
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
@@ -611,6 +616,18 @@ async fn channel_note_revisions_and_forget(db: PgPool) -> Result<()> {
     let page: Value = serde_json::from_slice(&to_bytes(res.into_body(), 65536).await?)?;
     assert_eq!(page["items"][0]["saved_by"], "U2");
     assert_eq!(page["items"][0]["snippet"], "checkout uses Postgres");
+    let mut req = Request::get(format!(
+        "/api/memory/{}",
+        page["items"][0]["id"].as_str().unwrap()
+    ))
+    .body(Body::empty())?;
+    *req.headers_mut() = p.headers.clone();
+    let res = web::router(p.app.clone()).oneshot(req).await?;
+    let doc: Value = serde_json::from_slice(&to_bytes(res.into_body(), 65536).await?)?;
+    assert_eq!(doc["origins"][0]["actor"], "U2");
+    assert_eq!(doc["origins"][0]["thread_ts"], "100.000001");
+    assert_eq!(doc["origins"][0]["message_ts"], "300.000002");
+    assert!(doc["origins"][0]["saved_at"].is_string());
     let text = "Forget that checkout uses Postgres";
     assert!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_revisions")
@@ -700,6 +717,7 @@ async fn upgraded_private_note_stays_in_its_original_dm(db: PgPool) -> Result<()
         path: "personal/legacy.md".into(),
         learned_at: now,
         current: Version {
+            origins: vec![],
             revision: 1,
             title: "Legacy private".into(),
             markdown: "Legacy private Gmail preference.".into(),
@@ -1188,6 +1206,10 @@ async fn attributed_topics_are_shared_but_edits_are_speaker_scoped(db: PgPool) -
             assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
         }
         if n >= 3 {
+            assert_eq!(file.current.origins.len(), 2);
+            assert_eq!(file.current.origins[0].author, "Pascal (U2)");
+            assert_eq!(file.current.origins[0].message_ts, "300.000003");
+            assert_eq!(file.current.origins[1].message_ts, "300.000002");
             assert!(body.contains("Nova") && body.contains("Milo") && !body.contains("Kyoto"));
             assert!(
                 !p.slack
@@ -1217,6 +1239,8 @@ async fn attributed_topics_are_shared_but_edits_are_speaker_scoped(db: PgPool) -
             .to_string()
             .contains("Pascal (U2)’s dog is named Nova.")
     );
+    let wire = p.providers.prompts.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(wire.contains("origins") && wire.contains("300.000003"));
     let provenance = || {
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM note_operations WHERE octet_length(request)>32",
@@ -1272,6 +1296,58 @@ async fn note_rewrite_uses_rig_wording_and_new_topic(db: PgPool) -> Result<()> {
             .fetch_one(&p.app.db)
             .await?,
         0
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn mixed_batch_approval_keeps_read_and_resumes_once(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[
+        ("linear_list_teams", json!({})),
+        (
+            "linear_create_issue",
+            json!({"team":"ENG","title":"Mixed batch"}),
+        ),
+        ("linear_list_projects", json!({})),
+    ]));
+    let id = p
+        .ask(
+            1,
+            "U2",
+            "List Linear teams, create a test issue and list projects",
+        )
+        .await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Created ENG-42 for Engineering."));
+    p.ask(2, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(writes(&p), 1);
+    let last = p.providers.prompts.lock().unwrap().last().unwrap().clone();
+    for (id, value) in [
+        ("id_linear_list_teams", "Engineering"),
+        ("id_linear_create_issue", "ENG-42"),
+        ("id_linear_list_projects", "Deferred"),
+    ] {
+        assert!(
+            last["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "tool"
+                    && m["tool_call_id"] == id
+                    && m.to_string().contains(value)),
+            "missing {id}"
+        );
+    }
+    assert!(
+        p.slack.updates.lock().unwrap().last().unwrap()["blocks"]
+            .to_string()
+            .contains("Created ENG-42")
     );
     Ok(())
 }

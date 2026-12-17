@@ -966,7 +966,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             assert_eq!(r["method"],"tools/list");
             assert!(!headers.contains_key("mcp-name"));
             assert_eq!(r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"2026-07-28");
-            axum::Json(json!({"jsonrpc":"2.0","id":r["id"],"result":{"tools":[{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"search","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}))
+            axum::Json(json!({"jsonrpc":"2.0","id":r["id"],"result":{"tools":[{"name":"login","inputSchema":{"type":"object"}},{"name":"lookup","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"search","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}))
         }}));
     let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     p.app.http = crate::broker::tests::client();
@@ -1089,10 +1089,12 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             .await
             .is_err()
     );
+    // The discovered name is distinct from the approved dispatcher.
+    let login_alias = format!("mcp_example_login_{}", &digest(b"example/login")[..10]);
     // Preserve a real encrypted Rig checkpoint through both pauses.
     p.providers.choices.lock().unwrap().extend([
         batch(&[("example_list", json!({}))]),
-        batch(&[("example_call", json!({"name":"login"}))]),
+        batch(&[(&login_alias, json!({}))]),
     ]);
     spawned(&worker, &job).await?;
     let send = queue::claim(&worker).await?.unwrap();

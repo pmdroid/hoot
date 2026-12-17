@@ -30,6 +30,15 @@ type Note = FileInfo & {
   link?: { label: string; url: string };
   learned_at: string;
   source_message_ts: string[];
+  origins?: {
+    line: number;
+    actor: string;
+    author: string;
+    saved_at: string;
+    channel: string;
+    thread_ts: string;
+    message_ts: string;
+  }[];
   revisions: { id: string; revision?: number; updated_at: string }[];
 };
 
@@ -618,6 +627,36 @@ function Reader({
           </p>
         </div>
         <Markdown text={note.markdown} />
+        {!!note.origins?.length && (
+          <section className="tight divider">
+            <h3>Fact sources</h3>
+            {note.origins.map((origin) => (
+              <div className="tight" key={origin.line}>
+                {note.markdown.includes("\n") && (
+                  <p>{note.markdown.split("\n")[origin.line - 1]}</p>
+                )}
+                <small>
+                  Saved by {origin.author} on {date(origin.saved_at)} · {note.channel}
+                  {origin.channel === note.channel &&
+                    sources.includes(origin.message_ts) &&
+                    /^\d{1,12}\.\d{6}$/.test(origin.thread_ts) && (
+                      <>
+                        {" "}
+                        ·{" "}
+                        <a
+                          href={`https://slack.com/archives/${note.channel}/p${origin.message_ts.replace(".", "")}?thread_ts=${origin.thread_ts}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          View thread in Slack ↗
+                        </a>
+                      </>
+                    )}
+                </small>
+              </div>
+            ))}
+          </section>
+        )}
         {note.link?.url.startsWith("https://") && (
           <p>
             Saved link ·{" "}

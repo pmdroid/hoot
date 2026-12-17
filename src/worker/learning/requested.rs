@@ -420,10 +420,22 @@ async fn save(app: &App, j: &Job) -> Result<String, &'static str> {
             .admit_direct(app, &audience, &path, source, j.token)
             .await
             .map_err(failure)?;
+        let markdown = normalize::merge(old, &fact, replace.as_deref());
+        // Derive the attribution exclusively from the verified Slack event.
+        let offset = markdown.rfind(&fact).ok_or("conflict")?;
+        ticket.origin = Some(crate::notes::FactOrigin {
+            line: markdown[..offset].bytes().filter(|&b| b == b'\n').count() + 1,
+            actor: j.actor.clone(),
+            author: label,
+            saved_at: received_at,
+            channel: j.channel.clone(),
+            thread_ts: j.root.clone(),
+            message_ts: j.ts.clone(),
+        });
         ticket.fact = Some(fact.clone());
         let draft = Draft {
             title: title_for(&fact, 80),
-            markdown: normalize::merge(old, &fact, replace.as_deref()),
+            markdown,
             link,
             expected: old.map(|f| (f.id, f.current.revision)),
             expires_at,

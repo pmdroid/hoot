@@ -583,14 +583,14 @@ async fn continue_after(
             return;
         }
         Err(_) => "timeout",
-        Ok(Err(_)) => "continuation_failed",
+        Ok(Err(reason)) => reason,
     };
     tracing::warn!(event = "agent.resume", outcome = "unavailable", reason);
     let _ = crate::plan::failed(app, j).await;
     crate::worker::reconcile_session_status(app, j).await;
     if approved {
         let mut notice = String::from(
-            "I couldn’t continue after your approval. Check what already ran before asking again to finish.",
+            "The approved action ran successfully. I couldn’t continue after your approval. Ask me to finish only the remaining steps.",
         );
         if !original.trim().is_empty() {
             notice.push_str("\nOriginal request\n");

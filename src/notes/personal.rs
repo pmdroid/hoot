@@ -159,6 +159,7 @@ pub(crate) async fn apply(
                 &path,
                 old,
                 Version {
+                    origins: vec![],
                     revision: 1,
                     title: text[..text.floor_char_boundary(80)].into(),
                     markdown,

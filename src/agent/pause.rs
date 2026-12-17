@@ -16,7 +16,16 @@ use rig::{
 use tokio::time::Instant;
 
 #[derive(serde::Serialize, Deserialize)]
+pub(super) struct Binding {
+    id: String,
+    name: String,
+    invocation: crate::tools::Invocation,
+}
+
+#[derive(serde::Serialize, Deserialize)]
 pub(crate) struct Saved {
+    #[serde(default)]
+    binding: Option<Binding>,
     run: AgentRun,
     completed: Vec<crate::tools::Invocation>,
     pub(super) declined: bool,
@@ -146,12 +155,22 @@ impl AgentHook for Pause {
         if let (Some(name), Some(result)) = (event.tool_name(), event.tool_result()) {
             let mut slot = self.run.lock().unwrap();
             let mut notes = self.notes.lock().unwrap();
-            if matches!(notes.draft, Some((Action::Plugin(_), _))) {
-                notes.pending = slot.take();
+            // Rig executes sequentially. Earlier siblings have already been
+            // answered by ID. A remote alias can differ from its dispatcher.
+            let id = event.call_id.map(|v| v.wire());
+            if let Some((Action::Plugin(invocation), _)) = &notes.draft {
+                if let (Some(run), Some(id)) = (slot.take(), id) {
+                    let binding = Binding {
+                        id: id.into_owned(),
+                        name: name.into(),
+                        invocation: invocation.clone(),
+                    };
+                    notes.pending = Some((run, binding));
+                }
                 return OutcomeAction::stop("Awaiting confirmation");
             }
             if let Some(run) = slot.as_mut()
-                && answer(run, name, result.output().render()).is_none()
+                && answer(run, id.as_deref(), name, result.output().render()).is_err()
             {
                 *slot = None;
             }
@@ -160,18 +179,31 @@ impl AgentHook for Pause {
     }
 }
 
-fn answer(run: &mut AgentRun, name: &str, result: String) -> Option<()> {
-    let AgentRunStep::CallTools { calls } = run.next_step().ok()? else {
-        return None;
+fn answer(
+    run: &mut AgentRun,
+    id: Option<&str>,
+    name: &str,
+    result: String,
+) -> Result<(), &'static str> {
+    let AgentRunStep::CallTools { calls } = run.next_step().map_err(|_| "invalid_call")? else {
+        return Err("invalid_call");
     };
-    let PendingToolCall::Execute(call) = calls.into_iter().next()? else {
-        return None;
-    };
-    if call.name().as_str() != name {
-        return None;
+    // Pre-upgrade checkpoints have no binding. Accept only an unambiguous
+    // name match there, never guess among multiple dispatcher calls.
+    let mut matches = calls.into_iter().filter_map(|c| match c {
+        PendingToolCall::Execute(call)
+            if id.map_or_else(|| call.name().as_str() == name, |i| call.id().wire() == i) =>
+        {
+            Some(call)
+        }
+        _ => None,
+    });
+    let call = matches.next().ok_or("tool_mismatch")?;
+    if matches.next().is_some() || call.name().as_str() != name {
+        return Err("tool_mismatch");
     }
     run.answer(call.answer(ToolResult::success(ToolOutput::text(result))))
-        .ok()
+        .map_err(|_| "invalid_call")
 }
 
 pub(super) fn seal(
@@ -184,8 +216,10 @@ pub(super) fn seal(
 ) -> Option<String> {
     let mut limits = input.limits;
     limits.duration = input.deadline.saturating_duration_since(Instant::now());
+    let (run, binding) = notes.pending.take()?;
     let saved = Saved {
-        run: notes.pending.take()?,
+        run,
+        binding: Some(binding),
         completed: notes.completed.clone(),
         declined: false,
         budget: budget.snapshot()?,
@@ -218,51 +252,58 @@ pub(crate) async fn resume(
     data: Option<Value>,
     original: &mut String,
     outer: Instant,
-) -> anyhow::Result<()> {
-    use anyhow::{Context, ensure};
-    let encoded = p["rig_run"].as_str().context("missing checkpoint")?;
-    ensure!(p["ephemeral"] == true, "private receipt required");
-    let bytes = zeroize::Zeroizing::new(crate::visuals::open(
-        &app.config,
-        &app.config.key_id,
-        id,
-        "rig_run",
-        &STANDARD.decode(encoded)?,
-    )?);
-    let mut saved: Saved = serde_json::from_slice(&bytes)?;
-    original.clone_from(&saved.question);
-    ensure!(
-        saved.model == j.model && p["action"]["Plugin"]["tool"].is_string(),
-        "model or proposal changed"
+) -> Result<(), &'static str> {
+    let encoded = p["rig_run"].as_str().ok_or("missing_checkpoint")?;
+    if p["ephemeral"] != true {
+        return Err("private_receipt_required");
+    }
+    let bytes = zeroize::Zeroizing::new(
+        crate::visuals::open(
+            &app.config,
+            &app.config.key_id,
+            id,
+            "rig_run",
+            &STANDARD.decode(encoded).map_err(|_| "decode")?,
+        )
+        .map_err(|_| "decode")?,
     );
-
-    let name = p["action"]["Plugin"]["tool"].as_str().unwrap();
+    let mut saved: Saved = serde_json::from_slice(&bytes).map_err(|_| "decode")?;
+    original.clone_from(&saved.question);
+    if saved.model != j.model {
+        return Err("model_changed");
+    }
+    let invocation: crate::tools::Invocation =
+        serde_json::from_value(p["action"]["Plugin"].clone()).map_err(|_| "invalid_call")?;
+    let (call_id, name) = match saved.binding.take() {
+        Some(b) if b.invocation == invocation => (Some(b.id), b.name),
+        Some(_) => return Err("tool_mismatch"),
+        None => (None, invocation.tool.clone()),
+    };
     saved.declined = data.is_none();
-    saved
-        .completed
-        .push(serde_json::from_value(p["action"]["Plugin"].clone())?);
+    saved.completed.push(invocation);
     let result = match data {
         Some(value) => json!({"status":"executed","truncated":value["truncated"]==true,"result":value,"note":"Executed after approval. Use this data. Do not repeat this action."}),
         None => json!({"status":"declined","note":"Declined by requester. Do not retry or propose this change again."}),
     }.to_string();
-    answer(&mut saved.run, name, result.clone()).context("tool mismatch")?;
+    answer(&mut saved.run, call_id.as_deref(), &name, result.clone())?;
     // Other calls submitted after the pause were never executed. Answer
     // explicitly rather than silently dispatching a stale batch on resume.
-    if let AgentRunStep::CallTools { calls } = saved.run.next_step()? {
+    if let AgentRunStep::CallTools { calls } = saved.run.next_step().map_err(|_| "invalid_call")? {
         for c in calls {
             let PendingToolCall::Execute(call) = c else {
-                anyhow::bail!("invalid call")
+                return Err("invalid_call");
             };
             saved
                 .run
                 .answer(call.answer(ToolResult::success(ToolOutput::text(
                     "Deferred. This did not run. Request separately if needed.",
-                ))))?;
+                ))))
+                .map_err(|_| "invalid_call")?;
         }
     }
     saved.budget["results"]
         .as_array_mut()
-        .context("missing evidence")?
+        .ok_or("missing_evidence")?
         .push(json!([name, result]));
     let question = saved.question.clone();
     let mut job = j.clone();
@@ -276,7 +317,11 @@ pub(crate) async fn resume(
         .resume(&mut saved.limits, &mut saved.spare_time);
     let limits = saved.limits;
     let deadline = (Instant::now() + limits.duration).min(outer);
-    let key = Arc::new(crate::settings::run_secret(app, "openrouter", j.scope_revision).await?);
+    let key = Arc::new(
+        crate::settings::run_secret(app, "openrouter", j.scope_revision)
+            .await
+            .map_err(|_| "model_unavailable")?,
+    );
     let scope = Arc::new((app.clone(), job.clone()));
     let send = scope.clone();
     let answer = CONTINUE
@@ -310,24 +355,30 @@ pub(crate) async fn resume(
             )),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("continuation stopped"))?;
-    crate::worker::authorized(app, &job, &[crate::Operation::Deliver]).await?;
+        .map_err(|_| "continuation_stopped")?;
+    crate::worker::authorized(app, &job, &[crate::Operation::Deliver])
+        .await
+        .map_err(|_| "delivery_denied")?;
     let text = if let Some((action, target)) = answer.notes.draft {
-        ensure!(
-            matches!(action, Action::Plugin(_)) && answer.notes.checkpoint.is_some(),
-            "unsupported continuation"
-        );
-        crate::actions::stage_run(app, j, action, target, answer.notes.checkpoint).await?
+        if !matches!(action, Action::Plugin(_)) || answer.notes.checkpoint.is_none() {
+            return Err("unsupported_continuation");
+        }
+        crate::actions::stage_run(app, j, action, target, answer.notes.checkpoint)
+            .await
+            .map_err(|_| "stage_failed")?
     } else {
         crate::worker::response(
             &app.tools.registry,
             &answer.text,
             &answer.notes.links,
             j.pinned_grants(),
-        )?
+        )
+        .map_err(|_| "render_failed")?
     };
-    ensure!(!text.trim().is_empty(), "empty continuation");
-    store_reply(app, j, &text).await
+    if text.trim().is_empty() {
+        return Err("empty_continuation");
+    }
+    store_reply(app, j, &text).await.map_err(|_| "store_failed")
 }
 
 pub(crate) async fn store_reply(app: &App, j: &Job, text: &str) -> anyhow::Result<()> {
@@ -337,4 +388,45 @@ pub(crate) async fn store_reply(app: &App, j: &Job, text: &str) -> anyhow::Resul
       .bind(j.id).bind(j.token).bind(sealed).bind(sqlx::types::Json(pins)).execute(&app.db).await?;
     anyhow::ensure!(result.rows_affected() == 1, "continuation lease lost");
     Ok(())
+}
+
+#[test]
+fn same_dispatcher_answers_only_the_bound_id() {
+    use rig::completion::message::{ToolCall, ToolFunction, ToolName};
+    let mut run = AgentRun::new("Read and write").max_turns(3);
+    assert!(matches!(
+        run.next_step(),
+        Ok(AgentRunStep::CallModel { .. })
+    ));
+    let calls = ["read", "write"]
+        .into_iter()
+        .map(|id| {
+            AssistantContent::ToolCall(ToolCall::from_wire(
+                id,
+                ToolFunction::new(ToolName::new("dispatch").unwrap(), json!({"name":id})),
+            ))
+        })
+        .collect();
+    let policy = TurnPolicy::new(["dispatch".into()].into_iter().collect(), None, None).unwrap();
+    run.model_response(ModelTurn::new(
+        Default::default(),
+        calls,
+        Default::default(),
+        policy,
+        Value::Null,
+    ))
+    .unwrap();
+    assert_eq!(
+        answer(&mut run, None, "dispatch", "ambiguous".into()),
+        Err("tool_mismatch")
+    );
+    assert_eq!(
+        answer(&mut run, Some("unknown"), "dispatch", "wrong".into()),
+        Err("tool_mismatch")
+    );
+    answer(&mut run, Some("write"), "dispatch", "approved".into()).unwrap();
+    let AgentRunStep::CallTools { calls } = run.next_step().unwrap() else {
+        panic!("missing read")
+    };
+    assert!(matches!(calls.as_slice(), [PendingToolCall::Execute(c)] if c.id().wire()=="read"));
 }
