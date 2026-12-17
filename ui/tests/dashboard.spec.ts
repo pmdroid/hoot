@@ -606,3 +606,56 @@ test("General guidance saves, discards and refuses a stale overwrite", async ({ 
     "Another admin saved this.",
   );
 });
+
+test("the model picker searches provider and model ID with the keyboard", async ({ page, api }) => {
+  api.settings = live;
+  api.expectPost("models", {}, { models });
+  await page.goto("/?settings=intelligence");
+  await button(page, /Gemini Flash/).click();
+  const search = page.getByPlaceholder(/Search by provider/);
+  await search.type("deepseek");
+  await page.keyboard.press("Enter");
+  await expect(button(page, /DeepSeek R1/)).toBeVisible();
+});
+
+test("a failed test preserves the saved model", async ({ page, api }) => {
+  api.settings = live;
+  api.expectPost("models", {}, { models });
+  api.expectPost(
+    "settings/test",
+    { revision: 4, provider: "openrouter", model: flash.id },
+    { error: "OpenRouter rejected this request." },
+    400,
+  );
+  await page.goto("/?settings=intelligence");
+  await button(page, /Test model/).click();
+  await expect(page.getByRole("alert")).toContainText("OpenRouter rejected this request.");
+  const behavior = page
+    .locator("section")
+    .filter({ has: page.getByRole("heading", { name: "Model behavior" }) });
+  await expect(behavior.getByText(flash.id, { exact: true })).toBeVisible();
+});
+
+test("a proof expires before it can be saved", async ({ page, api }) => {
+  api.settings = live;
+  api.expectPost("models", {}, { models });
+  api.expectPost(
+    "settings/test",
+    { revision: 4, provider: "openrouter", model: flash.id },
+    { test_id: "short-proof", expires_in: 1, tools: true },
+  );
+  await page.goto("/?settings=intelligence");
+  await button(page, /Test model/).click();
+  await expect(page.getByText(/This test expired/)).toBeVisible({ timeout: 5000 });
+  await expect(button(page, /Save model/)).toHaveCount(0);
+});
+
+test("unsupported request controls explain their managed source", async ({ page, api }) => {
+  api.settings = live;
+  api.expectPost("models", {}, { models });
+  await page.goto("/?settings=intelligence");
+  await expect(page.getByRole("combobox", { name: "Reasoning effort" })).toBeDisabled();
+  await expect(page.getByRole("combobox", { name: "Request cost" })).toBeDisabled();
+  await expect(page.getByRole("combobox", { name: "Chat timeout" })).toBeDisabled();
+  await expect(page.getByText(/HOOT_PROVIDER_TIMEOUT_SECS/)).toBeVisible();
+});
