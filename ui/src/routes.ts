@@ -10,9 +10,11 @@ export function workspacePageFromSearch(search: string): Page {
   if (query.has("connections")) return "apps";
   if (query.has("activation")) return "activation";
   const settings = query.get("settings");
-  if (settings === "intelligence") return "openrouter";
-  if (settings === "administrators") return "admins";
-  if (settings) return "home";
+  if (settings === "intelligence") return "intelligence";
+  if (settings === "administrators") return "administrators";
+  if (settings === "security") return "security";
+  if (settings === "advanced") return "advanced";
+  if (settings) return "settings";
   if (query.has("projects")) return "projects";
   if (query.has("memory")) return "memory";
   const app = query.get("app");
@@ -27,8 +29,10 @@ export function workspaceUrl(page: Page): string | undefined {
   if (page.startsWith("app:")) return "/?app=" + encodeURIComponent(page.slice(4));
   if (page === "apps" || page === "plugins") return "/?connections";
   if (page === "activation") return "/?activation";
-  if (page === "admins") return "/?settings=administrators";
-  if (page === "openrouter") return "/?settings=intelligence";
-  if (page === "home") return "/?settings=general";
+  if (page === "settings") return "/?settings=general";
+  if (page === "intelligence" || page === "openrouter") return "/?settings=intelligence";
+  if (page === "administrators" || page === "admins") return "/?settings=administrators";
+  if (page === "security") return "/?settings=security";
+  if (page === "advanced") return "/?settings=advanced";
   return "/";
 }

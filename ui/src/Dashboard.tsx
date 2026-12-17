@@ -7,6 +7,7 @@ import { OpenRouter } from "./OpenRouter";
 import { InstallApps } from "./InstallApps";
 import { Apps, Overview } from "./Overview";
 import { AppSetup } from "./AppSetup";
+import { SettingsPage } from "./Settings";
 import { client } from "./api";
 import { destinationFromSearch, rememberDestination } from "./Channels";
 import type { ChannelDestination } from "./Channels";
@@ -41,6 +42,12 @@ function content(page: Page) {
       return <Activation />;
     case "admins":
       return <Admins />;
+    case "settings":
+    case "intelligence":
+    case "administrators":
+    case "security":
+    case "advanced":
+      return <SettingsPage section={page} />;
     default:
       return <AppSetup id={page} />;
   }
@@ -99,6 +106,11 @@ export function Dashboard({
     apps: ["Connections", session.team + " · Shared workspace connections"],
     activation: [active ? "Team replies" : "Activate Hoot", session.team + " · Slack channels"],
     admins: ["Hoot admins", session.team + " · Dashboard roles"],
+    settings: ["Settings", session.team + " · Workspace defaults"],
+    intelligence: ["Intelligence", session.team + " · Chat model and request controls"],
+    administrators: ["Administrators", session.team + " · Dashboard roles"],
+    security: ["Security", session.team + " · Approvals and retention"],
+    advanced: ["Advanced", session.team + " · Operational controls"],
     openrouter: ["OpenRouter", session.team + " · Chat model"],
     github: ["GitHub", session.team + " · Repository access"],
     linear: ["Linear", session.team + " · Issue status"],
@@ -115,7 +127,7 @@ export function Dashboard({
       ? "memory"
       : page === "projects"
         ? "projects"
-        : page === "admins"
+        : page === "admins" || page === "administrators"
           ? "admins"
           : selected === "apps"
             ? "connections"
