@@ -799,3 +799,150 @@ test("hosted MCP reads fall back to REST for OAuth connections", () => {
     query: {},
   });
 });
+
+const ciGuide = await Bun.file(import.meta.dir + "/skills/investigate-ci.md").text();
+const [fixGuide, historyGuide] = ciGuide.split("## Report CI history");
+
+test("latest merge instructions separate one diagnostic path from retry accounting", () => {
+  const tools = [...fixGuide.matchAll(/`((?:github|cursor)_\w+)`/g)].map((m) => m[1]);
+  expect(tools).toEqual([
+    "github_list_workflow_runs",
+    "github_get_workflow_run_attempt",
+    "github_list_workflow_jobs",
+    "github_get_workflow_job",
+    "github_list_check_annotations",
+    "cursor_start_task",
+  ]);
+  expect(fixGuide).toMatch(/state=merged.*base=main.*merged_at.*merge_commit_sha/);
+  expect(fixGuide).toMatch(
+    /merge_commit_sha.*\n.*event=push.*branch=main.*head_sha.*status=failure/,
+  );
+  expect(fixGuide).toContain("repeat the same query without `status`");
+  expect(fixGuide).toContain("Never substitute an older failure");
+  expect(fixGuide).toMatch(/one failed job.*first_failed_step.*Expand only that job/);
+  expect(fixGuide).toMatch(
+    /cursor_start_task.*run and job links.*file:line.*Skip further code searches/,
+  );
+  expect(fixGuide).toContain("Stop after proposing if approval is outstanding");
+  expect(fixGuide).toMatch(/event=pull_request.*pr_base=main.*head_branch/);
+  expect(historyGuide).toMatch(/Omit `status`.*\n.*read each earlier attempt/);
+  expect(historyGuide).toContain("`partial: true` result is never “no failures”");
+});
+
+// Replay the guide against the plugin's request plans and synthetic GitHub responses.
+function mergeFixture(latest: ReturnType<typeof act>[]) {
+  const trace: unknown[] = [];
+  const pr = run("pull", { repo, number: 42 }, [
+    membership,
+    mcp({
+      number: 42,
+      merged: true,
+      merged_at: "2026-12-15T18:31:30Z",
+      base: { ref: "main" },
+      head: { sha: headSha },
+      merge_commit_sha: merge,
+    }),
+  ]);
+  if (!("done" in pr)) throw new Error("expected merged PR");
+  const { base: branch, merge_commit_sha: head_sha } = pr.done.data as {
+    base: string;
+    merge_commit_sha: string;
+  };
+  const builds = [act(1, { head_sha: deployed, conclusion: "failure" }), ...latest];
+  function list(status?: string) {
+    const args = { repo, ...win, branch, head_sha, event: "push", ...(status && { status }) };
+    const request = run("runs", args, [membership]);
+    if (!("call" in request)) throw new Error("expected runs request");
+    const query = request.call.query!;
+    trace.push(["runs", query]);
+    const rows = builds.filter(
+      (r) =>
+        r.head_sha === query.head_sha &&
+        r.head_branch === query.branch &&
+        (!query.status || r.conclusion === query.status),
+    );
+    return runs(args, [{ total_count: rows.length, workflow_runs: rows }]);
+  }
+  const failed = list("failure").runs[0];
+  if (!failed) {
+    for (const retry of list().runs) {
+      if (retry.attempt <= 1) continue;
+      const args = { repo, run_id: retry.id, attempt: retry.attempt - 1 };
+      const previous = runAtt("attempt", "get_workflow_run_attempt", args, [
+        act(Number(retry.id), { head_sha: merge, conclusion: "failure" }),
+      ]);
+      trace.push(["attempt", previous.run_id, previous.conclusion, retry.conclusion]);
+    }
+    return trace;
+  }
+  const args = { repo, run_id: failed.id, attempt: failed.attempt };
+  const failedJob = { head_sha: merge, run_id: Number(failed.id), conclusion: "failure" };
+  const jobs = [job(11, { ...failedJob, name: "CLI" }), job(12, { ...failedJob, name: "UI" })];
+  const listing = runAtt("jobs", "list_workflow_jobs", args, [{ total_count: jobs.length, jobs }]);
+  trace.push(["jobs", args]);
+  const job_id = listing.jobs.find(
+    (j: { name: string; conclusion: string }) => j.name === "CLI" && j.conclusion === "failure",
+  ).id;
+  const step = { number: 1, name: "CLI tests", conclusion: "failure", status: "completed" };
+  const detail = runAtt("job", "get_workflow_job", { repo, job_id }, [
+    { ...jobs.find((j) => String(j.id) === job_id), steps: [step] },
+  ]);
+  trace.push(["job", detail.id, detail.first_failed_step.name]);
+  const link = `https://github.com/acme/${repo}/actions/runs/${detail.run_id}`;
+  trace.push([
+    "propose cursor_start_task",
+    failed.sha,
+    link,
+    link + "/job/" + detail.id,
+    "src/cli.test.ts:39",
+  ]);
+  return trace;
+}
+
+const scoped = {
+  branch: "main",
+  head_sha: merge,
+  event: "push",
+  created: win.start + ".." + win.end,
+};
+const failureQuery = ["runs", expect.objectContaining({ ...scoped, status: "failure" })];
+
+test("an older failed build cannot displace the merge, one failed job or its known location", () => {
+  const link = "https://github.com/acme/hoot/actions/runs/2";
+  expect(mergeFixture([act(2, { head_sha: merge, conclusion: "failure" })])).toEqual([
+    failureQuery,
+    ["jobs", { repo, run_id: "2", attempt: 1 }],
+    ["job", "11", "CLI tests"],
+    ["propose cursor_start_task", merge, link, link + "/job/11", "src/cli.test.ts:39"],
+  ]);
+});
+
+test("empty failure search preserves merge scope and reveals recovery without delegation", () => {
+  const reads = [failureQuery, ["runs", { ...scoped, page: 1, per_page: 50 }]];
+  expect(mergeFixture([])).toEqual(reads);
+  expect(mergeFixture([act(2, { head_sha: merge, run_attempt: 2 })])).toEqual([
+    ...reads,
+    ["attempt", "2", "failure", "success"],
+  ]);
+});
+
+test("a feature branch PR into main survives the PR query and incomplete pages stay partial", () => {
+  const args = { repo, ...win, event: "pull_request" };
+  const plan = run("runs", args, [membership]);
+  if (!("call" in plan)) throw new Error("expected PR runs");
+  expect(plan.call.query).not.toHaveProperty("branch");
+  expect(plan.call.query).toHaveProperty("event", "pull_request");
+  const pr = act(4, {
+    event: args.event,
+    head_branch: "feature",
+    pull_requests: [{ base: { ref: "main" } }],
+  });
+  expect(runs(args, [{ total_count: 1, workflow_runs: [pr] }]).runs[0]).toMatchObject({
+    branch: "feature",
+    pr_base: "main",
+  });
+  expect(runs(args, [{ total_count: 1, workflow_runs: [] }])).toMatchObject({
+    partial: true,
+    coverage: { reason: "incomplete" },
+  });
+});
