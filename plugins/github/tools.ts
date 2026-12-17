@@ -1238,7 +1238,7 @@ export default definePlugin({
     defineSkill({
       name: "investigate_ci",
       description:
-        "Investigate CI history over a time window: workflow runs, earlier attempts, failed jobs and steps, and what was not checked.",
+        "Diagnose a CI fix for the last merge using one failed run and job, or investigate CI history over a time window including earlier attempts and coverage gaps.",
       instructions: "./skills/investigate-ci.md",
       tools: [
         "github_list_repositories",
