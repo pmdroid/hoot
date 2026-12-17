@@ -1088,3 +1088,81 @@ async fn forgetting_during_rebuild_prevents_stale_publication(db: PgPool) {
     assert_eq!(a.index(&app).await.unwrap(), "# MEMORY.md\n");
     assert!(a.index_at(&app, generation, 64).await.unwrap().is_none());
 }
+
+/// The canonical runtime grant block in the installation guide, not a later
+/// upgrade note that may repeat individual statements.
+fn primary_grants() -> &'static str {
+    let doc = include_str!("../../docs/installation.md");
+    let section = doc.split_once("## 2. Prepare PostgreSQL").unwrap().1;
+    let block = section.split_once("```sql\n").unwrap().1;
+    block.split_once("```").unwrap().0
+}
+
+#[test]
+fn primary_grant_block_covers_the_maintenance_lease() {
+    let grants = primary_grants();
+    assert!(grants.contains("GRANT USAGE ON SCHEMA public TO hoot_app;"));
+    let line = grants.lines().find(|l| l.contains("note_maintenance"));
+    assert!(
+        line.is_some(),
+        "primary runtime grants omit note_maintenance"
+    );
+    assert!(grants.contains("note_operations, note_maintenance,"));
+}
+
+/// Applies the documented block to `role`, with the guide's substitution for a
+/// custom runtime role and this disposable database's name.
+#[rustfmt::skip]
+async fn apply_grants(db: &PgPool, role: &str, omit_lease: bool) {
+    let name: String = sqlx::query_scalar("SELECT current_database()").fetch_one(db).await.unwrap();
+    let mut sql = primary_grants().replace("hoot_app", role).replace("DATABASE hoot ", &format!("DATABASE \"{name}\" "));
+    if omit_lease { sql = sql.replace(" note_maintenance,", ""); }
+    sqlx::raw_sql(&sql).execute(db).await.unwrap();
+}
+
+#[rustfmt::skip]
+async fn restricted(app: &App, role: &str) -> App {
+    sqlx::raw_sql(&format!("CREATE ROLE {role} NOLOGIN; GRANT {role} TO CURRENT_USER")).execute(&app.db).await.unwrap();
+    let set = format!("SET ROLE {role}");
+    let db = sqlx::postgres::PgPoolOptions::new().max_connections(2).after_connect(move |conn, _| {
+        let sql = set.clone();
+        Box::pin(async move { sqlx::query(&sql).execute(&mut *conn).await.map(|_| ()) })
+    }).connect_with((*app.db.connect_options()).clone()).await.unwrap();
+    App { db, ..app.clone() }
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn documented_grants_let_runtime_role_maintain_after_install_and_upgrade(db: PgPool) {
+    let (app, s) = setup(db).await;
+    let live = write(&app, &s, None).await.0;
+    let key = s.scope.key(&app.config).unwrap();
+    let expired = legacy_file("services/old.md", "Expired", s.clone(), Utc::now() - Duration::days(3));
+    seed_legacy(&app, &key, &expired).await;
+    let lease = "SELECT lease_until='-infinity' FROM note_maintenance WHERE team_id=$1";
+    // Upgraded instance: grants applied before the lease table entered the block.
+    let old = format!("notes_upgraded_{}", Uuid::new_v4().simple());
+    let upgraded = restricted(&app, &old).await;
+    apply_grants(&app.db, &old, true).await;
+    assert!(maintain(&upgraded).await.is_err(), "missing grant must surface");
+    assert!(sqlx::query_scalar::<_, bool>(lease).bind(&app.config.team_id).fetch_optional(&app.db).await.unwrap().is_none());
+    // Repair with the documented block, twice, on the same database.
+    apply_grants(&app.db, &old, false).await;
+    apply_grants(&app.db, &old, false).await;
+    maintain(&upgraded).await.unwrap();
+    assert!(sqlx::query_scalar::<_, bool>(lease).bind(&app.config.team_id).fetch_one(&app.db).await.unwrap());
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM note_files").fetch_all(&app.db).await.unwrap();
+    assert_eq!(ids, vec![live]);
+    // Fresh runtime role with only the primary block reacquires the released lease.
+    let role = format!("notes_fresh_{}", Uuid::new_v4().simple());
+    let fresh = restricted(&app, &role).await;
+    apply_grants(&app.db, &role, false).await;
+    let owner = "SELECT lease_owner FROM note_maintenance WHERE team_id=$1";
+    let before: Uuid = sqlx::query_scalar(owner).bind(&app.config.team_id).fetch_one(&app.db).await.unwrap();
+    maintain(&fresh).await.unwrap();
+    let after: Uuid = sqlx::query_scalar(owner).bind(&app.config.team_id).fetch_one(&app.db).await.unwrap();
+    assert_ne!(before, after, "fresh role must acquire the available lease");
+    assert!(sqlx::query_scalar::<_, bool>(lease).bind(&app.config.team_id).fetch_one(&app.db).await.unwrap());
+    assert!(audience(&s.scope).read(&app, PATH).await.unwrap().is_some());
+}
