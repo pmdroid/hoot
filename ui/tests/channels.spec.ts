@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { expect, test as base } from "@playwright/test";
 
-type Mode = "member" | "locked" | "unauthorized";
+type Mode = "member" | "locked" | "unauthorized" | "admin";
 
 const test = base.extend<{ mode: Mode; writes: unknown[] }>({
   mode: "member",
@@ -30,12 +30,13 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
         instructions: currentMode === "locked",
       },
       capabilities: {
-        edit_mode: currentMode !== "locked",
+        edit_mode: true,
         edit_instructions: currentMode !== "locked",
-        edit_locks: false,
-        manage_access: false,
+        edit_locks: currentMode === "admin",
+        manage_access: currentMode === "admin",
       },
-      is_admin: false,
+      is_admin: currentMode === "admin",
+      can_manage_access: currentMode === "admin",
       instructions,
       workspace_guidance: { revision: 2, instructions: "Use the team runbook." },
     });
@@ -47,7 +48,8 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
       if (path === "/" || /^\/assets\/[\w-]+\.(js|css|png)$/.test(path)) {
         if (path === "/") {
           const forced = url.searchParams.get("test-mode");
-          if (forced === "locked" || forced === "unauthorized") currentMode = forced;
+          if (forced === "locked" || forced === "unauthorized" || forced === "admin")
+            currentMode = forced;
           else if (forced === "member" || forced === "anonymous") currentMode = "member";
           if (forced === "anonymous") anonymous = true;
         }
@@ -84,7 +86,36 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
                 slack_role: "Workspace member",
               },
         });
-      if (path === "/api/settings") return route.abort();
+      if (path === "/api/settings") {
+        if (currentMode !== "admin") return route.abort();
+        return route.fulfill({
+          json: {
+            revision: 7,
+            active: true,
+            channels: [
+              { id: "C123", name: "engineering", active: true },
+              { id: "C456", name: "ops", active: true },
+            ],
+            plugins: [{ plugin: "linear", name: "Linear", channels: ["C123"], writes: false }],
+            openrouter: null,
+            sentry: null,
+          },
+        });
+      }
+      if (path === "/api/settings/pause-channel" && req.method() === "POST") {
+        const body = req.postDataJSON();
+        writes.push({ pause: body });
+        if ((body as { revision: number }).revision !== 7)
+          return route.fulfill({ status: 409, json: { error: "stale" } });
+        return route.fulfill({ json: { revision: 8, active: true } });
+      }
+      if (path === "/api/settings/activate" && req.method() === "POST") {
+        const body = req.postDataJSON();
+        writes.push({ resume: body });
+        return route.fulfill({
+          json: { revision: 8, active: true, channel: (body as { channel: string }).channel },
+        });
+      }
       if (path === "/api/channels" && req.method() === "GET") {
         const q = (url.searchParams.get("q") ?? "").toLowerCase();
         const rows = q === "missing" ? [] : [{ ...detail() }];
@@ -333,4 +364,63 @@ test("the unsaved dialog keeps focus and Escape returns it", async ({ page }) =>
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(browse).toBeFocused();
+});
+
+test("supported participation modes round-trip", async ({ page, writes }) => {
+  await page.goto("/?channel=C123&tab=general");
+  for (const label of [
+    "Smart — sleeps after inactivity",
+    "Smart — always awake",
+    "Every conversation",
+    "Mentions",
+  ]) {
+    await page.getByLabel(label).check();
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.getByText("Changes saved.")).toBeVisible();
+  }
+  expect(writes).toEqual([
+    { revision: 1, mode: "smart_sleeping" },
+    { revision: 2, mode: "smart" },
+    { revision: 3, mode: "every_conversation" },
+    { revision: 4, mode: "mentions" },
+  ]);
+});
+
+test("a locked field stays read-only while an editable one saves", async ({ page, writes }) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=locked");
+  await expect(page.getByLabel("Channel instructions")).toBeDisabled();
+  await page.getByLabel("Smart — always awake").check();
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText("Changes saved.")).toBeVisible();
+  expect(writes).toEqual([{ revision: 1, mode: "smart" }]);
+});
+
+test("pausing one channel leaves the others active and can resume it", async ({ page, writes }) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=admin");
+  await page.getByRole("button", { name: "Pause this channel" }).click();
+  await expect(page.getByText(/Hoot paused in this channel/)).toBeVisible();
+  expect(writes).toContainEqual({ pause: { channel: "C123", revision: 7 } });
+  await page.getByRole("button", { name: "Resume this channel" }).click();
+  await expect(page.getByText(/Hoot resumed in this channel/)).toBeVisible();
+  expect(writes).toContainEqual({ resume: { channel: "C123", revision: 8 } });
+});
+
+test("a stale save keeps the draft and offers a reload", async ({ page }) => {
+  await page.route("**/api/channels/C123/behavior", (route) =>
+    route.fulfill({ status: 409, json: { error: "stale" } }),
+  );
+  await page.goto("/?channel=C123&tab=general");
+  await page.getByLabel("Channel instructions").fill("Kept draft");
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText(/changed elsewhere/)).toBeVisible();
+  await expect(page.getByLabel("Channel instructions")).toHaveValue("Kept draft");
+  await expect(page.getByRole("button", { name: "Reload latest revision" })).toBeVisible();
+});
+
+test("manage access opens the same channel", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=admin");
+  await page.getByRole("button", { name: "Manage access for this channel" }).click();
+  await expect(page).toHaveURL(/channel=C123&tab=access/);
+  await expect(page.getByRole("heading", { name: "Effective access" })).toBeVisible();
+  await expect(page.getByText("Linear", { exact: true })).toBeVisible();
 });

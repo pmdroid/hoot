@@ -122,6 +122,7 @@ type Summary = {
   can_edit_mode?: boolean;
   can_edit_instructions?: boolean;
   can_manage_access?: boolean;
+  instruction_char_limit?: number;
   workspace_guidance?:
     | string
     | {
@@ -131,6 +132,12 @@ type Summary = {
         updated_by?: string | null;
       };
   sleep_after_days?: number;
+};
+
+type ChannelWorkspace = {
+  revision: number;
+  active?: boolean;
+  plugins?: Array<{ plugin: string; name?: string; channels?: string[] }>;
 };
 
 const stateLabels: Record<string, string> = {
@@ -600,6 +607,7 @@ function ChannelPage({
               syncDraft(row);
             }}
             onDenied={revoked}
+            onOpenAccess={() => onNavigate("access")}
           />
         )}
         {tab === "access" && <AccessTab csrf={csrf} channel={channel} onDenied={revoked} />}
@@ -672,6 +680,7 @@ function General({
   setDraft,
   onSaved,
   onDenied,
+  onOpenAccess,
 }: {
   csrf: string;
   detail: Summary;
@@ -679,6 +688,7 @@ function General({
   setDraft: (draft: typeof emptyDraft) => void;
   onSaved: (row: Summary) => void;
   onDenied: () => void;
+  onOpenAccess: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -702,7 +712,8 @@ function General({
     (isAdmin || !detail.locks?.instructions);
   const savedInstructions = detail.channel_instructions ?? detail.instructions ?? "";
   const instructionCount = [...draft.instructions].length;
-  const instructionsTooLong = instructionCount > 8192;
+  const limit = detail.instruction_char_limit ?? 8192;
+  const instructionsTooLong = instructionCount > limit;
   const sleepSeconds = Math.round(Number(draft.sleepDays || "7") * 86400);
   const modeChanged = draft.mode !== detail.mode;
   const instructionsChanged = draft.instructions !== savedInstructions;
@@ -719,6 +730,60 @@ function General({
   const workspace = detail.workspace_guidance;
   const workspaceText =
     typeof workspace === "string" ? workspace : (workspace?.instructions ?? workspace?.text ?? "");
+  const [workspaceSettings, setWorkspaceSettings] = useState<ChannelWorkspace>();
+  useEffect(() => {
+    if (!isAdmin) return;
+    const controller = new AbortController();
+    client(
+      controller.signal,
+      csrf,
+    )<ChannelWorkspace>("settings")
+      .then((data) => {
+        if (!controller.signal.aborted) setWorkspaceSettings(data);
+      })
+      .catch(() => {
+        /* the pause control stays disabled without the workspace revision */
+      });
+    return () => controller.abort();
+  }, [csrf, isAdmin]);
+  // Only the four supported participation choices are offered. A channel that
+  // still uses a legacy mode keeps that option visible so it can be changed.
+  const primary = ["mentions", "smart_sleeping", "smart", "every_conversation"];
+  const modes = MODES.filter(
+    (option) => primary.includes(option.value) || option.value === detail.mode,
+  );
+
+  async function setActive(next: boolean) {
+    if (busy || !workspaceSettings) return;
+    setBusy(true);
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      const saved = await client(new AbortController().signal, csrf)<{ revision?: number }>(
+        next ? "settings/activate" : "settings/pause-channel",
+        { channel: detail.id, revision: workspaceSettings.revision },
+      );
+      setWorkspaceSettings((value) =>
+        value ? { ...value, revision: saved.revision ?? value.revision + 1 } : value,
+      );
+      onSaved({ ...detail, active: next, paused: !next, state: next ? "active" : "paused" });
+      setNotice(
+        next
+          ? "Hoot resumed in this channel. Other channels are unchanged."
+          : "Hoot paused in this channel. Other channels are unchanged.",
+      );
+    } catch (e) {
+      if (denied(e)) {
+        onDenied();
+        return;
+      }
+      setError(
+        message(e, next ? "Could not resume this channel." : "Could not pause this channel."),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function save(event?: FormEvent) {
     event?.preventDefault();
@@ -823,6 +888,50 @@ function General({
           ? " · " + (detail.sleep_state === "sleeping" || detail.sleeping ? "Sleeping" : "Awake")
           : ""}
       </p>
+      <div className="actions">
+        {isAdmin && (
+          <>
+            {detail.active === false ? (
+              <button
+                type="button"
+                className="button primary"
+                disabled={busy || !workspaceSettings}
+                onClick={() => void setActive(true)}
+              >
+                Resume this channel
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="button pause"
+                disabled={busy || !workspaceSettings}
+                onClick={() => void setActive(false)}
+              >
+                Pause this channel
+              </button>
+            )}
+            <button type="button" className="link" onClick={onOpenAccess}>
+              Manage access for this channel
+            </button>
+          </>
+        )}
+      </div>
+      {isAdmin && workspaceSettings?.active === false && (
+        <p className="locked-reason">
+          The whole workspace is paused. Resuming this channel does not resume the workspace.
+        </p>
+      )}
+      {isAdmin && workspaceSettings?.plugins && (
+        <div className="tight">
+          <strong>Connected apps</strong>
+          <p>
+            {workspaceSettings.plugins
+              .filter((plugin) => plugin.channels?.includes(detail.id))
+              .map((plugin) => plugin.name || plugin.plugin)
+              .join(" · ") || "No apps are shared with this channel."}
+          </p>
+        </div>
+      )}
       <form className="stack" onSubmit={save}>
         <fieldset className="stack" disabled={busy || !canMode}>
           <legend>Participation</legend>
@@ -831,7 +940,7 @@ function General({
               Participation is locked by a Hoot admin, so only an admin can change this field.
             </p>
           )}
-          {MODES.map((option) => (
+          {modes.map((option) => (
             <label key={option.value} className="tight radio-row">
               <input
                 type="radio"
@@ -885,7 +994,7 @@ function General({
             onChange={(event) => setDraft({ ...draft, instructions: event.target.value })}
           />
           <small className={instructionsTooLong ? "error" : undefined}>
-            {instructionCount.toLocaleString()} / 8,192 characters
+            {instructionCount.toLocaleString()} / {limit.toLocaleString()} characters
           </small>
         </label>
         {!canInstructions && (
@@ -895,7 +1004,7 @@ function General({
         )}
         {instructionsTooLong && (
           <p role="alert" className="error">
-            Instructions must be at most 8,192 characters.
+            Instructions must be at most {limit.toLocaleString()} characters.
           </p>
         )}{" "}
         {isAdmin && (
@@ -940,7 +1049,9 @@ function General({
           dirty={changed}
           pending={busy}
           blocked={
-            instructionsTooLong ? "Instructions must be at most 8,192 characters." : undefined
+            instructionsTooLong
+              ? "Instructions must be at most " + limit.toLocaleString() + " characters."
+              : undefined
           }
           onSave={() => void save()}
           onDiscard={discard}
