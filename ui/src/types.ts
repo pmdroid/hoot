@@ -9,6 +9,11 @@ export type Page =
   | "plugins"
   | "admins"
   | "activation"
+  | "settings"
+  | "intelligence"
+  | "administrators"
+  | "security"
+  | "advanced"
   | Provider
   | AppPage;
 export type Member = { actor: string; name: string; role?: string };

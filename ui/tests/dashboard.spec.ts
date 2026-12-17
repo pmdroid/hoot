@@ -79,6 +79,27 @@ const test = base.extend<{ api: Api }>({
           body: '<meta http-equiv="refresh" content="0;url=/">',
         });
       }
+      if (path === "/api/settings/workspace-guidance" && req.method() === "POST") {
+        const body = req.postDataJSON() as {
+          revision: number;
+          instructions?: string;
+          clear?: boolean;
+        };
+        const current = api.settings.workspace_guidance ?? { revision: 1, instructions: "" };
+        if (body.revision !== (current.revision ?? 1))
+          return route.fulfill({
+            status: 409,
+            json: { error: "Workspace guidance changed elsewhere." },
+          });
+        api.settings = {
+          ...api.settings,
+          workspace_guidance: {
+            revision: (current.revision ?? 1) + 1,
+            instructions: body.clear ? "" : (body.instructions ?? ""),
+          },
+        };
+        return route.fulfill({ json: api.settings.workspace_guidance });
+      }
       if (req.method() === "POST") {
         const next = writes.shift();
         if (!next || next.path !== path) return reject();
@@ -302,7 +323,7 @@ test("Connections and Settings are addressable and survive refresh", async ({ pa
   await expect(page.getByRole("heading", { level: 1, name: "Connections" })).toBeVisible();
   await page.getByRole("link", { name: "Settings" }).click();
   await expect(page).toHaveURL(/settings=general/);
-  await expect(page.getByText("Workspace settings")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Workspace defaults" })).toBeVisible();
   await page.goBack();
   await expect(page).toHaveURL(/\?connections/);
   await expect(page.getByRole("heading", { level: 1, name: "Connections" })).toBeVisible();
@@ -538,4 +559,50 @@ test("a member never loads the connections inventory", async ({ page, api }) => 
   await page.goto("/?connections");
   await expect(page.getByText("Dashboard access required")).toBeVisible();
   expect(asked).toEqual([]);
+});
+
+test("all settings sections are addressable deep links", async ({ page, api }) => {
+  api.settings = live;
+  api.expectPost("models", {}, { models: [] });
+  const sections: [string, string, RegExp][] = [
+    ["general", "General", /Workspace defaults/],
+    ["intelligence", "Intelligence", /^Connection$/],
+    ["administrators", "Administrators", /Who manages Hoot\?/],
+    ["security", "Security", /Workspace security/],
+    ["advanced", "Advanced", /^Advanced$/],
+  ];
+  for (const [id, label, heading] of sections) {
+    await page.goto("/?settings=" + id);
+    const nav = page.getByRole("navigation", { name: "Settings sections" });
+    await expect(nav.getByRole("link", { name: label })).toHaveAttribute("aria-current", "page");
+    await expect(page.getByRole("heading", { name: heading }).first()).toBeVisible();
+  }
+});
+
+test("General guidance saves, discards and refuses a stale overwrite", async ({ page, api }) => {
+  api.settings = {
+    ...live,
+    workspace_guidance: { revision: 1, instructions: "Use the runbook." },
+  };
+  await page.goto("/?settings=general");
+  const text = page.getByRole("textbox", { name: "Workspace guidance" });
+  await expect(text).toHaveValue("Use the runbook.");
+  await text.fill("New guidance");
+  await page.getByRole("button", { name: "Save workspace guidance" }).click();
+  await expect(page.getByText("Workspace guidance saved.")).toBeVisible();
+  await text.fill("Discard me");
+  await page.getByRole("button", { name: "Discard" }).click();
+  await expect(text).toHaveValue("New guidance");
+  api.settings = {
+    ...api.settings,
+    workspace_guidance: { revision: 3, instructions: "Another admin saved this." },
+  };
+  await text.fill("Stale draft");
+  await page.getByRole("button", { name: "Save workspace guidance" }).click();
+  await expect(page.getByRole("alert")).toContainText("Workspace guidance changed elsewhere.");
+  await expect(text).toHaveValue("Stale draft");
+  await page.reload();
+  await expect(page.getByRole("textbox", { name: "Workspace guidance" })).toHaveValue(
+    "Another admin saved this.",
+  );
 });
