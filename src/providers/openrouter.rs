@@ -1683,12 +1683,71 @@ mod tests {
         let (calls, result) = exercise(job, vec![reads(1, 1), text()], Ok(sample)).await;
         assert!(result.is_ok());
         assert_eq!(*calls.reads.lock().unwrap(), [1]);
+        {
+            let requests = calls.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let last = &requests[1];
+            assert!(last.get("tools").is_none());
+            let wire = last.to_string();
+            assert!(
+                wire.contains("⏱") && wire.contains("[truncated]") && wire.len() <= (64 * 1024)
+            );
+        }
+
+        // Eleven ~9 kB rounds, as in run 594e20eb. Each reply reports 2,000
+        // prompt tokens, so the run allowance binds well below the byte cap.
+        let mut sample = evidence();
+        sample.issues[0].title = "⏱".repeat(3000);
+        let mut job = input(true);
+        job.limits.calls = 11;
+        job.limits.reads = 11;
+        job.limits.attempts = 13;
+        job.limits.tokens = 93_000;
+        let mut replies: Vec<_> = (1..=11).map(|n| reads(n, n)).collect();
+        replies.push(text());
+        for reply in &mut replies {
+            reply["usage"]["prompt_tokens"] = json!(2000);
+        }
+        let (calls, result) = exercise(job, replies, Ok(sample)).await;
+        assert!(result.is_ok());
+        assert_eq!(*calls.reads.lock().unwrap(), (1..=11).collect::<Vec<_>>());
         let requests = calls.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        let last = &requests[1];
-        assert!(last.get("tools").is_none());
-        let wire = last.to_string();
-        assert!(wire.contains("⏱") && wire.contains("[truncated]") && wire.len() <= (64 * 1024));
+        assert_eq!(requests.len(), 12);
+        let sizes: Vec<_> = requests.iter().map(|r| r.to_string().len()).collect();
+        // Unbounded, round 11 would carry ~100 kB. Growth stops at the
+        // shrinking token allowance instead, far below the byte ceiling.
+        assert!(
+            sizes[10] < sizes[6] && sizes.iter().all(|&n| n < 64 * 1024),
+            "{sizes:?}"
+        );
+        let planning = &requests[10];
+        let messages = planning["messages"].as_array().unwrap();
+        let results: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+        assert_eq!(results.len(), 10);
+        for (n, result) in results.iter().enumerate() {
+            assert_eq!(result["tool_call_id"], format!("r{}", n + 1));
+        }
+        assert!(results[0]["content"].to_string().contains("[truncated]"));
+        assert!(
+            results[9]["content"]
+                .to_string()
+                .contains(&"⏱".repeat(3000))
+        );
+        assert!(requests[11].get("tools").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_uncompactable_question_over_the_token_allowance_is_a_precise_partial() {
+        let question = "q".repeat(40_000);
+        let mut job = input(true);
+        job.question = &question;
+        job.limits.tokens = 60_000;
+        let (calls, result) = exercise(job, vec![], Ok(evidence())).await;
+        assert!(calls.requests.lock().unwrap().is_empty());
+        assert_eq!(
+            result.unwrap().text,
+            "Partial answer. I reached the token limit for this request. I couldn't verify any new results."
+        );
     }
 
     #[tokio::test]
