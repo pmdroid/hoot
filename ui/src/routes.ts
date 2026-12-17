@@ -1,0 +1,32 @@
+import { PLUGIN_ID } from "./setup";
+import type { Page } from "./types";
+
+/**
+ * Workspace destinations are addressable in the unified shell. Legacy query
+ * parameters keep working so old bookmarks and OAuth returns still land.
+ */
+export function workspacePageFromSearch(search: string): Page {
+  const query = new URLSearchParams(search);
+  if (query.has("connections")) return "apps";
+  const settings = query.get("settings");
+  if (settings === "intelligence") return "openrouter";
+  if (settings === "administrators") return "admins";
+  if (settings) return "home";
+  if (query.has("projects")) return "projects";
+  if (query.has("memory")) return "memory";
+  const app = query.get("app");
+  if (app && PLUGIN_ID.test(app)) return ("app:" + app) as Page;
+  return "home";
+}
+
+/** Canonical workspace URL for a page. Memory and Projects keep their own. */
+export function workspaceUrl(page: Page): string | undefined {
+  if (page === "memory") return "/?memory";
+  if (page === "projects") return "/?projects";
+  if (page.startsWith("app:")) return "/?app=" + encodeURIComponent(page.slice(4));
+  if (page === "apps" || page === "plugins") return "/?connections";
+  if (page === "admins") return "/?settings=administrators";
+  if (page === "openrouter") return "/?settings=intelligence";
+  if (page === "home") return "/?settings=general";
+  return "/";
+}

@@ -205,7 +205,7 @@ test("installed pixel icons render without a network request", async ({ page, ap
     icon: Buffer.from(new Uint8Array(64 * 64 * 4).fill(255)).toString("base64"),
   };
   await page.goto("/");
-  await button(page, "Apps").click();
+  await page.getByRole("link", { name: "Connections" }).click();
   const canvas = card(page, "Beacon Ops").locator("canvas");
   await expect
     .poll(() =>
@@ -221,7 +221,7 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
   api,
 }) => {
   await page.goto("/");
-  await button(page, "Apps").click();
+  await page.getByRole("link", { name: "Connections" }).click();
   // Cards for every active manifest entry, including an id the dashboard never saw.
   for (const name of ["Sample Agent", "Beacon Ops"]) await expect(card(page, name)).toHaveCount(1);
   await expect(card(page, "Beacon Ops")).toContainText("Observability");
@@ -355,7 +355,7 @@ test("stored secrets stay masked, unsaved input is dropped on navigation, and ro
     await expect(input).toHaveValue("");
 
   await page.getByLabel(/Webhook signing secret/).fill("whsec-unsaved");
-  await button(page, "Apps").click();
+  await page.getByRole("link", { name: "Connections" }).click();
   await card(page, "Sample Agent").getByRole("button", { name: "Manage" }).click();
   await expect(page.getByLabel(/Webhook signing secret/)).toHaveValue("");
 
@@ -412,13 +412,13 @@ test("stored secrets stay masked, unsaved input is dropped on navigation, and ro
 
 test("inactive apps show as unavailable without a fallback", async ({ page, api }) => {
   await page.goto("/");
-  await button(page, "Apps").click();
+  await page.getByRole("link", { name: "Connections" }).click();
   await expect(card(page, "GitHub")).toHaveCount(1);
   await expect(card(page, "GitHub")).toContainText("cannot connect it yet");
   // An inactive entry with no built-in card is listed without an action.
   api.set(state(beacon, {}, false));
   await page.goto("/");
-  await button(page, "Apps").click();
+  await page.getByRole("link", { name: "Connections" }).click();
   await expect(card(page, "Beacon Ops")).toContainText("cannot connect it yet");
   await expect(card(page, "Beacon Ops").getByRole("button")).toHaveCount(0);
   await page.goto("/?app=beacon_ops");
@@ -561,7 +561,8 @@ test.describe("mobile", () => {
   test("the generated setup screen fits a phone", async ({ page, api }) => {
     api.set(saved());
     await page.goto("/");
-    await button(page, "Apps").click();
+    await page.getByRole("button", { name: "Menu" }).click();
+    await page.getByRole("link", { name: "Connections" }).click();
     await shot(page, "apps-mobile");
     await card(page, "Sample Agent").getByRole("button", { name: "Manage" }).click();
     await expect(picker(page, "Organization")).toContainText("acme");
@@ -818,7 +819,7 @@ for (const kind of ["npm", "local"]) {
         prior: null,
       };
       await page.goto("/");
-      await button(page, "Apps").click();
+      await page.getByRole("link", { name: "Connections" }).click();
       await button(page, "Manage plugins").click();
       await button(page, "Install or update").click();
       if (kind === "npm") {
@@ -857,7 +858,7 @@ for (const kind of ["npm", "local"]) {
 
 test("a rejected package and stale review leave Apps intact", async ({ page, api }) => {
   await page.goto("/");
-  await button(page, "Apps").click();
+  await page.getByRole("link", { name: "Connections" }).click();
   await button(page, "Manage plugins").click();
   await button(page, "Install or update").click();
   await page.getByLabel("Scoped npm package").fill("@fixture/queue");
@@ -911,7 +912,7 @@ test("installed app shows worker lag, refused channel access and rollback change
       : route.fallback(),
   );
   await page.goto("/");
-  await button(page, "Apps").click();
+  await page.getByRole("link", { name: "Connections" }).click();
   await expect(page.getByText("Installed plugins")).toHaveCount(0);
   await button(page, "Manage plugins").click();
   await expect(page.getByRole("heading", { name: "Installed plugins" })).toBeVisible();
@@ -1028,7 +1029,7 @@ test("discover a release source and review cached changes without activating the
     }),
   );
   await page.goto("/");
-  await button(page, "Apps").click();
+  await page.getByRole("link", { name: "Connections" }).click();
   await button(page, "Manage plugins").click();
   await page.getByText("Discover plugins").click();
   const search = page.getByLabel("Search plugins");

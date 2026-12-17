@@ -1,8 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
+import type { FormEvent } from "react";
 import { ApiError, client } from "./api";
 import { Memory } from "./Memory";
-import { Brand, Heading, Mark, Person } from "./shared";
+import { Heading, Mark } from "./shared";
+import {
+  Shell,
+  rememberChannel,
+  rememberedChannels,
+  useUnsavedChanges,
+  type ShellChannel,
+} from "./Shell";
 import type { Session } from "./types";
 
 export const TAB_IDS = [
@@ -144,51 +151,19 @@ function stateOf(row: Summary) {
   return "active";
 }
 
-function ChannelShell({
-  session,
-  children,
-  onGlobal,
-}: {
-  session: Session;
-  children: ReactNode;
-  onGlobal?: () => void;
-}) {
-  return (
-    <>
-      <header>
-        <Brand />
-        <nav aria-label="Channels">
-          <a href="/?channels">Channels</a>
-          {session.role === "owner" || session.role === "admin" ? (
-            <a href="/" onClick={() => clearSavedDestination()}>
-              Workspace
-            </a>
-          ) : null}
-        </nav>
-        <div className="row account">
-          <Person user={session} caption={session.team + " · " + session.slack_role} />
-          {onGlobal ? (
-            <button className="link" onClick={onGlobal}>
-              Workspace
-            </button>
-          ) : null}
-        </div>
-      </header>
-      <main>{children}</main>
-    </>
-  );
-}
-
 export function ChannelApp({
   session,
   initial,
   onGlobal,
+  onSignOut,
 }: {
   session: Session;
   initial: ChannelDestination;
-  onGlobal?: () => void;
+  onGlobal: (href: string) => void;
+  onSignOut?: () => void;
 }) {
   const [destination, setDestination] = useState(initial);
+  const [known, setKnown] = useState<ShellChannel[]>([]);
   const csrf = session.csrf;
   useEffect(() => {
     const onPop = () => {
@@ -203,26 +178,46 @@ export function ChannelApp({
     rememberDestination(next);
     setDestination(next);
   }
-  if (destination.kind === "channels")
-    return (
-      <ChannelShell session={session} onGlobal={onGlobal}>
+  function shellNavigate(href: string) {
+    const next = destinationFromSearch(new URL(href, location.origin).search);
+    if (next) go(next);
+    else onGlobal(href);
+  }
+  const channels = [...known, ...rememberedChannels(session)].filter(
+    (row, index, rows) => rows.findIndex((other) => other.id === row.id) === index,
+  );
+  const current = destination.kind === "channels" ? "channels" : "channel:" + destination.channel;
+  return (
+    <Shell
+      session={session}
+      channels={channels}
+      current={current}
+      workspace={session.role === "owner" || session.role === "admin"}
+      onNavigate={shellNavigate}
+      onSignOut={onSignOut}
+    >
+      {destination.kind === "channels" ? (
         <ChannelsDirectory
           csrf={csrf}
           onOpen={(channel) => go({ kind: "channel", channel, tab: "general" })}
         />
-      </ChannelShell>
-    );
-  return (
-    <ChannelShell session={session} onGlobal={onGlobal}>
-      <ChannelPage
-        key={destination.channel}
-        csrf={csrf}
-        channel={destination.channel}
-        tab={destination.tab}
-        onNavigate={(tab) => go({ kind: "channel", channel: destination.channel, tab })}
-        onBack={() => go({ kind: "channels" })}
-      />
-    </ChannelShell>
+      ) : (
+        <ChannelPage
+          key={destination.channel}
+          csrf={csrf}
+          channel={destination.channel}
+          tab={destination.tab}
+          onKnown={(channel) => {
+            rememberChannel(session, channel);
+            setKnown((rows) =>
+              rows.some((row) => row.id === channel.id) ? rows : [channel, ...rows],
+            );
+          }}
+          onNavigate={(tab) => go({ kind: "channel", channel: destination.channel, tab })}
+          onBack={() => go({ kind: "channels" })}
+        />
+      )}
+    </Shell>
   );
 }
 
@@ -446,12 +441,14 @@ function ChannelPage({
   tab,
   onNavigate,
   onBack,
+  onKnown,
 }: {
   csrf: string;
   channel: string;
   tab: Tab;
   onNavigate: (tab: Tab) => void;
   onBack: () => void;
+  onKnown?: (channel: ShellChannel) => void;
 }) {
   const [detail, setDetail] = useState<Summary>();
   const [draft, setDraft] = useState(emptyDraft);
@@ -460,6 +457,10 @@ function ChannelPage({
   const [loading, setLoading] = useState(true);
   const [attempt, setAttempt] = useState(0);
   const sequence = useRef(0);
+  const known = useRef(onKnown);
+  useEffect(() => {
+    known.current = onKnown;
+  }, [onKnown]);
   const memory = useMemo(() => {
     const controller = new AbortController();
     return { controller, request: client(controller.signal, csrf) };
@@ -490,6 +491,7 @@ function ChannelPage({
         setUnavailable(false);
         setDetail(row);
         syncDraft(row);
+        if (row.name) known.current?.({ id: row.id, name: row.name });
         setLoading(false);
       })
       .catch((e) => {
@@ -717,6 +719,7 @@ function General({
     (draft.lockMode !== !!detail.locks?.mode ||
       draft.lockInstructions !== !!detail.locks?.instructions);
   const changed = modeChanged || instructionsChanged || sleepChanged || locksChanged;
+  useUnsavedChanges(changed);
   const workspace = detail.workspace_guidance;
   const workspaceText =
     typeof workspace === "string" ? workspace : (workspace?.instructions ?? workspace?.text ?? "");
@@ -1633,6 +1636,7 @@ export function WorkspaceGuidance({
     }
   }
   const count = [...text].length;
+  useUnsavedChanges(text !== (data.instructions ?? ""));
   return (
     <section className="panel pad stack" aria-label="Workspace guidance">
       <h2>Workspace guidance</h2>

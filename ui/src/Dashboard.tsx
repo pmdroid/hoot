@@ -8,17 +8,21 @@ import { InstallApps } from "./InstallApps";
 import { Apps, Overview } from "./Overview";
 import { AppSetup } from "./AppSetup";
 import { client } from "./api";
-import { Brand, DashboardContext, Guide, Heading, Mark, Notice, Person } from "./shared";
+import { destinationFromSearch, rememberDestination } from "./Channels";
+import type { ChannelDestination } from "./Channels";
+import { workspacePageFromSearch, workspaceUrl } from "./routes";
+import { Shell, forgetChannels, rememberedChannels } from "./Shell";
+import { DashboardContext, Heading, Mark, Notice } from "./shared";
 import type { AppPage, Dashboard as Actions, Page, Session, Settings } from "./types";
 
 const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefined);
 
-// Generated app screens keep a shareable address. Memory maintains its own address.
+// Every workspace destination keeps a shareable address. Memory and Projects
+// maintain their own deeper query routes, so the shell leaves them alone.
 function address(page: Page) {
-  if (page === "memory") return;
-  const id = appId(page);
-  const next = page === "projects" ? "/?projects" : id ? "/?app=" + encodeURIComponent(id) : "/";
-  if (location.pathname + location.search !== next) history.replaceState(null, "", next);
+  if (page === "memory" || page === "projects") return;
+  const next = workspaceUrl(page);
+  if (next && location.pathname + location.search !== next) history.replaceState(null, "", next);
 }
 
 function content(page: Page) {
@@ -48,8 +52,16 @@ type Props = {
   initialPage: Page;
   initialMessage?: string;
   reload: Actions["reload"];
+  onChannel: (destination: ChannelDestination) => void;
 };
-export function Dashboard({ session, initial, initialPage, initialMessage, reload }: Props) {
+export function Dashboard({
+  session,
+  initial,
+  initialPage,
+  initialMessage,
+  reload,
+  onChannel,
+}: Props) {
   const [view, setView] = useState({
     page: initialPage,
     settings: initial,
@@ -77,14 +89,6 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     appId(page)
       ? "apps"
       : page;
-  const pages: [Page, string][] = [
-    ["home", active ? "Overview" : "Setup"],
-    ["apps", "Apps"],
-    ["activation", "Activation"],
-    ["memory", "Memory"],
-    ["projects", "Projects"],
-  ];
-  if (session.role === "owner") pages.push(["admins", "Admins"]);
   const headings: Record<Exclude<Page, AppPage>, [string, string]> = {
     home: active
       ? ["Hoot is live", "Your team can ask @Hoot in Slack."]
@@ -92,7 +96,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     memory: ["Memory", description],
     projects: ["Projects", projectDescription],
     plugins: ["Plugins", session.team + " · Installation and channel access"],
-    apps: ["Apps", session.team + " · Shared workspace connections"],
+    apps: ["Connections", session.team + " · Shared workspace connections"],
     activation: [active ? "Team replies" : "Activate Hoot", session.team + " · Slack channels"],
     admins: ["Hoot admins", session.team + " · Dashboard roles"],
     openrouter: ["OpenRouter", session.team + " · Chat model"],
@@ -106,15 +110,58 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     : headings[page as Exclude<Page, AppPage>];
   useEffect(() => address(page), [page]);
 
+  const current =
+    page === "memory"
+      ? "memory"
+      : page === "projects"
+        ? "projects"
+        : page === "admins"
+          ? "admins"
+          : selected === "apps"
+            ? "connections"
+            : "settings";
+  const channels = [
+    ...(settings.channels ?? []).map((channel) => ({ id: channel.id, name: channel.name })),
+    ...rememberedChannels(session),
+  ]
+    .filter((row, index, rows) => rows.findIndex((other) => other.id === row.id) === index)
+    .slice(0, 12);
+
   // Retire the previous page's requests and secrets together. A pause can
   // preempt any write, including an activation waiting on provider checks.
   const navigate: Actions["navigate"] = (next, notice, updated = settings) => {
     if (signal.aborted || writing.current) return;
-    if (next === "memory") history.replaceState(null, "", "/?memory");
+    const url = workspaceUrl(next);
+    if (url && location.pathname + location.search !== url) history.pushState(null, "", url);
+    else if (next === "memory" || next === "projects")
+      history.pushState(null, "", next === "memory" ? "/?memory" : "/?projects");
     controller.abort();
     setError(undefined);
     setView({ page: next, settings: updated, message: notice, key: view.key + 1 });
   };
+  function shellNavigate(href: string) {
+    const channel = destinationFromSearch(new URL(href, location.origin).search);
+    if (channel) {
+      history.pushState(null, "", href);
+      rememberDestination(channel);
+      onChannel(channel);
+      return;
+    }
+    navigate(workspacePageFromSearch(new URL(href, location.origin).search));
+  }
+  useEffect(() => {
+    function onPop() {
+      const channel = destinationFromSearch();
+      if (channel) {
+        onChannel(channel);
+        return;
+      }
+      const next = workspacePageFromSearch(location.search);
+      setView((value) => ({ ...value, page: next, message: undefined, key: value.key + 1 }));
+    }
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [onChannel]);
   async function write<T>(task: () => Promise<T>) {
     signal.throwIfAborted();
     if (writing.current) throw new Error("Another update is in progress");
@@ -132,6 +179,7 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
   async function logout() {
     try {
       await write(() => request("logout", null));
+      forgetChannels(session);
       reload("You’ve signed out.");
     } catch (e) {
       if (!signal.aborted) setError(e);
@@ -163,55 +211,48 @@ export function Dashboard({ session, initial, initialPage, initialMessage, reloa
     <DashboardContext.Provider
       value={{ session, settings, navigate, reload, request, signal, write, busy, pause }}
     >
-      <header>
-        <Brand />
-        <nav aria-label="Dashboard">
-          {pages.map(([id, label]) => (
-            <button
-              key={id}
-              disabled={busy}
-              aria-current={id === selected ? "page" : undefined}
-              onClick={() => navigate(id)}
-            >
-              {label}
-            </button>
-          ))}
-          <a href="/?channels">Channels</a>
-          <Guide />
-        </nav>
-        <div className="row account">
-          <Person user={session} caption={session.team + " · Hoot " + session.role} />
-          <button disabled={busy} className="link" onClick={logout}>
-            Sign out
-          </button>
-        </div>
-      </header>
-      <main key={view.key}>
-        <div className="banner">
-          <div className="row">
-            {selected !== page && page !== "plugins" && !appId(page) && (
-              <Mark name={page} size={42} />
+      <Shell
+        session={session}
+        channels={channels}
+        current={current}
+        workspace
+        more={[
+          ...(session.role === "owner"
+            ? [{ id: "admins", label: "Administrators", href: "/?settings=administrators" }]
+            : []),
+          { id: "memory", label: "Memory", href: "/?memory" },
+          { id: "projects", label: "Projects", href: "/?projects" },
+        ]}
+        onNavigate={shellNavigate}
+        onSignOut={logout}
+      >
+        <main key={view.key}>
+          <div className="banner">
+            <div className="row">
+              {selected !== page && page !== "plugins" && !appId(page) && (
+                <Mark name={page} size={42} />
+              )}
+              <Heading>{heading}</Heading>
+            </div>
+            <p>{subtitle}</p>
+            {active && page !== "projects" && page !== "memory" && (
+              <button className="button pause" onClick={pause}>
+                Pause Hoot
+              </button>
             )}
-            <Heading>{heading}</Heading>
           </div>
-          <p>{subtitle}</p>
-          {active && page !== "projects" && page !== "memory" && (
-            <button className="button pause" onClick={pause}>
-              Pause Hoot
-            </button>
-          )}
-        </div>
-        <div className="content stack">
-          <Notice message={message} error={error} good />
-          {page === "memory" ? (
-            <Memory request={request} />
-          ) : page === "projects" ? (
-            <Projects request={request} />
-          ) : (
-            content(page)
-          )}
-        </div>
-      </main>
+          <div className="content stack">
+            <Notice message={message} error={error} good />
+            {page === "memory" ? (
+              <Memory request={request} />
+            ) : page === "projects" ? (
+              <Projects request={request} />
+            ) : (
+              content(page)
+            )}
+          </div>
+        </main>
+      </Shell>
     </DashboardContext.Provider>
   );
 }
