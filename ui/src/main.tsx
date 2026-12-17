@@ -11,6 +11,8 @@ import {
   savedDestination,
 } from "./Channels";
 import type { ChannelDestination } from "./Channels";
+import { workspacePageFromSearch } from "./routes";
+import { forgetChannels } from "./Shell";
 import { SignIn } from "./SignIn";
 import { Mark } from "./shared";
 import { PLUGIN_ID } from "./setup";
@@ -62,37 +64,31 @@ function initialChannelDestination(): ChannelDestination | undefined {
 type Destination = { page: Page; message?: string; failedLogin: boolean };
 type State = { session: LoginSession; settings?: Settings } | { error: unknown };
 function App() {
-  const github = new URLSearchParams(location.search).get("github");
-  const linear = new URLSearchParams(location.search).get("linear");
   const [destination, setDestination] = useState<Destination>(() => {
     const query = new URLSearchParams(location.search);
-    if (query.has("projects") && !query.has("auth"))
-      return { page: "projects", failedLogin: false };
-    if (query.has("memory") && !query.has("auth")) return { page: "memory", failedLogin: false };
+    const github = query.get("github");
+    const linear = query.get("linear");
     const app = appDestination();
     if (app) return { ...app, failedLogin: false };
+    if (github || linear)
+      return {
+        page:
+          github === "connected" || linear === "connected" ? "apps" : github ? "github" : "linear",
+        message:
+          github === "connected"
+            ? "GitHub connected. Review channel access in Apps."
+            : github === "failed"
+              ? "GitHub connection failed. Check the setup URL, installation owner and repository access, then try again."
+              : linear === "connected"
+                ? "Linear app connected. Review channel access in Apps."
+                : linear === "failed"
+                  ? "Linear authorization failed. Check workspace access and try again."
+                  : undefined,
+        failedLogin: false,
+      };
     return {
-      page:
-        github === "connected"
-          ? "apps"
-          : github === "failed"
-            ? "github"
-            : linear === "connected"
-              ? "apps"
-              : linear === "failed"
-                ? "linear"
-                : "home",
-      message:
-        github === "connected"
-          ? "GitHub connected. Review channel access in Apps."
-          : github === "failed"
-            ? "GitHub connection failed. Check the setup URL, installation owner and repository access, then try again."
-            : linear === "connected"
-              ? "Linear app connected. Review channel access in Apps."
-              : linear === "failed"
-                ? "Linear authorization failed. Check workspace access and try again."
-                : undefined,
-      failedLogin: new URLSearchParams(location.search).get("auth") === "denied",
+      page: workspacePageFromSearch(location.search),
+      failedLogin: query.get("auth") === "denied",
     };
   });
   const [channelDestination, setChannelDestination] = useState<ChannelDestination | undefined>(
@@ -104,7 +100,9 @@ function App() {
   const { message, page, failedLogin } = destination;
 
   useEffect(() => {
-    if (failedLogin || linear || github) history.replaceState(null, "", "/");
+    const query = new URLSearchParams(location.search);
+    if (failedLogin || query.has("github") || query.has("linear"))
+      history.replaceState(null, "", "/");
     else if (
       destination.page.startsWith("app:") &&
       new URLSearchParams(location.search).has("connect")
@@ -128,38 +126,79 @@ function App() {
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- Run once with the initial OAuth return parameters.
   }, [destination, controller, failedLogin, channelDestination]);
 
+  useEffect(() => {
+    function onPop() {
+      const channel = destinationFromSearch();
+      setChannelDestination(channel);
+      setDestination((value) => ({
+        ...value,
+        page: workspacePageFromSearch(location.search),
+        message: undefined,
+      }));
+    }
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
   function reload(message?: string, page: Page = "home") {
     setStatus(undefined);
     setDestination({ message, page, failedLogin: false });
   }
 
-  if (!status)
+  const current = status && "session" in status ? status.session : undefined;
+  const signed = current && current.role !== "anonymous" ? current : undefined;
+  const settings = status && "settings" in status ? status.settings : undefined;
+  const privileged = signed?.role === "owner" || signed?.role === "admin";
+  // Crossing from a channel to the workspace loads settings again; never show
+  // the sign-in screen (or stale privileged content) while that request runs.
+  const waitingForSettings =
+    !!signed && !channelDestination && !failedLogin && privileged && !settings;
+
+  async function signOut() {
+    if (!signed) return;
+    try {
+      await client(controller.signal, signed.csrf)("logout", null);
+    } catch {
+      /* the session may already be gone */
+    }
+    clearSavedDestination();
+    forgetChannels(signed);
+    reload("You’ve signed out.");
+  }
+
+  function openWorkspace(href: string) {
+    history.pushState(null, "", href);
+    clearSavedDestination();
+    setChannelDestination(undefined);
+    setDestination((value) => ({
+      ...value,
+      page: workspacePageFromSearch(new URL(href, location.origin).search),
+      message: undefined,
+    }));
+  }
+
+  if (!status || waitingForSettings)
     return (
       <main className="loading">
         <Mark name="owl" size={60} />
         <p role="status">Opening your workspace…</p>
       </main>
     );
-  if ("session" in status && channelDestination && status.session.role !== "anonymous") {
-    const signed = status.session as Session;
+  if (signed && channelDestination) {
     return (
       <ChannelApp
-        session={signed}
+        session={signed as Session}
         initial={channelDestination}
-        onGlobal={() => {
-          clearSavedDestination();
-          setChannelDestination(undefined);
-          history.replaceState(null, "", "/");
-          reload();
-        }}
+        onGlobal={openWorkspace}
+        onSignOut={signOut}
       />
     );
   }
-  if ("session" in status && status.settings && status.session.role !== "anonymous") {
+  if (signed && settings) {
     const saved = sessionStorage.getItem("hoot-app");
     sessionStorage.removeItem("hoot-app");
     const safePage =
-      page === "admins" && status.session.role !== "owner"
+      page === "admins" && signed.role !== "owner"
         ? "home"
         : page === "home" && saved && PLUGIN_ID.test(saved)
           ? (("app:" + saved) as Page)
@@ -168,13 +207,13 @@ function App() {
       <Dashboard
         initialMessage={message}
         initialPage={sessionStorage.getItem("hoot-channel") ? "activation" : safePage}
-        session={status.session}
-        initial={status.settings}
+        session={signed as Session}
+        initial={settings}
         reload={reload}
+        onChannel={setChannelDestination}
       />
     );
   }
-  const current = "session" in status ? status.session : undefined;
   return (
     <SignIn
       current={current}

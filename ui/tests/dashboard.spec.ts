@@ -157,11 +157,11 @@ test("Slack sign-in still requires explicit confirmation to become owner", async
   await page.goto("/");
   await page.getByRole("link", { name: "Sign in with Slack" }).click();
   await expect(page.getByText("Become Hoot owner")).toBeVisible();
-  await expect(button(page, /^Admins$/)).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Administrators" })).toHaveCount(0);
   api.expectPost("claim", null, null);
   await button(page, /Claim ownership/).click();
   await expect(page.getByText("Setup checklist")).toBeVisible();
-  await expect(button(page, /^Admins$/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "Administrators" })).toBeVisible();
 });
 
 test("a member without dashboard access cannot load workspace settings", async ({ page, api }) => {
@@ -252,7 +252,7 @@ test("admins can change the model without replacing the saved key or managing ow
   );
   await page.goto("/");
   await expect(page.getByText("Hoot is live")).toBeVisible();
-  await expect(button(page, /^Admins$/)).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Administrators" })).toHaveCount(0);
   await button(page, /OpenRouter/).click();
   await button(page, /Gemini Flash/).click();
   await button(page, /DeepSeek R1/).click();
@@ -273,7 +273,7 @@ test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
   );
   api.role = "admin";
   await page.reload();
-  await button(page, /^Apps$/).click();
+  await page.getByRole("link", { name: "Connections" }).click();
   for (const provider of ["Slack", "OpenRouter", "Sentry", "Linear", "Datadog"]) {
     const link = page.getByRole("link", { name: new RegExp(provider + " setup guide") });
     await expect(link).toHaveAttribute("href", "/docs/" + provider.toLowerCase());
@@ -290,6 +290,22 @@ test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     ).toBe(true);
   }
+});
+
+test("Connections and Settings are addressable and survive refresh", async ({ page, api }) => {
+  api.settings = live;
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  await expect(page).toHaveURL(/\?connections/);
+  await expect(page.getByRole("heading", { level: 1, name: "Connections" })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("heading", { level: 1, name: "Connections" })).toBeVisible();
+  await page.getByRole("link", { name: "Settings" }).click();
+  await expect(page).toHaveURL(/settings=general/);
+  await expect(page.getByText("Workspace settings")).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/\?connections/);
+  await expect(page.getByRole("heading", { level: 1, name: "Connections" })).toBeVisible();
 });
 
 test("failed Slack reauthentication hides a previous owner's dashboard", async ({ page, api }) => {
@@ -314,7 +330,7 @@ test("pause preempts a slow activation", async ({ page, api }) => {
     await route.fulfill({ json: live });
   });
   await page.goto("/");
-  await button(page, /^Activation$/).click();
+  await button(page, /Review and activate/).click();
   await page.getByRole("combobox", { name: "Internal public channel" }).selectOption(channel.id);
   const sent = page.waitForRequest("**/api/settings/activate");
   await button(page, /Activate Hoot/).click();
@@ -364,7 +380,7 @@ test("share one saved source with the active channel", async ({ page, api }) => 
   );
   api.expectPost("channel", { channel: channel.id }, channel);
   await page.goto("/");
-  await button(page, /^Apps$/).click();
+  await page.getByRole("link", { name: "Connections" }).click();
   await button(page, /^Review channel access$/).click();
   await button(page, /Add Datadog to #engineering/).click();
   await expect(page.getByText(/Datadog added to #engineering/)).toBeVisible();

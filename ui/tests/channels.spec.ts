@@ -232,6 +232,36 @@ test("member opens channel without settings, previews scope, saves and navigates
   await expect(page).toHaveURL(/tab=artifacts/);
   await page.goForward();
   await expect(page).toHaveURL(/tab=activity/);
+  await page.reload();
+  await expect(page).toHaveURL(/tab=activity/);
+  await expect(page.getByText("R-ABC123")).toBeVisible();
+});
+
+test("unsaved channel edits are guarded before leaving", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general");
+  const instructions = page.getByLabel("Channel instructions");
+  await instructions.fill("A guarded draft");
+  await page.getByRole("link", { name: "Browse channels" }).click();
+  const dialog = page.getByRole("dialog", { name: "Discard unsaved changes?" });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Keep editing" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(instructions).toHaveValue("A guarded draft");
+  await page.getByRole("link", { name: "Browse channels" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Discard and leave" }).click();
+  await expect(page.getByRole("heading", { name: "Channels" })).toBeVisible();
+  await expect(page).toHaveURL(/channels/);
+});
+
+test("mobile navigation closes on Escape and restores focus", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/?channels");
+  const menu = page.getByRole("button", { name: "Menu" });
+  await menu.click();
+  await expect(menu).toHaveAttribute("aria-expanded", "true");
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  await expect(menu).toBeFocused();
 });
 
 test("locked instructions stay disabled for members", async ({ page }) => {
