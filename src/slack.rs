@@ -711,6 +711,65 @@ impl Client {
     }
 }
 
+impl Client {
+    async fn session_status(&self, job: &Job, state: &str, fallback: &str) -> Result<()> {
+        ensure!(
+            job.team_id == self.config.team_id && job.generation == self.config.generation,
+            "stale Slack installation"
+        );
+        ensure!(
+            valid_id(&job.channel, "C") && timestamp(&job.root) && valid_id(&job.actor, "UW"),
+            "invalid status target"
+        );
+        let req = self
+            .http
+            .post(format!("{}/agents.sessions.setStatus", self.api()))
+            .bearer_auth(&self.config.bot_token)
+            .json(&json!({
+                "channel_id": job.channel,
+                "thread_ts": job.root,
+                "status": state,
+                "initiator_user_id": job.actor
+            }));
+        let fallback_required = match request(req).await {
+            Ok((status, data)) if status.is_success() && data["ok"] == true => {
+                // A missing Stop subscription keeps the noninteractive native
+                // indicator. Do not send a duplicate legacy status.
+                return Ok(());
+            }
+            Ok((status, data)) => {
+                let error = data["error"].as_str().unwrap_or("");
+                status == reqwest::StatusCode::NOT_FOUND
+                    || matches!(
+                        error,
+                        "unknown_method"
+                            | "method_not_found"
+                            | "deprecated_endpoint"
+                            | "feature_disabled"
+                            | "missing_scope"
+                            | "not_allowed_token_type"
+                            | "invalid_arguments"
+                    )
+            }
+            Err(_) => false,
+        };
+        if !fallback_required {
+            anyhow::bail!("session status unavailable");
+        }
+        let legacy = self
+            .http
+            .post(format!("{}/assistant.threads.setStatus", self.api()))
+            .bearer_auth(&self.config.bot_token)
+            .json(&json!({
+                "channel_id": job.channel,
+                "thread_ts": job.root,
+                "status": fallback
+            }));
+        read(legacy).await?;
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl Slack for Client {
     async fn thread(&self, job: &Job) -> Option<Thread> {
@@ -965,21 +1024,46 @@ impl Slack for Client {
     }
 
     async fn working(&self, job: &Job, status: &str) -> Result<()> {
-        ensure!(
-            job.team_id == self.config.team_id && job.generation == self.config.generation,
-            "stale Slack installation"
-        );
-        let req = self
-            .http
-            .post(format!("{}/assistant.threads.setStatus", self.api()))
-            .bearer_auth(&self.config.bot_token)
-            .json(&json!({
-                "channel_id":job.channel,
-                "thread_ts":job.root,
-                "status":status
-            }));
-        read(req).await?;
-        Ok(())
+        let state = if status.is_empty() {
+            "active"
+        } else {
+            "processing"
+        };
+        self.session_status(job, state, status).await
+    }
+
+    async fn agent_status(&self, job: &Job, status: &str) -> Result<()> {
+        let fallback = match status {
+            "active" => "",
+            "suspended" => "is waiting…",
+            _ => "is working…",
+        };
+        self.session_status(job, status, fallback).await
+    }
+
+    async fn plan_post(&self, body: &Value) -> Delivery {
+        let Some(channel) = body["channel"].as_str().filter(|id| valid_id(id, "C")) else {
+            return Delivery::Rejected;
+        };
+        if !body["thread_ts"].as_str().is_some_and(timestamp) {
+            return Delivery::Rejected;
+        }
+        let req = self.api_post("chat.postMessage").json(body);
+        match request(req).await {
+            Ok((status, data)) => {
+                let result = delivery(status, &data, channel);
+                if data["error"] == "invalid_blocks" {
+                    Delivery::Rejected
+                } else {
+                    result
+                }
+            }
+            Err(_) => Delivery::Uncertain,
+        }
+    }
+
+    async fn plan_update(&self, body: &Value) -> EditDelivery {
+        self.update(body).await
     }
 
     async fn replace_login(&self, hook: &str, status: &str) -> bool {

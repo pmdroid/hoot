@@ -714,6 +714,16 @@ Install the updated Hoot binary first. For Cursor, review and install the new ar
 
 A channel must have a live read grant for the plugin. Hoot checks available grant fields such as repository owner and site. A bookmark is user-supplied data and does not prove the upstream account can access that resource. Personal DM bookmarks stay in that DM and are limited to enabled plugins. Hoot never opens saved links automatically. Use the usual tools and confirmations to act on a reference. HTTPS only, up to 512 bytes, with no userinfo, query, fragment, percent escapes or custom port.
 
+### Slack native status and live plans (0048)
+
+Apply migration 0048 before starting workers that publish native Slack agent-session status or editable plan checklists. Grant the runtime role access to the new tables as the migration owner.
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON queue_plans, slack_thread_status TO hoot_app;
+```
+
+`queue_plans` stores one encrypted latest progress snapshot per logical request plus metadata, revisions, the Slack plan message timestamp and bounded retry fields. The snapshot content is authenticated encryption; task labels are not stored in plaintext. `slack_thread_status` stores only the latest lifecycle state per thread so replicas serialize transitions. Plans follow the originating queue run's expiry and are removed by normal queue cleanup. Existing Slack scopes (`chat:write`) are enough. Optional native Stop requires subscribing to the `agent_session_stopped` event; without that subscription Slack shows a noninteractive indicator and Hoot retains ordinary text Stop. Drain pending plan deliveries before running `migrations/rollback/0048_slack_plans.sql`; rolling back discards encrypted checklist rows and status serialization rows without changing final answer receipts.
+
 ### Channel behavior, guidance and locks (0047)
 
 Apply additive migration 0047 with `hoot migrate` before starting the updated binary. It adds the behavior revision, sleeping Smart idle clock, per-field member-edit locks, encrypted channel instructions and workspace guidance, plus the content-free `channel_behavior_audit` table. Existing channel rows keep admin-only member-edit locks during the upgrade; newly activated channels start unlocked with that policy shown during setup. Reapply the runtime grants as the schema owner:
@@ -726,11 +736,11 @@ Instructions and workspace guidance use the existing workspace encryption key an
 
 **Rolling upgrade and rollback.** Apply 0047 first, then start all replicas on the new release. Older replicas may ignore the new rows and keep using legacy reply modes; drain queued turns and pending approvals before switching traffic if all replicas must agree on new modes. To roll back, stop newer replicas, back up PostgreSQL, and run [the 0047 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0047_channel_behavior.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary. The rollback maps sleeping Smart and every-conversation channels back to legacy Smart settings and removes encrypted guidance. Restore from backup if you need to retain the new tables. Restricted service grants for tables introduced after 0016 remain additive; no provider-specific migration is required for installed plugins or hosted MCP apps.
 
-### Optional outbound destination restrictions (0048)
+### Optional outbound destination restrictions (0049)
 
-Migration 0048 adds workspace and channel network rule tables plus content-free policy audit rows. Empty rule sets preserve the existing approved plugin behavior. When a workspace rule set is present, only listed exact HTTPS origins may be called; when a channel rule set is present, it intersects the workspace set and an omitted origin is denied even if the workspace allows it. Origins must match an approved plugin operation origin; documentation links are never accepted as network grants.
+Migration 0049 adds workspace and channel network rule tables plus content-free policy audit rows. Empty rule sets preserve the existing approved plugin behavior. When a workspace rule set is present, only listed exact HTTPS origins may be called; when a channel rule set is present, it intersects the workspace set and an omitted origin is denied even if the workspace allows it. Origins must match an approved plugin operation origin; documentation links are never accepted as network grants.
 
-Apply 0048 with `hoot migrate` and add the runtime grants:
+Apply 0049 with `hoot migrate` and add the runtime grants:
 
 ```sql
 GRANT SELECT, INSERT, UPDATE, DELETE ON workspace_network_rules, channel_network_rules TO hoot_app;
@@ -739,4 +749,4 @@ GRANT SELECT, INSERT ON network_policy_audit TO hoot_app;
 
 The broker checks the actual outbound origin before every send and allowed text redirect hop, including retries and hosted MCP, against live rules. OAuth sign-in and installation traffic stay separate and continue to use their existing reviewed destinations. Admin previews show affected plugins and channels; committing requires the current policy revision, so a stale preview cannot overwrite a newer change. Audit rows contain only fixed outcomes/reasons, actor, revision and safe references, never URLs or payloads.
 
-To roll back, stop newer replicas and run [the 0048 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0048_channel_network_policy.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary. Removing restrictions returns to the approved plugin ceiling; it never expands beyond reviewed grants and origins.
+To roll back, stop newer replicas and run [the 0049 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0049_channel_network_policy.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary. Removing restrictions returns to the approved plugin ceiling; it never expands beyond reviewed grants and origins.

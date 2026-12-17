@@ -216,6 +216,7 @@ pub enum Action {
     Manage(Manage),
     Mockup(Html),
     Render(Empty),
+    Plan(crate::plan::PlanSnapshot),
     /// A manifest tool dispatched without a provider binding.
     Plugin(Invocation),
 }
@@ -232,7 +233,8 @@ impl Action {
             | Self::Connections(_)
             | Self::Manage(_)
             | Self::Mockup(_)
-            | Self::Render(_) => "local",
+            | Self::Render(_)
+            | Self::Plan(_) => "local",
             Self::Plugin(_) => "plugin",
         }
     }
@@ -254,7 +256,8 @@ impl Action {
             | Self::Connections(_)
             | Self::Render(_)
             | Self::SlackThread(_)
-            | Self::SlackHistory(_) => true,
+            | Self::SlackHistory(_)
+            | Self::Plan(_) => true,
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
             Self::Mockup(h) => crate::artifacts::valid(&h.html),
             Self::Project(p) => p.valid(),

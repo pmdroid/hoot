@@ -453,6 +453,7 @@ where
                 notes: notes.clone(),
                 failure: failure.clone(),
                 recall: session.clone(),
+                plan: None,
             };
             builder = extra::register(builder, &ctx);
             remote_dispatch = Some(plugin::Dispatch::Host(ctx.clone()));

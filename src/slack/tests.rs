@@ -68,6 +68,35 @@ fn mention_and_message_topics_use_the_same_message_identity() {
 }
 
 #[test]
+fn agent_session_stopped_requires_signed_event_shape_and_accepts_empty_streams() {
+    let payload = json!({"type":"event_callback","team_id":"T1","api_app_id":"A1","event_id":"EvStop",
+        "event":{"type":"agent_session_stopped","channel":"C1","thread_ts":ROOT,
+        "event_ts":TS,"user":"U2","streaming_message_ts":[]}});
+    assert!(
+        matches!(incoming(&payload), Some(Incoming::Stopped { channel, root, actor, event_id, event_ts })
+        if channel=="C1" && root==ROOT && actor=="U2" && event_id=="EvStop" && event_ts==TS)
+    );
+    for (field, value) in [
+        ("channel", json!("D1")),
+        ("thread_ts", json!("bad")),
+        ("event_ts", json!("bad")),
+        ("user", json!("UHOOT")),
+        ("streaming_message_ts", json!(["bad"])),
+        ("streaming_message_ts", json!("bad")),
+    ] {
+        let mut bad = payload.clone();
+        bad["event"][field] = value;
+        assert!(incoming(&bad).is_none(), "{field}");
+    }
+    let mut missing = payload.clone();
+    missing["event"]
+        .as_object_mut()
+        .unwrap()
+        .remove("streaming_message_ts");
+    assert!(incoming(&missing).is_some());
+}
+
+#[test]
 fn reject_edits_automations_private_and_cross_workspace_messages() {
     for (field, value) in [
         ("subtype", json!("message_changed")),

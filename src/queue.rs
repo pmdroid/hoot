@@ -303,6 +303,134 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     })
 }
 
+/// Native Slack Stop events use the same requester-only fence as text Stop,
+/// but authenticate the clicker from the signed event and target only work
+/// started before event_ts in that exact root. Cancellation commits before ack.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn native_stop(
+    app: &App,
+    team: &str,
+    generation: i64,
+    channel: &str,
+    root: &str,
+    actor: &str,
+    event_id: &str,
+    event_ts: &str,
+) -> Result<bool> {
+    let mut tx = app.db.begin().await?;
+    let ws: Option<Workspace> = sqlx::query_as(
+        "SELECT * FROM channel_workspace WHERE team_id=$1 AND generation=$2
+         AND channel=$3 AND active",
+    )
+    .bind(team)
+    .bind(generation)
+    .bind(channel)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(ws) = ws else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO queue_inbox(team_id,generation,event_id,channel,ts)
+         VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+    )
+    .bind(team)
+    .bind(generation)
+    .bind(event_id)
+    .bind(channel)
+    .bind(event_ts)
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let targets: Vec<Job> = sqlx::query_as(
+        "SELECT r.* FROM (
+           SELECT qr.*, least(qr.expires_at,clock_timestamp()+interval '8 minutes') AS deadline
+           FROM queue_runs qr
+           JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
+           WHERE qr.team_id=$1 AND qr.generation=$2 AND qr.channel=$3 AND qr.root=$4
+             AND qr.scope_revision=$5 AND qr.actor=$6 AND w.active
+             AND qr.stage IN ('read','send') AND qr.watch_parent IS NULL
+             AND qr.edit_version IS NULL AND qr.expires_at>now()
+             AND qr.ts ~ '^[0-9]{1,12}[.][0-9]{1,6}$'
+             AND qr.ts::text::numeric < $7::text::numeric
+           ORDER BY qr.cutoff DESC LIMIT 2 FOR UPDATE OF qr
+         ) r",
+    )
+    .bind(team)
+    .bind(generation)
+    .bind(channel)
+    .bind(root)
+    .bind(ws.scope_revision)
+    .bind(actor)
+    .bind(event_ts)
+    .fetch_all(&mut *tx)
+    .await?;
+    if targets.len() != 1 {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let target = targets.into_iter().next().expect("one target");
+    sqlx::query(
+        "UPDATE queue_runs SET stage='cancelled',token=NULL,lease_until=NULL,text='',
+            answer=NULL,slack_parts=NULL,proposal=NULL,proposal_until=NULL,
+            learn_pending=false,handoff_evidence=false,mcp_ticket=NULL,mcp_sealed=NULL,
+            mcp_choice=NULL,mcp_until=NULL
+         WHERE id=$1 AND stage IN ('read','send')",
+    )
+    .bind(target.id)
+    .execute(&mut *tx)
+    .await?;
+    let cutoff: Option<i64> = sqlx::query_scalar(
+        "UPDATE queue_threads SET seq=seq+1
+         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
+         RETURNING seq",
+    )
+    .bind(team)
+    .bind(generation)
+    .bind(channel)
+    .bind(root)
+    .bind(ws.scope_revision)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(cutoff) = cutoff {
+        let snapshot: Vec<_> = ws.approved().cloned().collect();
+        sqlx::query(
+            "INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,
+              actor,ts,text,cutoff,model_revision,model,tools,org,project,project_id,
+              environment,mention,grants)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,'stop',$9,$10,$11,$12,$13,$14,$15,$16,true,$17)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(team)
+        .bind(generation)
+        .bind(channel)
+        .bind(root)
+        .bind(ws.scope_revision)
+        .bind(actor)
+        .bind(event_ts)
+        .bind(cutoff)
+        .bind(ws.model_revision)
+        .bind(&ws.model)
+        .bind(ws.tools)
+        .bind(&ws.org)
+        .bind(&ws.project)
+        .bind(&ws.project_id)
+        .bind(&ws.environment)
+        .bind(sqlx::types::Json(&snapshot))
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    let origin = target.edit_of.unwrap_or(target.id);
+    let _ = crate::plan::stop_origin(app, origin).await;
+    crate::worker::reconcile_session_status(app, &target).await;
+    Ok(true)
+}
+
 /// One atomic claim, including recovery of expired leases. A run keeps the
 /// model chosen at admission even if the workspace switches models mid-turn.
 pub async fn claim(app: &App) -> Result<Option<Job>> {
@@ -883,6 +1011,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
     ] {
         sqlx::query(stmt).bind(&app.config.team_id).execute(&app.db).await?;
     }
+    crate::plan::cleanup(app).await?;
     crate::notes::maintain(app).await
 }
 

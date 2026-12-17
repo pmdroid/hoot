@@ -1356,6 +1356,12 @@ mod schema {
             max: Option<f64>,
         },
         Boolean,
+        Array {
+            items: Box<Kind>,
+            min: Option<usize>,
+            max: usize,
+        },
+        Object(Box<Object>),
     }
 
     #[derive(Clone)]
@@ -1376,10 +1382,11 @@ mod schema {
             .transpose()
     }
 
-    fn field(spec: &Value) -> Result<Kind> {
+    fn field_at(spec: &Value, depth: usize, require_description: bool) -> Result<Kind> {
+        ensure!(depth <= 4, "schema too deep");
         let spec = spec.as_object().context("field must be an object")?;
         ensure!(
-            spec.get("description").is_some_and(Value::is_string),
+            !require_description || spec.get("description").is_some_and(Value::is_string),
             "undescribed field"
         );
         Ok(match spec.get("type").and_then(Value::as_str) {
@@ -1448,83 +1455,150 @@ mod schema {
                 only(spec, &["type", "description"])?;
                 Kind::Boolean
             }
+            Some("array") => {
+                only(
+                    spec,
+                    &["type", "description", "items", "minItems", "maxItems"],
+                )?;
+                let max = size(spec.get("maxItems"))?.context("arrays need maxItems")?;
+                ensure!(max <= 1000, "array too long");
+                Kind::Array {
+                    items: Box::new(field_at(
+                        spec.get("items").context("missing items")?,
+                        depth + 1,
+                        false,
+                    )?),
+                    min: size(spec.get("minItems"))?,
+                    max,
+                }
+            }
+            Some("object") => Kind::Object(Box::new(parse_object_value(spec, false, depth + 1)?)),
             _ => bail!("unsupported field type"),
         })
     }
 
+    fn field(spec: &Value) -> Result<Kind> {
+        field_at(spec, 0, true)
+    }
+
+    fn parse_object_value(spec: &Map<String, Value>, root: bool, depth: usize) -> Result<Object> {
+        ensure!(depth <= 4, "schema too deep");
+        let allowed: &[&str] = if root {
+            &[
+                "type",
+                "properties",
+                "required",
+                "additionalProperties",
+                "examples",
+            ]
+        } else {
+            &[
+                "type",
+                "description",
+                "properties",
+                "required",
+                "additionalProperties",
+            ]
+        };
+        only(spec, allowed)?;
+        ensure!(
+            spec.get("type") == Some(&Value::from("object")),
+            "schema must describe an object"
+        );
+        ensure!(
+            spec.get("additionalProperties") == Some(&Value::Bool(false)),
+            "schema must be strict"
+        );
+        let properties = spec
+            .get("properties")
+            .and_then(Value::as_object)
+            .context("missing properties")?;
+        ensure!(properties.len() <= 24, "too many fields");
+        let fields = properties
+            .iter()
+            .map(|(name, spec)| {
+                Ok((
+                    name.clone(),
+                    field_at(spec, depth, true).with_context(|| name.clone())?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let required: Vec<String> = match spec.get("required") {
+            None => Vec::new(),
+            Some(r) => serde_json::from_value(r.clone()).context("invalid required list")?,
+        };
+        ensure!(
+            required.iter().all(|r| properties.contains_key(r)),
+            "required field is not declared"
+        );
+        Ok(Object { fields, required })
+    }
+
+    fn parse_object(schema: &Value, root: bool, depth: usize) -> Result<Object> {
+        let spec = schema.as_object().context("schema must be an object")?;
+        parse_object_value(spec, root, depth)
+    }
+
     impl Object {
         pub(super) fn compile(schema: &Value) -> Result<Self> {
-            let root = schema.as_object().context("schema must be an object")?;
-            only(
-                root,
-                &[
-                    "type",
-                    "properties",
-                    "required",
-                    "additionalProperties",
-                    "examples",
-                ],
-            )?;
-            ensure!(
-                root.get("type") == Some(&Value::from("object")),
-                "schema must describe an object"
-            );
-            ensure!(
-                root.get("additionalProperties") == Some(&Value::Bool(false)),
-                "schema must be strict"
-            );
-            let properties = root
-                .get("properties")
-                .and_then(Value::as_object)
-                .context("missing properties")?;
-            ensure!(properties.len() <= 24, "too many fields");
-            let fields = properties
-                .iter()
-                .map(|(name, spec)| Ok((name.clone(), field(spec).with_context(|| name.clone())?)))
-                .collect::<Result<Vec<_>>>()?;
-            let required: Vec<String> = match root.get("required") {
-                None => Vec::new(),
-                Some(r) => serde_json::from_value(r.clone()).context("invalid required list")?,
-            };
-            ensure!(
-                required.iter().all(|r| properties.contains_key(r)),
-                "required field is not declared"
-            );
-            Ok(Self { fields, required })
+            parse_object(schema, true, 0)
         }
 
         /// Whether `value` satisfies the schema. Patterns run together in one
         /// bounded QuickJS heap after every cheaper check passes.
         pub(super) fn check(&self, value: &Value) -> bool {
-            let Some(args) = value.as_object() else {
-                return false;
-            };
-            if !self.required.iter().all(|r| args.contains_key(r)) {
+            let mut patterns = Vec::new();
+            if !object_matches(self, value, &mut patterns) {
                 return false;
             }
-            let mut patterns = Vec::new();
-            for (key, v) in args {
-                let Some((_, kind)) = self.fields.iter().find(|(name, _)| name == key) else {
-                    return false;
-                };
-                // JSON Schema lengths count code points.
+            let checks: Vec<(&str, Option<&str>)> = patterns
+                .iter()
+                .map(|(p, s)| (p.as_str(), Some(s.as_str())))
+                .collect();
+            crate::plugins::patterns(&checks)
+        }
+    }
+
+    fn object_matches(obj: &Object, value: &Value, patterns: &mut Vec<(String, String)>) -> bool {
+        let Some(args) = value.as_object() else {
+            return false;
+        };
+        if !obj.required.iter().all(|r| args.contains_key(r)) {
+            return false;
+        }
+        for (key, v) in args {
+            let Some((_, kind)) = obj.fields.iter().find(|(name, _)| name == key) else {
+                return false;
+            };
+            if !kind_matches(kind, v, patterns) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn kind_matches(kind: &Kind, value: &Value, patterns: &mut Vec<(String, String)>) -> bool {
+        match kind {
+            Kind::Array { items, min, max } => value.as_array().is_some_and(|items_value| {
+                (min.unwrap_or(0)..=*max).contains(&items_value.len())
+                    && items_value.iter().all(|v| kind_matches(items, v, patterns))
+            }),
+            Kind::Object(obj) => object_matches(obj, value, patterns),
+            _ => {
                 if let (
                     Kind::String {
                         pattern: Some(p), ..
                     },
                     Some(s),
-                ) = (kind, v.as_str())
+                ) = (kind, value.as_str())
                 {
-                    patterns.push((p.as_str(), Some(s)));
+                    patterns.push((p.clone(), s.to_owned()));
                 }
-                let ok = scalar(kind, v);
-                if !ok {
-                    return false;
-                }
+                scalar(kind, value)
             }
-            crate::plugins::patterns(&patterns)
         }
     }
+
     /// A result schema: the subset `packages/sdk/tools.ts` emits for `output`.
     /// Objects are strict and arrays bounded, so a plugin cannot pass extra
     /// or unbounded data to the model.
@@ -1709,6 +1783,7 @@ mod schema {
                 .as_f64()
                 .is_some_and(|n| min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m)),
             Kind::Boolean => v.is_boolean(),
+            Kind::Array { .. } | Kind::Object(_) => false,
         }
     }
 }
