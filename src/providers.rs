@@ -1,7 +1,7 @@
 //! Fixed-host provider adapters. Callers authorize every investigation read.
 //! The shared HTTP client disables redirects. Credentials are per request.
 //!
-//! Up to eight simultaneous requests, 12 seconds per call. Chat has a configurable
+//! Up to eight simultaneous requests, 12 seconds per call by default. Chat has a configurable
 //! request ceiling and 1,800 generated tokens per round. OpenRouter routes must
 //! respect the account's guardrails, deny data collection and cost at most
 //! $20/M input and $80/M output tokens with no fixed request charge. Set
@@ -149,7 +149,10 @@ impl Client {
         let start = Instant::now();
         let req = request.bearer_auth(key);
         let direct = matches!(operation, "openrouter.chat" | "openrouter.embedding");
-        let result = if direct {
+        let result = if operation == "openrouter.chat" {
+            let timeout = self.limits.chat_timeout;
+            receive(req.timeout(timeout).send(), max_bytes, timeout).await
+        } else if direct {
             receive(req.send(), max_bytes, retry::deadline()).await
         } else {
             retry::read(operation, req, max_bytes).await
@@ -218,7 +221,10 @@ async fn read_json(mut response: Response, limit: usize, graphql: bool) -> Resul
             .into());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| {
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            return retry::temporary().context(Fault::new(Class::Timeout, "provider timeout"));
+        }
         retry::temporary()
             .context(Fault::new(Class::Truncated, "provider body interrupted").status(code))
     })? {
@@ -258,6 +264,49 @@ mod tests {
     use axum::http;
 
     #[tokio::test]
+    async fn delayed_chat_and_embedding_have_independent_deadlines() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(|| async {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                "{}"
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(25))
+            .build()?;
+        let default = new(http.clone());
+        let mut extended = default.clone();
+        extended.limits.chat_timeout = Duration::from_secs(45);
+        let attempt = async |client: &Client, operation| {
+            let start = Instant::now();
+            let result = client
+                .request(operation, http.post(&url), "fixture", 100)
+                .await;
+            (start.elapsed().as_secs(), result)
+        };
+        let (chat, longer, embedding) = tokio::join!(
+            attempt(&default, "openrouter.chat"),
+            attempt(&extended, "openrouter.chat"),
+            attempt(&extended, "openrouter.embedding")
+        );
+        server.abort();
+        for (elapsed, result) in [chat, embedding] {
+            assert_eq!(elapsed, 12);
+            assert_eq!(
+                crate::diag::classify(&result.unwrap_err()).0,
+                Class::Timeout
+            );
+        }
+        assert_eq!(longer.1?, serde_json::json!({}));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn timeout_after_headers_is_unavailable_not_empty() {
         let stream = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
         let stalled = http::Response::new(reqwest::Body::wrap_stream(stream));
@@ -265,6 +314,11 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "provider timeout");
+        use crate::agent::{Failure, Gap};
+        assert_eq!(
+            Failure::model_error(error),
+            Failure::Stopped(Gap::ProviderTimeout)
+        );
     }
 
     #[tokio::test]

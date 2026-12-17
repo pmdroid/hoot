@@ -43,6 +43,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 rsa = "0.9"
 tower = { version = "0.5", features = ["util"] }
 
