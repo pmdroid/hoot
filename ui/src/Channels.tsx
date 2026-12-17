@@ -842,7 +842,13 @@ function ChannelPage({
         {tab === "access" && (
           <AccessTab csrf={csrf} channel={channel} onDenied={revoked} onGlobal={onGlobal} />
         )}
-        {tab === "memory" && <Memory request={memory.request} lockedChannel={channel} />}
+        {tab === "memory" && (
+          <Memory
+            request={memory.request}
+            lockedChannel={channel}
+            onAllMemory={() => onGlobal("/?memory")}
+          />
+        )}
         {(tab === "automations" || tab === "scheduled" || tab === "triggers") && (
           <AutomationsTab
             csrf={csrf}
