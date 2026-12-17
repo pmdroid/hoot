@@ -140,6 +140,9 @@ pub(crate) async fn apply(
                 verified_at: now,
                 expires_at,
             };
+            let markdown = crate::worker::merge_note(old.as_ref(), text, &event.text);
+            crate::worker::validate_note(&markdown, app.config.notes.document_bytes)
+                .map_err(|_| Error::Invalid)?;
             store(
                 app,
                 &mut tx,
@@ -149,7 +152,7 @@ pub(crate) async fn apply(
                 Version {
                     revision: 1,
                     title: text[..text.floor_char_boundary(80)].into(),
-                    markdown: text.into(),
+                    markdown,
                     link,
                     sources: vec![source],
                     updated_at: now,
@@ -158,10 +161,10 @@ pub(crate) async fn apply(
             )
             .await?;
             if expires_at >= durable && durable.timestamp() == 253402300799 {
-                "Personal note saved for you in this DM.".into()
+                format!("Personal note saved: {text} ({path}).")
             } else {
                 format!(
-                    "Personal note saved for you in this DM until {} UTC.",
+                    "Personal note saved: {text} ({path}) until {} UTC.",
                     expires_at.format("%Y-%m-%d %H:%M")
                 )
             }

@@ -66,9 +66,11 @@ pub(crate) async fn local(
         Schedule(s) => queue::wakes::preview(s),
         SaveNote(_) => {
             let saved = worker::save_requested_note(app, j).await;
-            notes.lock().unwrap().note_saved = Some(saved);
+            notes.lock().unwrap().note_saved = Some(saved.clone());
             match saved {
-                Ok(()) => json!({"saved":true,"scope":"channel","author":j.actor}),
+                Ok(receipt) => {
+                    json!({"receipt":receipt,"saved":true,"scope":"channel","author":j.actor})
+                }
                 Err(reason) => {
                     json!({"saved":false,"reason":reason,"guidance":worker::note_guidance(reason)})
                 }

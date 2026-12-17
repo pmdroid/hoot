@@ -3,6 +3,7 @@
 mod content;
 pub(crate) mod extract;
 mod facts;
+pub(super) mod normalize;
 #[cfg(test)]
 pub(crate) use content::fixtures;
 pub(crate) use content::title_for;

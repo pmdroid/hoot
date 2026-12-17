@@ -26,7 +26,7 @@ pub(crate) struct Notes {
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
     pub setup: bool,
-    pub note_saved: Option<Result<(), &'static str>>,
+    pub note_saved: Option<Result<String, &'static str>>,
     pub memory_saved: bool,
     pub memory_failed: bool,
     pub gap: Option<Gap>,
@@ -511,7 +511,10 @@ where
                     // Host clarification and a validated text outline remain usable
                     // even if the caption request failed.
                     let notes = notes.lock().unwrap();
-                    if !notes.render_failed && notes.clarification.is_none() {
+                    if !notes.render_failed
+                        && notes.clarification.is_none()
+                        && notes.note_saved.is_none()
+                    {
                         return Err(err);
                     }
                     String::new()

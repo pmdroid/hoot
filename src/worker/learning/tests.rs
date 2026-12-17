@@ -919,7 +919,16 @@ async fn forgetting_during_extraction_survives_worker_restart(db: PgPool) {
 #[sqlx::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn repeated_direct_save_keeps_one_revision(db: PgPool) {
-    let app = setup(db).await;
+    let (mut app, _) = crate::pilot::channel_fixture(db).await;
+    let providers = std::sync::Arc::new(fixtures::FakeProviders::default());
+    app.providers = providers.clone();
+    for fact in ["checkout uses SQLite", "token=planted"] {
+        providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(reply(json!({"topic":"checkout","fact":fact}))["choices"][0].clone());
+    }
     async fn job(app: &App, n: i32) -> crate::Job {
         let event = Event {
             team_id: "T1".into(),
@@ -935,16 +944,11 @@ async fn repeated_direct_save_keeps_one_revision(db: PgPool) {
         queue::claim(app).await.unwrap().unwrap()
     }
     let first = job(&app, 1).await;
-    crate::worker::save_requested_note(&app, &first)
-        .await
-        .unwrap();
-    crate::worker::save_requested_note(&app, &first)
-        .await
-        .unwrap();
-    let second = job(&app, 2).await;
-    crate::worker::save_requested_note(&app, &second)
-        .await
-        .unwrap();
+    let receipt = "Note saved: checkout uses Postgres (channel/checkout.md).";
+    for run in [&first, &first, &job(&app, 2).await] {
+        assert_eq!(save_requested_note(&app, run).await.unwrap(), receipt);
+    }
+    assert_eq!(providers.prompts.lock().unwrap().len(), 2);
     let counts: (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM note_files), (SELECT max(revision) FROM note_files),
          (SELECT count(*) FROM note_operations WHERE consumed)",
@@ -952,7 +956,25 @@ async fn repeated_direct_save_keeps_one_revision(db: PgPool) {
     .fetch_one(&app.db)
     .await
     .unwrap();
-    assert_eq!(counts, (1, 1, 1));
+    assert_eq!(counts, (1, 1, 2));
+    let mut slow = job(&app, 3).await;
+    slow.deadline = Utc::now() + chrono::Duration::milliseconds(1400);
+    providers
+        .slow_chat
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(save_requested_note(&app, &slow).await.unwrap(), receipt);
+    assert_eq!(save_requested_note(&app, &slow).await.unwrap(), receipt);
+    let stale = job(&app, 4).await;
+    let invalidate = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sqlx::query("UPDATE queue_runs SET lease_until=now() WHERE id=$1")
+            .bind(stale.id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(save_requested_note(&app, &stale), invalidate);
+    assert!(result.is_err());
 }
 
 #[sqlx::test]
