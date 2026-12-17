@@ -155,8 +155,12 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
                         );
                     }
                 }
-                assert!(actual.iter().any(|n| n == name));
-                expected.insert(name.to_owned());
+                // Registered for the run, advertised once its guide is loaded.
+                let active = offer.active(name);
+                assert_eq!(actual.iter().any(|n| n == name), active, "{name}");
+                if active {
+                    expected.insert(name.to_owned());
+                }
                 seen.insert(name.to_owned());
                 let def = dynamic
                     .iter()

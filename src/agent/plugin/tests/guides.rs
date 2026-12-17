@@ -219,14 +219,44 @@ async fn read_only_guidance_omits_protected_references_and_bounds_total_input() 
     assert!(load(ALERT).await.is_err());
 }
 
-#[tokio::test]
-async fn rig_offers_every_authorized_operation_on_every_turn() {
-    let w = generic::read_only();
-    let offer = Arc::new(paired().offer(&w));
-    let host = Host::new(w);
-    let check = offer.clone();
+/// Another hook's per-request patch, composed with the production pause hook.
+struct Patch(Option<rig::agent::RequestPatch>);
+
+impl rig::agent::AgentHook for Patch {
+    async fn on_completion_call(
+        &self,
+        _: &rig::agent::HookContext,
+        _: rig::agent::CompletionCallEvent<'_>,
+    ) -> rig::agent::CompletionCallAction {
+        match &self.0 {
+            Some(patch) => rig::agent::CompletionCallAction::patch(patch.clone()),
+            None => rig::agent::CompletionCallAction::Continue,
+        }
+    }
+}
+
+fn example(name: &str) -> Value {
+    let m: Value = serde_json::from_str(FIXTURES).unwrap();
+    let tools = m["providers"].as_array().unwrap().iter();
+    tools
+        .flat_map(|p| p["tools"].as_array().unwrap())
+        .find(|t| t["name"] == name)
+        .unwrap()["example"]
+        .clone()
+}
+
+/// Scripted Rig requests through the production selection hook. `resume`
+/// drives the same agent through Rig's resume path instead of a prompt.
+async fn scripted(
+    offer: &Arc<Offer>,
+    host: &Arc<Host>,
+    replies: Vec<Value>,
+    patch: Option<rig::agent::RequestPatch>,
+    resume: bool,
+) -> (Vec<Value>, Vec<String>, bool) {
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let seen = requests.clone();
+    let checked = Arc::new(Mutex::new(Vec::new()));
+    let (seen, check, counted) = (requests.clone(), offer.clone(), checked.clone());
     let builder = openrouter::builder(
         "google/flash",
         Arc::new(openrouter::Budget::new(
@@ -235,21 +265,12 @@ async fn rig_offers_every_authorized_operation_on_every_turn() {
             true,
             Arc::default(),
         )),
-        Some(&offer),
+        Some(offer),
         move |request| {
             let mut seen = seen.lock().unwrap();
             let turn = seen.len();
             seen.push(request);
-            let mut reply = match turn {
-                0 => batch(&[(LOAD_SKILL, json!({"id":ALERT}))]),
-                1 => batch(&[
-                    (LOAD_SKILL, json!({"id":"datadog/analyze_latency"})),
-                    (LOAD_SKILL, json!({"id":"datadog/datadog"})),
-                    (LOAD_SKILL, json!({"id":MEMO})),
-                ]),
-                2 => batch(&[("memo_fixture_count_words", json!({"text":"hello world"}))]),
-                _ => text(),
-            };
+            let mut reply = replies.get(turn).cloned().unwrap_or_else(text);
             if let Some(calls) = reply["choices"][0]["message"]["tool_calls"].as_array_mut() {
                 for (i, c) in calls.iter_mut().enumerate() {
                     c["id"] = json!(format!("turn-{turn}-{i}"));
@@ -258,32 +279,211 @@ async fn rig_offers_every_authorized_operation_on_every_turn() {
             async move { Ok(reply) }
         },
         Arc::new(OnceLock::new()),
-        Arc::new(move |name, raw| check.validate(name, raw)),
+        Arc::new(move |name, raw| {
+            counted.lock().unwrap().push(name.to_owned());
+            check.validate(name, raw)
+        }),
     )
     .unwrap();
     let rig = offer
         .register(builder, Dispatch::Fake(host.clone()))
         .build();
-    let result = rig
-        .prompt("Investigate")
-        .tool_concurrency(1)
-        .max_turns(5)
-        .await;
-    let requests = requests.lock().unwrap();
+    let select = Some((rig.tool_server_handle().clone(), offer.clone()));
+    let pause = crate::agent::pause::Pause::new(Default::default(), 5, select);
+    let ok = if resume {
+        let run = rig::AgentRun::new(rig::completion::Message::user("Investigate"));
+        rig.resume(run.max_turns(5))
+            .add_hook(pause)
+            .add_hook(Patch(patch))
+            .tool_concurrency(1)
+            .await
+            .is_ok()
+    } else {
+        rig.prompt("Investigate")
+            .add_hook(pause)
+            .add_hook(Patch(patch))
+            .tool_concurrency(1)
+            .max_turns(5)
+            .await
+            .is_ok()
+    };
+    let requests = requests.lock().unwrap().clone();
+    let checked = checked.lock().unwrap().clone();
+    (requests, checked, ok)
+}
+
+const ALERT_TOOLS: [&str; 3] = [
+    "datadog_get_monitor",
+    "datadog_list_alerting_monitors",
+    "datadog_search_logs",
+];
+
+#[tokio::test]
+async fn rig_activates_guide_operations_from_the_next_request() {
+    let catalog = paired();
+    let w = generic::read_only();
+    let offer = Arc::new(catalog.offer(&w));
+    let host = Host::new(w.clone());
+    let replies = vec![
+        batch(&[(LOAD_SKILL, json!({"id":ALERT}))]),
+        batch(&[(LOAD_SKILL, json!({"id":MEMO}))]),
+        batch(&[("memo_fixture_count_words", json!({"text":"hello world"}))]),
+    ];
+    let (requests, _, ok) = scripted(&offer, &host, replies, None, false).await;
+    assert!(ok);
     assert_eq!(requests.len(), 4);
-    assert!(result.is_ok());
-    for request in requests.iter() {
-        let names = offered(request);
+    let rounds: Vec<Vec<String>> = requests.iter().map(offered).collect();
+    for names in &rounds {
+        let unique: BTreeSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len());
+        // No discovery command, no unauthorized write, and no guide-free
+        // operation is dropped.
         assert!(
-            !names
+            names
                 .iter()
-                .any(|n| n == "discover_tools" || n == "memo_fixture_save")
+                .all(|n| n != "discover_tools" && n != "memo_fixture_save")
         );
-        for name in DATADOG.into_iter().chain(["memo_fixture_count_words"]) {
-            assert_eq!(names.iter().filter(|n| *n == name).count(), 1);
-        }
+        assert!(names.iter().any(|n| n == "datadog_list_monitors"));
+        assert!(names.iter().any(|n| n == LOAD_SKILL));
+        // Operations only the unloaded latency guide names stay hidden.
+        assert!(names.iter().all(|n| n != "datadog_query_metrics"));
     }
+    let has = |round: usize, name: &str| rounds[round].iter().any(|n| n == name);
+    assert_eq!(rounds[0].len(), 2, "{:?}", rounds[0]);
+    // Each guide expands the next request without dropping the previous one.
+    for round in 1..4 {
+        assert!(ALERT_TOOLS.iter().all(|name| has(round, name)), "{round}");
+        assert_eq!(has(round, "memo_fixture_count_words"), round >= 2);
+    }
+    assert_eq!(rounds[3].len(), 6);
+    let (before, after) = (
+        requests[0]["tools"].to_string(),
+        requests[3]["tools"].to_string(),
+    );
+    assert!(before.len() * 2 < after.len());
     assert_eq!(host.calls.lock().unwrap().len(), 1);
+    // The selection belongs to this run only.
+    let fresh = catalog.offer(&w);
+    assert!(fresh.active("datadog_list_monitors"));
+    assert!(ALERT_TOOLS.iter().all(|name| !fresh.active(name)));
+}
+
+#[tokio::test]
+async fn hidden_or_guessed_operations_never_execute() {
+    let w = generic::read_only();
+    let logs = ("datadog_search_logs", example("datadog_search_logs"));
+    for reply in [
+        // A guide selected in the same batch only applies from the next request.
+        batch(&[(LOAD_SKILL, json!({"id":ALERT})), logs.clone()]),
+        batch(std::slice::from_ref(&logs)),
+        batch(&[("datadog_delete_monitor", json!({"id":1}))]),
+    ] {
+        let offer = Arc::new(paired().offer(&w));
+        let host = Host::new(w.clone());
+        assert!(offer.validate(logs.0, &logs.1.to_string()).is_some());
+        let (requests, _, ok) = scripted(&offer, &host, vec![reply], None, false).await;
+        assert!(!ok);
+        assert_eq!(requests.len(), 1);
+        assert!(!offered(&requests[0]).iter().any(|n| n == logs.0));
+        assert!(host.calls.lock().unwrap().is_empty());
+        assert!(ALERT_TOOLS.iter().all(|name| !offer.active(name)));
+    }
+}
+
+#[tokio::test]
+async fn hook_allow_lists_intersect_for_advertising_and_dispatch() {
+    use rig::agent::RequestPatch;
+    let w = generic::read_only();
+    let monitors = ("datadog_list_monitors", example("datadog_list_monitors"));
+    let hidden = ("datadog_get_monitor", example("datadog_get_monitor"));
+    let cases = [
+        // Overlap: the other hook allows one hidden and one active tool.
+        (
+            vec![LOAD_SKILL, monitors.0, hidden.0],
+            monitors.clone(),
+            true,
+        ),
+        // Disjoint: nothing is advertised and a guessed name cannot run.
+        (vec![hidden.0], hidden.clone(), false),
+    ];
+    for (allow, (name, args), runs) in cases {
+        let offer = Arc::new(paired().offer(&w));
+        let host = Host::new(w.clone());
+        let patch = RequestPatch::new().active_tools(allow);
+        let replies = vec![batch(&[(name, args)])];
+        let (requests, _, ok) = scripted(&offer, &host, replies, Some(patch), false).await;
+        let names = offered(&requests[0]);
+        let expected: &[&str] = if runs { &[monitors.0, LOAD_SKILL] } else { &[] };
+        assert_eq!(names, expected);
+        assert_eq!(ok, runs);
+        assert_eq!(host.calls.lock().unwrap().len(), usize::from(runs));
+    }
+}
+
+#[tokio::test]
+async fn a_forced_choice_must_be_in_the_effective_selection() {
+    use rig::{agent::RequestPatch, completion::message::ToolChoice};
+    let w = generic::read_only();
+    let force = |name: &str| {
+        let function_names = vec![ToolName::new(name).unwrap()];
+        Some(RequestPatch::new().tool_choice(ToolChoice::Specific { function_names }))
+    };
+    let offer = Arc::new(paired().offer(&w));
+    let host = Host::new(w.clone());
+    let (requests, _, ok) =
+        scripted(&offer, &host, vec![], force("datadog_get_monitor"), false).await;
+    assert!(!ok);
+    assert!(requests.is_empty());
+    assert!(host.calls.lock().unwrap().is_empty());
+
+    let monitors = ("datadog_list_monitors", example("datadog_list_monitors"));
+    for resume in [false, true] {
+        let offer = Arc::new(paired().offer(&w));
+        let host = Host::new(w.clone());
+        let replies = vec![batch(std::slice::from_ref(&monitors))];
+        let patch = force(monitors.0);
+        let (requests, checked, ok) = scripted(&offer, &host, replies, patch, resume).await;
+        assert!(ok, "{resume}");
+        assert_eq!(requests[0]["tool_choice"]["function"]["name"], monitors.0);
+        assert_eq!(checked, [monitors.0]);
+        assert_eq!(host.calls.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_restored_selection_follows_the_live_scope() {
+    let catalog = paired();
+    let w = generic::read_only();
+    let offer = Arc::new(catalog.offer(&w));
+    let host = Host::new(w.clone());
+    call(&offer.tools(&host), LOAD_SKILL, json!({"id":MEMO}))
+        .await
+        .unwrap();
+    assert!(offer.active("memo_fixture_count_words"));
+    let saved = offer.discovery_state().unwrap();
+    // Resuming with the same grants keeps the selection.
+    let same = Arc::new(catalog.offer(&w));
+    same.restore_discovery(saved.clone()).unwrap();
+    let (requests, _, ok) = scripted(&same, &Host::new(w), vec![], None, true).await;
+    assert!(ok);
+    assert!(
+        offered(&requests[0])
+            .iter()
+            .any(|n| n == "memo_fixture_count_words")
+    );
+    // A grant revoked during the pause removes the tool and its guide.
+    let revoked = Arc::new(catalog.offer(&workspace()));
+    revoked.restore_discovery(saved).unwrap();
+    assert!(!revoked.valid(LOAD_SKILL, &json!({"id":MEMO}).to_string()));
+    let (requests, _, ok) = scripted(&revoked, &Host::new(workspace()), vec![], None, true).await;
+    assert!(ok);
+    let names = offered(&requests[0]);
+    assert!(!names.iter().any(|n| n.starts_with("memo_fixture")));
+    assert!(
+        ALERT_TOOLS
+            .iter()
+            .all(|name| !names.iter().any(|n| n == name))
+    );
 }
 
 #[tokio::test]
@@ -352,6 +552,8 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
             assert_eq!(defs.len(), 1);
             let alias = defs[0].name.as_str();
             assert!(alias.starts_with("mcp_example_gmail_sendemail_"));
+            // A revalidated cached route is callable on the next user turn.
+            assert!(offer.active(alias));
             assert!(matches!(offer.validate(alias, "{}"), Some(Effect::Draft)));
             assert!(!offer.valid(alias, r#"{"name":"other"}"#));
             let invocation = offer.dispatcher(alias, "{}").unwrap();

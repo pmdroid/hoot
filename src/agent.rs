@@ -465,6 +465,7 @@ where
         }
     }
     let agent = builder.build();
+    let select = tools.then(|| (agent.tool_server_handle().clone(), offer.clone()));
     let remote = plugin::remote::Refresh::new(
         agent.tool_server_handle().clone(),
         offer.clone(),
@@ -480,7 +481,11 @@ where
         None => agent.prompt(question.clone()),
     }
     .add_hook(remote)
-    .add_hook(pause::Pause::new(notes.clone(), input.limits.attempts))
+    .add_hook(pause::Pause::new(
+        notes.clone(),
+        input.limits.attempts,
+        select,
+    ))
     .add_hook(trace::Trace {
         stats: stats.clone(),
         failure: failure.clone(),

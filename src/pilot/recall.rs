@@ -115,7 +115,8 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
     p.step(Stage::Send).await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 3);
+        // Memory reads, the Linear guide, the Linear read and the answer.
+        assert_eq!(prompts.len(), 4);
         let first = &prompts[0];
         let system = first["messages"][0].to_string();
         assert!(!system.contains("sample-api"));
@@ -163,7 +164,7 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
                 .count(),
             2
         );
-        assert!(prompts[2].to_string().contains("new-api"));
+        assert!(prompts[3].to_string().contains("new-api"));
         let posts = p.slack.sent.lock().unwrap();
         assert_eq!(posts.len(), 2);
         assert_eq!(posts[1].3, "Goembed moved to new-api.");

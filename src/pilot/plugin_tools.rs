@@ -177,11 +177,10 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
     let instructions = |i| system(i).split_once("Only call tools").unwrap().1;
     assert_eq!(instructions(0), instructions(1));
     assert!(instructions(1).contains("- linear/linear: "));
-    assert!(
-        offered(&prompts[1])
-            .iter()
-            .any(|n| n == "linear_add_comment")
-    );
+    // Linear operations wait for their guide; the loader stays available.
+    let second = offered(&prompts[1]);
+    assert!(second.iter().any(|n| n == "load_skill"));
+    assert!(!second.iter().any(|n| n == "linear_add_comment"));
     assert!(!instructions(2).contains("- linear/linear: "));
     assert!(
         !offered(&prompts[2])
@@ -226,7 +225,8 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
     p.ask(1, "U1", "Check and comment").await?;
     assert!(p.providers.reads.lock().unwrap().is_empty());
     let prompts = p.providers.prompts.lock().unwrap();
-    let replay = prompts[1]["messages"].to_string();
+    // The first request loads the three guides the batch needs.
+    let replay = prompts[2]["messages"].to_string();
     assert!(replay.contains("batch_skipped"));
     assert!(!replay.contains("Please review"));
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
@@ -240,7 +240,7 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn fifty_reads_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool) -> Result<()> {
+async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     {
         let mut choices = p.providers.choices.lock().unwrap();
@@ -253,7 +253,8 @@ async fn fifty_reads_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
         ]);
         first["message"]["tool_calls"][1]["id"] = json!("lookup-2");
         choices.push_back(first);
-        for n in 3..=50 {
+        // The Sentry guide load spends one of the 50 calls.
+        for n in 3..=49 {
             let mut read = batch(&[("sentry_list_issues", json!({"minutes":n}))]);
             read["message"]["tool_calls"][0]["id"] = json!(format!("lookup-{n}"));
             choices.push_back(read);
@@ -261,7 +262,7 @@ async fn fifty_reads_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
         choices.push_back(batch(&[("hoot_list_connections", json!({}))]));
     }
     p.ask(1, "U1", "Deep dive into timeouts").await?;
-    assert_eq!(p.providers.reads.lock().unwrap().len(), 50);
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 49);
     assert!(p.providers.calls.lock().unwrap().is_empty());
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 50);
@@ -301,8 +302,12 @@ async fn repeated_draft_is_previewed_once_and_never_committed(db: PgPool) -> Res
     assert_eq!(posts.len(), 1);
     assert!(posts[0].3.contains("Please review"));
     let prompts = p.providers.prompts.lock().unwrap();
-    // The draft goes first. No synthesis or duplicate before approval.
-    assert_eq!(prompts.len(), 1);
-    assert!(!prompts[0].to_string().contains("Please review"));
+    // The guide, then the draft. No synthesis or duplicate before approval.
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        prompts
+            .iter()
+            .all(|p| !p.to_string().contains("Please review"))
+    );
     Ok(())
 }

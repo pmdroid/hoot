@@ -275,8 +275,9 @@ impl AccessPolicy for RevokeAfterSelection {
 
 async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize) -> Result<()> {
     let mut p = Pilot::new(db).await?;
+    // The first request loads the Sentry guide; the second selects the read.
     p.app.policy = Arc::new(RevokeAfterSelection {
-        after: 1,
+        after: 2,
         providers: p.providers.clone(),
         operation,
     });
@@ -284,7 +285,7 @@ async fn check_native_revocation(db: PgPool, operation: Operation, reads: usize)
     let run = p.take(Stage::Read).await?;
     worker::process(&p.app, &run).await?;
 
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 1);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     assert_eq!(p.providers.reads.lock().unwrap().len(), reads);
     let denied: String = sqlx::query_scalar(
         "SELECT operation FROM audit_log WHERE run_id=$1 AND action='access.deny'",
@@ -367,7 +368,8 @@ async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) 
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
+    // Guide load, read and answer.
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
 
     p.configure(json!({"provider":"openrouter","model":"other/chat"}))
@@ -377,7 +379,7 @@ async fn native_and_explicit_lookups_each_fetch_once_and_reply_once(db: PgPool) 
     p.step(Stage::Send).await?;
     assert!(queue::claim(&p.app).await?.is_none());
     assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
-    assert_eq!(p.providers.prompts.lock().unwrap().len(), 3);
+    assert_eq!(p.providers.prompts.lock().unwrap().len(), 4);
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 2);
     assert_eq!((posts[0].1.as_str(), posts[1].1.as_str()), ("U2", "U1"));
@@ -424,7 +426,7 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     run_pair(&p, &native, &explicit).await?;
     {
         let calls = p.providers.prompts.lock().unwrap();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         let content = |c: &Value| c["messages"][1]["content"].as_str().unwrap().to_owned();
         let mut native_calls = calls.iter().filter(|c| content(c) == native.text);
         assert_eq!(
@@ -459,7 +461,7 @@ async fn concurrent_lookups_keep_tool_calls_and_followups_in_their_own_roots(
     assert_eq!(p.slack.sent.lock().unwrap().len(), 4);
     assert_eq!(p.providers.reads.lock().unwrap().len(), 2);
     let calls = p.providers.prompts.lock().unwrap();
-    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.len(), 6);
     for (followup, original) in [(&left, &native), (&right, &explicit)] {
         let input = calls
             .iter()
@@ -1017,17 +1019,19 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
     ]);
     p.ask(1, "U1", "Investigate timeouts").await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3);
+    // Linear and Datadog guides, the first batch, the Sentry guide, the
+    // second batch, then the answer.
+    assert_eq!(prompts.len(), 5);
     assert_eq!(
-        prompts[2]["messages"]
+        prompts[4]["messages"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|m| m["role"] == "tool")
             .count(),
-        5
+        8
     );
-    for prompt in &prompts[1..] {
+    for prompt in &prompts[2..] {
         let messages = prompt["messages"].as_array().unwrap();
         let injected: Vec<_> = messages
             .iter()
@@ -1037,12 +1041,16 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
         assert_eq!(injected[0]["role"], "tool");
     }
     let tools = prompts[0]["tools"].as_array().unwrap();
-    for op in [
-        "datadog_search_logs",
-        "linear_search_issue_titles",
-        "sentry_get_issue",
+    // Each operation is offered from the request after its guide loads.
+    let offers = |i: usize, op: &str| {
+        (prompts[i]["tools"].as_array().unwrap().iter()).any(|t| t["function"]["name"] == op)
+    };
+    for (op, from) in [
+        ("datadog_search_logs", 1),
+        ("linear_search_issue_titles", 1),
+        ("sentry_get_issue", 3),
     ] {
-        assert!(tools.iter().any(|t| t["function"]["name"] == op));
+        assert!(!offers(0, op) && offers(from, op), "{op}");
     }
     assert!(tools.iter().any(|t| t["function"]["name"] == "memory_save"));
     assert_eq!(
@@ -2056,7 +2064,8 @@ async fn sentry_project_tools_follow_approved_scope(db: PgPool) -> Result<()> {
             "sentry_list_releases",
             "sentry_get_stack_trace",
         ] {
-            assert!(offered(0, name));
+            // The Sentry guide activates its operations from the next request.
+            assert!(!offered(0, name));
             assert!(offered(1, name));
         }
         assert!(!offered(1, "sentry_list_project_issues"));

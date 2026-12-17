@@ -7,11 +7,11 @@ use rig::{
     AgentRun,
     agent::{
         AgentRunStep, CompletionCallAction, CompletionCallEvent, ModelTurn, ModelTurnAction,
-        ModelTurnFinished, PendingToolCall,
+        ModelTurnFinished, PendingToolCall, RequestPatch,
     },
     completion::message::AssistantContent,
     run::TurnPolicy,
-    tool::{ToolOutput, ToolResult},
+    tool::{ToolOutput, ToolResult, server::ToolServerHandle},
 };
 use tokio::time::Instant;
 
@@ -65,14 +65,33 @@ pub(super) struct Pause {
     run: Mutex<Option<AgentRun>>,
     notes: Shared,
     attempts: usize,
+    /// The live registrations and the run's offer that select each round's tools.
+    select: Option<(ToolServerHandle, Arc<Offer>)>,
 }
 impl Pause {
-    pub(super) fn new(notes: Shared, attempts: usize) -> Self {
+    pub(super) fn new(
+        notes: Shared,
+        attempts: usize,
+        select: Option<(ToolServerHandle, Arc<Offer>)>,
+    ) -> Self {
         Self {
             run: Mutex::new(None),
             notes,
             attempts,
+            select,
         }
+    }
+
+    /// Rig intersects this allow-list with any other hook's, then advertises
+    /// and executes only the result. Names come from the actual registrations.
+    async fn active_tools(&self) -> Option<Result<Vec<String>, ()>> {
+        let (server, offer) = self.select.as_ref()?;
+        Some(server.tool_defs(None).await.map_err(|_| ()).map(|defs| {
+            defs.iter()
+                .map(|d| d.name.to_string())
+                .filter(|name| offer.active(name))
+                .collect()
+        }))
     }
 }
 impl AgentHook for Pause {
@@ -87,7 +106,11 @@ impl AgentHook for Pause {
         if matches!(run.next_step(), Ok(AgentRunStep::CallModel { .. })) {
             *self.run.lock().unwrap() = Some(run);
         }
-        CompletionCallAction::Continue
+        match self.active_tools().await {
+            None => CompletionCallAction::Continue,
+            Some(Ok(names)) => CompletionCallAction::patch(RequestPatch::new().active_tools(names)),
+            Some(Err(())) => CompletionCallAction::stop("Tool selection unavailable"),
+        }
     }
     async fn on_model_turn_finished(
         &self,
