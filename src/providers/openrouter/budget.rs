@@ -882,56 +882,78 @@ fn serialized_ceiling_and_model_window_are_independent() {
     assert!(limits.usage(&data, &json!({"max_tokens":1800})).is_err());
 }
 
-#[test]
-fn only_final_requests_can_spend_the_deep_output_allowance() {
+#[cfg(test)]
+fn policy(pairs: &[(&str, &str)]) -> crate::limits::Policy {
+    crate::limits::Policy::load(|k| {
+        pairs
+            .iter()
+            .find(|(name, _)| *name == k)
+            .map(|(_, v)| (*v).into())
+    })
+    .unwrap()
+}
+
+/// Send one request through exchange() to a fake provider and return the
+/// wire body it received, if any, with the outcome.
+#[cfg(test)]
+async fn wire(
+    budget: &Budget,
+    body: Value,
+    final_round: bool,
+    usage: Value,
+    finish: &str,
+) -> (Option<Value>, Result<Value, Failure>) {
+    let sent = Mutex::new(None);
+    let reply = json!({"usage":usage,"choices":[{"finish_reason":finish,
+        "message":{"role":"assistant","content":"answer"}}]});
+    let send = |request: Value| {
+        *sent.lock().unwrap() = Some(request);
+        std::future::ready(Ok(reply.clone()))
+    };
+    let result = budget
+        .exchange(
+            body,
+            "provider/test".into(),
+            &send,
+            &|_, _| None,
+            final_round,
+        )
+        .await;
+    (sent.into_inner().unwrap(), result)
+}
+
+#[tokio::test]
+async fn only_final_requests_can_spend_the_deep_output_allowance() {
     let deep = crate::limits::Policy::default().resolve("deep dive");
-    let output = |limits: Limits, tools, final_round, seconds| {
+    let sent = |limits: Limits, tools, final_round, seconds| async move {
         let budget = Budget::new(
             limits,
             Instant::now() + Duration::from_secs(seconds),
             tools,
             Arc::default(),
         );
-        let mut body = json!({"messages":[{"role":"system","content":"test"}],"max_tokens":1800});
-        budget.reserve(&mut body, final_round).unwrap();
-        body["max_tokens"].as_u64().unwrap()
+        let body = json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"q"}],"max_tokens":1800});
+        let usage = json!({"prompt_tokens":10,"completion_tokens":10,"cost":0.001});
+        let (request, _) = wire(&budget, body, final_round, usage, "stop").await;
+        request.unwrap()["max_tokens"].as_u64().unwrap()
     };
-    assert_eq!(output(deep, true, false, 90), 1800);
-    assert_eq!(output(deep, true, true, 90), 5000);
-    assert_eq!(output(deep, false, false, 90), 5000);
-    assert_eq!(output(deep, true, true, 8), 1800);
-    assert_eq!(
-        output(
-            Limits {
-                model_output: 2500,
-                ..deep
-            },
-            true,
-            true,
-            90
-        ),
-        2500
-    );
-    assert!(
-        output(
-            Limits {
-                context: 4096,
-                ..deep
-            },
-            true,
-            true,
-            90
-        ) < 4096
-    );
-    assert_eq!(
-        output(
-            crate::limits::Policy::default().resolve("hello"),
-            true,
-            true,
-            90
-        ),
-        1800
-    );
+    assert_eq!(sent(deep, true, false, 90).await, 1800);
+    assert_eq!(sent(deep, true, true, 90).await, 5000);
+    assert_eq!(sent(deep, false, false, 90).await, 5000);
+    assert_eq!(sent(deep, true, true, 8).await, 1800);
+    // A narrow model output ceiling wins over the profile.
+    let narrow = Limits {
+        model_output: 2500,
+        ..deep
+    };
+    assert_eq!(sent(narrow, true, true, 90).await, 2500);
+    let tiny = Limits {
+        context: 4096,
+        ..deep
+    };
+    assert!(sent(tiny, true, true, 90).await < 4096);
+    let quick = crate::limits::Policy::default().resolve("hello");
+    assert_eq!(sent(quick, true, true, 90).await, 1800);
     let mut reply = json!({"usage":{"prompt_tokens":100,"completion_tokens":5000},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"🦉".repeat(5000)}}]});
     let request = json!({"max_tokens":5000});
     assert!(validate_reply(&reply, &request).is_ok());
@@ -941,4 +963,147 @@ fn only_final_requests_can_spend_the_deep_output_allowance() {
         validate_reply(&reply, &request).unwrap_err().reason,
         "truncated_reply"
     );
+}
+
+// The run 594e20eb shape: a tools-disabled answer with a near-65k serialized
+// estimate and an 8,000-token profile. `binding` names the limiting term;
+// `input` is the byte estimate, `prompt_tokens` the provider-reported count.
+#[tokio::test]
+async fn near_65k_answers_keep_the_profile_output_within_every_limit() {
+    let limits = |micros: &'static str| {
+        policy(&[
+            ("HOOT_EFFORT_DEEP", "50,480,524288,8000"),
+            ("HOOT_REQUEST_MICRO_USD", micros),
+            ("HOOT_RUN_MICRO_USD", "36720000"),
+        ])
+        .resolve("deep dive")
+    };
+    let body = json!({"messages":[{"role":"system","content":"test"},
+        {"role":"user","content":"x".repeat(65_700)}]});
+    let budget = |l: Limits| Budget::new(l, Instant::now() + l.duration, false, Arc::default());
+    let usage = json!({"prompt_tokens":65_891,"completion_tokens":10,"cost":0.01});
+
+    // Adequate cost: the wire request keeps 8,000 and the old 65,891-token
+    // rejection now fits because every configured limit allows it.
+    let b = budget(limits("3600000"));
+    let grant = b.reserve(&mut body.clone(), false).unwrap();
+    assert!(grant.input > 65_536);
+    assert_eq!((grant.output, grant.binding), (8000, "final_tokens"));
+    b.state.lock().unwrap().requests = 0;
+    let (sent, result) = wire(&b, body.clone(), false, usage.clone(), "stop").await;
+    assert_eq!(sent.unwrap()["max_tokens"], 8000);
+    assert!(result.is_ok());
+
+    // Lower affordability shrinks output to what worst-case prices allow.
+    let l = limits("1500000");
+    let grant = budget(l).reserve(&mut body.clone(), false).unwrap();
+    assert_eq!(grant.binding, "cost");
+    assert!((1800..8000).contains(&grant.output));
+    let worst = grant.input as u64 * PROMPT_USD_PER_MILLION + grant.output * OUTPUT_USD_PER_MILLION;
+    assert!(worst <= l.per_request);
+
+    // Lowest affordability stops before transmission rather than overspend.
+    let (sent, result) = wire(
+        &budget(limits("720000")),
+        body.clone(),
+        false,
+        usage.clone(),
+        "stop",
+    )
+    .await;
+    assert!(sent.is_none() && result.is_err());
+
+    // A 65,536-token context still rejects the oversized prompt preflight,
+    // and a reported count above it is refused after the fact.
+    let small = Limits {
+        context: 65_536,
+        ..limits("3600000")
+    };
+    assert_eq!(
+        budget(small).reserve(&mut body.clone(), false),
+        Err("context_limit")
+    );
+    let data = json!({"usage":usage});
+    assert!(small.usage(&data, &body).is_err());
+    assert!(limits("3600000").usage(&data, &body).is_ok());
+
+    // A length finish is a rejection, never a successful answer.
+    let (_, result) = wire(&budget(limits("3600000")), body, false, usage, "length").await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn unaffordable_requests_never_reach_the_provider_and_restores_keep_spend() {
+    let quick = crate::limits::Policy::default().resolve("hello");
+    let body =
+        json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"q"}]});
+    let usage = json!({"prompt_tokens":10,"completion_tokens":10,"cost":0.001});
+    let poor = Limits {
+        micros: quick.per_request - 1,
+        ..quick
+    };
+    let budget = Budget::new(poor, Instant::now() + quick.duration, true, Arc::default());
+    let (sent, result) = wire(&budget, body.clone(), true, usage, "stop").await;
+    assert!(sent.is_none() && result.is_err());
+
+    // A checkpoint carries spent cost and tokens into the restarted run.
+    let two = Limits {
+        micros: 2 * quick.per_request,
+        ..quick
+    };
+    let first = Budget::new(two, Instant::now() + quick.duration, true, Arc::default());
+    first.reserve(&mut body.clone(), true).unwrap();
+    let mut restarted = Budget::new(two, Instant::now() + quick.duration, true, Arc::default());
+    restarted.restore(first.snapshot().unwrap()).unwrap();
+    let (old, new) = (first.state.lock().unwrap(), restarted.state.lock().unwrap());
+    assert_eq!(
+        (old.spent_micros, old.tokens),
+        (new.spent_micros, new.tokens)
+    );
+    drop((old, new));
+    // The remaining allowance no longer covers a turn plus synthesis.
+    assert_eq!(
+        restarted.reserve(&mut body.clone(), false),
+        Err("cost_limit")
+    );
+}
+
+#[test]
+fn exported_allowance_shrinks_with_overhead_and_never_underflows() {
+    let quick = crate::limits::Policy::default().resolve("hello");
+    let budget = Budget::new(quick, Instant::now() + quick.duration, true, Arc::default());
+    let base = budget.allowance(0, MAX_OUTPUT);
+    let schema = budget.allowance(4096, MAX_OUTPUT);
+    assert!(schema.bytes < base.bytes && schema.tokens < base.tokens);
+    // Output costs tokens; bytes shrink only once the model window binds.
+    let longer = budget.allowance(0, 8000);
+    assert!(longer.tokens < base.tokens && longer.bytes == base.bytes);
+    let window = Limits {
+        context: quick.cap() + 4096,
+        ..quick
+    };
+    let narrow = Budget::new(
+        window,
+        Instant::now() + quick.duration,
+        true,
+        Arc::default(),
+    );
+    assert!(narrow.allowance(0, 8000).bytes < narrow.allowance(0, MAX_OUTPUT).bytes);
+    let held = quick.synthesis_debit();
+    assert_eq!(
+        base.tokens,
+        quick.tokens - held - FRAMING - MAX_OUTPUT as usize
+    );
+    assert_eq!(base.bytes, quick.cap() - FRAMING);
+    assert_eq!(
+        budget.allowance(usize::MAX, u64::MAX),
+        Allowance {
+            bytes: 0,
+            tokens: 0
+        }
+    );
+    // The token allowance is reported in tokens and also ends at zero once
+    // the run reserve is spent, independent of the byte ceiling.
+    budget.state.lock().unwrap().tokens = quick.tokens - held;
+    assert_eq!(budget.allowance(0, MAX_OUTPUT).tokens, 0);
 }

@@ -70,7 +70,7 @@ impl Policy {
         Self::load(|name| std::env::var_os(name).map(|s| s.to_string_lossy().into_owned()))
     }
 
-    fn load(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+    pub(crate) fn load(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let setting = |name, default, min, max| -> Result<usize> {
             let Some(raw) = get(name) else {
                 return Ok(default);
@@ -194,6 +194,34 @@ mod tests {
         assert_eq!(total, policy.longest());
         assert_eq!((l.calls, l.local, l.attempts), (50, 20, 51));
         assert_eq!((l.tokens, l.micros), (original.tokens, original.micros));
+    }
+
+    #[test]
+    fn startup_uses_the_runtime_planning_and_synthesis_reservation() {
+        let env = |pairs: &'static [(&str, &str)]| {
+            Policy::load(move |k| pairs.iter().find(|p| p.0 == k).map(|p| p.1.into()))
+        };
+        // An affordable nondefault profile resolves to the limits reserve() uses.
+        let deep = env(&[
+            ("HOOT_EFFORT_DEEP", "50,480,524288,8000"),
+            ("HOOT_REQUEST_MICRO_USD", "3600000"),
+            ("HOOT_RUN_MICRO_USD", "36720000"),
+        ])
+        .unwrap()
+        .resolve("deep dive");
+        assert_eq!((deep.final_tokens, deep.per_request), (8000, 3_600_000));
+        assert!(deep.minimum_run_tokens() <= deep.tokens);
+        // A large context needs no full-window reservation: synthesis and
+        // one synthesis-sized turn fit far below two 1M windows.
+        let lean = env(&[("HOOT_RUN_TOKENS", "70000")]).unwrap();
+        assert_eq!(lean.context, 1_048_576);
+        assert!(lean.resolve("deep dive").minimum_run_tokens() <= 70_000);
+        let error = env(&[("HOOT_RUN_TOKENS", "50000")]).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("must cover exploration and synthesis: HOOT_EFFORT_QUICK needs")
+        );
     }
 
     #[test]

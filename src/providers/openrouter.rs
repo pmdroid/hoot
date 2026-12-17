@@ -1022,6 +1022,25 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn affordable_answer_output_reaches_the_wire_and_triage_stays_bounded() {
+        let mut job = input(false);
+        job.limits.final_tokens = 8000;
+        job.limits.per_request = 1_500_000;
+        let (calls, result) = exercise(job, vec![text()], Ok(evidence())).await;
+        assert!(result.is_ok());
+        assert_eq!(calls.requests.lock().unwrap()[0]["max_tokens"], 8000);
+        let large = Limits {
+            context: 1_048_576,
+            ..input(true).limits
+        };
+        assert_eq!(triage_cap(large), MAX_INPUT - FRAMING);
+        for context in [0, 1000, 2056, 4096] {
+            let cap = triage_cap(Limits { context, ..large });
+            assert_eq!(cap, context.saturating_sub(MAX_OUTPUT as usize + FRAMING));
+        }
+    }
+
     #[test]
     fn local_operations_are_bounded_independently() {
         let mut limits = input(true).limits;
