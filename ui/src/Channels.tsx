@@ -3,13 +3,9 @@ import type { FormEvent } from "react";
 import { ApiError, client } from "./api";
 import { Memory } from "./Memory";
 import { Heading, Mark } from "./shared";
-import {
-  Shell,
-  rememberChannel,
-  rememberedChannels,
-  useUnsavedChanges,
-  type ShellChannel,
-} from "./Shell";
+import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
+import { SaveBar, useDraft } from "./controls";
+import { useUnsavedChanges } from "./guard";
 import type { Session } from "./types";
 
 export const TAB_IDS = [
@@ -724,8 +720,8 @@ function General({
   const workspaceText =
     typeof workspace === "string" ? workspace : (workspace?.instructions ?? workspace?.text ?? "");
 
-  async function save(event: FormEvent) {
-    event.preventDefault();
+  async function save(event?: FormEvent) {
+    event?.preventDefault();
     if (busy || !changed || instructionsTooLong) return;
     setBusy(true);
     setError(undefined);
@@ -790,6 +786,19 @@ function General({
     } catch {
       setCopied(false);
     }
+  }
+
+  function discard() {
+    setDraft({
+      mode: detail.mode,
+      instructions: savedInstructions,
+      sleepDays: String(detail.sleep_after_days ?? (detail.sleep_after_seconds ?? 604800) / 86400),
+      lockMode: !!detail.locks?.mode,
+      lockInstructions: !!detail.locks?.instructions,
+    });
+    setError(undefined);
+    setConflict(false);
+    setNotice(undefined);
   }
 
   return (
@@ -888,7 +897,7 @@ function General({
           <p role="alert" className="error">
             Instructions must be at most 8,192 characters.
           </p>
-        )}
+        )}{" "}
         {isAdmin && (
           <fieldset className="stack lock-controls">
             <legend>Member-edit locks</legend>
@@ -927,15 +936,15 @@ function General({
           </div>
         )}
         {notice && <p role="status">{notice}</p>}
-        <div className="actions">
-          <button
-            className="button primary"
-            type="submit"
-            disabled={busy || !changed || instructionsTooLong}
-          >
-            {busy ? "Saving…" : "Save changes"}
-          </button>
-        </div>
+        <SaveBar
+          dirty={changed}
+          pending={busy}
+          blocked={
+            instructionsTooLong ? "Instructions must be at most 8,192 characters." : undefined
+          }
+          onSave={() => void save()}
+          onDiscard={discard}
+        />
       </form>
     </section>
   );
@@ -1599,11 +1608,8 @@ export function WorkspaceGuidance({
   csrf: string;
   initial?: { revision?: number; instructions?: string | null };
 }) {
-  const [data, setData] = useState({
-    revision: initial?.revision ?? 1,
-    instructions: initial?.instructions ?? "",
-  });
-  const [text, setText] = useState(initial?.instructions ?? "");
+  const [revision, setRevision] = useState(initial?.revision ?? 1);
+  const edits = useDraft(initial?.instructions ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
@@ -1618,16 +1624,10 @@ export function WorkspaceGuidance({
         instructions?: string | null;
       }>(
         "settings/workspace-guidance",
-        clear
-          ? { revision: data.revision, clear: true }
-          : { revision: data.revision, instructions: text },
+        clear ? { revision, clear: true } : { revision, instructions: edits.draft },
       );
-      const next = {
-        revision: row.revision ?? data.revision + 1,
-        instructions: row.instructions ?? "",
-      };
-      setData(next);
-      setText(next.instructions);
+      setRevision(row.revision ?? revision + 1);
+      edits.commit(row.instructions ?? "");
       setNotice(clear ? "Workspace guidance cleared." : "Workspace guidance saved.");
     } catch (e) {
       setError(message(e, "Could not save workspace guidance."));
@@ -1635,8 +1635,7 @@ export function WorkspaceGuidance({
       setBusy(false);
     }
   }
-  const count = [...text].length;
-  useUnsavedChanges(text !== (data.instructions ?? ""));
+  const count = [...edits.draft].length;
   return (
     <section className="panel pad stack" aria-label="Workspace guidance">
       <h2>Workspace guidance</h2>
@@ -1648,26 +1647,25 @@ export function WorkspaceGuidance({
         Workspace guidance
         <textarea
           rows={6}
-          value={text}
+          value={edits.draft}
           aria-label="Workspace guidance"
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => edits.setDraft(event.target.value)}
         />
       </label>
       <small>{count.toLocaleString()} / 8,192 characters</small>
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
-      <div className="actions">
-        <button
-          className="button primary"
-          disabled={busy || count > 8192}
-          onClick={() => save(false)}
-        >
-          Save workspace guidance
-        </button>
-        <button className="button" disabled={busy || !data.instructions} onClick={() => save(true)}>
-          Clear workspace guidance
-        </button>
-      </div>
+      <SaveBar
+        dirty={edits.dirty}
+        pending={busy}
+        blocked={count > 8192 ? "Workspace guidance must be at most 8,192 characters." : undefined}
+        onSave={() => void save(false)}
+        onDiscard={edits.reset}
+        saveLabel="Save workspace guidance"
+      />
+      <button className="button" disabled={busy || !edits.saved} onClick={() => void save(true)}>
+        Clear workspace guidance
+      </button>
     </section>
   );
 }

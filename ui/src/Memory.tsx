@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError } from "./api";
+import { SearchField, SelectRow } from "./controls";
 import { Markdown } from "./Markdown";
 import type { Request } from "./types";
 
@@ -215,23 +216,20 @@ export function Memory({ request, lockedChannel }: { request: Request; lockedCha
     );
     const selected = filters[key];
     return (
-      <label className="tight">
-        {label}
-        <select
-          value={selected}
-          onChange={(event) =>
-            setFilters({ ...filters, [key]: event.target.value, path: "", offset: 0 })
-          }
-        >
-          <option value="">All {key}s</option>
-          {selected && !choices.includes(selected) && (
-            <option value={selected}>Selected {key}</option>
-          )}
-          {choices.map((value) => (
-            <option key={value}>{value}</option>
-          ))}
-        </select>
-      </label>
+      <SelectRow
+        label={label}
+        value={selected}
+        options={[
+          { value: "", label: `All ${key}s` },
+          ...(selected && !choices.includes(selected)
+            ? [{ value: selected, label: `Selected ${key}` }]
+            : []),
+          ...choices.map((value) => ({ value, label: value })),
+        ]}
+        disabled={!choices.length && !selected}
+        reason={`No ${key}s are available in these notes.`}
+        onChange={(value) => setFilters({ ...filters, [key]: value, path: "", offset: 0 })}
+      />
     );
   }
   const filtered = !!(search || filters.channel || filters.topic || filters.path);
@@ -250,17 +248,13 @@ export function Memory({ request, lockedChannel }: { request: Request; lockedCha
         </div>
       ) : (
         <div className="memory-filters">
-          <label className="tight">
-            Search notes
-            <input
-              type="search"
-              autoComplete="off"
-              maxLength={256}
-              placeholder="Title, file or text"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-            />
-          </label>
+          <SearchField
+            label="Search notes"
+            value={search}
+            onChange={setSearch}
+            placeholder="Title, file or text"
+            maxLength={256}
+          />
           {!lockedChannel && filter("channel", "Channel")}
           {filter("topic", "Topic")}
           {filtered && (
