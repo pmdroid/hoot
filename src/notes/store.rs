@@ -106,7 +106,7 @@ impl<'a> Store<'a> {
         if expires_at <= m.now || !self.audience.permits(self.app, &m.w, &sources, m.now) {
             return Err(Error::Denied);
         }
-        let version = Version { revision: 1, title: draft.title, markdown: draft.markdown,
+        let version = Version { origins: vec![], revision: 1, title: draft.title, markdown: draft.markdown,
             link: draft.link, sources, updated_at: m.now, expires_at };
         let (id, revision) = store(self.app, &mut m.tx, &m.scope, path, None, version).await?;
         self.finish(&mut m.tx, &m.scope, &m.op, id, revision).await?;
@@ -132,7 +132,7 @@ impl<'a> Store<'a> {
             || !self.audience.permits(self.app, &m.w, &sources, m.now) {
             return Err(Error::Denied);
         }
-        let version = Version { revision: 1, title: draft.title, markdown: draft.markdown,
+        let version = Version { origins: vec![], revision: 1, title: draft.title, markdown: draft.markdown,
             link: draft.link, sources, updated_at: m.now, expires_at };
         let (id, revision) = store(self.app, &mut m.tx, &m.scope, path, Some(old), version).await?;
         self.finish(&mut m.tx, &m.scope, &m.op, id, revision).await?;

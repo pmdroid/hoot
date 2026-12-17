@@ -13,6 +13,7 @@ pub(crate) struct Ticket {
     lease: Option<Uuid>,
     direct: Option<Uuid>,
     pub(crate) fact: Option<String>,
+    pub(crate) origin: Option<FactOrigin>,
     consolidation: Option<Uuid>,
 }
 
@@ -204,6 +205,7 @@ impl NoteMaintenance {
             lease: None,
             direct: None,
             fact: None,
+            origin: None,
             consolidation: None,
         })
     }
@@ -345,6 +347,7 @@ impl NoteMaintenance {
             lease: None,
             direct: Some(token),
             fact: None,
+            origin: None,
             consolidation: None,
         })
     }
@@ -376,7 +379,7 @@ impl NoteMaintenance {
         if !audience.source_live(&source, now) || !audience.permits(app, &w, std::slice::from_ref(&source), now) { return Err(Error::Denied); }
         reserve(&mut tx, app, &key, &operation, &source, path).await?;
         tx.commit().await?;
-        Ok(Ticket { key, operation, path: path.into(), source, lease: None, direct: None, fact:None, consolidation: Some(token) })
+        Ok(Ticket { key, operation, path: path.into(), source, lease: None, direct: None, fact:None, origin:None, consolidation: Some(token) })
     }
 
     pub(crate) async fn publish(
@@ -614,7 +617,7 @@ async fn write(
         key,
         &ticket.path,
         old,
-        Version {
+        Version { origins: ticket.origin.iter().cloned().collect(),
             revision: 1,
             title: draft.title,
             markdown: draft.markdown,
@@ -717,6 +720,18 @@ pub(super) async fn store(
         }
         let old_key = crypto::path_key(&app.config, key, &f.path)?;
         backfill_revisions(app, db, key, &f, &old_key).await?;
+        // Direct edits append or replace in place. Carry forward only
+        // unchanged lines, never the author of a superseded fact.
+        for origin in &f.current.origins {
+            if !current.origins.iter().any(|o| o.line == origin.line)
+                && let Some(index) = origin.line.checked_sub(1)
+                && let Some(line) = f.current.markdown.lines().nth(index)
+                && current.markdown.lines().nth(index) == Some(line)
+            {
+                current.origins.push(origin.clone());
+            }
+        }
+        current.origins.sort_by_key(|o| o.line);
         current.revision = f.current.revision + 1;
         history.push(f.current);
         history.extend(f.history);
@@ -1104,6 +1119,7 @@ async fn installation_lock_with_documented_pin_grants(db: PgPool) -> sqlx::Resul
         "services/granted.md",
         None,
         Version {
+            origins: vec![],
             revision: 1,
             title: "Granted".into(),
             markdown: "Published with documented app grants.".into(),

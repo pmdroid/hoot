@@ -17,7 +17,7 @@ use std::sync::Mutex;
 pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
-    pending: Option<rig::AgentRun>,
+    pending: Option<(rig::AgentRun, pause::Binding)>,
     spare_time: Option<std::time::Duration>,
     pub checkpoint: Option<String>,
     reads: crate::broker::mcp::reads::Reads,

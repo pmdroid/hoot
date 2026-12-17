@@ -284,6 +284,8 @@ struct Document {
     updated_at: DateTime<Utc>,
     last_verified_at: Option<DateTime<Utc>>,
     source_message_ts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    origins: Vec<super::FactOrigin>,
     revisions: Vec<Revision>,
 }
 
@@ -380,6 +382,7 @@ async fn read(
         learned_at: file.learned_at,
         updated_at: version.updated_at,
         last_verified_at: version.sources.iter().map(|s| s.verified_at).max(),
+        origins: version.origins.clone(),
         source_message_ts,
         revisions,
     }))

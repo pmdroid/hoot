@@ -731,7 +731,7 @@ async fn legacy_bookmark_upgrade_preserves_audience_and_rejects_collisions(db: P
     let key = scope.key(&app.config).unwrap();
     let link = links::Link { plugin: "linear".into(), label: "Linear issue".into(),
         url: "https://linear.app/example/issue/PAS-1".into() };
-    let version = |revision| Version { revision, title: "Saved tracker".into(), markdown: "Tracker link".into(),
+    let version = |revision| Version { origins: vec![], revision, title: "Saved tracker".into(), markdown: "Tracker link".into(),
         link: Some(link.clone()), sources: vec![s.clone()], updated_at: Utc::now(), expires_at: s.expires_at };
     let file = File { id: Uuid::new_v4(), path: "services/legacy-link.md".into(), learned_at: s.verified_at,
         current: version(2), history: vec![version(1)] };
@@ -752,7 +752,7 @@ async fn legacy_bookmark_upgrade_preserves_audience_and_rejects_collisions(db: P
     let collision_key = collision_scope.key(&app.config).unwrap();
     for _ in 0..2 {
         let duplicate = File { id: Uuid::new_v4(), path: "services/duplicate.md".into(), learned_at: s.verified_at,
-            current: Version { revision: 1, title: "Duplicate".into(), markdown: "Collision".into(), link: None,
+            current: Version { origins: vec![], revision: 1, title: "Duplicate".into(), markdown: "Collision".into(), link: None,
                 sources: vec![s.clone()], updated_at: s.verified_at, expires_at: s.expires_at }, history: Vec::new() };
         seed_legacy(&app, &collision_key, &duplicate).await;
     }
@@ -778,7 +778,7 @@ async fn documented_grants_suffice_for_publication_lock(db: PgPool) {
             note_operations, note_revisions, note_deletions TO {role};
         SET LOCAL ROLE {role}")).execute(&mut *tx).await.unwrap();
     maintenance::lock(&mut tx, &key).await.unwrap();
-    maintenance::store(&app, &mut tx, &key, "services/granted.md", None, Version {
+    maintenance::store(&app, &mut tx, &key, "services/granted.md", None, Version { origins: vec![],
         revision: 1, title: "Granted".into(), markdown: "Published".into(), link: None,
         sources: vec![s.clone()], updated_at: Utc::now(), expires_at: s.expires_at }).await.unwrap();
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM note_files").fetch_one(&mut *tx).await.unwrap();
@@ -801,7 +801,7 @@ fn forged_scope_arguments_are_rejected() {
 #[rustfmt::skip]
 fn legacy_file(path: &str, markdown: &str, source: Source, now: DateTime<Utc>) -> File {
     File { id: Uuid::new_v4(), path: path.into(), learned_at: now,
-        current: Version { revision: 1, title: "Legacy".into(), markdown: markdown.into(), link: None,
+        current: Version { origins: vec![], revision: 1, title: "Legacy".into(), markdown: markdown.into(), link: None,
             sources: vec![source], updated_at: now, expires_at: now + Duration::days(1) }, history: vec![] }
 }
 

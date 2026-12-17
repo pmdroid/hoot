@@ -50,40 +50,53 @@ fn checked(
     input: &str,
     label: &str,
     candidates: &[(&str, &str)],
-) -> Option<Rewrite> {
+) -> Result<Rewrite, &'static str> {
     let text = proposal.fact.trim();
     let plain = text.replace(SPEAKER, " ");
-    if !slug(&proposal.topic) || !prose(&plain) || !privacy::safe_note(&plain) {
-        return None;
+    if !slug(&proposal.topic) {
+        return Err("slug");
+    }
+    if !prose(&plain) || !privacy::safe_note(&plain) {
+        return Err("privacy");
     }
     // Allow paraphrasing, but reject disconnected text and newly introduced
     // identifiers, quantities or proper names. This is not an entailment test.
     let words = |c: char| !c.is_alphanumeric();
     let source = input.to_lowercase();
     let mut overlap = false;
+    // Test position in the template, before substituting the Slack label.
+    // A capital following {speaker} is not a sentence-initial capital.
+    let mut initial = !text.starts_with(SPEAKER);
     for word in plain.split(words).filter(|w| !w.is_empty()) {
         let lower = word.to_lowercase();
         let known = source.split(words).any(|w| w == lower);
-        if !known && (word.chars().any(char::is_numeric) || word.chars().next()?.is_uppercase()) {
-            return None;
+        let mut chars = word.chars();
+        let capitalized = chars.next().is_some_and(char::is_uppercase);
+        if !known
+            && (word.chars().any(char::is_numeric)
+                || (!initial && capitalized)
+                || chars.any(char::is_uppercase))
+        {
+            return Err("new_word");
         }
+        initial = false;
         overlap |= known && word.chars().count() >= 3;
     }
     if !overlap {
-        return None;
+        return Err("no_overlap");
     }
     let fact = text.replace(SPEAKER, label);
-    content::validate_note(&fact, 300).ok()?;
+    content::validate_note(&fact, 300).map_err(|_| "privacy")?;
     let replace = if proposal.replace == 0 {
         None
     } else {
-        let &(topic, line) = candidates.get(proposal.replace - 1)?;
+        let &(topic, line) = candidates.get(proposal.replace - 1).ok_or("correction")?;
         if topic != proposal.topic {
-            return None;
+            return Err("correction");
         }
         Some(line.to_owned())
     };
-    Some(Rewrite {
+    Ok(Rewrite {
         topic: proposal.topic,
         fact,
         replace,
@@ -97,12 +110,31 @@ pub(super) async fn channel(
     files: &[File],
     label: &str,
 ) -> Option<Rewrite> {
+    match rewrite(app, j, text, files, label).await {
+        Ok(value) => {
+            tracing::info!(event = "notes.rewrite", outcome = "accepted");
+            Some(value)
+        }
+        Err(reason) => {
+            tracing::info!(event = "notes.rewrite", outcome = "rejected", reason);
+            None
+        }
+    }
+}
+
+async fn rewrite(
+    app: &App,
+    j: &Job,
+    text: &str,
+    files: &[File],
+    label: &str,
+) -> Result<Rewrite, &'static str> {
     if !prose(text) {
-        return None;
+        return Err("literal");
     }
     let key = settings::run_secret(app, "openrouter", j.scope_revision)
         .await
-        .ok()?;
+        .map_err(|_| "model_unavailable")?;
     let providers = app.providers.clone();
     let own = format!("channel/{}/", j.actor.to_ascii_lowercase());
     let mut topics = vec![];
@@ -165,8 +197,9 @@ pub(super) async fn channel(
     let prompt = serde_json::json!({"fact":text,"topics":topics,"prior":prior}).to_string();
     let remaining = (j.deadline - Utc::now())
         .to_std()
-        .ok()?
-        .checked_sub(Duration::from_secs(1))?;
+        .map_err(|_| "timeout")?
+        .checked_sub(Duration::from_secs(1))
+        .ok_or("timeout")?;
     let proposal = timeout(
         remaining.min(Duration::from_secs(6)),
         extract::explicit(&prompt, move |body| async move {
@@ -174,8 +207,8 @@ pub(super) async fn channel(
         }),
     )
     .await
-    .ok()?
-    .ok()?;
+    .map_err(|_| "timeout")?
+    .map_err(|_| "extraction")?;
     checked(proposal, text, label, &candidates)
 }
 
@@ -217,11 +250,57 @@ fn rewrite_validates_scope_and_evidence_without_forcing_an_exact_copy() {
         validate("formation", fact, 0).unwrap().fact,
         "Camille (U1) coordonne les ateliers le jeudi."
     );
-    assert!(validate("../personal", fact, 0).is_none());
-    assert!(validate("other", fact, 1).is_none());
-    assert!(validate("formation", fact, 2).is_none());
-    assert!(validate("formation", "{speaker} coordonne les ateliers de Bob", 0).is_none());
-    assert!(validate("formation", "{speaker} coordonne 42 ateliers", 0).is_none());
-    assert!(validate("formation", "ateliers https://evil.test", 0).is_none());
-    assert!(validate("formation", "ateliers token=planted", 0).is_none());
+    assert!(validate("../personal", fact, 0).is_err());
+    assert!(validate("other", fact, 1).is_err());
+    assert!(validate("formation", fact, 2).is_err());
+    assert!(validate("formation", "{speaker} coordonne les ateliers de Bob", 0).is_err());
+    assert!(validate("formation", "{speaker} coordonne 42 ateliers", 0).is_err());
+    assert!(validate("formation", "ateliers https://evil.test", 0).is_err());
+    assert!(validate("formation", "ateliers token=planted", 0).is_err());
+}
+
+#[test]
+fn normal_sentence_capitals_are_not_new_identifiers() {
+    for (source, output, expected) in [
+        (
+            "we deploy on Tuesdays",
+            "The team in this channel deploys on Tuesdays.",
+            "The team in this channel deploys on Tuesdays.",
+        ),
+        (
+            "our staging DB is Postgres",
+            "The team in this channel uses Postgres for its staging DB.",
+            "The team in this channel uses Postgres for its staging DB.",
+        ),
+        (
+            "I own billing",
+            "Billing is owned by {speaker}.",
+            "Billing is owned by Pascal.",
+        ),
+    ] {
+        let proposal = extract::Explicit {
+            topic: "operations".into(),
+            fact: output.into(),
+            replace: 0,
+        };
+        assert_eq!(
+            checked(proposal, source, "Pascal", &[]).unwrap().fact,
+            expected
+        );
+    }
+    for output in [
+        "The team deploys on Wednesdays.",
+        "The team deploys 20 times on Tuesdays.",
+        "AWS deploys on Tuesdays.",
+    ] {
+        let proposal = extract::Explicit {
+            topic: "operations".into(),
+            fact: output.into(),
+            replace: 0,
+        };
+        assert_eq!(
+            checked(proposal, "we deploy on Tuesdays", "Pascal", &[]).err(),
+            Some("new_word")
+        );
+    }
 }

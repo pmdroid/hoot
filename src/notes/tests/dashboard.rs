@@ -31,6 +31,7 @@ async fn seed(app: &App, source: Source, n: u128) {
     let mut denied = source.clone();
     denied.team_id = "T2".into();
     let version = |revision, markdown: &str, sources| Version {
+        origins: vec![],
         revision,
         title: "Checkout ownership".into(),
         markdown: markdown.into(),

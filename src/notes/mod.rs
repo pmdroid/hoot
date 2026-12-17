@@ -113,7 +113,21 @@ pub(crate) struct Source {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct FactOrigin {
+    pub line: usize,
+    pub actor: String,
+    pub author: String,
+    pub saved_at: DateTime<Utc>,
+    pub channel: String,
+    pub thread_ts: String,
+    pub message_ts: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Version {
+    // Part of the encrypted revision. Never infer an author for legacy lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<FactOrigin>,
     pub revision: i64,
     pub title: String,
     pub markdown: String,

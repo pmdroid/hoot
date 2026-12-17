@@ -393,3 +393,35 @@ test("filters are labeled, keyboard operable and explain disabled choices", asyn
   await expect(page.getByText("No channels are available in these notes.")).toBeVisible();
   await expect(page.getByRole("combobox", { name: "Channel", exact: true })).toBeDisabled();
 });
+
+test("fact attribution uses the current channel and live Slack sources", async ({ page, api }) => {
+  const note = {
+    ...fixture.document,
+    channel: "C1",
+    markdown: "The team deploys on Tuesdays.",
+    source_message_ts: ["100.000002"],
+    origins: [
+      {
+        line: 1,
+        actor: "U2",
+        author: "Pascal (U2)",
+        saved_at: "2026-12-17T03:00:00Z",
+        channel: "C1",
+        thread_ts: "100.000001",
+        message_ts: "100.000002",
+      },
+    ],
+  };
+  api.note = note;
+  await page.goto("/?memory=" + note.id);
+  await expect(page.getByText(/Saved by Pascal/)).toBeVisible();
+  const link = page.getByRole("link", { name: /View thread in Slack/ });
+  await expect(link).toHaveAttribute(
+    "href",
+    "https://slack.com/archives/C1/p100000002?thread_ts=100.000001",
+  );
+  api.note = { ...note, source_message_ts: [] };
+  await page.reload();
+  await expect(page.getByText(/Saved by Pascal/)).toBeVisible();
+  await expect(link).toHaveCount(0);
+});
