@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { AppCards, useApps } from "./AppSetup";
+import { useEffect, useRef, useState } from "react";
+import { AppCards, AppSetup, useApps } from "./AppSetup";
 import { SearchField, StatusPill } from "./controls";
 import { Guide, Notice, PluginMark, useDashboard } from "./shared";
 import {
@@ -191,6 +191,11 @@ export function Connections() {
   const installs = useInstalls();
   const { navigate, busy, settings, session } = useDashboard();
   const [query, setQuery] = useState("");
+  const [drawer, setDrawer] = useState<string | undefined>(
+    () => new URLSearchParams(location.search).get("connection") ?? undefined,
+  );
+  const [adding, setAdding] = useState(false);
+  const restore = useRef<HTMLElement | null>(null);
   const core: ConnectionRow[] = [
     {
       key: "core:slack",
@@ -241,9 +246,45 @@ export function Connections() {
     : rows;
   const pendingAccess = rows.some((row) => row.pendingAccess);
 
-  function manage(row: ConnectionRow) {
-    navigate(row.page ?? (row.hasSetup ? (("app:" + row.plugin) as Page) : "plugins"));
+  function select(key: string, opener?: HTMLElement | null) {
+    restore.current = opener ?? (document.activeElement as HTMLElement | null);
+    const params = new URLSearchParams(location.search);
+    params.set("connection", key);
+    history.pushState(null, "", "/?" + params);
+    setDrawer(key);
+    setAdding(false);
   }
+  function close() {
+    const params = new URLSearchParams(location.search);
+    params.delete("connection");
+    const search = params.toString();
+    history.pushState(null, "", search ? "/?" + search : "/?connections");
+    setDrawer(undefined);
+    restore.current?.focus();
+  }
+  useEffect(() => {
+    function onPop() {
+      setDrawer(new URLSearchParams(location.search).get("connection") ?? undefined);
+    }
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  useEffect(() => {
+    if (!drawer && !adding) return;
+    function escape(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      if (drawer) close();
+      else setAdding(false);
+    }
+    document.addEventListener("keydown", escape);
+    return () => document.removeEventListener("keydown", escape);
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- Close the current drawer; URL state is the source.
+  }, [drawer, adding]);
+  const drawerRow = rows.find((row) => row.key === drawer);
+  const savedGrants = drawerRow
+    ? settings.plugins?.find((plugin) => plugin.plugin === drawerRow.plugin)
+    : undefined;
 
   return (
     <div className="stack">
@@ -253,7 +294,7 @@ export function Connections() {
           <button className="button" disabled={busy} onClick={() => navigate("plugins")}>
             Manage plugins
           </button>
-          <button className="button primary" disabled={busy} onClick={() => navigate("plugins")}>
+          <button className="button primary" disabled={busy} onClick={() => setAdding(true)}>
             Add connection
           </button>
         </div>
@@ -283,7 +324,7 @@ export function Connections() {
       ) : matches.length === 0 ? (
         <div className="panel pad stack">
           <p>No connections match.</p>
-          <button className="button" disabled={busy} onClick={() => navigate("plugins")}>
+          <button className="button" disabled={busy} onClick={() => setAdding(true)}>
             Add connection
           </button>
         </div>
@@ -306,16 +347,19 @@ export function Connections() {
                 <small>{CATEGORY_LABELS[row.category] ?? CATEGORY_LABELS.other}</small>
               )}
               <div className="actions">
-                {row.available &&
-                  (row.hasSetup ? (
-                    <button className="button" disabled={busy} onClick={() => manage(row)}>
-                      {row.connected ? "Manage" : (row.connectLabel ?? "Set up")}
-                    </button>
-                  ) : (
-                    <button className="button" disabled={busy} onClick={() => manage(row)}>
-                      Manage install
-                    </button>
-                  ))}
+                {row.available && (
+                  <button
+                    className="button"
+                    disabled={busy}
+                    onClick={(event) => select(row.key, event.currentTarget)}
+                  >
+                    {row.hasSetup
+                      ? row.connected
+                        ? "Manage"
+                        : (row.connectLabel ?? "Set up")
+                      : "Manage install"}
+                  </button>
+                )}
                 {guides.has(row.plugin) && (
                   <Guide
                     provider={row.plugin as "slack" | "sentry" | "linear" | "github" | "datadog"}
@@ -332,6 +376,109 @@ export function Connections() {
           <button className="button primary" disabled={busy} onClick={() => navigate("activation")}>
             Review channel access
           </button>
+        </div>
+      )}
+      {drawerRow && (
+        <div
+          className="drawer-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) close();
+          }}
+        >
+          <aside
+            className="drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label={"Manage " + drawerRow.name}
+          >
+            <div className="between">
+              <h2>{drawerRow.name}</h2>
+              <button type="button" className="link" onClick={close}>
+                Close
+              </button>
+            </div>
+            <StatusPill tone={drawerRow.health.tone}>{drawerRow.health.label}</StatusPill>
+            <div className="tight">
+              <strong>Channel grants</strong>
+              {savedGrants?.channels.length ? (
+                savedGrants.channels.map((id) => (
+                  <small key={id}>
+                    <code>{id}</code> ·{" "}
+                    {savedGrants.write_channels.includes(id) ? "Read and write" : "Read only"} ·
+                    open it in Channels to edit its grants
+                  </small>
+                ))
+              ) : (
+                <p>Not shared with any channel.</p>
+              )}
+            </div>
+            <div className="tight">
+              <strong>Plugin</strong>
+              <p>
+                {drawerRow.version ? "Version " + drawerRow.version : "Bundled with Hoot"} ·{" "}
+                {drawerRow.health.label}
+              </p>
+              <button
+                type="button"
+                className="button"
+                onClick={() => {
+                  close();
+                  navigate("plugins");
+                }}
+              >
+                Upgrade, roll back, disable or uninstall…
+              </button>
+            </div>
+            <div className="drawer-body">
+              {drawerRow.hasSetup ? (
+                <AppSetup key={drawerRow.key} id={drawerRow.plugin} />
+              ) : (
+                <p>This connection has no generated setup screen. Manage it in Plugins.</p>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
+      {adding && (
+        <div
+          className="drawer-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setAdding(false);
+          }}
+        >
+          <aside className="drawer" role="dialog" aria-modal="true" aria-label="Add connection">
+            <div className="between">
+              <h2>Add connection</h2>
+              <button type="button" className="link" onClick={() => setAdding(false)}>
+                Close
+              </button>
+            </div>
+            <p>Choose a connection to set up, or install a new plugin.</p>
+            <div className="stack">
+              {rows
+                .filter((row) => row.hasSetup)
+                .map((row) => (
+                  <button
+                    key={row.key}
+                    type="button"
+                    className="button"
+                    onClick={(event) => select(row.key, event.currentTarget)}
+                  >
+                    {row.name} · {row.auth}
+                  </button>
+                ))}
+              <button
+                type="button"
+                className="button primary"
+                onClick={() => {
+                  setAdding(false);
+                  navigate("plugins");
+                }}
+              >
+                Install or update a plugin
+              </button>
+            </div>
+          </aside>
         </div>
       )}
     </div>
