@@ -883,6 +883,8 @@ fn validate_capped(data: &Value, request: &Value, per_request: u64) -> Result<u6
 mod tests {
     use super::*;
 
+    use tokio::time::{Duration, Instant, sleep};
+
     fn assert_incident_answer(prompt: &str) {
         for rule in [
             "Lead with the finding",
@@ -1187,6 +1189,7 @@ mod tests {
 
     #[derive(Default)]
     struct Calls {
+        starts: std::sync::Mutex<Vec<Instant>>,
         requests: std::sync::Mutex<Vec<Value>>,
         reads: std::sync::Mutex<Vec<u32>>,
     }
@@ -1198,6 +1201,14 @@ mod tests {
         replies: Vec<Value>,
         lookup: Result<Evidence, Failure>,
     ) -> (Arc<Calls>, Result<agent::Answer, Failure>) {
+        timed(job, replies.into_iter().map(|r| (0, r)).collect(), lookup).await
+    }
+
+    async fn timed(
+        job: agent::Input<'_>,
+        replies: Vec<(u64, Value)>,
+        lookup: Result<Evidence, Failure>,
+    ) -> (Arc<Calls>, Result<agent::Answer, Failure>) {
         let calls = Arc::new(Calls::default());
         let models = calls.clone();
         let reads = calls.clone();
@@ -1206,9 +1217,15 @@ mod tests {
             None,
             move |request| {
                 let mut requests = models.requests.lock().unwrap();
-                let data = replies[requests.len()].clone();
+                models.starts.lock().unwrap().push(Instant::now());
+                let (delay, data) = replies[requests.len()].clone();
                 requests.push(request);
-                async move { Ok(data) }
+                async move {
+                    if delay > 0 {
+                        sleep(Duration::from_millis(delay)).await;
+                    }
+                    Ok(data)
+                }
             },
             move |minutes| {
                 reads.reads.lock().unwrap().push(minutes);
@@ -1217,6 +1234,90 @@ mod tests {
         )
         .await;
         (calls, answer)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_timeouts_cannot_be_rewritten_as_tool_exhaustion() {
+        let mut job = input(true);
+        job.limits = crate::limits::Policy::default().resolve("deep dive");
+        job.limits.attempts = 5;
+        let mut invented = text();
+        invented["choices"][0]["message"]["content"] = json!("I exhausted the tool budget.");
+        let mut script = vec![(0, reads(1, 3))];
+        script.extend(vec![(15000, text()); 3]);
+        script.push((0, invented));
+        let start = Instant::now();
+        let (calls, answer) = timed(job, script, Ok(evidence())).await;
+        assert_eq!(start.elapsed().as_secs(), 36);
+        let answer = answer.unwrap();
+        assert_eq!(answer.notes.gap, Some(agent::Gap::ProviderTimeout));
+        assert!(answer.text.contains("model provider timed out"));
+        assert!(!answer.text.contains("tool budget"));
+        assert_eq!(*calls.reads.lock().unwrap(), [1, 2, 3]);
+        {
+            let requests = calls.requests.lock().unwrap();
+            assert!(requests[3].to_string().contains("47 tool calls"));
+            assert!(requests[4].get("tools").is_none());
+            assert!(
+                requests[4]
+                    .to_string()
+                    .contains("Host stop reason (provider_timeout)")
+            );
+        }
+        let (_, result) = timed(input(true), vec![(15000, text()); 3], Ok(evidence())).await;
+        assert!(matches!(
+            result,
+            Err(Failure::Stopped(agent::Gap::ProviderTimeout))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_retry_clears_timeout_and_synthesis_can_exceed_reserve() {
+        let mut job = input(true);
+        job.limits.calls = 1;
+        job.limits.chat_timeout = Duration::from_secs(45);
+        let start = Instant::now();
+        let (_, result) = timed(
+            job,
+            vec![(46000, text()), (15000, reads(1, 1)), (15000, text())],
+            Ok(evidence()),
+        )
+        .await;
+        let answer = result.unwrap();
+        assert_eq!(start.elapsed().as_secs(), 75);
+        assert_eq!(answer.notes.gap, Some(agent::Gap::Calls));
+        assert_eq!(answer.text, "hoot_probe({minutes:30})");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn planning_and_backoff_leave_the_final_thirteen_seconds() {
+        use agent::Gap::{Deadline, ProviderTimeout};
+        for (seconds, timeout, delay, elapsed, cause) in [
+            (60, 120, 61000, 60, Deadline),
+            (20, 45, 15000, 20, Deadline),
+            (20, 12, 6900, 19, ProviderTimeout),
+        ] {
+            let mut job = input(true);
+            job.limits.chat_timeout = Duration::from_secs(timeout);
+            let start = Instant::now();
+            job.deadline = start + Duration::from_secs(seconds);
+            let (calls, result) = timed(
+                job,
+                vec![(delay, json!({"error":{"code":503}})), (14000, text())],
+                Ok(evidence()),
+            )
+            .await;
+            let answer = result.unwrap();
+            assert_eq!(start.elapsed().as_secs(), elapsed);
+            let planning = calls.starts.lock().unwrap()[1] - start;
+            assert_eq!(planning.as_secs(), seconds - 13);
+            assert_eq!(answer.notes.gap, Some(cause));
+            assert!(answer.text.contains(cause.description().1));
+            let requests = calls.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].get("tools").is_some());
+            assert!(requests[1].get("tools").is_none());
+        }
     }
 
     #[tokio::test]
@@ -1471,7 +1572,7 @@ mod tests {
         let (calls, result) = exercise(input(true), replies, Ok(evidence())).await;
         let answer = result.unwrap();
         assert_eq!(answer.notes.evidence.len(), 6);
-        assert!(answer.text.contains("Partial answer"));
+        assert!(answer.text.contains("tool call limit"));
         assert_eq!(*calls.reads.lock().unwrap(), [1, 2, 3, 4, 5, 6]);
         let requests = calls.requests.lock().unwrap();
         assert_eq!(requests.len(), 7);

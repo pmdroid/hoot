@@ -126,8 +126,10 @@ impl Failure {
     }
 
     pub fn model_error(e: anyhow::Error) -> Self {
-        if crate::diag::classify(&e).0 == crate::diag::Class::Unauthorized {
-            return Self::Stopped(Gap::Denied);
+        match crate::diag::classify(&e).0 {
+            crate::diag::Class::Unauthorized => return Self::Stopped(Gap::Denied),
+            crate::diag::Class::Timeout => return Self::Stopped(Gap::ProviderTimeout),
+            _ => {}
         }
         e.downcast_ref::<crate::providers::retry::Temporary>()
             .copied()

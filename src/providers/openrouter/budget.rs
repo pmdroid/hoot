@@ -118,6 +118,20 @@ impl Budget {
         }
     }
 
+    fn attempt_deadline(&self, final_round: bool) -> (Instant, Gap) {
+        let end = if final_round {
+            self.deadline
+        } else {
+            self.cutoff()
+        };
+        let provider = Instant::now() + self.limits.chat_timeout;
+        if provider < end {
+            (provider, Gap::ProviderTimeout)
+        } else {
+            (end, Gap::Deadline)
+        }
+    }
+
     pub fn record(&self, name: &str, result: String) {
         let mut state = self.state.lock().unwrap();
         let Ok(data) = serde_json::from_str::<Value>(&result) else {
@@ -156,7 +170,7 @@ impl Budget {
         let micros = self.limits.micros.saturating_sub(state.spent_micros);
         let reserve = usize::from(self.tools && !final_round);
         let time = self.deadline.saturating_duration_since(Instant::now());
-        if time <= FINAL_TIME * reserve as u32 {
+        if self.attempt_deadline(final_round).0 <= Instant::now() {
             return Err("deadline");
         }
         if reserve > 0 && calls == 0 {
@@ -309,9 +323,13 @@ impl Budget {
         let stats = &self.stats;
         let mut turn = None;
         let mut attempt = 1;
+        let mut retrying_timeout = false;
         loop {
             let mut request = body.clone();
             let requests_left = self.reserve(&mut request, final_round).map_err(|reason| {
+                if retrying_timeout && reason != "deadline" {
+                    return Failure::Stopped(Gap::ProviderTimeout);
+                }
                 if !final_round {
                     self.stop(reason);
                 }
@@ -334,7 +352,14 @@ impl Budget {
             } else {
                 "is reviewing the question and evidence…"
             });
-            let reply = send(request).await;
+            let (end, cause) = self.attempt_deadline(final_round);
+            if end <= Instant::now() {
+                return Err(Failure::Stopped(Gap::Deadline));
+            }
+            let reply = timeout_at(end, send(request))
+                .await
+                .unwrap_or(Err(Failure::Stopped(cause)));
+            retrying_timeout = false;
             // Even an error or malformed reply can report a larger bill.
             if let Ok(data) = &reply {
                 let usage = &data["usage"];
@@ -479,29 +504,27 @@ impl Budget {
                     err
                 }
             };
-            if matches!(err, Failure::Temporary(_))
-                && !final_round
-                && self.tools
-                && requests_left == 1
-            {
-                self.stop("request_limit");
+            let (delay, reason) = match err {
+                Failure::Temporary(t) => (t, crate::diag::Class::Unavailable.label()),
+                Failure::Stopped(Gap::ProviderTimeout) => {
+                    retrying_timeout = true;
+                    (retry::Temporary(Duration::ZERO), "provider_timeout")
+                }
+                _ => return Err(err),
+            };
+            if final_round || requests_left <= usize::from(self.tools) {
+                if !final_round && self.tools && !retrying_timeout {
+                    self.stop("request_limit");
+                }
                 return Err(err);
             }
-            if let Failure::Temporary(t) = err
-                && !final_round
-                && requests_left > 0
-                && retry::wait(
-                    "openrouter.chat",
-                    attempt,
-                    t,
-                    crate::diag::Class::Unavailable.label(),
-                )
-                .await
-            {
-                attempt += 1;
-                continue;
+            let wait = retry::wait("openrouter.chat", attempt, delay, reason);
+            let (end, cause) = self.attempt_deadline(false);
+            match timeout_at(end, wait).await {
+                Ok(true) => attempt += 1,
+                Ok(false) => return Err(err),
+                Err(_) => return Err(Failure::Stopped(cause)),
             }
-            return Err(err);
         }
     }
 
@@ -519,10 +542,16 @@ impl Budget {
         if failure == Some(Failure::Revoked) {
             return Err(Failure::Revoked);
         }
-        let (gap, results, failed_reads) = {
+        let (mut gap, mut results, failed_reads) = {
             let mut state = self.state.lock().unwrap();
             let gap = match state.gap {
                 Some(gap) => gap,
+                None if failure == Some(Failure::Stopped(Gap::Deadline)) => "deadline",
+                None if state.results.is_empty()
+                    && failure == Some(Failure::Stopped(Gap::ProviderTimeout)) =>
+                {
+                    return Err(Failure::Stopped(Gap::ProviderTimeout));
+                }
                 None if state.results.is_empty() && !state.failed_reads.is_empty() => {
                     return Err(Failure::Stopped(Gap::Operation));
                 }
@@ -554,9 +583,26 @@ impl Budget {
         let final_call = self.exchange(body, input.model.into(), send, &|_, _| None, true);
         let incomplete = match timeout_at(self.deadline, final_call).await {
             Ok(Err(Failure::Revoked)) => return Err(Failure::Revoked),
+            Ok(Ok(reply)) if gap == "provider_timeout" => {
+                // Only allow the model to prioritize a completed check. Free text
+                // could contradict the host reason or invent budget exhaustion.
+                if let Some(index) = reply["choices"][0]["message"]["content"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .filter(|n| (1..=results.len()).contains(n))
+                {
+                    results.swap(0, index - 1);
+                }
+                ""
+            }
+            Ok(Err(Failure::Stopped(Gap::ProviderTimeout))) => {
+                gap = Gap::ProviderTimeout.description().0;
+                self.stop(gap);
+                ""
+            }
             Ok(Ok(reply)) => {
                 let summary = reply["choices"][0]["message"]["content"].as_str().unwrap();
-                if matches!(gap, "token_limit" | "token_budget") {
+                if matches!(gap, "token_limit" | "token_budget" | "deadline") {
                     self.stats.partial(gap);
                     return Ok(format!("Partial answer. {}\n{summary}", stop_reason(gap)));
                 }
@@ -650,7 +696,6 @@ fn trim_system(body: &mut Value, max: usize) {
 fn stop_reason(gap: &str) -> &'static str {
     match gap {
         "token_limit" | "token_budget" => "I reached the token limit for this request.",
-        "request_limit" => "I reached the model request limit.",
         "call_limit" => "I reached the tool call limit.",
         "tool_budget" => "I reached a tool operation budget.",
         _ => Gap::stopped(gap).description().1,
@@ -668,7 +713,9 @@ fn synthesis(
     body["model"] = json!(input.model);
     body["max_tokens"] = json!(MAX_OUTPUT);
     let reason = stop_reason(gap);
-    let instruction = if matches!(gap, "token_limit" | "token_budget") {
+    let instruction = if gap == "provider_timeout" {
+        "Hoot displays the reason. Omit budget commentary. Return only the 1-based number of the most relevant supplied result, in order of appearance."
+    } else if matches!(gap, "token_limit" | "token_budget" | "deadline") {
         "Hoot displays this reason separately. Omit budget commentary."
     } else {
         "State that reason accurately."

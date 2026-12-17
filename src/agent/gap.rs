@@ -6,6 +6,8 @@ pub(crate) enum Gap {
     Repeated,
     Renderer,
     Deadline,
+    ProviderTimeout,
+    Requests,
     Cost,
     Calls,
     Size,
@@ -23,7 +25,9 @@ impl Gap {
         match reason {
             "deadline" => Self::Deadline,
             "cost_budget" | "cost_limit" => Self::Cost,
-            "tool_budget" | "call_limit" | "request_limit" => Self::Calls,
+            "tool_budget" | "call_limit" => Self::Calls,
+            "request_limit" => Self::Requests,
+            "provider_timeout" => Self::ProviderTimeout,
             "context_limit" | "token_budget" | "token_limit" => Self::Size,
             "repeated_call" => Self::Repeated,
             "invalid_arguments" | "repair_limit" | "unknown_tool" | "malformed_call"
@@ -53,13 +57,18 @@ impl Gap {
             ),
             Self::Renderer => ("renderer_failed", crate::visuals::RENDER_FAILED),
             Self::Deadline => ("deadline", "I ran out of time. Try a shorter time window."),
+            Self::ProviderTimeout => (
+                "provider_timeout",
+                "The model provider timed out. Please try again.",
+            ),
+            Self::Requests => ("request_limit", "I reached the model request limit."),
             Self::Cost => (
                 "cost_limit",
                 "I reached the cost limit for this investigation. Try a narrower question.",
             ),
             Self::Calls => (
                 "call_limit",
-                "I reached the investigation call limit. Ask about one remaining check.",
+                "I reached the tool call limit. Ask about one remaining check.",
             ),
             Self::Size => (
                 "context_limit",

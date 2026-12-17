@@ -10,6 +10,7 @@ pub struct Policy {
     reads: usize,
     local: usize,
     seconds: usize,
+    pub(crate) chat_timeout: Duration,
     bytes: usize,
     context: usize,
     tokens: usize,
@@ -24,6 +25,8 @@ pub(crate) struct Limits {
     pub reads: usize,
     pub local: usize,
     pub duration: Duration,
+    #[serde(skip)]
+    pub chat_timeout: Duration,
     pub bytes: usize,
     pub context: usize,
     pub tokens: usize,
@@ -44,6 +47,7 @@ impl Policy {
     // Expand only the effort profile. The original ledger and global
     // call, time, token and spend ceilings still apply across every pause.
     pub(crate) fn resume(self, limits: &mut Limits, spare: &mut Duration) {
+        limits.chat_timeout = self.chat_timeout;
         let extra = (*spare).min(Duration::from_secs(30));
         *spare -= extra;
         limits.duration = (limits.duration + extra).min(self.longest());
@@ -104,6 +108,9 @@ impl Policy {
             calls,
             reads: setting("HOOT_MAX_PROVIDER_READS", calls, 1, calls)?,
             local: setting("HOOT_MAX_LOCAL_CALLS", calls.min(20), 1, calls)?,
+            chat_timeout: Duration::from_secs(
+                setting("HOOT_PROVIDER_TIMEOUT_SECS", 12, 5, 120)? as u64
+            ),
             seconds: setting("HOOT_RUN_DEADLINE_SECS", 480, 20, 480)?,
             bytes: setting("HOOT_MAX_REQUEST_BYTES", 524288, 8192, 524288)?,
             context: setting("HOOT_CONTEXT_TOKENS", 1048576, 4096, 1048576)?,
@@ -132,6 +139,7 @@ impl Policy {
             calls,
             reads: self.reads.min(calls),
             local: self.local.min(calls),
+            chat_timeout: self.chat_timeout,
             duration: Duration::from_secs(self.seconds.min(seconds) as u64),
             bytes: self.bytes.min(bytes),
             context: self.context,
@@ -181,6 +189,7 @@ mod tests {
     #[test]
     fn intent_and_startup_validation() {
         let raised = Policy::load(|k| match k {
+            "HOOT_PROVIDER_TIMEOUT_SECS" => Some("45".into()),
             "HOOT_EFFORT_QUICK" => Some("25,180,262144,8000".into()),
             "HOOT_REQUEST_MICRO_USD" => Some("1500000".into()),
             _ => None,
@@ -191,6 +200,7 @@ mod tests {
             (raised.calls, raised.final_tokens, raised.per_request),
             (25, 8000, 1500000)
         );
+        assert_eq!(raised.chat_timeout, Duration::from_secs(45));
         for (text, calls, seconds) in [
             ("hello", 10, 60),
             ("investigation", 25, 180),
@@ -208,6 +218,10 @@ mod tests {
             ("HOOT_EFFORT_QUICK", "51,30,65536,2000"),
             ("HOOT_SLACK_MESSAGE_BYTES", "40001"),
             ("HOOT_RUN_DEADLINE_SECS", "0"),
+            ("HOOT_PROVIDER_TIMEOUT_SECS", "4"),
+            ("HOOT_PROVIDER_TIMEOUT_SECS", "121"),
+            ("HOOT_PROVIDER_TIMEOUT_SECS", "45s"),
+            ("HOOT_PROVIDER_TIMEOUT_SECS", ""),
             ("HOOT_RUN_TOKENS", "8192"),
             ("HOOT_MAX_REQUEST_BYTES", "bad"),
             ("HOOT_RUN_MICRO_USD", "1"),

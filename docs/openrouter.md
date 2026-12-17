@@ -31,7 +31,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 ## Control costs and change settings
 
-**Tests, saves and activation can all incur charges.** Each model check makes one completion for text only or two for a successful tool exchange. **Test model** adds one tool-free Smart decision with up to 1,024 output tokens, including reasoning. Each completion allows up to 1,800 output tokens with a 12-second provider timeout. Hoot limits [provider prices](https://openrouter.ai/docs/guides/routing/provider-selection) to USD 20 per million input tokens and USD 80 per million output tokens, with no fixed request fee. Use the key limit to cap aggregate spend.
+**Tests, saves and activation can all incur charges.** Each model check makes one completion for text only or two for a successful tool exchange. **Test model** adds one tool-free Smart decision with up to 1,024 output tokens, including reasoning. Each completion allows up to 1,800 output tokens with a default 12-second provider timeout. Hoot limits [provider prices](https://openrouter.ai/docs/guides/routing/provider-selection) to USD 20 per million input tokens and USD 80 per million output tokens, with no fixed request fee. Use the key limit to cap aggregate spend.
 
 - **Change models.** Open **Apps → OpenRouter → Manage**. Keep **Using saved credential**, select a new ID, test and save. An active channel stays active. New questions use the new model and in-flight questions keep their original selection.
 - **Rotate the key.** Create a replacement with the same limits and restrictions. In **Manage**, select **Replace**, paste the new key, load models, select the ID, test and save. Saving a replacement pauses Hoot. Reactivate, verify an answer, then revoke the old key in OpenRouter. No restart is needed. For a suspected leak, pause Hoot and revoke the exposed key immediately.
@@ -85,12 +85,15 @@ Global limits below still apply. The run cost limit must cover at least two requ
 | `HOOT_MAX_TOOL_CALLS` | 50 | 1–50 |
 | `HOOT_MAX_PROVIDER_READS` | Call ceiling | 1 to call ceiling |
 | `HOOT_MAX_LOCAL_CALLS` | Smaller of 20 and call ceiling | 1 to call ceiling |
+| `HOOT_PROVIDER_TIMEOUT_SECS` | 12 | 5–120 |
 | `HOOT_RUN_DEADLINE_SECS` | 480 | 20–480 |
 | `HOOT_MAX_REQUEST_BYTES` | 524288 | 8192–524288 |
 | `HOOT_CONTEXT_TOKENS` | 1048576 | 4096–1048576 |
 | `HOOT_RUN_TOKENS` | 1000000 | 8192–10000000 |
 | `HOOT_REQUEST_MICRO_USD` | 720000 | 720000–3600000 |
 | `HOOT_RUN_MICRO_USD` | 5040000 | 1440000–36720000 |
+
+Set `HOOT_PROVIDER_TIMEOUT_SECS=45` in the VM environment and restart Hoot to allow up to 45 seconds per OpenRouter chat attempt, including headers and the full response body. Invalid values prevent startup. Embeddings and Slack keep their existing limits. Planning and retry waits stop 13 seconds before the run deadline. Final synthesis can use all remaining time up to the configured maximum. With 20 seconds left, planning gets at most seven seconds.
 
 A batch costs one request and one slot per proposed call, including skipped corrections. Reads and local operations such as skill loads, memory lookups, connection inspection and drafts have separate counters. Skill loads also retain their own six-load ceiling. An over-limit batch runs nothing. Repeated reads reuse existing evidence. Provider retries stay within the same logical read. Hoot runs tools serially and reserves one request and 13 seconds for a tools-disabled answer before lease expiry. Shorter queue lifetimes win.
 
