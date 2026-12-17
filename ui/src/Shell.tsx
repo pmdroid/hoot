@@ -1,5 +1,7 @@
-import { createContext, useContext, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { Dialog } from "./controls";
+import { GuardContext } from "./guard";
 import { Mark, Person } from "./shared";
 import type { Session } from "./types";
 
@@ -50,22 +52,6 @@ export function forgetChannels(session: Session) {
   }
 }
 
-type Guard = { dirty: boolean; register: (id: string, dirty: boolean) => void };
-const GuardContext = createContext<Guard | null>(null);
-
-/**
- * Tell the shell that a form currently has unsaved edits. The id is stable for
- * the lifetime of the form so several forms can report independently.
- */
-export function useUnsavedChanges(dirty: boolean) {
-  const guard = useContext(GuardContext);
-  const id = useId();
-  useEffect(() => {
-    guard?.register(id, dirty);
-    return () => guard?.register(id, false);
-  }, [guard, id, dirty]);
-}
-
 type Props = {
   session: Session;
   channels: ShellChannel[];
@@ -98,21 +84,19 @@ export function Shell({
   const [dirty, setDirty] = useState<Record<string, boolean>>({});
   const [pending, setPending] = useState<string>();
   const menu = useRef<HTMLButtonElement>(null);
-  const trigger = useRef<HTMLElement | null>(null);
   const isDirty = Object.values(dirty).some(Boolean);
 
   function register(id: string, value: boolean) {
     setDirty((rows) => (!!rows[id] === value ? rows : { ...rows, [id]: value }));
   }
 
-  function go(href: string, event?: { preventDefault: () => void; currentTarget: HTMLElement }) {
+  function go(href: string, event?: { preventDefault: () => void }) {
     event?.preventDefault();
     if (href === location.pathname + location.search) {
       setOpen(false);
       return;
     }
     if (isDirty) {
-      trigger.current = event?.currentTarget ?? null;
       setPending(href);
       return;
     }
@@ -131,7 +115,6 @@ export function Shell({
 
   function keepEditing() {
     setPending(undefined);
-    trigger.current?.focus();
   }
 
   useEffect(() => {
@@ -219,25 +202,17 @@ export function Shell({
         </div>
       </div>
       {pending && (
-        <div className="dialog-backdrop">
-          <div
-            className="panel pad stack dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="unsaved-title"
-          >
-            <h2 id="unsaved-title">Discard unsaved changes?</h2>
-            <p>This page has edits that have not been saved. Leaving now loses them.</p>
-            <div className="actions">
-              <button type="button" className="button" autoFocus onClick={keepEditing}>
-                Keep editing
-              </button>
-              <button type="button" className="button danger" onClick={discard}>
-                Discard and leave
-              </button>
-            </div>
+        <Dialog title="Discard unsaved changes?" onClose={keepEditing}>
+          <p>This page has edits that have not been saved. Leaving now loses them.</p>
+          <div className="actions">
+            <button type="button" className="button" onClick={keepEditing}>
+              Keep editing
+            </button>
+            <button type="button" className="button danger" onClick={discard}>
+              Discard and leave
+            </button>
           </div>
-        </div>
+        </Dialog>
       )}
     </GuardContext.Provider>
   );

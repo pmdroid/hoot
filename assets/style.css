@@ -394,7 +394,7 @@ input[type=file] { padding: 8px }
 .memory-body pre { white-space: pre-wrap; background: var(--base); padding: 12px }
 @media (max-width: 700px) {
   .memory-filters { grid-template-columns: repeat(2, minmax(0, 1fr)) }
-  .memory-filters label:first-child { grid-column: 1 / -1 }
+  .memory-filters > :first-child { grid-column: 1 / -1 }
   .memory .step { display: grid; gap: 5px }
   .memory .step > span:last-child { display: none }
   header nav { flex-wrap: wrap; height: auto; row-gap: 0 }
@@ -592,3 +592,31 @@ input[type=file] { padding: 8px }
 @media (prefers-reduced-motion: reduce) {
   .sidebar { transition: none }
 }
+
+/* Shared dashboard controls (PAS-4140). */
+.section-card { min-width: 0 }
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #f3f0f9;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+.status-pill.good { background: var(--good-bg); color: var(--good) }
+.status-pill.warn { background: var(--warn-bg); color: var(--warn) }
+.status-pill.accent { background: var(--tint); color: var(--accent) }
+.select-row select:disabled { background: var(--base); color: var(--muted); cursor: not-allowed }
+.field-reason { color: var(--muted); font-style: italic }
+.save-bar {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.save-bar .field-error { flex: 1; min-width: 12ch; color: var(--warn); font-weight: 600 }
+.dialog:focus { outline: none }

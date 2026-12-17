@@ -378,3 +378,19 @@ test("long code blocks stay inside a narrow viewport", async ({ page, api }) => 
   expect(fit.block).toBeLessThanOrEqual(fit.viewport);
   await expect(page.getByRole("heading", { name: "Checkout ownership" })).toBeFocused();
 });
+
+test("filters are labeled, keyboard operable and explain disabled choices", async ({
+  page,
+  api,
+}) => {
+  api.role = "admin";
+  await page.goto("/?memory");
+  const topic = page.getByRole("combobox", { name: "Topic", exact: true });
+  await topic.focus();
+  await expect(topic).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(topic).toHaveValue("services");
+  await page.getByLabel("Search notes").fill("unknown");
+  await expect(page.getByText("No channels are available in these notes.")).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Channel", exact: true })).toBeDisabled();
+});

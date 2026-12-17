@@ -282,3 +282,55 @@ test("Slack login returns to selected channel tab", async ({ page }) => {
   await expect(page).toHaveURL(/channel=C123&tab=access/);
   await expect(page.getByRole("heading", { name: "Effective access" })).toBeVisible();
 });
+
+test("unchanged channel form disables save and discard", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general");
+  const save = page.getByRole("button", { name: "Save changes" });
+  const discard = page.getByRole("button", { name: "Discard" });
+  await expect(save).toBeDisabled();
+  await expect(discard).toBeDisabled();
+  await page.getByLabel("Channel instructions").fill("A changed draft");
+  await expect(save).toBeEnabled();
+  await expect(discard).toBeEnabled();
+});
+
+test("discard restores the last successful snapshot", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general");
+  const instructions = page.getByLabel("Channel instructions");
+  await instructions.fill("Unsaved draft");
+  await page.getByRole("button", { name: "Discard" }).click();
+  await expect(instructions).toHaveValue("");
+  await expect(page.getByRole("button", { name: "Save changes" })).toBeDisabled();
+});
+
+test("a failed channel save keeps the draft and announces the error", async ({ page }) => {
+  await page.route("**/api/channels/C123/behavior", (route) =>
+    route.fulfill({ status: 409, json: { error: "This channel changed elsewhere." } }),
+  );
+  await page.goto("/?channel=C123&tab=general");
+  const instructions = page.getByLabel("Channel instructions");
+  await instructions.fill("Keep this draft");
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByRole("alert")).toContainText("This channel changed elsewhere.");
+  await expect(instructions).toHaveValue("Keep this draft");
+});
+
+test("the unsaved dialog keeps focus and Escape returns it", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general");
+  await page.getByLabel("Channel instructions").fill("A guarded draft");
+  const browse = page.getByRole("link", { name: "Browse channels" });
+  await browse.click();
+  const dialog = page.getByRole("dialog", { name: "Discard unsaved changes?" });
+  const keep = dialog.getByRole("button", { name: "Keep editing" });
+  const discard = dialog.getByRole("button", { name: "Discard and leave" });
+  await expect(keep).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(discard).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(keep).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(discard).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(browse).toBeFocused();
+});
