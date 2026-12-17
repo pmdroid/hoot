@@ -117,10 +117,20 @@ impl Policy {
             tokens: setting("HOOT_RUN_TOKENS", 1_000_000, 8192, 10_000_000)?,
             micros: setting("HOOT_RUN_MICRO_USD", 5_040_000, 1_440_000, 36_720_000)?,
         };
-        ensure!(
-            policy.tokens >= 2 * policy.context.min(65536 + 1800).min(policy.bytes + 2056),
-            "HOOT_RUN_TOKENS must cover exploration and synthesis"
-        );
+        // Apply Budget::reserve's rules to each profile: one planning turn
+        // no smaller than synthesis, plus the held-back synthesis itself.
+        // Both are bounded by request bytes, not the advertised context.
+        for (name, profile) in ["quick", "investigation", "deep dive"].into_iter().zip([
+            "HOOT_EFFORT_QUICK",
+            "HOOT_EFFORT_INVESTIGATION",
+            "HOOT_EFFORT_DEEP",
+        ]) {
+            let needed = policy.resolve(name).minimum_run_tokens();
+            ensure!(
+                policy.tokens >= needed,
+                "HOOT_RUN_TOKENS must cover exploration and synthesis: {profile} needs {needed}"
+            );
+        }
         ensure!(
             policy.micros >= policy.per_request * 2,
             "HOOT_RUN_MICRO_USD must cover two requests"
