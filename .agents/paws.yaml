@@ -1,6 +1,4 @@
 version: 1
-agents:
-  implementer: { agent: codex, model: gpt-6.3-astra, effort: medium }
 closeout:
   test: runner
   check_results: notify
