@@ -443,6 +443,7 @@ Inside a run, the agent, the bundled plugins and the provider clients log the st
 | `model.synthesis` | Hoot stops tool use. The event records the reason, completed batches and remaining requests and calls. |
 | `tool.rejected`, `tool.correction` | A call Rig refused (`unknown_tool`, `disallowed_tool`, `invalid_arguments`) with the run's `invalid_calls`, and `outcome="corrected"` when the next model reply was accepted, with the run's `corrections`. |
 | `model.usage` | Token counts and cost of an accepted model reply. |
+| `model.output` | The output allowance before a model request: `output`, the binding `limit` and the serialized estimate in `bytes`. The estimate is not a provider token count. |
 | `tool.call` | Each executed tool with `elapsed_ms` and one outcome: `ok`, `empty` with `count=0`, `partial`, `drafted`, `unavailable` or `error`. |
 | `tool.denied` | The check that refused a call: `credential`, `audience`, `scope_changed`, `gate_revoked` or `invalid_arguments`. A channel policy denial is `policy.deny` with `reason="tool_scope"`. |
 | `provider.request` | One line per provider operation after retries, with `count`, `empty` and `partial` on success. Failures give `status` and a reason such as `timeout`, `connect`, `rate_limited`, `upstream_unavailable`, `unauthorized`, `http_rejected`, `graphql_errors`, `graphql_partial`, `write_rejected` or `too_large`. `replayable=false` marks writes and token exchanges, which are never retried. A successful write with `replayable=false` is a confirmed write. |
