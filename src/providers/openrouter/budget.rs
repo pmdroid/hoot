@@ -319,6 +319,15 @@ impl Budget {
             .flatten()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
+        // Rig refuses a forced choice outside its final active tools. Never
+        // send one, widen the selection or retry with every tool.
+        if body["tool_choice"]["function"]["name"]
+            .as_str()
+            .is_some_and(|name| !offered.contains(&name))
+        {
+            self.stats.rejected("tool_choice_not_offered");
+            return Err(Failure::Model);
+        }
 
         let stats = &self.stats;
         let mut turn = None;

@@ -263,8 +263,16 @@ async fn access_revoked_after_the_offer_is_terminal_on_any_instance() {
 #[tokio::test]
 async fn the_model_receives_manifest_tools_and_github_notes_once() {
     let question = "What changed in PR 42 and which checks failed?";
+    // Loading every GitHub guide earlier in the run activates each operation.
     let (requests, result) = exchange_in(
-        &["github/github"],
+        &[
+            "github/github",
+            "github/investigate_ci",
+            "github/investigate_issue",
+            "github/review_pull_requests",
+            "github/change_history",
+            "github/investigate_deployment",
+        ],
         connected(),
         question,
         bundled(),
