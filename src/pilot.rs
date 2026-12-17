@@ -14,6 +14,7 @@ use tower::ServiceExt;
 mod approvals;
 mod checkpoints;
 mod idle;
+mod plans;
 mod projects;
 mod scenario;
 mod signals;

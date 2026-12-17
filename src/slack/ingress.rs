@@ -34,6 +34,13 @@ pub(super) enum Incoming {
         id: Uuid,
         ts: String,
     },
+    Stopped {
+        channel: String,
+        root: String,
+        actor: String,
+        event_id: String,
+        event_ts: String,
+    },
 }
 
 pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Option<Incoming> {
@@ -64,6 +71,35 @@ pub(super) fn parse(payload: &Value, team: &str, app_id: &str, bot: &str) -> Opt
             channel: channel.into(),
             event_id: event_id.into(),
             joined: kind == "member_joined_channel",
+        });
+    }
+    if kind == "agent_session_stopped" {
+        let event_id = payload["event_id"].as_str()?;
+        let thread = event["thread_ts"].as_str()?;
+        let event_ts = event["event_ts"].as_str()?;
+        if actor == bot
+            || !valid_id(actor, "UW")
+            || !valid_id(channel, "C")
+            || !timestamp(thread)
+            || !timestamp(event_ts)
+            || event_id.is_empty()
+            || event_id.len() > 128
+            || !event_id.bytes().all(|c| c.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        if let Some(streams) = event.get("streaming_message_ts") {
+            let streams = streams.as_array()?;
+            if streams.len() > 100 || streams.iter().any(|ts| !ts.as_str().is_some_and(timestamp)) {
+                return None;
+            }
+        }
+        return Some(Incoming::Stopped {
+            channel: channel.into(),
+            root: thread.into(),
+            actor: actor.into(),
+            event_id: event_id.into(),
+            event_ts: event_ts.into(),
         });
     }
     let ts = event["ts"].as_str()?;
@@ -344,6 +380,28 @@ pub(super) async fn dispatch(app: &App, payload: &Value) -> Result<Option<String
             }) => {
                 queue::confirm_echo(app, &cfg.team_id, cfg.generation, &channel, &root, id, &ts)
                     .await?;
+            }
+            Some(Incoming::Stopped {
+                channel,
+                root,
+                actor,
+                event_id,
+                event_ts,
+            }) => {
+                let stopped = queue::native_stop(
+                    app,
+                    &cfg.team_id,
+                    cfg.generation,
+                    &channel,
+                    &root,
+                    &actor,
+                    &event_id,
+                    &event_ts,
+                )
+                .await?;
+                if stopped {
+                    return Ok(Some(event_id));
+                }
             }
             None => {}
         }

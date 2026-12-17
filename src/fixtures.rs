@@ -69,6 +69,9 @@ pub struct FakeSlack {
     pub label_changed: tokio::sync::Notify,
     pub labels: Mutex<Vec<String>>,
     pub statuses: Mutex<Vec<(String, String, bool)>>,
+    pub native_statuses: Mutex<Vec<(String, String, String)>>,
+    pub plan_posts: Mutex<Vec<Value>>,
+    pub reject_plan: AtomicBool,
     pub reject_status: AtomicBool,
     /// Private uploads: name, title and bytes.
     pub files: Mutex<Vec<(String, String, Vec<u8>)>>,
@@ -245,8 +248,48 @@ impl Slack for FakeSlack {
             .lock()
             .unwrap()
             .push((j.channel.clone(), j.root.clone(), !status.is_empty()));
+        self.native_statuses.lock().unwrap().push((
+            j.channel.clone(),
+            j.root.clone(),
+            if status.is_empty() {
+                "active"
+            } else {
+                "processing"
+            }
+            .into(),
+        ));
         ensure!(!self.reject_status.load(Ordering::Relaxed), "unsupported");
         Ok(())
+    }
+    async fn agent_status(&self, j: &Job, status: &str) -> Result<()> {
+        self.native_statuses.lock().unwrap().push((
+            j.channel.clone(),
+            j.root.clone(),
+            status.into(),
+        ));
+        ensure!(!self.reject_status.load(Ordering::Relaxed), "unsupported");
+        Ok(())
+    }
+    async fn plan_post(&self, body: &Value) -> Delivery {
+        if self.reject_plan.load(Ordering::Relaxed) || self.reject_status.load(Ordering::Relaxed) {
+            return Delivery::Rejected;
+        }
+        if self.rate_limit.swap(false, Ordering::Relaxed) {
+            return Delivery::Retry;
+        }
+        let mut posts = self.plan_posts.lock().unwrap();
+        posts.push(body.clone());
+        if self.lost.swap(false, Ordering::Relaxed) {
+            Delivery::Uncertain
+        } else {
+            Delivery::Sent(format!("300.{:06}", posts.len()))
+        }
+    }
+    async fn plan_update(&self, body: &Value) -> EditDelivery {
+        if self.reject_plan.load(Ordering::Relaxed) || self.reject_status.load(Ordering::Relaxed) {
+            return EditDelivery::Rejected("slack_rejected");
+        }
+        self.update(body).await
     }
     async fn replace_login(&self, hook: &str, status: &str) -> bool {
         assert!(crate::slack::response_hook(hook));

@@ -21,6 +21,7 @@ mod learning;
 pub(crate) use learning::fixtures as content_fixtures;
 pub(crate) use learning::requested::direct_message;
 pub(crate) use learning::{guidance as note_guidance, save_requested_note, validate_note};
+mod status;
 mod summary;
 pub use consolidation::run_consolidation;
 #[cfg(test)]
@@ -630,6 +631,10 @@ async fn addressed(app: &App, job: &Job, initial: &Initial) -> Result<bool> {
 }
 
 async fn read_turn(app: &App, job: &Job) -> Result<Read> {
+    crate::plan::timed(async move { read_turn_inner(app, job).await }).await
+}
+
+async fn read_turn_inner(app: &App, job: &Job) -> Result<Read> {
     let mut limits = app.config.limits.resolve("quick");
     let remaining = (job.deadline - chrono::Utc::now())
         .to_std()
@@ -836,7 +841,16 @@ async fn guarded_read(app: &App, job: &Job) -> Result<Result<Read>> {
     }
     let ready = async {
         sleep(Duration::from_millis(500)).await;
-        authorized(app, job, &[Operation::Deliver]).await
+        let access = authorized(app, job, &[Operation::Deliver]).await;
+        if access.is_ok() {
+            let origin = crate::plan::origin_for(app, job).await;
+            let _ = timeout(
+                Duration::from_secs(1),
+                crate::plan::sync(app, origin, Some(job), false),
+            )
+            .await;
+        }
+        access
     };
     tokio::select! {
         biased;
@@ -845,7 +859,6 @@ async fn guarded_read(app: &App, job: &Job) -> Result<Result<Read>> {
     }
     // Cosmetic calls have a short independent deadline. Even on a network
     // timeout the first request may have reached Slack, so always clear it.
-    let status = |label| timeout(Duration::from_secs(1), app.slack.working(job, label));
     let (done, mut stop) = tokio::sync::oneshot::channel();
     let run = async {
         let answer = work.await;
@@ -854,42 +867,87 @@ async fn guarded_read(app: &App, job: &Job) -> Result<Result<Read>> {
     };
     let updates = async {
         let mut last = "is working…";
-        let shown = status(last).await;
-        if !matches!(shown, Ok(Ok(()))) {
-            return shown;
+        if !cosmetic_status(app, job, last).await {
+            return false;
         }
         loop {
             tokio::select! {
-                _ = &mut stop => return shown,
+                _ = &mut stop => return true,
                 _ = sleep(Duration::from_secs(5)) => ()
             }
             let label = *rx.borrow();
             if label != last {
                 let access = tokio::select! {
-                    _ = &mut stop => return shown,
+                    _ = &mut stop => return true,
                     access = authorized(app, job, &[Operation::Deliver]) => access
                 };
                 if access.is_err() {
-                    return shown;
+                    return true;
                 }
                 last = *rx.borrow();
-                let result = status(last).await;
-                if !matches!(result, Ok(Ok(()))) {
-                    return result;
+                if !cosmetic_status(app, job, last).await {
+                    return false;
                 }
             }
         }
     };
     let (shown, answer) = tokio::join!(updates, run);
-    if !matches!(shown, Ok(Ok(()))) {
+    if !shown {
         tracing::debug!(
             event = "slack.status",
             outcome = "failed",
             "thread status unavailable"
         );
     }
-    let _ = status("").await;
+    if status::current_waiting(app, job).await {
+        status::set(app, job, "suspended").await;
+    } else if !other_active(app, job).await {
+        let _ = cosmetic_status(app, job, "").await;
+        let _ = status::reconcile(app, job).await;
+    } else {
+        status::set(app, job, "processing").await;
+    }
     answer
+}
+
+async fn cosmetic_status(app: &App, job: &Job, label: &str) -> bool {
+    let shown = timeout(Duration::from_secs(1), app.slack.working(job, label)).await;
+    let ok = matches!(shown, Ok(Ok(())));
+    if ok {
+        status::note(
+            app,
+            job,
+            if label.is_empty() {
+                "active"
+            } else {
+                "processing"
+            },
+        )
+        .await;
+    }
+    ok
+}
+
+async fn other_active(app: &App, job: &Job) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM queue_runs r
+           JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
+           WHERE r.team_id=$1 AND r.generation=$2 AND r.channel=$3 AND r.root=$4
+             AND r.scope_revision=$5 AND r.id<>$6 AND w.active
+             AND r.stage IN ('read','send','reconcile') AND r.expires_at>now()
+             AND r.admitted
+        )",
+    )
+    .bind(&job.team_id)
+    .bind(job.generation)
+    .bind(&job.channel)
+    .bind(&job.root)
+    .bind(job.scope_revision)
+    .bind(job.id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap_or(true)
 }
 
 fn finish(outcome: &'static str, reason: &'static str, started: std::time::Instant) {
@@ -939,6 +997,14 @@ async fn job_catalog(app: &App, job: &Job) -> Result<Arc<agent::Catalog>> {
     Ok(crate::registry::load(app, Some(job)).await?.tools.clone())
 }
 
+pub(crate) async fn session_status(app: &App, job: &Job, state: &str) {
+    status::set(app, job, state).await;
+}
+
+pub(crate) async fn reconcile_session_status(app: &App, job: &Job) {
+    let _ = status::reconcile(app, job).await;
+}
+
 pub async fn process(app: &App, job: &Job) -> Result<()> {
     let mut scoped = app.clone();
     if job.edit_of.is_none() || job.grants.is_some() {
@@ -967,7 +1033,29 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 return queue::audience_limited(app, job).await;
             }
             match read {
-                Ok(Read::Edit(outcome)) => queue::edits::finish(app, job, outcome).await,
+                Ok(Read::Edit(outcome)) => {
+                    match &outcome {
+                        crate::actions::Outcome::Succeeded { .. }
+                        | crate::actions::Outcome::Started
+                        | crate::actions::Outcome::Configured => {
+                            let _ = crate::plan::done(app, job).await;
+                        }
+                        crate::actions::Outcome::Cancelled | crate::actions::Outcome::Expired => {
+                            let _ = crate::plan::stopped(app, job).await;
+                        }
+                        crate::actions::Outcome::Failed
+                        | crate::actions::Outcome::Unknown
+                        | crate::actions::Outcome::Changed => {
+                            let _ = crate::plan::failed(app, job).await;
+                        }
+                        crate::actions::Outcome::Scheduled { .. } => {
+                            let _ = crate::plan::done(app, job).await;
+                        }
+                    }
+                    let result = queue::edits::finish(app, job, outcome).await;
+                    let _ = status::reconcile(app, job).await;
+                    result
+                }
                 Ok(Read::Answer {
                     text: answer,
                     eligible,
@@ -982,6 +1070,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                     } else {
                         (answer, eligible)
                     };
+                    let _ = crate::plan::done(app, job).await;
                     queue::complete_turn(app, job, &answer, eligible).await?;
                     tracing::info!(
                         event = "run.read",
@@ -993,6 +1082,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                     Ok(())
                 }
                 Ok(Read::Silent(reason)) => {
+                    let _ = crate::plan::stopped(app, job).await;
                     queue::cancel(app, job).await?;
                     finish("silent", reason, started);
                     Ok(())
@@ -1001,6 +1091,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 // actor must never receive a fallback message or enter shared history.
                 Err(e) => {
                     let c = telemetry::cause(&e);
+                    let _ = crate::plan::stopped(app, job).await;
                     queue::cancel(app, job).await?;
                     let reason = if e.is::<tokio::time::error::Elapsed>() {
                         "read_timeout"
@@ -1125,6 +1216,7 @@ pub(crate) async fn idle(
 
 pub(crate) async fn poll(app: &App) -> Result<Option<Job>> {
     queue::edits::sweep(app).await?;
+    crate::plan::sweep(app).await?;
     if queue::wakes::enqueue_due(app).await.is_err() {
         tracing::warn!(
             event = "schedule.wake",

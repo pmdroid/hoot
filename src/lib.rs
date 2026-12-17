@@ -13,6 +13,7 @@ pub mod config;
 pub(crate) mod diag;
 mod limits;
 mod notes;
+mod plan;
 mod plugins;
 #[doc(hidden)]
 pub use plugins::plugin_worker;

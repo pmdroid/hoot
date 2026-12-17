@@ -353,6 +353,29 @@ pub trait Slack: Send + Sync {
     /// True if Slack added the reaction, false if it was already present.
     async fn acknowledge(&self, job: &Job) -> anyhow::Result<bool>;
     async fn working(&self, job: &Job, status: &str) -> anyhow::Result<()>;
+    /// Native Slack agent-session lifecycle state: processing, suspended or active.
+    async fn agent_status(&self, job: &Job, status: &str) -> anyhow::Result<()> {
+        self.working(
+            job,
+            if status == "active" {
+                ""
+            } else if status == "suspended" {
+                "is waiting…"
+            } else {
+                "is working…"
+            },
+        )
+        .await
+    }
+    /// Post the one editable plan message for a run. The body is already
+    /// renderer-built and contains no provider or approval data.
+    async fn plan_post(&self, _body: &serde_json::Value) -> Delivery {
+        Delivery::Rejected
+    }
+    /// Edit the existing plan message at its recorded timestamp.
+    async fn plan_update(&self, body: &serde_json::Value) -> EditDelivery {
+        self.update(body).await
+    }
     async fn replace_login(&self, hook: &str, status: &str) -> bool;
     async fn update_private(
         &self,
