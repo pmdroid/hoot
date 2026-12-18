@@ -2605,18 +2605,22 @@ mod tests {
 }
 
 #[cfg(test)]
-#[test]
-fn channel_plugin_identity_uses_bundled_branding_and_installed_overrides() {
-    let setup = crate::settings::setup::manifest::Registry::bundled().unwrap();
-    let (name, icon) = plugin_identity("github", None, &setup);
-    assert_eq!(name, "GitHub");
-    assert_eq!(icon["color"], "#181717");
-    assert!(icon["path"].as_str().is_some());
+mod plugin_identity_tests {
+    use super::*;
 
-    let installed = json!({"name":"Reviewed Git App","icon":{"color":"#123456","path":"M0 0 Z"}});
-    assert_eq!(
-        plugin_identity("github", Some(&installed), &setup),
-        ("Reviewed Git App", installed["icon"].clone())
-    );
-    assert_eq!(plugin_identity("unknown", None, &setup), ("unknown", Value::Null));
+    #[test]
+    fn channel_plugin_identity_uses_bundled_branding_and_installed_overrides() {
+        let setup = crate::settings::setup::manifest::Registry::bundled().unwrap();
+        let (name, icon) = plugin_identity("github", None, &setup);
+        assert_eq!(name, "GitHub");
+        assert_eq!(icon["color"], "#181717");
+        assert!(icon["path"].as_str().is_some());
+
+        let installed = json!({"name":"Reviewed Git App","icon":{"color":"#123456","path":"M0 0 Z"}});
+        assert_eq!(
+            plugin_identity("github", Some(&installed), &setup),
+            ("Reviewed Git App", installed["icon"].clone())
+        );
+        assert_eq!(plugin_identity("unknown", None, &setup), ("unknown", Value::Null));
+    }
 }
