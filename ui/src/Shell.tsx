@@ -23,8 +23,17 @@ const iconPaths = {
 
 function ShellIcon({ name }: { name: keyof typeof iconPaths }) {
   return (
-    <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none"
-      stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width="17"
+      height="17"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
       <path d={iconPaths[name]} />
     </svg>
   );
@@ -160,8 +169,7 @@ export function Shell({
     return () => window.removeEventListener("keydown", shortcut);
   }, []);
 
-  const channelHref = (id: string) =>
-    "/?" + new URLSearchParams({ channel: id, tab: "general" });
+  const channelHref = (id: string) => "/?" + new URLSearchParams({ channel: id, tab: "general" });
   const destinations = [
     ...channels.map((channel) => ({
       id: "channel:" + channel.id,
@@ -235,12 +243,7 @@ export function Shell({
             <nav aria-label="Primary">
               <p className="sidebar-label">Channels</p>
               {channels.map((channel) =>
-                link(
-                  channelHref(channel.id),
-                  channel.name,
-                  "channel:" + channel.id,
-                  "hash",
-                ),
+                link(channelHref(channel.id), channel.name, "channel:" + channel.id, "hash"),
               )}
               {link("/?channels", "Browse channels", "channels", "list")}
               {workspace && (
