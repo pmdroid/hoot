@@ -833,7 +833,6 @@ for (const kind of ["npm", "local"]) {
       await page.getByRole("link", { name: "Connections" }).click();
       await button(page, "Add connection").click();
       await button(page, "Manage plugins").click();
-      await button(page, "Install or update").click();
       if (kind === "npm") {
         await page.getByLabel("Scoped npm package").fill("@fixture/queue");
       } else {
@@ -873,7 +872,6 @@ test("a rejected package and stale review leave Apps intact", async ({ page, api
   await page.getByRole("link", { name: "Connections" }).click();
   await button(page, "Add connection").click();
   await button(page, "Manage plugins").click();
-  await button(page, "Install or update").click();
   await page.getByLabel("Scoped npm package").fill("@fixture/queue");
   const body = { kind: "npm", name: "@fixture/queue", version: "" };
   for (const [status, error] of [
@@ -1059,7 +1057,6 @@ test("discover a release source and review cached changes without activating the
   await search.fill("team/example");
   await expect(page.getByText("2 tools", { exact: true })).toBeVisible();
   await expect(page.getByText(/Runtime/)).not.toBeVisible();
-  await button(page, "Install or update").click();
   await page.getByLabel("Package source").selectOption("fixture");
   await expect(page.getByPlaceholder("owner/repo")).toBeVisible();
   await expect(page.getByText("Updated guide")).toBeVisible();
@@ -1308,11 +1305,37 @@ test("customer app views prioritize branding, usage and named channel access", a
     account: "Northstar Engineering",
   });
   const channels = [{ id: "C2", name: "engineering", active: true }];
+  const sampleGrant = {
+    plugin: sample.id,
+    name: sample.display_name,
+    icon: sample.icon,
+    revision: 4,
+    connection: 8,
+    writes: false,
+    oauth: false,
+    channels: ["C2"],
+    write_channels: [],
+  };
+  let accessRequests = 0;
   await page.route("**/api/settings", (route) =>
     route.fulfill({
-      json: { revision: 1, active: true, openrouter: null, sentry: null, channel: "C2", channels },
+      json: {
+        revision: 1,
+        active: true,
+        openrouter: null,
+        sentry: null,
+        channel: "C2",
+        channels,
+        plugins: [sampleGrant],
+      },
     }),
   );
+  await page.route("**/api/channels/C2/access", (route) => {
+    accessRequests++;
+    return route.fulfill({
+      json: { admin: true, entries: [{ plugin: sample.id, name: sample.display_name }] },
+    });
+  });
   await page.route("**/api/apps/installs", (route) =>
     route.request().method() !== "GET"
       ? route.fallback()
@@ -1364,7 +1387,21 @@ test("customer app views prioritize branding, usage and named channel access", a
   await expect(drawer.getByText("Northstar Engineering", { exact: true })).toBeVisible();
   await expect(drawer.getByText("App ID · sample_agent")).not.toBeVisible();
   await expect(page.locator("details")).toHaveCount(0);
+  const editAccess = drawer.getByRole("button", { name: "Edit access", exact: true });
+  await expect(drawer.getByText("Read only", { exact: true })).toBeVisible();
+  await expect(editAccess).not.toHaveAttribute("aria-expanded");
+  expect(accessRequests).toBe(0);
   await shot(page, "customer-app-detail-desktop");
+  await editAccess.click();
+  const access = page.getByRole("dialog", { name: "Edit access for #engineering" });
+  await expect(access.getByRole("combobox", { name: "Sample Agent channel access" })).toHaveValue(
+    "read",
+  );
+  expect(accessRequests).toBe(1);
+  await shot(page, "customer-app-channel-access-desktop");
+  await access.getByRole("button", { name: "Close access editor" }).click();
+  await expect(access).toHaveCount(0);
+  await expect(editAccess).toBeFocused();
   await drawer.getByText("Technical details").click();
   const details = page.getByRole("dialog", { name: "Technical details" });
   await expect(details.getByText("App ID · sample_agent")).toBeVisible();
@@ -1377,6 +1414,9 @@ test("customer app views prioritize branding, usage and named channel access", a
   await drawer.getByRole("button", { name: "Manage installation", exact: true }).click();
   const app = page.getByRole("article", { name: "Beacon Ops" });
   await expect(app.getByText("Account connected")).toBeVisible();
+  await expect(
+    page.getByRole("form", { name: "Install or update an app" }).getByLabel("Package source"),
+  ).toBeVisible();
   await expect(app.getByText("Approved channels · #engineering (read only)")).toBeVisible();
   await expect(app.getByText("Committed revision 4")).not.toBeVisible();
   await expect(app.getByText(/example-fingerprint/)).not.toBeVisible();

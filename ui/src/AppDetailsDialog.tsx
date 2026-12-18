@@ -1,7 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-/** Keep optional diagnostics separate from the normal connection and review flow. */
-export function AppDetailsDialog({ title, children }: { title: string; children: ReactNode }) {
+/** App diagnostics and scoped actions open separately from the overview. */
+export function AppDetailsDialog({
+  title,
+  triggerLabel = title,
+  closeLabel = "Close details",
+  children,
+}: {
+  title: string;
+  triggerLabel?: string;
+  closeLabel?: string;
+  children: ReactNode;
+}) {
   const [open, setOpen] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -12,7 +22,7 @@ export function AppDetailsDialog({ title, children }: { title: string; children:
   return (
     <>
       <button className="button" type="button" ref={trigger} onClick={() => setOpen(true)}>
-        {title}
+        {triggerLabel}
       </button>
       {open && (
         <dialog
@@ -34,7 +44,7 @@ export function AppDetailsDialog({ title, children }: { title: string; children:
           <div className="stack">
             <h2>{title}</h2>
             <button className="button" type="button" onClick={() => dialog.current?.close()}>
-              Close details
+              {closeLabel}
             </button>
             {children}
           </div>

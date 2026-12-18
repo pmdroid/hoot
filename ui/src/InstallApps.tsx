@@ -310,7 +310,6 @@ export function InstallApps() {
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
   );
-  const [open, setOpen] = useState(false);
   const nameFor = (plugin: string) =>
     inventory?.discovery?.find((item) => item.plugin === plugin && item.name)?.name ??
     appName(plugin);
@@ -338,7 +337,6 @@ export function InstallApps() {
   }
   async function inspect(id: string) {
     setReview(undefined);
-    setOpen(true);
     setReview(await request<Review>("apps/review", { id }));
   }
   async function stage(input: object) {
@@ -364,17 +362,6 @@ export function InstallApps() {
               Refresh status
             </button>
           )}
-          <button
-            className="button primary"
-            aria-expanded={open}
-            disabled={busy}
-            onClick={() => {
-              setOpen(!open);
-              setReview(undefined);
-            }}
-          >
-            {open ? "Close" : "Install or update"}
-          </button>
         </div>
       </div>
       {matches && (
@@ -427,9 +414,10 @@ export function InstallApps() {
             </button>
           </div>
         ))}
-        {open && !review && (
+        {!review && (
           <form
-            className="stack"
+            className="panel pad stack"
+            aria-labelledby="install-app-title"
             onSubmit={(e) => {
               e.preventDefault();
               const form = new FormData(e.currentTarget);
@@ -454,6 +442,8 @@ export function InstallApps() {
               });
             }}
           >
+            <h2 id="install-app-title">Install or update an app</h2>
+            <p className="muted">Choose a package source, then review what the app can access.</p>
             <label>
               Package source
               <select value={source} onChange={(e) => setSource(e.target.value)}>
@@ -502,10 +492,7 @@ export function InstallApps() {
             key={review.id}
             review={review}
             name={nameFor(review.plugin)}
-            onCancel={() => {
-              setReview(undefined);
-              setOpen(false);
-            }}
+            onCancel={() => setReview(undefined)}
             onApprove={() =>
               commit(
                 {

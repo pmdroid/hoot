@@ -285,7 +285,6 @@ export function Connections() {
     () => new URLSearchParams(location.search).get("connection") ?? undefined,
   );
   const [adding, setAdding] = useState(false);
-  const [accessChannel, setAccessChannel] = useState<string>();
   const addButton = useRef<HTMLButtonElement>(null);
   const restore = useRef<HTMLElement | null>(null);
   const core: ConnectionRow[] = [
@@ -346,7 +345,6 @@ export function Connections() {
     params.set("connection", key);
     void route("/?" + params);
     setDrawer(key);
-    setAccessChannel(undefined);
     setAdding(false);
   }
   function close() {
@@ -377,7 +375,11 @@ export function Connections() {
   }, [drawer, adding]);
   const drawerRow = rows.find((row) => row.key === drawer);
   const savedGrants = drawerRow
-    ? settings.plugins?.find((plugin) => plugin.plugin === drawerRow.plugin)
+    ? settings.plugins?.find(
+        (plugin) =>
+          plugin.plugin === drawerRow.plugin &&
+          (drawerRow.connection == null || plugin.connection === drawerRow.connection),
+      )
     : undefined;
 
   return (
@@ -523,25 +525,23 @@ export function Connections() {
                 <div className="connections-drawer-row" key={channel.id}>
                   <div className="between">
                     <strong>#{channel.name}</strong>
-                    <button
-                      className="button"
-                      type="button"
-                      aria-expanded={accessChannel === channel.id}
-                      onClick={() =>
-                        setAccessChannel(accessChannel === channel.id ? undefined : channel.id)
-                      }
-                    >
-                      {savedGrants?.write_channels.includes(channel.id)
-                        ? "Read & write"
-                        : savedGrants?.channels.includes(channel.id)
-                          ? "Read only"
-                          : "Off"}{" "}
-                      ▾
-                    </button>
+                    <div className="actions">
+                      <span className="muted">
+                        {savedGrants?.write_channels.includes(channel.id)
+                          ? "Read & write"
+                          : savedGrants?.channels.includes(channel.id)
+                            ? "Read only"
+                            : "Off"}
+                      </span>
+                      <AppDetailsDialog
+                        title={"Edit access for #" + channel.name}
+                        triggerLabel="Edit access"
+                        closeLabel="Close access editor"
+                      >
+                        <ConnectionChannelAccess channel={channel.id} row={drawerRow} />
+                      </AppDetailsDialog>
+                    </div>
                   </div>
-                  {accessChannel === channel.id && (
-                    <ConnectionChannelAccess channel={channel.id} row={drawerRow} />
-                  )}
                 </div>
               ))}
               {!settings.channels?.length && <p>No channels are available.</p>}
