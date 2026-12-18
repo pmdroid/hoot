@@ -874,3 +874,18 @@ body:has(.app-shell) { padding: 0 }
   padding: 16px 0;
   background: transparent;
 }
+
+.channel-memory-card {
+  border-radius: 15px;
+  padding: 22px;
+  gap: 12px;
+}
+.channel-memory-card > h2 { font-size: 17px; }
+.channel-memory-card .memory-overview {
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  padding: 16px 0;
+}
