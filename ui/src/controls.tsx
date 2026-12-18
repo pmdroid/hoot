@@ -61,14 +61,26 @@ export function SelectRow({
 }) {
   const id = useId();
   const reasonId = id + "-reason";
+  const helpId = id + "-help";
+  const description = [help ? helpId : undefined, disabled && reason ? reasonId : undefined]
+    .filter(Boolean)
+    .join(" ");
   return (
     <div className="tight select-row">
-      <label htmlFor={id}>{label}</label>
+      <div className="select-row-copy">
+        <label htmlFor={id}>{label}</label>
+        {help && <small id={helpId}>{help}</small>}
+        {disabled && reason && (
+          <small id={reasonId} className="field-reason">
+            {reason}
+          </small>
+        )}
+      </div>
       <select
         id={id}
         value={value}
         disabled={disabled}
-        aria-describedby={disabled && reason ? reasonId : undefined}
+        aria-describedby={description || undefined}
         onChange={(event) => onChange(event.target.value)}
       >
         {options.map((option) => (
@@ -77,12 +89,6 @@ export function SelectRow({
           </option>
         ))}
       </select>
-      {help && <small>{help}</small>}
-      {disabled && reason && (
-        <small id={reasonId} className="field-reason">
-          {reason}
-        </small>
-      )}
     </div>
   );
 }
@@ -140,7 +146,7 @@ export function SaveBar({
   blocked?: string;
 }) {
   return (
-    <div className="actions save-bar">
+    <div className="actions save-bar" aria-busy={pending}>
       {blocked && (
         <small className="field-error" role="alert">
           {blocked}
