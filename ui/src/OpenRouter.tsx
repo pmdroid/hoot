@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ModelPicker, mode, useModelPicker } from "./ModelPicker";
-import { SelectRow } from "./controls";
+import { RequestLimits } from "./RequestLimits";
 import { Guide, Notice, names, useDashboard } from "./shared";
 import type { Settings } from "./types";
 type Test = { test_id: string; expires_in: number; tools?: boolean; smart?: boolean };
-export function OpenRouter() {
+export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
   const provider = "openrouter";
   const { settings, signal, request, write, navigate, busy } = useDashboard();
   const saved = settings.openrouter;
@@ -114,7 +114,7 @@ export function OpenRouter() {
       if (signal.aborted) return;
       const pause =
         settings.active && !updated.active ? " Hoot paused. Review activation to resume." : "";
-      navigate("apps", heading + " saved." + pause, updated);
+      navigate(inSettings ? "intelligence" : "apps", heading + " saved." + pause, updated);
     } catch (failure) {
       if (signal.aborted) return;
       // The server consumes the proof even if its second provider check fails.
@@ -141,14 +141,19 @@ export function OpenRouter() {
           : "";
 
   return (
-    <div className="grid wide">
+    <div className={inSettings ? "stack intelligence-settings" : "grid wide"}>
       <section className="panel pad stack">
         <div className="between">
-          <h2>Connection</h2>
+          <h2>{inSettings ? "OpenRouter" : "Connection"}</h2>
           <button type="button" className="link" disabled={busy} onClick={() => navigate("apps")}>
-            Back to apps
+            {inSettings ? "Manage connection" : "Back to apps"}
           </button>
         </div>
+        {inSettings && saved && (
+          <p>
+            Currently saved: <code>{saved.model}</code>
+          </p>
+        )}
         <form className="stack" autoComplete="off" onSubmit={test}>
           <fieldset className="stack" disabled={disabled || !!proof}>
             {saved && (
@@ -224,7 +229,7 @@ export function OpenRouter() {
           )}
         </form>
       </section>
-      <Details />
+      {inSettings ? <RequestLimits /> : <Details />}
     </div>
   );
 }
@@ -264,48 +269,6 @@ function Details() {
       <small>Testing uses synthetic prompts. OpenRouter may charge for test calls.</small>
       <small>A failed test leaves the saved connection unchanged.</small>
       <Guide provider="openrouter" />
-      <RequestControls />
     </section>
-  );
-}
-
-/**
- * Only controls the host actually supports are editable. These three have no
- * dashboard contract yet, so they show the managed value and its source
- * instead of a local-only setting that would not persist.
- */
-function RequestControls() {
-  return (
-    <div className="stack divider" aria-label="Request controls">
-      <h2>Request controls</h2>
-      <SelectRow
-        label="Reasoning effort"
-        value=""
-        options={[{ value: "", label: "Server default" }]}
-        disabled
-        reason="This Hoot server does not expose reasoning effort to the dashboard."
-        onChange={() => {}}
-      />
-      <SelectRow
-        label="Request cost"
-        value=""
-        options={[{ value: "", label: "Deployment limits" }]}
-        disabled
-        reason="Cost limits are deployment-managed and not exposed to the dashboard."
-        onChange={() => {}}
-      />
-      <SelectRow
-        label="Chat timeout"
-        value=""
-        options={[{ value: "", label: "Deployment value" }]}
-        disabled
-        reason="Set by HOOT_PROVIDER_TIMEOUT_SECS in the deployment environment. The dashboard cannot read or change it."
-        onChange={() => {}}
-      />
-      <small>
-        Unsupported controls explain their source. Nothing here is saved in the browser or pretends
-        to persist.
-      </small>
-    </div>
   );
 }

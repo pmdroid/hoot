@@ -775,6 +775,15 @@ async fn read_with_limits(
     let investigate = async {
         if job.watch_parent.is_none() && !job.ts.starts_with("button:") {
             crate::providers::openrouter::effort(app, job, limits).await?;
+            let (cost, timeout) = sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
+                "SELECT request_cost_micros,request_timeout_secs
+                 FROM workspace WHERE team_id=$1 AND generation=$2",
+            )
+            .bind(&job.team_id)
+            .bind(job.generation)
+            .fetch_one(&app.db)
+            .await?;
+            limits.restrict_attempts(cost, timeout);
         }
         let end = deadline.min(started + limits.duration);
         tokio::time::timeout_at(
