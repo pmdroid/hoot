@@ -148,7 +148,7 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
           json: { revision: 8, active: true, channel: body.channel },
         });
       }
-      if (path === "/api/workspace/network/preview" && req.method() === "POST") {
+      if (path === "/api/channels/C123/network/preview" && req.method() === "POST") {
         writes.push({ networkPreview: req.postDataJSON() });
         return route.fulfill({
           json: {
@@ -159,7 +159,7 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
           },
         });
       }
-      if (path === "/api/workspace/network" && req.method() === "POST") {
+      if (path === "/api/channels/C123/network" && req.method() === "POST") {
         writes.push({ network: req.postDataJSON() });
         return route.fulfill({ json: { revision: 2 } });
       }
@@ -506,7 +506,7 @@ test("Slack login returns to selected channel tab", async ({ page }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=anonymous");
   await page.getByRole("link", { name: "Sign in with Slack" }).click();
   await expect(page).toHaveURL(/channel=C123&tab=access/);
-  await expect(page.getByRole("heading", { name: "Effective access" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "What this channel can access" })).toBeVisible();
 });
 
 test("unchanged channel form disables save and discard", async ({ page }) => {
@@ -616,8 +616,7 @@ test("manage access opens the same channel", async ({ page }) => {
   await page.goto("/?channel=C123&tab=general&test-mode=admin");
   await page.getByRole("button", { name: "Manage access for this channel" }).click();
   await expect(page).toHaveURL(/channel=C123&tab=access/);
-  await page.getByText("Effective access and network policy", { exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Effective access" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "What this channel can access" })).toBeVisible();
   await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
 });
 
@@ -723,13 +722,22 @@ test("a member sees grant readouts without an editor", async ({ page }) => {
 
 test("network policy retains preview and confirmation", async ({ page, writes }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  await page.getByText("Effective access and network policy", { exact: true }).click();
-  const workspace = page.locator("details").filter({ hasText: "Workspace restriction" }).last();
-  await workspace.locator("summary").click();
-  await workspace.getByRole("checkbox", { name: "https://api.linear.app" }).check();
-  await workspace.getByRole("button", { name: "Preview restriction change" }).click();
+  const channelRules = page.getByRole("region", { name: "Network policy" });
+  await expect(channelRules.getByLabel("Channel network mode")).toHaveValue("inherit");
+  await channelRules.getByLabel("Channel network mode").selectOption("selected");
+  const preview = channelRules.getByRole("button", { name: "Preview restriction change" });
+  await expect(preview).toBeDisabled();
+  const origin = channelRules.getByRole("checkbox", { name: "https://api.linear.app" });
+  await origin.check();
+  await origin.uncheck();
+  await expect(preview).toBeDisabled();
+  await origin.check();
+  await preview.click();
   await expect(page.getByText(/Preview revision 2/)).toBeVisible();
-  await workspace.getByRole("button", { name: "Confirm restriction change" }).click();
+  expect(writes).not.toContainEqual({
+    network: { revision: 1, origins: ["https://api.linear.app"] },
+  });
+  await channelRules.getByRole("button", { name: "Confirm restriction change" }).click();
   expect(writes).toContainEqual({
     networkPreview: { revision: 1, origins: ["https://api.linear.app"] },
   });
