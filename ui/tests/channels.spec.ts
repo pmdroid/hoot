@@ -458,6 +458,16 @@ test("shell search only lists destinations the member can visit", async ({ page 
   await expect(page).toHaveURL(/channels/);
 });
 
+test("channel title and tabs follow the breadcrumb with no decorative banner", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general");
+  await expect(page.getByRole("heading", { name: "#engineering" })).toBeVisible();
+  await expect(page.locator(".shell-main .banner")).toHaveCount(0);
+  const tabs = page.getByRole("navigation", { name: "Channel tabs" });
+  await expect(tabs.getByRole("link")).toHaveText([
+    "General", "Tools & access", "Automations", "Memory", "Activity",
+  ]);
+});
+
 test("mobile navigation closes on Escape and restores focus", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?channels");

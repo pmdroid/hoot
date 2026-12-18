@@ -308,11 +308,8 @@ function ChannelsDirectory({
 
   return (
     <>
-      <div className="banner">
-        <div className="row">
-          <Mark name="slack" size={42} />
-          <Heading>Channels</Heading>
-        </div>
+      <div className="channel-page channel-header">
+        <Heading>Channels</Heading>
         <p>Choose a Slack channel to review Hoot’s behavior, context and effective access.</p>
       </div>
       <div className="content stack channels">
@@ -751,7 +748,7 @@ function ChannelPage({
   if (unavailable)
     return (
       <>
-        <div className="banner">
+        <div className="channel-page channel-header">
           <Heading>Channel unavailable</Heading>
           <p>No channel data is shown because your access could not be verified.</p>
         </div>
@@ -766,7 +763,7 @@ function ChannelPage({
   if (!detail)
     return (
       <>
-        <div className="banner">
+        <div className="channel-page channel-header">
           <Heading>Channel</Heading>
           <p>Checking authorized channel access…</p>
         </div>
@@ -791,25 +788,23 @@ function ChannelPage({
   const labels: [Tab, string][] = [
     ["general", "General"],
     ["access", "Tools & access"],
-    ["memory", "Memory"],
     ["automations", "Automations"],
+    ["memory", "Memory"],
     ["activity", "Activity"],
   ];
   return (
     <>
-      <div className="banner channel-header">
-        <div className="row">
-          <Mark name="slack" size={42} />
-          <Heading>{detail.name ? "#" + detail.name : "Channel"}</Heading>
+      <div className="content stack channels channel-page">
+        <div className="channel-header">
+          <div className="row">
+            <Heading>{detail.name ? "#" + detail.name : "Channel"}</Heading>
+            <span className="badge channel-state" data-state={stateOf(detail)}>
+              {stateLabels[stateOf(detail)] ?? stateOf(detail)}
+            </span>
+          </div>
+          {loading ? <p role="status">Refreshing channel…</p> : null}
+          {error ? <p role="alert">{error}</p> : null}
         </div>
-        <p>
-          <code>{channel}</code>{" "}
-          <span className="badge">{stateLabels[stateOf(detail)] ?? stateOf(detail)}</span>
-        </p>
-        {loading ? <p role="status">Refreshing channel…</p> : null}
-        {error ? <p role="alert">{error}</p> : null}
-      </div>
-      <div className="content stack channels">
         <nav className="channel-tabs" aria-label="Channel tabs">
           {labels.map(([id, label]) => (
             <a
