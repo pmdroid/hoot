@@ -308,77 +308,86 @@ function ChannelsDirectory({
 
   return (
     <>
-      <div className="channel-page channel-header">
-        <Heading>Channels</Heading>
-        <p>Choose a Slack channel to review Hoot’s behavior, context and effective access.</p>
-      </div>
-      <div className="content stack channels">
-        {admin && (
-          <div className="between actions">
-            <p>You can review any channel you belong to, or add one Hoot was invited to.</p>
-            <button className="button primary" onClick={() => setAdding(!adding)}>
-              {adding ? "Close add channel" : "Add channel"}
+      <div className="content stack channels directory-page">
+        <div className="directory-heading stack">
+          <Heading>Channels</Heading>
+          <p>Select a Slack channel to manage Hoot.</p>
+        </div>
+        <section className="panel pad stack directory-card" aria-label="Channel directory">
+          {admin && (
+            <div className="between actions">
+              <p>You can review any channel you belong to, or add one Hoot was invited to.</p>
+              <button className="button primary" onClick={() => setAdding(!adding)}>
+                {adding ? "Close add channel" : "Add channel"}
+              </button>
+            </div>
+          )}
+          {adding && admin && (
+            <ChannelOnboarding
+              csrf={csrf}
+              onCancel={() => setAdding(false)}
+              onDone={(channel) => {
+                setAdding(false);
+                onOpen(channel);
+              }}
+              onGlobal={onGlobal}
+            />
+          )}
+          <label className="tight">
+            Search channels
+            <input
+              type="search"
+              autoComplete="off"
+              placeholder="Search by channel name or ID"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          {error ? (
+            <p role="alert">{error}</p>
+          ) : rows === undefined || (loading && !append) ? (
+            <p role="status">Loading channels…</p>
+          ) : rows.length === 0 ? (
+            <p>No authorized channels match.</p>
+          ) : (
+            <ul className="plain stack channel-list">
+              {rows.map((row) => {
+                const state = stateOf(row);
+                const locked = !!(row.locks?.mode || row.locks?.instructions);
+                return (
+                  <li key={row.id}>
+                    <a
+                      href={destinationUrl({ kind: "channel", channel: row.id, tab: "general" })}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        onOpen(row.id);
+                      }}
+                    >
+                      <strong>
+                        <span>#</span>
+                        {row.name}
+                      </strong>
+                      <span className="badge directory-state" data-state={state}>
+                        {stateLabels[state] ?? state}
+                      </span>
+                      {locked && state !== "locked" ? (
+                        <span className="badge">Locked fields</span>
+                      ) : null}
+                      <span aria-hidden="true" className="directory-chevron">
+                        ›
+                      </span>
+                    </a>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {nextCursor ? (
+            <button className="button" disabled={append} onClick={more}>
+              {append ? "Loading…" : "More channels"}
             </button>
-          </div>
-        )}
-        {adding && admin && (
-          <ChannelOnboarding
-            csrf={csrf}
-            onCancel={() => setAdding(false)}
-            onDone={(channel) => {
-              setAdding(false);
-              onOpen(channel);
-            }}
-            onGlobal={onGlobal}
-          />
-        )}
-        <label className="tight">
-          Search channels
-          <input
-            type="search"
-            autoComplete="off"
-            placeholder="Search by channel name or ID"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        </label>
-        {error ? (
-          <p role="alert">{error}</p>
-        ) : rows === undefined || (loading && !append) ? (
-          <p role="status">Loading channels…</p>
-        ) : rows.length === 0 ? (
-          <p>No authorized channels match.</p>
-        ) : (
-          <ul className="plain stack channel-list">
-            {rows.map((row) => {
-              const state = stateOf(row);
-              const locked = !!(row.locks?.mode || row.locks?.instructions);
-              return (
-                <li key={row.id}>
-                  <a
-                    href={destinationUrl({ kind: "channel", channel: row.id, tab: "general" })}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      onOpen(row.id);
-                    }}
-                  >
-                    <strong>#{row.name}</strong> <code>{row.id}</code>{" "}
-                    <span className="badge">{stateLabels[state] ?? state}</span>
-                    {locked && state !== "locked" ? (
-                      <span className="badge">Locked fields</span>
-                    ) : null}
-                    <small>{row.mode?.replaceAll("_", " ")}</small>
-                  </a>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        {nextCursor ? (
-          <button className="button" disabled={append} onClick={more}>
-            {append ? "Loading…" : "More channels"}
-          </button>
-        ) : null}
+          ) : null}
+        </section>
       </div>
     </>
   );
