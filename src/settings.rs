@@ -60,6 +60,7 @@ pub fn routes() -> Router<App> {
         .route("/api/plugins/{plugin}/authorize", post(grants::start))
         .route("/auth/plugins/{plugin}/callback", get(grants::callback))
         .route("/api/settings", get(settings))
+        .route("/api/settings/channel-defaults", post(save_channel_defaults))
         .route("/api/apps", get(apps::list))
         .route("/api/channel", post(preview))
         .route("/api/channel/actions", post(approvals::configure))
@@ -90,6 +91,44 @@ fn stale() -> ApiError {
     )
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelDefaults {
+    revision: i64,
+    mode: String,
+    mode_locked: bool,
+}
+
+async fn save_channel_defaults(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Body<ChannelDefaults>,
+) -> Response {
+    let admin = auth::require(&app, &headers, true).await?;
+    let req = parse(body)?;
+    if !matches!(req.mode.as_str(), "mentions" | "smart_sleeping" | "smart" | "every_conversation") {
+        return Err(ApiError::bad("Invalid default participation mode."));
+    }
+    let w = workspace(&app).await?;
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &admin).await?;
+    let saved = sqlx::query_as::<_, Workspace>(
+        "UPDATE workspace SET new_channel_mode=$4,new_channel_mode_locked=$5,revision=revision+1
+         WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
+    )
+    .bind(&w.team_id)
+    .bind(w.generation)
+    .bind(req.revision)
+    .bind(req.mode)
+    .bind(req.mode_locked)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(stale)?;
+    audit(&mut tx, &w.team_id, &admin.actor, "settings.channel_defaults").await?;
+    tx.commit().await?;
+    response(&app, &saved).await
+}
+
 async fn response(app: &App, w: &Workspace) -> Response {
     let channels:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',channel,'name',name,'active',active,'reply_mode',reply_mode,'pending_sources',pending_sources,'lock_mode',lock_mode,'lock_instructions',lock_instructions)
         FROM channel_settings WHERE team_id=$1 AND generation=$2 ORDER BY name,channel")
@@ -117,6 +156,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
     Ok(Json(json!({
         "credential_forms":forms,
         "workspace_guidance": workspace_guidance,
+        "channel_defaults": {"mode": w.new_channel_mode, "mode_locked": w.new_channel_mode_locked},
         "workspace_network": workspace_network,
         "network_policy": workspace_network,
         "plugins":plugins,
@@ -1022,8 +1062,9 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     {
         return Err(stale());
     }
+    let default_mode_locked = w.new_channel_mode_locked;
     let (_, mode, pending, old_scope) =
-        channel_state.unwrap_or((false, "mentions".into(), vec![], 0));
+        channel_state.unwrap_or_else(|| (false, w.new_channel_mode.clone(), vec![], 0));
     w.channel = req.channel.clone();
     w.pending_sources = pending;
     if let Some(name) = add {
@@ -1130,11 +1171,12 @@ async fn activate(State(app): State<App>, headers: HeaderMap, body: Body<Activat
     .await?
     .ok_or_else(stale)?;
     sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources,lock_mode,lock_instructions,last_engagement_at)
-        VALUES($1,$2,$3,$4,true,$5,$6,$7,false,false,clock_timestamp()) ON CONFLICT(team_id,generation,channel)
+        VALUES($1,$2,$3,$4,true,$5,$6,$7,$8,false,clock_timestamp()) ON CONFLICT(team_id,generation,channel)
         DO UPDATE SET active=true,name=excluded.name,scope_revision=excluded.scope_revision,
         reply_mode=excluded.reply_mode,pending_sources=excluded.pending_sources")
         .bind(&saved.team_id).bind(saved.generation).bind(&saved.channel).bind(verified.name)
-        .bind(saved.scope_revision).bind(&saved.reply_mode).bind(&saved.pending_sources).execute(&mut *tx).await?;
+        .bind(saved.scope_revision).bind(&saved.reply_mode).bind(&saved.pending_sources)
+        .bind(default_mode_locked).execute(&mut *tx).await?;
     if active {
         sqlx::query("UPDATE channel_grants SET scope_revision=$4 WHERE team_id=$1 AND generation=$2 AND channel=$3 AND origin='plugin' AND scope_revision=$5")
             .bind(&saved.team_id).bind(saved.generation).bind(&saved.channel).bind(saved.scope_revision).bind(old_scope).execute(&mut *tx).await?;

@@ -2,8 +2,8 @@ import { useState } from "react";
 import { Admins } from "./Admins";
 import { NetworkPolicyEditor, WorkspaceGuidance } from "./Channels";
 import { OpenRouter } from "./OpenRouter";
-import { Dialog, SelectRow, StatusPill } from "./controls";
-import { Notice, useDashboard } from "./shared";
+import { Dialog, SaveBar, SelectRow, StatusPill, useDraft } from "./controls";
+import { Heading, Notice, useDashboard } from "./shared";
 import { workspaceUrl } from "./routes";
 
 export type SettingsSection =
@@ -30,6 +30,10 @@ export function SettingsPage({ section }: { section: SettingsSection }) {
   const { session, navigate, busy } = useDashboard();
   return (
     <div className="stack settings-page">
+      <div className="workspace-settings-heading">
+        <Heading>Workspace settings</Heading>
+        <p>Manage how Hoot works across {session.team}.</p>
+      </div>
       <nav className="settings-tabs" aria-label="Settings sections">
         {sections.map(([id, label]) => (
           <a
@@ -63,34 +67,64 @@ export function SettingsPage({ section }: { section: SettingsSection }) {
 }
 
 function GeneralSettings() {
-  const { settings, session } = useDashboard();
+  const { settings, session, request, write, navigate, busy } = useDashboard();
+  const defaults = settings.channel_defaults;
+  const draft = useDraft(defaults ?? { mode: "mentions", mode_locked: false });
+  const [error, setError] = useState<unknown>();
+  async function save() {
+    if (!defaults || busy || !draft.dirty) return;
+    setError(undefined);
+    try {
+      const updated = await write(() =>
+        request<typeof settings>("settings/channel-defaults", {
+          revision: settings.revision,
+          ...draft.draft,
+        }),
+      );
+      draft.commit(updated.channel_defaults ?? draft.draft);
+      navigate("settings", "Channel defaults saved.", updated);
+    } catch (failure) {
+      setError(failure);
+    }
+  }
   return (
     <div className="stack">
       <section className="panel pad stack" aria-label="Workspace defaults">
-        <h2>Workspace defaults</h2>
-        <div className="tight">
-          <strong>Default participation</strong>
-          <p>{settings.reply_mode ?? "Each channel chooses its own participation."}</p>
-          <small>
-            This is the value the server reports. New channels start from it; existing channel
-            choices are unchanged by saving anything on this page.
-          </small>
-        </div>
-        <div className="tight">
-          <strong>Who may change participation</strong>
-          <p>Channel members, unless a Hoot admin locks participation for that channel.</p>
-          <small>
-            There is no workspace-wide override. Administrators lock a field per channel in
-            Channels.
-          </small>
-        </div>
-        <div className="tight">
-          <strong>Limits</strong>
-          <p>
-            Channel instructions are limited to 8,192 characters. Workspace guidance bounds channel
-            guidance and is context, never authorization.
-          </p>
-        </div>
+        <h2>Channel defaults</h2>
+        <p>New channels start with these settings. Existing channels keep their current mode.</p>
+        <SelectRow
+          label="Default participation"
+          value={draft.draft.mode}
+          options={[
+            { value: "mentions", label: "Mentions only" },
+            { value: "smart_sleeping", label: "Smart" },
+            { value: "smart", label: "Always awake" },
+            { value: "every_conversation", label: "Every message" },
+          ]}
+          disabled={busy || !defaults}
+          reason={!defaults ? "This server does not expose channel defaults." : undefined}
+          onChange={(mode) => draft.setDraft({ ...draft.draft, mode })}
+        />
+        <SelectRow
+          label="Who can change participation?"
+          value={String(draft.draft.mode_locked)}
+          options={[
+            { value: "false", label: "Channel members" },
+            { value: "true", label: "Workspace admins" },
+          ]}
+          disabled={busy || !defaults}
+          onChange={(locked) => draft.setDraft({ ...draft.draft, mode_locked: locked === "true" })}
+        />
+        <Notice error={error} />
+        {defaults && (
+          <SaveBar
+            dirty={draft.dirty}
+            pending={busy}
+            onSave={() => void save()}
+            onDiscard={draft.reset}
+            saveLabel="Save channel defaults"
+          />
+        )}
       </section>
       <WorkspaceGuidance csrf={session.csrf} initial={settings.workspace_guidance} />
     </div>

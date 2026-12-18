@@ -936,3 +936,48 @@ body:has(.app-shell) { padding: 0 }
 @media (max-width: 700px) {
   .connections-list .connection-row { grid-template-columns: 36px minmax(0, 1fr) }
 }
+
+.workspace-settings-content {
+  width: min(92%, 830px);
+  margin: 32px auto 48px;
+}
+.settings-page { gap: 20px; color: #221e32 }
+.workspace-settings-heading h1 { font-size: 30px; letter-spacing: -1px }
+.workspace-settings-heading p { margin-top: 5px; color: #706c82 }
+.settings-page .settings-tabs {
+  display: flex;
+  height: auto;
+  order: unset;
+  justify-content: start;
+  gap: 24px;
+  border-bottom: 1px solid #e6e3ed;
+}
+.settings-page .settings-tabs a {
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  color: #706c82;
+  padding: 10px 0;
+  text-decoration: none;
+  font-weight: 550;
+}
+.settings-page .settings-tabs a[aria-current="page"] {
+  background: transparent;
+  border-color: #6941cb;
+  color: #6941cb;
+}
+.settings-page .panel {
+  padding: 24px 27px;
+  border: 1px solid #e6e3ed;
+  border-radius: 15px;
+  box-shadow: 0 2px 4px #20133b04;
+}
+.settings-page .panel h2 { font-size: 17px; letter-spacing: -.02em }
+.settings-page .select-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 245px;
+  align-items: center;
+  gap: 7px 20px;
+  padding: 14px 0;
+  border-top: 1px solid #e6e3ed;
+}
+.settings-page .select-row small { grid-column: 1 / -1 }

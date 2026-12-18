@@ -572,7 +572,7 @@ test("all settings sections are addressable deep links", async ({ page, api }) =
   api.settings = live;
   api.expectPost("models", {}, { models: [] });
   const sections: [string, string, RegExp][] = [
-    ["general", "General", /Workspace defaults/],
+    ["general", "General", /Channel defaults/],
     ["intelligence", "Intelligence", /^Connection$/],
     ["administrators", "Administrators", /Who manages Hoot\?/],
     ["security", "Security", /Workspace security/],
@@ -584,6 +584,33 @@ test("all settings sections are addressable deep links", async ({ page, api }) =
     await expect(nav.getByRole("link", { name: label })).toHaveAttribute("aria-current", "page");
     await expect(page.getByRole("heading", { name: heading }).first()).toBeVisible();
   }
+});
+
+test("General saves new-channel defaults without editing existing channels", async ({
+  page,
+  api,
+}) => {
+  const defaults = { mode: "mentions", mode_locked: false };
+  api.settings = { ...live, channel_defaults: defaults };
+  const changed = { mode: "smart_sleeping", mode_locked: true };
+  api.expectPost(
+    "settings/channel-defaults",
+    { revision: live.revision, ...changed },
+    {
+      ...live,
+      revision: live.revision + 1,
+      channel_defaults: changed,
+    },
+  );
+  await page.goto("/?settings=general");
+  await page.getByRole("combobox", { name: "Default participation" }).selectOption(changed.mode);
+  await page.getByRole("combobox", { name: "Who can change participation?" }).selectOption("true");
+  await page.getByRole("button", { name: "Save channel defaults" }).click();
+  await expect(page.getByText("Channel defaults saved.")).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Default participation" })).toHaveValue(
+    changed.mode,
+  );
+  await expect(page.getByRole("button", { name: "Save channel defaults" })).toBeDisabled();
 });
 
 test("General guidance saves, discards and refuses a stale overwrite", async ({ page, api }) => {
