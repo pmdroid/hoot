@@ -232,7 +232,9 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
   );
   await card(page, "Sample Agent").getByRole("button", { name: "Connect" }).click();
   await expect(page).toHaveURL(/connection=plugin(%3A|:)sample_agent/);
-  await expect(page.getByRole("dialog").locator('path[fill="#8056E5"]')).toBeVisible();
+  await expect(
+    page.locator(".connections-drawer-title").locator('path[fill="#8056E5"]'),
+  ).toBeVisible();
   for (const step of sample.guide) await expect(page.getByText(step)).toBeVisible();
   await expect(picker(page, "Organization")).toBeDisabled();
   await expect(picker(page, "Organization")).toContainText("Test the connection to load options");

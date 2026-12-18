@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AppCards, AppSetup, useApps } from "./AppSetup";
+import { GrantEditor, type GrantEditorProps } from "./Channels";
 import { SearchField, StatusPill } from "./controls";
 import { Guide, Heading, Notice, PluginMark, useDashboard } from "./shared";
 import {
@@ -187,6 +188,56 @@ const guides = new Set(["slack", "openrouter", "sentry", "linear", "github", "da
  * The Connections destination. PAS-4151 replaces the Manage navigation with a
  * drawer; until then it opens the existing generated setup page.
  */
+function ConnectionChannelAccess({ channel, row }: { channel: string; row: ConnectionRow }) {
+  const { request, session, settings, reload } = useDashboard();
+  const [result, setResult] = useState<{
+    entries?: GrantEditorProps["entries"];
+    admin?: boolean;
+    unknown?: boolean;
+  }>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const abort = new AbortController();
+    request<NonNullable<typeof result>>(
+      "channels/" + encodeURIComponent(channel) + "/access",
+      undefined,
+      abort.signal,
+    )
+      .then((data) => {
+        if (!abort.signal.aborted) setResult(data);
+      })
+      .catch(() => {
+        if (!abort.signal.aborted) setFailed(true);
+      });
+    return () => abort.abort();
+  }, [request, channel]);
+  const plugins = (settings.plugins ?? []).filter(
+    (entry) =>
+      entry.plugin === row.plugin &&
+      (row.connection == null || entry.connection === row.connection),
+  );
+  const entries =
+    result?.entries?.filter((entry) => entry.plugin === row.plugin && !entry.unknown) ?? [];
+  const href = "/?" + new URLSearchParams({ channel, tab: "access" });
+  if (
+    failed ||
+    (result && (!result.admin || result.unknown || !entries.length || plugins.length !== 1))
+  )
+    return <a href={href}>Review effective access in Channels</a>;
+  if (!result) return <p role="status">Checking effective access…</p>;
+  return (
+    <GrantEditor
+      csrf={session.csrf}
+      channel={channel}
+      entries={entries.slice(0, 1)}
+      plugins={plugins}
+      revision={settings.revision}
+      onChanged={(message) => reload(message)}
+      onGlobal={(url) => location.assign(url)}
+    />
+  );
+}
+
 export function Connections() {
   const apps = useApps();
   const installs = useInstalls();
@@ -196,6 +247,8 @@ export function Connections() {
     () => new URLSearchParams(location.search).get("connection") ?? undefined,
   );
   const [adding, setAdding] = useState(false);
+  const [accessChannel, setAccessChannel] = useState<string>();
+  const addButton = useRef<HTMLButtonElement>(null);
   const restore = useRef<HTMLElement | null>(null);
   const core: ConnectionRow[] = [
     {
@@ -253,6 +306,7 @@ export function Connections() {
     params.set("connection", key);
     history.pushState(null, "", "/?" + params);
     setDrawer(key);
+    setAccessChannel(undefined);
     setAdding(false);
   }
   function close() {
@@ -276,7 +330,10 @@ export function Connections() {
       if (event.key !== "Escape") return;
       event.preventDefault();
       if (drawer) close();
-      else setAdding(false);
+      else {
+        setAdding(false);
+        addButton.current?.focus();
+      }
     }
     document.addEventListener("keydown", escape);
     return () => document.removeEventListener("keydown", escape);
@@ -291,7 +348,12 @@ export function Connections() {
     <div className="connections-page">
       <div className="between connections-title">
         <Heading>Connections</Heading>
-        <button className="button primary" disabled={busy} onClick={() => setAdding(true)}>
+        <button
+          ref={addButton}
+          className="button primary"
+          disabled={busy}
+          onClick={() => setAdding(true)}
+        >
           <span aria-hidden="true">＋</span> Add connection
         </button>
       </div>
@@ -333,7 +395,10 @@ export function Connections() {
                 <PluginMark name={row.name} icon={row.icon} />
                 <div className="connection-name">
                   <h2>{row.name}</h2>
-                  <small>{row.auth}</small>
+                  <small>
+                    {row.auth}
+                    {row.version ? " · v" + row.version : ""}
+                  </small>
                   {!row.available && <small>{row.summary}</small>}
                   {row.category && (
                     <small className="connection-category">
@@ -393,29 +458,65 @@ export function Connections() {
             aria-modal="true"
             aria-label={"Manage " + drawerRow.name}
           >
-            <div className="between">
-              <h2>{drawerRow.name}</h2>
-              <button type="button" className="link" onClick={close}>
-                Close
+            <div className="between connections-drawer-title">
+              <div className="row">
+                <PluginMark name={drawerRow.name} icon={drawerRow.icon} />
+                <h2>{drawerRow.name}</h2>
+              </div>
+              <button type="button" className="link" aria-label="Close" onClick={close}>
+                ×
               </button>
             </div>
-            <StatusPill tone={drawerRow.health.tone}>{drawerRow.health.label}</StatusPill>
-            <div className="tight">
-              <strong>Channel grants</strong>
-              {savedGrants?.channels.length ? (
-                savedGrants.channels.map((id) => (
-                  <small key={id}>
-                    <code>{id}</code> ·{" "}
-                    {savedGrants.write_channels.includes(id) ? "Read and write" : "Read only"} ·
-                    open it in Channels to edit its grants
-                  </small>
-                ))
-              ) : (
-                <p>Not shared with any channel.</p>
-              )}
+            <div className="connections-drawer-section">
+              <h3>Authentication</h3>
+              <div className="between">
+                <span>{drawerRow.auth}</span>
+                <StatusPill tone={drawerRow.health.tone}>{drawerRow.health.label}</StatusPill>
+              </div>
+              <div className="drawer-body">
+                {drawerRow.hasSetup ? (
+                  <AppSetup key={drawerRow.key} id={drawerRow.plugin} />
+                ) : (
+                  <p>This connection has no generated setup screen. Manage it in Plugins.</p>
+                )}
+              </div>
             </div>
-            <div className="tight">
-              <strong>Plugin</strong>
+            <div className="connections-drawer-section">
+              <h3>Channel access</h3>
+              <p>Changes apply to everyone in the selected channel.</p>
+              {(settings.channels ?? []).map((channel) => (
+                <div className="connections-drawer-row" key={channel.id}>
+                  <div className="between">
+                    <strong>#{channel.name}</strong>
+                    <button
+                      className="button"
+                      type="button"
+                      aria-expanded={accessChannel === channel.id}
+                      onClick={() =>
+                        setAccessChannel(accessChannel === channel.id ? undefined : channel.id)
+                      }
+                    >
+                      {savedGrants?.write_channels.includes(channel.id)
+                        ? "Read & write"
+                        : savedGrants?.channels.includes(channel.id)
+                          ? "Read only"
+                          : "Off"}{" "}
+                      ▾
+                    </button>
+                  </div>
+                  {accessChannel === channel.id && (
+                    <ConnectionChannelAccess channel={channel.id} row={drawerRow} />
+                  )}
+                </div>
+              ))}
+              {!settings.channels?.length && <p>No channels are available.</p>}
+            </div>
+            <details className="connections-drawer-row">
+              <summary>Tools and skills</summary>
+              <p>{drawerRow.summary}</p>
+            </details>
+            <details className="connections-drawer-row">
+              <summary>Plugin details</summary>
               <p>
                 {drawerRow.version ? "Version " + drawerRow.version : "Bundled with Hoot"} ·{" "}
                 {drawerRow.health.label}
@@ -430,14 +531,7 @@ export function Connections() {
               >
                 Upgrade, roll back, disable or uninstall…
               </button>
-            </div>
-            <div className="drawer-body">
-              {drawerRow.hasSetup ? (
-                <AppSetup key={drawerRow.key} id={drawerRow.plugin} />
-              ) : (
-                <p>This connection has no generated setup screen. Manage it in Plugins.</p>
-              )}
-            </div>
+            </details>
           </aside>
         </div>
       )}
@@ -445,17 +539,28 @@ export function Connections() {
         <div
           className="drawer-backdrop"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setAdding(false);
+            if (event.target === event.currentTarget) {
+              setAdding(false);
+              addButton.current?.focus();
+            }
           }}
         >
           <aside className="drawer" role="dialog" aria-modal="true" aria-label="Add connection">
             <div className="between">
               <h2>Add connection</h2>
-              <button type="button" className="link" onClick={() => setAdding(false)}>
-                Close
+              <button
+                type="button"
+                className="link"
+                aria-label="Close"
+                onClick={() => {
+                  setAdding(false);
+                  addButton.current?.focus();
+                }}
+              >
+                ×
               </button>
             </div>
-            <p>Choose a connection to set up, or install a new plugin.</p>
+            <p>Choose a service to set up.</p>
             <div className="stack">
               {rows
                 .filter((row) => row.hasSetup)
@@ -463,10 +568,12 @@ export function Connections() {
                   <button
                     key={row.key}
                     type="button"
-                    className="button"
-                    onClick={(event) => select(row.key, event.currentTarget)}
+                    className="button connections-service"
+                    onClick={() => select(row.key, addButton.current)}
                   >
-                    {row.name} · {row.auth}
+                    <PluginMark name={row.name} icon={row.icon} />
+                    <span>{row.name}</span>
+                    <span aria-hidden="true">›</span>
                   </button>
                 ))}
               <button
