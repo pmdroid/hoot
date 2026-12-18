@@ -233,6 +233,7 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
             entries: Object.keys(grants).map((id) => ({
               plugin: id,
               name: id === "linear" ? "Linear" : "GitHub",
+              icon: id === "linear" ? { path: "M0 0 L12 12 Z", color: "#5E6AD2" } : null,
               connection: "shared",
               resource: { scope: "workspace" },
               operations: ["issue"],
@@ -895,4 +896,13 @@ test("desktop shell stays plain across the channel directory and every channel t
   await navigation.getByRole("link", { name: "Browse channels" }).click();
   await expect(page.getByRole("heading", { name: "Channels", exact: true })).toBeVisible();
   expect(privateRequests).toEqual([]);
+});
+
+test("General connected apps use published branding and a monogram fallback", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general");
+  const linear = page.locator(".mock-general-apps li").filter({ hasText: "Linear" });
+  await expect(linear.locator("svg path")).toHaveAttribute("fill", "#5E6AD2");
+  await expect(linear.getByText("Read only")).toBeVisible();
+  const github = page.locator(".mock-general-apps li").filter({ hasText: "GitHub" });
+  await expect(github.locator(".mock-app-icon")).toHaveText("G");
 });

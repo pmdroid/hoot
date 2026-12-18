@@ -859,6 +859,26 @@ fn host_port(origin: &str) -> Option<Value> {
     }))
 }
 
+fn plugin_identity<'a>(
+    plugin: &'a str,
+    installed: Option<&'a Value>,
+    setup: &'a crate::settings::setup::manifest::Registry,
+) -> (&'a str, Value) {
+    let bundled = setup.entry(plugin).map(|entry| &entry.raw);
+    let name = installed
+        .and_then(|app| app["name"].as_str())
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| bundled.and_then(|app| app["display_name"].as_str()))
+        .unwrap_or(plugin);
+    let icon = installed
+        .and_then(|app| app.get("icon"))
+        .filter(|icon| !icon.is_null())
+        .or_else(|| bundled.and_then(|app| app.get("icon")))
+        .cloned()
+        .unwrap_or(Value::Null);
+    (name, icon)
+}
+
 async fn access(
     State(app): State<App>,
     headers: HeaderMap,
@@ -926,15 +946,11 @@ async fn access(
     let mut destinations = BTreeMap::new();
     let mut links: Vec<Value> = Vec::new();
     for grant in grants {
-        let info = installed.get(&grant.plugin_id);
-        let name = info
-            .and_then(|v| v["name"].as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| grant.plugin_id.clone());
-        let icon = info
-            .and_then(|v| v.get("icon"))
-            .cloned()
-            .unwrap_or(Value::Null);
+        let (name, icon) = plugin_identity(
+            &grant.plugin_id,
+            installed.get(&grant.plugin_id),
+            &app.setup.registry,
+        );
         let declared = manifest.get(&grant.plugin_id).ok();
         let access = if grant.operation == "write" {
             crate::broker::manifest::Access::Write
@@ -2171,11 +2187,8 @@ async fn network_preview(
     let affected_plugins: Vec<Value> = plugins
         .iter()
         .map(|plugin| {
-            json!({
-                "plugin": plugin,
-                "name": installed.get(plugin).and_then(|v| v["name"].as_str()).unwrap_or(plugin),
-                "icon": installed.get(plugin).and_then(|v| v.get("icon")).cloned().unwrap_or(Value::Null),
-            })
+            let (name, icon) = plugin_identity(plugin, installed.get(plugin), &app.setup.registry);
+            json!({ "plugin": plugin, "name": name, "icon": icon })
         })
         .collect();
     let mut affected_channels: Vec<Value> = Vec::new();
@@ -2588,5 +2601,26 @@ mod tests {
         assert!(normalize_guidance(&"é".repeat(8192)).is_ok());
         assert!(normalize_guidance(&"é".repeat(8193)).is_err());
         assert!(normalize_guidance("token=abc").is_err());
+    }
+}
+
+#[cfg(test)]
+mod plugin_identity_tests {
+    use super::*;
+
+    #[test]
+    fn channel_plugin_identity_uses_bundled_branding_and_installed_overrides() {
+        let setup = crate::settings::setup::manifest::Registry::bundled().unwrap();
+        let (name, icon) = plugin_identity("github", None, &setup);
+        assert_eq!(name, "GitHub");
+        assert_eq!(icon["color"], "#181717");
+        assert!(icon["path"].as_str().is_some());
+
+        let installed = json!({"name":"Reviewed Git App","icon":{"color":"#123456","path":"M0 0 Z"}});
+        assert_eq!(
+            plugin_identity("github", Some(&installed), &setup),
+            ("Reviewed Git App", installed["icon"].clone())
+        );
+        assert_eq!(plugin_identity("unknown", None, &setup), ("unknown", Value::Null));
     }
 }
