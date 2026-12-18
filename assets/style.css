@@ -992,3 +992,20 @@ body:has(.app-shell) { padding: 0 }
 }
 .settings-page .workspace-role > .between:only-child { grid-column: 1 / -1 }
 .settings-role-note { padding: 16px; border-radius: 10px; background: #f2edfc }
+
+.dashboard-page-heading {
+  display: grid;
+  gap: 7px;
+  width: 92%;
+  max-width: 1100px;
+  margin: 32px auto 0;
+}
+.dashboard-page-heading h1 { font-size: 30px; color: #221e32; letter-spacing: -1px }
+.dashboard-page-heading p { color: #706c82 }
+.dashboard-page-heading .pause { justify-self: start }
+.shell-main .memory-filters .select-row {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 0;
+  border: 0;
+}
