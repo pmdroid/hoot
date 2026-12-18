@@ -232,7 +232,7 @@ test("a fixture-only plugin sets up dynamic options and saves without a frontend
   );
   await card(page, "Sample Agent").getByRole("button", { name: "Connect" }).click();
   await expect(page).toHaveURL(/connection=plugin(%3A|:)sample_agent/);
-  await expect(page.locator('path[fill="#8056E5"]')).toBeVisible();
+  await expect(page.getByRole("dialog").locator('path[fill="#8056E5"]')).toBeVisible();
   for (const step of sample.guide) await expect(page.getByText(step)).toBeVisible();
   await expect(picker(page, "Organization")).toBeDisabled();
   await expect(picker(page, "Organization")).toContainText("Test the connection to load options");
@@ -829,6 +829,7 @@ for (const kind of ["npm", "local"]) {
       };
       await page.goto("/");
       await page.getByRole("link", { name: "Connections" }).click();
+      await button(page, "Add connection").click();
       await button(page, "Manage plugins").click();
       await button(page, "Install or update").click();
       if (kind === "npm") {
@@ -868,6 +869,7 @@ for (const kind of ["npm", "local"]) {
 test("a rejected package and stale review leave Apps intact", async ({ page, api }) => {
   await page.goto("/");
   await page.getByRole("link", { name: "Connections" }).click();
+  await button(page, "Add connection").click();
   await button(page, "Manage plugins").click();
   await button(page, "Install or update").click();
   await page.getByLabel("Scoped npm package").fill("@fixture/queue");
@@ -923,6 +925,7 @@ test("installed app shows worker lag, refused channel access and rollback change
   await page.goto("/");
   await page.getByRole("link", { name: "Connections" }).click();
   await expect(page.getByText("Installed plugins")).toHaveCount(0);
+  await button(page, "Add connection").click();
   await button(page, "Manage plugins").click();
   await expect(page.getByRole("heading", { name: "Installed plugins" })).toBeVisible();
   await page.setViewportSize({ width: 375, height: 800 });
@@ -1039,6 +1042,7 @@ test("discover a release source and review cached changes without activating the
   );
   await page.goto("/");
   await page.getByRole("link", { name: "Connections" }).click();
+  await button(page, "Add connection").click();
   await button(page, "Manage plugins").click();
   await page.getByText("Discover plugins").click();
   const search = page.getByLabel("Search plugins");
@@ -1183,7 +1187,7 @@ test("connection search matches display name and service", async ({ page, api })
   await search.fill("sample_agent");
   await expect(card(page, "Sample Agent")).toBeVisible();
   await search.fill("");
-  await expect(card(page, "Sample Agent")).toContainText("0 shared channels");
+  await expect(card(page, "Sample Agent")).toContainText("0 channels");
   await search.fill("nothing-matches");
   await expect(page.getByText("No connections match.")).toBeVisible();
 });
@@ -1268,6 +1272,7 @@ test("uninstall cancellation retains the plugin", async ({ page, api }) => {
   expect(api.apps.plugins.length).toBeGreaterThan(0);
   await page.goto("/");
   await page.getByRole("link", { name: "Connections" }).click();
+  await button(page, "Add connection").click();
   await button(page, "Manage plugins").click();
   page.once("dialog", (dialog) => dialog.dismiss());
   await button(page, "Uninstall").click();

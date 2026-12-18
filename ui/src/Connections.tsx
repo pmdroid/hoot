@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AppCards, AppSetup, useApps } from "./AppSetup";
 import { SearchField, StatusPill } from "./controls";
-import { Guide, Notice, PluginMark, useDashboard } from "./shared";
+import { Guide, Heading, Notice, PluginMark, useDashboard } from "./shared";
 import {
   CATEGORY_LABELS,
   action,
@@ -145,10 +145,11 @@ export function connectionRows(
       existing.connection = item.connection;
       existing.channels = Math.max(existing.channels, item.channels.length);
       existing.version = item.version;
-      existing.health = healthOf(
-        apps?.plugins.find((state) => state.setup.id === item.plugin),
-        item,
-      );
+      existing.writes = item.writes;
+      existing.connected = true;
+      const state = apps?.plugins.find((candidate) => candidate.setup.id === item.plugin);
+      existing.auth = authOf(state?.setup, state, item);
+      existing.health = healthOf(state, item);
       continue;
     }
     if (rows.some((row) => row.key === key)) continue;
@@ -287,18 +288,14 @@ export function Connections() {
     : undefined;
 
   return (
-    <div className="stack">
-      <div className="between actions">
-        <h2>Connections</h2>
-        <div className="actions">
-          <button className="button" disabled={busy} onClick={() => navigate("plugins")}>
-            Manage plugins
-          </button>
-          <button className="button primary" disabled={busy} onClick={() => setAdding(true)}>
-            Add connection
-          </button>
-        </div>
+    <div className="connections-page">
+      <div className="between connections-title">
+        <Heading>Connections</Heading>
+        <button className="button primary" disabled={busy} onClick={() => setAdding(true)}>
+          <span aria-hidden="true">＋</span> Add connection
+        </button>
       </div>
+      <p>Connect services once, then choose which channels can use them.</p>
       {!!apps.error && (
         <div className="stack">
           <Notice error={apps.error} />
@@ -313,63 +310,68 @@ export function Connections() {
           Retry installed plugins
         </button>
       )}
-      <SearchField
-        label="Search connections"
-        value={query}
-        onChange={setQuery}
-        placeholder="Search by name or service"
-      />
-      {!apps.data && !installs.data && apps.loading ? (
-        <p role="status">Loading connections…</p>
-      ) : matches.length === 0 ? (
-        <div className="panel pad stack">
-          <p>No connections match.</p>
-          <button className="button" disabled={busy} onClick={() => setAdding(true)}>
-            Add connection
-          </button>
-        </div>
-      ) : (
-        <div className="cards">
-          {matches.map((row) => (
-            <section key={row.key} className="panel pad stack" aria-label={row.name}>
-              <div className="between">
+      <div className="panel connections-inventory">
+        <SearchField
+          label="Search connections"
+          value={query}
+          onChange={setQuery}
+          placeholder="Find a connection"
+        />
+        {!apps.data && !installs.data && apps.loading ? (
+          <p role="status">Loading connections…</p>
+        ) : matches.length === 0 ? (
+          <div className="panel pad stack">
+            <p>No connections match.</p>
+            <button className="button" disabled={busy} onClick={() => setAdding(true)}>
+              Add connection
+            </button>
+          </div>
+        ) : (
+          <div className="connections-list">
+            {matches.map((row) => (
+              <section key={row.key} className="panel connection-row" aria-label={row.name}>
                 <PluginMark name={row.name} icon={row.icon} />
+                <div className="connection-name">
+                  <h2>{row.name}</h2>
+                  <small>{row.auth}</small>
+                  {!row.available && <small>{row.summary}</small>}
+                  {row.category && (
+                    <small className="connection-category">
+                      {CATEGORY_LABELS[row.category] ?? CATEGORY_LABELS.other}
+                    </small>
+                  )}
+                </div>
+                <small>
+                  {row.channels} {row.channels === 1 ? "channel" : "channels"}
+                </small>
                 <StatusPill tone={row.health.tone}>{row.health.label}</StatusPill>
-              </div>
-              <h2>{row.name}</h2>
-              <p>{row.summary}</p>
-              <small>
-                {row.auth} · {row.channels} shared {row.channels === 1 ? "channel" : "channels"}
-                {row.writes ? " · can write" : ""}
-                {row.version ? " · v" + row.version : ""}
-              </small>
-              {row.category && (
-                <small>{CATEGORY_LABELS[row.category] ?? CATEGORY_LABELS.other}</small>
-              )}
-              <div className="actions">
-                {row.available && (
-                  <button
-                    className="button"
-                    disabled={busy}
-                    onClick={(event) => select(row.key, event.currentTarget)}
-                  >
-                    {row.hasSetup
-                      ? row.connected
-                        ? "Manage"
-                        : (row.connectLabel ?? "Set up")
-                      : "Manage install"}
-                  </button>
-                )}
-                {guides.has(row.plugin) && (
-                  <Guide
-                    provider={row.plugin as "slack" | "sentry" | "linear" | "github" | "datadog"}
-                  />
-                )}
-              </div>
-            </section>
-          ))}
-        </div>
-      )}
+                <div className="actions">
+                  {row.available && (
+                    <button
+                      className="button"
+                      disabled={busy}
+                      onClick={(event) =>
+                        row.page ? navigate(row.page) : select(row.key, event.currentTarget)
+                      }
+                    >
+                      {row.hasSetup
+                        ? row.connected
+                          ? "Manage"
+                          : (row.connectLabel ?? "Set up")
+                        : "Manage install"}
+                    </button>
+                  )}
+                  {guides.has(row.plugin) && (
+                    <Guide
+                      provider={row.plugin as "slack" | "sentry" | "linear" | "github" | "datadog"}
+                    />
+                  )}
+                </div>
+              </section>
+            ))}
+          </div>
+        )}
+      </div>
       {pendingAccess && (
         <div className="between divider">
           <p>New channel access needs review before it is shared.</p>
@@ -475,7 +477,7 @@ export function Connections() {
                   navigate("plugins");
                 }}
               >
-                Install or update a plugin
+                Manage plugins
               </button>
             </div>
           </aside>
