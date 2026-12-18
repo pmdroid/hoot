@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Admins } from "./Admins";
 import { NetworkPolicyEditor, WorkspaceGuidance } from "./Channels";
 import { OpenRouter } from "./OpenRouter";
-import { Dialog, SaveBar, SelectRow, StatusPill, useDraft } from "./controls";
+import { SaveBar, SelectRow, StatusPill, useDraft } from "./controls";
 import { Heading, Notice, useDashboard } from "./shared";
 import { workspaceUrl } from "./routes";
 
@@ -132,70 +132,22 @@ function GeneralSettings() {
 }
 
 function SecuritySettings() {
-  const { settings, session, pause, request, write, reload, busy } = useDashboard();
-  const [confirming, setConfirming] = useState(false);
-  const [resuming, setResuming] = useState(false);
-  const [error, setError] = useState<unknown>();
+  const { settings, session } = useDashboard();
   const network = settings.workspace_network ?? settings.network_policy;
-  async function resume() {
-    if (!settings.channel || resuming) return;
-    setResuming(true);
-    setError(undefined);
-    try {
-      await write(() =>
-        request("settings/activate", {
-          channel: settings.channel,
-          revision: settings.revision,
-        }),
-      );
-      reload("Hoot resumed. Channels that were paused stay paused.", "security");
-    } catch (failure) {
-      setError(failure);
-    } finally {
-      setResuming(false);
-    }
-  }
   return (
     <div className="stack">
       <section className="panel pad stack" aria-label="Workspace security">
         <div className="between">
-          <h2>Workspace security</h2>
-          <StatusPill tone={settings.active ? "good" : "warn"}>
-            {settings.active ? "Workspace active" : "Workspace paused"}
-          </StatusPill>
+          <h2>Tool permissions</h2>
         </div>
         <p>
           Write tools require the requester’s approval unless a channel grants an explicit
           exception. Write access never implies auto-approval.
         </p>
-        <div className="actions">
-          {settings.active ? (
-            <button className="button pause" onClick={() => setConfirming(true)}>
-              Pause Hoot
-            </button>
-          ) : (
-            <button
-              className="button primary"
-              disabled={busy || resuming || !settings.channel}
-              onClick={() => void resume()}
-            >
-              {resuming ? "Resuming…" : "Resume Hoot"}
-            </button>
-          )}
-        </div>
-        {!settings.active && !settings.channel && (
-          <small>Open a channel and activate it to resume Hoot.</small>
-        )}
-        {!settings.active && (
-          <small>
-            Resuming the workspace does not resume channels that were paused individually.
-          </small>
-        )}
-        <Notice error={error} />
         <SelectRow
           label="Write approval default"
           value=""
-          options={[{ value: "", label: "Requester approves each write" }]}
+          options={[{ value: "", label: "Requester approval required" }]}
           disabled
           reason="The server enforces this default. Channel exceptions stay scoped to their channel and are edited in Channels."
           onChange={() => {}}
@@ -208,21 +160,6 @@ function SecuritySettings() {
           reason="A new connection is never shared automatically. An administrator reviews it for each channel."
           onChange={() => {}}
         />
-        <SelectRow
-          label="Activity retention"
-          value=""
-          options={[{ value: "", label: "Deployment value" }]}
-          disabled
-          reason="Retention is deployment-managed and not exposed to the dashboard. The server value applies."
-          onChange={() => {}}
-        />
-        <p>
-          Diagnostics:{" "}
-          <a href="/docs/installation" target="_blank" rel="noopener noreferrer">
-            installation and logs
-          </a>
-          . Secrets and raw environment values are never shown here.
-        </p>
       </section>
       {network?.available_origins ? (
         <section className="panel pad stack" aria-label="Network restrictions">
@@ -250,55 +187,70 @@ function SecuritySettings() {
           </p>
         </section>
       )}
-      {confirming && (
-        <Dialog title="Pause Hoot everywhere?" onClose={() => setConfirming(false)}>
-          <p>
-            Pausing stops replies in every channel. Channels that are already paused stay paused,
-            and resuming the workspace later does not resume them.
-          </p>
-          <div className="actions">
-            <button type="button" className="button" onClick={() => setConfirming(false)}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="button danger"
-              onClick={() => {
-                setConfirming(false);
-                pause();
-              }}
-            >
-              Pause workspace
-            </button>
-          </div>
-        </Dialog>
-      )}
     </div>
   );
 }
 
 function AdvancedSettings() {
   const { settings } = useDashboard();
+  const runtime = settings.runtime_policy;
+  const days = runtime?.thread_retention_days;
+  const retention =
+    days === undefined
+      ? "Deployment value"
+      : days === 0
+        ? "No age limit"
+        : days === 1
+          ? "1 day"
+          : days + " days";
   return (
-    <section className="panel pad stack" aria-label="Advanced workspace settings">
-      <div className="between">
-        <h2>Advanced</h2>
-        <StatusPill tone={settings.active ? "good" : "warn"}>
-          {settings.active ? "Workspace active" : "Workspace paused"}
-        </StatusPill>
-      </div>
-      <p>
-        Workspace revision {settings.revision} · {settings.channels?.length ?? 0} configured{" "}
-        {settings.channels?.length === 1 ? "channel" : "channels"} ·{" "}
-        {settings.active ? "active" : "paused"}
-      </p>
-      <p>
-        Deployment-managed values come from this Hoot server’s environment and are read-only here.
-        The dashboard never simulates saving them.
-      </p>
-      <a className="guide-link" href="/docs/installation" target="_blank" rel="noopener noreferrer">
-        Installation and diagnostics guide
-      </a>
-    </section>
+    <div className="stack">
+      <section className="panel pad stack" aria-label="Advanced workspace settings">
+        <h2>Data and diagnostics</h2>
+        <p>Manage conversation history and diagnostic detail.</p>
+        <SelectRow
+          label="Thread history"
+          value=""
+          options={[{ value: "", label: retention }]}
+          disabled
+          reason="Retention is deployment-managed. This is the current server’s policy."
+          onChange={() => {}}
+        />
+        <SelectRow
+          label="Diagnostic detail"
+          value=""
+          options={[{ value: "", label: runtime?.diagnostic_filter ?? "Deployment value" }]}
+          disabled
+          reason="The current server applies this log filter at startup."
+          onChange={() => {}}
+        />
+        <p>
+          Diagnostics:{" "}
+          <a href="/docs/installation" target="_blank" rel="noopener noreferrer">
+            installation and logs
+          </a>
+          . Secrets and raw environment values are never shown here.
+        </p>
+      </section>
+      <section className="panel pad stack" aria-label="Workspace availability">
+        <div className="between">
+          <h2>Workspace availability</h2>
+          <StatusPill tone={settings.active ? "good" : "warn"}>
+            {settings.active ? "Workspace active" : "Workspace paused"}
+          </StatusPill>
+        </div>
+        <SelectRow
+          label="Global status"
+          value={settings.active ? "active" : "paused"}
+          options={[
+            { value: "active", label: "Active" },
+            { value: "paused", label: "Paused" },
+          ]}
+          disabled
+          reason="Workspace pause currently deactivates its channels. Manage activation in Channels until a reversible workspace pause is available."
+          onChange={() => {}}
+        />
+      </section>
+    </div>
   );
 }

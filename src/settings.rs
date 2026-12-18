@@ -157,6 +157,10 @@ async fn response(app: &App, w: &Workspace) -> Response {
         "credential_forms":forms,
         "workspace_guidance": workspace_guidance,
         "channel_defaults": {"mode": w.new_channel_mode, "mode_locked": w.new_channel_mode_locked},
+        "runtime_policy": {
+            "thread_retention_days": app.config.threads.days,
+            "diagnostic_filter": crate::telemetry::effective_filter().1
+        },
         "workspace_network": workspace_network,
         "network_policy": workspace_network,
         "plugins":plugins,

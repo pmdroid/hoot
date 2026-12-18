@@ -300,8 +300,8 @@ test("admins can change the model without replacing the saved key or managing ow
   await expect(page.getByRole("alert")).toContainText("Smart mode test failed");
   await button(page, /Save model/).click();
   await expect(page.getByText(/OpenRouter saved/)).toBeVisible();
-  await expect(page.getByText(chat.id, { exact: true })).toBeVisible();
-  await expect(button(page, /Pause Hoot/)).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Connections", exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "OpenRouter" })).toContainText("Connected");
 });
 
 test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
@@ -342,7 +342,7 @@ test("Connections and Settings are addressable and survive refresh", async ({ pa
   await expect(page.getByRole("heading", { level: 1, name: "Connections" })).toBeVisible();
   await page.getByRole("link", { name: "Settings" }).click();
   await expect(page).toHaveURL(/settings=general/);
-  await expect(page.getByRole("heading", { name: "Workspace defaults" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Channel defaults" })).toBeVisible();
   await page.goBack();
   await expect(page).toHaveURL(/\?connections/);
   await expect(page.getByRole("heading", { level: 1, name: "Connections" })).toBeVisible();
@@ -587,8 +587,8 @@ test("all settings sections are addressable deep links", async ({ page, api }) =
     ["general", "General", /Channel defaults/],
     ["intelligence", "Intelligence", /^OpenRouter$/],
     ["administrators", "Administrators", /Workspace roles/],
-    ["security", "Security", /Workspace security/],
-    ["advanced", "Advanced", /^Advanced$/],
+    ["security", "Security", /Tool permissions/],
+    ["advanced", "Advanced", /Data and diagnostics/],
   ];
   for (const [id, label, heading] of sections) {
     await page.goto("/?settings=" + id);
@@ -764,57 +764,38 @@ test("a stale owner loses privileged access", async ({ page, api }) => {
   await expect(page.getByText("Dashboard access required.")).toBeVisible();
 });
 
-test("pausing the workspace names the impact and cancel changes nothing", async ({ page, api }) => {
-  api.settings = live;
-  await page.goto("/?settings=security");
-  const security = page.getByRole("region", { name: "Workspace security" });
-  await security.getByRole("button", { name: "Pause Hoot" }).click();
-  const dialog = page.getByRole("dialog", { name: "Pause Hoot everywhere?" });
-  await expect(dialog).toContainText("stops replies in every channel");
-  await dialog.getByRole("button", { name: "Cancel" }).click();
-  await expect(dialog).toHaveCount(0);
-  api.expectPost("settings/pause", {}, { ...live, active: false, revision: 5 });
-  await security.getByRole("button", { name: "Pause Hoot" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "Pause workspace" }).click();
-  await expect(page.getByText(/Hoot is paused/)).toBeVisible();
-});
-
-test("resuming the workspace preserves individually paused channels", async ({ page, api }) => {
-  const pausedChannels = [
-    { id: "C123", name: "engineering", active: false, reply_mode: "mentions", pending_sources: [] },
-    { id: "C456", name: "ops", active: false, reply_mode: "mentions", pending_sources: [] },
-  ];
-  api.settings = {
-    ...live,
-    active: false,
-    revision: 6,
-    channels: pausedChannels,
-  };
-  const pausedWrites: string[] = [];
-  page.on("request", (request) => {
-    if (request.url().includes("/api/settings/pause-channel")) pausedWrites.push(request.url());
-  });
-  await page.route("**/api/settings/activate", async (route) => {
-    api.settings = { ...api.settings, active: true, revision: 7 };
-    await route.fulfill({ json: api.settings });
-  });
-  await page.goto("/?settings=security");
-  await expect(page.getByText("Workspace paused")).toBeVisible();
-  await button(page, /Resume Hoot/).click();
-  await expect(page.getByText(/Hoot resumed/)).toBeVisible();
-  await expect(page.getByText("Workspace active")).toBeVisible();
-  expect(api.settings.channels).toEqual(pausedChannels);
-  expect(pausedWrites).toEqual([]);
+test("advanced settings show availability without activating a paused channel", async ({
+  page,
+  api,
+}) => {
+  api.settings = { ...live, active: false };
+  await page.goto("/?settings=advanced");
+  const availability = page.getByRole("region", { name: "Workspace availability" });
+  const status = availability.getByRole("combobox", { name: "Global status" });
+  await expect(status).toHaveValue("paused");
+  await expect(status).toBeDisabled();
+  await expect(availability.getByText(/Workspace pause currently deactivates/)).toBeVisible();
+  await expect(availability.getByRole("button", { name: "Resume Hoot" })).toHaveCount(0);
 });
 
 test("managed security fields cannot be submitted", async ({ page, api }) => {
-  api.settings = live;
+  api.settings = {
+    ...live,
+    runtime_policy: { thread_retention_days: 14, diagnostic_filter: "hoot=info" },
+  };
   await page.goto("/?settings=security");
   const security = page.getByRole("region", { name: "Workspace security" });
   await expect(security.getByRole("combobox", { name: "Write approval default" })).toBeDisabled();
   await expect(security.getByRole("combobox", { name: "New connections" })).toBeDisabled();
-  await expect(security.getByRole("combobox", { name: "Activity retention" })).toBeDisabled();
-  await expect(security.getByText(/Retention is deployment-managed/)).toBeVisible();
+  await page.goto("/?settings=advanced");
+  const advanced = page.getByRole("region", { name: "Advanced workspace settings" });
+  const retention = advanced.getByRole("combobox", { name: "Thread history" });
+  await expect(retention).toBeDisabled();
+  await expect(retention.locator("option:checked")).toHaveText("14 days");
+  await expect(
+    advanced.getByRole("combobox", { name: "Diagnostic detail" }).locator("option:checked"),
+  ).toHaveText("hoot=info");
+  await expect(advanced.getByText(/Retention is deployment-managed/)).toBeVisible();
 });
 
 test("members cannot invoke privileged security mutations", async ({ page, api }) => {
@@ -828,15 +809,18 @@ test("historical workspace links refresh to a safe page", async ({ page, api }) 
   api.settings = live;
   const routes: [string, RegExp][] = [
     ["/?connections", /^Connections/],
-    ["/?settings=general", /Workspace defaults/],
+    ["/?settings=general", /Channel defaults/],
     ["/?settings=intelligence", /^OpenRouter$/],
     ["/?settings=administrators", /Workspace roles/],
-    ["/?settings=security", /Workspace security/],
-    ["/?settings=advanced", /^Advanced$/],
+    ["/?settings=security", /Tool permissions/],
+    ["/?settings=advanced", /Data and diagnostics/],
     ["/?activation", /Team replies/],
   ];
   for (const [url, text] of routes) {
     if (url.includes("intelligence")) api.expectPost("models", {}, { models: [] });
+    if (url.includes("activation")) {
+      await page.route("**/api/channel", (route) => route.fulfill({ json: channel }));
+    }
     await page.goto(url);
     await expect(page.getByText(text).first()).toBeVisible();
   }

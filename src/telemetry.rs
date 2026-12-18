@@ -167,18 +167,22 @@ pub fn instance() -> &'static str {
     })
 }
 
-/// Install the stdout subscriber. Under systemd, journald adds timestamps
-/// and colours are off. Returns the effective filter for the startup event.
-pub fn init() -> String {
-    use tracing_subscriber::prelude::*;
+pub(crate) fn effective_filter() -> (Targets, String, Option<&'static str>) {
     let spec = std::env::var(LOG_ENV).ok();
-    let (targets, effective, invalid) = match filter(spec.as_deref()) {
+    match filter(spec.as_deref()) {
         Ok((targets, effective)) => (targets, effective, None),
         Err(problem) => {
             let (targets, effective) = filter(None).expect("default filter");
             (targets, effective, Some(problem))
         }
-    };
+    }
+}
+
+/// Install the stdout subscriber. Under systemd, journald adds timestamps
+/// and colours are off. Returns the effective filter for the startup event.
+pub fn init() -> String {
+    use tracing_subscriber::prelude::*;
+    let (targets, effective, invalid) = effective_filter();
     let journal = std::env::var_os("JOURNAL_STREAM").is_some();
     let ansi = !journal && std::io::stdout().is_terminal();
     let plain = journal.then(|| {
