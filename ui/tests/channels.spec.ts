@@ -4,13 +4,14 @@ import { expect, test as base } from "@playwright/test";
 
 type Mode = "member" | "locked" | "unauthorized" | "admin";
 
-const test = base.extend<{ mode: Mode; writes: unknown[] }>({
+const test = base.extend<{ mode: Mode; writes: unknown[]; initiallyBlockNetwork: boolean }>({
   mode: "member",
+  initiallyBlockNetwork: [false, { option: true }],
   writes: async ({ browserName }, use) => {
     void browserName;
     await use([]);
   },
-  page: async ({ page, baseURL, mode, writes }, use) => {
+  page: async ({ page, baseURL, mode, writes, initiallyBlockNetwork }, use) => {
     const origin = new URL(baseURL!).origin;
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -21,7 +22,7 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
     let savedLocks: { mode: boolean; instructions: boolean } | undefined;
     let networkRevision = 1;
     const workspaceRevision = 7;
-    let networkMode = "inherit";
+    let networkMode = initiallyBlockNetwork ? "block_all" : "inherit";
     let networkOrigins: string[] = [];
     const approvedOrigins = ["https://api.linear.app", "https://api.github.com"];
     const blockedOrigin = "https://metrics.example.com";
@@ -293,7 +294,7 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
                 plugins: [{ name: "Metrics" }],
                 policy: { allowed: false, denied_by: ["workspace"] },
               },
-            ],
+            ].filter((destination) => currentMode === "admin" || destination.policy.allowed),
             links: [
               { host: "linear.app", port: 443, responsible_plugin: "linear", name: "Linear" },
             ],
@@ -852,6 +853,29 @@ test("members see branded app permissions and cannot edit channel network rules"
   await expect(apps).not.toContainText(/shared|revision|2026|\{"scope"/i);
   const rules = page.getByRole("region", { name: "Network policy" });
   await expect(rules.getByRole("group", { name: "Channel network mode" })).toHaveCount(0);
+});
+
+test.describe("a channel that blocks all app requests", () => {
+  test.use({ initiallyBlockNetwork: true });
+
+  test("members see why network destinations are hidden even with an app connected", async ({
+    page,
+    writes,
+  }) => {
+    await page.goto("/?channel=C123&tab=access");
+    const apps = page.getByRole("region", { name: "App permissions" });
+    await expect(apps.getByRole("listitem").filter({ hasText: "Linear" })).toContainText(
+      "Read only",
+    );
+    const rules = page.getByRole("region", { name: "Network policy" });
+    const destinations = rules.getByRole("region", { name: "Current app destinations" });
+    await expect(destinations).toContainText(
+      "This channel’s network rules block all app requests.",
+    );
+    await expect(destinations).not.toContainText(/no apps|api\.linear\.app/);
+    await expect(rules.getByRole("group", { name: "Channel network mode" })).toHaveCount(0);
+    expect(writes).toEqual([]);
+  });
 });
 
 test("a legacy triggers link selects event watches", async ({ page }) => {

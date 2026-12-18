@@ -2021,7 +2021,11 @@ function ChannelNetwork({
             ))}
           </ul>
         ) : (
-          <p className="muted">No apps have network destinations in this channel.</p>
+          <p className="muted">
+            {currentMode === "block_all"
+              ? "This channel’s network rules block all app requests."
+              : "No app destinations are visible to you in this channel."}
+          </p>
         )}
       </section>
       {admin && (
