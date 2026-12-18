@@ -1,9 +1,0 @@
-{
-  "name": "hoot-tooling",
-  "private": true,
-  "type": "module",
-  "devDependencies": {
-    "oxfmt": "0.83.0",
-    "oxlint": "1.98.0"
-  }
-}
