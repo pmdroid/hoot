@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, client } from "./api";
 import { Memory } from "./Memory";
-import { Heading, Mark, PluginMark } from "./shared";
+import { Heading, PluginMark } from "./shared";
 import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
 import { SaveBar, useDraft } from "./controls";
 import { useUnsavedChanges } from "./guard";
