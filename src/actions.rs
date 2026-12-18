@@ -64,18 +64,6 @@ pub(crate) async fn local(
                 .map_err(|_| Failure::App("Slack"))?
         }
         Schedule(s) => queue::wakes::preview(s),
-        SaveNote(_) => {
-            let saved = worker::save_requested_note(app, j).await;
-            notes.lock().unwrap().note_saved = Some(saved.clone());
-            match saved {
-                Ok(receipt) => {
-                    json!({"receipt":receipt,"saved":true,"scope":"channel","author":j.actor})
-                }
-                Err(reason) => {
-                    json!({"saved":false,"reason":reason,"guidance":worker::note_guidance(reason)})
-                }
-            }
-        }
         Project(p) => queue::history::project::inspect(app, j, p)
             .await
             .map_err(|_| Failure::Revoked)?,

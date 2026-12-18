@@ -97,3 +97,7 @@ jobs:
         run: |
           cargo test --locked --all-features --lib fitted_memory_pins_only_rendered_entries
           cargo test --locked --all-features --lib current_memory_lookup_skips_old_revisions -- --ignored
+      - name: Check modern memory tools and speaker attribution
+        run: |
+          cargo test --locked --all-features --lib memory_tools_reject_scope_and_mutation
+          cargo test --locked --all-features --lib -- --ignored recall_across_workers_and_revalidate_before_post rig_saves_notes_for_channel_members

@@ -150,7 +150,6 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
                 "memory_list",
                 "memory_move",
                 "memory_read",
-                "memory_save",
                 "memory_search",
                 "memory_write"
             ]
@@ -301,7 +300,7 @@ fn memory_tools_reject_scope_and_mutation() {
             "memory_delete",
             json!({"path":PATH,"purge":true,"audience":"workspace"}),
         ),
-        ("memory_save", json!({"path":PATH})),
+        ("memory_save", json!({})),
     ] {
         assert!(
             !agent::valid_arguments(name, &args.to_string()),
@@ -326,7 +325,6 @@ fn memory_tools_reject_scope_and_mutation() {
             json!({"from":PATH,"to":"services/other.md","revision":1}),
         ),
         ("memory_delete", json!({"path":PATH,"revision":1})),
-        ("memory_save", json!({})),
     ] {
         assert!(
             agent::valid_arguments(name, &args.to_string()),
