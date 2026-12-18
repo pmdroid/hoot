@@ -1,9 +1,11 @@
+import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
 import { AppCards, AppSetup, useApps } from "./AppSetup";
 import { GrantEditor, type GrantEditorProps } from "./Channels";
 import { SearchField, StatusPill } from "./controls";
+import { appName, appSource } from "./appPresentation";
 import { Guide, Heading, Notice, PluginMark, useDashboard } from "./shared";
 import {
   CATEGORY_LABELS,
@@ -18,6 +20,8 @@ import type { Page } from "./types";
 type Installed = {
   update?: { failed: boolean; version?: string };
   plugin: string;
+  name?: string | null;
+  icon?: import("./setup").PluginIcon | null;
   version: string;
   state: string;
   source: string;
@@ -30,6 +34,7 @@ type Installed = {
 type Installs = {
   installed: Installed[];
   pending: { id: string; plugin: string; source: string }[];
+  discovery?: { plugin: string; name: string; icon?: PluginEntry["icon"]; state: string }[];
 };
 
 export type Health = { label: string; tone: "neutral" | "good" | "warn" | "accent" };
@@ -40,6 +45,7 @@ export type ConnectionRow = {
   plugin: string;
   name: string;
   summary: string;
+  account?: string;
   icon?: PluginEntry["icon"];
   auth: string;
   health: Health;
@@ -60,15 +66,16 @@ export type ConnectionRow = {
 export function healthOf(state?: AppState, installed?: Installed): Health {
   if (installed?.state === "disabled" || installed?.state === "removed")
     return { label: "Disabled", tone: "neutral" };
-  if (state?.problem || state?.needs_review || installed?.update?.failed)
-    return { label: "Reconnect", tone: "warn" };
-  if (installed || state?.connected) return { label: "Connected", tone: "good" };
+  if (state?.problem || state?.needs_review) return { label: "Reconnect", tone: "warn" };
+  if (installed?.connection != null || (state && connectionOf(state)))
+    return { label: "Connected", tone: "good" };
+  if (installed) return { label: "Installed", tone: "accent" };
   if (state && !state.active) return { label: "Unavailable", tone: "neutral" };
   return { label: "Available", tone: "accent" };
 }
 
 function authOf(entry?: PluginEntry, state?: AppState, installed?: Installed) {
-  if (installed?.oauth) return "OAuth";
+  if (installed?.oauth) return "Account sign-in";
   const saved = state && connectionOf(state)?.auth;
   const choice = entry?.auth?.find((item) => item.id === saved) ?? entry?.auth?.[0];
   return choice ? choice.label : "No sign-in";
@@ -84,8 +91,9 @@ function manifestRow(state: AppState): ConnectionRow {
     summary: !state.active
       ? entry.summary + " This Hoot server cannot connect it yet."
       : problem
-        ? "This app needs a newer Hoot dashboard (" + problem + ")."
+        ? "Update Hoot to configure this app."
         : entry.summary,
+    account: state.account,
     icon: entry.icon,
     auth: authOf(entry, state),
     health: problem ? { label: "Unavailable", tone: "neutral" } : healthOf(state),
@@ -101,14 +109,19 @@ function manifestRow(state: AppState): ConnectionRow {
   };
 }
 
-function installedRow(item: Installed, state?: AppState): ConnectionRow {
+function installedRow(
+  item: Installed,
+  state?: AppState,
+  branding?: NonNullable<Installs["discovery"]>[number],
+): ConnectionRow {
   const entry = state?.setup;
   return {
     key: item.connection != null ? "connection:" + item.connection : "plugin:" + item.plugin,
     plugin: item.plugin,
-    name: entry?.display_name ?? item.plugin.replaceAll("_", " "),
-    summary: entry?.summary ?? "Installed from " + item.source + ".",
-    icon: entry?.icon,
+    name: entry?.display_name || item.name || branding?.name || appName(item.plugin),
+    summary: entry?.summary ?? appSource(item.source) + " installed in this workspace.",
+    account: state?.account,
+    icon: entry?.icon ?? item.icon ?? branding?.icon,
     auth: authOf(entry, state, item),
     health: healthOf(state, item),
     channels: item.channels.length,
@@ -116,7 +129,7 @@ function installedRow(item: Installed, state?: AppState): ConnectionRow {
     connection: item.connection,
     hasSetup: !!entry,
     available: true,
-    connected: true,
+    connected: item.connection != null || !!(state && connectionOf(state)),
     category: entry?.category,
     version: item.version,
     pendingAccess: false,
@@ -149,7 +162,7 @@ export function connectionRows(
       existing.channels = Math.max(existing.channels, item.channels.length);
       existing.version = item.version;
       existing.writes = item.writes;
-      existing.connected = true;
+      existing.connected = existing.connected || item.connection != null;
       const state = apps?.plugins.find((candidate) => candidate.setup.id === item.plugin);
       existing.auth = authOf(state?.setup, state, item);
       existing.health = healthOf(state, item);
@@ -160,6 +173,9 @@ export function connectionRows(
       installedRow(
         item,
         apps?.plugins.find((state) => state.setup.id === item.plugin),
+        installs?.discovery?.find(
+          (entry) => entry.plugin === item.plugin && entry.state !== "removed",
+        ),
       ),
     );
   }
@@ -269,7 +285,6 @@ export function Connections() {
     () => new URLSearchParams(location.search).get("connection") ?? undefined,
   );
   const [adding, setAdding] = useState(false);
-  const [accessChannel, setAccessChannel] = useState<string>();
   const addButton = useRef<HTMLButtonElement>(null);
   const restore = useRef<HTMLElement | null>(null);
   const core: ConnectionRow[] = [
@@ -277,7 +292,8 @@ export function Connections() {
       key: "core:slack",
       plugin: "slack",
       name: "Slack",
-      summary: session.team + " · " + session.team_id,
+      summary: "Discuss requests and get answers in Slack.",
+      account: session.team,
       auth: "Slack sign-in",
       health: { label: "Connected", tone: "good" },
       channels: settings.channels?.length ?? 0,
@@ -294,7 +310,8 @@ export function Connections() {
       key: "core:openrouter",
       plugin: "openrouter",
       name: "OpenRouter",
-      summary: settings.openrouter?.model ?? "Choose and test a chat model.",
+      summary: "Choose the model Hoot uses to answer questions.",
+      account: settings.openrouter?.model,
       auth: "API key",
       health: settings.openrouter
         ? { label: "Connected", tone: "good" }
@@ -328,7 +345,6 @@ export function Connections() {
     params.set("connection", key);
     void route("/?" + params);
     setDrawer(key);
-    setAccessChannel(undefined);
     setAdding(false);
   }
   function close() {
@@ -359,7 +375,11 @@ export function Connections() {
   }, [drawer, adding]);
   const drawerRow = rows.find((row) => row.key === drawer);
   const savedGrants = drawerRow
-    ? settings.plugins?.find((plugin) => plugin.plugin === drawerRow.plugin)
+    ? settings.plugins?.find(
+        (plugin) =>
+          plugin.plugin === drawerRow.plugin &&
+          (drawerRow.connection == null || plugin.connection === drawerRow.connection),
+      )
     : undefined;
 
   return (
@@ -413,14 +433,12 @@ export function Connections() {
                 <PluginMark name={row.name} icon={row.icon} />
                 <div className="connection-name">
                   <h2>{row.name}</h2>
-                  <small>
-                    {row.auth}
-                    {row.version ? " · v" + row.version : ""}
-                  </small>
-                  {!row.available && <small>{row.summary}</small>}
-                  {row.category && (
+                  <small>{row.summary}</small>
+                  {(row.account || row.category) && (
                     <small className="connection-category">
-                      {CATEGORY_LABELS[row.category] ?? CATEGORY_LABELS.other}
+                      {row.account ??
+                        CATEGORY_LABELS[row.category ?? "other"] ??
+                        CATEGORY_LABELS.other}
                     </small>
                   )}
                 </div>
@@ -486,16 +504,17 @@ export function Connections() {
               </button>
             </div>
             <div className="connections-drawer-section">
-              <h3>Authentication</h3>
               <div className="between">
-                <span>{drawerRow.auth}</span>
+                <h3>Connection</h3>
                 <StatusPill tone={drawerRow.health.tone}>{drawerRow.health.label}</StatusPill>
               </div>
+              <p>{drawerRow.summary}</p>
+              {drawerRow.account && !drawerRow.hasSetup && <p>Account · {drawerRow.account}</p>}
               <div className="drawer-body">
                 {drawerRow.hasSetup ? (
-                  <AppSetup key={drawerRow.key} id={drawerRow.plugin} />
+                  <AppSetup key={drawerRow.key} id={drawerRow.plugin} compact />
                 ) : (
-                  <p>This connection has no generated setup screen. Manage it in Plugins.</p>
+                  <p>Manage this app’s settings from Installed apps.</p>
                 )}
               </div>
             </div>
@@ -506,39 +525,28 @@ export function Connections() {
                 <div className="connections-drawer-row" key={channel.id}>
                   <div className="between">
                     <strong>#{channel.name}</strong>
-                    <button
-                      className="button"
-                      type="button"
-                      aria-expanded={accessChannel === channel.id}
-                      onClick={() =>
-                        setAccessChannel(accessChannel === channel.id ? undefined : channel.id)
-                      }
-                    >
-                      {savedGrants?.write_channels.includes(channel.id)
-                        ? "Read & write"
-                        : savedGrants?.channels.includes(channel.id)
-                          ? "Read only"
-                          : "Off"}{" "}
-                      ▾
-                    </button>
+                    <div className="actions">
+                      <span className="muted">
+                        {savedGrants?.write_channels.includes(channel.id)
+                          ? "Read & write"
+                          : savedGrants?.channels.includes(channel.id)
+                            ? "Read only"
+                            : "Off"}
+                      </span>
+                      <AppDetailsDialog
+                        title={"Edit access for #" + channel.name}
+                        triggerLabel="Edit access"
+                        closeLabel="Close access editor"
+                      >
+                        <ConnectionChannelAccess channel={channel.id} row={drawerRow} />
+                      </AppDetailsDialog>
+                    </div>
                   </div>
-                  {accessChannel === channel.id && (
-                    <ConnectionChannelAccess channel={channel.id} row={drawerRow} />
-                  )}
                 </div>
               ))}
               {!settings.channels?.length && <p>No channels are available.</p>}
             </div>
-            <details className="connections-drawer-row">
-              <summary>Tools and skills</summary>
-              <p>{drawerRow.summary}</p>
-            </details>
-            <details className="connections-drawer-row">
-              <summary>Plugin details</summary>
-              <p>
-                {drawerRow.version ? "Version " + drawerRow.version : "Bundled with Hoot"} ·{" "}
-                {drawerRow.health.label}
-              </p>
+            <div className="connections-drawer-section">
               <button
                 type="button"
                 className="button"
@@ -547,9 +555,14 @@ export function Connections() {
                   navigate("plugins");
                 }}
               >
-                Upgrade, roll back, disable or uninstall…
+                Manage installation
               </button>
-            </details>
+              <AppDetailsDialog title="Technical details">
+                <p>App ID · {drawerRow.plugin}</p>
+                <p>{drawerRow.version ? "Version " + drawerRow.version : "Bundled with Hoot"}</p>
+                <p>Sign-in · {drawerRow.auth}</p>
+              </AppDetailsDialog>
+            </div>
           </aside>
         </div>
       )}

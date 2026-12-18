@@ -1,5 +1,7 @@
+import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useEffect, useState } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
+import { appName, appSource, appState } from "./appPresentation";
 import { encode, safeLocation, type RegistrationReview } from "./setup";
 import { Badge, Notice, PluginMark, useDashboard } from "./shared";
 
@@ -8,6 +10,8 @@ type Evidence = { account?: string; integrity?: string; reference?: string; note
 type Installed = {
   update?: { failed: boolean; version?: string; digest?: string; notes?: string };
   plugin: string;
+  name?: string | null;
+  icon?: import("./setup").PluginIcon | null;
   version: string;
   state: string;
   source: string;
@@ -88,29 +92,41 @@ type Review = Pending & {
   saved: boolean;
 };
 
+function accessLabel(access: string) {
+  return access === "read"
+    ? "Reads data"
+    : access === "write"
+      ? "Can make changes"
+      : "Review access";
+}
+
 function permissions(r: Release) {
+  const permission = (label: string, value: unknown = label) => ({
+    label,
+    key: JSON.stringify([label, value]),
+  });
   return [
-    ...(r.access.routeFields ?? []).map((name) => "Route setting " + name),
-    ...Object.keys(r.access.noteLinks ?? {}).map((url) => "Saved link " + url),
-    ...r.access.origins.map((o) => "Destination " + o),
-    ...Object.entries(r.access.operations).map(
-      ([name, op]) =>
-        name +
-        " · " +
-        op.access +
-        " · " +
-        op.method +
-        " " +
-        op.origin +
-        op.route +
-        " " +
-        JSON.stringify(op),
+    ...(r.access.routeFields ?? []).map((name) => permission("Route setting " + appName(name))),
+    ...Object.entries(r.access.noteLinks ?? {}).map(([url, label]) =>
+      permission("Saved link · " + label, url),
     ),
-    ...r.tools.map(
-      (t) => t.name + " · " + t.operation + " · " + t.access + " · " + t.capabilities.join(", "),
+    ...r.access.origins.map((o) => permission("Destination " + o)),
+    ...Object.entries(r.access.operations).map(([name, op]) =>
+      permission(
+        appName(name) +
+          " · " +
+          accessLabel(op.access) +
+          " · " +
+          op.method +
+          " " +
+          op.origin +
+          op.route,
+        op,
+      ),
     ),
-    "Credentials " + JSON.stringify(r.access.credential),
-    "Sign-in " + JSON.stringify(r.auth),
+    ...r.tools.map((t) => permission(appName(t.name) + " · " + accessLabel(t.access), t)),
+    permission("Credential requirements", r.access.credential),
+    permission("Sign-in requirements", r.auth),
   ];
 }
 
@@ -118,8 +134,10 @@ function ReviewDetails({
   review,
   onApprove,
   onCancel,
+  name,
 }: {
   review: Review;
+  name: string;
   onApprove: () => void;
   onCancel: () => void;
 }) {
@@ -132,10 +150,12 @@ function ReviewDetails({
       JSON.stringify(prior.sections) !== JSON.stringify(candidate.sections));
   const before = prior ? permissions(prior) : [];
   const after = permissions(candidate);
+  const added = after.filter(({ key }) => !before.some((item) => item.key === key));
+  const removed = before.filter(({ key }) => !after.some((item) => item.key === key));
   return (
     <div className="stack" style={{ overflowWrap: "anywhere" }}>
       <h3>
-        Review {review.action} · {review.plugin} {candidate.version}
+        Review {review.action} · {name} {candidate.version}
       </h3>
       <p>
         Source · {review.source}{" "}
@@ -151,18 +171,22 @@ function ReviewDetails({
         {review.evidence?.integrity
           ? "npm SHA-512 integrity and bundle hashes checked."
           : "Bundle hashes checked."}{" "}
-        Compare the SHA-256 digest with a trusted copy.
+        Compare the SHA-256 fingerprint with a trusted copy before approving.
       </p>
       {review.evidence?.integrity && (
-        <details>
-          <summary>npm registry evidence</summary>
+        <div className="stack">
+          <h4>npm registry evidence</h4>
           <p>Reported publisher · {review.evidence.account ?? "Unknown"}</p>
           <code>{review.evidence.integrity}</code>
-        </details>
+        </div>
       )}
       {review.evidence?.reference && <p>Release and asset · {review.evidence.reference}</p>}
       {review.evidence?.notes && <p>Release notes · {review.evidence.notes}</p>}
-      <code>{review.digest}</code>
+      <div className="stack">
+        <h4>Package fingerprint</h4>
+        <p>SHA-256</p>
+        <code>{review.digest}</code>
+      </div>
       {incompatible && (
         <p role="alert">
           Saved settings conflict with this release. Disconnect the app before changing its setup
@@ -170,8 +194,7 @@ function ReviewDetails({
         </p>
       )}
       {prior && (
-        <details>
-          <summary>Setup fields and skill changes</summary>
+        <AppDetailsDialog title="Setup fields and skill changes">
           {(["sections", "auth", "skills", "bodies"] as const).map(
             (key) =>
               JSON.stringify(prior[key]) !== JSON.stringify(candidate[key]) && (
@@ -182,7 +205,7 @@ function ReviewDetails({
                 </div>
               ),
           )}
-        </details>
+        </AppDetailsDialog>
       )}
       <h3>Network and credentials</h3>
       <div>
@@ -212,32 +235,27 @@ function ReviewDetails({
               (op.mcp_tool ?? (op.access === "read" ? "tools/list" : "tools/call (any tool)"))}
         </div>
       ))}
-      <details>
-        <summary>Credential destinations and request limits</summary>
-        <code>{JSON.stringify(candidate.access)}</code>
-      </details>
+      <AppDetailsDialog title="Credential destinations and request limits">
+        <pre style={{ whiteSpace: "pre-wrap" }}>{JSON.stringify(candidate.access, null, 2)}</pre>
+        <h4>Tool bindings and capabilities</h4>
+        <pre style={{ whiteSpace: "pre-wrap" }}>{JSON.stringify(candidate.tools, null, 2)}</pre>
+      </AppDetailsDialog>
       {prior && (
         <div>
           <h3>Permission changes</h3>
-          {after
-            .filter((a) => !before.includes(a))
-            .map((a) => (
-              <p key={a}>Added · {a}</p>
-            ))}
-          {before
-            .filter((a) => !after.includes(a))
-            .map((a) => (
-              <p key={a}>Removed · {a}</p>
-            ))}
-          {after.every((a) => before.includes(a)) && before.every((a) => after.includes(a)) && (
-            <p>No permission changes</p>
-          )}
+          {added.map(({ key, label }) => (
+            <p key={key}>Added · {label}</p>
+          ))}
+          {removed.map(({ key, label }) => (
+            <p key={key}>Removed · {label}</p>
+          ))}
+          {!added.length && !removed.length && <p>No permission changes</p>}
         </div>
       )}
       <h3>Tools and capabilities</h3>
       {candidate.tools.map((t) => (
         <div key={t.name}>
-          <strong>{t.name}</strong> · {t.access} · {t.capabilities.join(", ")}
+          <strong>{appName(t.name)}</strong> · {accessLabel(t.access)}
           <p>{t.description}</p>
         </div>
       ))}
@@ -247,10 +265,9 @@ function ReviewDetails({
           <strong>{s.name}</strong> · {s.default ? "Default" : "Optional"}
           <p>{s.description}</p>
           {candidate.bodies && (
-            <details>
-              <summary>Read instructions</summary>
+            <AppDetailsDialog title="Read instructions">
               <div style={{ whiteSpace: "pre-wrap" }}>{candidate.bodies[s.id]}</div>
-            </details>
+            </AppDetailsDialog>
           )}
           <small>{s.tools.map((t) => t.name).join(", ")}</small>
         </div>
@@ -293,7 +310,14 @@ export function InstallApps() {
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
   );
-  const [open, setOpen] = useState(false);
+  const nameFor = (plugin: string) =>
+    inventory?.discovery?.find((item) => item.plugin === plugin && item.name)?.name ??
+    appName(plugin);
+  const channelName = (id: string) => settings.channels?.find((c) => c.id === id)?.name;
+  const channelLabel = (id: string) => {
+    const name = channelName(id);
+    return name ? "#" + name : "Slack channel";
+  };
   useEffect(() => {
     const controller = new AbortController();
     request<Inventory>("apps/installs", undefined, controller.signal)
@@ -313,7 +337,6 @@ export function InstallApps() {
   }
   async function inspect(id: string) {
     setReview(undefined);
-    setOpen(true);
     setReview(await request<Review>("apps/review", { id }));
   }
   async function stage(input: object) {
@@ -339,22 +362,11 @@ export function InstallApps() {
               Refresh status
             </button>
           )}
-          <button
-            className="button primary"
-            aria-expanded={open}
-            disabled={busy}
-            onClick={() => {
-              setOpen(!open);
-              setReview(undefined);
-            }}
-          >
-            {open ? "Close" : "Install or update"}
-          </button>
         </div>
       </div>
       {matches && (
-        <details>
-          <summary>Discover plugins</summary>
+        <section className="stack">
+          <h2>Discover plugins</h2>
           <label>
             Search plugins
             <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} />
@@ -377,44 +389,35 @@ export function InstallApps() {
                   {item.version}
                 </strong>
                 <span>
-                  {item.source === "embedded" ? "Bundled" : item.source} ·{" "}
-                  {item.state === "removed"
-                    ? "Uninstalled"
-                    : item.state === "pending"
-                      ? "Awaiting approval"
-                      : "Installed · " + item.state}
+                  {appSource(item.source)} · {appState(item.state)}
                 </span>
-                <span>
-                  {item.tools} tools ·{" "}
-                  {item.runtime ? "Runtime " + item.runtime : "Built into Hoot"}
-                </span>
-                <details>
-                  <summary>Trust evidence</summary>
+                <span>{item.tools === 1 ? "1 tool" : item.tools + " tools"}</span>
+                <AppDetailsDialog title="Trust evidence">
                   {item.source !== "embedded" && <p>Publisher identity unverified</p>}
                   <p>{item.evidence?.reference ?? item.evidence?.integrity}</p>
+                  {item.runtime && <p>Runtime · {item.runtime}</p>}
                   <code>SHA-256 {item.digest}</code>
-                </details>
+                </AppDetailsDialog>
               </article>
             ))}
             {!matches.length && <p>No matching plugins</p>}
           </div>
-        </details>
+        </section>
       )}
       {error != null && <Notice error={error} />}
       <fieldset className="stack" disabled={busy}>
         {inventory?.pending.map((item) => (
           <div key={item.id} className="between">
-            <span>
-              Pending review · {item.plugin} · {item.source}
-            </span>
+            <span>Pending review · {nameFor(item.plugin)}</span>
             <button className="button" onClick={() => void run(() => inspect(item.id))}>
               Review
             </button>
           </div>
         ))}
-        {open && !review && (
+        {!review && (
           <form
-            className="stack"
+            className="panel pad stack"
+            aria-labelledby="install-app-title"
             onSubmit={(e) => {
               e.preventDefault();
               const form = new FormData(e.currentTarget);
@@ -439,6 +442,8 @@ export function InstallApps() {
               });
             }}
           >
+            <h2 id="install-app-title">Install or update an app</h2>
+            <p className="muted">Choose a package source, then review what the app can access.</p>
             <label>
               Package source
               <select value={source} onChange={(e) => setSource(e.target.value)}>
@@ -486,10 +491,8 @@ export function InstallApps() {
           <ReviewDetails
             key={review.id}
             review={review}
-            onCancel={() => {
-              setReview(undefined);
-              setOpen(false);
-            }}
+            name={nameFor(review.plugin)}
+            onCancel={() => setReview(undefined)}
             onApprove={() =>
               commit(
                 {
@@ -515,35 +518,29 @@ export function InstallApps() {
           const entry = inventory.discovery?.find(
             (d) => d.plugin === plugin && d.digest === item.digest,
           );
+          const name = item.name || entry?.name || appName(plugin);
+          const rollout = !inventory.workers.length
+            ? "Waiting to apply changes"
+            : pending || incompatible
+              ? "Changes aren’t active everywhere yet"
+              : undefined;
           return (
-            <div className="panel pad stack" key={plugin}>
+            <article className="panel pad stack" key={plugin} aria-label={name}>
               <div className="between actions">
                 <div className="row">
-                  <PluginMark icon={entry?.icon} name={plugin} />
+                  <PluginMark icon={item.icon ?? entry?.icon} name={name} />
                   <div className="tight">
-                    <strong>
-                      {entry?.name || plugin} {item.version}
-                    </strong>
+                    <h3>{name}</h3>
                     <small>
-                      {item.source} · Committed revision {revision} ·{" "}
-                      {!inventory.workers.length
-                        ? "Waiting for workers"
-                        : pending
-                          ? pending + " pending activation"
-                          : !incompatible
-                            ? "Workers current"
-                            : ""}{" "}
-                      {incompatible ? incompatible + " incompatible or unavailable workers" : ""}
+                      {connection != null ? "Account connected" : "No account connected"}
                     </small>
                   </div>
                 </div>
-                <Badge on={enabled}>{item.state}</Badge>
+                <Badge on={enabled}>{appState(item.state)}</Badge>
               </div>
+              {rollout && <p role="status">{rollout}</p>}
               {item.update?.failed && (
-                <p>
-                  Update check failed. Hoot will retry automatically. Any displayed update is
-                  cached.
-                </p>
+                <p>Can’t check for updates right now. Hoot will try again.</p>
               )}
               {item.update?.digest && (
                 <div>
@@ -569,11 +566,10 @@ export function InstallApps() {
                       ? "Approved channels · " +
                         item.channels
                           .map((id) => {
-                            const name = settings.channels?.find((c) => c.id === id)?.name;
                             const access = item.write_channels?.includes(id)
                               ? "read and write"
                               : "read only";
-                            return (name ? "#" + name : id) + " (" + access + ")";
+                            return channelLabel(id) + " (" + access + ")";
                           })
                           .join(", ")
                       : "No channel access"}
@@ -588,9 +584,9 @@ export function InstallApps() {
                           item.channels.length &&
                           !window.confirm(
                             "Reauthorizing can change the connected account. You’ll need to reapprove " +
-                              plugin +
+                              name +
                               " in " +
-                              item.channels.join(", ") +
+                              item.channels.map(channelLabel).join(", ") +
                               ". Continue?",
                           )
                         )
@@ -615,15 +611,26 @@ export function InstallApps() {
                   onSubmit={(e) => {
                     e.preventDefault();
                     const data = new FormData(e.currentTarget);
-                    const channel = String(data.get("channel")).trim();
+                    const selection = String(data.get("channel")).trim();
+                    const matches = settings.channels?.filter(
+                      ({ name }) => "#" + name === selection,
+                    );
+                    const channel = matches?.length === 1 ? matches[0].id : selection;
+                    if (!/^C[A-Z0-9]+$/.test(channel)) {
+                      setError(
+                        new Error("Choose a Slack channel by name, or enter its channel ID."),
+                      );
+                      return;
+                    }
+                    const label = channelName(channel) ? channelLabel(channel) : selection;
                     const access = String(data.get("access"));
                     const message =
                       access === "disabled"
-                        ? "Disable " + plugin + " in " + channel + "?"
+                        ? "Disable " + name + " in " + label + "?"
                         : "Allow everyone in " +
-                          channel +
+                          label +
                           " to use " +
-                          plugin +
+                          name +
                           (access === "write"
                             ? " for reads and confirmed writes"
                             : " for reads only") +
@@ -640,13 +647,12 @@ export function InstallApps() {
                   }}
                 >
                   <label>
-                    Slack channel ID
+                    Slack channel
                     <input
                       required
-                      pattern="C[A-Z0-9]+"
                       name="channel"
                       list="plugin-channels"
-                      placeholder="C012345"
+                      placeholder="#engineering"
                     />
                   </label>
                   <label>
@@ -687,7 +693,7 @@ export function InstallApps() {
                     if (
                       window.confirm(
                         "Uninstall " +
-                          plugin +
+                          name +
                           " and revoke its channel access? Saved settings and history are retained.",
                       )
                     )
@@ -697,15 +703,30 @@ export function InstallApps() {
                   Uninstall
                 </button>
               </div>
-            </div>
+              <AppDetailsDialog title="Technical details">
+                <p>
+                  App ID · {plugin} · Version {item.version}
+                </p>
+                <p>Source · {item.source}</p>
+                <p>Committed revision {revision}</p>
+                <p>
+                  {pending} pending activation · {incompatible} incompatible or unavailable workers
+                </p>
+                {item.digest && (
+                  <p>
+                    Package fingerprint · <code>{item.digest}</code>
+                  </p>
+                )}
+              </AppDetailsDialog>
+            </article>
           );
         })}
         <datalist id="plugin-channels">
-          {settings.channels?.map((c) => (
-            <option key={c.id} value={c.id}>
-              #{c.name}
-            </option>
-          ))}
+          {settings.channels
+            ?.filter((c) => c.name)
+            .map((c) => (
+              <option key={c.id} value={"#" + c.name} />
+            ))}
         </datalist>
       </fieldset>
     </section>

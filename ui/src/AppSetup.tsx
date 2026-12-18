@@ -1,3 +1,4 @@
+import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { ApiError } from "./api";
@@ -68,7 +69,11 @@ export function useApps() {
 function Details({ state }: { state: AppState }) {
   return (
     <>
-      {state.account && <strong>{state.account}</strong>}
+      {state.account && (
+        <p>
+          Connected account · <strong>{state.account}</strong>
+        </p>
+      )}
       {state.problem && <p role="alert">{state.problem}</p>}
       {state.channels?.map((c) => (
         <small key={c.name}>
@@ -148,7 +153,7 @@ export function AppCards({ apps }: { apps: ReturnType<typeof useApps> }) {
 }
 
 /** The generated setup screen for one plugin, addressed as `/?app=<id>`. */
-export function AppSetup({ id }: { id: string }) {
+export function AppSetup({ id, compact = false }: { id: string; compact?: boolean }) {
   const apps = useApps();
   const { navigate } = useDashboard();
   if (apps.loading) return <p role="status">Loading app settings…</p>;
@@ -193,7 +198,9 @@ export function AppSetup({ id }: { id: string }) {
         </button>
       </div>
     );
-  return <SetupForm state={state!} entry={entry} connection={connectionOf(state!)} />;
+  return (
+    <SetupForm state={state!} entry={entry} connection={connectionOf(state!)} compact={compact} />
+  );
 }
 
 const domId = (field: string) => "app-field-" + field;
@@ -202,10 +209,12 @@ function SetupForm({
   state,
   entry,
   connection,
+  compact,
 }: {
   state: AppState;
   entry: PluginEntry;
   connection?: Connection;
+  compact: boolean;
 }) {
   const { request, write, busy, navigate, signal, settings } = useDashboard();
   // Display labels of options picked in this view. Saved values show as stored.
@@ -525,20 +534,30 @@ function SetupForm({
         }}
       >
         <section className="panel pad stack" aria-labelledby="app-connection">
-          <div className="between">
-            <div className="row">
-              <PluginMark name={entry.display_name} icon={entry.icon} />
-              <div className="tight">
-                <h2 id="app-connection">{entry.display_name}</h2>
-                <small>{entry.summary}</small>
+          {compact ? (
+            <h4 id="app-connection">Sign-in settings</h4>
+          ) : (
+            <div className="between">
+              <div className="row">
+                <PluginMark name={entry.display_name} icon={entry.icon} />
+                <div className="tight">
+                  <h2 id="app-connection">{entry.display_name}</h2>
+                  <small>{entry.summary}</small>
+                </div>
               </div>
+              <Badge on={on}>{badge}</Badge>
             </div>
-            <Badge on={on}>{badge}</Badge>
-          </div>
-          <Details state={state} />
+          )}
+          <Details state={compact ? { ...state, channels: undefined } : state} />
           {auth?.oauth && (
             <>
-              <RegistrationDetails review={auth.oauth} callback={state.callback} />
+              {connection && !editing ? (
+                <AppDetailsDialog title="Sign-in technical details">
+                  <RegistrationDetails review={auth.oauth} callback={state.callback} />
+                </AppDetailsDialog>
+              ) : (
+                <RegistrationDetails review={auth.oauth} callback={state.callback} />
+              )}
               <small>
                 {editing
                   ? "Check the issuer for an existing public client with this callback before creating another."
@@ -568,7 +587,14 @@ function SetupForm({
               )}
             </>
           )}
-          {config && <small>Callback URL · {config.callback}</small>}
+          {config &&
+            (connection && !editing ? (
+              <AppDetailsDialog title="App callback">
+                <small>Callback URL · {config.callback}</small>
+              </AppDetailsDialog>
+            ) : (
+              <small>Callback URL · {config.callback}</small>
+            ))}
           {config?.source === "environment" && <small>Using server credentials</small>}
           {outdated && (
             <Notice message="This app's settings changed since they were saved. Review them and save again." />
