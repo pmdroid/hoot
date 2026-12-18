@@ -25,7 +25,7 @@ pub(crate) struct Limits {
     pub reads: usize,
     pub local: usize,
     pub duration: Duration,
-    #[serde(skip)]
+    #[serde(default)]
     pub chat_timeout: Duration,
     pub bytes: usize,
     pub context: usize,
@@ -47,7 +47,12 @@ impl Policy {
     // Expand only the effort profile. The original ledger and global
     // call, time, token and spend ceilings still apply across every pause.
     pub(crate) fn resume(self, limits: &mut Limits, spare: &mut Duration) {
-        limits.chat_timeout = self.chat_timeout;
+        limits.chat_timeout = if limits.chat_timeout.is_zero() {
+            self.chat_timeout
+        } else {
+            limits.chat_timeout.min(self.chat_timeout)
+        };
+        limits.per_request = limits.per_request.min(self.per_request as u64);
         let extra = (*spare).min(Duration::from_secs(30));
         *spare -= extra;
         limits.duration = (limits.duration + extra).min(self.longest());
@@ -56,6 +61,10 @@ impl Policy {
         limits.attempts += add;
         limits.local += self.local.saturating_sub(limits.local).min(add);
         limits.reads += self.reads.saturating_sub(limits.reads).min(add);
+    }
+
+    pub(crate) fn request_ceilings(self) -> (i32, i32) {
+        (self.per_request as i32, self.chat_timeout.as_secs() as i32)
     }
 
     pub(crate) fn longest(&self) -> Duration {
@@ -163,9 +172,46 @@ impl Policy {
     }
 }
 
+impl Limits {
+    pub(crate) fn restrict_attempts(&mut self, cost: Option<i32>, timeout: Option<i32>) {
+        if let Some(cost) = cost.and_then(|n| u64::try_from(n).ok()).filter(|n| *n >= 100_000) {
+            self.per_request = self.per_request.min(cost);
+        }
+        if let Some(timeout) = timeout.and_then(|n| u64::try_from(n).ok()).filter(|n| *n >= 5) {
+            self.chat_timeout = self.chat_timeout.min(Duration::from_secs(timeout));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_request_limits_only_lower_attempt_caps_and_survive_resume() {
+        let policy = Policy::default();
+        let mut limits = policy.resolve("deep dive");
+        let spent = 1234;
+        limits.micros -= spent;
+        let remaining = limits.micros;
+        limits.restrict_attempts(Some(200_000), Some(6));
+        limits.restrict_attempts(Some(3_000_000), Some(90));
+        assert_eq!(limits.per_request, 200_000);
+        assert_eq!(limits.chat_timeout, Duration::from_secs(6));
+        let mut saved: Limits = serde_json::from_value(serde_json::to_value(limits).unwrap()).unwrap();
+        let mut spare = Duration::ZERO;
+        policy.resume(&mut saved, &mut spare);
+        assert_eq!(saved.chat_timeout, Duration::from_secs(6));
+        assert_eq!(saved.per_request, 200_000);
+        assert_eq!(saved.micros, remaining);
+
+        let mut legacy = serde_json::to_value(limits).unwrap();
+        legacy.as_object_mut().unwrap().remove("chat_timeout");
+        let mut saved: Limits = serde_json::from_value(legacy).unwrap();
+        let mut spare = Duration::ZERO;
+        policy.resume(&mut saved, &mut spare);
+        assert_eq!(saved.chat_timeout, policy.chat_timeout);
+    }
     #[test]
     fn slack_limit_counts_utf8_without_raising_spend() {
         let policy =

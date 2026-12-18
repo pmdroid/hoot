@@ -50,7 +50,7 @@ export function SettingsPage({ section }: { section: SettingsSection }) {
         ))}
       </nav>
       {section === "settings" && <GeneralSettings />}
-      {section === "intelligence" && <OpenRouter />}
+      {section === "intelligence" && <OpenRouter inSettings />}
       {section === "administrators" &&
         (session.role === "owner" ? (
           <Admins />

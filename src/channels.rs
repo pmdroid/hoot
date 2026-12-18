@@ -1,5 +1,6 @@
 //! Membership-scoped Slack channel directory, versioned behavior service,
 //! effective access read model and read-only channel tabs.
+mod request_limits;
 use crate::{ApiError, App, Job, audit, auth};
 use axum::{
     Json, Router,
@@ -21,6 +22,7 @@ const MAX_GUIDANCE_BYTES: usize = 32 * 1024;
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/channels", get(list))
+        .route("/api/workspace/request-limits", get(request_limits::get_limits).post(request_limits::save_limits))
         .route(
             "/api/channels/workspace-guidance",
             get(get_workspace_guidance).post(update_workspace_guidance),

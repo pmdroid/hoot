@@ -122,6 +122,9 @@ pub async fn initialize(app: &App) -> Result<()> {
           scope_revision=workspace.scope_revision+(workspace.generation < $2)::int,
           revision=workspace.revision+(workspace.generation < $2)::int,
           workspace_memory=CASE WHEN workspace.generation < $2 THEN false ELSE workspace.workspace_memory END,
+          request_cost_micros=CASE WHEN workspace.generation < $2 THEN NULL ELSE workspace.request_cost_micros END,
+          request_timeout_secs=CASE WHEN workspace.generation < $2 THEN NULL ELSE workspace.request_timeout_secs END,
+          request_limits_revision=CASE WHEN workspace.generation < $2 THEN 0 ELSE workspace.request_limits_revision END,
           generation=GREATEST(workspace.generation,$2)
         RETURNING generation",
     )

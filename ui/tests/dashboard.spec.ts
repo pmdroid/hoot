@@ -137,6 +137,18 @@ const test = base.extend<{ api: Api }>({
       }
       if (api.role !== "owner" && api.role !== "admin") return reject();
       if (path === "/api/settings") return route.fulfill({ json: api.settings });
+      if (path === "/api/workspace/request-limits")
+        return route.fulfill({
+          json: {
+            revision: 0,
+            cost_micros: null,
+            timeout_secs: null,
+            max_cost_micros: 720_000,
+            max_timeout_secs: 12,
+            effective_cost_micros: 720_000,
+            effective_timeout_secs: 12,
+          },
+        });
       if (path === "/api/apps/installs")
         return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
       if (path === "/api/apps/setup")
@@ -666,8 +678,8 @@ test("a failed test preserves the saved model", async ({ page, api }) => {
   await expect(page.getByRole("alert")).toContainText("OpenRouter rejected this request.");
   const behavior = page
     .locator("section")
-    .filter({ has: page.getByRole("heading", { name: "Model behavior" }) });
-  await expect(behavior.getByText(flash.id, { exact: true })).toBeVisible();
+    .filter({ has: page.getByRole("heading", { name: "OpenRouter", exact: true }) });
+  await expect(behavior.getByText("Currently saved: " + flash.id, { exact: true })).toBeVisible();
 });
 
 test("a proof expires before it can be saved", async ({ page, api }) => {
@@ -689,9 +701,11 @@ test("unsupported request controls explain their managed source", async ({ page,
   api.expectPost("models", {}, { models });
   await page.goto("/?settings=intelligence");
   await expect(page.getByRole("combobox", { name: "Reasoning effort" })).toBeDisabled();
-  await expect(page.getByRole("combobox", { name: "Request cost" })).toBeDisabled();
-  await expect(page.getByRole("combobox", { name: "Chat timeout" })).toBeDisabled();
-  await expect(page.getByText(/HOOT_PROVIDER_TIMEOUT_SECS/)).toBeVisible();
+  await expect(
+    page.getByRole("combobox", { name: "Reasoning effort" }),
+  ).toHaveAccessibleDescription(/not a workspace override/);
+  await expect(page.getByRole("combobox", { name: "Chat timeout" })).toBeEnabled();
+  await expect(page.getByRole("option", { name: "30 s (above server limit)" })).toBeDisabled();
 });
 
 test("admin role changes stage a confirmation and cancel preserves membership", async ({
@@ -815,7 +829,7 @@ test("historical workspace links refresh to a safe page", async ({ page, api }) 
   const routes: [string, RegExp][] = [
     ["/?connections", /^Connections/],
     ["/?settings=general", /Workspace defaults/],
-    ["/?settings=intelligence", /^Connection$/],
+    ["/?settings=intelligence", /^OpenRouter$/],
     ["/?settings=administrators", /Who manages Hoot\?/],
     ["/?settings=security", /Workspace security/],
     ["/?settings=advanced", /^Advanced$/],
@@ -851,4 +865,48 @@ test("keyboard navigation reaches the workspace destinations", async ({ page, ap
   }
   expect(labels).toContain("Connections");
   expect(labels).toContain("Settings");
+});
+
+test("interactive request limits show server ceilings and save the real revision", async ({
+  page,
+  api,
+}) => {
+  api.settings = live;
+  api.expectPost("models", {}, { models });
+  api.expectPost("models", {}, { models });
+  let revision = 0;
+  let cost: number | null = null;
+  const endpoint = "**/api/workspace/request-limits";
+  await page.route(endpoint, async (route) => {
+    if (route.request().method() === "POST") {
+      expect(route.request().postDataJSON()).toEqual({
+        revision: 0,
+        cost_micros: 250_000,
+        timeout_secs: null,
+      });
+      revision += 1;
+      cost = 250_000;
+    }
+    await route.fulfill({
+      json: {
+        revision,
+        cost_micros: cost,
+        timeout_secs: null,
+        max_cost_micros: 720_000,
+        max_timeout_secs: 12,
+        effective_cost_micros: cost ?? 720_000,
+        effective_timeout_secs: 12,
+      },
+    });
+  });
+  await page.goto("/?settings=intelligence");
+  const limits = page.getByRole("region", { name: "Request limits" });
+  await expect(limits.getByRole("option", { name: "30 s (above server limit)" })).toBeDisabled();
+  const save = limits.getByRole("button", { name: "Save changes" });
+  await expect(save).toBeDisabled();
+  await limits.getByRole("combobox", { name: "Spend per request" }).selectOption("250000");
+  await save.click();
+  await expect(limits.getByRole("status")).toHaveText("Request limits saved.");
+  await page.reload();
+  await expect(limits.getByRole("combobox", { name: "Spend per request" })).toHaveValue("250000");
 });
