@@ -18,6 +18,10 @@ pub struct Workspace {
     pub linear_oauth: bool,
     pub linear_writes: bool,
     pub reply_mode: String,
+    #[sqlx(default)]
+    pub new_channel_mode: String,
+    #[sqlx(default)]
+    pub new_channel_mode_locked: bool,
     pub github_owner: String,
     pub datadog_site: String,
     pub pending_sources: Vec<String>,

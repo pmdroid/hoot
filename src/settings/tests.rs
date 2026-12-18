@@ -245,6 +245,30 @@ async fn pause_invalidates_old_tests_and_blocks_stale_activation(db: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn changing_channel_defaults_preserves_existing_channels(db: PgPool) {
+    let app = fixtures::app(db).await;
+    let h = auth::admin_headers(&app).await;
+    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode)
+        SELECT team_id,generation,'C1','existing',true,scope_revision,'threads' FROM workspace")
+        .execute(&app.db).await.unwrap();
+    let before = workspace(&app).await.unwrap();
+    let change = json!({"revision":before.revision,"mode":"smart_sleeping","mode_locked":true});
+    let (status, settings) = post_json(&app, &h, "channel-defaults", change.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["revision"], before.revision + 1);
+    assert_eq!(settings["channel_defaults"]["mode"], "smart_sleeping");
+    assert_eq!(settings["channel_defaults"]["mode_locked"], true);
+    let after = workspace(&app).await.unwrap();
+    assert_eq!(after.reply_mode, before.reply_mode);
+    let existing: (String, bool) = sqlx::query_as(
+        "SELECT reply_mode,lock_mode FROM channel_settings WHERE channel='C1'"
+    ).fetch_one(&app.db).await.unwrap();
+    assert_eq!(existing, ("threads".into(), false));
+    assert_eq!(post_json(&app, &h, "channel-defaults", change).await.0, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPool) {
     let app = fixtures::app(db).await;
     let h = auth::admin_headers(&app).await;
@@ -267,9 +291,21 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
         post_json(&app, &h, "activate", bad_channel).await.0,
         StatusCode::BAD_REQUEST
     );
-    let valid = json!({"channel":"C1","revision":w.revision});
+    let (status, defaults) = post_json(
+        &app,
+        &h,
+        "channel-defaults",
+        json!({"revision":w.revision,"mode":"smart_sleeping","mode_locked":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let valid = json!({"channel":"C1","revision":defaults["revision"]});
     let (status, _) = post_json(&app, &h, "activate", valid).await;
     assert_eq!(status, StatusCode::OK);
+    let new_channel: (String, bool) =
+        sqlx::query_as("SELECT reply_mode,lock_mode FROM channel_settings WHERE channel='C1'")
+            .fetch_one(&app.db).await.unwrap();
+    assert_eq!(new_channel, ("smart_sleeping".into(), true));
     let active = workspace(&app).await.unwrap();
     assert!(active.active);
     assert_eq!(

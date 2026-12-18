@@ -82,6 +82,13 @@ export function Dashboard({
   const [error, setError] = useState<unknown>();
   const writing = useRef(false);
   const { settings, page, message } = view;
+  const workspaceSettings = [
+    "settings",
+    "intelligence",
+    "administrators",
+    "security",
+    "advanced",
+  ].includes(page);
   const { active } = settings;
   // oxlint-disable-next-line react-hooks/exhaustive-deps -- Each new view aborts requests from the previous one.
   const controller = useMemo(() => new AbortController(), [view]);
@@ -234,7 +241,7 @@ export function Dashboard({
         onSignOut={logout}
       >
         <main key={view.key}>
-          {page !== "apps" && (
+          {page !== "apps" && !workspaceSettings && (
             <div className="banner">
               <div className="row">
                 {selected !== page && page !== "plugins" && !appId(page) && (
@@ -250,7 +257,15 @@ export function Dashboard({
               )}
             </div>
           )}
-          <div className={page === "apps" ? "content stack connections-content" : "content stack"}>
+          <div
+            className={
+              page === "apps"
+                ? "content stack connections-content"
+                : workspaceSettings
+                  ? "workspace-settings-content stack"
+                  : "content stack"
+            }
+          >
             <Notice message={message} error={error} good />
             {page === "memory" ? (
               <Memory request={request} />

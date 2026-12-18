@@ -73,6 +73,7 @@ export type Settings = {
   linear_oauth?: boolean;
   linear_writes?: boolean;
   reply_mode?: "smart" | "mentions" | "threads" | "all" | "smart_sleeping" | "every_conversation";
+  channel_defaults?: { mode: string; mode_locked: boolean };
   workspace_guidance?: {
     revision?: number;
     instructions?: string | null;

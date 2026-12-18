@@ -99,6 +99,8 @@ fn workspace() -> Workspace {
         linear_oauth: true,
         linear_writes: true,
         reply_mode: "mentions".into(),
+        new_channel_mode: "mentions".into(),
+        new_channel_mode_locked: false,
         github_owner: String::new(),
         datadog_site: "datadoghq.eu".into(),
         pending_sources: vec![],
