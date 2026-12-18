@@ -1,3 +1,4 @@
+import { useLocation, useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
 import { ApiError } from "./api";
 import { SearchField, SelectRow } from "./controls";
@@ -134,8 +135,8 @@ function listing({ q, channel, topic, path, offset }: Filters) {
   return "memory?" + params;
 }
 
-function destination() {
-  const params = new URLSearchParams(location.search);
+function destination(search: string) {
+  const params = new URLSearchParams(search);
   return { id: params.get("memory") || "", revision: params.get("revision") || "" };
 }
 
@@ -154,8 +155,9 @@ export function Memory({
   lockedChannel?: string;
   onAllMemory?: () => void;
 }) {
+  const route = useNavigate();
   const [view, setView] = useState<"notes" | "projects">("notes");
-  const [{ id, revision }, select] = useState(destination);
+  const { id, revision } = destination(useLocation().search);
   const [filters, setFilters] = useState(() => initialFilters(lockedChannel));
   const [search, setSearch] = useState("");
   const [resolving, setResolving] = useState<{
@@ -181,21 +183,6 @@ export function Memory({
     results && lockedChannel
       ? { ...results, items: results.items.filter((item) => item.channel === lockedChannel) }
       : results;
-  useEffect(() => {
-    if (lockedChannel) {
-      const params = new URLSearchParams({ channel: lockedChannel, tab: "memory" });
-      if (id) params.set("memory", id);
-      if (revision) params.set("revision", revision);
-      history.replaceState(null, "", "/?" + params);
-      return;
-    }
-    const next = id
-      ? "/?memory=" +
-        encodeURIComponent(id) +
-        (revision ? "&revision=" + encodeURIComponent(revision) : "")
-      : "/?memory";
-    history.replaceState(null, "", next);
-  }, [id, revision, lockedChannel]);
   useEffect(() => () => pathController.current?.abort(), [request]);
   useEffect(() => {
     const timeout = window.setTimeout(
@@ -207,7 +194,15 @@ export function Memory({
   function open(id = "", revision = "") {
     pathController.current?.abort();
     setResolving(undefined);
-    select({ id, revision });
+    const params = new URLSearchParams();
+    if (lockedChannel) {
+      params.set("channel", lockedChannel);
+      params.set("tab", "memory");
+    }
+    if (id || !lockedChannel) params.set("memory", id);
+    if (revision) params.set("revision", revision);
+    const next = "/?" + params.toString().replace(/(^|&)memory=(?=&|$)/, "$1memory");
+    if (location.pathname + location.search !== next) void route(next);
     window.scrollTo(0, 0);
   }
   function filterPath(next: string) {

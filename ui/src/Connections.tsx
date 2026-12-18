@@ -1,3 +1,5 @@
+import { useBrowserTraversal } from "./navigation";
+import { useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
 import { AppCards, AppSetup, useApps } from "./AppSetup";
 import { GrantEditor, type GrantEditorProps } from "./Channels";
@@ -189,7 +191,7 @@ const guides = new Set(["slack", "openrouter", "sentry", "linear", "github", "da
  * drawer; until then it opens the existing generated setup page.
  */
 function ConnectionChannelAccess({ channel, row }: { channel: string; row: ConnectionRow }) {
-  const { request, session, settings, reload } = useDashboard();
+  const { request, session, settings, reload, navigateHref } = useDashboard();
   const [result, setResult] = useState<{
     entries?: GrantEditorProps["entries"];
     admin?: boolean;
@@ -223,7 +225,26 @@ function ConnectionChannelAccess({ channel, row }: { channel: string; row: Conne
     failed ||
     (result && (!result.admin || result.unknown || !entries.length || plugins.length !== 1))
   )
-    return <a href={href}>Review effective access in Channels</a>;
+    return (
+      <a
+        href={href}
+        onClick={(event) => {
+          if (
+            event.defaultPrevented ||
+            event.button !== 0 ||
+            event.metaKey ||
+            event.ctrlKey ||
+            event.shiftKey ||
+            event.altKey
+          )
+            return;
+          event.preventDefault();
+          navigateHref(href);
+        }}
+      >
+        Review effective access in Channels
+      </a>
+    );
   if (!result) return <p role="status">Checking effective access…</p>;
   return (
     <GrantEditor
@@ -233,12 +254,13 @@ function ConnectionChannelAccess({ channel, row }: { channel: string; row: Conne
       plugins={plugins}
       revision={settings.revision}
       onChanged={(message) => reload(message)}
-      onGlobal={(url) => location.assign(url)}
+      onGlobal={navigateHref}
     />
   );
 }
 
 export function Connections() {
+  const route = useNavigate();
   const apps = useApps();
   const installs = useInstalls();
   const { navigate, busy, settings, session } = useDashboard();
@@ -304,7 +326,7 @@ export function Connections() {
     restore.current = opener ?? (document.activeElement as HTMLElement | null);
     const params = new URLSearchParams(location.search);
     params.set("connection", key);
-    history.pushState(null, "", "/?" + params);
+    void route("/?" + params);
     setDrawer(key);
     setAccessChannel(undefined);
     setAdding(false);
@@ -313,17 +335,13 @@ export function Connections() {
     const params = new URLSearchParams(location.search);
     params.delete("connection");
     const search = params.toString();
-    history.pushState(null, "", search ? "/?" + search : "/?connections");
+    void route(search ? "/?" + search : "/?connections");
     setDrawer(undefined);
     restore.current?.focus();
   }
-  useEffect(() => {
-    function onPop() {
-      setDrawer(new URLSearchParams(location.search).get("connection") ?? undefined);
-    }
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  useBrowserTraversal(() => {
+    setDrawer(new URLSearchParams(location.search).get("connection") ?? undefined);
+  });
   useEffect(() => {
     if (!drawer && !adding) return;
     function escape(event: KeyboardEvent) {
