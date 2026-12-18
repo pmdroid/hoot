@@ -889,3 +889,27 @@ body:has(.app-shell) { padding: 0 }
   background: transparent;
   padding: 16px 0;
 }
+/* Connections inventory */
+.connections-content { width: 92%; max-width: 1100px; margin: 32px auto; padding: 0 0 48px }
+.connections-page { display: grid; align-content: start; gap: 10px }
+.connections-title h1 { font-size: 30px; color: #221e32; letter-spacing: -1px }
+.connections-page > p { color: #706c82 }
+.connections-title .primary { background: #6941cb }
+.connections-inventory { border-radius: 15px; border-color: #e6e3ed; padding: 22px; margin-top: 8px }
+.connections-inventory > .tight { margin-bottom: 18px }
+.connections-list .connection-row {
+  display: grid;
+  grid-template-columns: 36px minmax(135px, 1fr) minmax(80px, .3fr) minmax(100px, .48fr) auto;
+  gap: 14px; align-items: center; border: 0; border-top: 1px solid #e6e3ed;
+  border-radius: 0; padding: 16px 0; box-shadow: none; background: transparent;
+}
+.connection-row h2 { font-size: 14px; letter-spacing: 0 }
+.connection-name small { display: block }
+.connection-row .status-pill { justify-self: start }
+.connection-row .actions { justify-content: flex-end }
+.connection-row .actions a { font-size: 12px }
+@media (min-width: 1120px) {
+  .connections-list .connection-row {
+    grid-template-columns: 36px minmax(0, 1fr) 92px 112px 238px;
+  }
+}

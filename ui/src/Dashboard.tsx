@@ -234,21 +234,23 @@ export function Dashboard({
         onSignOut={logout}
       >
         <main key={view.key}>
-          <div className="banner">
-            <div className="row">
-              {selected !== page && page !== "plugins" && !appId(page) && (
-                <Mark name={page} size={42} />
+          {page !== "apps" && (
+            <div className="banner">
+              <div className="row">
+                {selected !== page && page !== "plugins" && !appId(page) && (
+                  <Mark name={page} size={42} />
+                )}
+                <Heading>{heading}</Heading>
+              </div>
+              <p>{subtitle}</p>
+              {active && page !== "projects" && page !== "memory" && (
+                <button className="button pause" onClick={() => setConfirmPause(true)}>
+                  Pause Hoot
+                </button>
               )}
-              <Heading>{heading}</Heading>
             </div>
-            <p>{subtitle}</p>
-            {active && page !== "projects" && page !== "memory" && (
-              <button className="button pause" onClick={() => setConfirmPause(true)}>
-                Pause Hoot
-              </button>
-            )}
-          </div>
-          <div className="content stack">
+          )}
+          <div className={page === "apps" ? "content stack connections-content" : "content stack"}>
             <Notice message={message} error={error} good />
             {page === "memory" ? (
               <Memory request={request} />
