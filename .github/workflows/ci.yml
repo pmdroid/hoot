@@ -115,5 +115,5 @@ jobs:
           cargo test --locked --all-features --lib -- --ignored embedded_upgrade_rejects embedded_read_upgrade reviewed_embedded_upgrade github_oauth_and_tool_access_require_separate_channel_approval
       - name: Check plain Markdown storage, audience and stale approval behavior
         run: |
-          cargo test --locked --all-features --lib plain_memory_ bundled_requests_match_the_reviewed_inventory_and_live_grants the_first_request_offers_a_bounded_selection_of_the_full_catalog
+          cargo test --locked --all-features --lib -- plain_memory_ bundled_requests_match_the_reviewed_inventory_and_live_grants the_first_request_offers_a_bounded_selection_of_the_full_catalog
           cargo test --locked --all-features --lib -- --ignored plain_memory_ approval_resume_stops_when_memory_document_changes signed_events_commit_once_before_ack threads_workers_clock_plugin_and_duplicate_delivery smart_scope_and_storage_failure smart_clarification_and_short_reply
