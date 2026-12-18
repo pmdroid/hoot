@@ -53,7 +53,7 @@ export function SettingsPage({ section }: { section: SettingsSection }) {
       {section === "intelligence" && <OpenRouter inSettings />}
       {section === "administrators" &&
         (session.role === "owner" ? (
-          <Admins />
+          <Admins inSettings />
         ) : (
           <section className="panel pad stack" aria-label="Administrators">
             <h2>Administrators</h2>

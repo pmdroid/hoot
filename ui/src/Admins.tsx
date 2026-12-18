@@ -21,7 +21,7 @@ const changes = {
 
 type Change = { action: keyof typeof changes; target: Member };
 
-export function Admins() {
+export function Admins({ inSettings = false }: { inSettings?: boolean }) {
   const { session, signal, request, write, busy, reload } = useDashboard();
   const [change, setChange] = useState<Change | null>(null);
   const [actor, setActor] = useState("");
@@ -57,15 +57,21 @@ export function Admins() {
       await write(() => request("admins", { action, actor: target.actor }));
       if (signal.aborted) return;
       if (action === "transfer") reload("Ownership transferred. Sign in again to continue.");
-      else reload("Dashboard roles updated.", "admins");
+      else reload("Dashboard roles updated.", inSettings ? "administrators" : "admins");
     } catch (reason) {
       if (!signal.aborted) setError(reason);
     }
   }
 
   return (
-    <div className="grid">
+    <div className={inSettings ? "stack workspace-roles" : "grid"}>
       <section className="panel pad stack">
+        {inSettings && (
+          <>
+            <h2>Workspace roles</h2>
+            <p>Only the owner can grant or remove administrator access.</p>
+          </>
+        )}
         {change ? (
           <div className="stack">
             <Person user={change.target} />
@@ -107,15 +113,18 @@ export function Admins() {
             {session.admins.map((member) => {
               const owner = member.role === "owner";
               return (
-                <div className="stack" key={member.actor}>
+                <div className={inSettings ? "workspace-role" : "stack"} key={member.actor}>
                   <div className="between">
                     <Person user={member} />
-                    <Badge on={owner}>{owner ? "Owner" : "Admin"}</Badge>
+                    {(!inSettings || owner) && (
+                      <Badge on={owner}>{owner ? "Owner" : "Admin"}</Badge>
+                    )}
                   </div>
                   {!owner && (
                     <label className="tight">
-                      Role for {member.name || member.actor}
+                      {!inSettings && <>Role for {member.name || member.actor}</>}
                       <select
+                        aria-label={"Role for " + (member.name || member.actor)}
                         value=""
                         disabled={busy || checking}
                         onChange={(event) => {
@@ -126,7 +135,7 @@ export function Admins() {
                           if (action) review({ action, target: member });
                         }}
                       >
-                        <option value="">Change role…</option>
+                        <option value="">{inSettings ? "Administrator" : "Change role…"}</option>
                         <option value="transfer">Transfer ownership</option>
                         <option value="remove">Remove admin</option>
                       </select>
@@ -174,7 +183,7 @@ export function Admins() {
           </form>
         )}
       </section>
-      <section className="panel pad stack">
+      <section className={inSettings ? "settings-role-note stack" : "panel pad stack"}>
         <h2>Who manages Hoot?</h2>
         <p>
           Removing an admin or transferring ownership ends their dashboard sessions immediately.
