@@ -240,10 +240,10 @@ export function Dashboard({
       >
         <main key={view.key}>
           {page !== "apps" && !workspaceSettings && (
-            <div className="banner">
+            <div className="dashboard-page-heading">
               <div className="row">
                 {selected !== page && page !== "plugins" && !appId(page) && (
-                  <Mark name={page} size={42} />
+                  <Mark name={page} size={28} />
                 )}
                 <Heading>{heading}</Heading>
               </div>

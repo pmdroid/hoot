@@ -1,3 +1,4 @@
+import { desktopViewport, expectPlainDashboard } from "./desktop-shell";
 import { bundled } from "./bundled";
 import { resolve } from "node:path";
 import { expect, test as base, type Page } from "@playwright/test";
@@ -893,4 +894,38 @@ test("interactive request limits show server ceilings and save the real revision
   await expect(limits.getByRole("status")).toHaveText("Request limits saved.");
   await page.reload();
   await expect(limits.getByRole("combobox", { name: "Spend per request" })).toHaveValue("250000");
+});
+
+test("desktop shell stays plain across Connections and Workspace Settings", async ({
+  page,
+  api,
+}) => {
+  api.role = "admin";
+  api.settings = live;
+  await page.setViewportSize(desktopViewport);
+  await page.goto("/?connections");
+  await expect(page.getByRole("heading", { name: "Connections", exact: true })).toBeVisible();
+  await expectPlainDashboard(page);
+  const navigation = page.getByRole("navigation", { name: "Primary" });
+  await navigation.getByRole("link", { name: "Settings", exact: true }).click();
+  const tabs = page.getByRole("navigation", { name: "Settings sections" });
+  for (const [label, slug] of [
+    ["General", "general"],
+    ["Intelligence", "intelligence"],
+    ["Administrators", "administrators"],
+    ["Security", "security"],
+    ["Advanced", "advanced"],
+  ] as const) {
+    if (slug === "intelligence") api.expectPost("models", {}, { models: [] });
+    const link = tabs.getByRole("link", { name: label, exact: true });
+    await link.click();
+    await expect(page).toHaveURL(new RegExp("settings=" + slug));
+    await expect(link).toHaveAttribute("aria-current", "page");
+    await expectPlainDashboard(page);
+    if (slug === "administrators") {
+      await expect(
+        page.getByText("Only the workspace owner can manage administrators."),
+      ).toBeVisible();
+    }
+  }
 });

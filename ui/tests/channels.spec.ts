@@ -1,3 +1,4 @@
+import { desktopViewport, expectPlainDashboard } from "./desktop-shell";
 import { resolve } from "node:path";
 import { expect, test as base } from "@playwright/test";
 
@@ -615,6 +616,7 @@ test("manage access opens the same channel", async ({ page }) => {
   await page.goto("/?channel=C123&tab=general&test-mode=admin");
   await page.getByRole("button", { name: "Manage access for this channel" }).click();
   await expect(page).toHaveURL(/channel=C123&tab=access/);
+  await page.getByText("Effective access and network policy", { exact: true }).click();
   await expect(page.getByRole("heading", { name: "Effective access" })).toBeVisible();
   await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
 });
@@ -848,4 +850,41 @@ test("legacy channel tabs refresh safely", async ({ page }) => {
     await page.goto(url);
     await expect(page.getByText(text).first()).toBeVisible();
   }
+});
+
+test("desktop shell stays plain across the channel directory and every channel tab", async ({
+  page,
+}) => {
+  await page.setViewportSize(desktopViewport);
+  const privateRequests: string[] = [];
+  page.on("request", (request) => {
+    const pathname = new URL(request.url()).pathname;
+    if (pathname.startsWith("/api/settings") || pathname.startsWith("/api/apps/"))
+      privateRequests.push(pathname);
+  });
+  await page.goto("/?channels");
+  await expect(page.getByRole("heading", { name: "Channels", exact: true })).toBeVisible();
+  await expectPlainDashboard(page);
+  await page.getByRole("link", { name: /#engineering/ }).click();
+  await expect(page.getByRole("heading", { name: "#engineering" })).toBeVisible();
+  const tabs = page.getByRole("navigation", { name: "Channel tabs" });
+  for (const [label, slug] of [
+    ["General", "general"],
+    ["Tools & access", "access"],
+    ["Automations", "automations"],
+    ["Memory", "memory"],
+    ["Activity", "activity"],
+  ] as const) {
+    const link = tabs.getByRole("link", { name: label, exact: true });
+    await link.click();
+    await expect(page).toHaveURL(new RegExp("tab=" + slug));
+    await expect(link).toHaveAttribute("aria-current", "page");
+    await expectPlainDashboard(page);
+  }
+  const navigation = page.getByRole("navigation", { name: "Primary" });
+  await expect(navigation.getByRole("link", { name: "Settings", exact: true })).toHaveCount(0);
+  await expect(navigation.getByRole("link", { name: "Connections", exact: true })).toHaveCount(0);
+  await navigation.getByRole("link", { name: "Browse channels" }).click();
+  await expect(page.getByRole("heading", { name: "Channels", exact: true })).toBeVisible();
+  expect(privateRequests).toEqual([]);
 });
