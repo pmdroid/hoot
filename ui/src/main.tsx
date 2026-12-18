@@ -1,3 +1,5 @@
+import { useBrowserTraversal } from "./navigation";
+import { BrowserRouter, useNavigate } from "react-router";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { client } from "./api";
@@ -64,6 +66,7 @@ function initialChannelDestination(): ChannelDestination | undefined {
 type Destination = { page: Page; message?: string; failedLogin: boolean };
 type State = { session: LoginSession; settings?: Settings } | { error: unknown };
 function App() {
+  const route = useNavigate();
   const [destination, setDestination] = useState<Destination>(() => {
     const query = new URLSearchParams(location.search);
     const github = query.get("github");
@@ -92,7 +95,7 @@ function App() {
     };
   });
   const [channelDestination, setChannelDestination] = useState<ChannelDestination | undefined>(
-    initialChannelDestination,
+    destinationFromSearch,
   );
   const [status, setStatus] = useState<State>();
   const [controller] = useState(() => new AbortController());
@@ -102,12 +105,12 @@ function App() {
   useEffect(() => {
     const query = new URLSearchParams(location.search);
     if (failedLogin || query.has("github") || query.has("linear"))
-      history.replaceState(null, "", "/");
+      void route("/", { replace: true });
     else if (
       destination.page.startsWith("app:") &&
       new URLSearchParams(location.search).has("connect")
     )
-      history.replaceState(null, "", location.pathname + "?app=" + destination.page.slice(4));
+      void route(location.pathname + "?app=" + destination.page.slice(4), { replace: true });
     const { signal } = controller;
     const request = client(signal);
     async function load() {
@@ -126,19 +129,18 @@ function App() {
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- Run once with the initial OAuth return parameters.
   }, [destination, controller, failedLogin, channelDestination]);
 
-  useEffect(() => {
-    function onPop() {
-      const channel = destinationFromSearch();
-      setChannelDestination(channel);
-      setDestination((value) => ({
-        ...value,
-        page: workspacePageFromSearch(location.search),
-        message: undefined,
-      }));
-    }
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  useBrowserTraversal(() => {
+    const channel = destinationFromSearch();
+    setChannelDestination((previous) =>
+      previous && channel && destinationUrl(previous) === destinationUrl(channel)
+        ? previous
+        : channel,
+    );
+    const next = workspacePageFromSearch(location.search);
+    setDestination((value) =>
+      value.page === next && !value.message ? value : { ...value, page: next, message: undefined },
+    );
+  });
 
   function reload(message?: string, page: Page = "home") {
     setStatus(undefined);
@@ -167,9 +169,9 @@ function App() {
   }
 
   function openWorkspace(href: string) {
-    history.pushState(null, "", href);
+    void route(href);
     clearSavedDestination();
-    setChannelDestination(undefined);
+    setChannelDestination(destinationFromSearch(new URL(href, location.origin).search));
     setDestination((value) => ({
       ...value,
       page: workspacePageFromSearch(new URL(href, location.origin).search),
@@ -222,6 +224,7 @@ function App() {
       message={message}
       request={client(controller.signal, current?.role === "anonymous" ? undefined : current?.csrf)}
       reload={reload}
+      navigate={openWorkspace}
     />
   );
 }
@@ -229,9 +232,15 @@ function App() {
 // Drop the entire React tree on navigation, including any typed credentials.
 // Restoring a cached browser tab always checks the server session again.
 const container = document.getElementById("hoot")!;
+initialChannelDestination();
+
 function mount() {
   const root = createRoot(container);
-  root.render(<App />);
+  root.render(
+    <BrowserRouter>
+      <App />
+    </BrowserRouter>,
+  );
   window.addEventListener("pagehide", () => root.unmount(), { once: true });
 }
 mount();

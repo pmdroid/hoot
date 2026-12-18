@@ -64,18 +64,6 @@ pub(crate) async fn local(
                 .map_err(|_| Failure::App("Slack"))?
         }
         Schedule(s) => queue::wakes::preview(s),
-        SaveNote(_) => {
-            let saved = worker::save_requested_note(app, j).await;
-            notes.lock().unwrap().note_saved = Some(saved.clone());
-            match saved {
-                Ok(receipt) => {
-                    json!({"receipt":receipt,"saved":true,"scope":"channel","author":j.actor})
-                }
-                Err(reason) => {
-                    json!({"saved":false,"reason":reason,"guidance":worker::note_guidance(reason)})
-                }
-            }
-        }
         Project(p) => queue::history::project::inspect(app, j, p)
             .await
             .map_err(|_| Failure::Revoked)?,
@@ -589,9 +577,11 @@ async fn continue_after(
     let _ = crate::plan::failed(app, j).await;
     crate::worker::reconcile_session_status(app, j).await;
     if approved {
-        let mut notice = String::from(
-            "The approved action ran successfully. I couldn’t continue after your approval. Ask me to finish only the remaining steps.",
-        );
+        let mut notice = String::from(if reason == "memory_changed" {
+            "The approved action ran successfully. Saved context changed while I waited, so I stopped before continuing. Ask me to finish only the remaining steps."
+        } else {
+            "The approved action ran successfully. I couldn’t continue after your approval. Ask me to finish only the remaining steps."
+        });
         if !original.trim().is_empty() {
             notice.push_str("\nOriginal request\n");
             notice.extend(original.chars().take(500));

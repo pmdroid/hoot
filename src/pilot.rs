@@ -1052,7 +1052,8 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
     ] {
         assert!(!offers(0, op) && offers(from, op), "{op}");
     }
-    assert!(tools.iter().any(|t| t["function"]["name"] == "memory_save"));
+    assert!(tools.iter().any(|t| t["function"]["name"] == "memory_write"));
+    assert!(!tools.iter().any(|t| t["function"]["name"] == "memory_save"));
     assert_eq!(
         tools
             .iter()

@@ -433,14 +433,12 @@ async fn successive_plugin_writes_get_distinct_private_approvals(db: PgPool) -> 
 async fn rig_saves_notes_for_channel_members(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.providers.choices.lock().unwrap().extend([
-        batch(&[("memory_save", json!({}))]),
         batch(&[(
             "submit",
             json!({"fact":"{speaker} uses Gmail for email","topic":"email","replace":0}),
         )]),
-        smart_reply("Done."),
     ]);
-    let id = p.ask(1, "U2", "I use Gmail for email").await?;
+    let id = p.ask(1, "U2", "Remember that I use Gmail for email").await?;
     let count =
         || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files").fetch_one(&p.app.db);
     assert_eq!(
@@ -518,18 +516,15 @@ async fn rig_saves_notes_for_channel_members(db: PgPool) -> Result<()> {
 #[ignore = "requires disposable PostgreSQL"]
 async fn direct_note_fallback_and_privacy_rejection(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
-    p.providers.choices.lock().unwrap().extend([
-        smart_reply("I'll always remember that."),
-        batch(&[("memory_save", json!({}))]),
-        smart_reply("I've saved that."),
-    ]);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("I'll always remember that."));
     p.ask(1, "U2", "Remember that I use Gmail for email")
         .await?;
-    p.ask(2, "U2", "Do not save this note").await?;
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("memory_save", json!({}))]),
-        smart_reply("I couldn’t save that note."),
-    ]);
+    p.ask(2, "U2", "Remember that my email is a@example.org")
+        .await?;
     p.ask(
         3,
         "U2",
@@ -578,6 +573,41 @@ async fn broken_checkpoint_reports_the_gap_privately(db: PgPool) -> Result<()> {
             .contains("continue after your approval")
     );
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn approval_resume_stops_when_saved_memory_expires(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Noted for this reply."));
+    let source = p.ask(1, "U1", "Where does Goembed live?").await?;
+    super::recall::seed(&p, source).await?;
+    let id = proposal(&p, 2).await?;
+    assert!(
+        p.providers.prompts.lock().unwrap().iter().any(|prompt| {
+            prompt.to_string().contains(super::recall::PATH)
+        }),
+        "the paused turn must have recalled the note"
+    );
+    sqlx::query("UPDATE note_files SET expires_at=clock_timestamp()-interval '1 second'")
+        .execute(&p.app.db)
+        .await?;
+    p.providers.prompts.lock().unwrap().clear();
+    let job = approve(&p, 3, id).await?;
+    worker::process(&p.app, &job).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(writes(&p), 1);
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    let edits = p.slack.updates.lock().unwrap();
+    let last = edits.last().unwrap();
+    assert_eq!(last["user"], "U2");
+    assert!(last["blocks"].to_string().contains("Saved context changed"));
     Ok(())
 }
 

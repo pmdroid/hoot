@@ -69,7 +69,11 @@ struct Visible {
     file: File,
 }
 
-async fn visible(app: &App, headers: &HeaderMap) -> Result<Vec<Visible>, ApiError> {
+async fn visible(
+    app: &App,
+    headers: &HeaderMap,
+    history: bool,
+) -> Result<Vec<Visible>, ApiError> {
     let actor = auth::member_actor(app, headers, false).await?;
     let scopes: Vec<(String, i64)> = sqlx::query_as(
         "SELECT channel,scope_revision FROM channel_settings
@@ -86,7 +90,13 @@ async fn visible(app: &App, headers: &HeaderMap) -> Result<Vec<Visible>, ApiErro
         else {
             continue;
         };
-        match capability.audience(None).search(app, "").await {
+        let audience = capability.audience(None);
+        let files = if history {
+            audience.search(app, "").await
+        } else {
+            audience.search_current(app, "").await
+        };
+        match files {
             Ok(files) => result.extend(files.into_iter().map(|file| Visible {
                 channel: channel.clone(),
                 scope_revision: revision,
@@ -210,7 +220,7 @@ async fn list_impl(app: App, headers: HeaderMap, filters: Filters) -> Result<Jso
     let mut items = Vec::new();
     let mut channels = BTreeMap::new();
     let mut topics = BTreeMap::new();
-    for Visible { channel, file, .. } in visible(&app, &headers).await? {
+    for Visible { channel, file, .. } in visible(&app, &headers, false).await? {
         let Some((topic, _)) = file.path.split_once('/') else {
             continue;
         };
@@ -341,7 +351,7 @@ async fn read(
         channel,
         scope_revision,
         file,
-    } = visible(app, headers)
+    } = visible(app, headers, true)
         .await?
         .into_iter()
         .find(|v| {

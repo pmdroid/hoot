@@ -209,7 +209,6 @@ pub enum Action {
     SlackHistory(Empty),
     SlackThread(Empty),
     Project(Project),
-    SaveNote(Empty),
     Schedule(Schedule),
     Behavior(Mode),
     Connections(Empty),
@@ -228,7 +227,6 @@ impl Action {
             | Self::SlackHistory(_)
             | Self::Project(_)
             | Self::Schedule(_)
-            | Self::SaveNote(_)
             | Self::Behavior(_)
             | Self::Connections(_)
             | Self::Manage(_)
@@ -252,8 +250,7 @@ impl Action {
                 && !v.chars().any(|c| c.is_control() && c != '\n')
         };
         match self {
-            Self::SaveNote(_)
-            | Self::Connections(_)
+            Self::Connections(_)
             | Self::Render(_)
             | Self::SlackThread(_)
             | Self::SlackHistory(_)

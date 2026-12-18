@@ -1,3 +1,4 @@
+import { useLocation, useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
 import { ApiError } from "./api";
 import { SearchField, SelectRow } from "./controls";
@@ -54,11 +55,11 @@ function useMemory(request: Request, path: string) {
   useEffect(() => {
     let controller: AbortController;
     let timer: number;
-    function load(clear = true) {
-      controller?.abort();
+    let pending = false;
+    function load() {
+      if (pending || document.hidden || !path) return;
       window.clearTimeout(timer);
-      if (clear) setResult(undefined);
-      if (document.hidden || !path) return;
+      pending = true;
       controller = new AbortController();
       const { signal } = controller;
       request<Results | Note>(
@@ -69,7 +70,6 @@ function useMemory(request: Request, path: string) {
         .then((data) => {
           if (signal.aborted) return;
           setResult({ request, path, data });
-          timer = window.setTimeout(() => load(false), 60000);
         })
         .catch((error) => {
           if (signal.aborted) return;
@@ -86,9 +86,16 @@ function useMemory(request: Request, path: string) {
                     ? "Check your filters. Search supports up to 256 bytes."
                     : "Could not load Memory. Try again.",
           });
+        })
+        .finally(() => {
+          if (signal.aborted) return;
+          pending = false;
+          timer = window.setTimeout(load, 60000);
         });
     }
     function refresh() {
+      // Focus and visibility can both fire when returning to a tab. Keep the
+      // current scoped view mounted while one revalidation is in flight.
       load();
     }
     load();
@@ -102,7 +109,13 @@ function useMemory(request: Request, path: string) {
     };
   }, [request, path, attempt]);
   const current = result && result.request === request && result.path === path ? result : undefined;
-  return { ...current, retry: () => retry((n) => n + 1) };
+  return {
+    ...current,
+    retry: () => {
+      setResult((previous) => (previous?.error ? undefined : previous));
+      retry((n) => n + 1);
+    },
+  };
 }
 
 const empty = { q: "", topic: "", channel: "", path: "", offset: 0 };
@@ -122,8 +135,8 @@ function listing({ q, channel, topic, path, offset }: Filters) {
   return "memory?" + params;
 }
 
-function destination() {
-  const params = new URLSearchParams(location.search);
+function destination(search: string) {
+  const params = new URLSearchParams(search);
   return { id: params.get("memory") || "", revision: params.get("revision") || "" };
 }
 
@@ -142,8 +155,9 @@ export function Memory({
   lockedChannel?: string;
   onAllMemory?: () => void;
 }) {
+  const route = useNavigate();
   const [view, setView] = useState<"notes" | "projects">("notes");
-  const [{ id, revision }, select] = useState(destination);
+  const { id, revision } = destination(useLocation().search);
   const [filters, setFilters] = useState(() => initialFilters(lockedChannel));
   const [search, setSearch] = useState("");
   const [resolving, setResolving] = useState<{
@@ -169,21 +183,6 @@ export function Memory({
     results && lockedChannel
       ? { ...results, items: results.items.filter((item) => item.channel === lockedChannel) }
       : results;
-  useEffect(() => {
-    if (lockedChannel) {
-      const params = new URLSearchParams({ channel: lockedChannel, tab: "memory" });
-      if (id) params.set("memory", id);
-      if (revision) params.set("revision", revision);
-      history.replaceState(null, "", "/?" + params);
-      return;
-    }
-    const next = id
-      ? "/?memory=" +
-        encodeURIComponent(id) +
-        (revision ? "&revision=" + encodeURIComponent(revision) : "")
-      : "/?memory";
-    history.replaceState(null, "", next);
-  }, [id, revision, lockedChannel]);
   useEffect(() => () => pathController.current?.abort(), [request]);
   useEffect(() => {
     const timeout = window.setTimeout(
@@ -195,7 +194,15 @@ export function Memory({
   function open(id = "", revision = "") {
     pathController.current?.abort();
     setResolving(undefined);
-    select({ id, revision });
+    const params = new URLSearchParams();
+    if (lockedChannel) {
+      params.set("channel", lockedChannel);
+      params.set("tab", "memory");
+    }
+    if (id || !lockedChannel) params.set("memory", id);
+    if (revision) params.set("revision", revision);
+    const next = "/?" + params.toString().replace(/(^|&)memory=(?=&|$)/, "$1memory");
+    if (location.pathname + location.search !== next) void route(next);
     window.scrollTo(0, 0);
   }
   function filterPath(next: string) {
