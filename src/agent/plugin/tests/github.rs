@@ -448,7 +448,7 @@ async fn the_first_request_offers_a_bounded_selection_of_the_full_catalog() {
     for name in [
         LOAD_SKILL,
         "slack_read_thread",
-        "memory_search",
+        "memory_read",
         "hoot_list_connections",
     ] {
         assert!(after.iter().any(|n| n == name), "{name}");

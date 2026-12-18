@@ -4,15 +4,12 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 pub fn config() -> Config {
     Config {
         threads: Default::default(),
-        notes: Default::default(),
-        consolidation: Default::default(),
-        semantic: Default::default(),
         limits: Default::default(),
         team_id: "T1".into(),
         app_id: "A1".into(),
@@ -392,9 +389,6 @@ pub struct FakeProviders {
     pub fail_issues: AtomicBool,
     pub fail_unexpected: AtomicBool,
     pub fail_logs: AtomicBool,
-    pub embed_calls: AtomicUsize,
-    pub embed_delay_ms: AtomicU64,
-    pub embed_fail: AtomicBool,
     pub external: Mutex<Vec<String>>,
 }
 #[async_trait]
@@ -702,50 +696,6 @@ impl Providers for FakeProviders {
             json!({"choices":[choice],"model":request["model"],"id":"simulated",
             "usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"cost":cost}}),
         )
-    }
-    async fn embed(&self, key: &str, request: &Value) -> Result<Value> {
-        ensure!(
-            !key.is_empty() && !self.embed_fail.load(Ordering::Relaxed),
-            "embedding unavailable"
-        );
-        self.embed_calls.fetch_add(1, Ordering::SeqCst);
-        let delay = self.embed_delay_ms.load(Ordering::SeqCst);
-        if delay > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-        }
-        let dims = request["dimensions"].as_u64().unwrap_or(4).clamp(1, 64) as usize;
-        let input = request["input"][0]
-            .as_str()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let groups: &[&[&str]] = &[
-            &[
-                "invoice", "invoices", "billing", "receipt", "receipts", "payment", "payments",
-            ],
-            &["session", "sessions", "redis", "cache", "cached"],
-            &[
-                "login",
-                "logins",
-                "auth",
-                "authentication",
-                "token",
-                "tokens",
-            ],
-        ];
-        let mut vector = vec![0.0f64; dims];
-        for (i, group) in groups.iter().enumerate().take(dims) {
-            if group.iter().any(|word| input.contains(word)) {
-                vector[i] = 1.0;
-            }
-        }
-        if vector.iter().all(|v| *v == 0.0) {
-            vector[0] = 0.01;
-        }
-        Ok(json!({
-            "model": request["model"],
-            "data": [{"index": 0, "embedding": vector}],
-            "usage": {"prompt_tokens": 6, "total_tokens": 6},
-        }))
     }
 }
 

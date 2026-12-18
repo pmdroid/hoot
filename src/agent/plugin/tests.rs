@@ -1048,8 +1048,12 @@ async fn corrected_sdk_enum_still_requires_live_access() {
 fn memory_reads_use_the_local_budget() {
     let offer = Offer::default();
     assert!(matches!(
-        offer.validate("memory_search", r#"{"query":"billing"}"#),
+        offer.validate("memory_read", "{}"),
         Some(Effect::Local)
     ));
-    assert!(offer.validate("memory_search", "{}").is_none());
+    assert!(
+        offer
+            .validate("memory_read", r#"{"channel":"C1"}"#)
+            .is_none()
+    );
 }

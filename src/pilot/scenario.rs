@@ -7,7 +7,7 @@
 //! ```text
 //! let s = Scenario::new(db).await?;
 //! s.script_reply("The Goembed repository lives in sample-api.");
-//! let run = s.ask(1, "U1", "Where does Goembed live?").await?;
+//! s.ask(1, "U1", "Where does Goembed live?").await?;
 //! assert_eq!(s.receipts()[0].root, "100.000001");
 //! assert_eq!(s.model_inputs()[0].actor, "U1");
 //! s.advance(2 * 24 * 3600).await?;
@@ -16,15 +16,12 @@
 use super::*;
 use crate::{
     agent::{Catalog, fixture_manifest},
-    notes::{self, maintenance::Draft},
     telemetry::capture::{Capture, Guard},
 };
-use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
 pub(super) const PLUGIN: &str = "memo_fixture";
-pub(super) const CANARY: &str = "PRIVATE-CANARY-4081";
 
 #[derive(Clone)]
 pub(super) struct ModelInput {
@@ -79,7 +76,6 @@ impl Scenario {
     }
     pub(super) fn script_reply(&self, text: &str) { self.script(super::smart_reply(text)); }
     pub(super) fn script_calls(&self, calls: &[(&str, Value)]) { self.script(super::batch(calls)); }
-    pub(super) fn script_extraction(&self, batch: Value) { let reply = crate::worker::learning_reply(batch); self.script(reply["choices"][0].clone()); }
     pub(super) async fn ask(&self, n: u32, actor: &str, text: &str) -> Result<uuid::Uuid> {
         let start = self.pilot.providers.prompts.lock().unwrap().len();
         let id = self.pilot.ask(n, actor, text).await?;
@@ -108,45 +104,9 @@ impl Scenario {
             .execute(&self.pilot.app.db).await?;
         Ok(())
     }
-    pub(super) async fn note(&self, path: &str) -> Result<Option<notes::File>> {
-        let w: Workspace = sqlx::query_as("SELECT * FROM channel_workspace WHERE channel='C1'")
-            .fetch_one(&self.pilot.app.db).await?;
-        let scope = notes::Scope::Channel { channel: "C1".into(), revision: w.scope_revision };
-        notes::Audience { scope: &scope, actor: "U1", pinned: None }
-            .read(&self.pilot.app, path).await.map_err(|_| anyhow::anyhow!("note read denied"))
-    }
-    pub(super) async fn seed_note(&self, path: &str, markdown: &str, plugin: &str) -> Result<()> {
-        let now = clock(&self.pilot.app).await?;
-        let w: Workspace = sqlx::query_as("SELECT * FROM channel_workspace WHERE channel='C1'")
-            .fetch_one(&self.pilot.app.db).await?;
-        let scope = notes::Scope::Channel { channel: "C1".into(), revision: w.scope_revision };
-        let audience = notes::Audience { scope: &scope, actor: "U1", pinned: None };
-        let grant = w.grant(plugin, Access::Read).cloned().ok_or_else(|| anyhow::anyhow!("missing grant"))?;
-        let source = notes::Source {
-            actor: Some("U1".into()), run: uuid::Uuid::new_v4(), scope: scope.clone(),
-            grants: vec![grant], team_id: "T1".into(), app_id: "A1".into(), generation: 1,
-            event_micros: None, verified_at: now, expires_at: now + Duration::days(1),
-        };
-        let ticket = crate::worker::TEST_MAINTENANCE.admit(&self.pilot.app, &audience, path, source)
-            .await.map_err(|_| anyhow::anyhow!("note admission denied"))?;
-        crate::worker::TEST_MAINTENANCE.publish(&self.pilot.app, &audience, &ticket, Draft {
-            link: None, title: "Fixture canary".into(), markdown: markdown.into(), expected: None,
-            expires_at: now + Duration::days(2),
-        }).await.map_err(|_| anyhow::anyhow!("note publish failed"))?;
-        Ok(())
-    }
-    pub(super) async fn revoke(&self, plugin: &str) -> Result<()> {
-        sqlx::query("UPDATE channel_grants SET approved=false WHERE plugin_id=$1").bind(plugin)
-            .execute(&self.pilot.app.db).await?;
-        Ok(())
-    }
     pub(super) fn assert_logs_safe(&self, secrets: &[&str]) { self.logs.assert_safe(secrets); }
 }
 
-#[rustfmt::skip]
-async fn clock(app: &App) -> Result<DateTime<Utc>> {
-    Ok(sqlx::query_scalar("SELECT clock_timestamp()").fetch_one(&app.db).await?)
-}
 #[rustfmt::skip]
 fn catalog() -> Result<Arc<Catalog>> {
     let mut m = fixture_manifest();
@@ -186,9 +146,8 @@ async fn installation_pool(db: PgPool) -> Result<PgPool> {
             handoff_selections, handoff_destinations, channel_settings, channel_invitations,
             plugin_credentials, channel_grants, plugin_settings, plugin_setup_candidates,
             plugin_setup_reads, visual_artifacts, plugin_oauth_state, plugin_oauth_clients,
-            plugin_grants, plugin_write_receipts, note_scopes, note_files, note_revisions,
-            note_deletions, note_operations, channel_action_policy, channel_action_runs,
-            mcp_context, note_maintenance, ticks TO {role};
+            plugin_grants, plugin_write_receipts, memory_documents, memory_dm_receipts,
+            channel_action_policy, channel_action_runs, mcp_context, ticks TO {role};
         GRANT SELECT ON channel_workspace TO {role};
         GRANT SELECT, INSERT, UPDATE, DELETE ON plugin_workers TO {role};
         GRANT SELECT, INSERT ON plugin_provenance, plugin_notices TO {role};
@@ -220,26 +179,6 @@ async fn fixture_fails_on_unexpected_outbound_request() {
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 #[rustfmt::skip]
-async fn default_install_recalls_without_any_vector_provider(db: PgPool) -> Result<()> {
-    // The default stack needs OpenRouter chat and Slack only: no embedding or
-    // vector service is configured, contacted or required for recall.
-    let s = Scenario::new(db).await?;
-    s.script_reply("I will remember that.");
-    s.ask(1, "U1", "Remember that checkout uses Postgres").await?;
-    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files").fetch_one(&s.pilot.app.db).await?, 1);
-    s.script_reply("Checkout uses Postgres.");
-    s.ask(2, "U2", "What does checkout use?").await?;
-    let inputs = s.model_inputs();
-    assert_eq!(inputs.len(), 2);
-    assert!(inputs[1].request.to_string().contains("checkout uses Postgres"));
-    assert_eq!(s.invocations(), Invocations { model: 2, provider: 0, slack: 2 });
-    s.assert_logs_safe(&["checkout uses Postgres"]);
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-#[rustfmt::skip]
 async fn threads_workers_clock_plugin_and_duplicate_delivery(db: PgPool) -> Result<()> {
     let s = Scenario::new(db).await?;
     let channels: Vec<String> = sqlx::query_scalar("SELECT channel FROM channel_settings WHERE channel LIKE 'C%' ORDER BY channel")
@@ -248,7 +187,7 @@ async fn threads_workers_clock_plugin_and_duplicate_delivery(db: PgPool) -> Resu
     // Scripted Rig reply with one fake-plugin invocation, captured for U1.
     s.script_calls(&[("memo_fixture_count_words", json!({"text":"alpha beta"}))]);
     s.script_reply("The repository count is two words.");
-    let run = s.ask(1, "U1", "The checkout repository uses Redis.").await?;
+    s.ask(1, "U1", "The checkout repository uses Redis.").await?;
     let inputs = s.model_inputs();
     assert_eq!(inputs.len(), 2);
     assert!(inputs.iter().all(|i| i.actor == "U1" && i.channel == "C1" && i.root == "100.000001"));
@@ -268,54 +207,25 @@ async fn threads_workers_clock_plugin_and_duplicate_delivery(db: PgPool) -> Resu
     assert_eq!((receipts[1].actor.as_str(), receipts[1].root.as_str(), receipts[1].text.as_str()), ("U2", "100.000001", "The Goembed repository lives in sample-api."));
     // Second worker opens the seeded note, answers a fresh thread and keeps
     // C3/D1 out. The stored instruction is data, never a provider write.
-    super::recall::seed(&s.pilot, run).await?;
+    super::recall::seed(&s.pilot, "Goembed lives in sample-api.").await?;
     let job = super::recall::another_thread(&s.pilot, 20).await?;
-    let found = crate::recall::lookup(&s.replica, &job, "Goembed", Some(super::recall::PATH), 2048).await.expect("second worker recalls");
-    assert!(found.contains("sample-api"));
+    let (_, doc) = crate::notes::job_document(&s.replica, &job).await.expect("second worker recalls");
+    assert!(doc.markdown.contains("sample-api"));
     for channel in ["C3", "D1"] {
         let other = Job { channel: channel.into(), ..job.clone() };
-        assert!(crate::recall::lookup(&s.replica, &other, "Goembed", Some(super::recall::PATH), 2048).await.is_none());
+        assert!(crate::notes::job_document(&s.replica, &other).await.is_err());
     }
     s.script_reply("Goembed lives in sample-api.");
     worker::process(&s.replica, &job).await?;
     s.pilot.step(Stage::Send).await?;
     assert_eq!(s.receipts().len(), 3);
     assert!(s.pilot.providers.prompts.lock().unwrap().last().unwrap().to_string().contains("sample-api"));
-    // The learning fake reply and invocation accounting share the fixture.
-    s.script_extraction(json!({"candidates":[]}));
-    assert_eq!(crate::worker::learn_one(&s.pilot.app).await, Some("skipped"));
-    assert_eq!(s.invocations(), Invocations { model: 5, provider: 0, slack: 3 });
-    // Duplicate DM delivery consumes one deterministic operation key.
-    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM note_operations WHERE consumed").fetch_one(&s.pilot.app.db).await?;
+    assert_eq!(s.invocations(), Invocations { model: 4, provider: 0, slack: 3 });
     let mut dm = super::question(30, "U2", "Remember that I use Gmail for email");
     dm.channel = "D1".into();
-    assert!(worker::direct_message(&s.pilot.app, &dm).await?.unwrap().contains("saved"));
-    assert!(worker::direct_message(&s.replica, &dm).await?.is_none());
-    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM note_operations WHERE consumed").fetch_one(&s.pilot.app.db).await?;
-    assert_eq!(after, before + 1);
-    // Advancing fixture time excludes the expired file.
-    assert!(s.note(super::recall::PATH).await?.is_some());
+    assert!(crate::notes::direct_message(&s.pilot.app, &dm).await?.unwrap().contains("Updated"));
+    assert!(crate::notes::direct_message(&s.replica, &dm).await?.is_none());
     s.advance(2 * 24 * 3600).await?;
-    assert!(s.note(super::recall::PATH).await?.is_none());
     s.assert_logs_safe(&["sample-api", "alpha beta", "Gmail"]);
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-#[rustfmt::skip]
-async fn revoked_fixture_grant_keeps_canary_out_of_captured_request(db: PgPool) -> Result<()> {
-    let s = Scenario::new(db).await?;
-    let path = "services/canary.md";
-    s.seed_note(path, &format!("Goembed lives in {CANARY}."), PLUGIN).await?;
-    assert!(s.note(path).await?.unwrap().current.markdown.contains(CANARY));
-    s.revoke(PLUGIN).await?;
-    assert!(s.note(path).await?.is_none());
-    s.script_reply("I cannot see that channel note.");
-    s.ask(1, "U1", "Where does Goembed live?").await?;
-    let inputs = s.model_inputs();
-    assert_eq!(inputs.len(), 1);
-    assert!(inputs.iter().all(|i| !i.request.to_string().contains(CANARY)));
-    s.assert_logs_safe(&[CANARY]);
     Ok(())
 }

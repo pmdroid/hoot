@@ -64,8 +64,6 @@ pub struct App {
     pub setup: Arc<settings::setup::Setup>,
     /// The reviewed tool manifest compiled into this binary.
     pub(crate) tools: Arc<agent::Catalog>,
-    /// Optional semantic embedder. Never called while semantic recall is off.
-    pub(crate) embeddings: Arc<dyn recall::semantic::Embedder>,
 }
 
 impl App {
@@ -105,7 +103,6 @@ impl App {
             renderer: Arc::new(artifacts::Chromium),
             setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
-            embeddings: Arc::new(recall::semantic::RigEmbedder),
         })
     }
 }
@@ -121,7 +118,6 @@ pub async fn initialize(app: &App) -> Result<()> {
           channel=CASE WHEN workspace.generation < $2 THEN '' ELSE workspace.channel END,
           scope_revision=workspace.scope_revision+(workspace.generation < $2)::int,
           revision=workspace.revision+(workspace.generation < $2)::int,
-          workspace_memory=CASE WHEN workspace.generation < $2 THEN false ELSE workspace.workspace_memory END,
           request_cost_micros=CASE WHEN workspace.generation < $2 THEN NULL ELSE workspace.request_cost_micros END,
           request_timeout_secs=CASE WHEN workspace.generation < $2 THEN NULL ELSE workspace.request_timeout_secs END,
           request_limits_revision=CASE WHEN workspace.generation < $2 THEN 0 ELSE workspace.request_limits_revision END,

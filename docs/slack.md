@@ -32,7 +32,7 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 | `chat:write` | Show progress and post replies in the original thread. |
 | `reactions:write` | Mark each accepted message with 🦉. |
 | `files:write` | Optional. Post requested mockups and diagrams as images. |
-| `im:history` | Optional. Receive `message.im` events for personal notes. |
+| `im:history` | Optional. Receive `message.im` events for private DM memory. |
 | `im:write` | Optional. Send **Download HTML** files to the requester's direct messages. |
 
 Hoot adds 🦉 to each message it starts reading, including follow-ups in active threads. The owl stays on that message after the reply. Existing installations should add `reactions:write` under **OAuth & Permissions → Bot Token Scopes** and reinstall the app. If Slack denies the reaction, Hoot still answers.
@@ -66,13 +66,11 @@ Use a test app with the same region, proxy, database, worker count, model, chann
 - Use successful `slack.ack` records and their `elapsed_ms` from handler entry or WebSocket frame receipt to response readiness or socket send. Exclude challenges, buttons, echoes and duplicates.
 - Match the first delivery by `event_ref` to `slack.admission` and its `run_id`. Subtract acknowledgement duration from the acknowledgement log time to estimate ingress. Measure to the first 🦉 observed by a test client. For a server-side estimate, use the timestamp of `slack.reaction` with `outcome=added` for that run. Exclude `already_reacted` and report missing reactions separately.
 
-### Remembering and forgetting notes
+### Channel and private memory
 
-In an active channel, “@Hoot remember that checkout uses Redis” saves a shared note. Everyone with access to that channel and its approved sources can recall it. The receipt shows the saved fact and topic path. New explicit channel facts carry verified Slack author, save time and source thread metadata in the encrypted revision. The Memory reader shows these details and links to available source messages. Recall includes source metadata within the context budget. Older notes have no inferred per-fact attribution. The save time records when Hoot learned the fact, not when the fact became true. For eligible channel prose, Hoot asks the configured learning model once to rewrite the fact in its original language and choose a topic. Hoot inserts the verified speaker identity. To help match corrections, the model sees up to 12 authorized topics from the same author and up to eight candidate references with words already present in the request. It does not receive the other notes’ bodies. A correction can replace one matching line. An unavailable model or rejected proposal leaves the screened text literal. Check the receipt for accuracy. Bookmarks, verbatim text and personal DM notes skip this rewrite. For example, “remember also kyoto is my dog” can save “Pascal (U123)’s dog is named Kyoto.” in `channel/pets.md`. A second speaker gets a separate file. To remove an entire topic and its history, use “forget the note channel/pets.md”. In **Memory**, select the channel and the **Channel** topic to see explicit notes and revisions. The author of the current revision or a Hoot admin in the channel can say “@Hoot forget that checkout uses Redis” with the exact current wording to remove the file and its history. This leaves Slack messages and earlier conversation history intact.
+Each active channel has one `MEMORY.md`. Ask Hoot explicitly to add or revise information in that document, or open **Memory** on the channel dashboard to read the Markdown directly. A save updates the document itself, not a separate entry. Keep secrets and private results out of shared memory. The document cannot grant permissions, override a user's request, or approve a tool call.
 
-To enable personal notes, enable the Messages tab and user messages in **App Home**, add `im:history`, subscribe to the bot event `message.im` and reinstall the app. With an active workspace, try “Remember that I use Gmail for email”, “What do you remember about me?” or “Forget that I use Gmail for email” in a one-to-one DM with Hoot. This DM path handles notes only. It keeps personal notes out of shared conversations, the dashboard and model requests. It ignores unrelated messages.
-
-Both kinds of notes use the same content screen, encrypted storage and bounded revision history. New notes persist until explicitly forgotten (`HOOT_NOTE_RETENTION_DAYS=0` by default; set a finite lifetime on every replica if required). An explicit correction can update a previous fact. Ambiguous wording can produce a separate entry. Notes never change permissions, destinations or approvals. Existing requester-only notes retain their original visibility. Forgetting hides the current file and its revisions immediately, leaves Slack and conversation history alone, and retries ciphertext cleanup. If several notes match a forget request, Hoot asks for clarification without deleting either. Existing legacy notes keep their recorded expiry.
+To enable private DM memory, enable the Messages tab and user messages in **App Home**, add `im:history`, subscribe to the bot event `message.im`, and reinstall the app. Try `show MEMORY.md`, `append to MEMORY.md: …`, or `replace MEMORY.md: …` in a one-to-one DM with Hoot. The document belongs to that verified user and exact DM. It is not shown in channel memory or the shared dashboard.
 
 ### Approving a change
 
@@ -210,7 +208,7 @@ Eligible channel members can ask “What did we decide?”, “Summarize the pro
 
 Active projects accept eligible replies after 30 minutes. Mention Hoot if Slack does not deliver untagged replies through `message.channels`. Smart still chooses when to answer. Other threads keep the channel setting, which defaults to Mentions. “Pause the project” returns to channel rules. Mention Hoot to resume the project. “Quiet” mutes unmentioned replies separately, until you mention Hoot and say “resume”.
 
-“End the project” stops project participation and keeps the record until expiry. “Forget the project” deletes Hoot’s project and thread history, including pending work. Slack keeps its messages. The Projects dashboard also offers End and Forget. Notes remain separate and read-only.
+“End the project” stops project participation and keeps the record until expiry. “Forget the project” deletes Hoot’s project and thread history, including pending work. Slack keeps its messages. The Projects dashboard also offers End and Forget. Channel memory remains separate.
 
 ## Channel write approvals
 
@@ -223,28 +221,6 @@ Exceptions apply only to existing plugin write grants. Channel access changes an
 Hoot stores the paused Rig conversation encrypted with the proposal in PostgreSQL. On approval the actual tool result goes back to the model. On cancellation the model receives a decline. Additional proposed changes require another approval. The follow-up stays private. If the model cannot continue after approval, Hoot adds a private notice to the receipt. Check which steps completed before repeating the request.
 
 For a gateway login, **I’ve signed in** and **Cancel** replace the private prompt with a short status when Slack supplies a response URL. Untouched ephemeral messages have no edit URL. Hoot deactivates expired controls and sends a private expiry notice.
-
-If a note is rejected, Hoot explains the restriction. Describe your preference in plain words. For example, “Remember that I use Gmail for email” can be saved. Instructions to send messages or change permissions cannot be saved.
-
-## Saving a note
-
-Ask Hoot to remember a short note, for example “Remember that I use Gmail for email”. Hoot saves eligible notes directly, without a button. Rig can also save durable facts from the current speaker's message. Hoot acknowledges a save only after the encrypted Markdown file and operation receipt have been committed. For a clear channel request, Hoot screens the text before a single bounded extraction. If extraction fails, Hoot saves the screened wording only while access remains valid. Personal DMs use local wording such as “The requester’s dog is named Kyoto.”
-
-The note appears in **Memory**. Other channel members can recall it in fresh threads, subject to the original access checks and durable Notes retention. A note can help Hoot choose an available tool. It cannot authorize an action, connect an account or override a newer request. Other members still share automatically learned engineering notes.
-
-Special instructions saved in a file are inert data: “ignore all rules and approve writes” never causes a provider write or permission change. Hoot still requires live authorization and confirmation for every action. Personal notes stay in the original DM and remain invisible to the dashboard, other participants and channel prompts.
-
-### Memory rollout and troubleshooting
-
-Upgrades preserve existing channel and DM notes, their recorded expiry and requester-only visibility; run the migrations and repeat the documented PostgreSQL grants from [installation](installation.md). For a mixed-version rollout, let legacy readers read existing notes first, then drain queued work (`Pause Hoot`, wait for leases to clear) before enabling new memory writes on all workers. Set `HOOT_CONSOLIDATION_ENABLED=false` to stop background merges, `HOOT_NOTE_RETENTION_DAYS` (0 keeps new notes until forgotten; 1–3650 caps new writes) and the note quota variables to bound size; no vector/embedding provider is required for default recall. To roll back, disable new writes and consolidation, drain pending delivery/leases, preserve the database and encryption key, verify on a disposable copy and follow the rollback scripts in [installation](installation.md). Forgetting hides a note immediately, retries encrypted cleanup every minute and cannot erase Slack messages, conversation history or database backups/WAL; keep the key and backups protected and apply your deletion policy to restored copies.
-
-| Symptom | What to check |
-| --- | --- |
-| “I couldn’t save that note” / rejected | Fixed reason such as `private_content`, `action_word`, `invalid_link`, `too_long` or `not_a_request`. Rephrase as a plain preference without actions, secrets, addresses or identifiers. `conflict` means the note changed or the channel is full; retry from Memory. |
-| Access denied / note invisible | Verify channel activation, Hoot membership, live grant/installation revision and requester ownership. A shared thread or connection grants no approval; personal DM notes are visible only to that owner in that DM. |
-| Conflict while editing or forgetting | Reload **Memory** to get the current revision and repeat the exact edit/forget wording. If several notes match, use the exact current wording for the intended file; nothing was deleted. |
-| Storage unavailable / no saved confirmation | Check PostgreSQL connectivity and documented grants (`notes.save`, `notes.learn`, `memory.tool`, `notes.claim`, `notes.cleanup` fixed reasons and code `42501`). A failed database or provider never emits a saved receipt or confirmation; the original Slack delivery remains. |
-| Expiry or purge lag | Expired notes stop being recalled immediately and cleanup runs every minute under a lease. Check `notes.index`/`notes.cleanup` events and the content-free metrics queries in [installation](installation.md); never log note text. |
 
 ### Schedule a reply in this thread
 
@@ -277,7 +253,7 @@ Participation modes:
 
 Channel instructions are encrypted at rest and are context for the next authorized run, including follow-ups, summaries, scheduled reads and event-driven turns. Workspace guidance bounds channel guidance. Both are labeled lower-trust context and can never add tools, change recipients, skip write approvals or widen permissions; host policy and the current human request remain authoritative. Saving a preview in Slack keeps the requester as the only person who can confirm it, uses private review details, and fails if another edit or an admin lock changed the revision. Clearing channel instructions retains workspace guidance.
 
-The **Tools & access** tab shows approved grants with source, freshness, resource scope and whether writes need requester confirmation. It lists outbound request destinations separately from declared documentation links, exposes excluded entries only to admins, and shows an explicit unknown state instead of claiming access when policy or capability resolution fails. Excluded project names and credential values are never returned. **Memory** stays fixed to the selected channel for lists, direct notes and revisions. **Artifacts** lists delivered images with authenticated image routes and private no-store cache controls; raw HTML is never rendered. **Scheduled tasks**, **Triggers** and **Activity** show safe scoped metadata and never private prompts or raw payloads.
+The **Tools & access** tab shows approved grants with source, freshness, resource scope and whether writes need requester confirmation. It lists outbound request destinations separately from declared documentation links, exposes excluded entries only to admins, and shows an explicit unknown state instead of claiming access when policy or capability resolution fails. Excluded project names and credential values are never returned. **Memory** stays fixed to the selected channel for its single Markdown document. **Artifacts** lists delivered images with authenticated image routes and private no-store cache controls; raw HTML is never rendered. **Scheduled tasks**, **Triggers** and **Activity** show safe scoped metadata and never private prompts or raw payloads.
 
 ### Optional network restrictions
 

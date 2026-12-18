@@ -14,10 +14,10 @@ export class ApiError extends Error {
 // A request belongs to the current page, even if a picker has a shorter
 // lifetime. A late response must never re-enable a channel after a pause.
 export function client(page: AbortSignal, csrf?: string): Request {
-  return async <T>(path: string, body?: object | null, extra?: AbortSignal) => {
+  return async <T>(path: string, body?: object | null, extra?: AbortSignal, method?: "PUT") => {
     const headers = new Headers({ Accept: "application/json" });
-    const post = body !== undefined;
-    if (post) {
+    const write = method !== undefined || body !== undefined;
+    if (write) {
       if (!csrf) throw new ApiError(403, "Please sign in to continue.");
       headers.set("X-CSRF-Token", csrf);
     }
@@ -26,7 +26,7 @@ export function client(page: AbortSignal, csrf?: string): Request {
     const response = await fetch("/api/" + path, {
       headers,
       signal,
-      method: post ? "POST" : "GET",
+      method: method ?? (write ? "POST" : "GET"),
       body: body == null ? undefined : JSON.stringify(body),
       credentials: "same-origin",
       mode: "same-origin",

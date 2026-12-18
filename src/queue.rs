@@ -207,7 +207,7 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
         let stopped = sqlx::query(
             "UPDATE queue_runs SET stage='cancelled', token=NULL, lease_until=NULL,
                 text='', answer=NULL, slack_parts=NULL, proposal=NULL, proposal_until=NULL,
-                learn_pending=false, handoff_evidence=false
+                handoff_evidence=false
              WHERE id=(
                 SELECT id FROM queue_runs
                 WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4
@@ -377,7 +377,7 @@ pub(crate) async fn native_stop(
     sqlx::query(
         "UPDATE queue_runs SET stage='cancelled',token=NULL,lease_until=NULL,text='',
             answer=NULL,slack_parts=NULL,proposal=NULL,proposal_until=NULL,
-            learn_pending=false,handoff_evidence=false,mcp_ticket=NULL,mcp_sealed=NULL,
+            handoff_evidence=false,mcp_ticket=NULL,mcp_sealed=NULL,
             mcp_choice=NULL,mcp_until=NULL
          WHERE id=$1 AND stage IN ('read','send')",
     )
@@ -671,7 +671,7 @@ pub(crate) async fn complete_turn(
         "WITH owned AS MATERIALIZED (
             SELECT id,lease_until FROM queue_runs WHERE id=$1 AND token=$2 FOR UPDATE
          )
-         UPDATE queue_runs r SET stage='send', slack_parts=CASE WHEN r.proposal IS NULL THEN $6::jsonb END, answer=$3, learn_pending=$4, handoff_evidence=$4, recalled=$5, token=NULL, lease_until=NULL,
+         UPDATE queue_runs r SET stage='send', slack_parts=CASE WHEN r.proposal IS NULL THEN $6::jsonb END, answer=$3, handoff_evidence=$4, recalled=$5, token=NULL, lease_until=NULL,
             attempts=0, ready_at=now()
          FROM owned, channel_workspace w WHERE r.id=owned.id AND r.token=$2 AND r.stage='read'
             AND owned.lease_until > clock_timestamp() AND r.expires_at > clock_timestamp()
@@ -865,10 +865,7 @@ async fn record_receipt(
     .fetch_one(&mut *tx)
     .await?;
     let result = sqlx::query(
-        "UPDATE queue_runs SET stage='sent', slack_parts=NULL, reply_seq=$2, reply_ts=$3, token=NULL, lease_until=NULL,
-            learn_pending=(learn_pending AND NOT scheduled AND admitted AND channel LIKE 'C%' AND watch_parent IS NULL
-             AND proposal IS NULL AND ts NOT LIKE 'button:%' AND grants IS NOT NULL
-             AND btrim(answer)<>'' AND btrim($3)<>'' AND edit_of IS NULL)
+        "UPDATE queue_runs SET stage='sent', slack_parts=NULL, reply_seq=$2, reply_ts=$3, token=NULL, lease_until=NULL
          WHERE id=$1 AND ($4::uuid IS NULL OR (token=$4 AND lease_until > clock_timestamp()))",
     )
     .bind(id)
@@ -1012,7 +1009,7 @@ pub async fn cleanup(app: &App) -> Result<()> {
         sqlx::query(stmt).bind(&app.config.team_id).execute(&app.db).await?;
     }
     crate::plan::cleanup(app).await?;
-    crate::notes::maintain(app).await
+    crate::notes::cleanup(app).await
 }
 
 // A queued question must enter through retained(), even when Slack still
@@ -1137,24 +1134,6 @@ mod tests {
         late.text = "stop".into();
         assert!(!admit(&app, &late).await?);
         confirm(&app, &response, "6.0").await?;
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires disposable PostgreSQL"]
-    async fn note_cleanup_failure_does_not_retain_expired_chat(pool: PgPool) -> Result<()> {
-        let app = active(pool).await?;
-        assert!(admit(&app, &event("U1", "1.0", "1.0")).await?);
-        sqlx::raw_sql(
-            "UPDATE queue_runs SET expires_at=now()-interval '1 second'; DROP TABLE note_files",
-        )
-        .execute(&app.db)
-        .await?;
-        assert!(cleanup(&app).await.is_err());
-        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_runs")
-            .fetch_one(&app.db)
-            .await?;
-        assert_eq!(remaining, 0);
         Ok(())
     }
 

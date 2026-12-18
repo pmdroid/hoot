@@ -19,11 +19,6 @@ mod plans;
 mod projects;
 mod scenario;
 mod signals;
-pub(crate) async fn channel_fixture(db: PgPool) -> (App, Arc<FakeSlack>) {
-    let pilot = Pilot::new(db).await.unwrap();
-    (pilot.app, pilot.slack)
-}
-
 struct Pilot {
     app: App,
     slack: Arc<FakeSlack>,
@@ -323,7 +318,7 @@ async fn native_result_rechecks_access_before_result_prompt(db: PgPool) -> Resul
 async fn revoked_member_receives_no_derived_answer(db: PgPool) -> Result<()> {
     let mut p = Pilot::new(db).await?;
     p.connected().await?;
-    recall::seed(&p, uuid::Uuid::new_v4()).await?;
+    recall::seed(&p, "Goembed lives in sample-api.").await?;
     p.providers
         .choices
         .lock()
@@ -1052,7 +1047,12 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
     ] {
         assert!(!offers(0, op) && offers(from, op), "{op}");
     }
-    assert!(tools.iter().any(|t| t["function"]["name"] == "memory_write"));
+    assert!(tools.iter().any(|t| t["function"]["name"] == "memory_read"));
+    assert!(
+        !tools
+            .iter()
+            .any(|t| t["function"]["name"] == "memory_write")
+    );
     assert!(!tools.iter().any(|t| t["function"]["name"] == "memory_save"));
     assert_eq!(
         tools
@@ -2386,64 +2386,6 @@ mod grants;
 
 mod recall;
 mod visuals;
-
-#[sqlx::test]
-#[ignore = "requires disposable PostgreSQL"]
-async fn slack_answers_precede_automatic_repository_learning(db: PgPool) -> Result<()> {
-    let pilot = Pilot::new(db).await?;
-    let app = &pilot.app;
-    for (n, text, value) in [
-        (1, "Checkout lives in example/old.", "example/old"),
-        (
-            2,
-            "Actually, checkout moved to example/payments.",
-            "example/payments",
-        ),
-    ] {
-        assert!(queue::admit(app, &question(n, "U1", text)).await?);
-        pilot
-            .providers
-            .choices
-            .lock()
-            .unwrap()
-            .push_back(json!({"finish_reason":"stop",
-            "message":{"role":"assistant","content":"Thanks for the update."}}));
-        pilot.step(Stage::Read).await?;
-        assert_eq!(worker::learn_one(app).await, None);
-        pilot.step(Stage::Send).await?;
-        assert_eq!(pilot.slack.sent.lock().unwrap().len(), n as usize);
-        pilot.providers.choices.lock().unwrap().push_back(json!({"finish_reason":"tool_calls",
-            "message":{"role":"assistant","tool_calls":[{"id":"out","type":"function","function":{"name":"submit","arguments":json!({"candidates":[{"kind":"repository","subject":"checkout","value":value,"correction":n==2,"evidence":text}]}).to_string()}}]}}));
-        assert_eq!(worker::learn_one(app).await, Some("published"));
-        assert_eq!(worker::learn_one(app).await, None);
-        let prompts = pilot.providers.prompts.lock().unwrap();
-        let prompt = prompts.last().unwrap();
-        let transcript = prompt["messages"][1]["content"].as_str().unwrap();
-        assert!(transcript.contains("Checkout lives in example/old."));
-        assert!(transcript.ends_with(text));
-        assert!(!transcript.contains("Thanks"));
-        assert_eq!(prompt["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(prompt["tools"][0]["function"]["name"], "submit");
-    }
-    let scope = notes::Scope::Channel {
-        channel: "C1".into(),
-        revision: workspace(app).await?.scope_revision,
-    };
-    let audience = notes::Audience {
-        scope: &scope,
-        actor: "U2",
-        pinned: None,
-    };
-    let file = audience
-        .read(app, "services/checkout.md")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(file.current.markdown, "Reported move: example/payments");
-    assert_eq!(file.current.revision, 2);
-    assert_eq!(pilot.slack.sent.lock().unwrap().len(), 2);
-    Ok(())
-}
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]

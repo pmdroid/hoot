@@ -342,11 +342,11 @@ pub(super) async fn dispatch(app: &App, payload: &Value) -> Result<Option<String
             }
             Some(Incoming::Personal(event)) => {
                 // Commit encrypted state before acknowledging the delivery. Never send private text through the channel queue.
-                if let Some(reply) = crate::worker::direct_message(app, &event).await? {
+                if let Some(reply) = crate::notes::direct_message(app, &event).await? {
                     let slack = app.slack.clone();
                     tokio::spawn(async move {
                         if slack.personal_reply(&event.channel, &reply).await.is_err() {
-                            tracing::warn!(event = "notes.dm", outcome = "delivery_failed");
+                            tracing::warn!(event = "memory.dm", outcome = "delivery_failed");
                         }
                     });
                 }

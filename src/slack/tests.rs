@@ -1300,12 +1300,12 @@ async fn signed_events_commit_once_before_ack(db: sqlx::PgPool) -> Result<()> {
         panic!()
     };
     assert!(
-        crate::worker::direct_message(&app, &personal)
+        crate::notes::direct_message(&app, &personal)
             .await?
             .is_none()
     );
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_operations WHERE consumed")
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_dm_receipts")
             .fetch_one(&app.db)
             .await?,
         1

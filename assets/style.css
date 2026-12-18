@@ -379,24 +379,24 @@ input[type=file] { padding: 8px }
 @media (prefers-reduced-motion: reduce) { .toggle input[type=checkbox], .toggle input[type=checkbox]::after { transition: none } }
 
 .memory { overflow-wrap: anywhere }
-.memory-filters { display: grid; grid-template-columns: 2fr 1fr 1fr auto; gap: 12px; align-items: end }
-.memory-filters select {
-  font: inherit; font-weight: 400; color: var(--ink); background: var(--paper);
-  min-width: 0; width: 100%; padding: 10px; height: 43px;
-  border: 1px solid #d9d0e8; border-radius: 8px;
+.memory-document { overflow: hidden }
+.memory-document > .memory-document-header {
+  min-height: 0; padding: 18px 24px; display: flex; align-items: center;
+  justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--line);
 }
-.memory-filters button { min-height: 43px }
-.memory-summary { flex-wrap: wrap; gap: 4px }
-.memory .step:last-child { padding-bottom: 0 }
+.memory-document-header h2 { font: 600 15px ui-monospace, monospace; letter-spacing: -.3px }
+.memory-document-header p { font-size: 13px }
+.memory-document-content { padding: 24px; min-height: 140px }
+.memory-document-content label { font-weight: 600 }
+.memory-document-content textarea {
+  width: 100%; font: 13px/1.65 ui-monospace, monospace; resize: vertical;
+}
+.memory-document-content .memory-empty { color: var(--muted) }
 .memory-body { line-height: 1.65 }
 .memory-body > * + * { margin-top: 12px }
 .memory-body p { color: var(--ink) }
 .memory-body pre { white-space: pre-wrap; background: var(--base); padding: 12px }
 @media (max-width: 700px) {
-  .memory-filters { grid-template-columns: repeat(2, minmax(0, 1fr)) }
-  .memory-filters > :first-child { grid-column: 1 / -1 }
-  .memory .step { display: grid; gap: 5px }
-  .memory .step > span:last-child { display: none }
   header nav { flex-wrap: wrap; height: auto; row-gap: 0 }
   header nav button { min-height: 44px }
 }
@@ -875,20 +875,6 @@ body:has(.app-shell) { padding: 0 }
   background: transparent;
 }
 
-.channel-memory-card {
-  border-radius: 15px;
-  padding: 22px;
-  gap: 12px;
-}
-.channel-memory-card > h2 { font-size: 17px; }
-.channel-memory-card .memory-overview {
-  border: 0;
-  border-top: 1px solid var(--line);
-  border-radius: 0;
-  box-shadow: none;
-  background: transparent;
-  padding: 16px 0;
-}
 /* Connections inventory */
 .connections-content { width: 92%; max-width: 1100px; margin: 32px auto; padding: 0 0 48px }
 .connections-page { display: grid; align-content: start; gap: 10px }

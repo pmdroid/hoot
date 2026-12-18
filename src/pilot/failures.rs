@@ -32,7 +32,7 @@ pub(super) async fn check(
     } else {
         worker::process(&p.app, &job).instrument(span).await?;
     }
-    let eligible: bool = sqlx::query_scalar("SELECT learn_pending FROM queue_runs WHERE id=$1")
+    let eligible: bool = sqlx::query_scalar("SELECT handoff_evidence FROM queue_runs WHERE id=$1")
         .bind(job.id)
         .fetch_one(&p.app.db)
         .await?;
