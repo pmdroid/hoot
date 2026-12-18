@@ -1503,7 +1503,6 @@ function AccessTab({
   const [settingsAttempt, setSettingsAttempt] = useState(0);
   const [grantNotice, setGrantNotice] = useState<string>();
   const [networkNotice, setNetworkNotice] = useState<string>();
-  const [editingApps, setEditingApps] = useState(false);
   const admin = !!data?.admin;
   useEffect(() => {
     if (!admin) return;
@@ -1568,36 +1567,26 @@ function AccessTab({
       <AppAccess entries={entries}>
         {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
           <div className="stack channel-app-manage">
-            <button
-              type="button"
-              className="button"
-              aria-expanded={editingApps}
-              onClick={() => setEditingApps(!editingApps)}
-            >
-              {editingApps ? "Close app editor" : "Edit app permissions"}
-            </button>
-            {editingApps && (
-              <GrantEditor
-                csrf={csrf}
-                channel={channel}
-                entries={entries}
-                plugins={settings.plugins ?? []}
-                revision={settings.revision}
-                compact
-                onChanged={(message) => {
-                  setGrantNotice(message);
-                  retry();
-                  setSettingsAttempt((value) => value + 1);
-                }}
-                onGlobal={onGlobal}
-              />
-            )}
+            <GrantEditor
+              csrf={csrf}
+              channel={channel}
+              entries={entries}
+              plugins={settings.plugins ?? []}
+              revision={settings.revision}
+              compact
+              onChanged={(message) => {
+                setGrantNotice(message);
+                retry();
+                setSettingsAttempt((value) => value + 1);
+              }}
+              onGlobal={onGlobal}
+            />
           </div>
         )}
       </AppAccess>
       {!!data?.links?.length && (
-        <details className="panel pad channel-app-links">
-          <summary>App documentation</summary>
+        <section className="panel pad stack channel-app-links">
+          <h2>App documentation</h2>
           <ul className="plain stack">
             {data.links.map((link, index) => (
               <li key={link.host + ":" + index}>
@@ -1606,7 +1595,7 @@ function AccessTab({
               </li>
             ))}
           </ul>
-        </details>
+        </section>
       )}
       {grantNotice && <p role="status">{grantNotice}</p>}
     </section>
@@ -1738,10 +1727,8 @@ function ChannelNetwork({
   });
   const allowedCount = endpoints.filter(({ allowed }) => allowed === true).length;
   const blockedCount = endpoints.filter(({ allowed }) => allowed === false).length;
-  const [editing, setEditing] = useState(false);
   const [mode, setMode] = useState<ChannelNetworkMode>(currentMode);
   const [selected, setSelected] = useState(currentOrigins);
-  const [newOrigin, setNewOrigin] = useState("");
   const [filter, setFilter] = useState("");
   const [preview, setPreview] = useState<{
     effective_origins?: string[];
@@ -1758,7 +1745,6 @@ function ChannelNetwork({
   const revision = rules?.revision;
   const workspaceRevision = policy.workspace?.revision;
   const choices = candidateOrigins.filter((origin) => {
-    if (selected.includes(origin)) return false;
     const names = endpoints.find((entry) => entry.origin === origin)?.names ?? [];
     return [originLabel(origin), ...names].some((label) =>
       label?.toLowerCase().includes(filter.trim().toLowerCase()),
@@ -1772,19 +1758,18 @@ function ChannelNetwork({
     (mode === "allowlist" &&
       (selected.length !== currentOrigins.length ||
         selected.some((origin) => !currentOrigins.includes(origin))));
-  useUnsavedChanges(editing && dirty);
+  const editable = admin && revision != null;
+  useUnsavedChanges(editable && dirty);
   const path = "channels/" + encodeURIComponent(channel) + "/network";
 
-  function start() {
+  function reset() {
     onEditing();
     setMode(currentMode);
     setSelected(currentOrigins);
-    setNewOrigin("");
     setFilter("");
     setPreview(undefined);
     setError(undefined);
     setStale(false);
-    setEditing(true);
   }
 
   async function submit(saving: boolean) {
@@ -1805,7 +1790,6 @@ function ChannelNetwork({
       );
       if (request.signal.aborted) return;
       if (saving) {
-        setEditing(false);
         setPreview(undefined);
         onChanged("Channel network rules saved.");
       } else if (workspaceRevision != null && response.workspace?.revision == null) {
@@ -1846,118 +1830,109 @@ function ChannelNetwork({
             Limit where approved apps can send requests. Network rules don’t grant app access.
           </p>
         </div>
-        {admin && revision != null && !editing && (
-          <button type="button" className="button" onClick={start}>
-            Edit network rules
-          </button>
-        )}
       </div>
       <div className="channel-network-summary">
         <div className="tight">
-          <strong>{channelNetworkLabels[currentMode]}</strong>
+          <strong>Current rules: {channelNetworkLabels[currentMode]}</strong>
           <small className="muted">{channelNetworkHelp[currentMode]}</small>
         </div>
         <span className="badge">
           {allowedCount} allowed{blockedCount ? ` · ${blockedCount} blocked` : ""}
         </span>
       </div>
-      {editing && (
+      {editable && (
         <div className="stack channel-network-edit">
-          <label className="tight">
-            Channel network mode
-            <select
-              value={mode}
-              disabled={busy}
-              onChange={(event) => {
-                setMode(event.target.value as ChannelNetworkMode);
-                setPreview(undefined);
-                setError(undefined);
-              }}
-            >
-              {(Object.keys(channelNetworkLabels) as ChannelNetworkMode[]).map((value) => (
-                <option value={value} key={value}>
-                  {channelNetworkLabels[value]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <p className="muted">{channelNetworkHelp[mode]}</p>
+          <fieldset className="channel-network-modes" disabled={busy}>
+            <legend>Channel network mode</legend>
+            {(Object.keys(channelNetworkLabels) as ChannelNetworkMode[]).map((value) => (
+              <label key={value}>
+                <input
+                  type="radio"
+                  name="channel-network-mode"
+                  checked={mode === value}
+                  onChange={() => {
+                    onEditing();
+                    setMode(value);
+                    setPreview(undefined);
+                    setError(undefined);
+                  }}
+                />
+                <span className="tight">
+                  <strong>{channelNetworkLabels[value]}</strong>
+                  <small className="muted">{channelNetworkHelp[value]}</small>
+                </span>
+              </label>
+            ))}
+          </fieldset>
           {mode === "allowlist" && (
-            <div className="stack">
-              {selected.length > 0 && (
-                <ul className="plain">
-                  {selected.map((origin) => (
-                    <li className="channel-network-destination" key={origin}>
-                      <span>
-                        <strong>{originLabel(origin)}</strong>
-                        {!candidateOrigins.includes(origin) && (
-                          <small> · No longer allowed by the workspace</small>
-                        )}
-                      </span>
-                      <button
-                        type="button"
-                        className="link"
-                        disabled={busy}
-                        aria-label={`Remove ${originLabel(origin)}`}
-                        onClick={() => {
-                          setSelected(selected.filter((value) => value !== origin));
-                          setPreview(undefined);
-                        }}
-                      >
-                        Remove
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {candidateOrigins.length > 6 && (
+            <section className="stack" aria-label="Choose channel destinations">
+              <div className="tight">
+                <h3>Workspace-approved destinations</h3>
+                <p className="muted">Add the destinations allowed in this channel.</p>
+              </div>
+              {candidateOrigins.length > 0 && (
                 <label className="tight">
                   Filter destinations
                   <input
                     type="search"
                     value={filter}
                     disabled={busy}
-                    onChange={(event) => {
-                      setFilter(event.target.value);
-                      setNewOrigin("");
-                    }}
+                    onChange={(event) => setFilter(event.target.value)}
                     placeholder="Search by app or domain"
                   />
                 </label>
               )}
-              <div className="channel-network-picker">
-                <label className="tight">
-                  Choose a destination
-                  <select
-                    value={newOrigin}
-                    disabled={busy}
-                    onChange={(event) => setNewOrigin(event.target.value)}
-                  >
-                    <option value="">Select a workspace-approved destination</option>
-                    {choices.map((origin) => {
-                      const endpoint = endpoints.find((entry) => entry.origin === origin);
-                      return (
-                        <option value={origin} key={origin}>
-                          {originLabel(origin)}
-                          {endpoint?.names.length ? " · " + endpoint.names.join(", ") : ""}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </label>
-                <button
-                  type="button"
-                  className="button"
-                  disabled={!newOrigin || busy || !choices.includes(newOrigin)}
-                  onClick={() => {
-                    setSelected([...selected, newOrigin]);
-                    setNewOrigin("");
-                    setPreview(undefined);
-                  }}
-                >
-                  Add destination
-                </button>
-              </div>
+              {(choices.length > 0 ||
+                selected.some((origin) => !candidateOrigins.includes(origin))) && (
+                <ul className="plain">
+                  {[
+                    ...choices,
+                    ...selected.filter((origin) => !candidateOrigins.includes(origin)),
+                  ].map((origin) => {
+                    const endpoint = endpoints.find((entry) => entry.origin === origin);
+                    const added = selected.includes(origin);
+                    return (
+                      <li className="channel-network-destination" key={origin}>
+                        <span className="tight">
+                          <strong>{originLabel(origin)}</strong>
+                          {!candidateOrigins.includes(origin) ? (
+                            <small>No longer allowed by the workspace</small>
+                          ) : (
+                            !!endpoint?.names.length && (
+                              <small className="muted">{endpoint.names.join(", ")}</small>
+                            )
+                          )}
+                        </span>
+                        {added && <span className="badge">Selected</span>}
+                        <button
+                          type="button"
+                          className="button"
+                          disabled={busy}
+                          aria-label={`${added ? "Remove" : "Add"} ${originLabel(origin)}`}
+                          onClick={() => {
+                            onEditing();
+                            setSelected(
+                              added
+                                ? selected.filter((value) => value !== origin)
+                                : [...selected, origin],
+                            );
+                            setPreview(undefined);
+                          }}
+                        >
+                          {added ? "Remove" : "Add"}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {choices.length === 0 && (
+                <p className="muted">
+                  {candidateOrigins.length
+                    ? "No destinations match your search."
+                    : "The workspace has no approved destinations to add."}
+                </p>
+              )}
               {invalid && (
                 <small className="muted">
                   {selected.length
@@ -1965,7 +1940,7 @@ function ChannelNetwork({
                     : "Add at least one destination, or choose Block all app requests."}
                 </small>
               )}
-            </div>
+            </section>
           )}
           {error && <p role="alert">{error}</p>}
           {stale && (
@@ -1985,10 +1960,10 @@ function ChannelNetwork({
             <button
               type="button"
               className="button"
-              disabled={busy}
-              onClick={() => setEditing(false)}
+              disabled={busy || stale || !dirty}
+              onClick={reset}
             >
-              Cancel
+              Discard changes
             </button>
           </div>
           {preview && (
@@ -2020,9 +1995,9 @@ function ChannelNetwork({
           )}
         </div>
       )}
-      {endpoints.length > 0 && (
-        <details className="channel-network-details">
-          <summary>View app destinations</summary>
+      <section className="stack" aria-label="Current app destinations">
+        <h3>Current app destinations</h3>
+        {endpoints.length > 0 ? (
           <ul className="plain">
             {endpoints.map(({ origin, names, allowed, denied }) => (
               <li className="channel-network-destination" key={origin}>
@@ -2042,8 +2017,10 @@ function ChannelNetwork({
               </li>
             ))}
           </ul>
-        </details>
-      )}
+        ) : (
+          <p className="muted">No apps have network destinations in this channel.</p>
+        )}
+      </section>
       {admin && (
         <button
           type="button"
@@ -2157,23 +2134,50 @@ export function GrantEditor({
           <div key={item.plugin} className="grant-row channel-access-row">
             <div className="row wrap">
               <span className="channel-access-mark">
-                <PluginMark icon={item.icon} name={entry?.name ?? item.name} size={22} />
+                <PluginMark
+                  icon={entry?.icon ?? item.icon}
+                  name={entry?.name ?? item.name}
+                  size={22}
+                />
               </span>
               <strong>{entry?.name ?? item.name}</strong>
             </div>
-            <div className="channel-access-select">
-              <select
-                aria-label={(entry?.name ?? item.name) + " channel access"}
-                value={value}
-                onChange={(event) =>
-                  setChanges({ ...changes, [item.plugin]: event.target.value as GrantAccess })
-                }
-              >
-                <option value="disabled">Off</option>
-                <option value="read">Read only</option>
-                {item.writes && <option value="write">Read &amp; write</option>}
-              </select>
-            </div>
+            {compact ? (
+              <fieldset className="channel-grant-options">
+                <legend>{(entry?.name ?? item.name) + " channel access"}</legend>
+                {(["disabled", "read", ...(item.writes ? ["write"] : [])] as GrantAccess[]).map(
+                  (access) => (
+                    <label key={access}>
+                      <input
+                        type="radio"
+                        name={`channel-access-${item.plugin}`}
+                        checked={value === access}
+                        disabled={busy}
+                        onChange={() => {
+                          setChanges({ ...changes, [item.plugin]: access });
+                          setPreview(undefined);
+                        }}
+                      />
+                      {grantLabels[access]}
+                    </label>
+                  ),
+                )}
+              </fieldset>
+            ) : (
+              <div className="channel-access-select">
+                <select
+                  aria-label={(entry?.name ?? item.name) + " channel access"}
+                  value={value}
+                  onChange={(event) =>
+                    setChanges({ ...changes, [item.plugin]: event.target.value as GrantAccess })
+                  }
+                >
+                  <option value="disabled">Off</option>
+                  <option value="read">Read only</option>
+                  {item.writes && <option value="write">Read &amp; write</option>}
+                </select>
+              </div>
+            )}
             {changed && (
               <button
                 type="button"

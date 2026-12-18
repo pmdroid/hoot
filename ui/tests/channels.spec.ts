@@ -423,7 +423,6 @@ test("member opens channel without settings, previews scope, saves and navigates
 
   await page.getByRole("link", { name: "Tools & access" }).click();
   await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
-  await page.getByText("View app destinations").click();
   await expect(page.getByText("api.linear.app", { exact: true })).toBeVisible();
   await page.getByRole("link", { name: "Memory" }).click();
   await expect(page.getByRole("heading", { name: "Checkout" })).toBeVisible();
@@ -687,10 +686,9 @@ test("a new workspace is guided to connect a model before activation", async ({ 
 
 test("changing one grant preserves the other connections", async ({ page, writes }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  await page.getByRole("button", { name: "Edit app permissions" }).click();
-  const linear = page.getByRole("combobox", { name: "Linear channel access" });
-  await expect(linear).toHaveValue("read");
-  await linear.selectOption("write");
+  const linear = page.getByRole("group", { name: "Linear channel access" });
+  await expect(linear.getByRole("radio", { name: "Read only" })).toBeChecked();
+  await linear.getByRole("radio", { name: "Read and write" }).check();
   await page.getByRole("button", { name: "Preview access change" }).click();
   await expect(page.getByText(/changes only this connection/)).toBeVisible();
   await page.getByRole("button", { name: "Confirm access change" }).click();
@@ -702,14 +700,20 @@ test("changing one grant preserves the other connections", async ({ page, writes
       plugin: { id: "linear", revision: 2, connection: 3, access: "write" },
     },
   });
-  await expect(page.getByRole("combobox", { name: "Linear channel access" })).toHaveValue("write");
-  await expect(page.getByRole("combobox", { name: "GitHub channel access" })).toHaveValue("read");
+  await expect(linear.getByRole("radio", { name: "Read and write" })).toBeChecked();
+  await expect(
+    page
+      .getByRole("group", { name: "GitHub channel access" })
+      .getByRole("radio", { name: "Read only" }),
+  ).toBeChecked();
 });
 
 test("a write upgrade requiring OAuth stops for authorization", async ({ page }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  await page.getByRole("button", { name: "Edit app permissions" }).click();
-  await page.getByRole("combobox", { name: "GitHub channel access" }).selectOption("write");
+  await page
+    .getByRole("group", { name: "GitHub channel access" })
+    .getByRole("radio", { name: "Read and write" })
+    .check();
   await page.getByRole("button", { name: "Preview access change" }).click();
   await expect(page.getByRole("button", { name: "Authorize writes in Apps" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Confirm access change" })).toBeDisabled();
@@ -720,8 +724,10 @@ test("a rejected grant review makes no mutation", async ({ page, writes }) => {
     route.fulfill({ status: 409, json: { error: "Access changed elsewhere." } }),
   );
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  await page.getByRole("button", { name: "Edit app permissions" }).click();
-  await page.getByRole("combobox", { name: "Linear channel access" }).selectOption("write");
+  await page
+    .getByRole("group", { name: "Linear channel access" })
+    .getByRole("radio", { name: "Read and write" })
+    .check();
   await page.getByRole("button", { name: "Preview access change" }).click();
   await page.getByRole("button", { name: "Confirm access change" }).click();
   await expect(page.getByRole("alert")).toContainText("Channel access changed elsewhere.");
@@ -733,7 +739,7 @@ test("a rejected grant review makes no mutation", async ({ page, writes }) => {
 test("a member sees grant readouts without an editor", async ({ page }) => {
   await page.goto("/?channel=C123&tab=access");
   await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
-  await expect(page.getByRole("combobox", { name: /channel access/ })).toHaveCount(0);
+  await expect(page.getByRole("group", { name: /channel access/ })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Channel grants" })).toHaveCount(0);
 });
 
@@ -743,20 +749,25 @@ test("channel network rules can be added, removed, reviewed and saved", async ({
 }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
   const rules = page.getByRole("region", { name: "Network policy" });
-  await expect(rules.getByText("Use workspace defaults", { exact: true })).toBeVisible();
-  await rules.getByRole("button", { name: "Edit network rules" }).click();
-  await expect(rules.getByLabel("Channel network mode")).toHaveValue("inherit");
-  await rules.getByLabel("Channel network mode").selectOption("allowlist");
+  await expect(
+    rules.getByText("Current rules: Use workspace defaults", { exact: true }),
+  ).toBeVisible();
+  await expect(rules.getByRole("radio", { name: /Use workspace defaults/ })).toBeChecked();
+  await expect(rules.getByRole("region", { name: "Current app destinations" })).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Tools and access" }).locator("details, select"),
+  ).toHaveCount(0);
+  await rules.getByRole("radio", { name: /Only selected destinations/ }).check();
   const preview = rules.getByRole("button", { name: "Review changes" });
   await expect(preview).toBeDisabled();
-  const picker = rules.getByLabel("Choose a destination");
-  await expect(picker.getByRole("option", { name: /metrics.example.com/ })).toHaveCount(0);
-  await picker.selectOption("https://api.linear.app");
-  await rules.getByRole("button", { name: "Add destination" }).click();
-  await rules.getByRole("button", { name: "Remove api.linear.app" }).click();
+  const picker = rules.getByRole("region", { name: "Choose channel destinations" });
+  await expect(picker.getByRole("button", { name: /metrics.example.com/ })).toHaveCount(0);
+  await picker.getByLabel("Filter destinations").fill("linear");
+  await expect(picker.getByRole("button", { name: "Add api.github.com" })).toHaveCount(0);
+  await picker.getByRole("button", { name: "Add api.linear.app" }).click();
+  await picker.getByRole("button", { name: "Remove api.linear.app" }).click();
   await expect(preview).toBeDisabled();
-  await picker.selectOption("https://api.linear.app");
-  await rules.getByRole("button", { name: "Add destination" }).click();
+  await picker.getByRole("button", { name: "Add api.linear.app" }).click();
   await preview.click();
   await expect(rules.getByText("Review channel network rules")).toBeVisible();
   await expect(rules.getByText("Apps affected: Linear.")).toBeVisible();
@@ -770,7 +781,9 @@ test("channel network rules can be added, removed, reviewed and saved", async ({
   expect(writes).not.toContainEqual({ network: payload });
   await rules.getByRole("button", { name: "Save network rules" }).click();
   await expect(page.getByText("Channel network rules saved.")).toBeVisible();
-  await expect(rules.getByText("Only selected destinations", { exact: true })).toBeVisible();
+  await expect(
+    rules.getByText("Current rules: Only selected destinations", { exact: true }),
+  ).toBeVisible();
   expect(writes).toContainEqual({ network: payload });
 });
 
@@ -780,21 +793,22 @@ test("block all is explicit, can be undone, and never grants a workspace-blocked
 }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
   const rules = page.getByRole("region", { name: "Network policy" });
-  await rules.getByRole("button", { name: "Edit network rules" }).click();
-  await rules.getByLabel("Channel network mode").selectOption("block_all");
+  await rules.getByRole("radio", { name: /Block all app requests/ }).check();
   await rules.getByRole("button", { name: "Review changes" }).click();
   await rules.getByRole("button", { name: "Save network rules" }).click();
-  await expect(rules.getByText("Block all app requests", { exact: true })).toBeVisible();
+  await expect(
+    rules.getByText("Current rules: Block all app requests", { exact: true }),
+  ).toBeVisible();
   await expect(rules.getByText("0 allowed · 3 blocked")).toBeVisible();
   expect(writes).toContainEqual({
     network: { revision: 1, workspace_revision: 7, mode: "block_all", origins: [] },
   });
-  await rules.getByRole("button", { name: "Edit network rules" }).click();
-  await rules.getByLabel("Channel network mode").selectOption("inherit");
+  await rules.getByRole("radio", { name: /Use workspace defaults/ }).check();
   await rules.getByRole("button", { name: "Review changes" }).click();
   await rules.getByRole("button", { name: "Save network rules" }).click();
-  await expect(rules.getByText("Use workspace defaults", { exact: true })).toBeVisible();
-  await rules.getByText("View app destinations").click();
+  await expect(
+    rules.getByText("Current rules: Use workspace defaults", { exact: true }),
+  ).toBeVisible();
   await expect(rules.getByText("Blocked by workspace")).toBeVisible();
   expect(writes).toContainEqual({
     network: { revision: 2, workspace_revision: 7, mode: "inherit", origins: [] },
@@ -809,15 +823,16 @@ test("network conflict cannot save without refreshing the current workspace rule
   );
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
   const rules = page.getByRole("region", { name: "Network policy" });
-  await rules.getByRole("button", { name: "Edit network rules" }).click();
-  await rules.getByLabel("Channel network mode").selectOption("block_all");
+  await rules.getByRole("radio", { name: /Block all app requests/ }).check();
   await rules.getByRole("button", { name: "Review changes" }).click();
   await rules.getByRole("button", { name: "Save network rules" }).click();
   await expect(rules.getByRole("alert")).toContainText("These rules changed elsewhere");
   await expect(rules.getByRole("button", { name: "Review changes" })).toBeDisabled();
   await rules.getByRole("button", { name: "Reload rules" }).click();
-  await expect(rules.getByRole("button", { name: "Edit network rules" })).toBeVisible();
-  await expect(rules.getByText("Use workspace defaults", { exact: true })).toBeVisible();
+  await expect(rules.getByRole("group", { name: "Channel network mode" })).toBeVisible();
+  await expect(
+    rules.getByText("Current rules: Use workspace defaults", { exact: true }),
+  ).toBeVisible();
 });
 
 test("members see branded app permissions and cannot edit channel network rules", async ({
@@ -830,7 +845,7 @@ test("members see branded app permissions and cannot edit channel network rules"
   await expect(linear.locator('svg path[fill="#5E6AD2"]')).toHaveCount(1);
   await expect(apps).not.toContainText(/shared|revision|2026|\{"scope"/i);
   const rules = page.getByRole("region", { name: "Network policy" });
-  await expect(rules.getByRole("button", { name: "Edit network rules" })).toHaveCount(0);
+  await expect(rules.getByRole("group", { name: "Channel network mode" })).toHaveCount(0);
 });
 
 test("a legacy triggers link selects event watches", async ({ page }) => {

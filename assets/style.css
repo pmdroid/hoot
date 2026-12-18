@@ -997,17 +997,13 @@ body:has(.app-shell) { padding: 0 }
 }
 
 /* Channel Tools & Access, independent of the workspace policy editor. */
-.channel-network-heading,
-.channel-network-summary,
-.channel-network-picker {
+.channel-network-summary {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
   flex-wrap: wrap;
 }
-.channel-network-picker { align-items: end; justify-content: flex-start; }
-.channel-network-picker > label { flex: 0 1 32rem; }
 .channel-network-summary,
 .channel-network-edit {
   border: 1px solid var(--line, #e5dfed);
@@ -1015,9 +1011,55 @@ body:has(.app-shell) { padding: 0 }
   padding: 0.9rem 1rem;
 }
 .channel-network-summary { background: #f7f5fc; }
-.channel-network-edit select { width: min(100%, 32rem); }
-.channel-network-details summary,
-.channel-app-links summary { cursor: pointer; font-weight: 650; }
+.channel-network-modes,
+.channel-grant-options {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.channel-network-modes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 0.65rem;
+}
+.channel-network-modes legend {
+  font-weight: 650;
+  margin-bottom: 0.55rem;
+}
+.channel-network-modes label {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  border: 1px solid var(--line, #e5dfed);
+  border-radius: 0.55rem;
+  padding: 0.7rem;
+  font-weight: 400;
+  cursor: pointer;
+}
+.channel-network-modes label:has(input:checked) {
+  background: #f7f5fc;
+  border-color: #a393c8;
+}
+.channel-network-modes input[type=radio],
+.channel-grant-options input[type=radio] {
+  flex: none;
+  width: auto;
+}
+.channel-network-edit input[type=search] { width: min(100%, 32rem); }
+.channel-grant-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+}
+.channel-grant-options label {
+  display: flex;
+  gap: 0.3rem;
+  align-items: center;
+  font-weight: 400;
+}
+.channel-grant-options legend { margin-bottom: 0.2rem; font-size: 0.8rem; }
+
 .channel-tools-row,
 .channel-network-destination {
   display: flex;
@@ -1045,5 +1087,4 @@ body:has(.app-shell) { padding: 0 }
   border-top: 1px solid var(--line, #e5dfed);
   padding-top: 0.7rem;
 }
-.channel-app-manage > .button,
 .channel-network-edit .preview-scope > .button { justify-self: start; }

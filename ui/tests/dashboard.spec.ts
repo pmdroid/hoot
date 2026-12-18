@@ -786,8 +786,9 @@ test("managed security fields cannot be submitted", async ({ page, api }) => {
   };
   await page.goto("/?settings=security");
   const security = page.getByRole("region", { name: "Workspace security" });
-  await expect(security.getByRole("combobox", { name: "Write approval default" })).toBeDisabled();
-  await expect(security.getByRole("combobox", { name: "New connections" })).toBeDisabled();
+  await expect(security.getByText("Writes need requester approval")).toBeVisible();
+  await expect(security.getByText("New connections aren’t shared by default")).toBeVisible();
+  await expect(security.locator("details, select")).toHaveCount(0);
   await page.goto("/?settings=advanced");
   const advanced = page.getByRole("region", { name: "Advanced workspace settings" });
   const retention = advanced.getByRole("combobox", { name: "Thread history" });
@@ -939,8 +940,8 @@ test("workspace network changes require an explicit mode and a preview", async (
   };
   await page.goto("/?settings=security");
   const network = page.getByRole("region", { name: "Network restrictions" });
-  await expect(network.getByText("Only selected destinations", { exact: false })).toBeVisible();
-  await network.getByRole("button", { name: "Edit workspace rules" }).click();
+  await expect(network.getByRole("radio", { name: "Only selected destinations" })).toBeChecked();
+  await expect(network.locator("details, select")).toHaveCount(0);
   await network.getByRole("checkbox", { name: "api.linear.app" }).uncheck();
   await expect(network.getByRole("button", { name: "Review changes" })).toBeDisabled();
   await expect(
@@ -962,8 +963,9 @@ test("workspace network changes require an explicit mode and a preview", async (
   await expect(network.getByText(/revision 3/i)).toHaveCount(0);
   await network.getByRole("button", { name: "Save workspace rules" }).click();
   await expect(network.getByRole("status")).toHaveText("Workspace network rules saved.");
+  await expect(network.getByRole("checkbox", { name: "api.github.com" })).toBeVisible();
+  await expect(network.getByRole("checkbox", { name: "api.github.com" })).toBeDisabled();
 
-  await network.getByRole("button", { name: "Edit workspace rules" }).click();
   await network.getByRole("radio", { name: "Only selected destinations" }).check();
   await network.getByRole("checkbox", { name: "api.github.com" }).check();
   api.expectPost(

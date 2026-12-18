@@ -6,7 +6,6 @@ type Preview = {
   revision: number;
   added_origins?: string[];
   removed_origins?: string[];
-  affected_channels?: Array<{ name?: string }>;
 };
 type Change = { revision: number; origins: string[] };
 
@@ -32,7 +31,6 @@ export function WorkspaceNetwork({
   const [saved, setSaved] = useState<Change>({ revision, origins });
   const [mode, setMode] = useState<Mode>(modeFor(origins));
   const [selection, setSelection] = useState(origins);
-  const [editing, setEditing] = useState(false);
   const [review, setReview] = useState<{ change: Change; result: Preview }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -44,15 +42,15 @@ export function WorkspaceNetwork({
     mode === "selected" &&
     (selection.length === 0 || selection.some((x) => !available.includes(x)));
   const proposed = (mode === "all" ? [] : [...selection]).sort();
-  const dirty = proposed.join("\n") !== [...saved.origins].sort().join("\n");
+  const dirty =
+    mode !== modeFor(saved.origins) || proposed.join("\n") !== [...saved.origins].sort().join("\n");
 
-  function open() {
+  function reset() {
     setMode(modeFor(saved.origins));
     setSelection(saved.origins);
     setReview(undefined);
     setError(undefined);
     setNotice(undefined);
-    setEditing(true);
   }
 
   async function submit(commit: boolean) {
@@ -66,7 +64,7 @@ export function WorkspaceNetwork({
       if (commit && review) {
         const result = await send<Preview>("workspace/network", review.change);
         setSaved({ origins: review.change.origins, revision: result.revision });
-        setEditing(false);
+        setSelection(review.change.origins);
         setReview(undefined);
         setNotice("Workspace network rules saved.");
       } else {
@@ -100,114 +98,104 @@ export function WorkspaceNetwork({
         These rules set the workspace limit. A channel can narrow it, but can’t add access.
       </p>
       {notice && <p role="status">{notice}</p>}
-      {!editing ? (
-        <div className="actions">
-          <button className="button" type="button" onClick={open}>
-            Edit workspace rules
-          </button>
+      <fieldset className="stack" disabled={busy || !!review}>
+        <legend>Where can apps send requests?</legend>
+        <label className="row">
+          <input
+            type="radio"
+            name="workspace-network-mode"
+            checked={mode === "all"}
+            onChange={() => setMode("all")}
+          />
+          All approved app destinations
+        </label>
+        <label className="row">
+          <input
+            type="radio"
+            name="workspace-network-mode"
+            checked={mode === "selected"}
+            onChange={() => setMode("selected")}
+          />
+          Only selected destinations
+        </label>
+        {choices.length ? (
+          <ul className="plain stack" aria-label="Approved app destinations">
+            {choices.map((origin) => (
+              <li key={origin}>
+                <label className="row">
+                  <input
+                    type="checkbox"
+                    disabled={mode === "all"}
+                    checked={
+                      mode === "all" ? available.includes(origin) : selection.includes(origin)
+                    }
+                    onChange={(event) =>
+                      setSelection(
+                        event.target.checked
+                          ? [...selection, origin]
+                          : selection.filter((x) => x !== origin),
+                      )
+                    }
+                  />
+                  {destination(origin)}
+                  {!available.includes(origin) && " (no longer available)"}
+                </label>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p>No approved app destinations are available.</p>
+        )}
+      </fieldset>
+      {invalid && (
+        <p className="muted">
+          Choose at least one available destination to restrict this workspace.
+        </p>
+      )}
+      {error && <p role="alert">{error}</p>}
+      {review ? (
+        <div className="stack preview-scope" aria-label="Workspace network preview">
+          <strong>Review workspace changes</strong>
+          {review.result.added_origins?.length ? (
+            <p>Now allowed: {review.result.added_origins.map(destination).join(", ")}</p>
+          ) : null}
+          {review.result.removed_origins?.length ? (
+            <p>Now blocked: {review.result.removed_origins.map(destination).join(", ")}</p>
+          ) : null}
+          <p>Channels with narrower rules stay restricted.</p>
+          <div className="actions">
+            <button
+              type="button"
+              className="button primary"
+              disabled={busy}
+              onClick={() => void submit(true)}
+            >
+              Save workspace rules
+            </button>
+            <button
+              type="button"
+              className="button"
+              disabled={busy}
+              onClick={() => setReview(undefined)}
+            >
+              Back to editing
+            </button>
+          </div>
         </div>
       ) : (
-        <>
-          <fieldset className="stack" disabled={busy || !!review}>
-            <legend>Where can apps send requests?</legend>
-            <label className="row">
-              <input
-                type="radio"
-                name="workspace-network-mode"
-                checked={mode === "all"}
-                onChange={() => setMode("all")}
-              />
-              All approved app destinations
-            </label>
-            <label className="row">
-              <input
-                type="radio"
-                name="workspace-network-mode"
-                checked={mode === "selected"}
-                onChange={() => setMode("selected")}
-              />
-              Only selected destinations
-            </label>
-            {mode === "selected" && (
-              <ul className="plain stack" aria-label="Approved app destinations">
-                {choices.map((origin) => (
-                  <li key={origin}>
-                    <label className="row">
-                      <input
-                        type="checkbox"
-                        checked={selection.includes(origin)}
-                        onChange={(event) =>
-                          setSelection(
-                            event.target.checked
-                              ? [...selection, origin]
-                              : selection.filter((x) => x !== origin),
-                          )
-                        }
-                      />
-                      {destination(origin)}
-                      {!available.includes(origin) && " (no longer available)"}
-                    </label>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </fieldset>
-          {invalid && (
-            <p className="muted">
-              Choose at least one available destination to restrict this workspace.
-            </p>
-          )}
-          {error && <p role="alert">{error}</p>}
-          {review ? (
-            <div className="stack preview-scope" aria-label="Workspace network preview">
-              <strong>Review workspace changes</strong>
-              {review.result.added_origins?.length ? (
-                <p>Now allowed: {review.result.added_origins.map(destination).join(", ")}</p>
-              ) : null}
-              {review.result.removed_origins?.length ? (
-                <p>Now blocked: {review.result.removed_origins.map(destination).join(", ")}</p>
-              ) : null}
-              <p>Channels with narrower rules stay restricted.</p>
-              <div className="actions">
-                <button
-                  type="button"
-                  className="button primary"
-                  disabled={busy}
-                  onClick={() => void submit(true)}
-                >
-                  Save workspace rules
-                </button>
-                <button
-                  type="button"
-                  className="button"
-                  disabled={busy}
-                  onClick={() => setReview(undefined)}
-                >
-                  Back to editing
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="actions">
-              <button
-                type="button"
-                className="button primary"
-                disabled={busy || invalid || !dirty}
-                onClick={() => void submit(false)}
-              >
-                Review changes
-              </button>
-              <button
-                type="button"
-                className="button"
-                disabled={busy}
-                onClick={() => setEditing(false)}
-              >
-                Cancel
-              </button>
-            </div>
-          )}
-        </>
+        <div className="actions">
+          <button
+            type="button"
+            className="button primary"
+            disabled={busy || invalid || !dirty}
+            onClick={() => void submit(false)}
+          >
+            Review changes
+          </button>
+          <button type="button" className="button" disabled={busy || !dirty} onClick={reset}>
+            Reset changes
+          </button>
+        </div>
       )}
     </div>
   );
