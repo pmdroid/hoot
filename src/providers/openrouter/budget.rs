@@ -183,7 +183,6 @@ pub(crate) struct Budget {
     stats: Arc<agent::Stats>,
     pub(crate) history: Option<Arc<crate::worker::Initial>>,
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
-    pub(crate) recall_session: Option<Arc<crate::recall::Session>>,
     pub(crate) behavior_guidance: Option<String>,
 }
 
@@ -194,7 +193,6 @@ impl Budget {
             state: Mutex::default(),
             history: None,
             recall: None,
-            recall_session: None,
             behavior_guidance: None,
             deadline,
             tools,
@@ -436,9 +434,14 @@ impl Budget {
                         .is_some_and(|s| s.starts_with("memory_"))
                 });
             }
-            let session = self.recall_session.clone().unwrap_or_else(crate::recall::Session::new);
-            crate::recall::attach_session(&session, &scope.0, &scope.1, &mut body, cap, targets)
-                .await
+            crate::recall::attach(
+                &scope.0,
+                &scope.1,
+                &mut body,
+                cap,
+                crate::recall::Targets::bytes(targets.memory),
+            )
+            .await
         } else {
             None
         };

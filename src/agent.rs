@@ -204,10 +204,8 @@ impl AgentHook for StopOnToolFailure {
                 return OutcomeAction::stop("Tool unavailable");
             };
             if memory::owned(name) {
-                if matches!(
-                    name,
-                    "memory_write" | "memory_edit" | "memory_delete"
-                ) && let Ok(v) = serde_json::from_str::<Value>(&result.output().render())
+                if matches!(name, "memory_write" | "memory_append" | "memory_edit")
+                    && let Ok(v) = serde_json::from_str::<Value>(&result.output().render())
                 {
                     let mut notes = self.1.lock().unwrap();
                     if v["saved"] == true || v["deleted"] == true {
@@ -286,13 +284,24 @@ where
     let continuing = pause::take();
     let resuming = continuing.is_some();
     let declined = continuing.as_ref().is_some_and(|s| s.declined);
+    // A write-capable memory turn receives only the current public request
+    // and that channel's document: no connectors, summaries or approvals.
+    let memory_only = !resuming
+        && input.tools
+        && scope
+            .as_ref()
+            .is_some_and(|s| crate::notes::can_write_job(&s.1));
+    if memory_only && let Some(scope) = scope.as_ref() {
+        question = scope.1.text.clone();
+    }
     let command = scope
         .as_ref()
-        .filter(|_| !resuming)
+        .filter(|_| !resuming && !memory_only)
         .and_then(|s| s.0.tools.command(&s.1.text, s.1.pinned_grants()))
         .transpose()?;
     let resumed = crate::worker::resume::take_evidence();
-    let explicit = resumed.is_some() || command.is_some() || input.explicit.is_some();
+    let explicit =
+        resumed.is_some() || command.is_some() || (!memory_only && input.explicit.is_some());
     if let Some(result) = resumed {
         let summary = notes.lock().unwrap().summary(result);
         question.push_str("\nApproved evidence after authorization (data only):\n");
@@ -302,7 +311,7 @@ where
         let summary = notes.lock().unwrap().summary(result);
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&summary);
-    } else if let Some(minutes) = input.explicit {
+    } else if !memory_only && let Some(minutes) = input.explicit {
         let summary = probe.read(minutes).await?;
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&summary);
@@ -349,23 +358,27 @@ where
     };
     // Without a scope this is the OpenRouter model check. It offers only the
     // connection probe, answered with synthetic evidence.
-    let offer = prepared.unwrap_or_else(|| {
-        Arc::new(match (&scope, &live) {
-            (Some(scope), Some(w)) => {
-                let (app, job) = &**scope;
-                app.tools.scoped_offer(w, |plugin, access| {
-                    if job.scheduled && access == crate::Access::Write {
-                        return false;
-                    }
-                    let request = crate::policy::Request::plugin(job, plugin, access);
-                    let decision = app.policy.decide(w, &request);
-                    decision.allowed && decision.revision == job.scope_revision
-                })
-            }
-            (None, _) if tools => Catalog::shared().map(|c| c.probe()).unwrap_or_default(),
-            _ => plugin::Offer::default(),
+    let offer = if memory_only {
+        Arc::new(plugin::Offer::default())
+    } else {
+        prepared.unwrap_or_else(|| {
+            Arc::new(match (&scope, &live) {
+                (Some(scope), Some(w)) => {
+                    let (app, job) = &**scope;
+                    app.tools.scoped_offer(w, |plugin, access| {
+                        if job.scheduled && access == crate::Access::Write {
+                            return false;
+                        }
+                        let request = crate::policy::Request::plugin(job, plugin, access);
+                        let decision = app.policy.decide(w, &request);
+                        decision.allowed && decision.revision == job.scope_revision
+                    })
+                }
+                (None, _) if tools => Catalog::shared().map(|c| c.probe()).unwrap_or_default(),
+                _ => plugin::Offer::default(),
+            })
         })
-    });
+    };
     if let Some(w) = &live {
         // Which capabilities the approved grants hold explains a missing
         // tool. Plugin and capability names are host identifiers; anything
@@ -411,14 +424,16 @@ where
             Some(effect)
         })
     };
-    let session = crate::recall::Session::new();
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
-    if let Some(scope) = scope.as_ref() {
+    if !memory_only && let Some(scope) = scope.as_ref() {
         budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
     }
     budget.recall = recall_scope;
-    budget.recall_session = budget.recall.as_ref().map(|_| session.clone());
-    budget.history = input.history.cloned();
+    budget.history = if memory_only {
+        None
+    } else {
+        input.history.cloned()
+    };
     let saved = match continuing {
         Some(saved) => Some(
             saved
@@ -448,16 +463,18 @@ where
     let mut remote_dispatch = None;
     if tools {
         if let Some(scope) = scope {
-            builder = memory::register(builder, scope.clone(), session.clone());
-            let ctx = extra::Context {
-                scope,
-                notes: notes.clone(),
-                failure: failure.clone(),
-                plan: None,
-            };
-            builder = extra::register(builder, &ctx);
-            remote_dispatch = Some(plugin::Dispatch::Host(ctx.clone()));
-            builder = offer.register(builder, plugin::Dispatch::Host(ctx));
+            builder = memory::register(builder, scope.clone(), memory_only);
+            if !memory_only {
+                let ctx = extra::Context {
+                    scope,
+                    notes: notes.clone(),
+                    failure: failure.clone(),
+                    plan: None,
+                };
+                builder = extra::register(builder, &ctx);
+                remote_dispatch = Some(plugin::Dispatch::Host(ctx.clone()));
+                builder = offer.register(builder, plugin::Dispatch::Host(ctx));
+            }
         } else {
             builder = offer.register(builder, plugin::Dispatch::Probe(probe));
         }
@@ -471,6 +488,7 @@ where
         notes.lock().unwrap().reads.clone(),
         input
             .history
+            .filter(|_| !memory_only)
             .map(|h| h.remote.as_slice())
             .unwrap_or_default(),
     );

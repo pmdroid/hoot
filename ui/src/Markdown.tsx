@@ -3,10 +3,17 @@ import { Fragment, type ReactNode } from "react";
 
 function render(token: Token): ReactNode {
   switch (token.type) {
-    case "heading":
-      return <h3>{nodes(token.tokens)}</h3>;
+    case "heading": {
+      const Heading = (["h3", "h4", "h5", "h6", "h6", "h6"] as const)[token.depth - 1] ?? "h3";
+      return <Heading>{nodes(token.tokens)}</Heading>;
+    }
     case "paragraph":
       return <p>{nodes(token.tokens)}</p>;
+    case "link":
+      return nodes(token.tokens);
+    case "image":
+      return token.text;
+
     case "text":
       return token.tokens ? nodes(token.tokens) : token.text;
     case "escape":
@@ -30,8 +37,13 @@ function render(token: Token): ReactNode {
     case "blockquote":
       return <blockquote>{nodes(token.tokens)}</blockquote>;
     case "list": {
-      const List = token.ordered ? "ol" : "ul";
-      return <List>{nodes(token.items)}</List>;
+      return token.ordered ? (
+        <ol start={typeof token.start === "number" ? token.start : undefined}>
+          {nodes(token.items)}
+        </ol>
+      ) : (
+        <ul>{nodes(token.items)}</ul>
+      );
     }
     case "list_item":
       return <li>{nodes(token.tokens)}</li>;
@@ -49,7 +61,7 @@ export function Markdown({ text }: { text: string }) {
   try {
     body = nodes(marked.lexer(text, { gfm: false }));
   } catch {
-    return <p>This note could not be displayed.</p>;
+    return <p>This Markdown could not be displayed.</p>;
   }
   return <div className="memory-body">{body}</div>;
 }

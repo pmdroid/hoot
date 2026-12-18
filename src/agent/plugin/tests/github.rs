@@ -433,7 +433,7 @@ async fn the_first_request_offers_a_bounded_selection_of_the_full_catalog() {
     let ((tools_before, all_before), (tools_after, all_after)) =
         (bytes(&first[0]), bytes(&first[1]));
     assert!(
-        before.len() >= 70 && after.len() <= 24,
+        before.len() >= 65 && after.len() <= 24,
         "{} {}",
         before.len(),
         after.len()
@@ -448,7 +448,7 @@ async fn the_first_request_offers_a_bounded_selection_of_the_full_catalog() {
     for name in [
         LOAD_SKILL,
         "slack_read_thread",
-        "memory_search",
+        "memory_read",
         "hoot_list_connections",
     ] {
         assert!(after.iter().any(|n| n == name), "{name}");

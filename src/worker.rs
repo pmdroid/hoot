@@ -1,6 +1,5 @@
 //! A claimed job is a snapshot, never an authorization grant. Recheck the live
 //! audience and scope at provider and delivery boundaries without holding locks.
-mod consolidation;
 mod discovery;
 mod http;
 pub(crate) mod resume;
@@ -16,28 +15,11 @@ use crate::{
     policy, queue, settings, telemetry,
 };
 
-mod learning;
-#[cfg(test)]
-pub(crate) use learning::fixtures as content_fixtures;
-pub(crate) use learning::normalize::merge as merge_note;
-pub(crate) use learning::requested::{direct_message, original_matches};
-pub(crate) use learning::{save_requested_note, validate_note};
 mod status;
 mod summary;
-pub use consolidation::run_consolidation;
-#[cfg(test)]
-pub(crate) use learning::learn_one;
-pub use learning::run_learning;
-#[cfg(test)]
-pub(crate) use learning::tests::reply as learning_reply;
 #[cfg(test)]
 pub(crate) use summary::process as summarize;
 pub use summary::run_summaries;
-
-/// Only the maintenance worker can construct the capability for note writes.
-pub(crate) struct NoteMaintenance(());
-#[cfg(test)]
-pub(crate) const TEST_MAINTENANCE: NoteMaintenance = NoteMaintenance(());
 
 pub(crate) async fn query(
     app: &App,
@@ -447,7 +429,7 @@ async fn investigate_with_context(
             ) else {
                 return Ok(explain(job, Gap::Incomplete, None));
             };
-            let claimed = learning::promise(&text)
+            let claimed = crate::notes::claim(&text)
                 || (notes.memory_failed && !notes.memory_saved && {
                     let lower = text.to_ascii_lowercase();
                     ["saved", "stored", "remembered"]
@@ -654,7 +636,7 @@ async fn read_with_limits(
         && !crate::actions::stop_reading(&job.text)
         && let Some(workspace) = Some(queue::live_workspace(app, job).await?)
             .filter(|w| matches!(w.reply_mode.as_str(), "smart" | "smart_sleeping"))
-        && !(follow_up(job) && initial.active() && learning::note_request(&job.text))
+        && !(follow_up(job) && initial.active() && crate::notes::requested(&job.text))
         && !addressed(app, job, &initial).await?
     {
         let started = std::time::Instant::now();
@@ -726,29 +708,6 @@ async fn read_with_limits(
                 return Ok(Read::Silent("smart_timeout"));
             }
         }
-    }
-    if !job.scheduled
-        && job.watch_parent.is_none()
-        && job.edit_of.is_none()
-        && let Some(target) = learning::requested::forget_target(&job.text)
-    {
-        acknowledge_message(app, job).await;
-        return Ok(Read::notice(
-            learning::requested::forget(app, job, &target).await,
-        ));
-    }
-    // Screen explicit requests before any general investigation.
-    if !job.scheduled
-        && job.watch_parent.is_none()
-        && job.edit_of.is_none()
-        && learning::note_request(&job.text)
-    {
-        authorized(app, job, &[Operation::Configure]).await?;
-        acknowledge_message(app, job).await;
-        return Ok(Read::notice(match save_requested_note(app, job).await {
-            Ok(receipt) => receipt,
-            Err(reason) => format!("I couldn’t save that note. {}", learning::guidance(reason)),
-        }));
     }
     // Visual buttons: a private download finishes here without a thread post.
     // Regenerate continues as the original request with the same checks.

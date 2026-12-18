@@ -3,7 +3,7 @@
   "src/broker.rs": 1,
   "src/config.rs": 30,
   "src/diag.rs": 1,
-  "src/notes/maintenance.rs": 1,
+  "src/notes/mod.rs": 1,
   "src/providers.rs": 4,
   "src/providers/apps.rs": 6,
   "src/settings.rs": 150,

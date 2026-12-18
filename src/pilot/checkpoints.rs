@@ -77,9 +77,6 @@ async fn rolling_checkpoint_survives_queue_expiry_and_restart(db: PgPool) -> Res
     let current = history::claim(&p.app).await?.unwrap();
     let updated =
         "PR 71 superseded by PR 72. Canary completed. Audit remains open. U1 at 136.000001";
-    sqlx::query("UPDATE queue_runs SET learn_pending=false")
-        .execute(&p.app.db)
-        .await?;
     p.providers
         .choices
         .lock()
@@ -87,9 +84,8 @@ async fn rolling_checkpoint_survives_queue_expiry_and_restart(db: PgPool) -> Res
         .push_back(smart_reply(updated));
     worker::summarize(&p.app, &current).await?;
     history::release(&p.app, &current, false).await?;
-    assert!(worker::learn_one(&p.app).await.is_none());
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_files")
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM memory_documents")
             .fetch_one(&p.app.db)
             .await?,
         0

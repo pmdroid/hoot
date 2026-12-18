@@ -1,32 +1,30 @@
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test as base, expect, type Page } from "@playwright/test";
 
-const fixture = JSON.parse(readFileSync("../tests/fixtures/memory.json", "utf8"));
-const current = "/api/memory/" + fixture.document.id;
-const previous = current + "/revisions/" + fixture.document.revisions[0].id;
-const runbook = {
-  ...fixture.page.items[0],
-  id: "00000000-0000-0000-0000-000000000002",
-  channel: "C2",
-  title: "Worker recovery",
-  path: "runbooks/workers.md",
-  snippet: "Check queue age before restarting a worker.",
-  updated_at: "2025-01-01T10:00:00Z",
-};
-const list = {
-  ...fixture.page,
-  items: [...fixture.page.items, runbook],
-  total: 2,
-  channels: { C1: 1, C2: 1 },
-  topics: { services: 1, runbooks: 1 },
+const body = `## Checkout ownership
+
+The Checkout team owns the payment flow and its on-call queue.
+
+## Release checklist
+
+- Run the smoke test before promoting.
+- Post the rollout in the release thread.
+
+Use **canary first** for changes to the payment worker.`;
+
+type Document = {
+  channel: string;
+  channel_name: string;
+  markdown: string;
+  revision: number;
+  can_edit: boolean;
 };
 type Api = {
   role: string;
   reads: string[];
+  writes: { markdown: string; revision: number }[];
   status: number;
-  logout: boolean;
-  note: typeof fixture.document;
+  note: Document;
   delay?: Promise<void>;
 };
 const test = base.extend<{ api: Api }>({
@@ -34,9 +32,15 @@ const test = base.extend<{ api: Api }>({
     const api: Api = {
       role: "admin",
       reads: [],
+      writes: [],
       status: 200,
-      logout: false,
-      note: fixture.document,
+      note: {
+        channel: "C1",
+        channel_name: "engineering",
+        markdown: body,
+        revision: 1,
+        can_edit: true,
+      },
     };
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -49,11 +53,6 @@ const test = base.extend<{ api: Api }>({
         return route.abort();
       }
       if (url.origin !== new URL(baseURL!).origin) return reject();
-      if (api.logout && path === "/api/logout" && req.method() === "POST") {
-        api.role = "anonymous";
-        return route.fulfill({ status: 204 });
-      }
-      if (req.method() !== "GET") return reject();
       if (path === "/" || /^\/assets\/[\w-]+\.(js|css|png)$/.test(path)) {
         return route.fulfill({
           path: resolve(
@@ -65,7 +64,7 @@ const test = base.extend<{ api: Api }>({
           ),
         });
       }
-      const json = (body: object, status = 200) => route.fulfill({ json: body, status });
+      const json = (value: object, status = 200) => route.fulfill({ json: value, status });
       if (path === "/api/session")
         return json({
           role: api.role,
@@ -86,112 +85,171 @@ const test = base.extend<{ api: Api }>({
           openrouter: null,
           sentry: null,
         });
-      const documentMatch = /^\/api\/channels\/(C[0-9]+)\/memory-document$/.exec(path);
-      if (!path.startsWith("/api/memory") && !documentMatch) return reject();
-      api.reads.push(path + url.search);
-      await api.delay;
-      if (documentMatch) {
-        if (api.status !== 200) return json(fixture.missing, api.status);
-        const channel = documentMatch[1];
+      if (path === "/api/memory/channels" && req.method() === "GET")
         return json({
-          channel,
-          channel_name: channel === "C1" ? "engineering" : "operations",
-          sections: [
-            channel === "C1" ? api.note : { ...runbook, markdown: runbook.snippet },
-            { ...api.note, channel: "D1", title: "Private DM note" },
+          channels: [
+            { id: "C1", name: "engineering" },
+            { id: "C2", name: "operations" },
+            { id: "D1", name: "private" },
           ],
         });
+      const documentPath = /^\/api\/channels\/(C[12])\/memory-document$/.exec(path);
+      if (!documentPath) return reject();
+      if (req.method() === "PUT" && documentPath[1] === "C1") {
+        expect(req.headers()["x-csrf-token"]).toBe("test");
+        const edit = req.postDataJSON() as { markdown: string; revision: number };
+        api.writes.push(edit);
+        if (api.status !== 200) return json({ error: "Memory unavailable." }, api.status);
+        if (edit.revision !== api.note.revision) return json({ error: "Revision changed." }, 409);
+        api.note = { ...api.note, markdown: edit.markdown, revision: edit.revision + 1 };
+        return json(api.note);
       }
-      if (path === "/api/memory")
-        return json({
-          ...list,
-          channels: { C1: 1, C2: 1, D1: 1 },
-          channel_names: { C1: "engineering", C2: "operations", D1: "private" },
-        });
-      if (api.status !== 200) return json(fixture.missing, api.status);
-      if (path === current) return json(api.note);
-      if (path === previous) return json(fixture.revision);
-      return json(fixture.missing, 404);
+      if (req.method() !== "GET") return reject();
+      api.reads.push(path);
+      const note = api.note;
+      const status = api.status;
+      await api.delay;
+      if (status !== 200) return json({ error: "Memory unavailable." }, status);
+      return json(
+        documentPath[1] === "C1"
+          ? note
+          : {
+              channel: "C2",
+              channel_name: "operations",
+              markdown: "",
+              revision: 0,
+              can_edit: false,
+            },
+      );
     });
     await use(api);
     expect(errors).toEqual([]);
   },
 });
-test.use({ timezoneId: "UTC", locale: "en-US" });
-async function readOnly(page: Page) {
-  await expect(
-    page
-      .locator("main")
-      .getByRole("button", { name: /save|edit|add|delete|approv|restore|folder|pause/i }),
-  ).toHaveCount(0);
-  await expect(page.locator("main textarea, main [contenteditable]")).toHaveCount(0);
-}
+test.use({ timezoneId: "UTC", locale: "en-US", viewport: { width: 1440, height: 900 } });
+const documentOf = (page: Page) => page.getByRole("article", { name: "MEMORY.md" });
 async function capture(page: Page, name: string) {
-  if (process.env.MEMORY_SCREENSHOTS)
-    await page.screenshot({ path: "../docs/screenshots/memory-" + name + ".png", fullPage: true });
+  if (process.env.MEMORY_SCREENSHOTS) {
+    await page.screenshot({
+      path: resolve(process.env.MEMORY_SCREENSHOTS, name + ".jpg"),
+      type: "jpeg",
+      quality: 90,
+    });
+  }
 }
-test("workspace opens one MEMORY.md and never exposes DM sections", async ({ page, api }) => {
-  await page.goto("/?memory");
-  await expect(page.getByRole("article", { name: "MEMORY.md" })).toContainText(
-    "Checkout ownership",
-  );
-  await expect(page.getByRole("navigation", { name: "Memory topic tree" })).toHaveCount(0);
-  await expect(page.getByText("Private DM note")).toHaveCount(0);
-  await expect(page.getByRole("combobox", { name: "Channel" }).locator("option")).toHaveText([
-    "#engineering",
-    "#operations",
-  ]);
-  await readOnly(page);
-  await capture(page, "desktop");
-  await page.getByRole("combobox", { name: "Channel" }).selectOption("C2");
-  await expect(page.getByRole("article", { name: "MEMORY.md" })).toContainText("Worker recovery");
-  await expect(page.getByText("Checkout ownership")).toHaveCount(0);
-  expect(api.reads.some((path) => path.includes("/D1/"))).toBe(false);
-});
 
-test("inspects section sources and old revisions without losing the document address", async ({
+test("one plain document per channel, including empty channels, with same-document navigation", async ({
   page,
   api,
 }) => {
-  api.role = "denied";
   await page.goto("/?memory");
+  const document = documentOf(page);
+  await expect(document.getByRole("heading", { name: "Checkout ownership" })).toBeVisible();
+  await expect(document).not.toContainText(/saved by|updated|revision history/i);
+  const channel = page.getByRole("combobox", { name: "Channel" });
+  await expect(channel.locator("option")).toHaveText(["#engineering", "#operations"]);
+  await capture(page, "memory-desktop");
   await page.evaluate(() => {
-    document.documentElement.dataset.sameDocument = "yes";
+    window.document.documentElement.dataset.sameDocument = "yes";
   });
-  await page.getByRole("button", { name: "Sources and revision history" }).click();
-  await expect(page.locator("article strong")).toHaveText("Checkout");
-  await expect(page.locator("aside a")).toHaveAttribute(
-    "href",
-    "https://slack.com/archives/C1/p100000001",
-  );
-  await page.getByRole("button", { name: /Revision 1/ }).click();
-  await expect(page.getByText("Earlier summary.")).toBeVisible();
+  await channel.selectOption("C2");
+  await expect(document).toContainText("This document is empty.");
+  await expect(document.getByRole("button", { name: "Edit" })).toHaveCount(0);
+  await expect(page.getByText("Checkout ownership")).toHaveCount(0);
+  await capture(page, "memory-empty-desktop");
   await page.goBack();
-  await expect(page.locator("article strong")).toHaveText("Checkout");
+  await expect(document).toContainText("Checkout ownership");
   await page.goForward();
-  await expect(page.getByText("Earlier summary.")).toBeVisible();
+  await expect(document).toContainText("This document is empty.");
   await expect(page.locator("html")).toHaveAttribute("data-same-document", "yes");
-  await page.getByRole("button", { name: "Back to MEMORY.md" }).click();
-  await expect(page.getByRole("article", { name: "MEMORY.md" })).toBeVisible();
+  await channel.selectOption("C1");
+  await expect(document).toContainText("Checkout ownership");
+  expect(api.reads.every((path) => !path.includes("/D1/"))).toBe(true);
 });
 
-test("legacy topic paths resolve to the inspected section", async ({ page, api }) => {
-  await page.goto("/?memory&path=services%2Fgoembed.md");
-  await expect(page.locator("article strong")).toHaveText("Checkout");
-  await expect(page.getByRole("button", { name: "Back to MEMORY.md" })).toBeVisible();
-  expect(api.reads).toContain(current);
+test("editor saves plain Markdown with the read revision and retains the new body", async ({
+  page,
+  api,
+}) => {
+  await page.goto("/?memory");
+  const document = documentOf(page);
+  await document.getByRole("button", { name: "Edit" }).click();
+  const editor = page.getByRole("textbox", { name: "Markdown" });
+  await expect(editor).toHaveValue(body);
+  await capture(page, "memory-editor-desktop");
+  const markdown = "## On-call\n\nUse the new rota.";
+  await editor.fill(markdown);
+  await document.getByRole("button", { name: "Save" }).click();
+  await expect(document.getByRole("heading", { name: "On-call" })).toBeVisible();
+  await expect(document.getByRole("button", { name: "Edit" })).toBeFocused();
+  expect(api.writes).toEqual([{ markdown, revision: 1 }]);
+  await page.reload();
+  await expect(document).toContainText("Use the new rota.");
 });
 
-test("revoked channel access clears a previous document", async ({ page, api }) => {
-  await page.goto("/?memory&memory_channel=C1");
-  await expect(page.getByRole("article", { name: "MEMORY.md" })).toBeVisible();
+test("stale save never overwrites newer Markdown and keeps the draft", async ({ page, api }) => {
+  await page.goto("/?memory");
+  const document = documentOf(page);
+  await document.getByRole("button", { name: "Edit" }).click();
+  const editor = page.getByRole("textbox", { name: "Markdown" });
+  await editor.fill("My draft");
+  api.note = { ...api.note, markdown: "Edited by Hoot", revision: 2 };
+  await document.getByRole("button", { name: "Save" }).click();
+  await expect(document.getByRole("alert")).toContainText("This document changed");
+  await expect(editor).toHaveValue("My draft");
+  await expect(document.getByRole("button", { name: "Save" })).toBeDisabled();
+  await document.getByRole("button", { name: "Cancel" }).click();
+  await expect(document).toContainText("Edited by Hoot");
+});
+
+test("permission loss clears the document and unsaved draft", async ({ page, api }) => {
+  await page.goto("/?memory");
+  const document = documentOf(page);
+  await document.getByRole("button", { name: "Edit" }).click();
+  await page.getByRole("textbox", { name: "Markdown" }).fill("Sensitive unsaved draft");
   api.status = 403;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByText(/Memory access has ended/)).toBeVisible();
-  await expect(page.getByText("Checkout ownership")).toHaveCount(0);
+  await expect(document).toHaveCount(0);
+  await expect(page.locator("textarea")).toHaveCount(0);
   api.status = 200;
   await page.getByRole("button", { name: "Retry", exact: true }).click();
-  await expect(page.getByRole("article", { name: "MEMORY.md" })).toBeVisible();
+  await expect(document).toContainText("Checkout ownership");
+});
+
+test("a stale successful read cannot undo a save-time access denial", async ({ page, api }) => {
+  await page.goto("/?memory");
+  const document = documentOf(page);
+  await document.getByRole("button", { name: "Edit" }).click();
+  await document.getByRole("textbox", { name: "Markdown" }).fill("Private draft");
+  let finish: () => void = () => {};
+  api.delay = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(() => api.reads.length).toBe(2);
+    api.status = 403;
+    await document.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText(/Memory access has ended/)).toBeVisible();
+    const delayed = page.waitForResponse(
+      (response) =>
+        response.request().method() === "GET" && response.url().endsWith("/memory-document"),
+    );
+    finish();
+    expect((await delayed).status()).toBe(200);
+    await expect(page.getByText(/Memory access has ended/)).toBeVisible();
+    await expect(document).toHaveCount(0);
+  } finally {
+    finish();
+  }
+});
+
+test("wrong-scope document responses never render their body", async ({ page, api }) => {
+  api.note = { ...api.note, channel: "D1", markdown: "Private DM document" };
+  await page.goto("/?memory");
+  await expect(page.getByRole("alert")).toContainText("could not verify the channel");
+  await expect(page.getByText("Private DM document")).toHaveCount(0);
 });
 
 test("focus and visibility retain the same document during delayed refresh", async ({
@@ -199,8 +257,8 @@ test("focus and visibility retain the same document during delayed refresh", asy
   api,
 }) => {
   await page.goto("/?memory&memory_channel=C1");
-  const article = page.getByRole("article", { name: "MEMORY.md" });
-  await expect(article).toBeVisible();
+  const document = documentOf(page);
+  await expect(document).toContainText("Checkout ownership");
   let finish: () => void = () => {};
   api.delay = new Promise<void>((resolve) => {
     finish = resolve;
@@ -208,26 +266,54 @@ test("focus and visibility retain the same document during delayed refresh", asy
   try {
     await page.evaluate(() => {
       window.dispatchEvent(new Event("focus"));
-      document.dispatchEvent(new Event("visibilitychange"));
+      window.document.dispatchEvent(new Event("visibilitychange"));
     });
-    await expect
-      .poll(() => api.reads.filter((path) => path === "/api/channels/C1/memory-document").length)
-      .toBe(2);
-    await expect(article).toBeVisible();
+    await expect.poll(() => api.reads.length).toBe(2);
+    await expect(document).toContainText("Checkout ownership");
   } finally {
     finish();
   }
 });
 
-test("inert Markdown and unsafe Slack destinations are not loaded", async ({ page, api }) => {
+test("delayed refresh cannot replace a newer saved revision", async ({ page, api }) => {
+  await page.goto("/?memory");
+  const document = documentOf(page);
+  await document.getByRole("button", { name: "Edit" }).click();
+  await page.getByRole("textbox", { name: "Markdown" }).fill("New document");
+  let finish: () => void = () => {};
+  api.delay = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(() => api.reads.length).toBe(2);
+    await document.getByRole("button", { name: "Save" }).click();
+    await expect(document).toContainText("New document");
+    const refreshed = page.waitForResponse(
+      (response) =>
+        response.request().method() === "GET" && response.url().endsWith("/memory-document"),
+    );
+    finish();
+    await refreshed;
+    await expect(document).toContainText("New document");
+  } finally {
+    finish();
+  }
+});
+
+test("Markdown renders inertly without loading embedded or linked destinations", async ({
+  page,
+  api,
+}) => {
   api.note = {
-    ...fixture.document,
+    ...api.note,
+    can_edit: false,
     markdown:
-      "Safe text ![hidden](https://example.test/private) <iframe src='https://example.test'></iframe>",
-    source_message_ts: ["invalid"],
+      "Safe text ![hidden](https://example.test/private) [external](https://example.test) <iframe src='https://example.test'></iframe> <script>alert('unsafe')</script>",
   };
-  await page.goto("/?memory=" + fixture.document.id);
-  await expect(page.locator("article")).toContainText("Safe text");
-  await expect(page.locator("article img, article iframe, main aside a")).toHaveCount(0);
-  await readOnly(page);
+  await page.goto("/?memory");
+  const document = documentOf(page);
+  await expect(document).toContainText("Safe text");
+  await expect(document.locator("img, iframe, a, script")).toHaveCount(0);
+  await expect(document.getByRole("button", { name: "Edit" })).toHaveCount(0);
 });

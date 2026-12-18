@@ -105,19 +105,6 @@ impl Providers for Client {
     async fn chat(&self, key: &str, request: &Value) -> Result<Value> {
         self.completion(key, request).await
     }
-    async fn embed(&self, key: &str, request: &Value) -> Result<Value> {
-        ensure!(
-            request["model"].is_string() && request["input"].is_array(),
-            "invalid embedding request"
-        );
-        self.request(
-            "openrouter.embedding",
-            self.http.post(openrouter::EMBEDDINGS).json(request),
-            key,
-            256 * 1024,
-        )
-        .await
-    }
 }
 
 impl Client {
@@ -148,7 +135,7 @@ impl Client {
             .map_err(|_| retry::temporary().context(Fault::new(Class::Busy, "provider busy")))?;
         let start = Instant::now();
         let req = request.bearer_auth(key);
-        let direct = matches!(operation, "openrouter.chat" | "openrouter.embedding");
+        let direct = operation == "openrouter.chat";
         let result = if operation == "openrouter.chat" {
             let timeout = self.limits.chat_timeout;
             receive(req.timeout(timeout).send(), max_bytes, timeout).await
@@ -264,7 +251,7 @@ mod tests {
     use axum::http;
 
     #[tokio::test]
-    async fn delayed_chat_and_embedding_have_independent_deadlines() -> Result<()> {
+    async fn chat_deadline_uses_the_configured_timeout() -> Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let app = axum::Router::new().route(
@@ -289,19 +276,16 @@ mod tests {
                 .await;
             (start.elapsed().as_secs(), result)
         };
-        let (chat, longer, embedding) = tokio::join!(
+        let (chat, longer) = tokio::join!(
             attempt(&default, "openrouter.chat"),
             attempt(&extended, "openrouter.chat"),
-            attempt(&extended, "openrouter.embedding")
         );
         server.abort();
-        for (elapsed, result) in [chat, embedding] {
-            assert_eq!(elapsed, 12);
-            assert_eq!(
-                crate::diag::classify(&result.unwrap_err()).0,
-                Class::Timeout
-            );
-        }
+        assert_eq!(chat.0, 12);
+        assert_eq!(
+            crate::diag::classify(&chat.1.unwrap_err()).0,
+            Class::Timeout
+        );
         assert_eq!(longer.1?, serde_json::json!({}));
         Ok(())
     }

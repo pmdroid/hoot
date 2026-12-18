@@ -81,99 +81,6 @@ impl Threads {
     }
 }
 
-#[rustfmt::skip]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Consolidation {
-    pub enabled: bool, pub change_threshold: i64, pub interval_secs: i64,
-    pub max_files: usize, pub budget_micros: u64, pub timeout_secs: u64,
-}
-#[rustfmt::skip]
-impl Default for Consolidation {
-    fn default() -> Self { Self { enabled: true, change_threshold: 2, interval_secs: 86_400, max_files: 8, budget_micros: 1_900, timeout_secs: 8 } }
-}
-#[rustfmt::skip]
-impl Consolidation {
-    fn from_env() -> Result<Self> {
-        let default = Self::default();
-        let number = |name: &str, min: u64, max: u64, fallback: u64| -> Result<u64> {
-            let Some(raw) = env::var_os(name) else { return Ok(fallback); };
-            raw.to_str().and_then(|s| s.parse::<u64>().ok()).filter(|n| (min..=max).contains(n))
-                .with_context(|| format!("{name} must be an integer from {min} to {max}"))
-        };
-        Ok(Self {
-            enabled: match env::var("HOOT_CONSOLIDATION_ENABLED").as_deref() {
-                Ok("0" | "false") => false, Ok("1" | "true") | Err(_) => true,
-                Ok(_) => anyhow::bail!("HOOT_CONSOLIDATION_ENABLED must be true or false"),
-            },
-            change_threshold: number("HOOT_CONSOLIDATION_THRESHOLD", 1, 1000, default.change_threshold as u64)? as i64,
-            interval_secs: number("HOOT_CONSOLIDATION_INTERVAL_SECS", 1, 2_592_000, default.interval_secs as u64)? as i64,
-            max_files: number("HOOT_CONSOLIDATION_MAX_FILES", 2, 8, default.max_files as u64)? as usize,
-            budget_micros: number("HOOT_CONSOLIDATION_BUDGET_MICROS", 0, 1_900, default.budget_micros)?,
-            timeout_secs: number("HOOT_CONSOLIDATION_TIMEOUT_SECS", 1, 60, default.timeout_secs)?,
-        })
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Semantic {
-    pub enabled: bool,
-    pub model: String,
-    pub dimensions: usize,
-    pub timeout_ms: u64,
-    pub backfill_limit: usize,
-}
-impl Default for Semantic {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            model: "openai/text-embedding-3-small".into(),
-            dimensions: 1536,
-            timeout_ms: 750,
-            backfill_limit: 8,
-        }
-    }
-}
-impl Semantic {
-    fn from_env() -> Result<Self> {
-        let default = Self::default();
-        let enabled = match env::var("HOOT_SEMANTIC_ENABLED").as_deref() {
-            Ok("1" | "true") => true,
-            Ok("0" | "false") | Err(_) => false,
-            Ok(_) => anyhow::bail!("HOOT_SEMANTIC_ENABLED must be true or false"),
-        };
-        let number = |name: &str, min: u64, max: u64, fallback: usize| -> Result<usize> {
-            let Some(raw) = env::var_os(name) else {
-                return Ok(fallback);
-            };
-            raw.to_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|n| (min..=max).contains(n))
-                .map(|n| n as usize)
-                .with_context(|| format!("{name} must be an integer from {min} to {max}"))
-        };
-        let model = match env::var("HOOT_EMBEDDING_MODEL") {
-            Ok(value) if crate::providers::openrouter::valid_model(&value) => value,
-            Ok(_) => anyhow::bail!("Invalid HOOT_EMBEDDING_MODEL"),
-            Err(_) => default.model,
-        };
-        Ok(Self {
-            enabled,
-            model,
-            dimensions: number("HOOT_EMBEDDING_DIMENSIONS", 1, 16000, default.dimensions)?,
-            timeout_ms: number(
-                "HOOT_SEMANTIC_TIMEOUT_MS",
-                1,
-                5000,
-                default.timeout_ms as usize,
-            )? as u64,
-            backfill_limit: number(
-                "HOOT_SEMANTIC_BACKFILL_LIMIT",
-                0,
-                64,
-                default.backfill_limit,
-            )?,
-        })
-    }
-}
 pub enum SlackTransport {
     Socket(String),
     Http(String),
@@ -219,9 +126,6 @@ pub struct Config {
     pub(crate) mcp_reads: crate::broker::mcp::reads::Policy,
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
     pub threads: Threads,
-    pub notes: crate::notes::Quotas,
-    pub consolidation: Consolidation,
-    pub semantic: Semantic,
     pub limits: crate::limits::Policy,
     pub team_id: String,
     pub app_id: String,
@@ -279,9 +183,6 @@ impl Config {
             .ok_or_else(|| anyhow!("HOOT_ENCRYPTION_KEY must be 32 bytes in standard Base64"))?;
         Ok(Self {
             threads: Threads::parse(|name| env::var_os(name))?,
-            notes: crate::notes::Quotas::from_env()?,
-            consolidation: Consolidation::from_env()?,
-            semantic: Semantic::from_env()?,
             limits: crate::limits::Policy::from_env()?,
             database_url,
             generation,

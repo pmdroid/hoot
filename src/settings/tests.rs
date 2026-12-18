@@ -10,9 +10,6 @@ use tower::ServiceExt;
 fn config() -> Config {
     Config {
         threads: Default::default(),
-        notes: Default::default(),
-        consolidation: Default::default(),
-        semantic: Default::default(),
         limits: Default::default(),
         team_id: "T1".into(),
         app_id: "A1".into(),
@@ -260,11 +257,16 @@ async fn changing_channel_defaults_preserves_existing_channels(db: PgPool) {
     assert_eq!(settings["channel_defaults"]["mode_locked"], true);
     let after = workspace(&app).await.unwrap();
     assert_eq!(after.reply_mode, before.reply_mode);
-    let existing: (String, bool) = sqlx::query_as(
-        "SELECT reply_mode,lock_mode FROM channel_settings WHERE channel='C1'"
-    ).fetch_one(&app.db).await.unwrap();
+    let existing: (String, bool) =
+        sqlx::query_as("SELECT reply_mode,lock_mode FROM channel_settings WHERE channel='C1'")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
     assert_eq!(existing, ("threads".into(), false));
-    assert_eq!(post_json(&app, &h, "channel-defaults", change).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        post_json(&app, &h, "channel-defaults", change).await.0,
+        StatusCode::CONFLICT
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -304,7 +306,9 @@ async fn model_switch_keeps_scope_but_rotation_invalidates_queued_work(db: PgPoo
     assert_eq!(status, StatusCode::OK);
     let new_channel: (String, bool) =
         sqlx::query_as("SELECT reply_mode,lock_mode FROM channel_settings WHERE channel='C1'")
-            .fetch_one(&app.db).await.unwrap();
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
     assert_eq!(new_channel, ("smart_sleeping".into(), true));
     let active = workspace(&app).await.unwrap();
     assert!(active.active);

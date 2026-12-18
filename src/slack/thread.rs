@@ -13,7 +13,6 @@ const REPLY_BYTES: usize = 1000;
 #[derive(Default, Clone)]
 pub struct Thread {
     messages: BTreeMap<u64, Value>,
-    human: std::collections::BTreeSet<u64>,
     incomplete: bool,
     filtered_root: bool,
 }
@@ -147,31 +146,12 @@ impl Thread {
             }
             result.incomplete |= clipped || text.is_empty();
             if !text.is_empty() {
-                if !automated
-                    && !clipped
-                    && author.starts_with(['U', 'W'])
-                    && m["text"].as_str() == Some(&text)
-                    && m.get("edited").is_none()
-                {
-                    result.human.insert(at);
-                }
                 result
                     .messages
                     .insert(at, json!({"ts":ts,"author":author,"text":text}));
             }
         }
         result
-    }
-
-    pub(crate) fn human_messages(
-        &self,
-    ) -> impl Iterator<Item = (chrono::DateTime<chrono::Utc>, &str)> {
-        self.human.iter().filter_map(|at| {
-            Some((
-                chrono::DateTime::from_timestamp_micros((*at).try_into().ok()?)?,
-                self.messages.get(at)?["text"].as_str()?,
-            ))
-        })
     }
 
     fn has_root(&self, job: &Job) -> bool {
@@ -336,7 +316,6 @@ impl Client {
             };
             let batch = Thread::from_page(job, &page, bot);
             result.filtered_root |= batch.filtered_root;
-            result.human.extend(batch.human);
             result.messages.extend(batch.messages);
             result.incomplete |= batch.incomplete;
             if !has_more(&page) {
@@ -369,7 +348,6 @@ impl Client {
             if !exact.has_root(job) {
                 return None;
             }
-            result.human.extend(exact.human);
             result
                 .messages
                 .insert(time(&job.root)?, exact.messages.pop_first()?.1);

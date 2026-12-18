@@ -96,11 +96,12 @@ export type Settings = {
 };
 export type Model = { id: string; name: string; tools: boolean; chat: boolean };
 export type Channel = { id: string; name: string };
-// Paths are relative to /api/. Omit the body to GET, or supply an object or null to POST.
+// Paths are relative to /api/. Omit the body to GET, or supply an object or null to POST by default.
 export type Request = <T = void>(
   path: string,
   body?: object | null,
   signal?: AbortSignal,
+  method?: "PUT",
 ) => Promise<T>;
 export type Dashboard = {
   session: Session;

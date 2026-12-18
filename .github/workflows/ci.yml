@@ -45,6 +45,25 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun test plugins/host-boundary.test.ts
 
+  memory-dashboard:
+    name: Memory dashboard
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci --ignore-scripts
+        working-directory: ui
+      - run: npx --no-install playwright install --with-deps chromium
+        working-directory: ui
+      - run: npm run typecheck && npm test -- tests/memory.spec.ts
+        working-directory: ui
+
   embedded-upgrades:
     runs-on: ubuntu-24.04
     services:
@@ -93,16 +112,8 @@ jobs:
           npm ci --prefix ui --ignore-scripts
           cargo test --locked --all-features --lib embedded_upgrade_targets
           cargo test --locked --all-features --lib channel_plugin_identity_uses_bundled_branding_and_installed_overrides
-          cargo test --locked --all-features --lib -- --ignored embedded_upgrade_rejects embedded_read_upgrade reviewed_embedded_upgrade github_oauth_and_tool_access_require_separate_channel_approval approval_resume_stops_when_saved_memory_expires
-      - name: Check note lookup and recall dependencies
+          cargo test --locked --all-features --lib -- --ignored embedded_upgrade_rejects embedded_read_upgrade reviewed_embedded_upgrade github_oauth_and_tool_access_require_separate_channel_approval
+      - name: Check plain Markdown storage, audience and stale approval behavior
         run: |
-          cargo test --locked --all-features --lib fitted_memory_pins_only_rendered_entries
-          cargo test --locked --all-features --lib current_memory_lookup_skips_old_revisions -- --ignored
-      - name: Check modern memory tools and speaker attribution
-        run: |
-          cargo test --locked --all-features --lib memory_tools_reject_scope_and_mutation
-          cargo test --locked --all-features --lib -- --ignored recall_across_workers_and_revalidate_before_post rig_saves_notes_for_channel_members
-      - name: Check the channel MEMORY.md dashboard access and history
-        run: cargo test --locked --all-features --lib notes::tests::dashboard::member_reads -- --ignored
-      - name: Check the canonical MEMORY.md section and DM storage paths
-        run: cargo test --locked --all-features --lib -- --ignored memory_tools_commit_conflict_and_page in_run_edit_refreshes_memory_snapshot personal_notes_stay_in_the_senders_dm upgraded_private_note_stays_in_its_original_dm
+          cargo test --locked --all-features --lib -- plain_memory_ bundled_requests_match_the_reviewed_inventory_and_live_grants the_first_request_offers_a_bounded_selection_of_the_full_catalog
+          cargo test --locked --all-features --lib -- --ignored plain_memory_ approval_resume_stops_when_memory_document_changes signed_events_commit_once_before_ack threads_workers_clock_plugin_and_duplicate_delivery smart_scope_and_storage_failure smart_clarification_and_short_reply

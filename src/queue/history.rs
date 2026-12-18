@@ -36,7 +36,7 @@ struct Scope {
 
 impl Scope {
     // A third, opaque component keeps recalled exchanges out of all exact
-    // shared-scope reads (compaction, learning and project citations). Bind
+    // shared-scope reads (compaction and project citations). Bind
     // the requester to this thread and authenticate the full scope as AAD.
     fn requester(&self, app: &App, actor: &str) -> Result<Value> {
         use hmac::{Hmac, Mac};
@@ -488,17 +488,14 @@ pub async fn read(
         .any(|r| r.access_scope != s.access_scope)
         || fallback.as_ref().is_some_and(|r| !r.recalled.is_empty());
     let visible = if restricted {
-        crate::recall::visible(app, job).await.unwrap_or_default()
+        crate::recall::current_pin(app, job).await
     } else {
-        vec![]
+        None
     };
     // Carry every restriction into this run, so a derivative response
     // cannot be replayed to a teammate or delivered after note revocation.
     let inherit = |pins: Vec<(Uuid, i64)>| {
-        if !pins
-            .iter()
-            .all(|pin| visible.iter().any(|f| (f.id, f.current.revision) == *pin))
-        {
+        if !pins.iter().all(|pin| Some(*pin) == visible) {
             return false;
         }
         let mut used = job.recalled.lock().unwrap();
@@ -717,60 +714,4 @@ pub(crate) async fn release(app: &App, job: &Job, more: bool) -> Result<()> {
         .bind(job.id).bind(job.token).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
-}
-
-/// Read the root and recent turns before this request, independently of the
-/// interactive window and checkpoints. Only use evidence valid through the lease.
-pub(crate) async fn learning(
-    app: &App,
-    id: Uuid,
-    token: Uuid,
-    key: &[u8],
-) -> Result<(Job, Vec<(DateTime<Utc>, Turn)>, Option<DateTime<Utc>>)> {
-    #[derive(FromRow)]
-    struct Snapshot {
-        #[sqlx(flatten)]
-        job: Job,
-        #[sqlx(flatten)]
-        scope: Scope,
-        cutoff: i64,
-        since: DateTime<Utc>,
-        forgotten: bool,
-    }
-    let state:Snapshot=sqlx::query_as(authorized!(
-        "SELECT r.*,r.expires_at AS deadline,
-          greatest(n.purged_at,clock_timestamp()-interval '24 hours') AS since,
-          t.forgotten_through>0 AS forgotten
-         FROM authorized_thread_runs r JOIN queue_threads t USING(team_id,generation,channel,root,scope_revision)
-         LEFT JOIN note_scopes n ON n.scope=$3
-         WHERE (n.purged_at IS NULL OR n.purged_at<r.received_at) AND r.id=$1 AND r.token=$2 AND r.stage='sent' AND r.admitted AND r.handoff_evidence
-         AND r.cutoff>t.forgotten_through AND NOT t.muted AND r.lease_until>clock_timestamp()
-         AND r.edit_of IS NULL AND r.proposal IS NULL AND r.watch_parent IS NULL"))
-        .bind(id).bind(token).bind(key).fetch_one(&app.db).await?;
-    let s = &state.scope;
-    let rows = sqlx::query_as::<_, (DateTime<Utc>, i64, Uuid, String, Vec<u8>)>(
-        "SELECT received_at,seq,run_id,ts,sealed FROM thread_turns
-         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
-           AND access_scope=$6 AND seq<$7 AND NOT legacy AND received_at>$8
-           AND EXISTS(SELECT FROM queue_runs prior WHERE prior.id=thread_turns.run_id
-             AND prior.handoff_evidence AND prior.recalled='[]')
-           AND (expires_at IS NULL OR expires_at>clock_timestamp()+interval '30 seconds')
-         ORDER BY (ts=$4) DESC,seq DESC LIMIT 128",
-    )
-    .bind(&s.team_id)
-    .bind(s.generation)
-    .bind(&s.channel)
-    .bind(&s.root)
-    .bind(s.scope_revision)
-    .bind(&s.access_scope)
-    .bind(state.cutoff)
-    .bind(state.since)
-    .fetch_all(&app.db)
-    .await?;
-    let mut turns = Vec::new();
-    for (at, seq, run, ts, sealed) in rows {
-        let aad = s.aad(app, ("turn", run, seq, &ts))?;
-        turns.push((at, serde_json::from_slice(&open(app, &aad, &sealed)?)?));
-    }
-    Ok((state.job, turns, (!state.forgotten).then_some(state.since)))
 }
