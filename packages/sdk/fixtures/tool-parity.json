@@ -4,7 +4,6 @@
     "slack_read_thread",
     "slack_search_messages",
     "slack_set_response_mode",
-    "memory_save",
     "memory_write",
     "memory_edit",
     "memory_move",

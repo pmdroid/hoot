@@ -21,7 +21,7 @@ mod learning;
 pub(crate) use learning::fixtures as content_fixtures;
 pub(crate) use learning::normalize::merge as merge_note;
 pub(crate) use learning::requested::{direct_message, original_matches};
-pub(crate) use learning::{guidance as note_guidance, save_requested_note, validate_note};
+pub(crate) use learning::{save_requested_note, validate_note};
 mod status;
 mod summary;
 pub use consolidation::run_consolidation;
@@ -409,11 +409,6 @@ async fn investigate_with_context(
     match result {
         Ok(answer) => {
             let notes = answer.notes;
-            if let Some(saved) = notes.note_saved {
-                return Ok(Read::notice(saved.unwrap_or_else(|reason| {
-                    format!("I couldn’t save that note. {}", learning::guidance(reason))
-                })));
-            }
             if notes.render_failed {
                 return Ok(explain(
                     job,
