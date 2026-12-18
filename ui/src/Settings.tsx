@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Admins } from "./Admins";
-import { NetworkPolicyEditor, WorkspaceGuidance } from "./Channels";
+import { WorkspaceGuidance } from "./Channels";
+import { WorkspaceNetwork } from "./WorkspaceNetwork";
 import { OpenRouter } from "./OpenRouter";
 import { SaveBar, SelectRow, StatusPill, useDraft } from "./controls";
 import { Heading, Notice, useDashboard } from "./shared";
@@ -164,15 +165,9 @@ function SecuritySettings() {
       {network?.available_origins ? (
         <section className="panel pad stack" aria-label="Network restrictions">
           <h2>Network restrictions</h2>
-          <p className="muted">
-            Restrict approved plugin destinations for every channel. Empty means approved plugin
-            operations remain allowed.
-          </p>
-          <NetworkPolicyEditor
+          <WorkspaceNetwork
             key={"workspace-" + (network.revision ?? 0)}
             csrf={session.csrf}
-            scope="workspace"
-            label="Workspace network restriction"
             revision={network.revision ?? 1}
             origins={network.origins ?? []}
             available={network.available_origins}
@@ -181,10 +176,7 @@ function SecuritySettings() {
       ) : (
         <section className="panel pad stack" aria-label="Network restrictions">
           <h2>Network restrictions</h2>
-          <p>
-            This Hoot server does not expose approved network origins to the dashboard, so there is
-            nothing to edit here.
-          </p>
+          <p>Network rules are unavailable right now. Reload to check the workspace policy.</p>
         </section>
       )}
     </div>

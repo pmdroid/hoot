@@ -995,3 +995,55 @@ body:has(.app-shell) { padding: 0 }
   padding: 0;
   border: 0;
 }
+
+/* Channel Tools & Access, independent of the workspace policy editor. */
+.channel-network-heading,
+.channel-network-summary,
+.channel-network-picker {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+.channel-network-picker { align-items: end; justify-content: flex-start; }
+.channel-network-picker > label { flex: 0 1 32rem; }
+.channel-network-summary,
+.channel-network-edit {
+  border: 1px solid var(--line, #e5dfed);
+  border-radius: 0.7rem;
+  padding: 0.9rem 1rem;
+}
+.channel-network-summary { background: #f7f5fc; }
+.channel-network-edit select { width: min(100%, 32rem); }
+.channel-network-details summary,
+.channel-app-links summary { cursor: pointer; font-weight: 650; }
+.channel-tools-row,
+.channel-network-destination {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+  padding: 0.7rem 0;
+  border-top: 1px solid var(--line, #e5dfed);
+}
+.channel-tools-row > .tight,
+.channel-network-destination > span:first-child { flex: 1; overflow-wrap: anywhere; }
+.channel-tools-row .badge,
+.channel-network-destination .badge { flex-shrink: 0; }
+.channel-workspace-network { align-self: start; }
+.channel-tools-row .channel-access-mark {
+  display: grid;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  flex: 0 0 2.25rem;
+  border-radius: 0.6rem;
+  background: #f7f5fc;
+}
+.channel-app-manage {
+  border-top: 1px solid var(--line, #e5dfed);
+  padding-top: 0.7rem;
+}
+.channel-app-manage > .button,
+.channel-network-edit .preview-scope > .button { justify-self: start; }

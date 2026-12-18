@@ -929,3 +929,51 @@ test("desktop shell stays plain across Connections and Workspace Settings", asyn
     }
   }
 });
+
+test("workspace network changes require an explicit mode and a preview", async ({ page, api }) => {
+  const linear = "https://api.linear.app";
+  const github = "https://api.github.com";
+  api.settings = {
+    ...live,
+    workspace_network: { revision: 3, origins: [linear], available_origins: [linear, github] },
+  };
+  await page.goto("/?settings=security");
+  const network = page.getByRole("region", { name: "Network restrictions" });
+  await expect(network.getByText("Only selected destinations", { exact: false })).toBeVisible();
+  await network.getByRole("button", { name: "Edit workspace rules" }).click();
+  await network.getByRole("checkbox", { name: "api.linear.app" }).uncheck();
+  await expect(network.getByRole("button", { name: "Review changes" })).toBeDisabled();
+  await expect(
+    network.getByText("Choose at least one available destination", { exact: false }),
+  ).toBeVisible();
+
+  await network.getByRole("radio", { name: "All approved app destinations" }).check();
+  api.expectPost(
+    "workspace/network/preview",
+    { revision: 3, origins: [] },
+    {
+      revision: 3,
+      added_origins: [github],
+    },
+  );
+  api.expectPost("workspace/network", { revision: 3, origins: [] }, { revision: 4 });
+  await network.getByRole("button", { name: "Review changes" }).click();
+  await expect(network.getByText("Now allowed: api.github.com")).toBeVisible();
+  await expect(network.getByText(/revision 3/i)).toHaveCount(0);
+  await network.getByRole("button", { name: "Save workspace rules" }).click();
+  await expect(network.getByRole("status")).toHaveText("Workspace network rules saved.");
+
+  await network.getByRole("button", { name: "Edit workspace rules" }).click();
+  await network.getByRole("radio", { name: "Only selected destinations" }).check();
+  await network.getByRole("checkbox", { name: "api.github.com" }).check();
+  api.expectPost(
+    "workspace/network/preview",
+    { revision: 4, origins: [github] },
+    { error: "changed" },
+    409,
+  );
+  await network.getByRole("button", { name: "Review changes" }).click();
+  await expect(network.getByRole("alert")).toContainText("Workspace rules changed");
+  await expect(network.getByRole("checkbox", { name: "api.github.com" })).toBeChecked();
+  await expect(network.getByRole("button", { name: "Save workspace rules" })).toHaveCount(0);
+});

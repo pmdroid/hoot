@@ -1,7 +1,7 @@
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import type { FormEvent, ReactNode } from "react";
 import { ApiError, client } from "./api";
 import { Memory } from "./Memory";
 import { Heading, PluginMark } from "./shared";
@@ -844,7 +844,13 @@ function ChannelPage({
           />
         )}
         {tab === "access" && (
-          <AccessTab csrf={csrf} channel={channel} onDenied={revoked} onGlobal={onGlobal} />
+          <AccessTab
+            key={channel}
+            csrf={csrf}
+            channel={channel}
+            onDenied={revoked}
+            onGlobal={onGlobal}
+          />
         )}
         {tab === "memory" && (
           <Memory
@@ -1421,7 +1427,10 @@ function General({
   );
 }
 
+type ChannelNetworkMode = "inherit" | "allowlist" | "block_all";
+
 type NetworkRuleState = {
+  mode?: ChannelNetworkMode;
   restricted?: boolean;
   revision?: number;
   origins?: string[];
@@ -1437,6 +1446,7 @@ type NetworkPolicyData = {
 };
 
 type AccessDestination = {
+  origin?: string;
   host?: string;
   port?: number;
   scheme?: string;
@@ -1484,7 +1494,7 @@ function AccessTab({
   const { data, error, loading, retry } = useChannelResource<{
     entries?: AccessEntry[];
     destinations?: AccessDestination[];
-    links?: Array<{ host?: string; port?: number; responsible_plugin?: string }>;
+    links?: Array<{ host?: string; port?: number; name?: string; label?: string }>;
     policy?: NetworkPolicyData;
     admin?: boolean;
     unknown?: boolean;
@@ -1492,6 +1502,8 @@ function AccessTab({
   const [settings, setSettings] = useState<{ revision?: number; plugins?: ChannelPlugin[] }>();
   const [settingsAttempt, setSettingsAttempt] = useState(0);
   const [grantNotice, setGrantNotice] = useState<string>();
+  const [networkNotice, setNetworkNotice] = useState<string>();
+  const [editingApps, setEditingApps] = useState(false);
   const admin = !!data?.admin;
   useEffect(() => {
     if (!admin) return;
@@ -1521,162 +1533,526 @@ function AccessTab({
     );
   const entries = data?.entries ?? [];
   return (
-    <section className="stack" aria-label="Tools and access">
-      <h2>What this channel can access</h2>
-      <p className="muted">
-        {data?.unknown
-          ? "Access state is unknown. Check policy configuration before relying on these entries."
-          : "These are the apps and operations this channel can use. A write may still require approval."}
-      </p>
-      {entries.length === 0 ? (
-        <p>No tools or access are currently approved for this channel.</p>
-      ) : (
-        <ul className="plain stack access-list">
-          {entries.map((entry, index) => (
-            <li key={`${entry.plugin}-${entry.connection}-${index}`} className="panel pad stack">
-              <div className="row wrap">
-                <strong>{entry.name}</strong>
-                <span className="badge">
-                  {entry.status === "approved"
-                    ? "Approved"
-                    : entry.status === "excluded"
-                      ? "Excluded"
-                      : "Unknown"}
-                </span>
-              </div>
-              <p>
-                Connection:{" "}
-                <code>{entry.connection_alias ?? entry.connection ?? "unavailable"}</code>
-              </p>
-              {entry.resource != null && (
-                <p>
-                  Resource: <code>{JSON.stringify(entry.resource)}</code>
-                </p>
-              )}
-              <p>
-                Operations:{" "}
-                {entry.operations?.length
-                  ? entry.operations.join(", ")
-                  : (entry.canonical_operation ?? "unavailable")}
-              </p>
-              <p>
-                Approval:{" "}
-                {entry.approval_required
-                  ? "Write approval required for this request; write access does not mean auto-approve."
-                  : "Read access; no write approval is implied."}
-              </p>
-              <p>
-                Source: {entry.source?.label ?? "Approved grant"}
-                {entry.source?.revision != null ? ` (revision ${entry.source.revision})` : ""}
-                {entry.freshness ? " · checked " + new Date(entry.freshness).toLocaleString() : ""}
-              </p>
-            </li>
-          ))}
-        </ul>
-      )}
-      <h2>Request destinations</h2>
-      {data?.destinations?.length ? (
-        <ul className="plain stack">
-          {data.destinations.map((destination) => (
-            <li key={destination.host + ":" + destination.port}>
-              <code>
-                {destination.scheme ?? "https"}://{destination.host}:{destination.port}
-              </code>{" "}
-              —{" "}
-              {destination.plugins
-                ?.map(
-                  (plugin) =>
-                    (plugin.name ?? plugin.plugin ?? "Plugin") +
-                    (plugin.operation ? ` (${plugin.operation})` : ""),
-                )
-                .join(", ")}{" "}
-              {destination.policy ? (
-                <span className="badge">
-                  {destination.policy.allowed === false
-                    ? "Restricted by " + (destination.policy.denied_by?.join(" and ") || "policy")
-                    : destination.policy.allowed === true
-                      ? "Allowed by policy"
-                      : "Unknown"}
-                </span>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p>No outbound request destinations are approved for this channel.</p>
-      )}
+    <section className="stack channel-tools" aria-label="Tools and access">
+      <div className="tight">
+        <h2>What this channel can access</h2>
+        <p className="muted">
+          {data?.unknown
+            ? "Access could not be verified. Check the channel settings before relying on it."
+            : "Choose which app destinations Hoot can reach, and see what it can do with each app."}
+        </p>
+      </div>
       {data?.policy && (
-        <section className="panel pad stack" aria-label="Network policy">
-          <h2>Network policy</h2>
-          <p className="muted">
-            {data.policy.policy_source ??
-              "Approved plugin operations are narrowed by workspace and channel restrictions; a deny wins."}
-          </p>
-          <p>
-            {data.policy.channel?.restricted
-              ? "Current channel mode: Only selected destinations."
-              : "Current channel mode: Use workspace-approved destinations."}{" "}
-            {data.policy.workspace?.restricted && "Workspace restrictions apply."}
-          </p>
-          {data.admin && data.policy.available_origins && (
-            <div className="stack">
-              <NetworkPolicyEditor
-                key={
-                  "channel-" +
-                  channel +
-                  "-" +
-                  (data.policy.channel?.revision ?? 0) +
-                  "-" +
-                  (data.policy.workspace?.revision ?? 0)
-                }
-                csrf={csrf}
-                scope="channel"
-                channel={channel}
-                label="Channel network rules"
-                workspaceOrigins={data.policy.workspace?.origins ?? []}
-                revision={data.policy.channel?.revision ?? 1}
-                origins={data.policy.channel?.origins ?? []}
-                available={data.policy.available_origins}
-                onChanged={retry}
-              />
-              <button className="button" onClick={() => onGlobal("/?settings=security")}>
-                Manage workspace rules
-              </button>
-            </div>
-          )}
-        </section>
-      )}
-      <h2>Links</h2>
-      {data?.links?.length ? (
-        <ul className="plain stack">
-          {data.links.map((link, index) => (
-            <li key={link.host + ":" + (link.port ?? index)}>
-              <code>
-                {link.host}:{link.port}
-              </code>{" "}
-              — responsible plugin {link.responsible_plugin}
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p>No documentation links are attached to approved access.</p>
-      )}
-      {admin && (
-        <GrantEditor
+        <ChannelNetwork
+          key={
+            channel +
+            ":" +
+            (data.policy.channel?.revision ?? 0) +
+            ":" +
+            (data.policy.workspace?.revision ?? 0)
+          }
           csrf={csrf}
           channel={channel}
-          entries={entries}
-          plugins={settings?.plugins ?? []}
-          revision={settings?.revision}
-          onChanged={(message) => {
-            setGrantNotice(message);
+          policy={data.policy}
+          destinations={data.destinations ?? []}
+          admin={admin}
+          onChanged={(notice) => {
+            setNetworkNotice(notice);
             retry();
-            setSettingsAttempt((value) => value + 1);
           }}
+          onEditing={() => setNetworkNotice(undefined)}
           onGlobal={onGlobal}
         />
       )}
+      {networkNotice && <p role="status">{networkNotice}</p>}
+      <AppAccess entries={entries}>
+        {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
+          <div className="stack channel-app-manage">
+            <button
+              type="button"
+              className="button"
+              aria-expanded={editingApps}
+              onClick={() => setEditingApps(!editingApps)}
+            >
+              {editingApps ? "Close app editor" : "Edit app permissions"}
+            </button>
+            {editingApps && (
+              <GrantEditor
+                csrf={csrf}
+                channel={channel}
+                entries={entries}
+                plugins={settings.plugins ?? []}
+                revision={settings.revision}
+                compact
+                onChanged={(message) => {
+                  setGrantNotice(message);
+                  retry();
+                  setSettingsAttempt((value) => value + 1);
+                }}
+                onGlobal={onGlobal}
+              />
+            )}
+          </div>
+        )}
+      </AppAccess>
+      {!!data?.links?.length && (
+        <details className="panel pad channel-app-links">
+          <summary>App documentation</summary>
+          <ul className="plain stack">
+            {data.links.map((link, index) => (
+              <li key={link.host + ":" + index}>
+                <strong>{link.name || link.label || "App documentation"}</strong>
+                {link.host && <span className="muted"> · {link.host}</span>}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {grantNotice && <p role="status">{grantNotice}</p>}
+    </section>
+  );
+}
+
+function AppAccess({ entries, children }: { entries: AccessEntry[]; children?: ReactNode }) {
+  const apps = new Map<string, AccessEntry[]>();
+  for (const entry of entries) {
+    const group = apps.get(entry.plugin);
+    if (group) group.push(entry);
+    else apps.set(entry.plugin, [entry]);
+  }
+  return (
+    <section className="panel pad stack channel-app-access" aria-label="App permissions">
+      <div className="tight">
+        <h2>App permissions</h2>
+        <p className="muted">What Hoot can do with each app in this channel.</p>
+      </div>
+      {apps.size ? (
+        <ul className="plain access-list">
+          {Array.from(apps, ([id, [app, ...rest]]) => {
+            const grants = [app, ...rest];
+            const approved = grants.filter((grant) => grant.status === "approved");
+            const canRead = approved.some(
+              ({ canonical_operation, approval_required }) =>
+                canonical_operation === "read" || (!canonical_operation && !approval_required),
+            );
+            const canWrite = approved.some(
+              ({ canonical_operation, approval_required }) =>
+                canonical_operation === "write" || approval_required,
+            );
+            const unknown = grants.some((grant) => grant.status === "unknown");
+            const permission = canWrite
+              ? canRead
+                ? "Read and write"
+                : "Write access"
+              : canRead
+                ? "Read only"
+                : approved.length || unknown
+                  ? "Access not verified"
+                  : "Not enabled";
+            return (
+              <li className="channel-tools-row" key={id}>
+                <span className="channel-access-mark">
+                  <PluginMark icon={app.icon} name={app.name} size={22} />
+                </span>
+                <div className="tight">
+                  <strong>{app.name || "Connected app"}</strong>
+                  <small className="muted">
+                    {canWrite
+                      ? "Writes follow the channel’s approval settings."
+                      : canRead
+                        ? "Hoot can look up information and cannot make changes."
+                        : unknown || approved.length
+                          ? "Hoot couldn’t verify this app’s permissions."
+                          : "This app is not available to Hoot here."}
+                  </small>
+                </div>
+                <span className="badge">{permission}</span>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p className="muted">No apps are approved for this channel.</p>
+      )}
+      {children}
+    </section>
+  );
+}
+
+const channelNetworkLabels: Record<ChannelNetworkMode, string> = {
+  inherit: "Use workspace defaults",
+  allowlist: "Only selected destinations",
+  block_all: "Block all app requests",
+};
+
+const channelNetworkHelp: Record<ChannelNetworkMode, string> = {
+  inherit: "Hoot can reach destinations approved by both the workspace and this channel’s apps.",
+  allowlist: "Hoot can reach only the destinations you select. Workspace limits still apply.",
+  block_all: "Hoot cannot make managed outbound requests for apps in this channel.",
+};
+
+function originLabel(origin: string) {
+  return origin.replace(/^https:\/\//, "").replace(/:443$/, "");
+}
+
+function ChannelNetwork({
+  csrf,
+  channel,
+  policy,
+  destinations,
+  admin,
+  onChanged,
+  onEditing,
+  onGlobal,
+}: {
+  csrf: string;
+  channel: string;
+  policy: NetworkPolicyData;
+  destinations: AccessDestination[];
+  admin: boolean;
+  onChanged: (notice?: string) => void;
+  onEditing: () => void;
+  onGlobal: (href: string) => void;
+}) {
+  const rules = policy.channel;
+  const currentMode = rules?.mode ?? (rules?.restricted ? "allowlist" : "inherit");
+  const currentOrigins = rules?.origins ?? [];
+  const workspaceOrigins = policy.workspace?.origins ?? [];
+  const candidateOrigins = (policy.available_origins ?? []).filter(
+    (origin) => !policy.workspace?.restricted || workspaceOrigins.includes(origin),
+  );
+  const endpoints = destinations.map((destination) => {
+    const origin =
+      destination.origin ??
+      (destination.scheme ?? "https") +
+        "://" +
+        destination.host +
+        (destination.port && destination.port !== 443 ? ":" + destination.port : "");
+    const names = [...new Set(destination.plugins?.map(({ name }) => name).filter(Boolean))];
+    return {
+      origin,
+      names,
+      allowed: destination.policy?.allowed,
+      denied: destination.policy?.denied_by,
+    };
+  });
+  const allowedCount = endpoints.filter(({ allowed }) => allowed === true).length;
+  const blockedCount = endpoints.filter(({ allowed }) => allowed === false).length;
+  const [editing, setEditing] = useState(false);
+  const [mode, setMode] = useState<ChannelNetworkMode>(currentMode);
+  const [selected, setSelected] = useState(currentOrigins);
+  const [newOrigin, setNewOrigin] = useState("");
+  const [filter, setFilter] = useState("");
+  const [preview, setPreview] = useState<{
+    effective_origins?: string[];
+    added_origins?: string[];
+    removed_origins?: string[];
+    affected_plugins?: Array<{ name?: string }>;
+    workspace?: { revision?: number };
+  }>();
+  const [busy, setBusy] = useState(false);
+  const [stale, setStale] = useState(false);
+  const [error, setError] = useState<string>();
+  const controller = useRef<AbortController>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+  const revision = rules?.revision;
+  const workspaceRevision = policy.workspace?.revision;
+  const choices = candidateOrigins.filter((origin) => {
+    if (selected.includes(origin)) return false;
+    const names = endpoints.find((entry) => entry.origin === origin)?.names ?? [];
+    return [originLabel(origin), ...names].some((label) =>
+      label?.toLowerCase().includes(filter.trim().toLowerCase()),
+    );
+  });
+  const invalid =
+    mode === "allowlist" &&
+    (selected.length === 0 || selected.some((origin) => !candidateOrigins.includes(origin)));
+  const dirty =
+    mode !== currentMode ||
+    (mode === "allowlist" &&
+      (selected.length !== currentOrigins.length ||
+        selected.some((origin) => !currentOrigins.includes(origin))));
+  useUnsavedChanges(editing && dirty);
+  const path = "channels/" + encodeURIComponent(channel) + "/network";
+
+  function start() {
+    onEditing();
+    setMode(currentMode);
+    setSelected(currentOrigins);
+    setNewOrigin("");
+    setFilter("");
+    setPreview(undefined);
+    setError(undefined);
+    setStale(false);
+    setEditing(true);
+  }
+
+  async function submit(saving: boolean) {
+    if (busy || invalid || stale || !dirty || revision == null || (saving && !preview)) return;
+    setBusy(true);
+    setError(undefined);
+    const request = new AbortController();
+    controller.current = request;
+    try {
+      const response = await client(request.signal, csrf)<NonNullable<typeof preview>>(
+        path + (saving ? "" : "/preview"),
+        {
+          revision,
+          workspace_revision: saving ? preview?.workspace?.revision : workspaceRevision,
+          mode,
+          origins: mode === "allowlist" ? [...selected].sort() : [],
+        },
+      );
+      if (request.signal.aborted) return;
+      if (saving) {
+        setEditing(false);
+        setPreview(undefined);
+        onChanged("Channel network rules saved.");
+      } else if (workspaceRevision != null && response.workspace?.revision == null) {
+        setStale(true);
+        setError("Could not verify the workspace rules. Reload the latest settings and try again.");
+      } else setPreview(response);
+    } catch (error) {
+      if (request.signal.aborted) return;
+      setPreview(undefined);
+      if (error instanceof ApiError && error.status === 409) {
+        setStale(true);
+        setError("These rules changed elsewhere. Reload the latest settings before trying again.");
+      } else
+        setError(
+          message(
+            error,
+            saving ? "Could not save network rules." : "Could not review network rules.",
+          ),
+        );
+    } finally {
+      if (!request.signal.aborted) setBusy(false);
+      if (controller.current === request) controller.current = null;
+    }
+  }
+
+  const previewChanges = preview
+    ? [...new Set([...(preview.added_origins ?? []), ...(preview.removed_origins ?? [])])]
+    : [];
+  const previewApps = [
+    ...new Set(preview?.affected_plugins?.map(({ name }) => name).filter(Boolean)),
+  ];
+  return (
+    <section className="panel pad stack channel-network" aria-label="Network policy">
+      <div className="channel-network-heading">
+        <div className="tight">
+          <h2>Network rules</h2>
+          <p className="muted">
+            Limit where approved apps can send requests. Network rules don’t grant app access.
+          </p>
+        </div>
+        {admin && revision != null && !editing && (
+          <button type="button" className="button" onClick={start}>
+            Edit network rules
+          </button>
+        )}
+      </div>
+      <div className="channel-network-summary">
+        <div className="tight">
+          <strong>{channelNetworkLabels[currentMode]}</strong>
+          <small className="muted">{channelNetworkHelp[currentMode]}</small>
+        </div>
+        <span className="badge">
+          {allowedCount} allowed{blockedCount ? ` · ${blockedCount} blocked` : ""}
+        </span>
+      </div>
+      {editing && (
+        <div className="stack channel-network-edit">
+          <label className="tight">
+            Channel network mode
+            <select
+              value={mode}
+              disabled={busy}
+              onChange={(event) => {
+                setMode(event.target.value as ChannelNetworkMode);
+                setPreview(undefined);
+                setError(undefined);
+              }}
+            >
+              {(Object.keys(channelNetworkLabels) as ChannelNetworkMode[]).map((value) => (
+                <option value={value} key={value}>
+                  {channelNetworkLabels[value]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="muted">{channelNetworkHelp[mode]}</p>
+          {mode === "allowlist" && (
+            <div className="stack">
+              {selected.length > 0 && (
+                <ul className="plain">
+                  {selected.map((origin) => (
+                    <li className="channel-network-destination" key={origin}>
+                      <span>
+                        <strong>{originLabel(origin)}</strong>
+                        {!candidateOrigins.includes(origin) && (
+                          <small> · No longer allowed by the workspace</small>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        className="link"
+                        disabled={busy}
+                        aria-label={`Remove ${originLabel(origin)}`}
+                        onClick={() => {
+                          setSelected(selected.filter((value) => value !== origin));
+                          setPreview(undefined);
+                        }}
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {candidateOrigins.length > 6 && (
+                <label className="tight">
+                  Filter destinations
+                  <input
+                    type="search"
+                    value={filter}
+                    disabled={busy}
+                    onChange={(event) => {
+                      setFilter(event.target.value);
+                      setNewOrigin("");
+                    }}
+                    placeholder="Search by app or domain"
+                  />
+                </label>
+              )}
+              <div className="channel-network-picker">
+                <label className="tight">
+                  Choose a destination
+                  <select
+                    value={newOrigin}
+                    disabled={busy}
+                    onChange={(event) => setNewOrigin(event.target.value)}
+                  >
+                    <option value="">Select a workspace-approved destination</option>
+                    {choices.map((origin) => {
+                      const endpoint = endpoints.find((entry) => entry.origin === origin);
+                      return (
+                        <option value={origin} key={origin}>
+                          {originLabel(origin)}
+                          {endpoint?.names.length ? " · " + endpoint.names.join(", ") : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={!newOrigin || busy || !choices.includes(newOrigin)}
+                  onClick={() => {
+                    setSelected([...selected, newOrigin]);
+                    setNewOrigin("");
+                    setPreview(undefined);
+                  }}
+                >
+                  Add destination
+                </button>
+              </div>
+              {invalid && (
+                <small className="muted">
+                  {selected.length
+                    ? "Remove destinations no longer approved before reviewing."
+                    : "Add at least one destination, or choose Block all app requests."}
+                </small>
+              )}
+            </div>
+          )}
+          {error && <p role="alert">{error}</p>}
+          {stale && (
+            <button type="button" className="button" onClick={() => onChanged()}>
+              Reload rules
+            </button>
+          )}
+          <div className="actions">
+            <button
+              type="button"
+              className="button primary"
+              disabled={busy || invalid || stale || !dirty}
+              onClick={() => void submit(false)}
+            >
+              Review changes
+            </button>
+            <button
+              type="button"
+              className="button"
+              disabled={busy}
+              onClick={() => setEditing(false)}
+            >
+              Cancel
+            </button>
+          </div>
+          {preview && (
+            <div className="stack preview-scope" role="status">
+              <strong>Review channel network rules</strong>
+              <p>{channelNetworkHelp[mode]}</p>
+              {preview.effective_origins && endpoints.length > 0 && (
+                <p>
+                  {
+                    endpoints.filter(({ origin }) => preview.effective_origins?.includes(origin))
+                      .length
+                  }{" "}
+                  of {endpoints.length} current app destinations allowed after saving.
+                </p>
+              )}
+              {previewChanges.length > 0 && (
+                <p>Destinations changing: {previewChanges.map(originLabel).join(", ")}.</p>
+              )}
+              {previewApps.length > 0 && <p>Apps affected: {previewApps.join(", ")}.</p>}
+              <button
+                type="button"
+                className="button primary"
+                disabled={busy}
+                onClick={() => void submit(true)}
+              >
+                {busy ? "Saving…" : "Save network rules"}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {endpoints.length > 0 && (
+        <details className="channel-network-details">
+          <summary>View app destinations</summary>
+          <ul className="plain">
+            {endpoints.map(({ origin, names, allowed, denied }) => (
+              <li className="channel-network-destination" key={origin}>
+                <span>
+                  <strong>{originLabel(origin)}</strong>
+                  {names.length > 0 && <small className="muted"> · {names.join(", ")}</small>}
+                </span>
+                <span className="badge">
+                  {allowed === true
+                    ? "Allowed"
+                    : allowed === false
+                      ? denied?.includes("workspace")
+                        ? "Blocked by workspace"
+                        : "Blocked in this channel"
+                      : "Access not verified"}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {admin && (
+        <button
+          type="button"
+          className="link channel-workspace-network"
+          onClick={() => onGlobal("/?settings=security")}
+        >
+          Manage workspace rules <span aria-hidden="true">→</span>
+        </button>
+      )}
     </section>
   );
 }
@@ -1696,6 +2072,7 @@ export type GrantEditorProps = {
   plugins: ChannelPlugin[];
   /** Workspace settings revision. The editor is read-only until it loads. */
   revision?: number;
+  compact?: boolean;
   onChanged: (message?: string) => void;
   onGlobal: (href: string) => void;
 };
@@ -1711,6 +2088,7 @@ export function GrantEditor({
   entries,
   plugins,
   revision,
+  compact = false,
   onChanged,
   onGlobal,
 }: GrantEditorProps) {
@@ -1762,8 +2140,11 @@ export function GrantEditor({
     }
   }
   return (
-    <section className="panel pad stack channel-access-card" aria-label="Channel grants">
-      <h2>Channel access</h2>
+    <section
+      className={compact ? "stack channel-access-card" : "panel pad stack channel-access-card"}
+      aria-label="Channel grants"
+    >
+      {!compact && <h2>Channel access</h2>}
       <p className="muted">
         Change one connection at a time. Access changes start fresh thread context and expire
         pending replies and proposals. Write access does not approve individual writes.
@@ -1815,10 +2196,10 @@ export function GrantEditor({
       {preview && (
         <div className="preview-scope stack" role="status">
           <strong>
-            Preview · {preview.item.name || preview.item.plugin} · {grantLabels[preview.access]}
+            Preview · {preview.item.name || "Selected app"} · {grantLabels[preview.access]}
           </strong>
           <p>
-            This changes only this connection for #{channel}. Other connections keep their access.
+            This changes only this connection in this channel. Other connections keep their access.
           </p>
           <p>
             Changing access starts fresh thread context and expires pending replies and proposals.
@@ -2261,193 +2642,6 @@ function ActivityTab({
         </div>
       )}
     </section>
-  );
-}
-
-export function NetworkPolicyEditor({
-  csrf,
-  scope,
-  channel,
-  label,
-  revision,
-  origins,
-  available,
-  workspaceOrigins = [],
-  onChanged,
-}: {
-  csrf: string;
-  scope: "workspace" | "channel";
-  channel?: string;
-  label: string;
-  revision: number;
-  origins: string[];
-  available: string[];
-  workspaceOrigins?: string[];
-  onChanged?: () => void;
-}) {
-  const [selected, setSelected] = useState<string[]>(origins);
-  const [inherit, setInherit] = useState(origins.length === 0);
-  const choosing = scope === "channel" && !inherit;
-  const proposed = scope === "channel" && inherit ? [] : selected;
-  const [currentRevision, setCurrentRevision] = useState(revision);
-  const [preview, setPreview] = useState<{
-    affected_plugins?: Array<{ plugin?: string; name?: string }>;
-    affected_channels?: Array<{ id?: string; name?: string }>;
-    added_origins?: string[];
-    removed_origins?: string[];
-    revision?: number;
-  }>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
-  const [notice, setNotice] = useState<string>();
-  const base =
-    scope === "workspace"
-      ? "workspace/network"
-      : `channels/${encodeURIComponent(channel ?? "")}/network`;
-  function toggle(origin: string) {
-    setPreview(undefined);
-    setNotice(undefined);
-    setSelected((current) =>
-      current.includes(origin) ? current.filter((o) => o !== origin) : [...current, origin].sort(),
-    );
-  }
-  async function requestPreview() {
-    if (busy || (choosing && selected.length === 0)) return;
-    setBusy(true);
-    setError(undefined);
-    setNotice(undefined);
-    try {
-      const result = await client(new AbortController().signal, csrf)<typeof preview>(
-        base + "/preview",
-        { revision: currentRevision, origins: proposed },
-      );
-      setPreview(result);
-    } catch (e) {
-      setPreview(undefined);
-      if (e instanceof ApiError && e.status === 409) {
-        setError("Network policy changed elsewhere. Reload to get the latest revision.");
-      } else setError(message(e, "Could not preview network restriction."));
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function confirm() {
-    if (busy || (choosing && selected.length === 0)) return;
-    setBusy(true);
-    setError(undefined);
-    setNotice(undefined);
-    try {
-      const result = await client(new AbortController().signal, csrf)<{
-        revision?: number;
-        preview?: boolean;
-      }>(base, { revision: currentRevision, origins: proposed });
-      setCurrentRevision(result.revision ?? currentRevision + 1);
-      setPreview(undefined);
-      setNotice("Network restriction saved.");
-      onChanged?.();
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
-        setError("Network policy changed elsewhere. Reload before confirming again.");
-      } else setError(message(e, "Could not save network restriction."));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <details className="network-editor" open={scope === "channel" || undefined}>
-      <summary>{label}</summary>
-      {scope === "channel" ? (
-        <label className="tight">
-          Channel network mode
-          <select
-            value={inherit ? "inherit" : "selected"}
-            disabled={busy}
-            onChange={(event) => {
-              setInherit(event.target.value === "inherit");
-              setPreview(undefined);
-              setNotice(undefined);
-            }}
-          >
-            <option value="inherit">Use workspace-approved destinations</option>
-            <option value="selected">Only selected destinations</option>
-          </select>
-        </label>
-      ) : null}
-      <p className="muted">
-        {scope === "channel" && inherit
-          ? "The channel uses destinations permitted by the workspace and its approved apps."
-          : scope === "workspace"
-            ? "No selections means there is no additional workspace restriction on approved app destinations."
-            : "Workspace rules still apply. Selecting a destination cannot override a workspace block."}
-      </p>
-      {choosing && selected.length === 0 && (
-        <p>Select at least one destination. An empty list does not block all requests.</p>
-      )}
-      <div className="stack">
-        {(scope === "workspace" || choosing) &&
-          available.map((origin) => (
-            <label key={origin} className="tight">
-              <input
-                type="checkbox"
-                checked={selected.includes(origin)}
-                disabled={busy}
-                onChange={() => toggle(origin)}
-              />{" "}
-              <code>{origin}</code>
-              {workspaceOrigins.length > 0 && !workspaceOrigins.includes(origin) && (
-                <small> · Blocked by workspace</small>
-              )}
-            </label>
-          ))}
-      </div>
-      {error && <p role="alert">{error}</p>}
-      {notice && <p role="status">{notice}</p>}
-      <div className="actions">
-        <button
-          type="button"
-          className="button"
-          disabled={busy || (choosing && selected.length === 0)}
-          onClick={requestPreview}
-        >
-          Preview restriction change
-        </button>
-      </div>
-      {preview && (
-        <div className="stack preview-scope" role="status">
-          <strong>Preview revision {preview.revision}</strong>
-          {scope === "channel" && inherit && (
-            <p>This removes the channel restriction and uses workspace-approved destinations.</p>
-          )}
-          <p>
-            Affected plugins:{" "}
-            {preview.affected_plugins?.length
-              ? preview.affected_plugins.map((plugin) => plugin.name ?? plugin.plugin).join(", ")
-              : "none"}
-          </p>
-          <p>
-            Affected channels:{" "}
-            {preview.affected_channels?.length
-              ? preview.affected_channels
-                  .map((item) => "#" + (item.name ?? item.id) + " (" + item.id + ")")
-                  .join(", ")
-              : "none"}
-          </p>
-          <div className="actions">
-            <button type="button" className="button primary" disabled={busy} onClick={confirm}>
-              Confirm restriction change
-            </button>
-            <button
-              type="button"
-              className="button"
-              disabled={busy}
-              onClick={() => setPreview(undefined)}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
-    </details>
   );
 }
 

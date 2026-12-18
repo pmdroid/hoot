@@ -605,3 +605,120 @@ async fn network_restrictions_preview_version_intersection_and_access(db: PgPool
     assert!(audits >= 4);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn network_restrictions_channel_modes_preview_save_and_restart(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let admin = auth::test_headers(&p.app, "U1").await;
+    let member = auth::test_headers(&p.app, "U2").await;
+    let mut no_csrf = admin.clone();
+    no_csrf.remove("x-csrf-token");
+    let channel = "/api/channels/C1/network";
+    let preview = "/api/channels/C1/network/preview";
+    let workspace = "/api/workspace/network";
+    let block = json!({"revision":1, "workspace_revision":1, "mode":"block_all", "origins":[]});
+    let (status, data, _) = call(&p.app, &admin, Method::GET, channel, None).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["mode"], "inherit");
+    for headers in [&member, &no_csrf] {
+        let (status, data, _) =
+            call(&p.app, headers, Method::POST, channel, Some(block.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{data}");
+    }
+    let (status, data, _) = call(&p.app, &admin, Method::POST, preview, Some(block.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["mode"], "block_all");
+    assert_eq!(data["effective_origins"], json!([]));
+    assert_eq!(data["workspace"]["revision"], 1);
+    assert!(
+        data["removed_origins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|origin| origin == "https://api.linear.app")
+    );
+    assert!(
+        crate::channels::network_allowed(&p.app, "T1", 1, "C1", "https://api.linear.app").await?
+    );
+    let (status, data, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        workspace,
+        Some(json!({"revision":1,"origins":["https://api.linear.app"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    let (status, data, _) = call(&p.app, &admin, Method::POST, channel, Some(block)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{data}");
+    for invalid in [
+        json!({"revision":1,"mode":"allowlist","origins":[]}),
+        json!({"revision":1,"mode":"block_all","origins":["https://api.linear.app"]}),
+        json!({"revision":1,"mode":"allowlist","origins":["https://mcp.linear.app"]}),
+        json!({"revision":1,"mode":"allowlist","origins":["https://api.linear.app/issues"]}),
+    ] {
+        let (status, data, _) = call(&p.app, &admin, Method::POST, channel, Some(invalid)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{data}");
+    }
+    let (status, saved, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        channel,
+        Some(json!({"revision":1,"workspace_revision":2,"mode":"block_all","origins":[]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(saved["effective_origins"], json!([]));
+    assert_eq!(
+        saved["available_origins"],
+        json!(["https://api.linear.app"])
+    );
+    let restarted = App::new(p.app.db.clone(), fixtures::config())?;
+    assert!(
+        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://api.linear.app")
+            .await?
+    );
+    let (status, view, _) = call(
+        &p.app,
+        &member,
+        Method::GET,
+        "/api/channels/C1/access",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["policy"]["channel"]["mode"], "block_all");
+    assert_eq!(view["destinations"], json!([]));
+    let (status, _, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        channel,
+        Some(json!({"revision":2,"origins":[]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, saved, _) = call(
+        &p.app,
+        &admin,
+        Method::POST,
+        channel,
+        Some(json!({"revision":2,"workspace_revision":2,"mode":"inherit","origins":[]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["mode"], "inherit");
+    assert!(
+        crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://api.linear.app")
+            .await?
+    );
+    assert!(
+        !crate::channels::network_allowed(&restarted, "T1", 1, "C1", "https://mcp.linear.app")
+            .await?
+    );
+    Ok(())
+}

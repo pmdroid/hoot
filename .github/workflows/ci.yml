@@ -45,8 +45,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun test plugins/host-boundary.test.ts
 
-  memory-dashboard:
-    name: Memory dashboard
+  dashboard-browser:
+    name: Dashboard browser tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -61,7 +61,7 @@ jobs:
         working-directory: ui
       - run: npx --no-install playwright install --with-deps chromium
         working-directory: ui
-      - run: npm run typecheck && npm test -- tests/memory.spec.ts
+      - run: npm run typecheck && npm test
         working-directory: ui
 
   embedded-upgrades:
@@ -117,3 +117,5 @@ jobs:
         run: |
           cargo test --locked --all-features --lib -- plain_memory_ bundled_requests_match_the_reviewed_inventory_and_live_grants the_first_request_offers_a_bounded_selection_of_the_full_catalog
           cargo test --locked --all-features --lib -- --ignored plain_memory_ approval_resume_stops_when_memory_document_changes signed_events_commit_once_before_ack threads_workers_clock_plugin_and_duplicate_delivery smart_scope_and_storage_failure smart_clarification_and_short_reply
+      - name: Check channel network restrictions against PostgreSQL
+        run: cargo test --locked --all-features --lib -- --ignored network_restrictions
