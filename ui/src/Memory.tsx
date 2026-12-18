@@ -281,15 +281,42 @@ export function Memory({
       )}
     </div>
   ) : null;
+  const memoryClass = lockedChannel ? "panel pad stack memory channel-memory-card" : "stack memory";
+  const filtersPanel = (
+    <div className="memory-filters">
+      <SearchField
+        label="Search notes"
+        value={search}
+        onChange={setSearch}
+        placeholder="Title, file or text"
+        maxLength={256}
+      />
+      {!lockedChannel && filter("channel", "Channel")}
+      {filter("topic", "Topic")}
+      {filtered && (
+        <button
+          className="link"
+          onClick={() => {
+            setSearch("");
+            setFilters({ ...empty, channel: lockedChannel || "" });
+          }}
+        >
+          Clear filters
+        </button>
+      )}
+    </div>
+  );
   if (view === "projects")
     return (
-      <section className="stack memory" aria-label="Projects view">
+      <section className={memoryClass} aria-label="Projects view">
+        {lockedChannel && <h2>Memory</h2>}
         {tabs}
         <Projects request={request} channel={lockedChannel} />
       </section>
     );
   return (
-    <section className="stack memory" aria-label="Notes">
+    <section className={memoryClass} aria-label="Notes">
+      {lockedChannel && <h2>Memory</h2>}
       {tabs}
       {reading ? (
         <div className="actions">
@@ -302,29 +329,13 @@ export function Memory({
             </button>
           )}
         </div>
+      ) : lockedChannel ? (
+        <details className="channel-memory-filters">
+          <summary>Search and filter notes</summary>
+          {filtersPanel}
+        </details>
       ) : (
-        <div className="memory-filters">
-          <SearchField
-            label="Search notes"
-            value={search}
-            onChange={setSearch}
-            placeholder="Title, file or text"
-            maxLength={256}
-          />
-          {!lockedChannel && filter("channel", "Channel")}
-          {filter("topic", "Topic")}
-          {filtered && (
-            <button
-              className="link"
-              onClick={() => {
-                setSearch("");
-                setFilters({ ...empty, channel: lockedChannel || "" });
-              }}
-            >
-              Clear filters
-            </button>
-          )}
-        </div>
+        filtersPanel
       )}
       {error ? (
         <div className="actions">
@@ -348,6 +359,7 @@ export function Memory({
           />
           <Index
             results={shown ?? results}
+            channelScoped={Boolean(lockedChannel)}
             filtered={filtered}
             open={open}
             offset={filters.offset}
@@ -518,12 +530,14 @@ function Overview({
 
 function Index({
   results,
+  channelScoped,
   filtered,
   open,
   offset,
   turn,
 }: {
   results: Results;
+  channelScoped: boolean;
   filtered: boolean;
   open: (id: string) => void;
   offset: number;
@@ -542,10 +556,11 @@ function Index({
     <>
       <div className="between memory-summary" role="status">
         <strong>
-          {total} visible {total === 1 ? "note" : "notes"} · {count}{" "}
-          {count === 1 ? "channel" : "channels"}
+          {channelScoped
+            ? `${items.length} ${items.length === 1 ? "note" : "notes"} on this page`
+            : `${total} visible ${total === 1 ? "note" : "notes"} · ${count} ${count === 1 ? "channel" : "channels"}`}
         </strong>
-        {last_updated && <p>Last updated {date(last_updated)}</p>}
+        {!channelScoped && last_updated && <p>Last updated {date(last_updated)}</p>}
       </div>
       {!items.length && (
         <p className="panel pad">
