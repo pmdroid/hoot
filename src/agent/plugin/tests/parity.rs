@@ -64,14 +64,22 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
         let wire = request.to_string();
         let mut actual = offered(request);
         actual.sort();
+        let edits = ["memory_write", "memory_append", "memory_edit"];
+        assert!(edits.iter().all(|name| matrix.host.contains(*name)));
+        // Connector investigations must not expose any shared-memory writes.
+        assert!(actual.iter().all(|name| !edits.contains(&name.as_str())));
+        let normal_host = matrix
+            .host
+            .iter()
+            .filter(|name| !edits.contains(&name.as_str()));
         let mut expected = if tools {
-            matrix.host.clone()
+            normal_host.clone().cloned().collect::<BTreeSet<String>>()
         } else {
             BTreeSet::new()
         };
         let host = Host::new(w.clone());
         let dynamic = Arc::new(catalog.offer(&w)).tools(&host);
-        for name in &matrix.host {
+        for name in normal_host {
             if !tools {
                 assert!(!wire.contains(name), "disabled reference to {name}");
                 continue;
