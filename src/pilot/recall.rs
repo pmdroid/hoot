@@ -58,12 +58,25 @@ pub(super) async fn seed(p: &Pilot, run: uuid::Uuid) -> Result<()> {
     Ok(())
 }
 
+async fn claim_recall_stage(p: &Pilot, stage: Stage, step: &str) -> Result<Job> {
+    if let Some(job) = queue::claim(&p.app).await? {
+        assert_eq!(job.stage, stage, "{step}");
+        return Ok(job);
+    }
+    let rows: Vec<(String, String, i32, bool, bool, bool)> = sqlx::query_as(
+        "SELECT ts,stage::text,attempts,admitted,ready_at<=clock_timestamp(),
+                lease_until IS NULL OR lease_until<=clock_timestamp()
+         FROM queue_runs ORDER BY ts",
+    ).fetch_all(&p.app.db).await?;
+    anyhow::bail!("{step}: no claimable {stage:?} job; (ts, stage, attempts, admitted, ready, lease available) = {rows:?}")
+}
+
 pub(super) async fn another_thread(p: &Pilot, n: u32) -> Result<Job> {
     let mut event = question(n, "U2", "Where does Goembed live?");
     event.mention = true;
     event.root = event.ts.clone();
     assert!(queue::admit(&p.app, &event).await?);
-    p.take(Stage::Read).await
+    claim_recall_stage(p, Stage::Read, &format!("new recall thread {n}")).await
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -76,13 +89,13 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
         .lock()
         .unwrap()
         .push_back(smart_reply("I found the project."));
-    let run = p
-        .ask(
-            1,
-            "U1",
-            "Goembed lives in sample-api. Can you check the project?",
-        )
-        .await?;
+    let first = question(1, "U1", "Goembed lives in sample-api. Can you check the project?");
+    assert!(queue::admit(&p.app, &first).await?);
+    let read = claim_recall_stage(&p, Stage::Read, "initial note source read").await?;
+    worker::process(&p.app, &read).await?;
+    let send = claim_recall_stage(&p, Stage::Send, "initial note source delivery").await?;
+    worker::process(&p.app, &send).await?;
+    let run = read.id;
     seed(&p, run).await?;
     p.providers.prompts.lock().unwrap().clear();
     let mut second = App::new(p.app.db.clone(), fixtures::config())?;
@@ -118,7 +131,8 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
         json!({"issues":[{"source":"linear","identifier":"ENG-42","project":null,"title":"Goembed moved to new-api","state":"Done"}],"more":false}),
     );
     worker::process(&second, &job).await?;
-    p.step(Stage::Send).await?;
+    let send = claim_recall_stage(&p, Stage::Send, "cross-worker recall delivery").await?;
+    worker::process(&p.app, &send).await?;
     {
         let prompts = p.providers.prompts.lock().unwrap();
         // Memory reads, the Linear guide, the Linear read and the answer.
@@ -198,7 +212,8 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
     sqlx::query("UPDATE note_files SET expires_at=now()-interval '1 second'")
         .execute(&p.app.db)
         .await?;
-    p.step(Stage::Send).await?;
+    let send = claim_recall_stage(&p, Stage::Send, "revalidate recalled note after expiry").await?;
+    worker::process(&p.app, &send).await?;
     assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     let expired = another_thread(&p, 4).await?;
     assert!(
