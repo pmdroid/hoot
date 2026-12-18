@@ -836,6 +836,7 @@ function ChannelPage({
             }}
             onDenied={revoked}
             onOpenAccess={() => onNavigate("access")}
+            onOpenSettings={() => onGlobal("/?settings=general")}
           />
         )}
         {tab === "access" && (
@@ -921,6 +922,25 @@ function scopePreview(mode: string, seconds: number) {
   }
 }
 
+const generalGlyphs: Record<string, string> = {
+  mentions: "M12 8a4 4 0 1 0 4 4v-3m0 3v2a2 2 0 0 0 4 0v-2a8 8 0 1 0-3 6",
+  smart_sleeping: "M12 2l1.8 5.5L19 9.3l-5.2 1.8L12 17l-1.8-5.9L5 9.3l5.2-1.8L12 2zm6 13v6m-3-3h6",
+  smart: "M12 11v2m-4-5a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14m14-14a10 10 0 0 1 0 14",
+  every_conversation: "M4 4h13v10H8l-4 3V4zm6 13h8l3 3V8h-1",
+  shield: "M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6l7-3zm-3 9l2 2 4-4",
+  pause: "M8 5h3v14H8zM14 5h3v14h-3z",
+  play: "M8 5v14l11-7L8 5z",
+};
+
+function GeneralGlyph({ name }: { name: string }) {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20"
+      fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+      <path d={generalGlyphs[name] ?? generalGlyphs.mentions} />
+    </svg>
+  );
+}
+
 function General({
   csrf,
   detail,
@@ -929,6 +949,7 @@ function General({
   onSaved,
   onDenied,
   onOpenAccess,
+  onOpenSettings,
 }: {
   csrf: string;
   detail: Summary;
@@ -937,6 +958,7 @@ function General({
   onSaved: (row: Summary) => void;
   onDenied: () => void;
   onOpenAccess: () => void;
+  onOpenSettings: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -958,6 +980,18 @@ function General({
     caps.edit_instructions !== false &&
     detail.can_edit_instructions !== false &&
     (isAdmin || !detail.locks?.instructions);
+  const connected = useChannelResource<{ entries?: AccessEntry[]; unknown?: boolean }>(
+    csrf, "channels/" + encodeURIComponent(detail.id) + "/access", null, onDenied,
+  );
+  const apps = new Map<string, AccessEntry & { canWrite: boolean }>();
+  for (const entry of connected.data?.entries ?? []) {
+    if (entry.status !== "approved") continue;
+    apps.set(entry.plugin, {
+      ...entry,
+      canWrite: entry.canonical_operation === "write" || entry.approval_required === true ||
+        apps.get(entry.plugin)?.canWrite === true,
+    });
+  }
   const savedInstructions = detail.channel_instructions ?? detail.instructions ?? "";
   const instructionCount = [...draft.instructions].length;
   const limit = detail.instruction_char_limit ?? 8192;
@@ -1115,81 +1149,87 @@ function General({
   }
 
   return (
-    <section className="panel pad stack channel-general" aria-label="General">
-      <div className="row wrap channel-meta">
-        <div>
-          <strong>Channel</strong>
-          <div>
-            #{detail.name} <code>{detail.id}</code>
+    <section className="channel-general mock-general" aria-label="General">
+      <aside className="stack mock-general-side">
+        <section className="panel pad stack mock-general-card">
+          <div className="tight">
+            <h2>Connected apps</h2>
+            <p>Available in this channel</p>
           </div>
-        </div>
-        <button type="button" className="button" onClick={copy}>
-          {copied ? "Copied channel ID" : "Copy channel ID"}
-        </button>
-      </div>
-      <p className="muted">
-        Last engagement:{" "}
-        {detail.last_engagement_at
-          ? new Date(detail.last_engagement_at).toLocaleString()
-          : "No qualifying engagement yet."}
-        {detail.mode === "smart_sleeping"
-          ? " · " + (detail.sleep_state === "sleeping" || detail.sleeping ? "Sleeping" : "Awake")
-          : ""}
-      </p>
-      <div className="actions">
-        {isAdmin && (
+          {connected.loading ? <p role="status">Loading available apps…</p> :
+            connected.error || connected.data?.unknown ? <p>Connected apps could not be verified.</p> :
+            apps.size ? (
+              <ul className="plain mock-general-apps">
+                {Array.from(apps.values()).map((entry) => (
+                  <li key={entry.plugin}>
+                    <span className="mock-app-icon">
+                      <PluginMark icon={entry.icon} name={entry.name} size={23} />
+                    </span>
+                    <strong>{entry.name}</strong>
+                    <small>{entry.canWrite ? "Read & write" : "Read only"}</small>
+                  </li>
+                ))}
+              </ul>
+            ) : <p>No apps are shared with this channel.</p>}
+          <button type="button" className="link" aria-label="Manage access for this channel" onClick={onOpenAccess}>
+            Manage access <span aria-hidden="true">→</span>
+          </button>
+        </section>
+        <section className="panel pad tight mock-general-guidance">
+          <h2><GeneralGlyph name="shield" /> Workspace defaults</h2>
+          <p>Hoot asks for approval before making changes. Channel instructions cannot override this rule.</p>
+          {workspaceText && <details><summary>Workspace guidance</summary><p>{workspaceText}</p></details>}
+          {isAdmin && <button type="button" className="link" onClick={onOpenSettings}>View settings <span aria-hidden="true">→</span></button>}
+        </section>
+      </aside>
+      <div className="stack mock-general-main">
+      {isAdmin && <div className="actions mock-pause-control">
+        {(
           <>
             {detail.active === false ? (
               <button
                 type="button"
                 className="button primary"
                 disabled={busy || !workspaceSettings}
+                aria-label="Resume this channel"
                 onClick={() => void setActive(true)}
               >
-                Resume this channel
+                <GeneralGlyph name="play" /> Resume
               </button>
             ) : (
               <button
                 type="button"
                 className="button pause"
                 disabled={busy || !workspaceSettings}
+                aria-label="Pause this channel"
                 onClick={() => void setActive(false)}
               >
-                Pause this channel
+                <GeneralGlyph name="pause" /> Pause
               </button>
             )}
-            <button type="button" className="link" onClick={onOpenAccess}>
-              Manage access for this channel
-            </button>
+
           </>
         )}
-      </div>
+      </div>}
       {isAdmin && workspaceSettings?.active === false && (
         <p className="locked-reason">
           The whole workspace is paused. Resuming this channel does not resume the workspace.
         </p>
       )}
-      {isAdmin && workspaceSettings?.plugins && (
-        <div className="tight">
-          <strong>Connected apps</strong>
-          <p>
-            {workspaceSettings.plugins
-              .filter((plugin) => plugin.channels?.includes(detail.id))
-              .map((plugin) => plugin.name || plugin.plugin)
-              .join(" · ") || "No apps are shared with this channel."}
-          </p>
-        </div>
-      )}
       <form className="stack" onSubmit={save}>
+        <div className="panel pad stack mock-general-card">
+          <h2>How Hoot participates</h2>
+          <p>Choose when Hoot joins conversations in this channel.</p>
         <fieldset className="stack" disabled={busy || !canMode}>
-          <legend>Participation</legend>
+          <legend className="mock-visually-hidden">Participation</legend>
           {!canMode && (
             <p className="locked-reason">
               Participation is locked by a Hoot admin, so only an admin can change this field.
             </p>
           )}
           {modes.map((option) => (
-            <label key={option.value} className="tight radio-row">
+            <label key={option.value} className="mock-choice radio-row">
+              <GeneralGlyph name={option.value} />
               <input
                 type="radio"
                 name="mode"
@@ -1224,18 +1264,14 @@ function General({
             {scopePreview(draft.mode, Number.isFinite(sleepSeconds) ? sleepSeconds : 604800)}
           </p>
         )}
-        <div className="guidance-box">
-          <strong>Workspace guidance</strong>
-          <p>{workspaceText || "No workspace guidance is set."}</p>
-          <small>
-            Workspace guidance bounds channel guidance. Administrators edit it in workspace
-            settings; it is context, never authorization.
-          </small>
         </div>
-        <label className="tight">
-          Channel instructions
+        <div className="panel pad stack mock-general-card">
+        <div className="tight">
+          <label htmlFor="channel-instructions" className="mock-card-title">Channel instructions</label>
+          <small>Give Hoot context for every new thread in #{detail.name}.</small>
           <textarea
-            rows={5}
+            id="channel-instructions"
+            rows={3}
             value={draft.instructions}
             disabled={busy || !canInstructions}
             aria-invalid={instructionsTooLong}
@@ -1244,7 +1280,7 @@ function General({
           <small className={instructionsTooLong ? "error" : undefined}>
             {instructionCount.toLocaleString()} / {limit.toLocaleString()} characters
           </small>
-        </label>
+        </div>
         {!canInstructions && (
           <p className="locked-reason">
             Channel instructions are locked by a Hoot admin. Ask an admin to unlock this field.
@@ -1256,8 +1292,10 @@ function General({
           </p>
         )}{" "}
         {isAdmin && (
+          <details className="mock-general-meta">
+          <summary>Member-edit locks</summary>
           <fieldset className="stack lock-controls">
-            <legend>Member-edit locks</legend>
+            <legend className="mock-visually-hidden">Member-edit locks</legend>
             <label className="tight">
               <input
                 type="checkbox"
@@ -1277,8 +1315,9 @@ function General({
               Lock channel instructions for members
             </label>
           </fieldset>
+          </details>
         )}
-        <p className="muted">
+        <p className="mock-visually-hidden">
           Guidance describes preferences only and cannot grant tools, change recipients, skip write
           approvals or widen permissions. Host policy and approvals remain authoritative.
         </p>
@@ -1304,7 +1343,32 @@ function General({
           onSave={() => void save()}
           onDiscard={discard}
         />
+        </div>
       </form>
+      <details className="mock-general-meta">
+        <summary>Channel details</summary>
+      <div className="row wrap channel-meta">
+        <div>
+          <strong>Channel</strong>
+          <div>
+            #{detail.name} <code>{detail.id}</code>
+          </div>
+        </div>
+        <button type="button" className="button" onClick={copy}>
+          {copied ? "Copied channel ID" : "Copy channel ID"}
+        </button>
+      </div>
+      <p className="muted">
+        Last engagement:{" "}
+        {detail.last_engagement_at
+          ? new Date(detail.last_engagement_at).toLocaleString()
+          : "No qualifying engagement yet."}
+        {detail.mode === "smart_sleeping"
+          ? " · " + (detail.sleep_state === "sleeping" || detail.sleeping ? "Sleeping" : "Awake")
+          : ""}
+      </p>
+      </details>
+      </div>
     </section>
   );
 }
@@ -1339,6 +1403,7 @@ type AccessDestination = {
 
 type AccessEntry = {
   plugin: string;
+  icon?: import("./setup").PluginIcon;
   name: string;
   connection?: string;
   connection_alias?: string;

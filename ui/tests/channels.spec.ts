@@ -224,6 +224,8 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
         }
         return route.fulfill({ json: { ...detail(), mode: body.mode ?? "mentions" } });
       }
+      if (path === "/api/channels/C456/access" || path === "/api/channels/C789/access")
+        return route.fulfill({ json: { entries: [] } });
       if (path === "/api/channels/C123/access")
         return route.fulfill({
           json: {
