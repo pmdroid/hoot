@@ -105,7 +105,7 @@ pub(crate) async fn apply(
             if files.is_empty() {
                 "You have no personal notes.".into()
             } else {
-                let mut list = String::from("Your personal notes in this DM");
+                let mut list = String::from("Your private MEMORY.md");
                 for f in files {
                     list.push_str("\n• ");
                     list.push_str(&f.current.markdown);
