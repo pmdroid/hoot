@@ -110,6 +110,7 @@ export type Dashboard = {
   busy: boolean;
   write: <T>(task: () => Promise<T>) => Promise<T>;
   navigate: (page: Page, message?: string, updated?: Settings) => void;
+  navigateHref: (href: string) => void;
   reload: (message?: string, page?: Page) => void;
   pause: () => void;
 };

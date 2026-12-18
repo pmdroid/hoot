@@ -1,3 +1,5 @@
+import { useBrowserTraversal } from "./navigation";
+import { useNavigate } from "react-router";
 import { Projects, projectDescription } from "./Projects";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Memory, description } from "./Memory";
@@ -21,10 +23,10 @@ const appId = (page: Page) => (page.startsWith("app:") ? page.slice(4) : undefin
 
 // Every workspace destination keeps a shareable address. Memory and Projects
 // maintain their own deeper query routes, so the shell leaves them alone.
-function address(page: Page) {
+function address(route: ReturnType<typeof useNavigate>, page: Page) {
   if (page === "memory" || page === "projects") return;
   const next = workspaceUrl(page);
-  if (next && location.pathname + location.search !== next) history.replaceState(null, "", next);
+  if (next && location.pathname + location.search !== next) void route(next, { replace: true });
 }
 
 function content(page: Page) {
@@ -129,7 +131,8 @@ export function Dashboard({
   const [heading, subtitle] = appId(page)
     ? ["App setup", session.team + " · Shared workspace connection"]
     : headings[page as Exclude<Page, AppPage>];
-  useEffect(() => address(page), [page]);
+  const route = useNavigate();
+  useEffect(() => address(route, page), [page, route]);
 
   const current =
     page === "memory"
@@ -151,9 +154,9 @@ export function Dashboard({
   const navigate: Actions["navigate"] = (next, notice, updated = settings) => {
     if (signal.aborted || writing.current) return;
     const url = workspaceUrl(next);
-    if (url && location.pathname + location.search !== url) history.pushState(null, "", url);
+    if (url && location.pathname + location.search !== url) void route(url);
     else if (next === "memory" || next === "projects")
-      history.pushState(null, "", next === "memory" ? "/?memory" : "/?projects");
+      void route(next === "memory" ? "/?memory" : "/?projects");
     controller.abort();
     setError(undefined);
     setView({ page: next, settings: updated, message: notice, key: view.key + 1 });
@@ -161,26 +164,26 @@ export function Dashboard({
   function shellNavigate(href: string) {
     const channel = destinationFromSearch(new URL(href, location.origin).search);
     if (channel) {
-      history.pushState(null, "", href);
+      void route(href);
       rememberDestination(channel);
       onChannel(channel);
       return;
     }
     navigate(workspacePageFromSearch(new URL(href, location.origin).search));
   }
-  useEffect(() => {
-    function onPop() {
-      const channel = destinationFromSearch();
-      if (channel) {
-        onChannel(channel);
-        return;
-      }
-      const next = workspacePageFromSearch(location.search);
-      setView((value) => ({ ...value, page: next, message: undefined, key: value.key + 1 }));
+  useBrowserTraversal(() => {
+    const channel = destinationFromSearch();
+    if (channel) {
+      onChannel(channel);
+      return;
     }
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, [onChannel]);
+    const next = workspacePageFromSearch(location.search);
+    setView((value) =>
+      value.page === next
+        ? value
+        : { ...value, page: next, message: undefined, key: value.key + 1 },
+    );
+  });
   async function write<T>(task: () => Promise<T>) {
     signal.throwIfAborted();
     if (writing.current) throw new Error("Another update is in progress");
@@ -228,7 +231,18 @@ export function Dashboard({
   }
   return (
     <DashboardContext.Provider
-      value={{ session, settings, navigate, reload, request, signal, write, busy, pause }}
+      value={{
+        session,
+        settings,
+        navigate,
+        navigateHref: shellNavigate,
+        reload,
+        request,
+        signal,
+        write,
+        busy,
+        pause,
+      }}
     >
       <Shell
         session={session}

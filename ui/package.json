@@ -13,7 +13,8 @@
   },
   "dependencies": {
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "react-router": "7.18.8"
   },
   "devDependencies": {
     "@playwright/test": "1.66.0",

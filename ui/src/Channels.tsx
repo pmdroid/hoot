@@ -1,3 +1,5 @@
+import { useBrowserTraversal } from "./navigation";
+import { useNavigate } from "react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiError, client } from "./api";
@@ -167,19 +169,16 @@ export function ChannelApp({
   onGlobal: (href: string) => void;
   onSignOut?: () => void;
 }) {
+  const route = useNavigate();
   const [destination, setDestination] = useState(initial);
   const [known, setKnown] = useState<ShellChannel[]>([]);
   const csrf = session.csrf;
-  useEffect(() => {
-    const onPop = () => {
-      const next = destinationFromSearch();
-      if (next) setDestination(next);
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  useBrowserTraversal(() => {
+    const next = destinationFromSearch();
+    if (next) setDestination(next);
+  });
   function go(next: ChannelDestination) {
-    history.pushState(null, "", destinationUrl(next));
+    void route(destinationUrl(next));
     rememberDestination(next);
     setDestination(next);
   }

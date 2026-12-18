@@ -214,6 +214,20 @@ test("member reads Markdown and an older revision without settings or writes", a
   await page.getByRole("button", { name: "Current version" }).click();
   await expect(page.locator("article strong")).toHaveText("Checkout");
 });
+test("note routes support browser back and forward without reloading", async ({ page, api }) => {
+  api.role = "denied";
+  await page.goto("/?memory");
+  await page.evaluate(() => {
+    document.documentElement.dataset.sameDocument = "yes";
+  });
+  await page.getByRole("button", { name: /Checkout ownership/ }).click();
+  await expect(page.locator("article")).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole("button", { name: /Checkout ownership/ })).toBeVisible();
+  await page.goForward();
+  await expect(page.locator("article")).toBeVisible();
+  await expect(page.locator("html")).toHaveAttribute("data-same-document", "yes");
+});
 test("untrusted markup, embeds and malformed sources stay inert", async ({ page, api }) => {
   api.note = {
     ...fixture.document,
