@@ -30,6 +30,25 @@ pub(super) async fn advance(app: &App, seconds: i32) -> Result<()> {
     Ok(())
 }
 
+// Proves why Advanced cannot implement pause/resume by toggling the workspace
+// gate alone. Once a separate execution epoch exists, use the real pause and
+// resume routes and change the last assertion to require the old lease to stay lost.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn flipping_workspace_gate_alone_revives_old_lease(pool: PgPool) -> Result<()> {
+    let app = controlled(pool).await?;
+    let old = next(&app, Stage::Read).await?;
+    for (awake, renewable) in [(false, false), (true, true)] {
+        sqlx::query("UPDATE workspace SET active=$1, revision=revision+1 WHERE team_id=$2")
+            .bind(awake)
+            .bind(&app.config.team_id)
+            .execute(&app.db)
+            .await?;
+        assert_eq!(lease::renew(&app, &old).await?.is_some(), renewable);
+    }
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn renew_for_eight_minutes_without_extending_the_deadline(pool: PgPool) -> Result<()> {
