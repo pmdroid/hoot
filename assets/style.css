@@ -455,11 +455,6 @@ input[type=file] { padding: 8px }
   outline: 2px solid #5a45c2;
   outline-offset: 2px;
 }
-.channel-meta {
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-}
 .channel-list a {
   display: flex;
   flex-wrap: wrap;
@@ -505,7 +500,6 @@ input[type=file] { padding: 8px }
 .access-list, .artifact-grid { list-style: none; padding: 0; margin: 0; }
 .artifact-grid img { max-width: 100%; height: auto; border-radius: 0.5rem; }
 @media (max-width: 640px) {
-  .channel-meta { flex-direction: column; align-items: flex-start; }
   .channel-tabs a { flex: 1 1 calc(50% - 0.35rem); text-align: center; }
   .channel-list small { margin-left: 0; width: 100%; }
 }
@@ -799,8 +793,15 @@ body:has(.app-shell) { padding: 0 }
 .mock-general .mock-choice small { display: block }
 .mock-general .mock-choice:has(input:checked) { border-color: #8a63ff; background: #f6f2ff }
 .mock-general .mock-choice:has(input:disabled) { cursor: default }
-.mock-general-meta { color: #706c82 }
-.mock-general-meta summary { cursor: pointer }
+.channel-workspace-guidance { border-top: 1px solid #ded4f0; padding-top: 12px; margin-top: 4px }
+.channel-workspace-guidance h3 { font-size: 13px }
+.channel-workspace-guidance p { white-space: pre-wrap; overflow-wrap: anywhere }
+.channel-information dl, .channel-information dd { margin: 0 }
+.channel-information dl > div { border-top: 1px solid #e6e3ed; padding-top: 10px }
+.channel-information dl .row { justify-content: space-between }
+.channel-information dt { font-weight: 650 }
+.channel-information dd { color: #706c82 }
+.channel-member-lock { border-top: 1px solid #e6e3ed; margin-top: 6px; padding-top: 12px }
 .mock-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
 @media (max-width: 1100px) {
   .mock-general { grid-template-columns: minmax(0, 1fr) }

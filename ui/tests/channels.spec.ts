@@ -18,6 +18,7 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
     let anonymous = false;
     let revision = 1;
     let instructions = "";
+    let savedLocks: { mode: boolean; instructions: boolean } | undefined;
     let networkRevision = 1;
     const workspaceRevision = 7;
     let networkMode = "inherit";
@@ -36,7 +37,7 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
       sleep_after_seconds: 604800,
       last_engagement_at: "2026-12-16T10:00:00Z",
       behavior_revision: revision,
-      locks: {
+      locks: savedLocks ?? {
         mode: false,
         instructions: currentMode === "locked",
       },
@@ -240,8 +241,13 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
           revision: number;
           mode?: string;
           instructions?: string;
+          locks?: { mode: boolean; instructions: boolean };
         };
         writes.push(body);
+        if (body.locks) {
+          savedLocks = body.locks;
+          revision += 1;
+        }
         if (body.mode) revision += 1;
         if (body.instructions !== undefined) {
           instructions = body.instructions;
@@ -1006,4 +1012,30 @@ test("General connected apps use published branding and a monogram fallback", as
   await expect(linear.getByText("Read only")).toBeVisible();
   const github = page.locator(".mock-general-apps li").filter({ hasText: "GitHub" });
   await expect(github.locator(".mock-app-icon")).toHaveText("G");
+});
+
+test("channel general shows workspace guidance, member locks and channel information without disclosure", async ({
+  page,
+  writes,
+}) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=admin");
+  await expect(page.getByRole("heading", { name: "Workspace guidance" })).toBeVisible();
+  await expect(page.getByText("Use the team runbook.")).toBeVisible();
+  const info = page.getByRole("region", { name: "Channel information" });
+  await expect(info.getByText("C123", { exact: true })).toBeVisible();
+  await expect(info.getByText("Last engagement")).toBeVisible();
+  await expect(info.getByRole("button", { name: "Copy channel ID" })).toBeVisible();
+  await expect(page.locator("details, summary")).toHaveCount(0);
+  await page.getByRole("checkbox", { name: "Lock participation for members" }).check();
+  await page.getByRole("checkbox", { name: "Lock channel instructions for members" }).check();
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText("Changes saved.")).toBeVisible();
+  expect(writes).toEqual([{ revision: 1, locks: { mode: true, instructions: true } }]);
+});
+
+test("channel members see reference information without admin lock controls", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general");
+  await expect(page.getByRole("heading", { name: "Workspace guidance" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Channel information" })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /Lock .* for members/ })).toHaveCount(0);
 });

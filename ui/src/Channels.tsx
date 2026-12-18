@@ -1218,16 +1218,48 @@ function General({
             rule.
           </p>
           {workspaceText && (
-            <details>
-              <summary>Workspace guidance</summary>
+            <div className="tight channel-workspace-guidance">
+              <h3>Workspace guidance</h3>
               <p>{workspaceText}</p>
-            </details>
+            </div>
           )}
           {isAdmin && (
             <button type="button" className="link" onClick={onOpenSettings}>
               View settings <span aria-hidden="true">→</span>
             </button>
           )}
+        </section>
+        <section className="panel pad stack channel-information" aria-label="Channel information">
+          <h2>Channel information</h2>
+          <dl className="stack">
+            <div className="row wrap">
+              <div className="tight">
+                <dt>Channel ID</dt>
+                <dd>
+                  <code>{detail.id}</code>
+                </dd>
+              </div>
+              <button type="button" className="button" onClick={copy}>
+                {copied ? "Copied channel ID" : "Copy channel ID"}
+              </button>
+            </div>
+            <div className="tight">
+              <dt>Last engagement</dt>
+              <dd>
+                {detail.last_engagement_at
+                  ? new Date(detail.last_engagement_at).toLocaleString()
+                  : "No qualifying engagement yet."}
+              </dd>
+            </div>
+            {detail.mode === "smart_sleeping" && (
+              <div className="tight">
+                <dt>Smart mode</dt>
+                <dd>
+                  {detail.sleep_state === "sleeping" || detail.sleeping ? "Sleeping" : "Awake"}
+                </dd>
+              </div>
+            )}
+          </dl>
         </section>
       </aside>
       <div className="stack mock-general-main">
@@ -1307,6 +1339,17 @@ function General({
                 />
               </label>
             )}
+            {isAdmin && (
+              <label className="row channel-member-lock">
+                <input
+                  type="checkbox"
+                  checked={draft.lockMode}
+                  disabled={busy}
+                  onChange={(event) => setDraft({ ...draft, lockMode: event.target.checked })}
+                />
+                <span>Lock participation for members</span>
+              </label>
+            )}
             {modeChanged && (
               <p role="status" className="preview-scope">
                 Before saving:{" "}
@@ -1343,37 +1386,21 @@ function General({
               </p>
             )}{" "}
             {isAdmin && (
-              <details className="mock-general-meta">
-                <summary>Member-edit locks</summary>
-                <fieldset className="stack lock-controls">
-                  <legend className="mock-visually-hidden">Member-edit locks</legend>
-                  <label className="tight">
-                    <input
-                      type="checkbox"
-                      checked={draft.lockMode}
-                      disabled={busy}
-                      onChange={(event) => setDraft({ ...draft, lockMode: event.target.checked })}
-                    />
-                    Lock participation for members
-                  </label>
-                  <label className="tight">
-                    <input
-                      type="checkbox"
-                      checked={draft.lockInstructions}
-                      disabled={busy}
-                      onChange={(event) =>
-                        setDraft({ ...draft, lockInstructions: event.target.checked })
-                      }
-                    />
-                    Lock channel instructions for members
-                  </label>
-                </fieldset>
-              </details>
+              <label className="row channel-member-lock">
+                <input
+                  type="checkbox"
+                  checked={draft.lockInstructions}
+                  disabled={busy}
+                  onChange={(event) =>
+                    setDraft({ ...draft, lockInstructions: event.target.checked })
+                  }
+                />
+                <span>Lock channel instructions for members</span>
+              </label>
             )}
-            <p className="mock-visually-hidden">
-              Guidance describes preferences only and cannot grant tools, change recipients, skip
-              write approvals or widen permissions. Host policy and approvals remain authoritative.
-            </p>
+            <small>
+              Channel instructions can’t grant access, change recipients, or skip approvals.
+            </small>
             {error && (
               <div role="alert" className="error stack">
                 <p>{error}</p>
@@ -1398,30 +1425,6 @@ function General({
             />
           </div>
         </form>
-        <details className="mock-general-meta">
-          <summary>Channel details</summary>
-          <div className="row wrap channel-meta">
-            <div>
-              <strong>Channel</strong>
-              <div>
-                #{detail.name} <code>{detail.id}</code>
-              </div>
-            </div>
-            <button type="button" className="button" onClick={copy}>
-              {copied ? "Copied channel ID" : "Copy channel ID"}
-            </button>
-          </div>
-          <p className="muted">
-            Last engagement:{" "}
-            {detail.last_engagement_at
-              ? new Date(detail.last_engagement_at).toLocaleString()
-              : "No qualifying engagement yet."}
-            {detail.mode === "smart_sleeping"
-              ? " · " +
-                (detail.sleep_state === "sleeping" || detail.sleeping ? "Sleeping" : "Awake")
-              : ""}
-          </p>
-        </details>
       </div>
     </section>
   );
