@@ -308,11 +308,12 @@ function ChannelsDirectory({
 
   return (
     <>
-      <div className="channel-page channel-header">
-        <Heading>Channels</Heading>
-        <p>Choose a Slack channel to review Hoot’s behavior, context and effective access.</p>
-      </div>
-      <div className="content stack channels">
+      <div className="content stack channels directory-page">
+        <div className="directory-heading stack">
+          <Heading>Channels</Heading>
+          <p>Select a Slack channel to manage Hoot.</p>
+        </div>
+        <section className="panel pad stack directory-card" aria-label="Channel directory">
         {admin && (
           <div className="between actions">
             <p>You can review any channel you belong to, or add one Hoot was invited to.</p>
@@ -362,12 +363,14 @@ function ChannelsDirectory({
                       onOpen(row.id);
                     }}
                   >
-                    <strong>#{row.name}</strong> <code>{row.id}</code>{" "}
-                    <span className="badge">{stateLabels[state] ?? state}</span>
+                    <strong><span>#</span>{row.name}</strong>
+                    <span className="badge directory-state" data-state={state}>
+                      {stateLabels[state] ?? state}
+                    </span>
                     {locked && state !== "locked" ? (
                       <span className="badge">Locked fields</span>
                     ) : null}
-                    <small>{row.mode?.replaceAll("_", " ")}</small>
+                    <span aria-hidden="true" className="directory-chevron">›</span>
                   </a>
                 </li>
               );
@@ -379,6 +382,7 @@ function ChannelsDirectory({
             {append ? "Loading…" : "More channels"}
           </button>
         ) : null}
+        </section>
       </div>
     </>
   );

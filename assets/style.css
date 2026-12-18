@@ -676,7 +676,7 @@ body:has(.app-shell) { padding: 0 }
   --action: #6941cb;
   --tint: #f2edfc;
 }
-.shell-main :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
+.shell-main :focus-visible:not(h1) { outline: 2px solid var(--accent); outline-offset: 3px }
 .section-card { min-width: 0 }
 .shell-main .section-card {
   padding: clamp(14px, 2vw, 22px);
@@ -753,3 +753,25 @@ body:has(.app-shell) { padding: 0 }
 @media (max-width: 700px) {
   .drawer { width: 100%; border-left: 0 }
 }
+
+/* Mock-matched channel directory. */
+.directory-page { width: 92%; max-width: 1100px; margin-inline: auto; padding: 32px 0 48px }
+.directory-heading { gap: 5px }
+.directory-heading h1 { font-size: 30px; color: #221e32; letter-spacing: -1px }
+.directory-card { border: 1px solid #e6e3ed; border-radius: 15px; padding: 22px; background: white }
+.directory-page .channel-list { gap: 0 }
+.directory-page .channel-list a {
+  min-height: 48px;
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  border: 0;
+  border-top: 1px solid #e6e3ed;
+  border-radius: 0;
+  padding: 8px 11px;
+  color: #221e32;
+}
+.directory-page .channel-list a:hover { background: #f6f2ff }
+.directory-state { margin-left: auto }
+.directory-state[data-state="active"] { background: #e0f4ed; color: #116443 }
+.directory-chevron { font-size: 19px; color: #706c82 }
