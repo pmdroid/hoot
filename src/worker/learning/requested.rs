@@ -635,6 +635,11 @@ pub(crate) async fn direct_message(
         "what do you remember about me" | "show my notes" | "list my notes" | "what are my notes"
     ) {
         Request::List
+    } else if let Some(query) = lower.strip_prefix("what do you remember about ")
+        .map(str::trim)
+        .filter(|query| !query.is_empty() && query.len() <= 256)
+    {
+        Request::Search(query.into())
     } else if let Some(target) = forget_target(&event.text) {
         Request::Forget(target)
     } else {

@@ -876,6 +876,7 @@ pub(super) fn match_one<'a>(files: &'a [File], folder: &str, target: &str) -> Ma
                     .to_lowercase()
                     == target.trim_end_matches('.')
                     || f.path == target
+                    || Uuid::parse_str(target).is_ok_and(|id| id == f.id)
                     || f.current
                         .link
                         .as_ref()
@@ -1000,9 +1001,17 @@ pub(crate) async fn forget_channel(
     lock(&mut tx, &key).await?;
     let w = audience.live(app, &mut tx).await?;
     let files = load(app, &mut tx, &key).await?;
-    let mut matched = match_one(&files, "channel/", target);
+    let now = clock(&mut tx).await?;
+    // A logical section may still carry an old internal path, but that path
+    // must never determine who can see, match, or forget it.
+    let visible: Vec<_> = files.iter().filter(|file| {
+        !file.path.starts_with("personal/")
+            && file.current.expires_at > now
+            && audience.permits(app, &w, &file.current.sources, now)
+    }).cloned().collect();
+    let mut matched = match_one(&visible, "", target);
     if matches!(matched, Match::None) {
-        matched=match_original(app,&mut tx,&key,&files,&j.actor,target).await?;
+        matched=match_original(app,&mut tx,&key,&visible,&j.actor,target).await?;
     }
     let file = match matched {
         Match::None => return Ok(ForgetOutcome::NotFound),

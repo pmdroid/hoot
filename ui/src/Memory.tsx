@@ -1,7 +1,7 @@
 import { useLocation, useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
 import { ApiError } from "./api";
-import { SearchField, SelectRow } from "./controls";
+import { SelectRow } from "./controls";
 import { Markdown } from "./Markdown";
 import { Projects } from "./Projects";
 import type { Request } from "./types";
@@ -9,22 +9,27 @@ import type { Request } from "./types";
 export const description =
   "Hoot learns from Slack conversations and updates these notes in the background.";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const limit = 10;
+const channelId = /^C[A-Z0-9]{1,63}$/;
+type ChannelChoices = {
+  channels: Record<string, number>;
+  channel_names?: Record<string, string>;
+  items?: FileInfo[];
+};
+type MemoryDocument = {
+  channel: string;
+  channel_name?: string;
+  sections: (FileInfo & { markdown: string })[];
+  updated_at?: string | null;
+  truncated?: boolean;
+};
 type FileInfo = {
   saved_by?: string;
   id: string;
   title: string;
-  path: string;
+  path?: string;
   channel: string;
   updated_at: string;
   revision?: number;
-};
-type Results = {
-  items: (FileInfo & { snippet: string })[];
-  total: number;
-  last_updated: string | null;
-  channels: Record<string, number>;
-  topics: Record<string, number>;
 };
 type Note = FileInfo & {
   markdown: string;
@@ -47,10 +52,10 @@ function date(value: string) {
   return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-type Loaded = { request: Request; path: string; data?: Results | Note; error?: string };
+type Loaded<T> = { request: Request; path: string; data?: T; error?: string };
 
-function useMemory(request: Request, path: string) {
-  const [result, setResult] = useState<Loaded>();
+function useMemory<T>(request: Request, path: string) {
+  const [result, setResult] = useState<Loaded<T>>();
   const [attempt, retry] = useState(0);
   useEffect(() => {
     let controller: AbortController;
@@ -62,11 +67,7 @@ function useMemory(request: Request, path: string) {
       pending = true;
       controller = new AbortController();
       const { signal } = controller;
-      request<Results | Note>(
-        path,
-        undefined,
-        AbortSignal.any([signal, AbortSignal.timeout(20000)]),
-      )
+      request<T>(path, undefined, AbortSignal.any([signal, AbortSignal.timeout(20000)]))
         .then((data) => {
           if (signal.aborted) return;
           setResult({ request, path, data });
@@ -83,7 +84,7 @@ function useMemory(request: Request, path: string) {
                 : status === 401 || status === 403
                   ? "Memory access has ended. Sign in again or check your Slack access."
                   : status === 400
-                    ? "Check your filters. Search supports up to 256 bytes."
+                    ? "This Memory address is invalid."
                     : "Could not load Memory. Try again.",
           });
         })
@@ -118,34 +119,6 @@ function useMemory(request: Request, path: string) {
   };
 }
 
-const empty = { q: "", topic: "", channel: "", path: "", offset: 0 };
-type Filters = typeof empty;
-
-function initialFilters(channel = ""): Filters {
-  const path = new URLSearchParams(location.search).get("path") || "";
-  return { ...empty, channel, ...(path ? { path } : {}) };
-}
-
-function listing({ q, channel, topic, path, offset }: Filters) {
-  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
-  if (q) params.set("q", q);
-  if (channel) params.set("channel", channel);
-  if (topic) params.set("topic", topic);
-  if (path) params.set("path", path);
-  return "memory?" + params;
-}
-
-function destination(search: string) {
-  const params = new URLSearchParams(search);
-  return { id: params.get("memory") || "", revision: params.get("revision") || "" };
-}
-
-function scoped(path: string, channel?: string) {
-  if (!channel) return path;
-  const separator = path.includes("?") ? "&" : "?";
-  return path + separator + "channel=" + encodeURIComponent(channel);
-}
-
 export function Memory({
   request,
   lockedChannel,
@@ -156,127 +129,99 @@ export function Memory({
   onAllMemory?: () => void;
 }) {
   const route = useNavigate();
+  const params = new URLSearchParams(useLocation().search);
+  const rawId = params.get("memory") || "";
+  const oldPath = params.get("path") || "";
+  const revision = params.get("revision") || "";
+  const wanted = lockedChannel || params.get("memory_channel") || "";
   const [view, setView] = useState<"notes" | "projects">("notes");
-  const { id, revision } = destination(useLocation().search);
-  const [filters, setFilters] = useState(() => initialFilters(lockedChannel));
-  const [search, setSearch] = useState("");
-  const [resolving, setResolving] = useState<{
-    request: Request;
-    path: string;
-    error?: string;
-  }>();
-  const pathController = useRef<AbortController | undefined>(undefined);
-  const resolution = resolving?.request === request ? resolving : undefined;
-  const reading = !!(id || revision);
-  const valid = uuid.test(id) && (!revision || uuid.test(revision));
-  const path = reading
-    ? valid
-      ? scoped("memory/" + id + (revision ? "/revisions/" + revision : ""), lockedChannel)
-      : ""
-    : listing({ ...filters, channel: lockedChannel || filters.channel });
-  const { data, error: failure, retry } = useMemory(request, path);
-  const error = path ? failure : "This note or revision is unavailable.";
-  const results = data && "items" in data ? data : undefined;
-  // Defense in depth: a channel-scoped view never renders another channel's
-  // record, even if a listing leaks one.
-  const shown =
-    results && lockedChannel
-      ? { ...results, items: results.items.filter((item) => item.channel === lockedChannel) }
-      : results;
-  useEffect(() => () => pathController.current?.abort(), [request]);
-  useEffect(() => {
-    const timeout = window.setTimeout(
-      () => setFilters((f) => (f.q === search ? f : { ...f, q: search, offset: 0 })),
-      300,
-    );
-    return () => window.clearTimeout(timeout);
-  }, [search]);
-  function open(id = "", revision = "") {
-    pathController.current?.abort();
-    setResolving(undefined);
-    const params = new URLSearchParams();
+  const active = view === "notes";
+  const pathLookup = useMemory<ChannelChoices>(
+    request,
+    active && !rawId && oldPath.endsWith(".md")
+      ? "memory?" +
+          new URLSearchParams({
+            path: oldPath,
+            limit: "1",
+            ...(lockedChannel ? { channel: lockedChannel } : {}),
+          })
+      : "",
+  );
+  const item = pathLookup.data?.items?.find(
+    (section) =>
+      section.path === oldPath &&
+      channelId.test(section.channel) &&
+      (!lockedChannel || lockedChannel === section.channel),
+  );
+  const id = rawId || item?.id || "";
+  const validLegacy = uuid.test(id) && (!revision || uuid.test(revision));
+  const legacyPath =
+    active && validLegacy
+      ? "memory/" +
+        id +
+        (revision ? "/revisions/" + revision : "") +
+        (lockedChannel ? "?channel=" + encodeURIComponent(lockedChannel) : "")
+      : "";
+  const legacy = useMemory<Note>(request, legacyPath);
+  const choices = useMemory<ChannelChoices>(
+    request,
+    active && !lockedChannel ? "memory?limit=1&channel_names=true" : "",
+  );
+  const channels = Object.keys(choices.data?.channels ?? {}).filter((value) =>
+    channelId.test(value),
+  );
+  const legacyChannel = legacy.data?.channel;
+  const selected =
+    wanted ||
+    (legacyChannel && channelId.test(legacyChannel) ? legacyChannel : "") ||
+    (!id && !revision && !lockedChannel ? (channels[0] ?? "") : "");
+  const validChannel = channelId.test(selected);
+  const aggregate = useMemory<MemoryDocument>(
+    request,
+    active && validChannel && !validLegacy
+      ? "channels/" + encodeURIComponent(selected) + "/memory-document"
+      : "",
+  );
+  const doc = aggregate.data?.channel === selected ? aggregate.data : undefined;
+  function label(channel: string) {
+    const name = (
+      choices.data?.channel_names?.[channel] ?? (doc?.channel === channel ? doc.channel_name : "")
+    )?.trim();
+    return name ? "#" + name.replace(/^#/, "") : channel;
+  }
+  const inspected =
+    legacy.data &&
+    legacy.data.channel === selected &&
+    legacy.data.id === id &&
+    !legacy.data.path?.startsWith("personal/")
+      ? legacy.data
+      : undefined;
+
+  function open(channel: string, section = "", history = "") {
+    const query = new URLSearchParams();
     if (lockedChannel) {
-      params.set("channel", lockedChannel);
-      params.set("tab", "memory");
-    }
-    if (id || !lockedChannel) params.set("memory", id);
-    if (revision) params.set("revision", revision);
-    const next = "/?" + params.toString().replace(/(^|&)memory=(?=&|$)/, "$1memory");
-    if (location.pathname + location.search !== next) void route(next);
-    window.scrollTo(0, 0);
+      query.set("channel", lockedChannel);
+      query.set("tab", "memory");
+    } else if (channel) query.set("memory_channel", channel);
+    if (!lockedChannel || section) query.set("memory", section);
+    if (history) query.set("revision", history);
+    void route("/?" + query.toString());
   }
-  function filterPath(next: string) {
-    setFilters((f) => ({ ...f, path: next, offset: 0 }));
-  }
-  async function openPath(logical: string) {
-    pathController.current?.abort();
-    const controller = new AbortController();
-    pathController.current = controller;
-    setResolving({ request, path: logical });
-    try {
-      const params = new URLSearchParams({ path: logical, limit: "1", offset: "0" });
-      if (lockedChannel) params.set("channel", lockedChannel);
-      const page = await request<Results>(
-        "memory?" + params,
-        undefined,
-        AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
-      );
-      if (controller.signal.aborted) return;
-      const item = page.items.find((candidate) => candidate.path === logical);
-      if (!item || !uuid.test(item.id)) {
-        setResolving({ request, path: logical, error: "This note is unavailable." });
-        return;
-      }
-      setResolving(undefined);
-      open(item.id);
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      const status = error instanceof ApiError ? error.status : 0;
-      setResolving({
-        request,
-        path: logical,
-        error:
-          status === 401 || status === 403
-            ? "Memory access has ended. Sign in again or check your Slack access."
-            : "This note is unavailable.",
-      });
-    }
-  }
-  function filter(key: "topic" | "channel", label: string) {
-    const choices = Object.keys(key === "topic" ? (shown?.topics ?? {}) : (shown?.channels ?? {}));
-    const selected = filters[key];
-    return (
-      <SelectRow
-        label={label}
-        value={selected}
-        options={[
-          { value: "", label: `All ${key}s` },
-          ...(selected && !choices.includes(selected)
-            ? [{ value: selected, label: `Selected ${key}` }]
-            : []),
-          ...choices.map((value) => ({ value, label: value })),
-        ]}
-        disabled={!choices.length && !selected}
-        reason={`No ${key}s are available in these notes.`}
-        onChange={(value) => setFilters({ ...filters, [key]: value, path: "", offset: 0 })}
-      />
-    );
-  }
-  const filtered = !!(search || filters.channel || filters.topic || filters.path);
+
   const tabs = lockedChannel ? (
     <div className="actions" role="group" aria-label="Memory view">
       <button
         type="button"
-        className={view === "notes" ? "button primary" : "button"}
-        aria-pressed={view === "notes"}
+        className={active ? "button primary" : "button"}
+        aria-pressed={active}
         onClick={() => setView("notes")}
       >
         Notes
       </button>
       <button
         type="button"
-        className={view === "projects" ? "button primary" : "button"}
-        aria-pressed={view === "projects"}
+        className={active ? "button" : "button primary"}
+        aria-pressed={!active}
         onClick={() => setView("projects")}
       >
         Projects
@@ -289,332 +234,126 @@ export function Memory({
     </div>
   ) : null;
   const memoryClass = lockedChannel ? "panel pad stack memory channel-memory-card" : "stack memory";
-  const filtersPanel = (
-    <div className="memory-filters">
-      <SearchField
-        label="Search notes"
-        value={search}
-        onChange={setSearch}
-        placeholder="Title, file or text"
-        maxLength={256}
-      />
-      {!lockedChannel && filter("channel", "Channel")}
-      {filter("topic", "Topic")}
-      {filtered && (
-        <button
-          className="link"
-          onClick={() => {
-            setSearch("");
-            setFilters({ ...empty, channel: lockedChannel || "" });
-          }}
-        >
-          Clear filters
-        </button>
-      )}
-    </div>
-  );
-  if (view === "projects")
+  if (!active)
     return (
       <section className={memoryClass} aria-label="Projects view">
-        {lockedChannel && <h2>Memory</h2>}
+        <h2>Memory</h2>
         {tabs}
         <Projects request={request} channel={lockedChannel} />
       </section>
     );
+
+  const addressError =
+    ((id || revision) && !validLegacy) || (wanted && !validChannel)
+      ? "This Memory address is invalid."
+      : undefined;
+  const scopeError =
+    (legacy.data && !inspected) || (aggregate.data && !doc)
+      ? "This memory is unavailable in the selected channel."
+      : undefined;
+  const error =
+    addressError ||
+    scopeError ||
+    pathLookup.error ||
+    legacy.error ||
+    aggregate.error ||
+    (!selected ? choices.error : undefined);
   return (
-    <section className={memoryClass} aria-label="Notes">
+    <section className={memoryClass} aria-label="Channel memory">
       {lockedChannel && <h2>Memory</h2>}
       {tabs}
-      {reading ? (
-        <div className="actions">
-          <button className="link" onClick={() => open()}>
-            ← All notes
-          </button>
-          {revision && uuid.test(id) && (
-            <button className="link" onClick={() => open(id)}>
-              Current version
-            </button>
-          )}
-        </div>
-      ) : lockedChannel ? (
-        <details className="channel-memory-filters">
-          <summary>Search and filter notes</summary>
-          {filtersPanel}
-        </details>
-      ) : (
-        filtersPanel
+      {!lockedChannel && (
+        <SelectRow
+          label="Channel"
+          value={selected || ""}
+          options={[
+            ...(selected && !channels.includes(selected)
+              ? [{ value: selected, label: label(selected) }]
+              : []),
+            ...(!selected ? [{ value: "", label: "Select a channel" }] : []),
+            ...channels.map((channel) => ({ value: channel, label: label(channel) })),
+          ]}
+          disabled={!channels.length}
+          reason="No channels with visible memory."
+          onChange={(value) => open(value)}
+        />
       )}
       {error ? (
         <div className="actions">
           <p role="alert">{error}</p>
-          {path && (
-            <button className="button" onClick={retry}>
+          {!addressError && !scopeError && (
+            <button
+              type="button"
+              className="button"
+              onClick={
+                pathLookup.error
+                  ? pathLookup.retry
+                  : legacy.error
+                    ? legacy.retry
+                    : aggregate.error
+                      ? aggregate.retry
+                      : choices.retry
+              }
+            >
               Retry
             </button>
           )}
+          {validLegacy && (
+            <button type="button" className="link" onClick={() => open(selected)}>
+              Back to current memory
+            </button>
+          )}
         </div>
-      ) : !data ? (
-        <p role="status">Loading notes…</p>
-      ) : results ? (
+      ) : validLegacy && !inspected ? (
+        <p role="status">Loading Memory…</p>
+      ) : inspected ? (
         <>
-          <Overview
-            results={shown ?? results}
-            filters={filters}
-            filterPath={filterPath}
-            openPath={openPath}
-            resolving={resolution}
-          />
-          <Index
-            results={shown ?? results}
-            channelScoped={Boolean(lockedChannel)}
-            filtered={filtered}
-            open={open}
-            offset={filters.offset}
-            turn={(offset) => {
-              setFilters({ ...filters, offset });
-              window.scrollTo(0, 0);
-            }}
+          <button type="button" className="link" onClick={() => open(selected)}>
+            ← Back to MEMORY.md
+          </button>
+          <Reader
+            note={inspected}
+            revision={revision}
+            choose={(value) => open(selected, id, value)}
           />
         </>
+      ) : !selected && choices.data ? (
+        <p className="panel pad">No channel memory is visible yet.</p>
+      ) : !doc ? (
+        <p role="status">Loading Memory…</p>
       ) : (
-        "markdown" in data &&
-        data.id === id && (
-          <Reader note={data} revision={revision} choose={(value) => open(id, value)} />
-        )
+        <article className="panel pad stack" aria-label="MEMORY.md">
+          <div className="tight">
+            <h2>MEMORY.md</h2>
+            <p>
+              {label(selected)}
+              {doc.updated_at && " · Updated " + date(doc.updated_at)}
+            </p>
+          </div>
+          {!doc.sections.length && <p>No saved context is visible in this channel yet.</p>}
+          {doc.sections
+            .filter(
+              (section) => section.channel === selected && !section.path?.startsWith("personal/"),
+            )
+            .map((section) => (
+              <section key={section.id} className="divider stack" aria-label={section.title}>
+                <h3>{section.title}</h3>
+                <Markdown text={section.markdown} />
+                <p className="row">
+                  <small>
+                    {section.saved_by ? "Saved by @" + section.saved_by + " · " : ""}
+                    {date(section.updated_at)}
+                  </small>
+                  <button type="button" className="link" onClick={() => open(selected, section.id)}>
+                    Sources and revision history
+                  </button>
+                </p>
+              </section>
+            ))}
+          {doc.truncated && <p>Some sections are omitted from this view.</p>}
+        </article>
       )}
     </section>
-  );
-}
-
-type Branch = { count: number; files: Results["items"]; dirs: Map<string, Branch> };
-
-function branches(results: Results) {
-  const root: Branch = { count: results.total, files: [], dirs: new Map() };
-  for (const [topic, count] of Object.entries(results.topics)) {
-    let node = root;
-    for (const part of topic.split("/").filter(Boolean)) {
-      let child = node.dirs.get(part);
-      if (!child) {
-        child = { count: 0, files: [], dirs: new Map() };
-        node.dirs.set(part, child);
-      }
-      node = child;
-    }
-    node.count += count;
-  }
-  for (const item of results.items) {
-    const parts = item.path.split("/").slice(0, -1);
-    let node = root;
-    for (const part of parts) {
-      let child = node.dirs.get(part);
-      if (!child) {
-        child = { count: 0, files: [], dirs: new Map() };
-        node.dirs.set(part, child);
-      }
-      node = child;
-    }
-    node.files.push(item);
-  }
-  return root;
-}
-
-function TreeBranch({
-  name,
-  prefix,
-  node,
-  depth,
-  filters,
-  filterPath,
-  openPath,
-  resolving,
-}: {
-  name: string;
-  prefix: string;
-  node: Branch;
-  depth: number;
-  filters: Filters;
-  filterPath: (path: string) => void;
-  openPath: (path: string) => void;
-  resolving?: { path: string; error?: string };
-}) {
-  return (
-    <li>
-      <div className="row">
-        <button
-          className="link"
-          aria-label={prefix}
-          aria-pressed={filters.path === prefix}
-          onClick={() => filterPath(prefix)}
-        >
-          {name}
-        </button>
-        {depth === 0 && node.count > 0 && <small>{node.count}</small>}
-      </div>
-      {(node.dirs.size > 0 || node.files.length > 0) && (
-        <ul className="plain stack memory-branch">
-          {Array.from(node.dirs, ([child, branch]) => (
-            <TreeBranch
-              key={prefix + "/" + child}
-              name={child}
-              prefix={prefix + "/" + child}
-              node={branch}
-              depth={depth + 1}
-              filters={filters}
-              filterPath={filterPath}
-              openPath={openPath}
-              resolving={resolving}
-            />
-          ))}
-          {node.files.map((file) => (
-            <li key={file.id}>
-              <a
-                href={"?memory&path=" + encodeURIComponent(file.path)}
-                aria-label={file.title + " — " + file.path}
-                aria-disabled={resolving?.path === file.path}
-                onClick={(event) => {
-                  event.preventDefault();
-                  openPath(file.path);
-                }}
-              >
-                <code>{file.path}</code>
-              </a>
-            </li>
-          ))}
-        </ul>
-      )}
-    </li>
-  );
-}
-
-function Overview({
-  results,
-  filters,
-  filterPath,
-  openPath,
-  resolving,
-}: {
-  results: Results;
-  filters: Filters;
-  filterPath: (path: string) => void;
-  openPath: (path: string) => void;
-  resolving?: { path: string; error?: string };
-}) {
-  const root = branches(results);
-  return (
-    <section className="panel pad stack memory-overview" aria-label="MEMORY.md overview">
-      <div className="between">
-        <div className="tight">
-          <h2>MEMORY.md</h2>
-          <p>Visible notes by topic. Open a logical path to resolve its authorized file.</p>
-        </div>
-        {filters.path && (
-          <button className="link" onClick={() => filterPath("")}>
-            All topics
-          </button>
-        )}
-      </div>
-      <nav aria-label="Memory topic tree">
-        <ul className="plain stack">
-          {Array.from(root.dirs, ([topic, branch]) => (
-            <TreeBranch
-              key={topic}
-              name={topic}
-              prefix={topic}
-              node={branch}
-              depth={0}
-              filters={filters}
-              filterPath={filterPath}
-              openPath={openPath}
-              resolving={resolving}
-            />
-          ))}
-        </ul>
-      </nav>
-      {resolving?.error && <p role="alert">{resolving.error}</p>}
-    </section>
-  );
-}
-
-function Index({
-  results,
-  channelScoped,
-  filtered,
-  open,
-  offset,
-  turn,
-}: {
-  results: Results;
-  channelScoped: boolean;
-  filtered: boolean;
-  open: (id: string) => void;
-  offset: number;
-  turn: (offset: number) => void;
-}) {
-  const { items, total, channels, last_updated } = results;
-  const count = Object.keys(channels).length;
-  const groups = new Map<string, Results["items"]>();
-  for (const item of items) {
-    const topic = item.path.split("/")[0];
-    const group = groups.get(topic) ?? [];
-    group.push(item);
-    groups.set(topic, group);
-  }
-  return (
-    <>
-      <div className="between memory-summary" role="status">
-        <strong>
-          {channelScoped
-            ? `${items.length} ${items.length === 1 ? "note" : "notes"} on this page`
-            : `${total} visible ${total === 1 ? "note" : "notes"} · ${count} ${count === 1 ? "channel" : "channels"}`}
-        </strong>
-        {!channelScoped && last_updated && <p>Last updated {date(last_updated)}</p>}
-      </div>
-      {!items.length && (
-        <p className="panel pad">
-          {offset
-            ? "No more notes on this page."
-            : filtered
-              ? "No matching notes. Try clearing the filters."
-              : "No notes are visible in your channels yet."}
-        </p>
-      )}
-      {Array.from(groups, ([topic, files]) => (
-        <section className="panel pad" key={topic}>
-          <h2>{topic.charAt(0).toUpperCase() + topic.slice(1)}</h2>
-          {files.map((file) => (
-            <button key={file.id} className="step" onClick={() => open(file.id)}>
-              <span className="tight grow">
-                <strong>{file.title}</strong>
-                <small>{file.snippet.replace(/\*\*([^*]+)\*\*/g, "$1")}</small>
-                <code>
-                  {file.path} · {file.channel}
-                </code>
-              </span>
-              <small>
-                {file.saved_by && `Saved by @${file.saved_by} · `}
-                {date(file.updated_at)}
-              </small>
-              <span aria-hidden="true">→</span>
-            </button>
-          ))}
-        </section>
-      ))}
-      {(offset > 0 || total > limit) && (
-        <div className="between">
-          <button className="button" disabled={!offset} onClick={() => turn(offset - limit)}>
-            Previous
-          </button>
-          <span>Page {offset / limit + 1}</span>
-          <button
-            className="button"
-            disabled={offset + limit >= total}
-            onClick={() => turn(offset + limit)}
-          >
-            Next
-          </button>
-        </div>
-      )}
-    </>
   );
 }
 
@@ -638,7 +377,7 @@ function Reader({
     <div className="grid wide">
       <article className="panel pad stack">
         <div className="tight">
-          <code>{note.path}</code>
+          <code>MEMORY.md</code>
           <h2 ref={heading} tabIndex={-1}>
             {note.title}
           </h2>
@@ -732,6 +471,11 @@ function Reader({
         </div>
         <div className="tight divider">
           <h3>Revision history</h3>
+          {revision && (
+            <button type="button" className="link" onClick={() => choose("")}>
+              Current version
+            </button>
+          )}
           {!note.revisions.length && <p>No earlier revisions.</p>}
           {note.revisions.map((item) => (
             <button

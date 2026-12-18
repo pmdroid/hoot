@@ -6,6 +6,11 @@ use crate::{
 use chrono::{Duration, Utc};
 
 pub(super) const PATH: &str = "services/goembed.md";
+const SECTION: &str = "11111111-1111-4111-8111-111111111111";
+
+async fn only_section_id(p: &Pilot) -> Result<uuid::Uuid> {
+    Ok(sqlx::query_scalar("SELECT id FROM note_files").fetch_one(&p.app.db).await?)
+}
 
 pub(super) async fn seed(p: &Pilot, run: uuid::Uuid) -> Result<()> {
     let w: Workspace = sqlx::query_as("SELECT * FROM channel_workspace WHERE channel='C1'")
@@ -100,10 +105,11 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
     crate::recall::attach(&second, &job, &mut tiny, 128).await;
     assert!(job.recalled.lock().unwrap().is_empty());
     assert_eq!(tiny, json!({"messages":[{},{}]}));
+    let section_id = only_section_id(&p).await?;
     p.providers.choices.lock().unwrap().extend([
         batch(&[
             ("memory_search", json!({"query":"Goembed"})),
-            ("memory_read", json!({"path":PATH})),
+            ("memory_read", json!({"id":section_id})),
         ]),
         batch(&[("linear_search_issue_titles", json!({"query":"sample-api"}))]),
         smart_reply("Goembed moved to new-api."),
@@ -148,7 +154,6 @@ async fn recall_across_workers_and_revalidate_before_post(db: PgPool) -> Result<
                 "memory_edit",
                 "memory_history",
                 "memory_list",
-                "memory_move",
                 "memory_read",
                 "memory_search",
                 "memory_write"
@@ -211,10 +216,11 @@ async fn in_run_edit_refreshes_memory_snapshot(db: PgPool) -> Result<()> {
     p.connected().await?;
     seed(&p, uuid::Uuid::new_v4()).await?;
     let job = another_thread(&p, 2).await?;
+    let section_id = only_section_id(&p).await?;
     p.providers.choices.lock().unwrap().extend([
         batch(&[(
             "memory_edit",
-            json!({"path":PATH,"old":"sample-api","new":"new-api","revision":1}),
+            json!({"id":section_id,"old":"sample-api","new":"new-api","revision":1}),
         )]),
         smart_reply("Updated."),
     ]);
@@ -278,19 +284,19 @@ async fn revocation_before_resume_removes_restricted_context(db: PgPool) -> Resu
 #[test]
 fn memory_tools_reject_scope_and_mutation() {
     for (name, args) in [
-        ("memory_read", json!({"path":PATH,"channel":"C3"})),
+        ("memory_read", json!({"id":SECTION,"channel":"C3"})),
         ("memory_read", json!({"path":"../private.md"})),
         ("memory_search", json!({"query":"Goembed","actor":"U1"})),
         ("memory_list", json!({"scope":"workspace"})),
-        ("memory_history", json!({"path":PATH,"actor":"U1"})),
+        ("memory_history", json!({"id":SECTION,"actor":"U1"})),
         ("memory_write", json!({"path":PATH})),
         (
             "memory_write",
-            json!({"path":PATH,"markdown":"Valid note.","actor":"U1"}),
+            json!({"markdown":"Valid note.","actor":"U1"}),
         ),
         (
             "memory_edit",
-            json!({"path":PATH,"old":"a","new":"b","scope":"C3"}),
+            json!({"id":SECTION,"old":"a","new":"b","scope":"C3"}),
         ),
         (
             "memory_move",
@@ -298,7 +304,7 @@ fn memory_tools_reject_scope_and_mutation() {
         ),
         (
             "memory_delete",
-            json!({"path":PATH,"purge":true,"audience":"workspace"}),
+            json!({"id":SECTION,"purge":true,"audience":"workspace"}),
         ),
         ("memory_save", json!({})),
     ] {
@@ -309,22 +315,18 @@ fn memory_tools_reject_scope_and_mutation() {
     }
     for (name, args) in [
         ("memory_list", json!({"limit":20})),
-        ("memory_read", json!({"path":PATH})),
+        ("memory_read", json!({"id":SECTION})),
         ("memory_search", json!({"query":"Goembed"})),
-        ("memory_history", json!({"path":PATH})),
+        ("memory_history", json!({"id":SECTION})),
         (
             "memory_write",
-            json!({"path":PATH,"markdown":"Model-authored **Markdown**."}),
+            json!({"markdown":"Model-authored **Markdown**."}),
         ),
         (
             "memory_edit",
-            json!({"path":PATH,"old":"old","new":"new","revision":1}),
+            json!({"id":SECTION,"old":"old","new":"new","revision":1}),
         ),
-        (
-            "memory_move",
-            json!({"from":PATH,"to":"services/other.md","revision":1}),
-        ),
-        ("memory_delete", json!({"path":PATH,"revision":1})),
+        ("memory_delete", json!({"id":SECTION,"revision":1})),
     ] {
         assert!(
             agent::valid_arguments(name, &args.to_string()),
@@ -362,8 +364,8 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
     p.connected().await?;
     p.providers.choices.lock().unwrap().extend([
         scripted(&[
-            ("memory_write", json!({"path":"services/alpha.md","title":"Alpha","markdown":"Alpha uses Redis. Duplicate foo foo."})),
-            ("memory_write", json!({"path":"services/beta.md","title":"Beta","markdown":"Beta lives in sample-api."})),
+            ("memory_write", json!({"title":"Alpha","markdown":"Alpha uses Redis. Duplicate foo foo."})),
+            ("memory_write", json!({"title":"Beta","markdown":"Beta lives in sample-api."})),
         ]),
         smart_reply("Saved."),
     ]);
@@ -374,6 +376,9 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
         .filter_map(|r| r["receipt"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(receipts.len(), 2);
+    assert!(results.iter().all(|result| result["document"] == "MEMORY.md" && result.get("path").is_none()));
+    let alpha = results[0]["id"].as_str().unwrap().to_owned();
+    let beta = results[1]["id"].as_str().unwrap().to_owned();
     for r in &results {
         assert_eq!(
             (
@@ -393,8 +398,8 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
 
     p.providers.choices.lock().unwrap().extend([
         scripted(&[
-            ("memory_write", json!({"path":"services/alpha.md","title":"Alpha","markdown":"Conflicting content."})),
-            ("memory_write", json!({"path":"services/gamma.md","title":"Gamma","markdown":"Gamma lives in sample-api too."})),
+            ("memory_write", json!({"id":alpha,"revision":5,"title":"Alpha","markdown":"Conflicting content."})),
+            ("memory_write", json!({"title":"Gamma","markdown":"Gamma lives in sample-api too."})),
         ]),
         smart_reply("Done."),
     ]);
@@ -403,12 +408,12 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
     assert!(
         results
             .iter()
-            .any(|r| r["path"] == "services/alpha.md" && r["status"] == "conflict")
+            .any(|r| r["reason"] == "revision_conflict" && r["status"] == "conflict")
     );
     assert!(
         results
             .iter()
-            .any(|r| r["path"] == "services/gamma.md" && r["status"] == "committed")
+            .any(|r| r["id"].as_str().is_some_and(|id| id != alpha && id != beta) && r["status"] == "committed")
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note_operations WHERE NOT consumed")
@@ -426,7 +431,7 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
     p.providers.choices.lock().unwrap().extend([
         scripted(&[(
             "memory_write",
-            json!({"path":"services/alpha.md","markdown":"Alpha uses Postgres.","actor":"U1"}),
+            json!({"id":alpha,"markdown":"Alpha uses Postgres.","actor":"U1"}),
         )]),
         smart_reply("No mutation."),
     ]);
@@ -444,7 +449,7 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
     p.providers.choices.lock().unwrap().extend([
         scripted(&[(
             "memory_edit",
-            json!({"path":"services/alpha.md","old":"foo","new":"bar","revision":1}),
+            json!({"id":alpha,"old":"foo","new":"bar","revision":1}),
         )]),
         smart_reply("Not edited."),
     ]);
@@ -465,25 +470,25 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
     p.providers.choices.lock().unwrap().extend([
         scripted(&[(
             "memory_edit",
-            json!({"path":"services/alpha.md","old":"Redis","new":"Postgres","revision":1}),
+            json!({"id":alpha,"old":"Redis","new":"Postgres","revision":1}),
         )]),
         smart_reply("Edited."),
     ]);
     p.ask(5, "U2", "Replace Redis").await?;
     let results = tool_results(&p);
-    assert!(results.iter().any(|r| r["path"] == "services/alpha.md"
+    assert!(results.iter().any(|r| r["id"] == alpha
         && r["revision"] == 2
         && r["status"] == "committed"));
 
     p.providers.choices.lock().unwrap().extend([
         scripted(&[
-            ("memory_read", json!({"path":"services/alpha.md"})),
-            ("memory_history", json!({"path":"services/alpha.md"})),
+            ("memory_read", json!({"id":alpha})),
+            ("memory_history", json!({"id":alpha})),
             ("memory_list", json!({"limit":1})),
             ("memory_search", json!({"query":"sample-api"})),
             (
                 "memory_delete",
-                json!({"path":"services/beta.md","purge":true}),
+                json!({"id":beta,"purge":true}),
             ),
         ]),
         smart_reply("Read."),
@@ -492,13 +497,13 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
     let results = tool_results(&p);
     let read = results
         .iter()
-        .find(|r| r["path"] == "services/alpha.md" && r.get("markdown").is_some())
+        .find(|r| r["id"] == alpha && r.get("markdown").is_some())
         .unwrap();
     assert_eq!(read["revision"], 2);
     assert!(read["markdown"].as_str().unwrap().contains("Postgres"));
     let history = results
         .iter()
-        .find(|r| r["items"].is_array() && r["items"][0].get("revision").is_some())
+        .find(|r| r["items"].as_array().is_some_and(|items| items.len() == 2 && items.iter().all(|item| item.get("id").is_none())))
         .unwrap();
     let revisions: Vec<_> = history["items"]
         .as_array()
@@ -509,7 +514,7 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
     assert_eq!(revisions, [2, 1]);
     let list = results
         .iter()
-        .find(|r| r["next"] == "services/alpha.md")
+        .find(|r| r["next"].is_string())
         .unwrap();
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
     let search = results
@@ -517,7 +522,7 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
         .find(|r| {
             r["items"]
                 .as_array()
-                .is_some_and(|i| i.iter().any(|v| v["path"] == "services/beta.md"))
+                .is_some_and(|i| i.iter().any(|v| v["id"] == beta))
         })
         .unwrap();
     assert!(
@@ -525,7 +530,7 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
             .as_array()
             .unwrap()
             .iter()
-            .all(|v| v["path"] == "services/beta.md" || v["path"] == "services/gamma.md")
+            .all(|v| v["title"] == "Beta" || v["title"] == "Gamma")
     );
     let purge = results
         .iter()
@@ -539,30 +544,10 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
         ),
         (Some("unavailable"), Some(false), Some(false))
     );
-    let id = read["id"].as_str().unwrap().to_owned();
-    p.providers.choices.lock().unwrap().extend([
-        scripted(&[(
-            "memory_move",
-            json!({"from":"services/alpha.md","to":"services/payments.md","revision":2}),
-        )]),
-        smart_reply("Moved."),
-    ]);
-    p.ask(7, "U2", "Move alpha").await?;
-    let results = tool_results(&p);
-    let moved = results
-        .iter()
-        .find(|r| r["path"] == "services/payments.md")
-        .unwrap();
-    assert_eq!(
-        (moved["status"].as_str(), moved["revision"].as_i64()),
-        (Some("committed"), Some(3))
-    );
-    assert_eq!(moved["id"].as_str().unwrap(), id);
-
     p.providers.choices.lock().unwrap().extend([
         scripted(&[(
             "memory_delete",
-            json!({"path":"services/payments.md","revision":3}),
+            json!({"id":alpha,"revision":2}),
         )]),
         smart_reply("Deleted."),
     ]);
@@ -585,6 +570,9 @@ async fn memory_tools_commit_conflict_and_page(db: PgPool) -> Result<()> {
             .await?,
         3
     );
+    p.ask(9, "U2", &format!("Forget the note {beta}")).await?;
+    assert!(!sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM note_files WHERE id=$1)")
+        .bind(uuid::Uuid::parse_str(&beta)?).fetch_one(&p.app.db).await?);
     Ok(())
 }
 

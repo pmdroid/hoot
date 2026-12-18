@@ -478,7 +478,6 @@ async fn rig_saves_notes_for_channel_members(db: PgPool) -> Result<()> {
         batch(&[(
             "memory_write",
             json!({
-                "path":"services/model-note.md",
                 "title":"Model note",
                 "markdown":"Model-authored **Markdown** with [guide](https://example.com/docs)."
             }),
@@ -503,7 +502,7 @@ async fn rig_saves_notes_for_channel_members(db: PgPool) -> Result<()> {
             .iter()
             .filter(|m| m["role"] == "tool")
             .filter_map(|m| serde_json::from_str::<Value>(m["content"].as_str().unwrap()).ok())
-            .find(|v| v["path"] == "services/model-note.md")
+            .find(|v| v["document"] == "MEMORY.md" && v["action"] == "create")
             .unwrap();
         assert_eq!(result["status"], "committed");
         assert_eq!(result["saved"], true);
@@ -863,7 +862,7 @@ async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
     let saved = worker::direct_message(&p.app, &dm(31, "U2", "Remember kyoto is my dog"))
         .await?
         .unwrap();
-    assert!(saved.contains("kyoto is my dog (personal/kyoto.md)"));
+    assert!(saved.contains("Personal note saved in MEMORY.md: kyoto is my dog"));
     assert!(
         worker::direct_message(&p.app, &dm(32, "U2", "Forget that kyoto is my dog"))
             .await?
@@ -892,6 +891,13 @@ async fn personal_notes_stay_in_the_senders_dm(db: PgPool) -> Result<()> {
             .unwrap()
             .contains("Gmail")
     );
+    let mut rotated = dm(33, "U2", "What do you remember about Gmail?");
+    rotated.channel = "D2".into();
+    let recalled = worker::direct_message(&p.app, &rotated).await?.unwrap();
+    assert!(recalled.contains("MEMORY.md") && recalled.contains("Gmail"));
+    rotated.actor = "U1".into();
+    let denied = worker::direct_message(&p.app, &rotated).await?.unwrap();
+    assert!(!denied.contains("I use Gmail for email"));
     let grants = "SELECT coalesce(jsonb_agg(to_jsonb(g) ORDER BY g.channel,g.plugin_id,g.connection_id,g.operation),'[]'::jsonb)::text FROM channel_grants g";
     let before: String = sqlx::query_scalar(grants).fetch_one(&p.app.db).await?;
     p.slack.offline.store(true, Ordering::Relaxed);
@@ -1068,10 +1074,7 @@ async fn thread_wake_respects_mute_and_requester(db: PgPool) -> Result<()> {
 
 async fn stored_bookmarks(p: &Pilot, personal: bool) -> Result<Vec<notes::Version>> {
     let scope = if personal {
-        notes::Scope::Personal {
-            sender: "U2".into(),
-            account: "D1".into(),
-        }
+        notes::personal::canonical_scope("U2")
     } else {
         notes::Scope::Channel {
             channel: "C1".into(),

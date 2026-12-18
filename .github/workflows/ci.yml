@@ -102,3 +102,7 @@ jobs:
         run: |
           cargo test --locked --all-features --lib memory_tools_reject_scope_and_mutation
           cargo test --locked --all-features --lib -- --ignored recall_across_workers_and_revalidate_before_post rig_saves_notes_for_channel_members
+      - name: Check the channel MEMORY.md dashboard access and history
+        run: cargo test --locked --all-features --lib notes::tests::dashboard::member_reads -- --ignored
+      - name: Check the canonical MEMORY.md section and DM storage paths
+        run: cargo test --locked --all-features --lib -- --ignored memory_tools_commit_conflict_and_page in_run_edit_refreshes_memory_snapshot personal_notes_stay_in_the_senders_dm upgraded_private_note_stays_in_its_original_dm

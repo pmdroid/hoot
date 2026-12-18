@@ -17,6 +17,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/memory/{id}", get(document))
         .route("/api/memory/{id}/revisions/{revision}", get(revision))
         .route("/api/channels/{channel}/memory", get(scoped_list))
+        .route("/api/channels/{channel}/memory-document", get(channel_document))
         .route("/api/channels/{channel}/memory/{id}", get(scoped_document))
         .route(
             "/api/channels/{channel}/memory/{id}/revisions/{revision}",
@@ -33,6 +34,7 @@ struct Filters {
     path: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    channel_names: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -42,6 +44,8 @@ struct Page {
     last_updated: Option<DateTime<Utc>>,
     channels: BTreeMap<String, usize>,
     topics: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    channel_names: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -65,6 +69,7 @@ fn author(path: &str, version: &Version) -> Option<String> {
 
 struct Visible {
     channel: String,
+    channel_name: String,
     scope_revision: i64,
     file: File,
 }
@@ -75,8 +80,8 @@ async fn visible(
     history: bool,
 ) -> Result<Vec<Visible>, ApiError> {
     let actor = auth::member_actor(app, headers, false).await?;
-    let scopes: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT channel,scope_revision FROM channel_settings
+    let scopes: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT channel,name,scope_revision FROM channel_settings
          WHERE team_id=$1 AND generation=$2 AND active AND channel LIKE 'C%'
          ORDER BY channel",
     )
@@ -85,7 +90,7 @@ async fn visible(
     .fetch_all(&app.db)
     .await?;
     let mut result = Vec::new();
-    for (channel, revision) in scopes {
+    for (channel, channel_name, revision) in scopes {
         let Ok(capability) = resolver::Capability::channel(app, &actor, &channel, revision, true)
         else {
             continue;
@@ -99,6 +104,7 @@ async fn visible(
         match files {
             Ok(files) => result.extend(files.into_iter().map(|file| Visible {
                 channel: channel.clone(),
+                channel_name: channel_name.clone(),
                 scope_revision: revision,
                 file,
             })),
@@ -220,7 +226,8 @@ async fn list_impl(app: App, headers: HeaderMap, filters: Filters) -> Result<Jso
     let mut items = Vec::new();
     let mut channels = BTreeMap::new();
     let mut topics = BTreeMap::new();
-    for Visible { channel, file, .. } in visible(&app, &headers, false).await? {
+    let mut channel_names = BTreeMap::new();
+    for Visible { channel, channel_name, file, .. } in visible(&app, &headers, false).await? {
         let Some((topic, _)) = file.path.split_once('/') else {
             continue;
         };
@@ -246,6 +253,9 @@ async fn list_impl(app: App, headers: HeaderMap, filters: Filters) -> Result<Jso
             continue;
         }
         *channels.entry(channel.clone()).or_default() += 1;
+        if filters.channel_names.unwrap_or_default() && !channel_name.trim().is_empty() {
+            channel_names.entry(channel.clone()).or_insert(channel_name);
+        }
         *topics.entry(topic.to_owned()).or_default() += 1;
         items.push(Summary {
             id: file.id,
@@ -263,12 +273,87 @@ async fn list_impl(app: App, headers: HeaderMap, filters: Filters) -> Result<Jso
         last_updated: items.first().map(|i| i.updated_at),
         channels,
         topics,
+        channel_names,
         items: items
             .into_iter()
             .skip(filters.offset.unwrap_or_default())
             .take(limit)
             .collect(),
     }))
+}
+
+// One public dashboard document per channel. The database rows are still
+// independently authorized sections, with their own source and revision IDs.
+#[derive(Serialize)]
+struct ChannelDocument {
+    channel: String,
+    channel_name: String,
+    sections: Vec<Section>,
+    updated_at: Option<DateTime<Utc>>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct Section {
+    id: Uuid,
+    channel: String,
+    title: String,
+    markdown: String,
+    updated_at: DateTime<Utc>,
+    saved_by: Option<String>,
+}
+
+async fn channel_document(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(channel): Path<String>,
+) -> Result<Json<ChannelDocument>, ApiError> {
+    let missing = || ApiError::new(StatusCode::NOT_FOUND, "Memory unavailable.");
+    if !slack::valid_id(&channel, "C") {
+        return Err(missing());
+    }
+    let actor = auth::member_actor(&app, &headers, false).await?;
+    let channel_row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT name,scope_revision FROM channel_settings
+         WHERE team_id=$1 AND generation=$2 AND active AND channel=$3",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(&channel)
+    .fetch_optional(&app.db)
+    .await?;
+    let (channel_name, revision) = channel_row.ok_or_else(missing)?;
+    let cap = resolver::Capability::channel(&app, &actor, &channel, revision, true)
+        .map_err(|_| missing())?;
+    let audience = cap.audience(None);
+    let files = match audience.search_current(&app, "").await {
+        Ok(files) => files,
+        Err(Error::Denied) => return Err(missing()),
+        Err(_) => return Err(ApiError::internal()),
+    };
+    let mut sections = Vec::new();
+    let mut budget = 256 * 1024usize;
+    let mut truncated = false;
+    let mut updated_at = None;
+    for file in files {
+        updated_at = Some(updated_at.map_or(file.current.updated_at, |at: DateTime<Utc>| at.max(file.current.updated_at)));
+        let section = Section {
+            id: file.id,
+            channel: channel.clone(),
+            title: file.current.title.clone(),
+            markdown: display(&file.current.markdown),
+            updated_at: file.current.updated_at,
+            saved_by: author(&file.path, &file.current),
+        };
+        let bytes = serde_json::to_vec(&section).map_err(|_| ApiError::internal())?.len() + 1;
+        if bytes > budget {
+            truncated = true;
+            continue;
+        }
+        budget -= bytes;
+        sections.push(section);
+    }
+    Ok(Json(ChannelDocument { channel, channel_name, sections, updated_at, truncated }))
 }
 
 #[derive(Serialize)]
@@ -351,6 +436,7 @@ async fn read(
         channel,
         scope_revision,
         file,
+        ..
     } = visible(app, headers, true)
         .await?
         .into_iter()

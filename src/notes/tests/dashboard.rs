@@ -9,9 +9,14 @@ use std::sync::Arc;
 use tower::ServiceExt;
 
 async fn request(app: &App, headers: &HeaderMap, method: &str, path: &str, status: u16) -> Value {
+    let uri = if path.starts_with("/api/") {
+        path.to_owned()
+    } else {
+        format!("/api/memory{path}")
+    };
     let mut req = Request::builder()
         .method(method)
-        .uri(format!("/api/memory{path}"))
+        .uri(uri)
         .body(Body::empty())
         .unwrap();
     *req.headers_mut() = headers.clone();
@@ -184,6 +189,23 @@ async fn member_reads(db: PgPool) {
     ] {
         assert_eq!(request(&app, &alice, "GET", q, 200).await, sample["empty"]);
     }
+    let aggregate = "/api/channels/C1/memory-document";
+    let doc = request(&app, &alice, "GET", aggregate, 200).await;
+    assert_eq!(doc["channel"], "C1");
+    assert_eq!(doc["sections"].as_array().unwrap().len(), 1);
+    let named = request(&app, &alice, "GET", "?limit=1&channel_names=true", 200).await;
+    assert_eq!(named["channel_names"].as_object().unwrap().len(), 1);
+    assert_eq!(named["channel_names"]["C1"], doc["channel_name"]);
+    assert!(named["channel_names"].get("C3").is_none());
+    let section = &doc["sections"][0];
+    assert_eq!(section["id"], Uuid::from_u128(1).to_string());
+    assert_eq!(section["markdown"], sample["document"]["markdown"]);
+    assert!(section.get("path").is_none() && section.get("history").is_none());
+    assert_eq!(doc["truncated"], false);
+    for actor in [&owner, &bob] {
+        request(&app, actor, "GET", aggregate, 404).await;
+    }
+    request(&app, &alice, "GET", "/api/channels/D1/memory-document", 404).await;
     let second = request(&app, &bob, "GET", "", 200).await;
     assert_eq!(second["total"], 1);
     assert_eq!(second["items"][0]["channel"], "C3");
