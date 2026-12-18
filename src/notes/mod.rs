@@ -4,6 +4,7 @@
 
 pub(crate) mod crypto;
 pub(crate) mod dashboard;
+#[cfg(test)]
 pub(crate) mod index;
 pub(crate) mod links;
 pub(crate) mod maintenance;
@@ -337,6 +338,11 @@ impl Audience<'_> {
             .find(|f| f.path == path))
     }
 
+    pub(crate) async fn read_id(&self, app: &App, id: Uuid, history: bool) -> Result<Option<File>> {
+        self.verify(app).await?;
+        Ok(self.authorized_selection(app, "", history, None, Some(id)).await?.2.into_iter().next())
+    }
+
     pub(crate) async fn recalled(app: &App, job: &crate::Job) -> Result<Vec<File>> {
         crate::policy::verify_audience(app, job)
             .await
@@ -373,6 +379,17 @@ impl Audience<'_> {
         history: bool,
         path: Option<&str>,
     ) -> Result<(i64, Option<Vec<u8>>, Vec<File>)> {
+        self.authorized_selection(app, query, history, path, None).await
+    }
+
+    async fn authorized_selection(
+        &self,
+        app: &App,
+        query: &str,
+        history: bool,
+        path: Option<&str>,
+        id: Option<Uuid>,
+    ) -> Result<(i64, Option<Vec<u8>>, Vec<File>)> {
         let key = self.scope.key(&app.config)?;
         let mut tx = app.db.begin().await?;
         // Do not return an old snapshot after a concurrent purge commits.
@@ -384,7 +401,7 @@ impl Audience<'_> {
         .await?;
         let (generation, sealed) = marker.unwrap_or((0, None));
         let path_key = path.map(|path| crypto::path_key(&app.config, &key, path)).transpose()?;
-        let mut files = load_with_history(app, &mut tx, &key, history, path_key.as_deref()).await?;
+        let mut files = load_with_history(app, &mut tx, &key, history, path_key.as_deref(), id).await?;
         let w = self.live(app, &mut tx).await?;
         let now = clock(&mut tx).await?;
         let query = query.to_lowercase();
@@ -435,6 +452,7 @@ impl Audience<'_> {
             .find(|f| f.path == path))
     }
 
+    #[cfg(test)]
     pub async fn index(&self, app: &App) -> Result<String> {
         self.index_within(app, index::MAX_BYTES).await
     }
@@ -448,19 +466,20 @@ async fn clock(db: &mut PgConnection) -> Result<DateTime<Utc>> {
 
 #[rustfmt::skip]
 pub(crate) async fn load(app: &App, db: &mut PgConnection, key: &[u8]) -> Result<Vec<File>> {
-    load_with_history(app, db, key, true, None).await
+    load_with_history(app, db, key, true, None, None).await
 }
 
 #[rustfmt::skip]
-async fn load_with_history(app: &App, db: &mut PgConnection, key: &[u8], history: bool, path_key: Option<&[u8]>) -> Result<Vec<File>> {
+async fn load_with_history(app: &App, db: &mut PgConnection, key: &[u8], history: bool, path_key: Option<&[u8]>, id: Option<Uuid>) -> Result<Vec<File>> {
     let now = clock(&mut *db).await?;
     let rows: Vec<crypto::Row> = sqlx::query_as(
         "SELECT f.id, f.revision, f.expires_at, f.sealed, f.durable FROM note_files f
          WHERE f.scope=$1 AND f.expires_at>clock_timestamp()
            AND ($3::bytea IS NULL OR f.path_key IS NULL OR f.path_key=$3)
+           AND ($4::uuid IS NULL OR f.id=$4)
            AND NOT EXISTS (SELECT 1 FROM note_deletions d WHERE d.scope=f.scope AND d.file_id=f.id)
          LIMIT $2",
-    ).bind(key).bind(app.config.notes.files as i64).bind(path_key).fetch_all(&mut *db).await?;
+    ).bind(key).bind(app.config.notes.files as i64).bind(path_key).bind(id).fetch_all(&mut *db).await?;
     let mut files = Vec::new();
     for row in rows {
         let legacy = !row.durable;

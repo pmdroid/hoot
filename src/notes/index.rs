@@ -149,17 +149,6 @@ fn layout(entries: &[Entry], tokens: usize) -> (String, Vec<Page>) {
 pub(super) fn root(entries: &[Entry], tokens: usize) -> String {
     layout(entries, tokens).0
 }
-pub(crate) fn from_files(files: &[File], bytes: usize) -> (String, Vec<(String, Uuid, i64)>) {
-    let entries = build(files);
-    let index = root(&entries, bytes);
-    let rendered: BTreeSet<_> = index.lines().collect();
-    let pins = entries.iter().filter_map(|entry| {
-        let line = entry.line();
-        rendered.contains(line.trim_end_matches('\n'))
-            .then_some((line, entry.file_id, entry.revision))
-    }).collect();
-    (index, pins)
-}
 pub(super) fn page(entries: &[Entry], path: &str, tokens: usize) -> Option<String> {
     layout(entries, tokens)
         .1

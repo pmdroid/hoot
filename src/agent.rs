@@ -206,7 +206,7 @@ impl AgentHook for StopOnToolFailure {
             if memory::owned(name) {
                 if matches!(
                     name,
-                    "memory_write" | "memory_edit" | "memory_move" | "memory_delete"
+                    "memory_write" | "memory_edit" | "memory_delete"
                 ) && let Ok(v) = serde_json::from_str::<Value>(&result.output().render())
                 {
                     let mut notes = self.1.lock().unwrap();

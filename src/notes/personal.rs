@@ -1,8 +1,12 @@
 //! Socket Mode IMs never become channel jobs. The verified sender and Slack
-//! DM address select an encrypted namespace, with no channel tools or grants.
+//! workspace select one canonical encrypted MEMORY.md, with no channel tools or grants.
 use super::maintenance::{Match, lock, mark_forgotten, match_one, store};
 use super::*;
 use crate::Event;
+
+pub(crate) fn canonical_scope(sender: &str) -> Scope {
+    Scope::Personal { sender: sender.into(), account: "canonical-memory".into() }
+}
 
 pub(crate) enum Request<'a> {
     Save {
@@ -11,6 +15,7 @@ pub(crate) enum Request<'a> {
         link: Option<links::Link>,
     },
     List,
+    Search(String),
     Forget(String),
 }
 
@@ -42,12 +47,12 @@ pub(crate) async fn apply(
     {
         return Err(Error::Denied);
     }
-    let scope = Scope::Personal {
-        sender: actor.clone(),
-        account: event.channel.clone(),
-    };
+    // The new namespace follows the verified sender across DM addresses. Only
+    // the same-address legacy namespace is provable; never scan other DMs.
+    let scope = canonical_scope(actor);
     let key = scope.key(&app.config)?;
-    let live = if matches!(request, Request::List | Request::Save { link: Some(_), .. }) {
+    let legacy_key = capability.scope.key(&app.config)?;
+    let live = if matches!(request, Request::List | Request::Search(_) | Request::Save { link: Some(_), .. }) {
         Some(
             crate::registry::load(app, None)
                 .await
@@ -57,7 +62,11 @@ pub(crate) async fn apply(
         None
     };
     let mut tx = app.db.begin().await?;
-    lock(&mut tx, &key).await?;
+    let mut keys = [&key, &legacy_key];
+    keys.sort();
+    for key in keys {
+        lock(&mut tx, key).await?;
+    }
     let now = clock(&mut tx).await?;
     let micros = event
         .ts
@@ -73,12 +82,21 @@ pub(crate) async fn apply(
     if inserted.rows_affected() == 0 {
         return Ok(None);
     }
+    let query = match &request {
+        Request::Search(query) => query.to_lowercase(),
+        _ => String::new(),
+    };
     let mut files = load(app, &mut tx, &key).await?;
+    let legacy = load(app, &mut tx, &legacy_key).await?;
+    let legacy_ids: std::collections::BTreeSet<_> = legacy.iter().map(|file| file.id).collect();
+    files.extend(legacy);
     let mut forgotten = false;
     let reply = match request {
-        Request::List => {
+        Request::List | Request::Search(_) => {
             files.retain(|f| {
-                f.current.link.as_ref().is_none_or(|l| {
+                (query.is_empty() || f.current.markdown.to_lowercase().contains(&query)
+                    || f.current.title.to_lowercase().contains(&query))
+                && f.current.link.as_ref().is_none_or(|l| {
                     live.as_ref()
                         .is_some_and(|r| l.active(&r.tools.registry, None))
                 })
@@ -87,7 +105,7 @@ pub(crate) async fn apply(
             if files.is_empty() {
                 "You have no personal notes.".into()
             } else {
-                let mut list = String::from("Your personal notes in this DM");
+                let mut list = String::from("Your private MEMORY.md");
                 for f in files {
                     list.push_str("\n• ");
                     list.push_str(&f.current.markdown);
@@ -106,7 +124,8 @@ pub(crate) async fn apply(
             Match::None => "I couldn’t find that personal note. Use its exact wording.".into(),
             Match::One(file) => {
                 let operation = crypto::tag(&app.config, ("forget", &key, &operation))?;
-                mark_forgotten(app, &mut tx, &key, file, Some(operation)).await?;
+                let owner_key = if legacy_ids.contains(&file.id) { &legacy_key } else { &key };
+                mark_forgotten(app, &mut tx, owner_key, file, Some(operation)).await?;
                 forgotten = true;
                 "Removed your personal note and its revision history.".into()
             }
@@ -120,7 +139,11 @@ pub(crate) async fn apply(
                 return Err(Error::Denied);
             }
             let full = files.len() >= app.config.notes.files;
-            let old = files.into_iter().find(|f| f.path == path);
+            let mut same = files.into_iter().filter(|f| f.path == path);
+            let old = same.next();
+            if same.next().is_some() { return Err(Error::Conflict); }
+            let legacy_owner = old.as_ref().is_some_and(|f| legacy_ids.contains(&f.id));
+            let owner_key = if legacy_owner { &legacy_key } else { &key };
             if old.is_none() && full {
                 return Err(Error::Conflict);
             }
@@ -129,7 +152,7 @@ pub(crate) async fn apply(
                 .as_ref()
                 .map_or(durable, |f| durable.min(f.current.expires_at));
             let source = Source {
-                scope,
+                scope: if legacy_owner { capability.scope } else { scope },
                 run: Uuid::new_v4(),
                 actor: Some(actor.clone()),
                 grants: vec![],
@@ -155,7 +178,7 @@ pub(crate) async fn apply(
             store(
                 app,
                 &mut tx,
-                &key,
+                owner_key,
                 &path,
                 old,
                 Version {
@@ -171,10 +194,10 @@ pub(crate) async fn apply(
             )
             .await?;
             if expires_at >= durable && durable.timestamp() == 253402300799 {
-                format!("Personal note saved: {text} ({path}).")
+                format!("Personal note saved in MEMORY.md: {text}.")
             } else {
                 format!(
-                    "Personal note saved: {text} ({path}) until {} UTC.",
+                    "Personal note saved in MEMORY.md: {text} (until {} UTC).",
                     expires_at.format("%Y-%m-%d %H:%M")
                 )
             }

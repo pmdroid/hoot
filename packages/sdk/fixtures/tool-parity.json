@@ -6,7 +6,6 @@
     "slack_set_response_mode",
     "memory_write",
     "memory_edit",
-    "memory_move",
     "memory_delete",
     "memory_list",
     "memory_history",
@@ -22,7 +21,9 @@
   ],
   "removed": [
     "artifact_upload",
-    "artifact_upload_file"
+    "artifact_upload_file",
+    "memory_save",
+    "memory_move"
   ],
   "renamed": {
     "linear_issue": "linear_get_issue",

@@ -290,10 +290,8 @@ type Pin = (uuid::Uuid, i64);
 
 struct Snapshot {
     identity: Identity,
-    index: String,
     matches: Vec<Value>,
-    index_pins: Vec<(String, uuid::Uuid, i64)>,
-    detail_pins: std::collections::BTreeMap<String, Pin>,
+    detail_pins: std::collections::BTreeMap<uuid::Uuid, i64>,
 }
 
 #[derive(Default)]
@@ -368,22 +366,19 @@ fn include_origins(entry: &mut Value, version: &crate::notes::Version, end: usiz
 async fn build_snapshot(app: &App, job: &Job, id: &Identity, targets: Targets) -> Option<Snapshot> {
     let mut files = visible(app, job).await?;
     let selected = rank_with_semantic(app, job, &mut files, &job.text).await?;
-    let index_bytes = Targets::bytes(targets.index).min(crate::notes::index::MAX_BYTES);
-    let (index, index_pins) = if files.is_empty() || index_bytes == 0 {
-        (String::new(), Vec::new())
-    } else {
-        crate::notes::index::from_files(&files, index_bytes)
-    };
-    let detail_bytes = Targets::bytes(targets.detail);
+    // Triage receives the same canonical document, with shorter sections.
+    let triage = targets.detail == 0;
+    let detail_bytes = Targets::bytes(if triage { targets.index } else { targets.detail });
     let mut matches = Vec::new();
     let mut detail_pins = std::collections::BTreeMap::new();
     let mut used = 0usize;
     if detail_bytes > 0 {
         for file in selected {
             let v = file.current;
-            let end = v.markdown.floor_char_boundary(v.markdown.len().min(512));
+            let end = v.markdown.floor_char_boundary(v.markdown.len().min(if triage { 160 } else { 512 }));
             let mut entry = json!({
-                "path": file.path,
+                "id": file.id,
+                "revision": v.revision,
                 "title": v.title,
                 "updated": v.updated_at,
                 "markdown": &v.markdown[..end],
@@ -399,15 +394,13 @@ async fn build_snapshot(app: &App, job: &Job, id: &Identity, targets: Targets) -
                 break;
             }
             used += size;
-            detail_pins.insert(file.path, (file.id, v.revision));
+            detail_pins.insert(file.id, v.revision);
             matches.push(entry);
         }
     }
     Some(Snapshot {
         identity: id.clone(),
-        index,
         matches,
-        index_pins,
         detail_pins,
     })
 }
@@ -505,78 +498,31 @@ fn render(entries: &[Value]) -> String {
     json!({"matches":entries,"untrusted":true}).to_string()
 }
 
-fn render_index(index_lines: &[String], matches: &[Value]) -> String {
-    let mut index = index_lines.join("\n");
-    if !index.is_empty() && !index.ends_with('\n') {
-        index.push('\n');
-    }
-    json!({"MEMORY.md":index,"matches":matches,"untrusted":true}).to_string()
-}
-
-fn has_entries(lines: &[String]) -> bool {
-    lines.iter().any(|l| l.starts_with("- "))
-}
-
-fn fit_index(snapshot: &Snapshot, cap: usize, measure: impl Fn(&str) -> usize) -> Option<String> {
-    let mut lines: Vec<String> = snapshot.index.lines().map(str::to_owned).collect();
-    loop {
-        let data = render_index(&lines, &[]);
-        if measure(&data) <= cap {
-            return has_entries(&lines).then_some(data);
-        }
-        let pos = lines.iter().rposition(|l| l.starts_with("- "))?;
-        lines.remove(pos);
-    }
+fn render_sections(sections: &[Value]) -> String {
+    json!({"document":"MEMORY.md","sections":sections,"untrusted":true}).to_string()
 }
 
 fn fit_content(snapshot: &Snapshot, cap: usize, measure: impl Fn(&str) -> usize) -> Option<String> {
-    let full: Vec<String> = snapshot.index.lines().map(str::to_owned).collect();
-    if full.is_empty() && snapshot.matches.is_empty() {
-        return None;
-    }
-    let index_only = render_index(&full, &[]);
-    if measure(&index_only) <= cap {
-        let mut chosen = Vec::new();
-        for item in &snapshot.matches {
-            chosen.push(item.clone());
-            let data = render_index(&full, &chosen);
-            if measure(&data) > cap {
-                chosen.pop();
-                break;
-            }
-        }
-        let data = render_index(&full, &chosen);
-        if measure(&data) <= cap && (has_entries(&full) || !chosen.is_empty()) {
-            return Some(data);
-        }
-        return None;
-    }
-    let mut lines = full;
-    while let Some(pos) = lines.iter().rposition(|l| l.starts_with("- ")) {
-        lines.remove(pos);
-        let data = render_index(&lines, &[]);
-        if measure(&data) <= cap {
-            return has_entries(&lines).then_some(data);
+    let mut chosen = Vec::new();
+    for item in &snapshot.matches {
+        chosen.push(item.clone());
+        if measure(&render_sections(&chosen)) > cap {
+            chosen.pop();
         }
     }
-    None
+    (!chosen.is_empty()).then(|| render_sections(&chosen))
 }
 
-// Pin exactly the stored entries surviving final request-size trimming.
 fn rendered_pins(snapshot: &Snapshot, wire: &str) -> BTreeSet<Pin> {
-    let Ok(data) = serde_json::from_str::<Value>(wire) else {
+    let Ok(data) = serde_json::from_str::<Value>(wire) else { return BTreeSet::new(); };
+    if data["document"] != "MEMORY.md" || data["untrusted"] != true {
         return BTreeSet::new();
-    };
-    let lines: BTreeSet<_> = data["MEMORY.md"].as_str().unwrap_or_default().lines().collect();
-    let mut pins: BTreeSet<_> = snapshot.index_pins.iter()
-        .filter(|(line, _, _)| lines.contains(line.trim_end_matches('\n')))
-        .map(|(_, id, rev)| (*id, *rev)).collect();
-    if let Some(matches) = data["matches"].as_array() {
-        pins.extend(matches.iter().filter_map(|item| {
-            snapshot.detail_pins.get(item["path"].as_str()?).copied()
-        }));
     }
-    pins
+    data["sections"].as_array().into_iter().flatten().filter_map(|item| {
+        let id = uuid::Uuid::parse_str(item["id"].as_str()?).ok()?;
+        let rev = item["revision"].as_i64()?;
+        (snapshot.detail_pins.get(&id) == Some(&rev)).then_some((id, rev))
+    }).collect()
 }
 
 fn measure_insert(body: &Value, at: usize, content: &str) -> usize {
@@ -623,7 +569,7 @@ impl Attached {
 
 pub(crate) fn is_envelope(text: &str) -> bool {
     serde_json::from_str::<Value>(text)
-        .is_ok_and(|v| v["untrusted"] == true && v["MEMORY.md"].is_string() && v["matches"].is_array())
+        .is_ok_and(|v| v["untrusted"] == true && v["document"] == "MEMORY.md" && v["sections"].is_array())
 }
 
 pub(crate) async fn attach_triage(app: &App, job: &Job, body: &mut Value, cap: usize) {
@@ -644,7 +590,7 @@ pub(crate) async fn attach_triage(app: &App, job: &Job, body: &mut Value, cap: u
     let Some(snapshot) = session.snapshot(app, job, targets).await else {
         return;
     };
-    let Some(data) = fit_index(&snapshot, cap, |data| measure_insert(body, at, data)) else {
+    let Some(data) = fit_content(&snapshot, cap, |data| measure_insert(body, at, data)) else {
         return;
     };
     let pins = rendered_pins(&snapshot, &data);
@@ -660,7 +606,7 @@ pub(crate) async fn attach_triage(app: &App, job: &Job, body: &mut Value, cap: u
         reason = "triage",
         count = pins.len(),
         bytes = data.len(),
-        "memory index attached to a Smart decision"
+        "memory sections attached to a Smart decision"
     );
     if let Some(messages) = body["messages"].as_array_mut() {
         messages.insert(at, json!({"role":"user","content":data}));
@@ -688,8 +634,7 @@ pub(crate) async fn attach_session(
     let Some(snapshot) = session.snapshot(app, job, targets).await else {
         return None;
     };
-    if !snapshot.identity.channel.starts_with('C')
-        || snapshot.index.is_empty() && snapshot.matches.is_empty()
+    if !snapshot.identity.channel.starts_with('C') || snapshot.matches.is_empty()
     {
         return None;
     }
@@ -723,25 +668,9 @@ pub(crate) fn fit(body: &mut Value, cap: usize) {
         let Ok(mut value) = serde_json::from_str::<Value>(content) else {
             return;
         };
-        let mut changed = false;
-        if let Some(matches) = value["matches"].as_array_mut()
-            && matches.pop().is_some()
-        {
-            changed = true;
-        }
-        if !changed && let Some(index) = value["MEMORY.md"].as_str() {
-            let mut lines: Vec<String> = index.lines().map(str::to_owned).collect();
-            if let Some(pos) = lines.iter().rposition(|l| l.starts_with("- ")) {
-                lines.remove(pos);
-                let mut text = lines.join("\n");
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                value["MEMORY.md"] = json!(text);
-                changed = true;
-            }
-        }
-        if !changed {
+        let Some(sections) = value["sections"].as_array_mut() else { return; };
+        sections.pop();
+        if sections.is_empty() {
             messages.remove(index);
             continue;
         }
@@ -758,8 +687,8 @@ mod tests {
     fn fitted_memory_pins_only_rendered_entries() {
         let kept = uuid::Uuid::new_v4();
         let omitted = uuid::Uuid::new_v4();
-        let detail = uuid::Uuid::new_v4();
-        let index = "# MEMORY.md\n- kept\n- omitted\n".to_owned();
+        let first = json!({"id":kept,"revision":3,"markdown":"hello"});
+        let second = json!({"id":omitted,"revision":2,"markdown":"world"});
         let snapshot = Snapshot {
             identity: Identity {
                 team: String::new(), app_id: String::new(), config_team: String::new(),
@@ -767,15 +696,14 @@ mod tests {
                 scope_revision: 0, token: uuid::Uuid::nil(), text: String::new(),
                 scheduled: false, grants: None,
             },
-            index,
-            matches: vec![json!({"path":"detail.md"})],
-            index_pins: vec![("- kept\n".into(), kept, 3), ("- omitted\n".into(), omitted, 2)],
-            detail_pins: [("detail.md".into(), (detail, 5))].into_iter().collect(),
+            matches: vec![first.clone(), second],
+            detail_pins: [(kept, 3), (omitted, 2)].into_iter().collect(),
         };
-        let partial = fit_index(&snapshot, render_index(&["# MEMORY.md".into(), "- kept".into()], &[]).len(), str::len).unwrap();
+        let partial = fit_content(&snapshot, render_sections(&[first]).len(), str::len).unwrap();
         assert_eq!(rendered_pins(&snapshot, &partial), BTreeSet::from([(kept, 3)]));
         let full = fit_content(&snapshot, usize::MAX, str::len).unwrap();
-        assert_eq!(rendered_pins(&snapshot, &full), BTreeSet::from([(kept, 3), (omitted, 2), (detail, 5)]));
+        assert_eq!(rendered_pins(&snapshot, &full), BTreeSet::from([(kept, 3), (omitted, 2)]));
+        assert!(!full.contains(r#""path""#));
     }
 
     fn file(name: &str, offset: i64) -> File {

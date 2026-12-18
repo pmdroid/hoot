@@ -307,6 +307,32 @@ const test = base.extend<{ mode: Mode; writes: unknown[] }>({
           },
         });
       }
+      const document = /^\/api\/channels\/(C[A-Z0-9]+)\/memory-document$/.exec(path);
+      if (document) {
+        const wanted = document[1];
+        const ops = wanted === "C456";
+        return route.fulfill({
+          json: {
+            channel: wanted,
+            sections: [
+              {
+                id: "11111111-1111-4111-8111-111111111111",
+                channel: wanted,
+                title: ops ? "Ops runbook" : "Checkout",
+                markdown: ops ? "Ops notes" : "Checkout body",
+                updated_at: "2026-12-16T10:00:00Z",
+              },
+              {
+                id: "33333333-3333-4333-8333-333333333333",
+                channel: "C2",
+                title: "Personal secret",
+                markdown: "Private notes",
+                updated_at: "2026-12-16T10:00:00Z",
+              },
+            ],
+          },
+        });
+      }
       if (path === "/api/memory") {
         const wanted = url.searchParams.get("channel") ?? "C123";
         const item =
@@ -419,7 +445,7 @@ test("member opens channel without settings, previews scope, saves and navigates
   await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
   await expect(page.getByText("api.linear.app:443")).toBeVisible();
   await page.getByRole("link", { name: "Memory" }).click();
-  await expect(page.getByRole("button", { name: /Checkout Checkout notes/ })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Checkout" })).toBeVisible();
   await expect(page.getByRole("combobox", { name: "Channel", exact: true })).toHaveCount(0);
   await page.getByRole("link", { name: "Activity" }).click();
   await expect(page).toHaveURL(/tab=activity/);
@@ -810,13 +836,13 @@ test("changing channels discards in-flight results", async ({ page }) => {
 
 test("channel memory never mixes channels or personal records", async ({ page }) => {
   await page.goto("/?channel=C123&tab=memory");
-  await expect(page.getByRole("button", { name: /Checkout/ })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Checkout" })).toBeVisible();
   await expect(page.getByText("Personal secret")).toHaveCount(0);
 });
 
-test("memory deep links restore the file and revision", async ({ page }) => {
+test("memory deep links restore the inspected section", async ({ page }) => {
   await page.goto("/?channel=C123&tab=memory");
-  await page.getByRole("button", { name: /Checkout/ }).click();
+  await page.getByRole("button", { name: "Sources and revision history" }).click();
   await expect(page).toHaveURL(/memory=[0-9a-f-]+/);
   await page.reload();
   await expect(page.getByRole("heading", { level: 2, name: "Checkout" })).toBeVisible();
@@ -838,13 +864,13 @@ test("canceling Forget has no side effects", async ({ page, writes }) => {
 
 test("switching channel resets memory queries and details", async ({ page }) => {
   await page.goto("/?channel=C456&tab=memory");
-  await expect(page.getByRole("button", { name: /Ops runbook/ })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Ops runbook" })).toBeVisible();
   await page.goto("/?channel=C123&tab=memory");
-  await page.getByRole("button", { name: /Checkout/ }).click();
+  await page.getByRole("button", { name: "Sources and revision history" }).click();
   await expect(page.getByRole("heading", { level: 2, name: "Checkout" })).toBeVisible();
   await page.getByRole("link", { name: "#ops" }).click();
   await page.getByRole("link", { name: "Memory" }).click();
-  await expect(page.getByRole("button", { name: /Ops runbook/ })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Ops runbook" })).toBeVisible();
   await expect(page.getByRole("heading", { level: 2, name: "Checkout" })).toHaveCount(0);
 });
 
