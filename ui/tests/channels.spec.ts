@@ -466,7 +466,11 @@ test("channel title and tabs follow the breadcrumb with no decorative banner", a
   await expect(page.locator(".shell-main .banner")).toHaveCount(0);
   const tabs = page.getByRole("navigation", { name: "Channel tabs" });
   await expect(tabs.getByRole("link")).toHaveText([
-    "General", "Tools & access", "Automations", "Memory", "Activity",
+    "General",
+    "Tools & access",
+    "Automations",
+    "Memory",
+    "Activity",
   ]);
 });
 
