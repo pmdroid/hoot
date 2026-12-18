@@ -169,7 +169,7 @@ function App() {
   function openWorkspace(href: string) {
     history.pushState(null, "", href);
     clearSavedDestination();
-    setChannelDestination(undefined);
+    setChannelDestination(destinationFromSearch(new URL(href, location.origin).search));
     setDestination((value) => ({
       ...value,
       page: workspacePageFromSearch(new URL(href, location.origin).search),
@@ -222,6 +222,7 @@ function App() {
       message={message}
       request={client(controller.signal, current?.role === "anonymous" ? undefined : current?.csrf)}
       reload={reload}
+      navigate={openWorkspace}
     />
   );
 }

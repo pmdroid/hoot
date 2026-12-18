@@ -29,6 +29,7 @@ type Api = {
   note: typeof fixture.document;
   many: boolean;
   nested: boolean;
+  delay?: Promise<void>;
 };
 const test = base.extend<{ api: Api }>({
   api: async ({ page, baseURL }, use) => {
@@ -43,7 +44,7 @@ const test = base.extend<{ api: Api }>({
     };
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.route("**/*", (route) => {
+    await page.route("**/*", async (route) => {
       const req = route.request();
       const url = new URL(req.url());
       const path = url.pathname;
@@ -91,6 +92,7 @@ const test = base.extend<{ api: Api }>({
         });
       if (!path.startsWith("/api/memory")) return reject();
       api.reads.push(path + url.search);
+      await api.delay;
       if (api.status !== 200) return json(fixture.missing, api.status);
       if (path === current) return json(api.note);
       if (path === previous) return json(fixture.revision);
@@ -191,9 +193,13 @@ test("member reads Markdown and an older revision without settings or writes", a
   api.role = "denied";
   await page.setViewportSize({ width: 375, height: 812 });
   await page.goto("/");
+  await page.evaluate(() => {
+    document.documentElement.dataset.sameDocument = "yes";
+  });
   await page.getByRole("link", { name: "Memory", exact: true }).click();
   await page.getByRole("button", { name: /Checkout ownership/ }).click();
   await expect(page.locator("article strong")).toHaveText("Checkout");
+  await expect(page.locator("html")).toHaveAttribute("data-same-document", "yes");
   await expect(page.locator("aside a")).toHaveAttribute(
     "href",
     "https://slack.com/archives/C1/p100000001",
@@ -247,6 +253,31 @@ test("rechecking access removes stale data and retry recovers", async ({ page, a
   await expect(page.getByText("Welcome to Hoot")).toBeVisible();
   await expect(page.locator("body")).not.toContainText("Checkout");
 });
+test("focus and visibility refresh Memory once without clearing the current view", async ({
+  page,
+  api,
+}) => {
+  await page.goto("/?memory=" + fixture.document.id);
+  const article = page.locator("article");
+  await expect(article).toBeVisible();
+  let finish: () => void = () => {};
+  api.delay = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  try {
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect.poll(() => api.reads.length).toBe(2);
+    await expect(article).toBeVisible();
+    expect(api.reads).toEqual([current, current]);
+  } finally {
+    finish();
+  }
+  await expect(article).toBeVisible();
+});
+
 test("pagination requests one page at a time", async ({ page, api }) => {
   api.many = true;
   await page.goto("/?memory");

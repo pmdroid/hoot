@@ -1,5 +1,5 @@
 import { Projects, projectDescription } from "./Projects";
-import { useState } from "react";
+import { useState, type MouseEvent } from "react";
 import { Memory, description } from "./Memory";
 import { Brand, Guide, Heading, Mark, Notice, Person } from "./shared";
 import type { Request, LoginSession } from "./types";
@@ -11,8 +11,17 @@ type Props = {
   loadError?: unknown;
   request: Request;
   reload: (message?: string) => void;
+  navigate: (href: string) => void;
 };
-export function SignIn({ current, failedLogin, message, loadError, request, reload }: Props) {
+export function SignIn({
+  current,
+  failedLogin,
+  message,
+  loadError,
+  request,
+  reload,
+  navigate,
+}: Props) {
   const [pending, setPending] = useState("");
   const [error, setError] = useState<unknown>();
   const signed = current?.role !== "anonymous" ? current : undefined;
@@ -42,13 +51,28 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
     </button>
   );
   const info = signed && <Person user={signed} caption={signed.team + " · " + signed.slack_role} />;
+  function open(event: MouseEvent<HTMLAnchorElement>) {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    )
+      return;
+    event.preventDefault();
+    navigate(event.currentTarget.getAttribute("href")!);
+  }
   const projects = new URLSearchParams(location.search).has("projects");
   if (signed && !failedLogin && (projects || new URLSearchParams(location.search).has("memory"))) {
     return (
       <>
         <header className="member-memory">
           <Brand />
-          <a href="/">Workspace</a>
+          <a href="/" onClick={open}>
+            Workspace
+          </a>
           <div className="row account">
             {info}
             {logout}
@@ -67,7 +91,11 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
       </>
     );
   }
-  const memory = <a href="/?memory">Memory</a>;
+  const memory = (
+    <a href="/?memory" onClick={open}>
+      Memory
+    </a>
+  );
   function content() {
     if (!current)
       return (
@@ -116,7 +144,9 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
             Claim ownership →
           </button>
           {memory}
-          <a href="/?projects">Projects</a>
+          <a href="/?projects" onClick={open}>
+            Projects
+          </a>
           {logout}
         </>
       );
@@ -130,11 +160,15 @@ export function SignIn({ current, failedLogin, message, loadError, request, relo
             Hoot first.
           </p>
           <p>You can still ask @Hoot in the active channel.</p>
-          <a href="/?channels">Channels</a>
+          <a href="/?channels" onClick={open}>
+            Channels
+          </a>
           {notice}
           {login("Use another Slack account")}
           {memory}
-          <a href="/?projects">Projects</a>
+          <a href="/?projects" onClick={open}>
+            Projects
+          </a>
           {logout}
         </>
       );

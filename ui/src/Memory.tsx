@@ -54,11 +54,11 @@ function useMemory(request: Request, path: string) {
   useEffect(() => {
     let controller: AbortController;
     let timer: number;
-    function load(clear = true) {
-      controller?.abort();
+    let pending = false;
+    function load() {
+      if (pending || document.hidden || !path) return;
       window.clearTimeout(timer);
-      if (clear) setResult(undefined);
-      if (document.hidden || !path) return;
+      pending = true;
       controller = new AbortController();
       const { signal } = controller;
       request<Results | Note>(
@@ -69,7 +69,6 @@ function useMemory(request: Request, path: string) {
         .then((data) => {
           if (signal.aborted) return;
           setResult({ request, path, data });
-          timer = window.setTimeout(() => load(false), 60000);
         })
         .catch((error) => {
           if (signal.aborted) return;
@@ -86,9 +85,16 @@ function useMemory(request: Request, path: string) {
                     ? "Check your filters. Search supports up to 256 bytes."
                     : "Could not load Memory. Try again.",
           });
+        })
+        .finally(() => {
+          if (signal.aborted) return;
+          pending = false;
+          timer = window.setTimeout(load, 60000);
         });
     }
     function refresh() {
+      // Focus and visibility can both fire when returning to a tab. Keep the
+      // current scoped view mounted while one revalidation is in flight.
       load();
     }
     load();
@@ -102,7 +108,13 @@ function useMemory(request: Request, path: string) {
     };
   }, [request, path, attempt]);
   const current = result && result.request === request && result.path === path ? result : undefined;
-  return { ...current, retry: () => retry((n) => n + 1) };
+  return {
+    ...current,
+    retry: () => {
+      setResult((previous) => (previous?.error ? undefined : previous));
+      retry((n) => n + 1);
+    },
+  };
 }
 
 const empty = { q: "", topic: "", channel: "", path: "", offset: 0 };
