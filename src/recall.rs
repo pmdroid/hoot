@@ -437,23 +437,6 @@ pub(crate) async fn recheck(app: &App, job: &Job) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) async fn reconcile(app: &App, job: &Job) {
-    if job.recalled.lock().unwrap().is_empty() {
-        return;
-    }
-    if let Some(files) = visible(app, job).await {
-        let mut pins = job.recalled.lock().unwrap();
-        pins.retain_mut(|(id, revision)| {
-            if let Some(file) = files.iter().find(|f| f.id == *id) {
-                *revision = file.current.revision;
-                true
-            } else {
-                false
-            }
-        });
-    }
-}
-
 #[allow(dead_code)]
 pub(crate) async fn lookup(
     app: &App,

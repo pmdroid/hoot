@@ -310,8 +310,13 @@ pub(crate) async fn resume(
     job.text = question.clone();
     job.edit_of = Some(id);
     job.mcp_ticket = None;
-    *job.recalled.lock().unwrap() = saved.pins.clone();
-    crate::recall::reconcile(app, &job).await;
+    // Keep the dependencies of the encrypted transcript exact. In particular,
+    // updating a pin would not replace the old text in the saved run. Isolate
+    // these pins from the approval job so its outcome can still be delivered.
+    job.recalled = Arc::new(Mutex::new(saved.pins.clone()));
+    crate::recall::recheck(app, &job)
+        .await
+        .map_err(|_| "memory_changed")?;
     app.config
         .limits
         .resume(&mut saved.limits, &mut saved.spare_time);
