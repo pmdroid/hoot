@@ -92,4 +92,4 @@ jobs:
           npm ci --prefix packages/sdk --ignore-scripts
           npm ci --prefix ui --ignore-scripts
           cargo test --locked --all-features --lib embedded_upgrade_targets
-          cargo test --locked --all-features --lib -- --ignored embedded_upgrade_rejects embedded_read_upgrade reviewed_embedded_upgrade github_oauth_and_tool_access_require_separate_channel_approval
+          cargo test --locked --all-features --lib -- --ignored embedded_upgrade_rejects embedded_read_upgrade reviewed_embedded_upgrade github_oauth_and_tool_access_require_separate_channel_approval approval_resume_stops_when_saved_memory_expires

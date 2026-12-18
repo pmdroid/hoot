@@ -589,9 +589,11 @@ async fn continue_after(
     let _ = crate::plan::failed(app, j).await;
     crate::worker::reconcile_session_status(app, j).await;
     if approved {
-        let mut notice = String::from(
-            "The approved action ran successfully. I couldn’t continue after your approval. Ask me to finish only the remaining steps.",
-        );
+        let mut notice = String::from(if reason == "memory_changed" {
+            "The approved action ran successfully. Saved context changed while I waited, so I stopped before continuing. Ask me to finish only the remaining steps."
+        } else {
+            "The approved action ran successfully. I couldn’t continue after your approval. Ask me to finish only the remaining steps."
+        });
         if !original.trim().is_empty() {
             notice.push_str("\nOriginal request\n");
             notice.extend(original.chars().take(500));
