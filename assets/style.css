@@ -775,3 +775,56 @@ body:has(.app-shell) { padding: 0 }
 .directory-state { margin-left: auto }
 .directory-state[data-state="active"] { background: #e0f4ed; color: #116443 }
 .directory-chevron { font-size: 19px; color: #706c82 }
+
+/* Mock-matched channel General screen. */
+.mock-general {
+  display: grid;
+  grid-template-columns: minmax(0, 1.95fr) minmax(0, 1fr);
+  gap: 22px;
+  align-items: start;
+}
+.mock-general-main { grid-area: 1 / 1 }
+.mock-general-side { grid-area: 1 / 2 }
+.mock-general .mock-general-card { padding: 22px; border-radius: 15px; border-color: #e6e3ed }
+.mock-general h2, .mock-card-title { font-size: 17px; letter-spacing: -.02em; font-weight: 690 }
+.mock-general-guidance { background: #f0ebfa; color: #4a3c70; border-color: transparent; border-radius: 15px }
+.mock-general-apps li { padding: 14px 0; display:flex; align-items:center; gap: 12px; border-top: 1px solid #e6e3ed }
+.mock-general-side .link { justify-self: start }
+.mock-general .mock-choice {
+  display: flex; align-items: center; gap: 14px;
+  padding: 12px 15px; min-height: 64px; border: 1px solid #e6e3ed; border-radius: 10px;
+  cursor: pointer;
+}
+.mock-general .mock-choice input { order: 2; margin-left: auto }
+.mock-general .mock-choice small { display: block }
+.mock-general .mock-choice:has(input:checked) { border-color: #8a63ff; background: #f6f2ff }
+.mock-general .mock-choice:has(input:disabled) { cursor: default }
+.mock-general-meta { color: #706c82 }
+.mock-general-meta summary { cursor: pointer }
+.mock-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+@media (max-width: 1100px) {
+  .mock-general { grid-template-columns: minmax(0, 1fr) }
+  .mock-general-side { grid-area: 2 / 1 }
+}
+.mock-general-main form, .mock-general-side { gap: 19px }
+.mock-general .mock-general-card { gap: 10px }
+.mock-general .mock-general-card fieldset { gap: 9px }
+.mock-general .mock-choice svg { flex: none; color: #847c96 }
+.mock-general .mock-choice:has(input:checked) svg { color: #6941cb }
+.mock-general .mock-choice input { accent-color: #6941cb }
+.mock-general .mock-app-icon {
+  width: 36px; height: 36px; display: grid; place-items: center;
+  border: 1px solid #e6e3ed; border-radius: 10px;
+}
+.mock-general-apps li small { margin-left: auto; color: #706c82 }
+.mock-general-guidance h2 { display: flex; align-items: center; gap: 10px }
+.mock-general-guidance .link { justify-self: start }
+.mock-general textarea { min-height: 95px; border-radius: 8px; padding: 12px; line-height: 1.65 }
+.mock-general .save-bar { border: 0; padding-top: 0 }
+.mock-general .save-bar .primary { background: #6941cb; color: #fff }
+.mock-general .save-bar .primary:hover:not(:disabled) { background: #5334a5 }
+.mock-pause-control .button svg { margin-right: 6px; vertical-align: middle }
+@media (min-width: 1101px) {
+  .channel-page:has(.mock-general) { position: relative }
+  .channel-page .mock-pause-control { position: absolute; top: 32px; right: 0; z-index: 1 }
+}
