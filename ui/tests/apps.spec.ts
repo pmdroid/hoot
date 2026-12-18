@@ -833,7 +833,6 @@ for (const kind of ["npm", "local"]) {
       await page.getByRole("link", { name: "Connections" }).click();
       await button(page, "Add connection").click();
       await button(page, "Manage plugins").click();
-      await button(page, "Install or update").click();
       if (kind === "npm") {
         await page.getByLabel("Scoped npm package").fill("@fixture/queue");
       } else {
@@ -873,7 +872,6 @@ test("a rejected package and stale review leave Apps intact", async ({ page, api
   await page.getByRole("link", { name: "Connections" }).click();
   await button(page, "Add connection").click();
   await button(page, "Manage plugins").click();
-  await button(page, "Install or update").click();
   await page.getByLabel("Scoped npm package").fill("@fixture/queue");
   const body = { kind: "npm", name: "@fixture/queue", version: "" };
   for (const [status, error] of [
@@ -931,9 +929,13 @@ test("installed app shows worker lag, refused channel access and rollback change
   await button(page, "Manage plugins").click();
   await expect(page.getByRole("heading", { name: "Installed plugins" })).toBeVisible();
   await page.setViewportSize({ width: 375, height: 800 });
+  await expect(page.getByText("Changes aren’t active everywhere yet")).toBeVisible();
+  await expect(page.getByText(/1 pending activation/)).not.toBeVisible();
+  await page.getByText("Technical details", { exact: true }).click();
   await expect(page.getByText(/1 pending activation/)).toContainText("1 incompatible");
+  await button(page, "Close details").click();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await page.getByLabel("Slack channel ID").fill("C2");
+  await page.getByLabel("Slack channel", { exact: true }).fill("C2");
   api.expect({
     path: "settings/activate",
     body: {
@@ -997,6 +999,8 @@ test("installed app shows worker lag, refused channel access and rollback change
     },
   });
   await button(page, "Approve rollback").click();
+  await expect(page.getByText(/Committed revision 3/)).not.toBeVisible();
+  await page.getByText("Technical details", { exact: true }).click();
   await expect(page.getByText(/Committed revision 3/)).toBeVisible();
 });
 
@@ -1046,13 +1050,13 @@ test("discover a release source and review cached changes without activating the
   await page.getByRole("link", { name: "Connections" }).click();
   await button(page, "Add connection").click();
   await button(page, "Manage plugins").click();
-  await page.getByText("Discover plugins").click();
+  await expect(page.getByRole("heading", { name: "Discover plugins" })).toBeVisible();
   const search = page.getByLabel("Search plugins");
   await search.fill("unknown");
   await expect(page.getByText("No matching plugins")).toBeVisible();
   await search.fill("team/example");
-  await expect(page.getByText(/2 tools · Runtime/)).toBeVisible();
-  await button(page, "Install or update").click();
+  await expect(page.getByText("2 tools", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Runtime/)).not.toBeVisible();
   await page.getByLabel("Package source").selectOption("fixture");
   await expect(page.getByPlaceholder("owner/repo")).toBeVisible();
   await expect(page.getByText("Updated guide")).toBeVisible();
@@ -1078,6 +1082,7 @@ test("discover a release source and review cached changes without activating the
   await button(page, "Review update").click();
   await page.getByText("Setup fields and skill changes").click();
   await expect(page.getByText(/Older guide/)).toBeVisible();
+  await button(page, "Close details").click();
   await expect(page.getByText(/Saved settings conflict/)).toBeVisible();
   await page.getByLabel(/I approve these capabilities/).check();
   await expect(button(page, "Approve update")).toBeDisabled();
@@ -1175,7 +1180,11 @@ test("bundled and installed records merge into one connection", async ({ page, a
   await page.goto("/");
   await page.getByRole("link", { name: "Connections" }).click();
   await expect(card(page, "Sample Agent")).toHaveCount(1);
-  await expect(card(page, "Sample Agent")).toContainText("v1.2.3");
+  await expect(card(page, "Sample Agent")).not.toContainText("v1.2.3");
+  await card(page, "Sample Agent").getByRole("button", { name: "Manage" }).click();
+  await expect(page.getByText("Version 1.2.3", { exact: true })).not.toBeVisible();
+  await page.getByText("Technical details", { exact: true }).click();
+  await expect(page.getByText("Version 1.2.3", { exact: true })).toBeVisible();
 });
 
 test("connection search matches display name and service", async ({ page, api }) => {
@@ -1279,4 +1288,154 @@ test("uninstall cancellation retains the plugin", async ({ page, api }) => {
   page.once("dialog", (dialog) => dialog.dismiss());
   await button(page, "Uninstall").click();
   await expect(button(page, "Uninstall")).toBeVisible();
+});
+
+test("customer app views prioritize branding, usage and named channel access", async ({
+  page,
+  api,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 980 });
+  api.set({
+    ...state(sample, {
+      revision: 4,
+      auth: sample.auth[0].id,
+      credentials: { [sample.auth[0].id]: true },
+    }),
+    connected: true,
+    account: "Northstar Engineering",
+  });
+  const channels = [{ id: "C2", name: "engineering", active: true }];
+  const sampleGrant = {
+    plugin: sample.id,
+    name: sample.display_name,
+    icon: sample.icon,
+    revision: 4,
+    connection: 8,
+    writes: false,
+    oauth: false,
+    channels: ["C2"],
+    write_channels: [],
+  };
+  let accessRequests = 0;
+  await page.route("**/api/settings", (route) =>
+    route.fulfill({
+      json: {
+        revision: 1,
+        active: true,
+        openrouter: null,
+        sentry: null,
+        channel: "C2",
+        channels,
+        plugins: [sampleGrant],
+      },
+    }),
+  );
+  await page.route("**/api/channels/C2/access", (route) => {
+    accessRequests++;
+    return route.fulfill({
+      json: { admin: true, entries: [{ plugin: sample.id, name: sample.display_name }] },
+    });
+  });
+  await page.route("**/api/apps/installs", (route) =>
+    route.request().method() !== "GET"
+      ? route.fallback()
+      : route.fulfill({
+          json: {
+            pending: [],
+            discovery: [
+              {
+                plugin: "beacon_ops",
+                name: "Beacon Ops",
+                icon: sample.icon,
+                version: "2.0.0",
+                state: "enabled",
+                source: "npm",
+                runtime: "test-runtime",
+                tools: 2,
+                digest: "example-fingerprint",
+              },
+            ],
+            installed: [
+              {
+                plugin: "beacon_ops",
+                version: "2.0.0",
+                revision: 4,
+                state: "enabled",
+                source: "npm",
+                digest: "example-fingerprint",
+                connection: 7,
+                channels: ["C2"],
+                write_channels: [],
+                writes: false,
+                oauth: false,
+              },
+            ],
+            workers: [{ beacon_ops: 4 }],
+          },
+        }),
+  );
+  await page.goto("/?connections");
+  const row = card(page, "Sample Agent");
+  await expect(row).toContainText(sample.summary);
+  await expect(row).toContainText("Northstar Engineering");
+  await expect(row).toContainText("Connected");
+  await expect(card(page, "Slack")).not.toContainText("T123");
+  await expect(page.locator("details")).toHaveCount(0);
+  await shot(page, "customer-connections-desktop");
+  await row.getByRole("button", { name: "Manage", exact: true }).click();
+  const drawer = page.getByRole("dialog", { name: "Manage Sample Agent" });
+  await expect(drawer.getByText("Northstar Engineering", { exact: true })).toBeVisible();
+  await expect(drawer.getByText("App ID · sample_agent")).not.toBeVisible();
+  await expect(page.locator("details")).toHaveCount(0);
+  const editAccess = drawer.getByRole("button", { name: "Edit access", exact: true });
+  await expect(drawer.getByText("Read only", { exact: true })).toBeVisible();
+  await expect(editAccess).not.toHaveAttribute("aria-expanded");
+  expect(accessRequests).toBe(0);
+  await shot(page, "customer-app-detail-desktop");
+  await editAccess.click();
+  const access = page.getByRole("dialog", { name: "Edit access for #engineering" });
+  await expect(access.getByRole("combobox", { name: "Sample Agent channel access" })).toHaveValue(
+    "read",
+  );
+  expect(accessRequests).toBe(1);
+  await shot(page, "customer-app-channel-access-desktop");
+  await access.getByRole("button", { name: "Close access editor" }).click();
+  await expect(access).toHaveCount(0);
+  await expect(editAccess).toBeFocused();
+  await drawer.getByText("Technical details").click();
+  const details = page.getByRole("dialog", { name: "Technical details" });
+  await expect(details.getByText("App ID · sample_agent")).toBeVisible();
+  await shot(page, "customer-app-technical-desktop");
+  await page.keyboard.press("Escape");
+  await expect(details).toHaveCount(0);
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByRole("button", { name: "Technical details" })).toBeFocused();
+
+  await drawer.getByRole("button", { name: "Manage installation", exact: true }).click();
+  const app = page.getByRole("article", { name: "Beacon Ops" });
+  await expect(app.getByText("Account connected")).toBeVisible();
+  await expect(
+    page.getByRole("form", { name: "Install or update an app" }).getByLabel("Package source"),
+  ).toBeVisible();
+  await expect(app.getByText("Approved channels · #engineering (read only)")).toBeVisible();
+  await expect(app.getByText("Committed revision 4")).not.toBeVisible();
+  await expect(app.getByText(/example-fingerprint/)).not.toBeVisible();
+  await expect(page.locator("details")).toHaveCount(0);
+  await shot(page, "customer-installed-apps-desktop");
+  await app.getByText("Technical details").click();
+  await expect(details.getByText("Committed revision 4")).toBeVisible();
+  await button(page, "Close details").click();
+
+  await app.getByLabel("Slack channel", { exact: true }).fill("#engineering");
+  api.expect({
+    path: "settings/activate",
+    body: {
+      revision: 1,
+      channel: "C2",
+      plugin: { id: "beacon_ops", revision: 4, connection: 7, access: "read" },
+    },
+    response: {},
+  });
+  page.once("dialog", (dialog) => dialog.accept());
+  await app.getByRole("button", { name: "Save channel access" }).click();
 });
