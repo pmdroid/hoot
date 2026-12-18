@@ -443,6 +443,21 @@ test("unsaved channel edits are guarded before leaving", async ({ page }) => {
   await expect(page).toHaveURL(/channels/);
 });
 
+test("shell search only lists destinations the member can visit", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general");
+  await expect(page.getByRole("button", { name: "Search" })).toBeVisible();
+  await page.keyboard.press("Control+k");
+  const search = page.getByRole("dialog", { name: "Search" });
+  await expect(search).toBeVisible();
+  const query = search.getByRole("searchbox");
+  await query.fill("settings");
+  await expect(search.getByRole("link")).toHaveCount(0);
+  await query.fill("browse");
+  await search.getByRole("link", { name: "Browse channels" }).click();
+  await expect(search).toHaveCount(0);
+  await expect(page).toHaveURL(/channels/);
+});
+
 test("mobile navigation closes on Escape and restores focus", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?channels");
