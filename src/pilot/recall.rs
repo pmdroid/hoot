@@ -254,7 +254,7 @@ async fn revocation_before_resume_removes_restricted_context(db: PgPool) -> Resu
         "linear_create_issue",
         json!({"team":"ENG","title":"Confidential title"}),
     )]));
-    let id = p.ask(1, "U2", "Create a test issue").await?;
+    let id = p.ask(1, "U2", "Create a test issue about Goembed").await?;
     assert!(
         p.providers.prompts.lock().unwrap()[0]
             .to_string()
@@ -269,15 +269,14 @@ async fn revocation_before_resume_removes_restricted_context(db: PgPool) -> Resu
     assert!(queue::admit(&p.app, &event).await?);
     let job = p.take(Stage::Read).await?;
     p.providers.prompts.lock().unwrap().clear();
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .push_back(smart_reply("The tracker returned ENG-42 after approval."));
     worker::process(&p.app, &job).await?;
-    let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 1);
-    assert!(!prompts[0].to_string().contains("sample-api"));
+    p.step(Stage::Send).await?;
+    assert!(p.providers.prompts.lock().unwrap().is_empty());
+    assert_eq!(
+        p.providers.calls.lock().unwrap().iter().filter(|(_, commit)| *commit).count(),
+        1
+    );
+    assert!(p.slack.updates.lock().unwrap().last().unwrap()["blocks"].to_string().contains("Saved context changed"));
     Ok(())
 }
 

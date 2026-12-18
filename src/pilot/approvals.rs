@@ -587,13 +587,39 @@ async fn approval_resume_stops_when_saved_memory_expires(db: PgPool) -> Result<(
         .push_back(smart_reply("Noted for this reply."));
     let source = p.ask(1, "U1", "Where does Goembed live?").await?;
     super::recall::seed(&p, source).await?;
-    let id = proposal(&p, 2).await?;
+    let (section, revision): (Uuid, i64) = sqlx::query_as("SELECT id,revision FROM note_files")
+        .fetch_one(&p.app.db)
+        .await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_create_issue",
+        json!({"team":"ENG","title":"Confidential title"}),
+    )]));
+    let id = p.ask(2, "U2", "Create a test issue about Goembed").await?;
     assert!(
         p.providers.prompts.lock().unwrap().iter().any(|prompt| {
-            prompt.to_string().contains(super::recall::PATH)
+            prompt["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| serde_json::from_str::<Value>(m["content"].as_str()?).ok())
+                .any(|m| m["document"] == "MEMORY.md"
+                    && m["sections"].as_array().is_some_and(|sections| sections.iter().any(|entry| {
+                        entry["id"] == json!(section)
+                            && entry["revision"] == revision
+                            && entry["markdown"].as_str().is_some_and(|text| text.contains("Goembed lives in sample-api."))
+                    })))
         }),
-        "the paused turn must have recalled the note"
+        "the paused turn must have received the exact stored section"
     );
+    let proposal: Value = sqlx::query_scalar("SELECT proposal FROM queue_runs WHERE id=$1")
+        .bind(id)
+        .fetch_one(&p.app.db)
+        .await?;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let ciphertext = STANDARD.decode(proposal["rig_run"].as_str().unwrap())?;
+    let plaintext = crate::visuals::open(&p.app.config, &p.app.config.key_id, id, "rig_run", &ciphertext)?;
+    let checkpoint: Value = serde_json::from_slice(&plaintext)?;
+    assert_eq!(checkpoint["pins"], json!([[section, revision]]));
     sqlx::query("UPDATE note_files SET expires_at=clock_timestamp()-interval '1 second'")
         .execute(&p.app.db)
         .await?;
