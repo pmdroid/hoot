@@ -286,11 +286,14 @@ fn identity(app: &App, job: &Job) -> Identity {
     }
 }
 
+type Pin = (uuid::Uuid, i64);
+
 struct Snapshot {
     identity: Identity,
     index: String,
     matches: Vec<Value>,
-    pins: Vec<(uuid::Uuid, i64)>,
+    index_pins: Vec<(String, uuid::Uuid, i64)>,
+    detail_pins: std::collections::BTreeMap<String, Pin>,
 }
 
 #[derive(Default)]
@@ -366,13 +369,14 @@ async fn build_snapshot(app: &App, job: &Job, id: &Identity, targets: Targets) -
     let mut files = visible(app, job).await?;
     let selected = rank_with_semantic(app, job, &mut files, &job.text).await?;
     let index_bytes = Targets::bytes(targets.index).min(crate::notes::index::MAX_BYTES);
-    let index = if files.is_empty() || index_bytes == 0 {
-        String::new()
+    let (index, index_pins) = if files.is_empty() || index_bytes == 0 {
+        (String::new(), Vec::new())
     } else {
         crate::notes::index::from_files(&files, index_bytes)
     };
     let detail_bytes = Targets::bytes(targets.detail);
     let mut matches = Vec::new();
+    let mut detail_pins = std::collections::BTreeMap::new();
     let mut used = 0usize;
     if detail_bytes > 0 {
         for file in selected {
@@ -395,18 +399,16 @@ async fn build_snapshot(app: &App, job: &Job, id: &Identity, targets: Targets) -
                 break;
             }
             used += size;
+            detail_pins.insert(file.path, (file.id, v.revision));
             matches.push(entry);
         }
     }
-    let pins = files
-        .iter()
-        .map(|f| (f.id, f.current.revision))
-        .collect::<Vec<_>>();
     Some(Snapshot {
         identity: id.clone(),
         index,
         matches,
-        pins,
+        index_pins,
+        detail_pins,
     })
 }
 
@@ -560,6 +562,23 @@ fn fit_content(snapshot: &Snapshot, cap: usize, measure: impl Fn(&str) -> usize)
     None
 }
 
+// Pin exactly the stored entries surviving final request-size trimming.
+fn rendered_pins(snapshot: &Snapshot, wire: &str) -> BTreeSet<Pin> {
+    let Ok(data) = serde_json::from_str::<Value>(wire) else {
+        return BTreeSet::new();
+    };
+    let lines: BTreeSet<_> = data["MEMORY.md"].as_str().unwrap_or_default().lines().collect();
+    let mut pins: BTreeSet<_> = snapshot.index_pins.iter()
+        .filter(|(line, _, _)| lines.contains(line.trim_end_matches('\n')))
+        .map(|(_, id, rev)| (*id, *rev)).collect();
+    if let Some(matches) = data["matches"].as_array() {
+        pins.extend(matches.iter().filter_map(|item| {
+            snapshot.detail_pins.get(item["path"].as_str()?).copied()
+        }));
+    }
+    pins
+}
+
 fn measure_insert(body: &Value, at: usize, content: &str) -> usize {
     let mut candidate = body.clone();
     if let Some(messages) = candidate["messages"].as_array_mut() {
@@ -572,7 +591,39 @@ fn measure_insert(body: &Value, at: usize, content: &str) -> usize {
 
 pub(crate) async fn attach(app: &App, job: &Job, body: &mut Value, cap: usize) {
     let session = Session::new();
-    attach_session(&session, app, job, body, cap, Targets::default()).await;
+    if let Some(attached) = attach_session(&session, app, job, body, cap, Targets::default()).await {
+        attached.pin(job, body);
+    }
+}
+
+pub(crate) struct Attached {
+    snapshot: Arc<Snapshot>,
+    at: usize,
+}
+
+impl Attached {
+    pub(crate) fn pin(&self, job: &Job, body: &Value) {
+        let Some(data) = body["messages"][self.at]["content"].as_str() else {
+            return;
+        };
+        let pins = rendered_pins(&self.snapshot, data);
+        let mut used = job.recalled.lock().unwrap();
+        for &pin in &pins {
+            pin_used(&mut used, pin);
+        }
+        tracing::info!(
+            event = "memory.recall",
+            outcome = "attached",
+            count = pins.len(),
+            bytes = data.len(),
+            "memory context attached"
+        );
+    }
+}
+
+pub(crate) fn is_envelope(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .is_ok_and(|v| v["untrusted"] == true && v["MEMORY.md"].is_string() && v["matches"].is_array())
 }
 
 pub(crate) async fn attach_triage(app: &App, job: &Job, body: &mut Value, cap: usize) {
@@ -596,17 +647,18 @@ pub(crate) async fn attach_triage(app: &App, job: &Job, body: &mut Value, cap: u
     let Some(data) = fit_index(&snapshot, cap, |data| measure_insert(body, at, data)) else {
         return;
     };
+    let pins = rendered_pins(&snapshot, &data);
     {
         let mut used = job.recalled.lock().unwrap();
-        for pin in &snapshot.pins {
-            pin_used(&mut used, *pin);
+        for &pin in &pins {
+            pin_used(&mut used, pin);
         }
     }
     tracing::info!(
         event = "memory.recall",
         outcome = "attached",
         reason = "triage",
-        count = snapshot.pins.len(),
+        count = pins.len(),
         bytes = data.len(),
         "memory index attached to a Smart decision"
     );
@@ -622,44 +674,31 @@ pub(crate) async fn attach_session(
     body: &mut Value,
     cap: usize,
     targets: Targets,
-) {
+) -> Option<Attached> {
     let Some(messages) = body["messages"].as_array() else {
-        return;
+        return None;
     };
     let at = if messages.len() >= 2 {
         1
     } else if messages.len() == 1 {
         0
     } else {
-        return;
+        return None;
     };
     let Some(snapshot) = session.snapshot(app, job, targets).await else {
-        return;
+        return None;
     };
     if !snapshot.identity.channel.starts_with('C')
         || snapshot.index.is_empty() && snapshot.matches.is_empty()
     {
-        return;
+        return None;
     }
     let Some(data) = fit_content(&snapshot, cap, |data| measure_insert(body, at, data)) else {
-        return;
+        return None;
     };
-    {
-        let mut used = job.recalled.lock().unwrap();
-        for pin in &snapshot.pins {
-            pin_used(&mut used, *pin);
-        }
-    }
-    tracing::info!(
-        event = "memory.recall",
-        outcome = "attached",
-        count = snapshot.pins.len(),
-        bytes = data.len(),
-        "memory context attached"
-    );
-    if let Some(messages) = body["messages"].as_array_mut() {
-        messages.insert(at, json!({"role":"user","content":data}));
-    }
+    let messages = body["messages"].as_array_mut()?;
+    messages.insert(at, json!({"role":"user","content":data}));
+    Some(Attached { snapshot, at })
 }
 
 pub(crate) fn fit(body: &mut Value, cap: usize) {
@@ -674,8 +713,7 @@ pub(crate) fn fit(body: &mut Value, cap: usize) {
             m["role"] == "user"
                 && m["content"]
                     .as_str()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                    .is_some_and(|v| v["untrusted"] == true && v.get("matches").is_some())
+                    .is_some_and(is_envelope)
         }) else {
             return;
         };
@@ -716,6 +754,30 @@ pub(crate) fn fit(body: &mut Value, cap: usize) {
 mod tests {
     use super::*;
     use crate::notes::Version;
+    #[test]
+    fn fitted_memory_pins_only_rendered_entries() {
+        let kept = uuid::Uuid::new_v4();
+        let omitted = uuid::Uuid::new_v4();
+        let detail = uuid::Uuid::new_v4();
+        let index = "# MEMORY.md\n- kept\n- omitted\n".to_owned();
+        let snapshot = Snapshot {
+            identity: Identity {
+                team: String::new(), app_id: String::new(), config_team: String::new(),
+                config_generation: 0, generation: 0, actor: String::new(), channel: String::new(),
+                scope_revision: 0, token: uuid::Uuid::nil(), text: String::new(),
+                scheduled: false, grants: None,
+            },
+            index,
+            matches: vec![json!({"path":"detail.md"})],
+            index_pins: vec![("- kept\n".into(), kept, 3), ("- omitted\n".into(), omitted, 2)],
+            detail_pins: [("detail.md".into(), (detail, 5))].into_iter().collect(),
+        };
+        let partial = fit_index(&snapshot, render_index(&["# MEMORY.md".into(), "- kept".into()], &[]).len(), str::len).unwrap();
+        assert_eq!(rendered_pins(&snapshot, &partial), BTreeSet::from([(kept, 3)]));
+        let full = fit_content(&snapshot, usize::MAX, str::len).unwrap();
+        assert_eq!(rendered_pins(&snapshot, &full), BTreeSet::from([(kept, 3), (omitted, 2), (detail, 5)]));
+    }
+
     fn file(name: &str, offset: i64) -> File {
         let now = chrono::DateTime::from_timestamp(1700000000 + offset, 0).unwrap();
         File {

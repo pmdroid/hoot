@@ -149,8 +149,16 @@ fn layout(entries: &[Entry], tokens: usize) -> (String, Vec<Page>) {
 pub(super) fn root(entries: &[Entry], tokens: usize) -> String {
     layout(entries, tokens).0
 }
-pub(crate) fn from_files(files: &[File], bytes: usize) -> String {
-    root(&build(files), bytes)
+pub(crate) fn from_files(files: &[File], bytes: usize) -> (String, Vec<(String, Uuid, i64)>) {
+    let entries = build(files);
+    let index = root(&entries, bytes);
+    let rendered: BTreeSet<_> = index.lines().collect();
+    let pins = entries.iter().filter_map(|entry| {
+        let line = entry.line();
+        rendered.contains(line.trim_end_matches('\n'))
+            .then_some((line, entry.file_id, entry.revision))
+    }).collect();
+    (index, pins)
 }
 pub(super) fn page(entries: &[Entry], path: &str, tokens: usize) -> Option<String> {
     layout(entries, tokens)
@@ -162,7 +170,7 @@ pub(super) fn page(entries: &[Entry], path: &str, tokens: usize) -> Option<Strin
 
 /// Capture authorized files and their generation without publishing.
 pub(super) async fn snapshot(app: &App, audience: &Audience<'_>) -> Result<(i64, Vec<Entry>)> {
-    let (generation, _, files) = audience.authorized(app, "").await?;
+    let (generation, _, files) = audience.authorized_with_history(app, "", false, None).await?;
     Ok((generation, build(&files)))
 }
 /// Publish only when the content generation is unchanged; otherwise discard.
@@ -191,7 +199,7 @@ impl Audience<'_> {
         self.verify(app).await?;
         let key = self.scope.key(&app.config)?;
         for _ in 0..8 {
-            let (generation, sealed, files) = self.authorized(app, "").await?;
+            let (generation, sealed, files) = self.authorized_with_history(app, "", false, None).await?;
             let expected = build(&files);
             if let Some(sealed) = sealed
                 && let Ok(bytes) = crypto::open_index(&app.config, &key, generation, &sealed)

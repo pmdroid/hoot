@@ -190,17 +190,24 @@ fn hex(bytes: &[u8]) -> String {
 
 async fn list(host: &Arc<(App, Job)>, _session: &crate::recall::Session, args: List) -> Result<ToolOutput, Failure> {
     let host = match Host::new(&host.0, &host.1, false).await { Ok(h) => h, Err(r) => return host_error("memory_list", r) };
-    let mut files = match host.audience().search(host.app, "").await { Ok(f) => f, Err(e) => return failed("memory_list", e, None, None) };
+    let mut files = match host.audience().search_current(host.app, "").await { Ok(f) => f, Err(e) => return failed("memory_list", e, None, None) };
     if let Some(cursor) = &args.cursor { files.retain(|f| f.path.as_str() > cursor.as_str()); }
     let limit = args.limit.unwrap_or(50);
     let next = (files.len() > limit).then(|| files[limit - 1].path.clone());
-    let items: Vec<Value> = files.into_iter().take(limit).map(|f| json!({"id":f.id,"path":f.path,"title":f.current.title,"revision":f.current.revision,"updated_at":f.current.updated_at})).collect();
+    files.truncate(limit);
+    host.pin(&files);
+    let items: Vec<Value> = files.into_iter().map(|f| json!({"id":f.id,"path":f.path,"title":f.current.title,"revision":f.current.revision,"updated_at":f.current.updated_at})).collect();
     finish("memory_list", json!({"status":"ok","items":items,"next":next}))
 }
 
 async fn read(host: &Arc<(App, Job)>, _session: &crate::recall::Session, args: Read) -> Result<ToolOutput, Failure> {
     let host = match Host::new(&host.0, &host.1, false).await { Ok(h) => h, Err(r) => return host_error("memory_read", r) };
-    let file = match host.file(&args.path).await {
+    let loaded = if args.revision.is_some() {
+        host.file(&args.path).await
+    } else {
+        host.audience().read_current(host.app, &args.path).await
+    };
+    let file = match loaded {
         Ok(Some(f)) => f,
         Ok(None) => return rejected("memory_read", "not_found", Some(&args.path)),
         Err(e) => return failed("memory_read", e, Some(&args.path), None),
@@ -215,7 +222,7 @@ async fn read(host: &Arc<(App, Job)>, _session: &crate::recall::Session, args: R
 
 async fn search(host: &Arc<(App, Job)>, _session: &crate::recall::Session, args: Search) -> Result<ToolOutput, Failure> {
     let host = match Host::new(&host.0, &host.1, false).await { Ok(h) => h, Err(r) => return host_error("memory_search", r) };
-    let mut files = match host.audience().search(host.app, &args.query).await { Ok(f) => f, Err(e) => return failed("memory_search", e, None, None) };
+    let mut files = match host.audience().search_current(host.app, &args.query).await { Ok(f) => f, Err(e) => return failed("memory_search", e, None, None) };
     if let Some(cursor) = &args.cursor { files.retain(|f| f.path.as_str() > cursor.as_str()); }
     let limit = args.limit.unwrap_or(10);
     let next = (files.len() > limit).then(|| files[limit - 1].path.clone());
@@ -245,6 +252,7 @@ async fn history(host: &Arc<(App, Job)>, _session: &crate::recall::Session, args
     } else { None };
     let Some(file) = file else { return rejected("memory_history", "not_found", args.path.as_deref()); };
     let cursor = args.cursor.as_deref().and_then(|c| c.parse::<i64>().ok());
+    let pin = (file.id, file.current.revision);
     let mut versions: Vec<notes::Version> = std::iter::once(file.current).chain(file.history).collect();
     if let Some(cursor) = cursor { versions.retain(|v| v.revision < cursor); }
     let limit = args.limit.unwrap_or(20);
@@ -253,6 +261,10 @@ async fn history(host: &Arc<(App, Job)>, _session: &crate::recall::Session, args
         let end = v.markdown.floor_char_boundary(v.markdown.len().min(1024));
         json!({"revision":v.revision,"title":v.title,"updated_at":v.updated_at,"markdown":&v.markdown[..end],"truncated":end < v.markdown.len()})
     }).collect();
+    if !items.is_empty() {
+        let mut recalled = host.job.recalled.lock().unwrap();
+        if !recalled.contains(&pin) { recalled.push(pin); }
+    }
     finish("memory_history", json!({"status":"ok","items":items,"next":next}))
 }
 
