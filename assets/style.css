@@ -857,3 +857,20 @@ body:has(.app-shell) { padding: 0 }
 
 .channel-access-details summary { cursor: pointer; color: var(--muted); }
 .channel-access-details[open] > .stack { margin-top: 12px; }
+
+.channel-stream-card {
+  border-radius: 15px;
+  padding: 22px;
+  gap: 12px;
+}
+.channel-stream-card h2 { font-size: 17px; }
+.channel-stream-card .channel-stream-feed { gap: 8px; }
+.channel-stream-feed > ul { gap: 0; }
+.channel-stream-feed > ul > .panel {
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+  padding: 16px 0;
+  background: transparent;
+}
