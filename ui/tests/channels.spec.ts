@@ -721,7 +721,8 @@ test("a member sees grant readouts without an editor", async ({ page }) => {
 
 test("network policy retains preview and confirmation", async ({ page, writes }) => {
   await page.goto("/?channel=C123&tab=access&test-mode=admin");
-  const workspace = page.locator("details").filter({ hasText: "Workspace restriction" });
+  await page.getByText("Effective access and network policy", { exact: true }).click();
+  const workspace = page.locator("details").filter({ hasText: "Workspace restriction" }).last();
   await workspace.locator("summary").click();
   await workspace.getByRole("checkbox", { name: "https://api.linear.app" }).check();
   await workspace.getByRole("button", { name: "Preview restriction change" }).click();
