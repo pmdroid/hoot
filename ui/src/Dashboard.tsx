@@ -136,11 +136,9 @@ export function Dashboard({
       ? "memory"
       : page === "projects"
         ? "projects"
-        : page === "admins" || page === "administrators"
-          ? "admins"
-          : selected === "apps"
-            ? "connections"
-            : "settings";
+        : selected === "apps"
+          ? "connections"
+          : "settings";
   const channels = [
     ...(settings.channels ?? []).map((channel) => ({ id: channel.id, name: channel.name })),
     ...rememberedChannels(session),

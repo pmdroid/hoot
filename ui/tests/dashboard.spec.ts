@@ -585,8 +585,8 @@ test("all settings sections are addressable deep links", async ({ page, api }) =
   api.expectPost("models", {}, { models: [] });
   const sections: [string, string, RegExp][] = [
     ["general", "General", /Channel defaults/],
-    ["intelligence", "Intelligence", /^Connection$/],
-    ["administrators", "Administrators", /Who manages Hoot\?/],
+    ["intelligence", "Intelligence", /^OpenRouter$/],
+    ["administrators", "Administrators", /Workspace roles/],
     ["security", "Security", /Workspace security/],
     ["advanced", "Advanced", /^Advanced$/],
   ];
@@ -830,7 +830,7 @@ test("historical workspace links refresh to a safe page", async ({ page, api }) 
     ["/?connections", /^Connections/],
     ["/?settings=general", /Workspace defaults/],
     ["/?settings=intelligence", /^OpenRouter$/],
-    ["/?settings=administrators", /Who manages Hoot\?/],
+    ["/?settings=administrators", /Workspace roles/],
     ["/?settings=security", /Workspace security/],
     ["/?settings=advanced", /^Advanced$/],
     ["/?activation", /Team replies/],

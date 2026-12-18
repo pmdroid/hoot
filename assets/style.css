@@ -981,3 +981,14 @@ body:has(.app-shell) { padding: 0 }
   border-top: 1px solid #e6e3ed;
 }
 .settings-page .select-row small { grid-column: 1 / -1 }
+
+.settings-page .workspace-role {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) 245px;
+  gap: 20px;
+  padding: 14px 0;
+  border-top: 1px solid #e6e3ed;
+}
+.settings-page .workspace-role > .between:only-child { grid-column: 1 / -1 }
+.settings-role-note { padding: 16px; border-radius: 10px; background: #f2edfc }
