@@ -100,19 +100,9 @@ async fn apply(app: &App, event: &Event, command: Command<'_>) -> super::Result<
     } else if doc.markdown.is_empty() {
         "Your private MEMORY.md is empty.".into()
     } else {
-        // Slack personal replies disable markup, mentions and unfurls.
-        let end = doc
-            .markdown
-            .floor_char_boundary(doc.markdown.len().min(8 * 1024));
-        let suffix = if end < doc.markdown.len() {
-            "\n\n[Preview truncated.]"
-        } else {
-            ""
-        };
-        format!(
-            "Your private MEMORY.md:\n\n{}{suffix}",
-            &doc.markdown[..end]
-        )
+        // The document's 16 KiB limit is below Slack's 40,000-character
+        // truncation limit. Personal replies disable markup, mentions and unfurls.
+        format!("Your private MEMORY.md:\n\n{}", doc.markdown)
     };
     tx.commit().await?;
     Ok(Some(reply))

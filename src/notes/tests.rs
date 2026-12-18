@@ -200,5 +200,19 @@ async fn plain_memory_dm_is_verified_private_and_deduplicated(pool: PgPool) -> a
         .fetch_one(&app.db)
         .await?;
     assert_eq!(revision, 2);
+
+    let tail = "\n\nThe end of the private document.";
+    let markdown = "x".repeat(MAX_BYTES - tail.len()) + tail;
+    let replace = format!("Replace MEMORY.md:\n{markdown}");
+    assert!(
+        direct_message(&app, &event(8, "U2", "D1", &replace))
+            .await?
+            .unwrap()
+            .starts_with("Updated")
+    );
+    assert_eq!(
+        direct_message(&app, &event(9, "U2", "D1", "Show memory.md")).await?,
+        Some(format!("Your private MEMORY.md:\n\n{markdown}"))
+    );
     Ok(())
 }
