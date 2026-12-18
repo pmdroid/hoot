@@ -666,7 +666,43 @@ body:has(.app-shell) { padding: 0 }
 }
 
 /* Shared dashboard controls (PAS-4140). */
+.shell-main {
+  --base: #faf9fc;
+  --paper: #fff;
+  --ink: #221e32;
+  --muted: #706c82;
+  --line: #e6e3ed;
+  --accent: #6941cb;
+  --action: #6941cb;
+  --tint: #f2edfc;
+}
+.shell-main :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
 .section-card { min-width: 0 }
+.shell-main .section-card {
+  padding: clamp(14px, 2vw, 22px);
+  border-radius: 15px;
+  box-shadow: 0 2px 4px #20133b04;
+}
+.shell-main .section-card h2 { font-size: 17px; letter-spacing: -.02em }
+.shell-main .select-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 245px);
+  align-items: center;
+  gap: 6px 20px;
+  padding: 15px 0;
+  border-top: 1px solid var(--line);
+}
+.select-row-copy { min-width: 0 }
+.select-row-copy small { display: block; margin-top: 4px }
+.shell-main .select-row select {
+  width: 100%;
+  min-height: 40px;
+  padding-inline: 12px;
+  border-radius: 8px;
+}
+@media (max-width: 760px) {
+  .shell-main .select-row { grid-template-columns: minmax(0, 1fr); gap: 8px }
+}
 .status-pill {
   display: inline-flex;
   align-items: center;
