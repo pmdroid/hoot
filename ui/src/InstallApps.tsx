@@ -1,3 +1,4 @@
+import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useEffect, useState } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { appName, appSource, appState } from "./appPresentation";
@@ -173,19 +174,19 @@ function ReviewDetails({
         Compare the SHA-256 fingerprint with a trusted copy before approving.
       </p>
       {review.evidence?.integrity && (
-        <details>
-          <summary>npm registry evidence</summary>
+        <div className="stack">
+          <h4>npm registry evidence</h4>
           <p>Reported publisher · {review.evidence.account ?? "Unknown"}</p>
           <code>{review.evidence.integrity}</code>
-        </details>
+        </div>
       )}
       {review.evidence?.reference && <p>Release and asset · {review.evidence.reference}</p>}
       {review.evidence?.notes && <p>Release notes · {review.evidence.notes}</p>}
-      <details>
-        <summary>Package fingerprint</summary>
+      <div className="stack">
+        <h4>Package fingerprint</h4>
         <p>SHA-256</p>
         <code>{review.digest}</code>
-      </details>
+      </div>
       {incompatible && (
         <p role="alert">
           Saved settings conflict with this release. Disconnect the app before changing its setup
@@ -193,8 +194,7 @@ function ReviewDetails({
         </p>
       )}
       {prior && (
-        <details>
-          <summary>Setup fields and skill changes</summary>
+        <AppDetailsDialog title="Setup fields and skill changes">
           {(["sections", "auth", "skills", "bodies"] as const).map(
             (key) =>
               JSON.stringify(prior[key]) !== JSON.stringify(candidate[key]) && (
@@ -205,7 +205,7 @@ function ReviewDetails({
                 </div>
               ),
           )}
-        </details>
+        </AppDetailsDialog>
       )}
       <h3>Network and credentials</h3>
       <div>
@@ -235,12 +235,11 @@ function ReviewDetails({
               (op.mcp_tool ?? (op.access === "read" ? "tools/list" : "tools/call (any tool)"))}
         </div>
       ))}
-      <details>
-        <summary>Credential destinations and request limits</summary>
+      <AppDetailsDialog title="Credential destinations and request limits">
         <pre style={{ whiteSpace: "pre-wrap" }}>{JSON.stringify(candidate.access, null, 2)}</pre>
         <h4>Tool bindings and capabilities</h4>
         <pre style={{ whiteSpace: "pre-wrap" }}>{JSON.stringify(candidate.tools, null, 2)}</pre>
-      </details>
+      </AppDetailsDialog>
       {prior && (
         <div>
           <h3>Permission changes</h3>
@@ -266,10 +265,9 @@ function ReviewDetails({
           <strong>{s.name}</strong> · {s.default ? "Default" : "Optional"}
           <p>{s.description}</p>
           {candidate.bodies && (
-            <details>
-              <summary>Read instructions</summary>
+            <AppDetailsDialog title="Read instructions">
               <div style={{ whiteSpace: "pre-wrap" }}>{candidate.bodies[s.id]}</div>
-            </details>
+            </AppDetailsDialog>
           )}
           <small>{s.tools.map((t) => t.name).join(", ")}</small>
         </div>
@@ -380,8 +378,8 @@ export function InstallApps() {
         </div>
       </div>
       {matches && (
-        <details>
-          <summary>Discover plugins</summary>
+        <section className="stack">
+          <h2>Discover plugins</h2>
           <label>
             Search plugins
             <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} />
@@ -407,18 +405,17 @@ export function InstallApps() {
                   {appSource(item.source)} · {appState(item.state)}
                 </span>
                 <span>{item.tools === 1 ? "1 tool" : item.tools + " tools"}</span>
-                <details>
-                  <summary>Trust evidence</summary>
+                <AppDetailsDialog title="Trust evidence">
                   {item.source !== "embedded" && <p>Publisher identity unverified</p>}
                   <p>{item.evidence?.reference ?? item.evidence?.integrity}</p>
                   {item.runtime && <p>Runtime · {item.runtime}</p>}
                   <code>SHA-256 {item.digest}</code>
-                </details>
+                </AppDetailsDialog>
               </article>
             ))}
             {!matches.length && <p>No matching plugins</p>}
           </div>
-        </details>
+        </section>
       )}
       {error != null && <Notice error={error} />}
       <fieldset className="stack" disabled={busy}>
@@ -719,8 +716,7 @@ export function InstallApps() {
                   Uninstall
                 </button>
               </div>
-              <details>
-                <summary>Technical details</summary>
+              <AppDetailsDialog title="Technical details">
                 <p>
                   App ID · {plugin} · Version {item.version}
                 </p>
@@ -734,7 +730,7 @@ export function InstallApps() {
                     Package fingerprint · <code>{item.digest}</code>
                   </p>
                 )}
-              </details>
+              </AppDetailsDialog>
             </article>
           );
         })}

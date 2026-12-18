@@ -1,3 +1,4 @@
+import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
@@ -556,12 +557,11 @@ export function Connections() {
               >
                 Manage installation
               </button>
-              <details className="connections-drawer-row">
-                <summary>Technical details</summary>
+              <AppDetailsDialog title="Technical details">
                 <p>App ID · {drawerRow.plugin}</p>
                 <p>{drawerRow.version ? "Version " + drawerRow.version : "Bundled with Hoot"}</p>
                 <p>Sign-in · {drawerRow.auth}</p>
-              </details>
+              </AppDetailsDialog>
             </div>
           </aside>
         </div>

@@ -935,7 +935,7 @@ test("installed app shows worker lag, refused channel access and rollback change
   await expect(page.getByText(/1 pending activation/)).not.toBeVisible();
   await page.getByText("Technical details", { exact: true }).click();
   await expect(page.getByText(/1 pending activation/)).toContainText("1 incompatible");
-  await page.getByText("Technical details", { exact: true }).click();
+  await button(page, "Close details").click();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.getByLabel("Slack channel", { exact: true }).fill("C2");
   api.expect({
@@ -1052,7 +1052,7 @@ test("discover a release source and review cached changes without activating the
   await page.getByRole("link", { name: "Connections" }).click();
   await button(page, "Add connection").click();
   await button(page, "Manage plugins").click();
-  await page.getByText("Discover plugins").click();
+  await expect(page.getByRole("heading", { name: "Discover plugins" })).toBeVisible();
   const search = page.getByLabel("Search plugins");
   await search.fill("unknown");
   await expect(page.getByText("No matching plugins")).toBeVisible();
@@ -1085,6 +1085,7 @@ test("discover a release source and review cached changes without activating the
   await button(page, "Review update").click();
   await page.getByText("Setup fields and skill changes").click();
   await expect(page.getByText(/Older guide/)).toBeVisible();
+  await button(page, "Close details").click();
   await expect(page.getByText(/Saved settings conflict/)).toBeVisible();
   await page.getByLabel(/I approve these capabilities/).check();
   await expect(button(page, "Approve update")).toBeDisabled();
@@ -1356,14 +1357,22 @@ test("customer app views prioritize branding, usage and named channel access", a
   await expect(row).toContainText("Northstar Engineering");
   await expect(row).toContainText("Connected");
   await expect(card(page, "Slack")).not.toContainText("T123");
+  await expect(page.locator("details")).toHaveCount(0);
   await shot(page, "customer-connections-desktop");
   await row.getByRole("button", { name: "Manage", exact: true }).click();
   const drawer = page.getByRole("dialog", { name: "Manage Sample Agent" });
   await expect(drawer.getByText("Northstar Engineering", { exact: true })).toBeVisible();
   await expect(drawer.getByText("App ID · sample_agent")).not.toBeVisible();
+  await expect(page.locator("details")).toHaveCount(0);
   await shot(page, "customer-app-detail-desktop");
   await drawer.getByText("Technical details").click();
-  await expect(drawer.getByText("App ID · sample_agent")).toBeVisible();
+  const details = page.getByRole("dialog", { name: "Technical details" });
+  await expect(details.getByText("App ID · sample_agent")).toBeVisible();
+  await shot(page, "customer-app-technical-desktop");
+  await page.keyboard.press("Escape");
+  await expect(details).toHaveCount(0);
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByRole("button", { name: "Technical details" })).toBeFocused();
 
   await drawer.getByRole("button", { name: "Manage installation", exact: true }).click();
   const app = page.getByRole("article", { name: "Beacon Ops" });
@@ -1371,9 +1380,11 @@ test("customer app views prioritize branding, usage and named channel access", a
   await expect(app.getByText("Approved channels · #engineering (read only)")).toBeVisible();
   await expect(app.getByText("Committed revision 4")).not.toBeVisible();
   await expect(app.getByText(/example-fingerprint/)).not.toBeVisible();
+  await expect(page.locator("details")).toHaveCount(0);
   await shot(page, "customer-installed-apps-desktop");
   await app.getByText("Technical details").click();
-  await expect(app.getByText("Committed revision 4")).toBeVisible();
+  await expect(details.getByText("Committed revision 4")).toBeVisible();
+  await button(page, "Close details").click();
 
   await app.getByLabel("Slack channel", { exact: true }).fill("#engineering");
   api.expect({

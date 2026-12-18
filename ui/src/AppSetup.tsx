@@ -1,3 +1,4 @@
+import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { ApiError } from "./api";
@@ -551,10 +552,9 @@ function SetupForm({
           {auth?.oauth && (
             <>
               {connection && !editing ? (
-                <details>
-                  <summary>Sign-in technical details</summary>
+                <AppDetailsDialog title="Sign-in technical details">
                   <RegistrationDetails review={auth.oauth} callback={state.callback} />
-                </details>
+                </AppDetailsDialog>
               ) : (
                 <RegistrationDetails review={auth.oauth} callback={state.callback} />
               )}
@@ -589,10 +589,9 @@ function SetupForm({
           )}
           {config &&
             (connection && !editing ? (
-              <details>
-                <summary>App callback</summary>
+              <AppDetailsDialog title="App callback">
                 <small>Callback URL · {config.callback}</small>
-              </details>
+              </AppDetailsDialog>
             ) : (
               <small>Callback URL · {config.callback}</small>
             ))}
