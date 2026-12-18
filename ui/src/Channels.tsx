@@ -1840,7 +1840,14 @@ function AutomationsTab({
 }) {
   const [view, setView] = useState<"schedules" | "watches">(initial ?? "schedules");
   return (
-    <section className="stack" aria-label="Automations">
+    <section className="panel pad stack channel-stream-card" aria-label="Automations">
+      <h2>Automations</h2>
+      <div hidden={view !== "schedules"}>
+        <ScheduledTab csrf={csrf} channel={channel} onDenied={onDenied} />
+      </div>
+      <div hidden={view !== "watches"}>
+        <TriggersTab csrf={csrf} channel={channel} onDenied={onDenied} />
+      </div>
       <div className="actions" role="group" aria-label="Automation type">
         <button
           type="button"
@@ -1858,12 +1865,6 @@ function AutomationsTab({
         >
           Event watches
         </button>
-      </div>
-      <div hidden={view !== "schedules"}>
-        <ScheduledTab csrf={csrf} channel={channel} onDenied={onDenied} />
-      </div>
-      <div hidden={view !== "watches"}>
-        <TriggersTab csrf={csrf} channel={channel} onDenied={onDenied} />
       </div>
     </section>
   );
@@ -1886,7 +1887,14 @@ function ActivityHub({
 }) {
   const [view, setView] = useState<"artifacts" | "runs">(initial ?? "runs");
   return (
-    <section className="stack" aria-label="Activity">
+    <section className="panel pad stack channel-stream-card" aria-label="Activity">
+      <h2>Activity</h2>
+      <div hidden={view !== "runs"}>
+        <ActivityTab csrf={csrf} channel={channel} onDenied={onDenied} />
+      </div>
+      <div hidden={view !== "artifacts"}>
+        <ArtifactsTab csrf={csrf} channel={channel} onDenied={onDenied} />
+      </div>
       <div className="actions" role="group" aria-label="Activity type">
         <button
           type="button"
@@ -1904,12 +1912,6 @@ function ActivityHub({
         >
           Artifacts
         </button>
-      </div>
-      <div hidden={view !== "runs"}>
-        <ActivityTab csrf={csrf} channel={channel} onDenied={onDenied} />
-      </div>
-      <div hidden={view !== "artifacts"}>
-        <ArtifactsTab csrf={csrf} channel={channel} onDenied={onDenied} />
       </div>
     </section>
   );
@@ -1939,7 +1941,7 @@ function ScheduledTab({
     );
   const items = data?.items ?? [];
   return (
-    <section className="stack" aria-label="Scheduled tasks">
+    <section className="stack channel-stream-feed" aria-label="Scheduled tasks">
       <h2>Scheduled tasks</h2>
       {items.length === 0 ? (
         <p>No scheduled tasks are set for this channel.</p>
@@ -2003,7 +2005,7 @@ function TriggersTab({
     );
   const items = data?.items ?? [];
   return (
-    <section className="stack" aria-label="Triggers">
+    <section className="stack channel-stream-feed" aria-label="Triggers">
       <h2>Triggers</h2>
       {items.length === 0 ? (
         <p>No active triggers are watching this channel.</p>
@@ -2083,7 +2085,7 @@ function ArtifactsTab({
     );
   const items = resource.data?.items ?? [];
   return (
-    <section className="stack" aria-label="Artifacts">
+    <section className="stack channel-stream-feed" aria-label="Artifacts">
       <h2>Artifacts</h2>
       {items.length === 0 ? (
         <p>No delivered artifacts are retained for this channel.</p>
@@ -2173,8 +2175,7 @@ function ActivityTab({
     );
   const groups = resource.data?.groups ?? [];
   return (
-    <section className="stack" aria-label="Activity">
-      <h2>Activity</h2>
+    <section className="stack channel-stream-feed" aria-label="Activity">
       <p className="muted">
         Safe summaries only. Private prompts, proposals, credentials and raw payloads are never
         shown.
