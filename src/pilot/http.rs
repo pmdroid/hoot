@@ -457,10 +457,38 @@ async fn network_restrictions_gate_broker_transport_and_channel_deny_wins(
         before_deny,
         "channel deny must win"
     );
+    sqlx::query("DELETE FROM channel_network_rules WHERE team_id='T1' AND channel='C1'")
+        .execute(&p.app.db)
+        .await?;
+    let mut event = question(4, "U1", "Confirm outgoing requests are blocked.");
+    event.ts = "300.000004".into();
+    event.mention = true;
+    assert!(queue::admit(&p.app, &event).await?);
+    let pending = p.take(Stage::Read).await?;
+    let policy = p
+        .post(
+            "/api/channels/C1/network",
+            json!({"revision":1,"mode":"block_all","origins":[]}),
+        )
+        .await?;
+    assert_eq!(policy["mode"], "block_all");
+    choose(&p, "http_fixture_items", json!({"project":"p1"}));
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Blocked."));
+    worker::process(&p.app, &pending).await?;
+    p.step(Stage::Send).await?;
+    assert_eq!(
+        log.lock().unwrap().len(),
+        before_deny,
+        "block all must not fall back to inheriting because there are no allowlist rows"
+    );
     let denied: i64 =
         sqlx::query_scalar("SELECT count(*) FROM network_policy_audit WHERE outcome='denied'")
             .fetch_one(&p.app.db)
             .await?;
-    assert!(denied >= 2);
+    assert!(denied >= 3);
     Ok(())
 }

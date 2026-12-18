@@ -907,40 +907,28 @@ async fn access(
         .filter_map(|v| Some((v["plugin"].as_str()?.to_owned(), v)))
         .collect();
     let manifest = &app.tools.registry;
-    let workspace_origins: BTreeSet<String> = rules_for(&app, "workspace_network_rules", None)
-        .await?
-        .into_iter()
-        .collect();
-    let channel_origins: BTreeSet<String> = rules_for(&app, "channel_network_rules", Some(&id))
-        .await?
-        .into_iter()
-        .collect();
-    let workspace_network_revision = network_revision(&app, None).await?;
-    let channel_network_revision = network_revision(&app, Some(&id)).await?;
-    let available_network = approved_network_origins(&app);
-    let effective_network_origins: Vec<String> = available_network
-        .iter()
-        .filter(|origin| {
-            (workspace_origins.is_empty() || workspace_origins.contains(*origin))
-                && (channel_origins.is_empty() || channel_origins.contains(*origin))
-        })
-        .cloned()
-        .collect();
-    let network_policy = json!({
-        "ownership": if !channel_origins.is_empty() { "channel+workspace" } else if !workspace_origins.is_empty() { "workspace" } else { "approved_plugins" },
+    let network = channel_network_snapshot(&app, &id).await?;
+    let workspace_origins = &network.workspace_origins;
+    let channel_origins = &network.channel_origins;
+    let workspace_network_revision = network.workspace_revision;
+    let channel_network_revision = network.channel_revision;
+    let channel_mode = network.mode();
+    let available_network = effective_network(workspace_origins, &approved_network_origins(&app));
+    let mut network_policy = json!({
+        "ownership": if channel_mode != NetworkMode::Inherit { "channel+workspace" } else if !workspace_origins.is_empty() { "workspace" } else { "approved_plugins" },
         "workspace": {
             "restricted": !workspace_origins.is_empty(),
             "revision": workspace_network_revision,
             "origins": workspace_origins,
         },
         "channel": {
-            "restricted": !channel_origins.is_empty(),
+            "restricted": channel_mode != NetworkMode::Inherit,
             "revision": channel_network_revision,
             "origins": channel_origins,
+            "mode": channel_mode,
         },
-        "effective_origins": effective_network_origins,
         "available_origins": available_network,
-        "policy_source": "Intersection of approved plugin operations, workspace restrictions and channel restrictions; a deny wins.",
+        "policy_source": "Workspace policy sets the limit. Channel rules can only restrict it further.",
     });
     let mut entries = Vec::new();
     let mut destinations = BTreeMap::new();
@@ -1044,8 +1032,7 @@ async fn access(
                 let canonical = canonical_network_origin(&origin).unwrap_or_else(|| origin.clone());
                 let workspace_allowed =
                     workspace_origins.is_empty() || workspace_origins.contains(&canonical);
-                let channel_allowed =
-                    channel_origins.is_empty() || channel_origins.contains(&canonical);
+                let channel_allowed = channel_mode.allows(channel_origins, &canonical);
                 let allowed = workspace_allowed && channel_allowed;
                 if !allowed && !admin {
                     continue;
@@ -1076,7 +1063,8 @@ async fn access(
                                 "revision": workspace_network_revision,
                             },
                             "channel": {
-                                "restricted": !channel_origins.is_empty(),
+                                "restricted": channel_mode != NetworkMode::Inherit,
+                                "mode": channel_mode,
                                 "allowed": channel_allowed,
                                 "revision": channel_network_revision,
                             },
@@ -1106,6 +1094,12 @@ async fn access(
         }
     }
     let mut request_destinations: Vec<Value> = destinations.into_values().collect();
+    let effective_origins: BTreeSet<String> = request_destinations
+        .iter()
+        .filter(|destination| destination["policy"]["allowed"] == true)
+        .filter_map(|destination| canonical_network_origin(destination["origin"].as_str()?))
+        .collect();
+    network_policy["effective_origins"] = json!(effective_origins);
     for d in &mut request_destinations {
         if let Some(plugins) = d["plugins"].as_array_mut() {
             plugins.sort_by(|a, b| a["plugin"].as_str().cmp(&b["plugin"].as_str()));
@@ -2036,7 +2030,7 @@ pub(crate) async fn network_allowed(
     origin: &str,
 ) -> Result<bool, sqlx::Error> {
     let (workspace, channel_ok): (bool, bool) = sqlx::query_as(
-        "SELECT\n            (NOT EXISTS (SELECT 1 FROM workspace_network_rules WHERE team_id=$1 AND generation=$2)\n             OR EXISTS (SELECT 1 FROM workspace_network_rules WHERE team_id=$1 AND generation=$2 AND origin=$4)),\n            (NOT EXISTS (SELECT 1 FROM channel_network_rules WHERE team_id=$1 AND generation=$2 AND channel=$3)\n             OR EXISTS (SELECT 1 FROM channel_network_rules WHERE team_id=$1 AND generation=$2 AND channel=$3 AND origin=$4))",
+        "SELECT\n            (NOT EXISTS (SELECT 1 FROM workspace_network_rules WHERE team_id=$1 AND generation=$2)\n             OR EXISTS (SELECT 1 FROM workspace_network_rules WHERE team_id=$1 AND generation=$2 AND origin=$4)),\n            (COALESCE((SELECT NOT network_block_all FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3), false)\n             AND (NOT EXISTS (SELECT 1 FROM channel_network_rules WHERE team_id=$1 AND generation=$2 AND channel=$3)\n                  OR EXISTS (SELECT 1 FROM channel_network_rules WHERE team_id=$1 AND generation=$2 AND channel=$3 AND origin=$4)))",
     )
     .bind(team)
     .bind(generation)
@@ -2075,51 +2069,112 @@ pub(crate) async fn audit_network_denied(
     tx.commit().await
 }
 
-async fn rules_for(
-    app: &App,
-    table: &'static str,
-    channel: Option<&str>,
-) -> Result<Vec<String>, ApiError> {
-    let rows: Vec<String> = if let Some(channel) = channel {
-        sqlx::query_scalar(&format!(
-            "SELECT origin FROM {table} WHERE team_id=$1 AND generation=$2 AND channel=$3 ORDER BY origin"
-        ))
-        .bind(&app.config.team_id)
-        .bind(app.config.generation)
-        .bind(channel)
-        .fetch_all(&app.db)
-        .await?
-    } else {
-        sqlx::query_scalar(&format!(
-            "SELECT origin FROM {table} WHERE team_id=$1 AND generation=$2 ORDER BY origin"
-        ))
-        .bind(&app.config.team_id)
-        .bind(app.config.generation)
-        .fetch_all(&app.db)
-        .await?
-    };
-    Ok(rows)
+async fn workspace_network_origins(app: &App) -> Result<BTreeSet<String>, ApiError> {
+    let origins: Vec<String> = sqlx::query_scalar(
+        "SELECT origin FROM workspace_network_rules WHERE team_id=$1 AND generation=$2",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_all(&app.db)
+    .await?;
+    Ok(origins.into_iter().collect())
 }
 
-async fn network_revision(app: &App, channel: Option<&str>) -> Result<i64, ApiError> {
-    Ok(if let Some(channel) = channel {
-        sqlx::query_scalar(
-            "SELECT network_revision FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3",
-        )
-        .bind(&app.config.team_id)
-        .bind(app.config.generation)
-        .bind(channel)
-        .fetch_optional(&app.db)
-        .await?
-        .ok_or_else(forbidden)?
-    } else {
-        sqlx::query_scalar(
-            "SELECT network_revision FROM workspace WHERE team_id=$1 AND generation=$2",
-        )
-        .bind(&app.config.team_id)
-        .bind(app.config.generation)
-        .fetch_one(&app.db)
-        .await?
+async fn workspace_network_revision(app: &App) -> Result<i64, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT network_revision FROM workspace WHERE team_id=$1 AND generation=$2",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_one(&app.db)
+    .await?)
+}
+
+#[derive(Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum NetworkMode {
+    Inherit,
+    Allowlist,
+    BlockAll,
+}
+
+impl NetworkMode {
+    fn stored(block_all: bool, origins: &BTreeSet<String>) -> Self {
+        match (block_all, origins.is_empty()) {
+            (true, _) => Self::BlockAll,
+            (false, true) => Self::Inherit,
+            (false, false) => Self::Allowlist,
+        }
+    }
+
+    fn allows(self, origins: &BTreeSet<String>, origin: &str) -> bool {
+        match self {
+            Self::Inherit => true,
+            Self::Allowlist => origins.contains(origin),
+            Self::BlockAll => false,
+        }
+    }
+
+    fn effective(
+        self,
+        origins: &BTreeSet<String>,
+        available: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        available
+            .iter()
+            .filter(|origin| self.allows(origins, origin))
+            .cloned()
+            .collect()
+    }
+}
+
+struct ChannelNetworkSnapshot {
+    workspace_revision: i64,
+    workspace_origins: BTreeSet<String>,
+    channel_revision: i64,
+    channel_origins: BTreeSet<String>,
+    block_all: bool,
+}
+
+impl ChannelNetworkSnapshot {
+    fn mode(&self) -> NetworkMode {
+        NetworkMode::stored(self.block_all, &self.channel_origins)
+    }
+}
+
+async fn channel_network_snapshot(
+    app: &App,
+    channel: &str,
+) -> Result<ChannelNetworkSnapshot, ApiError> {
+    let (workspace_revision, workspace_origins, channel_revision, channel_origins, block_all): (
+        i64,
+        Vec<String>,
+        i64,
+        Vec<String>,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT w.network_revision,
+                ARRAY(SELECT r.origin FROM workspace_network_rules r
+                      WHERE r.team_id=w.team_id AND r.generation=w.generation),
+                c.network_revision,
+                ARRAY(SELECT r.origin FROM channel_network_rules r
+                      WHERE r.team_id=c.team_id AND r.generation=c.generation AND r.channel=c.channel),
+                c.network_block_all
+         FROM workspace w JOIN channel_settings c USING(team_id,generation)
+         WHERE w.team_id=$1 AND w.generation=$2 AND c.channel=$3",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(channel)
+    .fetch_optional(&app.db)
+    .await?
+    .ok_or_else(forbidden)?;
+    Ok(ChannelNetworkSnapshot {
+        workspace_revision,
+        workspace_origins: workspace_origins.into_iter().collect(),
+        channel_revision,
+        channel_origins: channel_origins.into_iter().collect(),
+        block_all,
     })
 }
 
@@ -2158,21 +2213,23 @@ fn effective_network(origins: &BTreeSet<String>, available: &BTreeSet<String>) -
 async fn network_preview(
     app: &App,
     channel: Option<&str>,
-    current: &BTreeSet<String>,
     proposed: &BTreeSet<String>,
     available: &BTreeSet<String>,
+    before: &BTreeSet<String>,
+    after: &BTreeSet<String>,
 ) -> Result<Value, ApiError> {
-    let before = effective_network(current, available);
-    let after = effective_network(proposed, available);
-    let changed: BTreeSet<String> = before.symmetric_difference(&after).cloned().collect();
+    let changed: BTreeSet<String> = before.symmetric_difference(after).cloned().collect();
     let mut plugins = BTreeSet::new();
+    let affects = |origin: &str| {
+        canonical_network_origin(origin).is_some_and(|origin| changed.contains(&origin))
+    };
     for declaration in app.tools.registry.declarations() {
         let hit = declaration.operations.values().any(|operation| {
-            changed.contains(&operation.origin)
+            affects(&operation.origin)
                 || operation
                     .regions
                     .values()
-                    .any(|region| changed.contains(&region.origin))
+                    .any(|region| affects(&region.origin))
         });
         if hit {
             plugins.insert(declaration.plugin.clone());
@@ -2211,8 +2268,8 @@ async fn network_preview(
             }
         }
     }
-    let added: Vec<String> = after.difference(&before).cloned().collect();
-    let removed: Vec<String> = before.difference(&after).cloned().collect();
+    let added: Vec<String> = after.difference(before).cloned().collect();
+    let removed: Vec<String> = before.difference(after).cloned().collect();
     Ok(json!({
         "preview": true,
         "ownership": if channel.is_some() { "channel" } else { "workspace" },
@@ -2254,6 +2311,8 @@ fn parse_network_origins(
 #[serde(deny_unknown_fields)]
 struct NetworkChange {
     revision: i64,
+    mode: Option<NetworkMode>,
+    workspace_revision: Option<i64>,
     origins: Option<Vec<String>>,
     allowed_origins: Option<Vec<String>>,
     preview: Option<bool>,
@@ -2261,11 +2320,8 @@ struct NetworkChange {
 
 pub(crate) async fn workspace_network_json(app: &App) -> Result<Value, ApiError> {
     let available = approved_network_origins(app);
-    let origins: BTreeSet<String> = rules_for(app, "workspace_network_rules", None)
-        .await?
-        .into_iter()
-        .collect();
-    let revision = network_revision(app, None).await?;
+    let origins: BTreeSet<String> = workspace_network_origins(app).await?;
+    let revision = workspace_network_revision(app).await?;
     Ok(json!({
         "ownership": "workspace",
         "revision": revision,
@@ -2329,21 +2385,23 @@ async fn workspace_network_change(
     change: NetworkChange,
     force_preview: bool,
 ) -> Result<Json<Value>, ApiError> {
+    if change.mode.is_some() || change.workspace_revision.is_some() {
+        return Err(ApiError::bad("These settings apply only to channels."));
+    }
     let raw = change
         .origins
         .or(change.allowed_origins)
         .ok_or_else(|| ApiError::bad("Provide the allowed origins list."))?;
     let available = approved_network_origins(app);
     let proposed = parse_network_origins(&raw, &available)?;
-    let current_revision = network_revision(app, None).await?;
+    let current_revision = workspace_network_revision(app).await?;
     if change.revision != current_revision {
         return Err(conflict());
     }
-    let current: BTreeSet<String> = rules_for(app, "workspace_network_rules", None)
-        .await?
-        .into_iter()
-        .collect();
-    let mut preview = network_preview(app, None, &current, &proposed, &available).await?;
+    let current: BTreeSet<String> = workspace_network_origins(app).await?;
+    let before = effective_network(&current, &available);
+    let after = effective_network(&proposed, &available);
+    let mut preview = network_preview(app, None, &proposed, &available, &before, &after).await?;
     preview["revision"] = json!(current_revision);
     if force_preview || change.preview == Some(true) {
         return Ok(Json(preview));
@@ -2419,36 +2477,26 @@ async fn get_channel_network(
         ));
     }
     load_channel(&app, &id).await?.ok_or_else(forbidden)?;
-    let available = approved_network_origins(&app);
-    let workspace_origins: BTreeSet<String> = rules_for(&app, "workspace_network_rules", None)
-        .await?
-        .into_iter()
-        .collect();
-    let channel_origins: BTreeSet<String> = rules_for(&app, "channel_network_rules", Some(&id))
-        .await?
-        .into_iter()
-        .collect();
-    let workspace_revision = network_revision(&app, None).await?;
-    let channel_revision = network_revision(&app, Some(&id)).await?;
-    let effective = effective_network(&workspace_origins, &available)
-        .intersection(&effective_network(&channel_origins, &available))
-        .cloned()
-        .collect::<BTreeSet<_>>();
+    let network = channel_network_snapshot(&app, &id).await?;
+    let mode = network.mode();
+    let available = effective_network(&network.workspace_origins, &approved_network_origins(&app));
+    let effective = mode.effective(&network.channel_origins, &available);
     Ok(Json(json!({
         "ownership": "channel",
+        "mode": mode,
         "channel": id,
-        "revision": channel_revision,
-        "origins": channel_origins,
-        "restricted": !channel_origins.is_empty(),
-        "unrestricted": channel_origins.is_empty(),
+        "revision": network.channel_revision,
+        "origins": network.channel_origins,
+        "restricted": mode != NetworkMode::Inherit,
+        "unrestricted": mode == NetworkMode::Inherit,
         "workspace": {
-            "revision": workspace_revision,
-            "origins": workspace_origins,
-            "restricted": !workspace_origins.is_empty(),
+            "revision": network.workspace_revision,
+            "origins": network.workspace_origins,
+            "restricted": !network.workspace_origins.is_empty(),
         },
         "effective_origins": effective,
         "available_origins": available,
-        "policy_source": "Channel restrictions override within workspace limits; deny wins.",
+        "policy_source": "Workspace policy sets the limit. Channel rules can only restrict it further.",
     })))
 }
 
@@ -2498,34 +2546,72 @@ async fn channel_network_change(
         .origins
         .or(change.allowed_origins)
         .ok_or_else(|| ApiError::bad("Provide the allowed origins list."))?;
-    let available = approved_network_origins(app);
-    let proposed = parse_network_origins(&raw, &available)?;
-    let current_revision = network_revision(app, Some(id)).await?;
-    if change.revision != current_revision {
+    let network = channel_network_snapshot(app, id).await?;
+    if change.revision != network.channel_revision
+        || change
+            .workspace_revision
+            .is_some_and(|revision| revision != network.workspace_revision)
+    {
         return Err(conflict());
     }
-    let current: BTreeSet<String> = rules_for(app, "channel_network_rules", Some(id))
-        .await?
-        .into_iter()
-        .collect();
-    let workspace_origins: BTreeSet<String> = rules_for(app, "workspace_network_rules", None)
-        .await?
-        .into_iter()
-        .collect();
-    let mut preview = network_preview(app, Some(id), &current, &proposed, &available).await?;
-    preview["revision"] = json!(current_revision);
+    let declared = approved_network_origins(app);
+    let available = effective_network(&network.workspace_origins, &declared);
+    let proposed = parse_network_origins(&raw, &declared)?;
+    if !proposed.is_subset(&available) {
+        return Err(ApiError::bad(
+            "The workspace does not allow that destination.",
+        ));
+    }
+    if change.mode.is_none() && network.block_all {
+        return Err(ApiError::bad("Choose an explicit channel network mode."));
+    }
+    let mode = change
+        .mode
+        .unwrap_or_else(|| NetworkMode::stored(false, &proposed));
+    match mode {
+        NetworkMode::Allowlist if proposed.is_empty() => {
+            return Err(ApiError::bad(
+                "Choose at least one destination for Only selected.",
+            ));
+        }
+        NetworkMode::Inherit | NetworkMode::BlockAll if !proposed.is_empty() => {
+            return Err(ApiError::bad(
+                "Only selected is the only mode that takes a destination list.",
+            ));
+        }
+        _ => {}
+    }
+    let before = network
+        .mode()
+        .effective(&network.channel_origins, &available);
+    let after = mode.effective(&proposed, &available);
+    let mut preview =
+        network_preview(app, Some(id), &proposed, &available, &before, &after).await?;
+    preview["revision"] = json!(network.channel_revision);
+    preview["mode"] = json!(mode);
+    preview["restricted"] = json!(mode != NetworkMode::Inherit);
+    preview["unrestricted"] = json!(mode == NetworkMode::Inherit);
     preview["workspace"] = json!({
-        "origins": workspace_origins,
-        "restricted": !workspace_origins.is_empty(),
+        "revision": network.workspace_revision,
+        "origins": network.workspace_origins,
+        "restricted": !network.workspace_origins.is_empty(),
     });
-    preview["effective_origins"] = json!(effective_network(
-        &effective_network(&proposed, &available),
-        &effective_network(&workspace_origins, &available),
-    ));
     if force_preview || change.preview == Some(true) {
         return Ok(Json(preview));
     }
     let mut tx = app.db.begin().await?;
+    // Keep the workspace ceiling stable until the channel policy is committed.
+    let workspace_locked: i64 = sqlx::query_scalar(
+        "SELECT network_revision FROM workspace WHERE team_id=$1 AND generation=$2 FOR SHARE",
+    )
+    .bind(&app.config.team_id)
+    .bind(&app.config.generation)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(forbidden)?;
+    if workspace_locked != network.workspace_revision {
+        return Err(conflict());
+    }
     let locked: i64 = sqlx::query_scalar(
         "SELECT network_revision FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR UPDATE",
     )
@@ -2535,7 +2621,7 @@ async fn channel_network_change(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(forbidden)?;
-    if locked != current_revision {
+    if locked != network.channel_revision {
         return Err(conflict());
     }
     sqlx::query(
@@ -2558,11 +2644,12 @@ async fn channel_network_change(
         .await?;
     }
     let revision: i64 = sqlx::query_scalar(
-        "UPDATE channel_settings SET network_revision=network_revision+1\n         WHERE team_id=$1 AND generation=$2 AND channel=$3 RETURNING network_revision",
+        "UPDATE channel_settings SET network_revision=network_revision+1, network_block_all=$4\n         WHERE team_id=$1 AND generation=$2 AND channel=$3 RETURNING network_revision",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .bind(id)
+    .bind(mode == NetworkMode::BlockAll)
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
@@ -2585,8 +2672,6 @@ async fn channel_network_change(
     tx.commit().await?;
     preview["preview"] = json!(false);
     preview["revision"] = json!(revision);
-    preview["unrestricted"] = json!(proposed.is_empty());
-    preview["restricted"] = json!(!proposed.is_empty());
     Ok(Json(preview))
 }
 

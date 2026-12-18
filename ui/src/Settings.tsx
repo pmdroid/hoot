@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Admins } from "./Admins";
-import { NetworkPolicyEditor, WorkspaceGuidance } from "./Channels";
+import { WorkspaceGuidance } from "./Channels";
+import { WorkspaceNetwork } from "./WorkspaceNetwork";
 import { OpenRouter } from "./OpenRouter";
 import { SaveBar, SelectRow, StatusPill, useDraft } from "./controls";
 import { Heading, Notice, useDashboard } from "./shared";
@@ -140,39 +141,21 @@ function SecuritySettings() {
         <div className="between">
           <h2>Tool permissions</h2>
         </div>
-        <p>
-          Write tools require the requester’s approval unless a channel grants an explicit
-          exception. Write access never implies auto-approval.
-        </p>
-        <SelectRow
-          label="Write approval default"
-          value=""
-          options={[{ value: "", label: "Requester approval required" }]}
-          disabled
-          reason="The server enforces this default. Channel exceptions stay scoped to their channel and are edited in Channels."
-          onChange={() => {}}
-        />
-        <SelectRow
-          label="New connections"
-          value=""
-          options={[{ value: "", label: "Unshared until reviewed" }]}
-          disabled
-          reason="A new connection is never shared automatically. An administrator reviews it for each channel."
-          onChange={() => {}}
-        />
+        <div className="tight">
+          <strong>Writes need requester approval</strong>
+          <p>Unless a channel grants an explicit exception, Hoot asks before making a change.</p>
+        </div>
+        <div className="tight">
+          <strong>New connections aren’t shared by default</strong>
+          <p>An admin reviews and approves access for each channel.</p>
+        </div>
       </section>
       {network?.available_origins ? (
         <section className="panel pad stack" aria-label="Network restrictions">
           <h2>Network restrictions</h2>
-          <p className="muted">
-            Restrict approved plugin destinations for every channel. Empty means approved plugin
-            operations remain allowed.
-          </p>
-          <NetworkPolicyEditor
+          <WorkspaceNetwork
             key={"workspace-" + (network.revision ?? 0)}
             csrf={session.csrf}
-            scope="workspace"
-            label="Workspace network restriction"
             revision={network.revision ?? 1}
             origins={network.origins ?? []}
             available={network.available_origins}
@@ -181,10 +164,7 @@ function SecuritySettings() {
       ) : (
         <section className="panel pad stack" aria-label="Network restrictions">
           <h2>Network restrictions</h2>
-          <p>
-            This Hoot server does not expose approved network origins to the dashboard, so there is
-            nothing to edit here.
-          </p>
+          <p>Network rules are unavailable right now. Reload to check the workspace policy.</p>
         </section>
       )}
     </div>

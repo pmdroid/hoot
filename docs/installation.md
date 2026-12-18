@@ -680,7 +680,7 @@ Instructions and workspace guidance use the existing workspace encryption key an
 
 ### Optional outbound destination restrictions (0049)
 
-Migration 0049 adds workspace and channel network rule tables plus content-free policy audit rows. Empty rule sets preserve the existing approved plugin behavior. When a workspace rule set is present, only listed exact HTTPS origins may be called; when a channel rule set is present, it intersects the workspace set and an omitted origin is denied even if the workspace allows it. Origins must match an approved plugin operation origin; documentation links are never accepted as network grants.
+Migration 0049 adds workspace and channel network rule tables plus content-free policy audit rows. An empty workspace rule set leaves approved plugin behavior unchanged. Migration 0053 adds an explicit **Block all app requests** mode per channel. It does not reinterpret existing rows: empty channel rules inherit workspace policy; nonempty rules allow only selected destinations within that policy. Destinations are exact HTTPS origins declared by plugin operations. Documentation links are not network grants.
 
 Apply 0049 with `hoot migrate` and add the runtime grants:
 
@@ -688,6 +688,8 @@ Apply 0049 with `hoot migrate` and add the runtime grants:
 GRANT SELECT, INSERT, UPDATE, DELETE ON workspace_network_rules, channel_network_rules TO hoot_app;
 GRANT SELECT, INSERT ON network_policy_audit TO hoot_app;
 ```
+
+Apply migration 0053 with all older replicas stopped; it needs no new runtime table grants. Do not roll back to an older binary while any channel uses Block all: the old binary would inherit workspace rules instead of enforcing the block. Replace those controls with an equivalent restriction before rolling back.
 
 The broker checks the actual outbound origin before every send and allowed text redirect hop, including retries and hosted MCP, against live rules. OAuth sign-in and installation traffic stay separate and continue to use their existing reviewed destinations. Admin previews show affected plugins and channels; committing requires the current policy revision, so a stale preview cannot overwrite a newer change. Audit rows contain only fixed outcomes/reasons, actor, revision and safe references, never URLs or payloads.
 

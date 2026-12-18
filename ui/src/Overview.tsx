@@ -1,5 +1,6 @@
 import { Connections } from "./Connections";
-import { NetworkPolicyEditor, WorkspaceGuidance } from "./Channels";
+import { WorkspaceGuidance } from "./Channels";
+import { Link } from "react-router";
 import { Badge, Mark, Preview, useDashboard } from "./shared";
 import type { Page, Provider } from "./types";
 
@@ -124,18 +125,13 @@ export function Overview() {
             <section className="panel pad stack" aria-label="Network restrictions">
               <h2>Network restrictions</h2>
               <p className="muted">
-                Restrict approved plugin destinations for every channel. Empty means approved plugin
-                operations remain allowed.
+                Set the destinations that app requests can reach in this workspace.
               </p>
-              <NetworkPolicyEditor
-                key={"workspace-" + (networkSettings.revision ?? 0)}
-                csrf={session.csrf}
-                scope="workspace"
-                label="Workspace network restriction"
-                revision={networkSettings.revision ?? 1}
-                origins={networkSettings.origins ?? []}
-                available={networkSettings.available_origins}
-              />
+              <div className="actions">
+                <Link className="button" to="/?settings=security">
+                  Manage network rules
+                </Link>
+              </div>
             </section>
           )}
         </>
