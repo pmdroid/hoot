@@ -148,6 +148,9 @@ async fn installation_pool(db: PgPool) -> Result<PgPool> {
             plugin_setup_reads, visual_artifacts, plugin_oauth_state, plugin_oauth_clients,
             plugin_grants, plugin_write_receipts, memory_documents, memory_dm_receipts,
             channel_action_policy, channel_action_runs, mcp_context, ticks TO {role};
+        GRANT SELECT, INSERT, UPDATE, DELETE ON queue_plans, slack_thread_status TO {role};
+        GRANT SELECT, INSERT, UPDATE, DELETE ON workspace_network_rules, channel_network_rules TO {role};
+        GRANT SELECT, INSERT ON network_policy_audit TO {role};
         GRANT SELECT ON channel_workspace TO {role};
         GRANT SELECT, INSERT, UPDATE, DELETE ON plugin_workers TO {role};
         GRANT SELECT, INSERT ON plugin_provenance, plugin_notices TO {role};
