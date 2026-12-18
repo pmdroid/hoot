@@ -157,10 +157,13 @@ pub(super) fn request(body: &mut Value, limit: Limit) {
             if keep_newest == (Some(i) == newest) {
                 continue;
             }
+            let user = m["role"] == "user";
             let content = &mut m["content"];
             let Some(s) = content.as_str() else { continue };
+            // Recall has its own structured trimming and revision accounting.
+            // Never turn that envelope into a fragment that cannot be pinned.
             let old = content.to_string().len();
-            if old < 512 {
+            if old < 512 || (user && crate::recall::is_envelope(s)) {
                 continue;
             }
             let reduced = evidence(s, old.saturating_sub(excess).max(384));

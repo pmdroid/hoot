@@ -426,7 +426,7 @@ impl Budget {
             .limits
             .phase_cap(answer, final_round)
             .saturating_sub(FRAMING);
-        if !final_round && let Some(scope) = &self.recall {
+        let attached_memory = if !final_round && let Some(scope) = &self.recall {
             if body.to_string().len() > cap
                 && let Some(tools) = body["tools"].as_array_mut()
             {
@@ -436,13 +436,12 @@ impl Budget {
                         .is_some_and(|s| s.starts_with("memory_"))
                 });
             }
-            if let Some(session) = &self.recall_session {
-                crate::recall::attach_session(session, &scope.0, &scope.1, &mut body, cap, targets)
-                    .await;
-            } else {
-                crate::recall::attach(&scope.0, &scope.1, &mut body, cap).await;
-            }
-        }
+            let session = self.recall_session.clone().unwrap_or_else(crate::recall::Session::new);
+            crate::recall::attach_session(&session, &scope.0, &scope.1, &mut body, cap, targets)
+                .await
+        } else {
+            None
+        };
         if let (Some(initial), Some(scope)) = (&self.history, &self.recall) {
             initial.attach_with(&scope.1, &mut body, cap, false, Some(targets.history));
         }
@@ -498,6 +497,9 @@ impl Budget {
             let (end, cause) = self.attempt_deadline(final_round);
             if end <= Instant::now() {
                 return Err(Failure::Stopped(Gap::Deadline));
+            }
+            if let (Some(attached), Some(scope)) = (&attached_memory, &self.recall) {
+                attached.pin(&scope.1, &request);
             }
             let reply = timeout_at(end, send(request))
                 .await

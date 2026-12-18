@@ -316,6 +316,27 @@ impl Audience<'_> {
         self.search_verified(app, query).await
     }
 
+    pub(crate) async fn search_current(&self, app: &App, query: &str) -> Result<Vec<File>> {
+        if query.len() > 256 {
+            return Err(Error::Invalid);
+        }
+        self.verify(app).await?;
+        Ok(self.authorized_with_history(app, query, false, None).await?.2)
+    }
+
+    pub(crate) async fn read_current(&self, app: &App, path: &str) -> Result<Option<File>> {
+        if !valid_path(path) {
+            return Err(Error::Invalid);
+        }
+        self.verify(app).await?;
+        Ok(self
+            .authorized_with_history(app, path, false, Some(path))
+            .await?
+            .2
+            .into_iter()
+            .find(|f| f.path == path))
+    }
+
     pub(crate) async fn recalled(app: &App, job: &crate::Job) -> Result<Vec<File>> {
         crate::policy::verify_audience(app, job)
             .await
@@ -326,10 +347,11 @@ impl Audience<'_> {
             capability.audience(Some(job.grants.as_ref().ok_or(Error::Denied)?.0.as_slice()));
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            audience.search_verified(app, ""),
+            audience.authorized_with_history(app, "", false, None),
         )
         .await
         .map_err(|_| Error::Storage)?
+        .map(|(_, _, files)| files)
     }
 
     async fn search_verified(&self, app: &App, query: &str) -> Result<Vec<File>> {
@@ -341,6 +363,16 @@ impl Audience<'_> {
         app: &App,
         query: &str,
     ) -> Result<(i64, Option<Vec<u8>>, Vec<File>)> {
+        self.authorized_with_history(app, query, true, None).await
+    }
+
+    async fn authorized_with_history(
+        &self,
+        app: &App,
+        query: &str,
+        history: bool,
+        path: Option<&str>,
+    ) -> Result<(i64, Option<Vec<u8>>, Vec<File>)> {
         let key = self.scope.key(&app.config)?;
         let mut tx = app.db.begin().await?;
         // Do not return an old snapshot after a concurrent purge commits.
@@ -351,7 +383,8 @@ impl Audience<'_> {
         .fetch_optional(&mut *tx)
         .await?;
         let (generation, sealed) = marker.unwrap_or((0, None));
-        let mut files = load(app, &mut tx, &key).await?;
+        let path_key = path.map(|path| crypto::path_key(&app.config, &key, path)).transpose()?;
+        let mut files = load_with_history(app, &mut tx, &key, history, path_key.as_deref()).await?;
         let w = self.live(app, &mut tx).await?;
         let now = clock(&mut tx).await?;
         let query = query.to_lowercase();
@@ -415,13 +448,19 @@ async fn clock(db: &mut PgConnection) -> Result<DateTime<Utc>> {
 
 #[rustfmt::skip]
 pub(crate) async fn load(app: &App, db: &mut PgConnection, key: &[u8]) -> Result<Vec<File>> {
+    load_with_history(app, db, key, true, None).await
+}
+
+#[rustfmt::skip]
+async fn load_with_history(app: &App, db: &mut PgConnection, key: &[u8], history: bool, path_key: Option<&[u8]>) -> Result<Vec<File>> {
     let now = clock(&mut *db).await?;
     let rows: Vec<crypto::Row> = sqlx::query_as(
         "SELECT f.id, f.revision, f.expires_at, f.sealed, f.durable FROM note_files f
          WHERE f.scope=$1 AND f.expires_at>clock_timestamp()
+           AND ($3::bytea IS NULL OR f.path_key IS NULL OR f.path_key=$3)
            AND NOT EXISTS (SELECT 1 FROM note_deletions d WHERE d.scope=f.scope AND d.file_id=f.id)
          LIMIT $2",
-    ).bind(key).bind(app.config.notes.files as i64).fetch_all(&mut *db).await?;
+    ).bind(key).bind(app.config.notes.files as i64).bind(path_key).fetch_all(&mut *db).await?;
     let mut files = Vec::new();
     for row in rows {
         let legacy = !row.durable;
@@ -429,12 +468,17 @@ pub(crate) async fn load(app: &App, db: &mut PgConnection, key: &[u8]) -> Result
         if legacy && file.current.sources.iter().any(|s| now >= s.expires_at) {
             continue;
         }
+        let mut file = file;
+        if !history { file.history.clear(); }
         files.push(file);
     }
+    let ids: Vec<_> = files.iter().map(|file| file.id).collect();
     let rows = sqlx::query_as::<_, crypto::RevisionRow>(
-        "SELECT file_id, revision, path_key, expires_at, sealed FROM note_revisions
-         WHERE scope=$1 AND expires_at>clock_timestamp() ORDER BY file_id, revision DESC",
-    ).bind(key).fetch_all(&mut *db).await?;
+        "SELECT r.file_id, r.revision, r.path_key, r.expires_at, r.sealed FROM note_revisions r
+         JOIN note_files f ON r.scope=f.scope AND r.file_id=f.id
+         WHERE r.scope=$1 AND r.file_id=ANY($2) AND r.expires_at>clock_timestamp()
+           AND ($3 OR r.revision=f.revision) ORDER BY r.file_id, r.revision DESC",
+    ).bind(key).bind(&ids).bind(history).fetch_all(&mut *db).await?;
     let mut grouped: std::collections::HashMap<Uuid, Vec<Version>> = std::collections::HashMap::new();
     for row in rows {
         let id = row.file_id;

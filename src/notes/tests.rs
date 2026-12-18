@@ -1166,3 +1166,22 @@ async fn documented_grants_let_runtime_role_maintain_after_install_and_upgrade(d
     assert!(sqlx::query_scalar::<_, bool>(lease).bind(&app.config.team_id).fetch_one(&app.db).await.unwrap());
     assert!(audience(&s.scope).read(&app, PATH).await.unwrap().is_some());
 }
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
+async fn current_memory_lookup_skips_old_revisions(db: PgPool) {
+    let (app, mut source) = setup(db).await;
+    let scope = source.scope.clone();
+    let a = audience(&scope);
+    let first = write(&app, &source, None).await;
+    source.run = Uuid::new_v4();
+    let latest = write(&app, &source, Some(first)).await;
+    let current = a.read_current(&app, PATH).await.unwrap().unwrap();
+    assert_eq!((current.id, current.current.revision), latest);
+    assert!(current.history.is_empty());
+    assert!(a.search_current(&app, "").await.unwrap()[0].history.is_empty());
+    let with_history = a.read(&app, PATH).await.unwrap().unwrap();
+    assert_eq!(serde_json::to_value(with_history.current).unwrap(), serde_json::to_value(current.current).unwrap());
+    assert_eq!(with_history.history[0].revision, first.1);
+}
