@@ -1474,58 +1474,6 @@ function AccessTab({
   const entries = data?.entries ?? [];
   return (
     <section className="stack" aria-label="Tools and access">
-      <h2>Effective access</h2>
-      <p className="muted">
-        {data?.unknown
-          ? "Access state is unknown. Check policy configuration before relying on these entries."
-          : "Approved grants are shown with their source and approval requirement. Unknown state is never permission."}
-      </p>
-      {entries.length === 0 ? (
-        <p>No tools or access are currently approved for this channel.</p>
-      ) : (
-        <ul className="plain stack access-list">
-          {entries.map((entry, index) => (
-            <li key={`${entry.plugin}-${entry.connection}-${index}`} className="panel pad stack">
-              <div className="row wrap">
-                <strong>{entry.name}</strong>
-                <span className="badge">
-                  {entry.status === "approved"
-                    ? "Approved"
-                    : entry.status === "excluded"
-                      ? "Excluded"
-                      : "Unknown"}
-                </span>
-              </div>
-              <p>
-                Connection:{" "}
-                <code>{entry.connection_alias ?? entry.connection ?? "unavailable"}</code>
-              </p>
-              {entry.resource != null && (
-                <p>
-                  Resource: <code>{JSON.stringify(entry.resource)}</code>
-                </p>
-              )}
-              <p>
-                Operations:{" "}
-                {entry.operations?.length
-                  ? entry.operations.join(", ")
-                  : (entry.canonical_operation ?? "unavailable")}
-              </p>
-              <p>
-                Approval:{" "}
-                {entry.approval_required
-                  ? "Write approval required for this request; write access does not mean auto-approve."
-                  : "Read access; no write approval is implied."}
-              </p>
-              <p>
-                Source: {entry.source?.label ?? "Approved grant"}
-                {entry.source?.revision != null ? ` (revision ${entry.source.revision})` : ""}
-                {entry.freshness ? " · checked " + new Date(entry.freshness).toLocaleString() : ""}
-              </p>
-            </li>
-          ))}
-        </ul>
-      )}
       {admin && (
         <GrantEditor
           csrf={csrf}
@@ -1542,101 +1490,158 @@ function AccessTab({
         />
       )}
       {grantNotice && <p role="status">{grantNotice}</p>}
-      {data?.policy && (
-        <section className="panel pad stack" aria-label="Network policy">
-          <h2>Network policy</h2>
+      <details className="channel-access-details" open={!admin || undefined}>
+        <summary>Effective access and network policy</summary>
+        <div className="stack">
+          <h2>Effective access</h2>
           <p className="muted">
-            {data.policy.policy_source ??
-              "Approved plugin operations are narrowed by workspace and channel restrictions; a deny wins."}
+            {data?.unknown
+              ? "Access state is unknown. Check policy configuration before relying on these entries."
+              : "Approved grants are shown with their source and approval requirement. Unknown state is never permission."}
           </p>
-          <p>
-            Ownership: {data.policy.ownership ?? "approved plugins"} · Workspace{" "}
-            {data.policy.workspace?.restricted ? "restricted" : "unrestricted"} · Channel{" "}
-            {data.policy.channel?.restricted ? "restricted" : "unrestricted"}
-          </p>
-          {data.admin && data.policy.available_origins && (
-            <div className="stack">
-              <NetworkPolicyEditor
-                key={
-                  "channel-" +
-                  channel +
-                  "-" +
-                  (data.policy.channel?.revision ?? 0) +
-                  "-" +
-                  (data.policy.workspace?.revision ?? 0)
-                }
-                csrf={csrf}
-                scope="channel"
-                channel={channel}
-                label="Channel restriction"
-                revision={data.policy.channel?.revision ?? 1}
-                origins={data.policy.channel?.origins ?? []}
-                available={data.policy.available_origins}
-                onChanged={retry}
-              />
-              <NetworkPolicyEditor
-                key={
-                  "workspace-" +
-                  (data.policy.workspace?.revision ?? 0) +
-                  "-" +
-                  (data.policy.channel?.revision ?? 0)
-                }
-                csrf={csrf}
-                scope="workspace"
-                label="Workspace restriction"
-                revision={data.policy.workspace?.revision ?? 1}
-                origins={data.policy.workspace?.origins ?? []}
-                available={data.policy.available_origins}
-                onChanged={retry}
-              />
-            </div>
+          {entries.length === 0 ? (
+            <p>No tools or access are currently approved for this channel.</p>
+          ) : (
+            <ul className="plain stack access-list">
+              {entries.map((entry, index) => (
+                <li key={`${entry.plugin}-${entry.connection}-${index}`} className="panel pad stack">
+                  <div className="row wrap">
+                    <strong>{entry.name}</strong>
+                    <span className="badge">
+                      {entry.status === "approved"
+                        ? "Approved"
+                        : entry.status === "excluded"
+                          ? "Excluded"
+                          : "Unknown"}
+                    </span>
+                  </div>
+                  <p>
+                    Connection:{" "}
+                    <code>{entry.connection_alias ?? entry.connection ?? "unavailable"}</code>
+                  </p>
+                  {entry.resource != null && (
+                    <p>
+                      Resource: <code>{JSON.stringify(entry.resource)}</code>
+                    </p>
+                  )}
+                  <p>
+                    Operations:{" "}
+                    {entry.operations?.length
+                      ? entry.operations.join(", ")
+                      : (entry.canonical_operation ?? "unavailable")}
+                  </p>
+                  <p>
+                    Approval:{" "}
+                    {entry.approval_required
+                      ? "Write approval required for this request; write access does not mean auto-approve."
+                      : "Read access; no write approval is implied."}
+                  </p>
+                  <p>
+                    Source: {entry.source?.label ?? "Approved grant"}
+                    {entry.source?.revision != null ? ` (revision ${entry.source.revision})` : ""}
+                    {entry.freshness ? " · checked " + new Date(entry.freshness).toLocaleString() : ""}
+                  </p>
+                </li>
+              ))}
+            </ul>
           )}
-        </section>
-      )}
-      <h2>Request destinations</h2>
-      {data?.destinations?.length ? (
-        <ul className="plain stack">
-          {data.destinations.map((destination) => (
-            <li key={destination.host + ":" + destination.port}>
-              <code>
-                {destination.scheme ?? "https"}://{destination.host}:{destination.port}
-              </code>{" "}
-              —{" "}
-              {destination.plugins
-                ?.map(
-                  (plugin) =>
-                    (plugin.name ?? plugin.plugin ?? "Plugin") +
-                    (plugin.operation ? ` (${plugin.operation})` : ""),
-                )
-                .join(", ")}{" "}
-              {destination.policy ? (
-                <span className="badge">
-                  {destination.policy.allowed === false
-                    ? "Restricted by " + (destination.policy.denied_by?.join(" and ") || "policy")
-                    : "Allowed by policy"}
-                </span>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p>No outbound request destinations are approved for this channel.</p>
-      )}
-      <h2>Links</h2>
-      {data?.links?.length ? (
-        <ul className="plain stack">
-          {data.links.map((link, index) => (
-            <li key={link.host + ":" + (link.port ?? index)}>
-              <code>
-                {link.host}:{link.port}
-              </code>{" "}
-              — responsible plugin {link.responsible_plugin}
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p>No documentation links are attached to approved access.</p>
-      )}
+          {data?.policy && (
+            <section className="panel pad stack" aria-label="Network policy">
+              <h2>Network policy</h2>
+              <p className="muted">
+                {data.policy.policy_source ??
+                  "Approved plugin operations are narrowed by workspace and channel restrictions; a deny wins."}
+              </p>
+              <p>
+                Ownership: {data.policy.ownership ?? "approved plugins"} · Workspace{" "}
+                {data.policy.workspace?.restricted ? "restricted" : "unrestricted"} · Channel{" "}
+                {data.policy.channel?.restricted ? "restricted" : "unrestricted"}
+              </p>
+              {data.admin && data.policy.available_origins && (
+                <div className="stack">
+                  <NetworkPolicyEditor
+                    key={
+                      "channel-" +
+                      channel +
+                      "-" +
+                      (data.policy.channel?.revision ?? 0) +
+                      "-" +
+                      (data.policy.workspace?.revision ?? 0)
+                    }
+                    csrf={csrf}
+                    scope="channel"
+                    channel={channel}
+                    label="Channel restriction"
+                    revision={data.policy.channel?.revision ?? 1}
+                    origins={data.policy.channel?.origins ?? []}
+                    available={data.policy.available_origins}
+                    onChanged={retry}
+                  />
+                  <NetworkPolicyEditor
+                    key={
+                      "workspace-" +
+                      (data.policy.workspace?.revision ?? 0) +
+                      "-" +
+                      (data.policy.channel?.revision ?? 0)
+                    }
+                    csrf={csrf}
+                    scope="workspace"
+                    label="Workspace restriction"
+                    revision={data.policy.workspace?.revision ?? 1}
+                    origins={data.policy.workspace?.origins ?? []}
+                    available={data.policy.available_origins}
+                    onChanged={retry}
+                  />
+                </div>
+              )}
+            </section>
+          )}
+          <h2>Request destinations</h2>
+          {data?.destinations?.length ? (
+            <ul className="plain stack">
+              {data.destinations.map((destination) => (
+                <li key={destination.host + ":" + destination.port}>
+                  <code>
+                    {destination.scheme ?? "https"}://{destination.host}:{destination.port}
+                  </code>{" "}
+                  —{" "}
+                  {destination.plugins
+                    ?.map(
+                      (plugin) =>
+                        (plugin.name ?? plugin.plugin ?? "Plugin") +
+                        (plugin.operation ? ` (${plugin.operation})` : ""),
+                    )
+                    .join(", ")}{" "}
+                  {destination.policy ? (
+                    <span className="badge">
+                      {destination.policy.allowed === false
+                        ? "Restricted by " + (destination.policy.denied_by?.join(" and ") || "policy")
+                        : "Allowed by policy"}
+                    </span>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>No outbound request destinations are approved for this channel.</p>
+          )}
+          <h2>Links</h2>
+          {data?.links?.length ? (
+            <ul className="plain stack">
+              {data.links.map((link, index) => (
+                <li key={link.host + ":" + (link.port ?? index)}>
+                  <code>
+                    {link.host}:{link.port}
+                  </code>{" "}
+                  — responsible plugin {link.responsible_plugin}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>No documentation links are attached to approved access.</p>
+          )}
+        </div>
+      </details>
     </section>
   );
 }
@@ -1678,7 +1683,6 @@ export function GrantEditor({
   const [preview, setPreview] = useState<{ item: ChannelPlugin; access: GrantAccess }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const [notice, setNotice] = useState<string>();
   function current(item: ChannelPlugin): GrantAccess {
     return item.write_channels.includes(channel)
       ? "write"
@@ -1686,19 +1690,15 @@ export function GrantEditor({
         ? "read"
         : "disabled";
   }
-  const rows = entries
-    .map((entry) => ({ entry, item: plugins.find((plugin) => plugin.plugin === entry.plugin) }))
-    .filter(
-      (row): row is { entry: AccessEntry; item: ChannelPlugin } =>
-        !!row.item && row.item.connection != null,
-    );
+  const rows = plugins
+    .filter((item) => item.connection != null)
+    .map((item) => ({ item, entry: entries.find((entry) => entry.plugin === item.plugin) }));
   if (!rows.length) return null;
   async function confirm() {
     if (!preview || revision == null) return;
     const { item, access } = preview;
     setBusy(true);
     setError(undefined);
-    setNotice(undefined);
     try {
       await client(new AbortController().signal, csrf)("settings/activate", {
         revision,
@@ -1716,7 +1716,6 @@ export function GrantEditor({
         return next;
       });
       setPreview(undefined);
-      setNotice("Channel access updated.");
       onChanged("Channel access updated.");
     } catch (e) {
       if (denied(e)) setError("Channel access has ended.");
@@ -1728,8 +1727,8 @@ export function GrantEditor({
     }
   }
   return (
-    <section className="panel pad stack" aria-label="Channel grants">
-      <h2>Channel grants</h2>
+    <section className="panel pad stack channel-access-card" aria-label="Channel grants">
+      <h2>Channel access</h2>
       <p className="muted">
         Change one connection at a time. Access changes start fresh thread context and expire
         pending replies and proposals. Write access does not approve individual writes.
@@ -1739,26 +1738,16 @@ export function GrantEditor({
         const changed =
           changes[item.plugin] !== undefined && changes[item.plugin] !== current(item);
         return (
-          <div key={item.plugin} className="stack grant-row">
+          <div key={item.plugin} className="grant-row channel-access-row">
             <div className="row wrap">
-              <PluginMark icon={item.icon} name={entry.name} size={22} />
-              <strong>{entry.name}</strong>
-              <span className="badge">
-                {entry.approval_required ? "Write approval required" : "Read only"}
+              <span className="channel-access-mark">
+                <PluginMark icon={item.icon} name={entry?.name ?? item.name} size={22} />
               </span>
+              <strong>{entry?.name ?? item.name}</strong>
             </div>
-            <small>
-              Source: {entry.source?.label ?? "Approved grant"}
-              {entry.source?.revision != null ? ` · revision ${entry.source.revision}` : ""}
-            </small>
-            <small>
-              Limits: {entry.operations?.join(", ") || "unavailable"}
-              {entry.capabilities?.length ? " · " + entry.capabilities.join(", ") : ""}
-            </small>
-            <label className="tight">
-              Channel access
+            <div className="channel-access-select">
               <select
-                aria-label={entry.name + " channel access"}
+                aria-label={(entry?.name ?? item.name) + " channel access"}
                 value={value}
                 onChange={(event) =>
                   setChanges({ ...changes, [item.plugin]: event.target.value as GrantAccess })
@@ -1766,9 +1755,9 @@ export function GrantEditor({
               >
                 <option value="disabled">Off</option>
                 <option value="read">Read only</option>
-                {item.writes && <option value="write">Read and write</option>}
+                {item.writes && <option value="write">Read &amp; write</option>}
               </select>
-            </label>
+            </div>
             {changed && (
               <button
                 type="button"
@@ -1781,6 +1770,9 @@ export function GrantEditor({
           </div>
         );
       })}
+      <button type="button" className="link channel-access-manage" onClick={() => onGlobal("/?connections")}>
+        Manage workspace connections <span aria-hidden="true">→</span>
+      </button>
       {preview && (
         <div className="preview-scope stack" role="status">
           <strong>
@@ -1825,7 +1817,6 @@ export function GrantEditor({
         </div>
       )}
       {error && <p role="alert">{error}</p>}
-      {notice && <p role="status">{notice}</p>}
     </section>
   );
 }

@@ -828,3 +828,32 @@ body:has(.app-shell) { padding: 0 }
   .channel-page:has(.mock-general) { position: relative }
   .channel-page .mock-pause-control { position: absolute; top: 32px; right: 0; z-index: 1 }
 }
+.channel-access-card {
+  border-radius: 15px;
+  gap: 0;
+  padding: 22px;
+}
+.channel-access-card h2 { font-size: 17px; }
+.channel-access-card > p.muted { margin: 6px 0 18px; }
+.channel-access-card .channel-access-row {
+  border-top: 1px solid var(--line);
+  padding: 16px 0;
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 16px;
+}
+.channel-access-row .channel-access-mark {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.channel-access-row .channel-access-select select { min-width: 132px; max-width: 100%; }
+.channel-access-row > button { grid-column: 2; justify-self: end; }
+.channel-access-manage { justify-self: start; margin: 4px 0 2px; }
+
+.channel-access-details summary { cursor: pointer; color: var(--muted); }
+.channel-access-details[open] > .stack { margin-top: 12px; }
