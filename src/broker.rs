@@ -370,6 +370,7 @@ pub(crate) struct Broker {
     store: Option<Arc<dyn Store>>,
     http: reqwest::Client,
     paws_grant: Option<Zeroizing<String>>,
+    paws_issue_id: Option<Arc<std::sync::Mutex<Option<uuid::Uuid>>>>,
     pub(crate) runtime: Option<crate::registry::Dispatch>,
     /// Tests send approved requests to a local mock after every check.
     #[cfg(test)]
@@ -426,6 +427,7 @@ impl Broker {
             store: None,
             http,
             paws_grant: None,
+            paws_issue_id: None,
             runtime: None,
             #[cfg(test)]
             rewrite: None,
@@ -790,7 +792,7 @@ impl Broker {
                         .clone(),
                 ));
             }
-            let response = match if observed_read {
+            let mut response = match if observed_read {
                 Access::Read
             } else {
                 planned.access
@@ -830,6 +832,17 @@ impl Broker {
                     body,
                     &response,
                 );
+            }
+            if planned.paws_issue
+                && let Some(fields) = response.as_object_mut()
+                && let Some(id) = fields.remove("issue_id")
+                && let Some(result) = &self.paws_issue_id
+                && let Ok(mut result) = result.lock()
+            {
+                *result = id
+                    .as_str()
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                    .filter(|id| !id.is_nil());
             }
             let mut input = planned.input;
             let pages = input["results"].as_array_mut().context("missing results")?;

@@ -802,6 +802,29 @@ impl Slack for Client {
     async fn expanded_thread(&self, job: &Job) -> Option<Thread> {
         self.read_thread(job, true).await
     }
+    async fn paws_notice(&self, user: &str, text: &str) -> Delivery {
+        if !valid_id(user, "UW") {
+            return Delivery::Rejected;
+        }
+        let open = self
+            .api_post("conversations.open")
+            .json(&json!({"users":user}));
+        let Ok(data) = read(open).await else {
+            return Delivery::Rejected;
+        };
+        let channel = data["channel"]["id"].as_str().unwrap_or_default();
+        if !valid_id(channel, "D") {
+            return Delivery::Rejected;
+        }
+        let send = self.api_post("chat.postMessage").json(&json!({
+            "channel":channel,"text":text,"mrkdwn":false,"parse":"none",
+            "unfurl_links":false,"unfurl_media":false
+        }));
+        match request(send).await {
+            Ok((status, response)) => delivery(status, &response, channel),
+            Err(_) => Delivery::Uncertain,
+        }
+    }
     async fn personal_reply(&self, channel: &str, text: &str) -> Result<()> {
         ensure!(valid_id(channel, "D"), "invalid direct message");
         let body = json!({"channel":channel,"text":text,"mrkdwn":false,"parse":"none","unfurl_links":false,"unfurl_media":false});

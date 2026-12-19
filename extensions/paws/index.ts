@@ -51,6 +51,7 @@ const hostOnly = () => {
 export default defineHttpPlugin("paws", {
   link_start: { plan: hostOnly, project: hostOnly },
   link_exchange: { plan: hostOnly, project: hostOnly },
+  link_current: { plan: hostOnly, project: hostOnly },
   link_revoke: { plan: hostOnly, project: hostOnly },
   connection: {
     project: (data) => {

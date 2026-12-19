@@ -325,6 +325,10 @@ pub trait Slack: Send + Sync {
     async fn expanded_thread(&self, job: &Job) -> Option<crate::slack::Thread> {
         self.thread(job).await
     }
+    /// Deliver a notification only to the named, already verified member.
+    async fn paws_notice(&self, _user: &str, _text: &str) -> Delivery {
+        Delivery::Rejected
+    }
     async fn personal_reply(&self, channel: &str, text: &str) -> anyhow::Result<()>;
     async fn invite(&self, channel: &str, url: &str) -> anyhow::Result<()>;
     async fn recent(&self, channel: &str, query: &str) -> anyhow::Result<serde_json::Value>;
