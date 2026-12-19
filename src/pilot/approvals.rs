@@ -284,6 +284,120 @@ async fn approved_result_resumes_rig_privately(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn channel_write_defaults_allow_once_and_admin_can_opt_out(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    p.connected().await?;
+    let read = json!({"channel":"C1"});
+    let review = p.post("/api/channel/actions", read.clone()).await?;
+    assert_eq!(review["allow_all"], true);
+    assert_eq!(review["tools"], json!([]));
+
+    let id = proposal(&p, 1).await?;
+    assert_eq!(writes(&p), 1);
+    let (draft, receipts): (bool, i64) = sqlx::query_as(
+        "SELECT proposal IS NOT NULL,(SELECT count(*) FROM channel_action_runs WHERE run_id=$1)
+         FROM queue_runs WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&p.app.db)
+    .await?;
+    assert_eq!((draft, receipts), (false, 1));
+    assert!(!queue::admit(&p.app, &question(1, "U2", "Create a test issue")).await?);
+    assert_eq!(writes(&p), 1);
+
+    let saved = p
+        .post(
+            "/api/channel/actions",
+            json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[]}),
+        )
+        .await?;
+    assert_eq!(saved["allow_all"], false);
+    let id = proposal(&p, 2).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT proposal IS NOT NULL FROM queue_runs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    assert_eq!(writes(&p), 1);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn channel_write_defaults_require_grants_on_both_run_and_channel(db: PgPool) -> Result<()> {
+    let p = Pilot::fresh(db).await?;
+    p.connected().await?;
+    let switch = |on| {
+        sqlx::query(
+            "UPDATE channel_grants SET approved=$1 WHERE channel='C1' AND operation='write'",
+        )
+        .bind(on)
+        .execute(&p.app.db)
+    };
+    let action = crate::tools::Invocation {
+        version: crate::tools::INVOCATION_VERSION,
+        plugin: "linear".into(),
+        revision: "fixture".into(),
+        tool: "linear_create_issue".into(),
+        operation: "Create".into(),
+        connection: Some("shared".into()),
+        args: json!({"team":"ENG","title":"Synthetic"}),
+        capabilities: vec![],
+        writes: true,
+    };
+
+    // A grant added after admission does not authorize an already queued run.
+    switch(false).await?;
+    let first = question(1, "U2", "Create a test issue");
+    assert!(queue::admit(&p.app, &first).await?);
+    let old = p.take(Stage::Read).await?;
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    assert_eq!(review["allow_all"], true);
+    assert_eq!(review["available"], json!([]));
+    assert!(
+        crate::settings::approvals::reserve(&p.app, &old, &action, &Value::Null)
+            .await?
+            .is_none()
+    );
+    switch(true).await?;
+    assert!(
+        crate::settings::approvals::reserve(&p.app, &old, &action, &Value::Null)
+            .await?
+            .is_none()
+    );
+
+    // A fresh run with the grant can reserve once; revocation still blocks it.
+    let mut second = question(2, "U3", "Create a test issue");
+    second.root = "100.000002".into();
+    second.mention = true;
+    assert!(queue::admit(&p.app, &second).await?);
+    let granted = p.take(Stage::Read).await?;
+    switch(false).await?;
+    assert!(
+        crate::settings::approvals::reserve(&p.app, &granted, &action, &Value::Null)
+            .await?
+            .is_none()
+    );
+    switch(true).await?;
+    assert!(
+        crate::settings::approvals::reserve(&p.app, &granted, &action, &Value::Null)
+            .await?
+            .is_some()
+    );
+    assert!(
+        crate::settings::approvals::reserve(&p.app, &granted, &action, &Value::Null)
+            .await
+            .is_err()
+    );
+    assert_eq!(writes(&p), 0);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn channel_approval_exceptions_require_review_and_do_not_widen_grants(
     db: PgPool,
 ) -> Result<()> {

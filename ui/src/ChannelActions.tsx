@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Notice, useDashboard } from "./shared";
 import type { Channel } from "./types";
 
-type Review = { version: string; available: string[]; tools: string[] };
+type Review = { version: string; available: string[]; allow_all: boolean; tools: string[] };
 
 export function ChannelActions({ channel }: { channel: Channel }) {
   const [open, setOpen] = useState(false);
@@ -17,6 +17,7 @@ export function ChannelActions({ channel }: { channel: Channel }) {
 function Editor({ channel }: { channel: Channel }) {
   const { request, busy } = useDashboard();
   const [review, setReview] = useState<Review>();
+  const [allowAll, setAllowAll] = useState(true);
   const [tools, setTools] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -27,6 +28,7 @@ function Editor({ channel }: { channel: Channel }) {
       .then((r) => {
         if (live) {
           setReview(r);
+          setAllowAll(r.allow_all);
           setTools(r.tools);
         }
       })
@@ -44,9 +46,11 @@ function Editor({ channel }: { channel: Channel }) {
       const r = await request<Review>("channel/actions", {
         channel: channel.id,
         version: review?.version,
-        tools,
+        allow_all: allowAll,
+        tools: allowAll ? [] : tools,
       });
       setReview(r);
+      setAllowAll(r.allow_all);
       setTools(r.tools);
       setSaved(true);
     } catch (e) {
@@ -61,52 +65,54 @@ function Editor({ channel }: { channel: Channel }) {
   }
   if (!review) return <Notice error={error} message={error ? "" : "Loading approval settings…"} />;
   if (!review.available.length) return <small>No write tools are shared with this channel.</small>;
-  const all = review.available.every((t) => tools.includes(t));
+  const unchanged =
+    allowAll === review.allow_all &&
+    (allowAll || JSON.stringify([...tools].sort()) === JSON.stringify([...review.tools].sort()));
   return (
     <fieldset className="stack" disabled={busy || saving}>
       <legend>Write approvals · #{channel.name}</legend>
       <p>
-        By default, the requester approves each change privately. Everyone in this channel can run
-        checked tools without confirmation. Read access stays unchanged.
+        Hoot can run tools this channel already has write access to without asking first. Changing
+        this policy does not grant any new access.
       </p>
       <label className="row">
         <input
           type="checkbox"
           style={{ width: "auto" }}
-          checked={all}
-          onChange={(e) => change(e.target.checked ? review.available : [])}
+          checked={!allowAll}
+          onChange={(e) => {
+            setAllowAll(!e.target.checked);
+            change([]);
+          }}
         />
-        Allow all current write tools without approval
+        Require confirmation for writes
       </label>
-      {review.available.map((tool) => (
-        <label key={tool} className="row">
-          <input
-            type="checkbox"
-            style={{ width: "auto" }}
-            checked={tools.includes(tool)}
-            onChange={(e) =>
-              change(e.target.checked ? [...tools, tool] : tools.filter((t) => t !== tool))
-            }
-          />
-          <code>{tool}</code>
-        </label>
-      ))}
-      {tools.length > 0 && (
+      {!allowAll && <small>Optional: allow specific tools without confirmation.</small>}
+      {!allowAll &&
+        review.available.map((tool) => (
+          <label key={tool} className="row">
+            <input
+              type="checkbox"
+              style={{ width: "auto" }}
+              checked={tools.includes(tool)}
+              onChange={(e) =>
+                change(e.target.checked ? [...tools, tool] : tools.filter((t) => t !== tool))
+              }
+            />
+            <code>{tool}</code>
+          </label>
+        ))}
+      {(allowAll || tools.length > 0) && (
         <strong>
-          Any arguments are allowed within the existing grants. Selecting a dispatcher allows every
-          remote action it can reach.
+          Tools can act only within the channel’s grants. Allowing a dispatcher without confirmation
+          covers its permitted remote actions.
         </strong>
       )}
       <small>
-        Changes to channel access or plugin versions reset these exceptions. Clear all checkboxes to
-        restore approvals.
+        A change to channel access or a plugin version clears individual exceptions. This channel’s
+        confirmation setting stays in effect.
       </small>
-      <button
-        type="button"
-        className="button"
-        disabled={JSON.stringify([...tools].sort()) === JSON.stringify([...review.tools].sort())}
-        onClick={save}
-      >
+      <button type="button" className="button" disabled={unchanged} onClick={save}>
         Save write approvals
       </button>
       <Notice error={error} message={saved ? "Write approvals saved." : ""} />
