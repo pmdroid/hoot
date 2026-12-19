@@ -811,6 +811,88 @@ fn visual_message_posts_image_caption_alt_text_and_two_buttons_only() {
 }
 
 #[tokio::test]
+async fn working_indicator_falls_back_only_when_native_status_is_unavailable() -> Result<()> {
+    use axum::{Json, Router, extract::State, http::Uri};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Mock {
+        response: Value,
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+
+    async fn slack(State(mock): State<Mock>, uri: Uri, Json(body): Json<Value>) -> Json<Value> {
+        mock.calls
+            .lock()
+            .unwrap()
+            .push((uri.path().to_owned(), body));
+        Json(if uri.path() == "/agents.sessions.setStatus" {
+            mock.response
+        } else {
+            json!({"ok": true})
+        })
+    }
+
+    for (response, fallback, succeeds) in [
+        (json!({"ok":false,"error":"method_deprecated"}), true, true),
+        (json!({"ok":false,"error":"feature_disabled"}), true, true),
+        (json!({"ok":false,"error":"missing_scope"}), true, true),
+        (
+            json!({"ok":true,"warning":"missing_agent_session_stopped_event_subscription"}),
+            false,
+            true,
+        ),
+        (json!({"ok":false,"error":"no_permission"}), false, false),
+        (json!({"ok":false,"error":"fatal_error"}), false, false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let calls = Arc::new(Mutex::new(vec![]));
+        let mock = Mock {
+            response: response.clone(),
+            calls: calls.clone(),
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(slack).with_state(mock)).await
+        });
+        let mut client = new(
+            reqwest::Client::builder().no_proxy().build()?,
+            Arc::new(crate::fixtures::config()),
+        );
+        client.test_api = Some(base);
+        let job = crate::fixtures::job(ROOT);
+        for (label, state) in [("is working…", "processing"), ("", "active")] {
+            assert_eq!(
+                client.working(&job, label).await.is_ok(),
+                succeeds,
+                "{response}"
+            );
+            let mut observed = calls.lock().unwrap();
+            assert_eq!(
+                observed[0],
+                (
+                    "/agents.sessions.setStatus".to_owned(),
+                    json!({"channel_id": job.channel, "thread_ts": ROOT, "status": state, "initiator_user_id": job.actor})
+                )
+            );
+            if fallback {
+                assert_eq!(
+                    observed[1],
+                    (
+                        "/assistant.threads.setStatus".to_owned(),
+                        json!({"channel_id": job.channel, "thread_ts": ROOT, "status": label})
+                    )
+                );
+            }
+            assert_eq!(observed.len(), if fallback { 2 } else { 1 }, "{response}");
+            observed.clear();
+        }
+        server.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn web_api_uploads_privately_posts_inline_and_downloads_by_direct_message() -> Result<()> {
     use axum::{Json, Router, body::Bytes, extract::State, http::Uri};
     use std::sync::{Arc, Mutex};
