@@ -55,6 +55,17 @@ use store::{Outcome, Receipt, Store};
 pub(crate) const SHARED: &str = "shared";
 const MAX_TEXT: usize = 256;
 const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
+const PAWS_ISSUES_ROUTE: &str = "/api/integrations/hoot/v1/issues";
+
+fn paws_create(plugin: &str, operation: &str, op: &Operation) -> bool {
+    plugin == "paws"
+        && operation == "create"
+        && op.access == Access::Write
+        && op.method == "POST"
+        && op.route == PAWS_ISSUES_ROUTE
+        && op.mcp.is_none()
+        && op.graphql.is_none()
+}
 
 static APPROVALS: LazyLock<Approvals> = LazyLock::new(|| {
     policy::parse(include_str!("broker/approved.json")).expect("invalid reviewed approvals")
@@ -650,6 +661,18 @@ impl Broker {
                 "MCP requests require an MCP operation"
             );
         }
+        if paws_create(&declaration.plugin, operation, op) {
+            ensure!(
+                body.as_ref()
+                    .and_then(Value::as_object)
+                    .is_some_and(|body| {
+                        body.len() == 2
+                            && body.get("title").is_some_and(Value::is_string)
+                            && body.get("description").is_some_and(Value::is_string)
+                    }),
+                "unexpected issue brief fields"
+            );
+        }
         if let Some(body) = &body {
             ensure!(
                 serde_json::to_vec(body)?.len() <= MAX_BODY,
@@ -772,7 +795,8 @@ impl Broker {
                 }
                 Access::Write => {
                     let receipt = &confirmation.expect("checked above").receipt;
-                    self.write(&planned, connection, receipt, &headers).await?
+                    self.write(&mut planned, connection, receipt, &headers)
+                        .await?
                 }
             };
             self.check().await?;
@@ -896,7 +920,7 @@ impl Broker {
 
     async fn write(
         &self,
-        planned: &Planned,
+        planned: &mut Planned,
         connection: &str,
         receipt: &str,
         headers: &[(String, Zeroizing<String>)],
@@ -912,6 +936,19 @@ impl Broker {
             })
             .await?;
         self.check().await?;
+        let op = self
+            .registry
+            .get(&planned.plugin)?
+            .operations
+            .get(&planned.operation)
+            .context("undeclared operation")?;
+        if paws_create(&planned.plugin, &planned.operation, op) {
+            // This metadata does not change the approved issue brief or its
+            // digest. The same single-use receipt always produces one key.
+            let request_id = state_digest(&format!("hoot/paws-create/v1:{receipt}"));
+            planned.body.as_mut().context("missing issue brief")?["request_id"] =
+                Value::String(request_id);
+        }
         let result = self.send(planned, headers).await.map(|p| p.0);
         let outcome = match &result {
             Ok(_) => Outcome::Succeeded,
