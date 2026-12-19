@@ -44,7 +44,14 @@ function issue(data: unknown, expected?: string) {
   return { identifier: key, status, url };
 }
 
+const hostOnly = () => {
+  throw new Error("Host-only account linking");
+};
+
 export default defineHttpPlugin("paws", {
+  link_start: { plan: hostOnly, project: hostOnly },
+  link_exchange: { plan: hostOnly, project: hostOnly },
+  link_revoke: { plan: hostOnly, project: hostOnly },
   connection: {
     project: (data) => {
       if (data?.ok !== true) throw new Error("Paws rejected the integration token");

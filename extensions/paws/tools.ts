@@ -28,7 +28,7 @@ const tools = defineTools({
   displayName: "Paws",
   description: "Delegate implementation to Paws and read its current issue status.",
   instructions:
-    "Start work only on explicit request. Include the implementation and acceptance criteria, never private thread history or secrets. The requester must confirm. Delegated is not running, completion is not merge, and only report an observed status. After an uncertain start, reconcile in Paws instead of retrying.",
+    "Start work only on explicit request. Include the implementation and acceptance criteria, never private thread history or secrets. Hoot uses the requester’s personal authorization and channel approval policy. Delegated is not running, completion is not merge, and only report an observed status. After an uncertain start, reconcile in Paws instead of retrying.",
   tools: [
     tool({
       name: "issue_status",
@@ -46,7 +46,7 @@ const tools = defineTools({
       access: "write",
       capabilities: ["delegate"],
       description:
-        "Create a new Linear issue in this channel's connected Paws project and delegate it for implementation. Hoot shows the exact title and implementation brief for confirmation first.",
+        "Create a new Linear issue in this channel's connected Paws project and delegate it for implementation. Hoot uses the requester’s linked account and channel approval policy.",
       input: z.strictObject({
         title: line(100).describe("Short implementation title, at most 100 UTF-8 bytes."),
         description: line(480).describe(

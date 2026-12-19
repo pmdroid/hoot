@@ -18,5 +18,8 @@ export default defineAccess({
       maxBytes: 4096,
     }),
     create: http.post("write", origin, base + "/issues", { maxBytes: 4096 }),
+    link_start: http.post("write", origin, base + "/links/start", { maxBytes: 4096 }),
+    link_exchange: http.post("write", origin, base + "/links/exchange", { maxBytes: 4096 }),
+    link_revoke: http.post("write", origin, base + "/links/revoke", { maxBytes: 4096 }),
   },
 });

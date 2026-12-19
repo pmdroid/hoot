@@ -79,7 +79,6 @@ pub(super) async fn configure(
     let w:Workspace=sqlx::query_as("SELECT * FROM channel_workspace WHERE team_id=$1 AND generation=$2 AND channel=$3 AND active")
       .bind(&app.config.team_id).bind(app.config.generation).bind(channel).fetch_one(&mut *tx).await?;
     let mut available = catalog.tools.write_names(&w);
-    available.retain(|name| name != "paws/paws_start_work");
     // Individual remote targets come from operator-approved Slack previews,
     // never from a browser-supplied tool name.
     for tool in &cur.tools {
@@ -116,14 +115,8 @@ fn key(call: &Invocation, target: &Value) -> String {
     path
 }
 
-fn requires_confirmation(call: &Invocation) -> bool {
-    // Starting Paws can spend runner capacity and publish code. Keep the
-    // requester in the loop even in channels that auto-allow other writes.
-    call.plugin == "paws" && call.operation == "create"
-}
-
 pub(crate) async fn button(app: &App, j: &Job, call: &Invocation, target: &Value) -> Option<Value> {
-    if requires_confirmation(call) || app.tools.watch(call) {
+    if app.tools.watch(call) {
         return None;
     }
     let mut db = app.db.acquire().await.ok()?;
@@ -144,7 +137,6 @@ pub(crate) async fn remember(
     let mut tx = app.db.begin().await?;
     let mut cur = current(&mut tx, app, &j.channel).await?;
     if !crate::actions::admin(&mut tx, j).await?
-        || requires_confirmation(call)
         || button["version"] != cur.tag()
         || button["tool"] != key(call, target)
         || app.tools.watch(call)
@@ -166,7 +158,6 @@ pub(crate) async fn reserve(
     target: &Value,
 ) -> anyhow::Result<Option<Uuid>> {
     if !call.writes
-        || requires_confirmation(call)
         || app.tools.watch(call)
         || j.watch_parent.is_some()
         || j.edit_of.is_some()

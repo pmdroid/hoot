@@ -14,6 +14,7 @@ export default defineSetup({
   guide: [
     "Use a dedicated Paws integration token scoped to the intended Linear project.",
     "Test the token and save the connection. The test does not start work.",
+    "Each requester links their own Paws account before their first write.",
     "Share it only with channels whose members may see that project. Grant write access only where members may delegate work.",
   ],
   auth: [
