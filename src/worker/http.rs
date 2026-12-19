@@ -13,6 +13,40 @@ fn plugin_failure(e: &anyhow::Error, fallback: Failure) -> Failure {
         .or_else(|| e.downcast_ref::<Failure>().copied())
         .unwrap_or(fallback)
 }
+
+fn paws_issue_link(call: &Invocation, data: &Value, fallback: String) -> String {
+    if call.plugin != "paws" || !matches!(call.operation.as_str(), "create" | "status") {
+        return fallback;
+    }
+    // The protected API URL is not a customer-facing link. Register only the
+    // canonical Linear issue URL of the verified result as evidence.
+    let Some(raw) = data["url"].as_str() else {
+        return String::new();
+    };
+    let Some(key) = data["identifier"].as_str() else {
+        return String::new();
+    };
+    let Some(rest) = raw.strip_prefix("https://linear.app/") else {
+        return String::new();
+    };
+    let Some((workspace, issue)) = rest.split_once("/issue/") else {
+        return String::new();
+    };
+    if (1..=100).contains(&workspace.len())
+        && workspace
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && issue == key
+        && (1..=43).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        raw.to_owned()
+    } else {
+        String::new()
+    }
+}
 use serde_json::{Value, json};
 
 struct Scope {
@@ -468,6 +502,7 @@ pub(super) async fn run(
     };
     let live = super::plugin_scope(app, job, call).await?;
     app.tools.verify_http(call, &live, Some(&data))?;
+    let link = paws_issue_link(call, &data, link);
     if origin.is_some() && data["isError"] != true && data["is_error"] != true {
         let catalog = reads.and_then(|r| r.take_metadata(&call.plugin));
         for (kind, value) in [("catalog", catalog), ("route", route.map(Value::String))] {

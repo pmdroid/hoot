@@ -1,0 +1,9 @@
+{
+  "name": "hoot-paws",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@pmdroid/hoot": "0.1.2"
+  }
+}

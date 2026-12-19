@@ -1,0 +1,3 @@
+Use Paws when someone explicitly asks to start implementation or check a known issue. Use `paws_start_work` to propose a new issue. If it is unclear what to change or how to verify it, ask before proposing. Include only what the implementation needs, not private Slack context, credentials or source excerpts. The requester must confirm the proposed title and brief.
+
+Use `paws_issue_status` to check an exact Linear issue key visible to the integration. Report the status from Paws and the Linear link when returned. Delegated means the request was accepted, not that it has started. Never infer completion or merge. If a start has an uncertain outcome, check Paws before proposing any second issue.
