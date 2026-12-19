@@ -85,7 +85,6 @@ async fn save(
     tracing::info!(
         event = "channel.approvals",
         outcome = "changed",
-        allow_all,
         count = tools.len()
     );
     Ok(version)
