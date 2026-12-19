@@ -1619,8 +1619,11 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL and extensions/paws/build.sh"]
 async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -> Result<()> {
+    use crate::paws_webhooks::{self, ISSUE, issue_event, send_fixture_event};
     use base64::{Engine, engine::general_purpose::STANDARD};
     let mut p = Pilot::new(db.clone()).await?;
+    let notification_config = Arc::new(paws_webhooks::fixture_settings());
+    p.app.paws_notifications = Some(notification_config.clone());
     let bytes = std::fs::read("extensions/paws/plugin.hoot")?;
     let local = |bytes: &[u8]| json!({"kind":"local","bytes":STANDARD.encode(bytes)});
     let staged = p.post("/api/apps/stage", local(&bytes)).await?;
@@ -1656,6 +1659,9 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
     let revokes_grant = user_grant.clone();
     let revokes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let revoke_calls = revokes.clone();
+    let live_link = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let check_link = live_link.clone();
+    let check_grant = user_grant.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     let router = axum::Router::new()
@@ -1692,6 +1698,18 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
                 }
             }
         ))
+        .route("/api/integrations/hoot/v1/links/current", axum::routing::get(
+            move |headers: HeaderMap| {
+                let valid = check_link.load(Ordering::SeqCst);
+                let grant = check_grant.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
+                    assert_eq!(headers["x-paws-user-grant"], grant);
+                    if valid { (StatusCode::OK, axum::Json(json!({"valid":true}))) }
+                    else { (StatusCode::UNAUTHORIZED, axum::Json(json!({}))) }
+                }
+            }
+        ))
         .route("/api/integrations/hoot/v1/links/revoke", axum::routing::post(
             move |headers: HeaderMap| {
                 let grant = revokes_grant.clone();
@@ -1711,8 +1729,11 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
                 async move {
                     assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
                     assert_eq!(headers["x-paws-user-grant"], grant);
-                    writes.lock().unwrap().push(body);
+                    let mut writes = writes.lock().unwrap();
+                    writes.push(body);
+                    let issue_id = if writes.len() == 1 { ISSUE } else { "6f66e684-fd29-4b17-89b2-e6be5fb24ff2" };
                     axum::Json(json!({
+                        "issue_id":issue_id,
                         "identifier":"DEMO-41","status":"delegated","url":"https://linear.app/demo/issue/DEMO-41"
                     }))
                 }
@@ -1879,6 +1900,52 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
     let request_id = crate::broker::state_digest(&format!("hoot/paws-create/v1:{receipt}"));
     expected["request_id"] = json!(request_id);
     assert_eq!(*starts.lock().unwrap(), vec![expected]);
+    let event = issue_event();
+    for _ in 0..2 {
+        assert_eq!(
+            send_fixture_event(&p.app, &event).await,
+            StatusCode::ACCEPTED
+        );
+    }
+    paws_webhooks::drain(&p.app, &notification_config).await?;
+    paws_webhooks::drain(&p.app, &notification_config).await?;
+    assert_eq!(*p.slack.paws_notices.lock().unwrap(), vec![(
+        "U2".into(),
+        "Your Paws pull request is ready for review: https://github.com/demo/public-repo/pull/2".into(),
+    )]);
+    let mut question = event.clone();
+    question["id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAC");
+    question["type"] = json!("question.opened");
+    question["data"] = json!({
+        "issue_id":ISSUE,"issue_key":"DEMO-2","url":"https://linear.app/demo/issue/DEMO-2",
+        "question_id":"question_1"
+    });
+    assert_eq!(
+        send_fixture_event(&p.app, &question).await,
+        StatusCode::ACCEPTED
+    );
+    paws_webhooks::drain(&p.app, &notification_config).await?;
+    {
+        let notices = p.slack.paws_notices.lock().unwrap();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[1].0, "U2");
+        assert!(
+            notices[1]
+                .1
+                .contains("https://linear.app/demo/issue/DEMO-2")
+        );
+        assert!(!notices[1].1.contains("question_1"));
+    }
+    let mut remotely_revoked = event.clone();
+    remotely_revoked["id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAA");
+    live_link.store(false, Ordering::SeqCst);
+    assert_eq!(
+        send_fixture_event(&p.app, &remotely_revoked).await,
+        StatusCode::ACCEPTED
+    );
+    paws_webhooks::drain(&p.app, &notification_config).await?;
+    assert_eq!(p.slack.paws_notices.lock().unwrap().len(), 2);
+    live_link.store(true, Ordering::SeqCst);
     p.providers.choices.lock().unwrap().extend([
         batch(&[("paws_issue_status", json!({"identifier":"DEMO-41"}))]),
         smart_reply("DEMO-41 is verifying."),
@@ -1889,7 +1956,9 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
         prompts.contains("verifying") && prompts.contains("https://linear.app/demo/issue/DEMO-41")
     );
     assert!(!prompts.contains("fixture-secret-paws") && !prompts.contains(request_id.as_str()));
-    assert!(!prompts.contains(&user_grant) && !prompts.contains(&invite));
+    assert!(
+        !prompts.contains(&user_grant) && !prompts.contains(&invite) && !prompts.contains(ISSUE)
+    );
     let policy = p
         .post("/api/channel/actions", json!({"channel":"C1"}))
         .await?;
@@ -1919,6 +1988,14 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
         .await?;
     assert_eq!(unlinked.status(), StatusCode::OK);
     assert_eq!(revokes.load(Ordering::SeqCst), 1);
+    let mut locally_revoked = event;
+    locally_revoked["id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAB");
+    assert_eq!(
+        send_fixture_event(&p.app, &locally_revoked).await,
+        StatusCode::ACCEPTED
+    );
+    paws_webhooks::drain(&p.app, &notification_config).await?;
+    assert_eq!(p.slack.paws_notices.lock().unwrap().len(), 2);
     p.providers.choices.lock().unwrap().extend([
         batch(&[(
             "paws_start_work",
@@ -1933,7 +2010,7 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
     // Reviewing a moved destination is not authorization to send it the old
     // instance's token. Disconnect the Paws app before approving that update.
     let mut moved: Value = serde_json::from_slice(&bytes)?;
-    moved["manifest.json"]["version"] = json!("1.1.1");
+    moved["manifest.json"]["version"] = json!("1.2.1");
     let access = &mut moved["manifest.json"]["access"]["plugins"][0];
     access["origins"] = json!(["https://other-paws.example.test"]);
     for operation in access["operations"].as_object_mut().unwrap().values_mut() {

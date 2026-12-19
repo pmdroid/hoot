@@ -497,6 +497,20 @@ pub(super) async fn run(
         ),
         None => (broker, None),
     };
+    let notice_receipt = if let (Some(id), Some((_, receipt))) = (personal_id, commit) {
+        crate::paws_webhooks::reserve_origin(app, job, grant, receipt, id)
+            .await
+            .map_err(|_| failed)?
+            .then_some(receipt)
+    } else {
+        None
+    };
+    let issue_id = Arc::new(std::sync::Mutex::new(None));
+    let broker = if notice_receipt.is_some() {
+        broker.observe_paws_issue(issue_id.clone())
+    } else {
+        broker
+    };
     let mut data = match broker
         .execute_observed(
             plan,
@@ -564,6 +578,17 @@ pub(super) async fn run(
     };
     let live = super::plugin_scope(app, job, call).await?;
     app.tools.verify_http(call, &live, Some(&data))?;
+    let issue_id = issue_id.lock().ok().and_then(|id| *id);
+    if let (Some(receipt), Some(issue_id)) = (notice_receipt, issue_id) {
+        // The issue was already created; a failed binding must not be
+        // reported as a failed write that could prompt a duplicate.
+        if crate::paws_webhooks::bind_origin(app, receipt, issue_id)
+            .await
+            .is_err()
+        {
+            tracing::warn!(event = "paws.notice", reason = "origin_binding_failed");
+        }
+    }
     let link = paws_issue_link(call, &data, link);
     if origin.is_some() && data["isError"] != true && data["is_error"] != true {
         let catalog = reads.and_then(|r| r.take_metadata(&call.plugin));

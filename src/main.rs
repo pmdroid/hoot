@@ -132,6 +132,7 @@ async fn serve(app: App, tls: Option<RustlsConfig>, schedule: bool) -> Result<()
     );
     let (drain, _) = tokio::sync::watch::channel(());
     let mut workers = JoinSet::new();
+    workers.spawn(hoot::paws_webhooks::run(app.clone(), drain.subscribe()).in_current_span());
     let mut summarizing = app.clone();
     summarizing.providers = std::sync::Arc::new(hoot::providers::new(app.http.clone()));
     workers.spawn(worker::run_summaries(summarizing, drain.subscribe()).in_current_span());
