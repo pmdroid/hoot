@@ -34,6 +34,17 @@ impl Pilot {
             .execute(&pilot.app.db)
             .await?;
         fixtures::activate_channel(&pilot.app).await;
+        // Existing scenarios exercise channels that explicitly require approval.
+        // Default-policy scenarios use fresh() and have no saved override.
+        let review = pilot
+            .post("/api/channel/actions", json!({"channel":"C1"}))
+            .await?;
+        pilot
+            .post(
+                "/api/channel/actions",
+                json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[]}),
+            )
+            .await?;
         Ok(pilot)
     }
     async fn fresh(pool: PgPool) -> Result<Self> {
