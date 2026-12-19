@@ -1,0 +1,11 @@
+{
+  "body": "{\"id\":\"c9d59ed5c0a431544c607f348c50b61e4981f9d894d31b730a42c0e8d6bc9b14\",\"data\":{\"url\":\"https://linear.app/issue/EX-1\",\"issue_id\":\"22222222-2222-4222-8222-222222222222\",\"issue_key\":\"EX-1\",\"question_id\":\"q1\"},\"type\":\"question.opened\",\"version\":1,\"project_id\":\"11111111-1111-4111-8111-111111111111\",\"occurred_at\":\"1970-01-01T00:00:00.002Z\",\"workspace_id\":\"7c6ab024-7f9f-46bf-a0a7-c0246b595201\"}",
+  "headers": {
+    "content-type": "application/json",
+    "host": "hook.example.com",
+    "paws-webhook-id": "c9d59ed5c0a431544c607f348c50b61e4981f9d894d31b730a42c0e8d6bc9b14",
+    "paws-webhook-signature": "v1=bbbfd62a3533d579351441dc837dfa6a16819513eaf235343c1d3056207a715a",
+    "paws-webhook-subscription": "subscription_1",
+    "paws-webhook-timestamp": "1000"
+  }
+}

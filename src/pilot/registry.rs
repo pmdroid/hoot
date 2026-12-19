@@ -1917,23 +1917,22 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
     question["id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAC");
     question["type"] = json!("question.opened");
     question["data"] = json!({
-        "issue_id":ISSUE,"issue_key":"DEMO-2","url":"https://linear.app/demo/issue/DEMO-2",
+        "issue_id":ISSUE,"issue_key":"DEMO-2","url":"https://linear.app/issue/DEMO-2",
         "question_id":"question_1"
     });
-    assert_eq!(
-        send_fixture_event(&p.app, &question).await,
-        StatusCode::ACCEPTED
-    );
+    for _ in 0..2 {
+        assert_eq!(
+            send_fixture_event(&p.app, &question).await,
+            StatusCode::ACCEPTED
+        );
+    }
+    paws_webhooks::drain(&p.app, &notification_config).await?;
     paws_webhooks::drain(&p.app, &notification_config).await?;
     {
         let notices = p.slack.paws_notices.lock().unwrap();
         assert_eq!(notices.len(), 2);
         assert_eq!(notices[1].0, "U2");
-        assert!(
-            notices[1]
-                .1
-                .contains("https://linear.app/demo/issue/DEMO-2")
-        );
+        assert!(notices[1].1.contains("https://linear.app/issue/DEMO-2"));
         assert!(!notices[1].1.contains("question_1"));
     }
     let mut remotely_revoked = event.clone();

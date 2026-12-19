@@ -220,8 +220,13 @@ fn validate(s: &Settings, event: &Envelope) -> Result<()> {
                 && d.question_id.as_deref().is_some_and(opaque)
                 && d.url
                     .strip_prefix("https://linear.app/")
-                    .and_then(|rest| rest.split_once("/issue/"))
-                    .is_some_and(|(slug, key)| opaque(slug) && key == d.issue_key)
+                    .is_some_and(|path| {
+                        // Paws emits the workspace-less /issue/{key} link in v1.
+                        path.strip_prefix("issue/") == Some(d.issue_key.as_str())
+                            || path
+                                .split_once("/issue/")
+                                .is_some_and(|(slug, key)| opaque(slug) && key == d.issue_key)
+                    })
         }
         _ => false,
     };
@@ -603,8 +608,49 @@ mod tests {
         question["data"] = json!({"issue_id":ISSUE,"issue_key":"DEMO-2",
             "url":"https://linear.app/demo/issue/DEMO-2","question_id":"question_1"});
         assert!(validate(&s, &serde_json::from_value(question.clone()).unwrap()).is_ok());
+        for raw in [
+            "https://linear.app/issue/DEMO-3",
+            "https://linear.app/issue/DEMO-2?private=1",
+            "https://linear.app/issue/DEMO-2#comment",
+            "https://linear.app/issue/DEMO-2/extra",
+            "https://linear.app/demo/issue/DEMO-3",
+            "https://linear.app/other/demo/issue/DEMO-2",
+            "https://linear.app.example/issue/DEMO-2",
+        ] {
+            question["data"]["url"] = json!(raw);
+            assert!(validate(&s, &serde_json::from_value(question.clone()).unwrap()).is_err());
+        }
+        question["data"]["url"] = json!("https://linear.app/issue/DEMO-2");
+        assert!(validate(&s, &serde_json::from_value(question.clone()).unwrap()).is_ok());
         question["project_id"] = json!("different");
         assert!(validate(&s, &serde_json::from_value(question).unwrap()).is_err());
+    }
+
+    #[test]
+    fn accepts_signed_question_captured_from_paws_v1() {
+        // Captured from the Paws workspaceWebhookDeliverer lifecycle fixture
+        // and signed by Paws postWebhook with the fixed synthetic test key.
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/paws-question-opened-v1.json"
+        ))
+        .unwrap();
+        let body = fixture["body"].as_str().unwrap();
+        let event: Envelope = serde_json::from_str(body).unwrap();
+        let mut s = settings();
+        s.workspace = event.workspace_id.clone().unwrap();
+        s.project = event.project_id.clone().unwrap();
+        let mut headers = HeaderMap::new();
+        for key in [SUB, ID, WHEN, SIGNATURE] {
+            headers.insert(
+                key,
+                HeaderValue::from_str(fixture["headers"][key].as_str().unwrap()).unwrap(),
+            );
+        }
+        assert_eq!(
+            authenticated(&s, &headers, body.as_bytes(), 1_000).unwrap(),
+            event.id
+        );
+        validate(&s, &event).unwrap();
     }
 
     #[sqlx::test(migrations = "./migrations")]
