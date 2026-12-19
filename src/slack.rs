@@ -738,20 +738,44 @@ impl Client {
                 return Ok(());
             }
             Ok((status, data)) => {
-                let error = data["error"].as_str().unwrap_or("");
-                status == reqwest::StatusCode::NOT_FOUND
-                    || matches!(
-                        error,
-                        "unknown_method"
-                            | "method_not_found"
-                            | "deprecated_endpoint"
-                            | "feature_disabled"
-                            | "missing_scope"
-                            | "not_allowed_token_type"
-                            | "invalid_arguments"
-                    )
+                let reason = if status == StatusCode::NOT_FOUND {
+                    Some("endpoint_not_found")
+                } else {
+                    match data["error"].as_str() {
+                        Some("unknown_method" | "method_not_found") => Some("endpoint_not_found"),
+                        Some("deprecated_endpoint" | "method_deprecated") => {
+                            Some("endpoint_deprecated")
+                        }
+                        Some("feature_disabled") => Some("feature_disabled"),
+                        Some("missing_scope" | "not_allowed_token_type") => {
+                            Some("native_capability_unavailable")
+                        }
+                        Some("invalid_arguments") => Some("native_arguments_rejected"),
+                        _ => None,
+                    }
+                };
+                tracing::debug!(
+                    event = "slack.status",
+                    outcome = if reason.is_some() {
+                        "fallback"
+                    } else {
+                        "rejected"
+                    },
+                    reason = reason.unwrap_or("native_not_confirmed"),
+                    status = status.as_u16(),
+                    "Slack native working status not applied"
+                );
+                reason.is_some()
             }
-            Err(_) => false,
+            Err(_) => {
+                tracing::debug!(
+                    event = "slack.status",
+                    outcome = "unavailable",
+                    reason = "native_transport_unconfirmed",
+                    "Slack native status transport unavailable"
+                );
+                false
+            }
         };
         if !fallback_required {
             anyhow::bail!("session status unavailable");
