@@ -505,6 +505,7 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
 ) -> Result<()> {
     let (p, _, log) = fixture(db.clone()).await?;
     p.slack.supports_choices.store(true, Ordering::Relaxed);
+    p.slack.durable_approvals.store(true, Ordering::Relaxed);
     choose(
         &p,
         "http_fixture_detail",
@@ -519,14 +520,14 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
     let (channel, actor, root, blocks) = p.slack.choice_cards.lock().unwrap()[0].clone();
     assert_eq!(
         (&channel, &actor, &root),
-        (&first.channel, &first.actor, &first.root)
+        (&format!("D{}", first.actor), &first.actor, &first.root)
     );
     assert_eq!(blocks[1]["elements"][0]["options"][1]["value"], "1");
     assert!(!blocks.to_string().contains("\"p1\""));
     assert!(p.slack.sent.lock().unwrap().is_empty());
     let mut click = json!({
         "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U2"},
-        "container":{"type":"message","is_ephemeral":true,"channel_id":"C1","thread_ts":root,"message_ts":"123.000999"},
+        "container":{"type":"message","is_ephemeral":false,"channel_id":"DU1","message_ts":"123.000999"},
         "actions":[{"type":"static_select","action_id":"hoot_choose","block_id":blocks[1]["block_id"],"selected_option":{"value":"1"}}]
     });
     crate::slack::commit(
@@ -536,6 +537,21 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
     .await?;
     assert!(queue::claim(&p.app).await?.is_none());
     click["user"]["id"] = json!("U1");
+    click["container"]["channel_id"] = json!("C1");
+    crate::slack::commit(
+        &p.app,
+        &json!({"type":"interactive","envelope_id":"channel-click","payload":click}),
+    )
+    .await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert_eq!(
+        sqlx::query_as::<_, (String, String)>("SELECT mcp_delivery_channel,mcp_message_ts FROM queue_runs WHERE id=$1 AND token IS NULL")
+            .bind(first.id).fetch_one(&db).await?,
+        ("DU1".into(),"123.000999".into())
+    );
+    // There is no dependency on an open Slack window or in-memory card state.
+    p.slack.choice_cards.lock().unwrap().clear();
+    click["container"]["channel_id"] = json!("DU1");
     click["container"]["message_ts"] = json!("123.000998");
     crate::slack::commit(
         &p.app,
@@ -594,6 +610,8 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
             .await?,
         1
     );
+    // Exercise the existing thread text confirmation path for the later write.
+    p.slack.durable_approvals.store(false, Ordering::Relaxed);
     choose(
         &p,
         "http_fixture_create",

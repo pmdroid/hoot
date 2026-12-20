@@ -353,7 +353,7 @@ pub trait Slack: Send + Sync {
         self.ephemeral(&job.channel, &job.actor, Some(&job.root), text)
             .await
     }
-    async fn choice_prompt(&self, _job: &Job, _blocks: &serde_json::Value) -> Delivery {
+    async fn choice_prompt(&self, _job: &Job, _dm: &str, _blocks: &serde_json::Value) -> Delivery {
         Delivery::Rejected
     }
     async fn ephemeral(

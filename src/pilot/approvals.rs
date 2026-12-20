@@ -880,6 +880,7 @@ async fn linear_preview_keeps_project_choice_while_waiting_for_team(db: PgPool) 
     let p = Pilot::new(db.clone()).await?;
     p.connected().await?;
     p.slack.supports_choices.store(true, Ordering::Relaxed);
+    p.slack.durable_approvals.store(true, Ordering::Relaxed);
     let prepare = |args: Value, result: Value| {
         p.providers
             .choices
@@ -891,7 +892,7 @@ async fn linear_preview_keeps_project_choice_while_waiting_for_team(db: PgPool) 
     let selection = |block: Value| {
         json!({"type":"interactive","envelope_id":"picker",
         "payload":{"type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U2"},
-        "container":{"type":"message","is_ephemeral":true,"channel_id":"C1","thread_ts":"100.000001","message_ts":"123.000999"},
+        "container":{"type":"message","is_ephemeral":false,"channel_id":"DU2","message_ts":"123.000999"},
         "actions":[{"type":"static_select","action_id":"hoot_choose","block_id":block,"selected_option":{"value":"0"}}]}})
     };
     prepare(

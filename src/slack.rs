@@ -1045,28 +1045,23 @@ impl Slack for Client {
         read(self.api_post("chat.postEphemeral").json(&body)).await?;
         Ok(())
     }
-    async fn choice_prompt(&self, job: &Job, blocks: &Value) -> Delivery {
-        if !valid_id(&job.channel, "C") || !valid_id(&job.actor, "UW") || !timestamp(&job.root) {
+    async fn choice_prompt(&self, job: &Job, dm: &str, blocks: &Value) -> Delivery {
+        if !valid_id(&job.channel, "C") || !valid_id(dm, "D") || !timestamp(&job.root) {
             return Delivery::Rejected;
         }
-        let send = self.api_post("chat.postEphemeral").json(&json!({
-            "channel":job.channel,"user":job.actor,"thread_ts":job.root,
-            "text":"Hoot needs your choice to continue.","unfurl_links":false,"unfurl_media":false,
-            "blocks":blocks
+        let Some(mut blocks) = blocks.as_array().cloned() else {
+            return Delivery::Rejected;
+        };
+        let root = job.root.replace('.', "");
+        blocks.push(json!({"type":"context","elements":[{"type":"mrkdwn",
+            "text":format!("<https://app.slack.com/archives/{}/p{root}|Original request>",job.channel)}]}));
+        let send = self.api_post("chat.postMessage").json(&json!({
+            "channel":dm,"text":"Hoot needs your choice to continue.","unfurl_links":false,
+            "unfurl_media":false,"blocks":blocks
         }));
         match request(send).await {
-            Ok((status, _)) if status == StatusCode::TOO_MANY_REQUESTS => Delivery::Retry,
-            Ok((status, body)) if status.is_success() && body["ok"] == true => body["message_ts"]
-                .as_str()
-                .filter(|s| timestamp(s))
-                .map(|s| Delivery::Sent(s.to_owned()))
-                .unwrap_or(Delivery::Uncertain),
-            Ok((status, body))
-                if status.is_client_error() || (status.is_success() && body["ok"] == false) =>
-            {
-                Delivery::Rejected
-            }
-            _ => Delivery::Uncertain,
+            Ok((status, body)) => delivery(status, &body, dm),
+            Err(_) => Delivery::Uncertain,
         }
     }
     async fn ephemeral(

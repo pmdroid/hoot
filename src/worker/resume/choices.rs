@@ -248,6 +248,12 @@ pub(in crate::worker) async fn offer_choices(
             private_fallback(app, job, &backup).await?;
             return Ok(true);
         };
+        let Some(dm) = app.slack.approval_dm(&job.actor).await else {
+            private_fallback(app, job, &backup).await?;
+            return Ok(true);
+        };
+        super::super::authorized(app, job, &[Operation::Deliver]).await?;
+        super::super::plugin_scope(app, job, call).await?;
         let ticket = Uuid::new_v4();
         let pending = Pending {
             call: call.clone(),
@@ -258,7 +264,7 @@ pub(in crate::worker) async fn offer_choices(
         let sealed = crate::visuals::seal(&app.config, job.id, &format!("mcp:{ticket}"), &bytes)?;
         let ready = sqlx::query(
             "UPDATE queue_runs SET mcp_ticket=$3,mcp_sealed=$4,mcp_options=$5,
-                mcp_choice=NULL,mcp_selected=NULL,mcp_message_ts=NULL,
+                mcp_choice=NULL,mcp_selected=NULL,mcp_message_ts=NULL,mcp_delivery_channel=$7,
                 mcp_until=least(expires_at,clock_timestamp()+interval '15 minutes')
             WHERE id=$1 AND token=$2 AND stage='read' AND edit_of IS NULL
               AND lease_until>clock_timestamp()
@@ -272,13 +278,14 @@ pub(in crate::worker) async fn offer_choices(
         .bind(sealed)
         .bind(pending.prompt.choices.len() as i16)
         .bind(previous)
+        .bind(&dm)
         .execute(&app.db)
         .await?
         .rows_affected();
         anyhow::ensure!(ready == 1, "choice lease lost");
         match app
             .slack
-            .choice_prompt(job, &pending.prompt.blocks(ticket))
+            .choice_prompt(job, &dm, &pending.prompt.blocks(ticket))
             .await
         {
             crate::Delivery::Sent(ts) => {
@@ -310,7 +317,11 @@ pub(in crate::worker) async fn offer_choices(
 fn payload(p: &Value, action: &Value) -> Option<(Uuid, i16)> {
     if p["type"] != "block_actions"
         || p["container"]["type"] != "message"
-        || p["container"]["is_ephemeral"] != true
+        || p["container"]["is_ephemeral"] == true
+        || !p["container"]["thread_ts"].is_null()
+        || !p["container"]["channel_id"]
+            .as_str()
+            .is_some_and(|channel| crate::slack::valid_id(channel, "D"))
         || action["type"] != "static_select"
     {
         return None;
@@ -329,19 +340,24 @@ pub(super) async fn click(app: &App, p: &Value, action: &Value) -> Result<bool> 
     let Some((ticket, index)) = payload(p, action) else {
         return Ok(true);
     };
-    if p["team"]["id"] != app.config.team_id || p["api_app_id"] != app.config.app_id {
+    if p["team"]["id"] != app.config.team_id
+        || p["api_app_id"] != app.config.app_id
+        || p["message"]
+            .get("user")
+            .is_some_and(|user| user != &app.config.bot_user_id)
+    {
         return Ok(true);
     }
     let saved = sqlx::query("UPDATE queue_runs r SET mcp_choice='resume',mcp_selected=$1,ready_at=now()
         FROM channel_workspace w
-        WHERE r.mcp_ticket=$2 AND r.team_id=$3 AND r.generation=$4 AND r.actor=$5 AND r.channel=$6
-          AND r.mcp_message_ts=$7 AND ($8::text IS NULL OR r.root=$8)
+        WHERE r.mcp_ticket=$2 AND r.team_id=$3 AND r.generation=$4 AND r.actor=$5
+          AND r.mcp_delivery_channel=$6 AND r.mcp_message_ts=$7
           AND r.stage='read' AND r.mcp_choice IS NULL AND r.mcp_until>clock_timestamp()
           AND r.mcp_options>$1 AND w.active
           AND (w.team_id,w.generation,w.channel,w.scope_revision)=(r.team_id,r.generation,r.channel,r.scope_revision)")
         .bind(index).bind(ticket).bind(&app.config.team_id).bind(app.config.generation)
         .bind(p["user"]["id"].as_str()).bind(p["container"]["channel_id"].as_str())
-        .bind(p["container"]["message_ts"].as_str()).bind(p["container"]["thread_ts"].as_str())
+        .bind(p["container"]["message_ts"].as_str())
         .execute(&app.db).await?;
     if saved.rows_affected() == 1
         && let Some(url) = p["response_url"]
@@ -464,8 +480,7 @@ mod tests {
     #[test]
     fn untrusted_click_never_supplies_exact_plugin_value() {
         let ticket = Uuid::nil();
-        let private =
-            json!({"type":"block_actions","container":{"type":"message","is_ephemeral":true}});
+        let private = json!({"type":"block_actions","container":{"type":"message","is_ephemeral":false,"channel_id":"D1"}});
         let mut action = json!({"type":"static_select","block_id":format!("{BLOCK_PREFIX}{ticket}"),
             "selected_option":{"value":"0"}});
         assert_eq!(payload(&private, &action), Some((ticket, 0)));
@@ -475,7 +490,7 @@ mod tests {
         }
         action["selected_option"]["value"] = json!("0");
         let mut shared = private;
-        shared["container"]["is_ephemeral"] = json!(false);
+        shared["container"]["is_ephemeral"] = json!(true);
         assert_eq!(payload(&shared, &action), None);
     }
 }
