@@ -13,6 +13,7 @@ use crate::{
     settings::{self, Selection, Target, credentials, oauth},
     workspace,
 };
+use anyhow::Context as _;
 use anyhow::{Result, ensure};
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
@@ -168,13 +169,18 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
     Ok(saved)
 }
 
-pub(super) fn inventory(entry: &Entry, operation: &str, result: &Value) -> Result<Option<Value>> {
+pub(super) fn inventory(
+    entry: &Entry,
+    operation: &str,
+    result: &serde_json::Map<String, Value>,
+) -> Result<Option<Value>> {
     // This built-in setup test verifies repositories within one saved installation.
     if entry.id != "github" || operation != "setup_repositories" {
         return Ok(None);
     }
-    let items = result["items"]
-        .as_array()
+    let items = result
+        .get("items")
+        .and_then(Value::as_array)
         .context("missing verified inventory")?;
     let repositories = items
         .iter()
