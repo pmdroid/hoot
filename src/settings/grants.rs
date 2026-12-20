@@ -553,3 +553,14 @@ mod tests {
         Ok(())
     }
 }
+
+pub(crate) async fn paws_service_fields(
+    app: &App,
+    revision: i64,
+) -> anyhow::Result<crate::broker::store::Fields> {
+    let record = super::vault::load(app, crate::broker::paws::PLUGIN, crate::broker::SHARED)
+        .await?
+        .filter(|r| r.revision == revision)
+        .context("Paws connection changed")?;
+    Ok(record.fields)
+}

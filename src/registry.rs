@@ -351,6 +351,20 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
         let data = version.validate()?;
         if let Some(old) = previous {
             let before = old.validate()?;
+            let origin = |data: &Value| {
+                data.pointer("/manifest.json/access/plugins/0/origins")
+                    .cloned()
+            };
+            if id == "paws" && origin(&before) != origin(&data) {
+                let connected: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM plugin_credentials WHERE team_id=$1 AND plugin_id=$2)",
+                )
+                .bind(team)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+                ensure!(!connected, "disconnect before changing the Paws origin");
+            }
             compatible =
                 old.publisher == version.publisher && permissions(&before) == permissions(&data);
             ensure!(
@@ -438,6 +452,14 @@ impl Portable {
 }
 
 impl Dispatch {
+    pub(crate) async fn paws_credential(
+        &self,
+        revision: i64,
+    ) -> Result<crate::broker::store::Fields> {
+        ensure!(self.id == crate::broker::paws::PLUGIN, "wrong integration");
+        crate::settings::grants::paws_service_fields(&self.app, revision).await
+    }
+
     pub(crate) fn public_url(&self) -> &str {
         &self.app.config.public_url
     }

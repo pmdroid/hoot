@@ -12,3 +12,5 @@
 /packages/sdk/node_modules/
 /packages/sdk/dist/
 /packages/sdk/*.tgz
+
+/extensions/paws/plugin.hoot
