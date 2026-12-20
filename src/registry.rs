@@ -15,6 +15,7 @@ pub(crate) mod npm;
 mod release;
 pub(crate) mod updates;
 pub use updates::scheduler;
+mod paws_destination;
 mod snapshot;
 mod upgrades;
 pub use snapshot::listen;
@@ -390,6 +391,10 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
             }
         }
         if version.reviewed {
+            ensure!(
+                !paws_destination::pending(&data),
+                "configure the Paws destination first"
+            );
             snapshot::check(&version, &data)?;
         }
     }

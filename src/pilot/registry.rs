@@ -1617,17 +1617,55 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL and extensions/paws/build.sh"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -> Result<()> {
     use crate::paws_webhooks::{self, ISSUE, issue_event, send_fixture_event};
     use base64::{Engine, engine::general_purpose::STANDARD};
     let mut p = Pilot::new(db.clone()).await?;
     let notification_config = Arc::new(paws_webhooks::fixture_settings());
     p.app.paws_notifications = Some(notification_config.clone());
-    let bytes = std::fs::read("extensions/paws/plugin.hoot")?;
+    let bytes = std::fs::read("extensions/paws/paws.hoot")?;
     let local = |bytes: &[u8]| json!({"kind":"local","bytes":STANDARD.encode(bytes)});
     let staged = p.post("/api/apps/stage", local(&bytes)).await?;
     let review = p.post("/api/apps/review", staged).await?;
+    let approve = |review: &Value| json!({"action":"approve","id":review["id"],"digest":review["digest"],"approve_capabilities":true});
+    let bind = |review: &Value, origin: &str| json!({"id":review["id"],"paws_destination":{"origin":origin,"digest":review["digest"]}});
+    assert_eq!(review["pawsDestinationRequired"], true);
+    for (path, request) in [
+        ("/api/apps/installs", approve(&review)),
+        (
+            "/api/apps/review",
+            bind(&review, "https://paws.example.test/wrong"),
+        ),
+    ] {
+        dashboard(
+            &p.app,
+            &p.headers,
+            path,
+            Some(request),
+            StatusCode::BAD_REQUEST,
+        )
+        .await?;
+    }
+    let unresolved = review;
+    let review = p
+        .post(
+            "/api/apps/review",
+            bind(&unresolved, "https://paws.example.test"),
+        )
+        .await?;
+    assert_eq!(review["pawsDestinationRequired"], false);
+    assert_eq!(review["evidence"]["pawsTemplateDigest"], digest(&bytes));
+    assert_ne!(review["digest"], unresolved["digest"]);
+    dashboard(
+        &p.app,
+        &p.headers,
+        "/api/apps/installs",
+        Some(approve(&unresolved)),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    let installed_digest = review["digest"].as_str().unwrap().to_owned();
     let origin = &review["candidate"]["access"]["origins"][0];
     assert_eq!(origin, "https://paws.example.test");
     assert_eq!(
@@ -1644,9 +1682,7 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
     )
     .await?;
     assert!(!not_installed.to_string().contains("credential"));
-    let approve = |review: &Value, bytes: &[u8]| json!({"action":"approve","id":review["id"],"digest":digest(bytes),"approve_capabilities":true});
-    p.post("/api/apps/installs", approve(&review, &bytes))
-        .await?;
+    p.post("/api/apps/installs", approve(&review)).await?;
     let view = load(&p.app, None).await?;
     let schema = &view.setup.entry("paws").unwrap().revision;
     let starts = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
@@ -2008,27 +2044,25 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
 
     // Reviewing a moved destination is not authorization to send it the old
     // instance's token. Disconnect the Paws app before approving that update.
-    let mut moved: Value = serde_json::from_slice(&bytes)?;
-    moved["manifest.json"]["version"] = json!("1.2.1");
-    let access = &mut moved["manifest.json"]["access"]["plugins"][0];
-    access["origins"] = json!(["https://other-paws.example.test"]);
-    for operation in access["operations"].as_object_mut().unwrap().values_mut() {
-        operation["origin"] = json!("https://other-paws.example.test");
-    }
-    let moved = serde_json::to_vec(&moved)?;
-    let staged = p.post("/api/apps/stage", local(&moved)).await?;
-    let review = p.post("/api/apps/review", staged).await?;
+    let staged = p.post("/api/apps/stage", local(&bytes)).await?;
+    let unbound = p.post("/api/apps/review", staged).await?;
+    let review = p
+        .post(
+            "/api/apps/review",
+            bind(&unbound, "https://other-paws.example.test"),
+        )
+        .await?;
     dashboard(
         &p.app,
         &p.headers,
         "/api/apps/installs",
-        Some(approve(&review, &moved)),
+        Some(approve(&review)),
         StatusCode::CONFLICT,
     )
     .await?;
     assert_eq!(
         load(&p.app, None).await?.installed["paws"].digest,
-        digest(&bytes)
+        installed_digest
     );
     server.abort();
     Ok(())
