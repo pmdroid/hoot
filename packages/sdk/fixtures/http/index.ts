@@ -32,7 +32,19 @@ export default defineHttpPlugin("http_fixture", {
       pages.at(-1)?.next
         ? { params: { project: text(args.project) }, query: { id: text(pages.at(-1).next) } }
         : null,
-    project: (_, _args, pages) => ({ title: text(pages.at(-1).title) }),
+    project: (_, _args, pages) => {
+      const data = pages.at(-1);
+      if (typeof data?.clarification === "string" && Array.isArray(data.choices)) {
+        return {
+          clarification: text(data.clarification),
+          choices: data.choices.map((row: any) => ({
+            label: text(row.label),
+            value: text(row.value),
+          })),
+        };
+      }
+      return { title: text(data.title) };
+    },
   },
   log: {
     plan: (args) => ({ params: { project: text(args.project) } }),

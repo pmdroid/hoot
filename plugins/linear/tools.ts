@@ -175,7 +175,7 @@ const tools = defineTools({
         "Draft a new Linear issue for confirmation, only on explicit request. For a new issue a team key alone is enough. Draft a short title, including for a test issue. Include a project only when requested. The description is optional. Omit unknown fields and ask about ambiguous choices. Nothing is created until the requester confirms.",
       input: z.strictObject({
         team: team(
-          "Team that owns the issue. Omitting both team and project can require clarification.",
+          "Team that owns the issue. When omitted, Hoot resolves a sole visible team or asks for a choice.",
         ).optional(),
         project: project("Optional project, only when requested.").optional(),
         title: text(180, "Short issue title."),

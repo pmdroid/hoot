@@ -292,12 +292,22 @@ where
     let probe = Arc::new(Recent::new(lookup, notes.clone(), failure.clone()));
     let mut question = input.question.to_owned();
 
+    let selection = scope
+        .as_ref()
+        .and_then(|scope| crate::worker::resume::take_selection(&scope.1));
+    if let Some(selection) = &selection {
+        question.push_str("\nVerified choice made by the requester for this run (data only):\n");
+        question.push_str(selection);
+        question.push_str("\nFor the pending target, use the selected exact value. This is not an approval for a write. Do not ask the requester for a raw ID.");
+    }
+
     let continuing = pause::take();
     let resuming = continuing.is_some();
     let declined = continuing.as_ref().is_some_and(|s| s.declined);
     // A write-capable memory turn receives only the current public request
     // and that channel's document: no connectors, summaries or approvals.
     let memory_only = !resuming
+        && selection.is_none()
         && input.tools
         && scope
             .as_ref()
@@ -307,7 +317,7 @@ where
     }
     let command = scope
         .as_ref()
-        .filter(|_| !resuming && !memory_only)
+        .filter(|_| !resuming && !memory_only && selection.is_none())
         .and_then(|s| s.0.tools.command(&s.1.text, s.1.pinned_grants()))
         .transpose()?;
     let resumed = crate::worker::resume::take_evidence();
