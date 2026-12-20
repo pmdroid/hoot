@@ -40,6 +40,7 @@ pub struct Client {
     config: Arc<Config>,
     working_scope_missing: AtomicBool,
     working_reaction_used: AtomicBool,
+    plain_plan_blocks: AtomicBool,
     #[cfg(test)]
     test_api: Option<String>,
 }
@@ -50,6 +51,7 @@ pub fn new(http: reqwest::Client, config: Arc<Config>) -> Client {
         config,
         working_scope_missing: AtomicBool::new(false),
         working_reaction_used: AtomicBool::new(false),
+        plain_plan_blocks: AtomicBool::new(false),
         #[cfg(test)]
         test_api: None,
     }
@@ -722,6 +724,28 @@ impl Client {
     }
 }
 
+/// The Slack plan block is not enabled in every installation. Fall back only
+/// after an explicit valid Slack response rejected that block, never on timeout.
+fn plain_plan(body: &Value) -> Value {
+    let mut fallback = body.clone();
+    let plan = &body["blocks"][0];
+    let mut text = plan["title"].as_str().unwrap_or("Work progress").to_owned();
+    for task in plan["tasks"].as_array().into_iter().flatten() {
+        let state = match task["status"].as_str() {
+            Some("complete") => "✓",
+            Some("in_progress") => "›",
+            Some("error") => "!",
+            _ => "○",
+        };
+        if let Some(title) = task["title"].as_str() {
+            text.push_str(&format!("\n{state} {title}"));
+        }
+    }
+    fallback["blocks"] =
+        json!([{"type":"section","text":{"type":"plain_text","text":text,"emoji":false}}]);
+    fallback
+}
+
 impl Client {
     async fn working_reaction(&self, job: &Job, add: bool) -> Result<()> {
         let (method, harmless) = if add {
@@ -1215,22 +1239,34 @@ impl Slack for Client {
         if !body["thread_ts"].as_str().is_some_and(timestamp) {
             return Delivery::Rejected;
         }
-        let req = self.api_post("chat.postMessage").json(body);
-        match request(req).await {
-            Ok((status, data)) => {
-                let result = delivery(status, &data, channel);
-                if data["error"] == "invalid_blocks" {
-                    Delivery::Rejected
-                } else {
-                    result
+        for plain in [self.plain_plan_blocks.load(Ordering::Relaxed), true] {
+            let fallback = plain.then(|| plain_plan(body));
+            let req = self
+                .api_post("chat.postMessage")
+                .json(fallback.as_ref().unwrap_or(body));
+            match request(req).await {
+                Ok((_, data))
+                    if !plain && data["ok"] == false && data["error"] == "invalid_blocks" =>
+                {
+                    self.plain_plan_blocks.store(true, Ordering::Relaxed);
                 }
+                Ok((status, data)) => return delivery(status, &data, channel),
+                Err(_) => return Delivery::Uncertain,
             }
-            Err(_) => Delivery::Uncertain,
         }
+        Delivery::Rejected
     }
 
     async fn plan_update(&self, body: &Value) -> EditDelivery {
-        self.update(body).await
+        if self.plain_plan_blocks.load(Ordering::Relaxed) {
+            return self.update(&plain_plan(body)).await;
+        }
+        let result = self.update(body).await;
+        if matches!(result, EditDelivery::Rejected("invalid_blocks")) {
+            self.plain_plan_blocks.store(true, Ordering::Relaxed);
+            return self.update(&plain_plan(body)).await;
+        }
+        result
     }
 
     async fn replace_login(&self, hook: &str, status: &str) -> bool {
@@ -1303,6 +1339,9 @@ impl Slack for Client {
         };
         if status == StatusCode::TOO_MANY_REQUESTS {
             return RetryAfter(delay);
+        }
+        if data["ok"] == false && data["error"] == "invalid_blocks" {
+            return Rejected("invalid_blocks");
         }
         if status.is_client_error() {
             return Rejected("slack_rejected");

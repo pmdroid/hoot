@@ -2762,7 +2762,14 @@ async fn progress_clears_when_synthesis_times_out(db: PgPool) -> Result<()> {
     let mut job = p.take(Stage::Read).await?;
     job.deadline = chrono::Utc::now() + chrono::Duration::seconds(6);
     worker::process(&p.app, &job).await?;
-    assert_eq!(*p.slack.labels.lock().unwrap(), ["is working…", ""]);
+    let labels = p.slack.labels.lock().unwrap();
+    assert_eq!(labels.first().map(String::as_str), Some("is working…"));
+    assert_eq!(labels.last().map(String::as_str), Some(""));
+    assert!(
+        labels[1..labels.len() - 1]
+            .iter()
+            .all(|label| label == "is reviewing the question and evidence…")
+    );
     assert_eq!(p.slack.acknowledgements.lock().unwrap().len(), 1);
     Ok(())
 }

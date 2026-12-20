@@ -893,7 +893,8 @@ async fn working_indicator_falls_back_only_when_native_status_is_unavailable() -
 }
 
 #[tokio::test]
-async fn working_indicator_uses_and_clears_a_content_free_reaction_on_missing_scope() -> Result<()> {
+async fn working_indicator_uses_and_clears_a_content_free_reaction_on_missing_scope() -> Result<()>
+{
     use axum::{Json, Router, extract::State, http::Uri};
     use std::sync::{
         Arc, Mutex,
@@ -1587,5 +1588,59 @@ async fn signed_events_commit_once_before_ack(db: sqlx::PgPool) -> Result<()> {
         signed(&app, &event, 0, false).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn progress_plan_falls_back_to_plain_blocks_only_after_known_rejection() -> Result<()> {
+    use axum::{Json, Router, extract::State};
+    use std::sync::{Arc, Mutex};
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::default();
+    async fn slack(
+        State(captured): State<Arc<Mutex<Vec<Value>>>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let kind = body["blocks"][0]["type"].clone();
+        captured.lock().unwrap().push(body);
+        if kind == "plan" {
+            Json(json!({"ok":false,"error":"invalid_blocks"}))
+        } else {
+            Json(json!({"ok":true,"channel":"C1","ts":"200.000001"}))
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let route = Router::new().fallback(slack).with_state(captured.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, route).await });
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(base);
+    let snapshot = serde_json::from_value(json!({"title":"Work progress","tasks":[
+        {"id":"start","title":"Review the request","status":"complete"},
+        {"id":"read","title":"Check available sources","status":"in_progress"}
+    ]}))?;
+    let body = crate::plan::body("C1", ROOT, &snapshot, "active", None);
+    assert!(matches!(client.plan_post(&body).await, Delivery::Sent(_)));
+    let edit = crate::plan::body("C1", ROOT, &snapshot, "done", Some("200.000001"));
+    assert!(matches!(
+        client.plan_update(&edit).await,
+        EditDelivery::Applied(_)
+    ));
+    let payloads = captured.lock().unwrap();
+    assert_eq!(payloads.len(), 3);
+    assert_eq!(payloads[0]["blocks"][0]["type"], "plan");
+    assert_eq!(payloads[1]["thread_ts"], ROOT);
+    assert_eq!(
+        payloads[1]["blocks"][0]["text"]["text"],
+        "Work progress\n✓ Review the request\n› Check available sources"
+    );
+    assert_eq!(payloads[2]["ts"], "200.000001");
+    assert_eq!(
+        payloads[2]["blocks"][0]["text"]["text"],
+        "Work progress\n✓ Review the request\n✓ Check available sources"
+    );
+    server.abort();
     Ok(())
 }
