@@ -535,39 +535,56 @@ test("change installed plugin grants on an active channel", async ({ page, api }
   await expect(page.getByLabel("Sample access")).toHaveValue("read");
 });
 
-test("review and revoke channel write exceptions", async ({ page, api }) => {
+test("channel writes default to allowed but admins can require confirmation", async ({
+  page,
+  api,
+}) => {
   api.settings = live;
   const available = ["tracker/create", "tracker/comment"];
   const read = { channel: channel.id };
   api.expectPost("channel", read, channel);
-  api.expectPost("channel/actions", read, { available, version: "a", tools: [] });
+  api.expectPost("channel/actions", read, { available, version: "a", allow_all: true, tools: [] });
   api.expectPost(
     "channel/actions",
-    { ...read, version: "a", tools: [available[0]] },
-    { available, version: "b", tools: [available[0]] },
+    { ...read, version: "a", allow_all: false, tools: [] },
+    { available, version: "b", allow_all: false, tools: [] },
   );
   api.expectPost(
     "channel/actions",
-    { ...read, version: "b", tools: available },
-    { available, version: "c", tools: available },
+    { ...read, version: "b", allow_all: false, tools: [available[0]] },
+    { available, version: "c", allow_all: false, tools: [available[0]] },
   );
   api.expectPost(
     "channel/actions",
-    { ...read, version: "c", tools: [] },
-    { available, version: "d", tools: [] },
+    { ...read, version: "c", allow_all: true, tools: [] },
+    { available, version: "d", allow_all: true, tools: [] },
   );
   await page.goto("/?setup_channel=C123");
   await button(page, /^Review write approvals$/).click();
   const save = button(page, /Save write approvals/);
-  const all = page.getByRole("checkbox", { name: /Allow all current/ });
+  const confirm = page.getByRole("checkbox", { name: "Require confirmation for writes" });
+  await expect(confirm).not.toBeChecked();
+  await expect(save).toBeDisabled();
+  if (process.env.HOOT_WRITE_DEFAULTS_SCREENSHOT) {
+    await page.setViewportSize({ width: 1360, height: 1340 });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: process.env.HOOT_WRITE_DEFAULTS_SCREENSHOT });
+  }
+  await confirm.check();
+  await save.click();
+  await expect(save).toBeDisabled();
+  await expect(confirm).toBeChecked();
+  if (process.env.HOOT_WRITE_CONFIRMATION_SCREENSHOT) {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: process.env.HOOT_WRITE_CONFIRMATION_SCREENSHOT });
+  }
   await page.getByRole("checkbox", { name: "tracker/create" }).check();
   await save.click();
   await expect(save).toBeDisabled();
-  await all.check();
-  await save.click();
-  await all.uncheck();
+  await confirm.uncheck();
   await save.click();
   await expect(page.getByText("Write approvals saved.")).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "tracker/create" })).toHaveCount(0);
 });
 
 test("a member never loads the connections inventory", async ({ page, api }) => {

@@ -7,12 +7,14 @@ pub(super) struct Change {
     channel: String,
     version: Option<String>,
     tools: Option<Vec<String>>,
+    allow_all: Option<bool>,
 }
 
 #[derive(sqlx::FromRow)]
 struct Current {
     snapshot: String,
     version: Option<Uuid>,
+    allow_all: bool,
     tools: Vec<String>,
 }
 impl Current {
@@ -32,10 +34,33 @@ async fn current(
             FROM plugin_installations i WHERE i.team_id=w.team_id AND i.state='enabled'
             AND EXISTS(SELECT FROM jsonb_array_elements(w.grants) g WHERE g->>'plugin'=i.plugin_id)))::text,'UTF8')),'hex') snapshot
         FROM channel_workspace w WHERE w.team_id=$1 AND w.generation=$2 AND w.channel=$3 AND w.active)
-        SELECT s.snapshot,p.version,CASE WHEN p.snapshot=s.snapshot THEN p.tools ELSE '{}'::text[] END tools
+        SELECT s.snapshot,p.version,coalesce(p.allow_all,true) allow_all,
+            CASE WHEN p.snapshot=s.snapshot THEN p.tools ELSE '{}'::text[] END tools
         FROM s LEFT JOIN channel_action_policy p USING(team_id,generation,channel)")
         .bind(&app.config.team_id).bind(app.config.generation).bind(channel)
         .fetch_optional(db).await?.ok_or_else(stale)
+}
+
+// Serialize policy edits and auto-write reservations even before a policy row exists.
+async fn lock_channel(
+    db: &mut sqlx::PgConnection,
+    app: &App,
+    channel: &str,
+    edit: bool,
+) -> Result<(), ApiError> {
+    let query = if edit {
+        "SELECT 1 FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR UPDATE"
+    } else {
+        "SELECT 1 FROM channel_settings WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR SHARE"
+    };
+    sqlx::query(query)
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(channel)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(stale)?;
+    Ok(())
 }
 
 async fn save(
@@ -44,15 +69,16 @@ async fn save(
     channel: &str,
     actor: &str,
     cur: &Current,
+    allow_all: bool,
     tools: &[String],
 ) -> Result<Uuid, ApiError> {
     let version = Uuid::new_v4();
-    let rows=sqlx::query("INSERT INTO channel_action_policy(team_id,generation,channel,actor,snapshot,version,tools)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)
-        ON CONFLICT(team_id,generation,channel) DO UPDATE SET actor=$4,snapshot=$5,version=$6,tools=$7,updated_at=clock_timestamp()
-        WHERE channel_action_policy.version=$8")
+    let rows=sqlx::query("INSERT INTO channel_action_policy(team_id,generation,channel,actor,snapshot,version,allow_all,tools)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        ON CONFLICT(team_id,generation,channel) DO UPDATE SET actor=$4,snapshot=$5,version=$6,allow_all=$7,tools=$8,updated_at=clock_timestamp()
+        WHERE channel_action_policy.version=$9")
         .bind(&app.config.team_id).bind(app.config.generation).bind(channel).bind(actor)
-        .bind(&cur.snapshot).bind(version).bind(tools).bind(cur.version).execute(db).await?;
+        .bind(&cur.snapshot).bind(version).bind(allow_all).bind(tools).bind(cur.version).execute(db).await?;
     if rows.rows_affected() != 1 {
         return Err(stale());
     }
@@ -75,6 +101,10 @@ pub(super) async fn configure(
     let catalog = crate::registry::load(&app, None).await?;
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &admin).await?;
+    let editing = change.allow_all.is_some() || change.tools.is_some();
+    if editing {
+        lock_channel(&mut tx, &app, channel, true).await?;
+    }
     let mut cur = current(&mut tx, &app, channel).await?;
     let w:Workspace=sqlx::query_as("SELECT * FROM channel_workspace WHERE team_id=$1 AND generation=$2 AND channel=$3 AND active")
       .bind(&app.config.team_id).bind(app.config.generation).bind(channel).fetch_one(&mut *tx).await?;
@@ -86,7 +116,14 @@ pub(super) async fn configure(
             available.push(tool.clone())
         }
     }
-    if let Some(mut tools) = change.tools {
+    if editing {
+        // A request from an older dashboard with just a tool list is an explicit allowlist.
+        let allow_all = change.allow_all.unwrap_or(false);
+        let mut tools = if allow_all {
+            Vec::new()
+        } else {
+            change.tools.unwrap_or_default()
+        };
         tools.sort();
         tools.dedup();
         if change.version.as_deref() != Some(&cur.tag())
@@ -94,12 +131,24 @@ pub(super) async fn configure(
         {
             return Err(stale());
         }
-        cur.version = Some(save(&mut tx, &app, channel, &admin.actor, &cur, &tools).await?);
+        cur.version = Some(
+            save(
+                &mut tx,
+                &app,
+                channel,
+                &admin.actor,
+                &cur,
+                allow_all,
+                &tools,
+            )
+            .await?,
+        );
+        cur.allow_all = allow_all;
         cur.tools = tools;
     }
     tx.commit().await?;
     Ok(Json(
-        json!({"version":cur.tag(),"available":available,"tools":cur.tools}),
+        json!({"version":cur.tag(),"available":available,"allow_all":cur.allow_all,"tools":cur.tools}),
     ))
 }
 
@@ -124,7 +173,7 @@ pub(crate) async fn button(app: &App, j: &Job, call: &Invocation, target: &Value
         return None;
     }
     let cur = current(&mut db, app, &j.channel).await.ok()?;
-    Some(json!({"version":cur.tag(),"tool":key(call,target)}))
+    (!cur.allow_all).then(|| json!({"version":cur.tag(),"tool":key(call,target)}))
 }
 
 pub(crate) async fn remember(
@@ -135,8 +184,10 @@ pub(crate) async fn remember(
     target: &Value,
 ) -> Result<(), ApiError> {
     let mut tx = app.db.begin().await?;
+    lock_channel(&mut tx, app, &j.channel, true).await?;
     let mut cur = current(&mut tx, app, &j.channel).await?;
     if !crate::actions::admin(&mut tx, j).await?
+        || cur.allow_all
         || button["version"] != cur.tag()
         || button["tool"] != key(call, target)
         || app.tools.watch(call)
@@ -146,7 +197,7 @@ pub(crate) async fn remember(
     cur.tools.push(key(call, target));
     cur.tools.sort();
     cur.tools.dedup();
-    save(&mut tx, app, &j.channel, &j.actor, &cur, &cur.tools).await?;
+    save(&mut tx, app, &j.channel, &j.actor, &cur, false, &cur.tools).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -159,6 +210,7 @@ pub(crate) async fn reserve(
 ) -> anyhow::Result<Option<Uuid>> {
     if !call.writes
         || app.tools.watch(call)
+        || j.scheduled
         || j.watch_parent.is_some()
         || j.edit_of.is_some()
         || j.ts.starts_with("button:")
@@ -166,21 +218,35 @@ pub(crate) async fn reserve(
         return Ok(None);
     }
     let mut tx = app.db.begin().await?;
+    lock_channel(&mut tx, app, &j.channel, false)
+        .await
+        .map_err(|_| anyhow!("channel unavailable"))?;
     let cur = current(&mut tx, app, &j.channel)
         .await
         .map_err(|_| anyhow!("channel unavailable"))?;
-    if !cur.tools.contains(&key(call, target)) && !cur.tools.contains(&key(call, &Value::Null)) {
+    if !cur.allow_all
+        && !cur.tools.contains(&key(call, target))
+        && !cur.tools.contains(&key(call, &Value::Null))
+    {
         return Ok(None);
     }
     let live = sqlx::query(
-        "SELECT 1 FROM channel_action_policy p JOIN queue_runs r USING(team_id,generation,channel)
-        WHERE r.id=$1 AND r.token=$2 AND r.stage='read' AND r.scope_revision=$3 AND p.version=$4
-        AND r.received_at>=p.updated_at AND r.lease_until>clock_timestamp() FOR SHARE OF p",
+        "SELECT 1 FROM queue_runs r
+        JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
+        LEFT JOIN channel_action_policy p USING(team_id,generation,channel)
+        WHERE r.id=$1 AND r.token=$2 AND r.stage='read' AND r.scope_revision=$3 AND w.active
+        AND p.version IS NOT DISTINCT FROM $4
+        AND (p.updated_at IS NULL OR r.received_at>=p.updated_at) AND r.lease_until>clock_timestamp()
+        AND EXISTS(SELECT FROM jsonb_array_elements(w.grants) g WHERE g->>'plugin'=$5
+            AND g->>'operation'='write' AND (g->>'approved')::boolean
+            AND r.grants @> jsonb_build_array(g))
+        FOR SHARE OF r",
     )
     .bind(j.id)
     .bind(j.token)
     .bind(j.scope_revision)
     .bind(cur.version)
+    .bind(&call.plugin)
     .fetch_optional(&mut *tx)
     .await?;
     if live.is_none() {
