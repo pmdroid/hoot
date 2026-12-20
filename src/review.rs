@@ -66,19 +66,10 @@ fn safe(text: &str, max: usize) -> bool {
         && !text
             .chars()
             .any(|c| c.is_control() || matches!(c, '<' | '>'))
-        && ![
-            "http://",
-            "https://",
-            "bearer ",
-            "xoxb-",
-            "xoxp-",
-            "ghp_",
-            "github_pat_",
-            "sk-or-v1-",
-            "-----begin",
-        ]
-        .iter()
-        .any(|x| lower.contains(x))
+        && crate::notes::validate(text).is_ok()
+        && !["http://", "https://", "sk-or-v1-", "-----begin"]
+            .iter()
+            .any(|x| lower.contains(x))
 }
 
 fn source_id(id: &str) -> bool {
@@ -380,6 +371,21 @@ mod tests {
         .await;
         assert_eq!(outcome, Err(Failure::Revoked));
         assert_eq!(*calls.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn review_packets_keep_credential_and_url_rejection() {
+        assert!(safe("Review the proposed regression test.", 500));
+        for input in [
+            "github_pat_FIXTURE_ONLY",
+            "ghp_FIXTURE_ONLY",
+            "Bearer FIXTURE_ONLY",
+            "sk-or-v1-FIXTURE_ONLY",
+            "https://example.org/path",
+            "-----BEGIN TEST-----",
+        ] {
+            assert!(!safe(input, 500), "{input}");
+        }
     }
 
     #[test]

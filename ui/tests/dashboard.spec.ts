@@ -1012,7 +1012,6 @@ test("workspace network changes require an explicit mode and a preview", async (
   await expect(network.getByRole("button", { name: "Save workspace rules" })).toHaveCount(0);
 });
 
-
 test("operator-configured independent reviewer is visible without changing the primary model", async ({
   page,
   api,
@@ -1023,7 +1022,9 @@ test("operator-configured independent reviewer is visible without changing the p
   };
   api.expectPost("models", {}, { models });
   await page.setViewportSize(desktopViewport);
-  const catalog = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/models");
+  const catalog = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === "/api/models",
+  );
   await page.goto("/?settings=intelligence");
   await catalog;
   await expect(page.getByText("Independent review", { exact: true })).toBeVisible();
@@ -1038,7 +1039,9 @@ test("operator-configured independent reviewer is visible without changing the p
 test("independent reviewer is off by default", async ({ page, api }) => {
   api.settings = live;
   api.expectPost("models", {}, { models });
-  const catalog = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/models");
+  const catalog = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === "/api/models",
+  );
   await page.goto("/?settings=intelligence");
   await catalog;
   await expect(

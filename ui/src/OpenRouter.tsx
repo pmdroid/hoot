@@ -159,7 +159,9 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
           {saved?.review_model ? (
             <>
               <code>{saved.review_model}</code>
-              <small>Configured by the operator. Reviews selected claims without tool access.</small>
+              <small>
+                Configured by the operator. Reviews selected claims without tool access.
+              </small>
             </>
           ) : (
             <small>Off. The operator can configure a different review model.</small>

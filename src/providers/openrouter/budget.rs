@@ -1529,7 +1529,7 @@ async fn independent_review_rejects_tool_responses_and_model_substitution() {
         ("example/wrong", None),
         (
             "example/reviewer",
-            Some(json!([{"type":"function","function":{"name":"linear_create_issue"}}])),
+            Some(json!([{"type":"function","function":{"name":"example_write"}}])),
         ),
     ] {
         let reply = json!({"model":model,
