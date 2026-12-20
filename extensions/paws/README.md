@@ -25,3 +25,31 @@ The destination is part of the package's reviewed permissions; it cannot be chan
 Before your first write, Hoot sends a private sign-in link. Sign in to Slack as the same requester when prompted, then sign in and approve the connection in Paws. After linking, ask Hoot to start the issue again. Paws authorizes the issue as the connected member. Hoot never shares Slack IDs with Paws or exposes personal credentials to an agent. You can disconnect your account at `/auth/paws/account` on your Hoot installation.
 
 Writes use single-use receipts whether they require a confirmation or the channel already allows them. If a start's result is uncertain, check Linear or Paws before submitting it again. This version only creates and delegates new issues and looks up current status. Starting existing issues, control actions, and proactive status updates are not included.
+
+## Private review and question notifications (optional)
+
+Install the rebuilt Paws archive (1.2 or later), then use a Paws workspace webhook subscription for the exact linked project. Set its destination to
+`https://<your Hoot deployment>/api/integrations/paws/v1/webhooks` and select
+**Pull request ready** and **Question opened**. Copy the subscription ID and one-time signing key
+into Hoot's deployment configuration before testing the subscription. Keep the key in a secret
+manager and mount it as a private file, containing the exact 64-character signing text. Do not use
+the Paws connection credential as the webhook key.
+
+Set these on the Hoot instance that owns the Slack installation:
+
+| Setting | Value |
+| --- | --- |
+| `HOOT_PAWS_WEBHOOK_ORIGIN` | The exact reviewed HTTPS Paws deployment origin from the archive |
+| `HOOT_PAWS_WEBHOOK_SUBSCRIPTION` | The exact Paws webhook subscription ID |
+| `HOOT_PAWS_WEBHOOK_WORKSPACE` | The Paws workspace ID shown for that subscription |
+| `HOOT_PAWS_WEBHOOK_PROJECT` | The subscribed Linear project ID |
+| `HOOT_PAWS_WEBHOOK_KEY_FILE` | Path to the mounted signing secret |
+
+Without a configured subscription the receiver is off. Configure all Hoot replicas identically.
+After successful verification, Paws can notify the original Hoot requester in a Slack DM
+(`im:write` and `chat:write`). The sender does not choose the recipient. Hoot checks the personal grant with Paws and requires the original
+channel and member access to remain valid and never forwards issue titles or question text.
+Hoot will not start or merge work because of an event. Existing work without a local creation
+receipt cannot notify through this path. If a write result is lost, Hoot does not guess its
+recipient. Disable the subscription before replacing its scope or rotating the secret, update
+Hoot and retest before enabling again.

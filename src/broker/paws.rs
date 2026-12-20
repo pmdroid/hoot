@@ -9,14 +9,22 @@ pub(crate) enum Link {
     Start,
     Exchange,
     Revoke,
+    Current,
 }
 
 impl Link {
+    fn request(self) -> (&'static str, Access) {
+        match self {
+            Self::Current => ("GET", Access::Read),
+            _ => ("POST", Access::Write),
+        }
+    }
     fn route(self) -> (&'static str, &'static str) {
         match self {
             Self::Start => ("link_start", "/api/integrations/hoot/v1/links/start"),
             Self::Exchange => ("link_exchange", "/api/integrations/hoot/v1/links/exchange"),
             Self::Revoke => ("link_revoke", "/api/integrations/hoot/v1/links/revoke"),
+            Self::Current => ("link_current", "/api/integrations/hoot/v1/links/current"),
         }
     }
 }
@@ -52,15 +60,16 @@ pub(crate) fn origin(registry: &Registry) -> Result<&str> {
 
 pub(crate) fn check_link(registry: &Registry, link: Link) -> Result<()> {
     let d = registry.get(PLUGIN)?;
+    let (method, access) = link.request();
     let (name, route) = link.route();
     let op = d
         .operations
         .get(name)
         .context("missing account link operation")?;
     ensure!(
-        op.method == "POST"
+        op.method == method
             && op.route == route
-            && op.access == Access::Write
+            && op.access == access
             && op.origin == origin(registry)?
             && op.mcp.is_none()
             && op.graphql.is_none(),
@@ -70,6 +79,14 @@ pub(crate) fn check_link(registry: &Registry, link: Link) -> Result<()> {
 }
 
 impl Broker {
+    pub(crate) fn observe_paws_issue(
+        mut self,
+        cell: Arc<std::sync::Mutex<Option<uuid::Uuid>>>,
+    ) -> Self {
+        self.paws_issue_id = Some(cell);
+        self
+    }
+
     pub(crate) fn with_paws_grant(mut self, grant: Zeroizing<String>) -> Result<Self> {
         ensure!(token(&grant), "invalid personal authorization");
         self.paws_grant = Some(grant);
@@ -84,7 +101,7 @@ impl Broker {
         grant: Option<&str>,
     ) -> Result<T> {
         ensure!(
-            matches!(link, Link::Revoke) == grant.is_some(),
+            matches!(link, Link::Revoke | Link::Current) == grant.is_some(),
             "unexpected authorization"
         );
         let (name, route) = link.route();
@@ -113,9 +130,10 @@ impl Broker {
         );
         let mut auth = reqwest::header::HeaderValue::from_str(&headers[0].1)?;
         auth.set_sensitive(true);
+        let method = reqwest::Method::from_bytes(link.request().0.as_bytes())?;
         let mut req = self
             .http
-            .post(self.wire(&url))
+            .request(method, self.wire(&url))
             .header(reqwest::header::AUTHORIZATION, auth)
             .header(reqwest::header::ACCEPT, "application/json");
         if let Some(body) = body {
@@ -134,6 +152,14 @@ impl Broker {
                 .send()
                 .await
                 .map_err(|_| anyhow!("Paws account request failed"))?;
+            if matches!(link, Link::Current)
+                && matches!(
+                    response.status(),
+                    reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                )
+            {
+                return Err(UserGrantRejected.into());
+            }
             ensure!(
                 response.status() == reqwest::StatusCode::OK,
                 "Paws account request refused"

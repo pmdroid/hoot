@@ -58,6 +58,7 @@ pub struct FakeSlack {
     pub roots: Mutex<std::collections::HashMap<String, Value>>,
     pub thread_page: Mutex<Option<Value>>,
     pub thread_reads: AtomicUsize,
+    pub paws_notices: Mutex<Vec<(String, String)>>,
     pub invitations: Mutex<Vec<(String, String)>>,
     pub acknowledgements: Mutex<Vec<(String, String)>>,
     pub reject_reaction: AtomicBool,
@@ -156,6 +157,13 @@ impl Slack for FakeSlack {
         } else {
             Delivery::Sent(format!("200.{:06}", sent.len()))
         }
+    }
+    async fn paws_notice(&self, user: &str, text: &str) -> Delivery {
+        self.paws_notices
+            .lock()
+            .unwrap()
+            .push((user.into(), text.into()));
+        Delivery::Sent("12345.001".into())
     }
     async fn personal_reply(&self, channel: &str, text: &str) -> Result<()> {
         self.ephemeral(channel, "", None, text).await

@@ -274,6 +274,54 @@ async fn transport(app: &App, a: &Attempt) -> Result<broker::Broker> {
     Ok(b)
 }
 
+/// Verify that the same human grant bound to a notification's original
+/// request remains authorized at Paws. This read runs only in the host.
+pub(crate) async fn verify_notice_grant(
+    app: &App,
+    actor: &str,
+    channel: &str,
+    scope_revision: i64,
+    grant_id: Uuid,
+) -> Result<bool> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Current {
+        valid: bool,
+    }
+    let Some(stored) = stored(app, actor).await?.filter(|r| r.id == grant_id) else {
+        return Ok(false);
+    };
+    let person = stored.open(app)?;
+    let attempt = Attempt {
+        id: Uuid::nil(),
+        actor: actor.to_owned(),
+        channel: channel.to_owned(),
+        scope_revision,
+        connection_revision: stored.connection_revision,
+        plugin_revision: stored.plugin_revision,
+        origin: stored.origin,
+        key_id: None,
+        sealed_verifier: None,
+    };
+    let response: Result<Current> = transport(app, &attempt)
+        .await?
+        .paws_link(
+            broker::paws::Link::Current,
+            attempt.connection_revision,
+            None,
+            Some(&person.token),
+        )
+        .await;
+    match response {
+        Ok(response) => {
+            still_current(app, actor, grant_id).await?;
+            Ok(response.valid)
+        }
+        Err(err) if err.is::<broker::paws::UserGrantRejected>() => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 #[derive(Deserialize)]
 struct Invite {
     ticket: Uuid,
