@@ -64,6 +64,11 @@ jobs:
         with:
           bun-version: 1.3.14
       - run: npm ci --prefix packages/sdk --ignore-scripts
+      - name: Verify the portable Exa search archive
+        run: |
+          extensions/exa/build.sh
+          git diff --exit-code -- extensions/exa/exa.hoot
+          bun test extensions/exa/exa.test.mjs
       - run: npm ci --ignore-scripts
         working-directory: ui
       - run: npx --no-install playwright install --with-deps chromium

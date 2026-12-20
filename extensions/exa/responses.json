@@ -1,0 +1,38 @@
+[
+  {
+    "operation": "search",
+    "args": { "query": "W3C WCAG 2.2 focus appearance documentation" },
+    "response": {
+      "requestId": "not-returned",
+      "results": [
+        {
+          "title": "A public specification",
+          "url": "https://www.w3.org/TR/WCAG22/",
+          "highlights": ["  A short\npublic excerpt. "],
+          "text": "Raw full pages are not returned."
+        },
+        { "title": "Unsafe link", "url": "javascript:invalid()", "highlights": [] },
+        { "title": "Duplicate", "url": "https://www.w3.org/TR/WCAG22/", "highlights": [] },
+        { "title": "Private host", "url": "https://server.internal/dashboard" },
+        { "title": null, "url": "https://www.example.org/documents" },
+        { "title": "Outside the result cap", "url": "https://example.net/" }
+      ]
+    },
+    "expected": {
+      "results": [
+        {
+          "title": "A public specification",
+          "url": "https://www.w3.org/TR/WCAG22/",
+          "highlight": "A short public excerpt."
+        },
+        { "title": "Untitled result", "url": "https://www.example.org/documents", "highlight": "" }
+      ]
+    }
+  },
+  {
+    "operation": "search",
+    "args": { "query": "synthetic empty result" },
+    "response": { "results": [] },
+    "expected": { "results": [] }
+  }
+]

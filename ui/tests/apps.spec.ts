@@ -1537,3 +1537,39 @@ test("configure and review the exact Paws server before installing a reusable ar
   await button(page, "Approve install").click();
   await expect(button(page, "Approve install")).toHaveCount(0);
 });
+
+test("the portable Exa archive renders a private API-key setup and fixed-search usage notice", async ({
+  api,
+  page,
+}) => {
+  const archive = JSON.parse(
+    readFileSync(resolve(process.cwd(), "../extensions/exa/exa.hoot"), "utf8"),
+  );
+  const setup = archive["manifest.json"].setup.plugins[0] as PluginEntry;
+  api.apps.plugins = [{ ...state(setup, { revision: 3 }), connected: false }];
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/?app=exa");
+  await expect(
+    page.getByText(
+      "Testing the connection runs one fixed public search and can count toward Exa usage.",
+    ),
+  ).toBeVisible();
+  const key = page.getByLabel("Exa API key", { exact: true });
+  await expect(key).toHaveAttribute("type", "password");
+  await expect(page.getByRole("button", { name: "Test connection" })).toBeVisible();
+  await shot(page, "exa-setup-desktop");
+  api.expect({
+    path: "apps/setup/exa/test",
+    body: {
+      schema_revision: setup.revision,
+      auth: "exa",
+      values: {},
+      private: {},
+      fields: { api_key: "fixture-exa-not-a-real-key" },
+    },
+    response: { ok: true, candidate: CANDIDATE },
+  });
+  await key.fill("fixture-exa-not-a-real-key");
+  await page.getByRole("button", { name: "Test connection" }).click();
+  await expect(page.getByText(/^Connection works/)).toBeVisible();
+});
