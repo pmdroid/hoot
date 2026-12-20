@@ -21,6 +21,7 @@ pub use plugins::plugin_worker;
 mod recall;
 pub mod registry;
 pub use agent::plugin::archive;
+mod notification_setup;
 mod paws_links;
 pub mod paws_webhooks;
 pub mod policy;

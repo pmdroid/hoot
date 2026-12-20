@@ -89,7 +89,7 @@ pub(super) async fn cleanup(app: &App) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn drain(app: &App, s: &Settings) -> Result<()> {
+pub(super) async fn drain(app: &App, s: &Settings, binding: Option<uuid::Uuid>) -> Result<()> {
     let cfg = &app.config;
     let mut tx = app.db.begin().await?;
     let row: Option<Notice> = sqlx::query_as(
@@ -129,7 +129,16 @@ pub(super) async fn drain(app: &App, s: &Settings) -> Result<()> {
     let status = if row.answered {
         "discarded"
     } else {
-        match row.allowed(app).await {
+        let allowed = async {
+            if !row.allowed(app).await? {
+                return Ok(false);
+            }
+            if let Some(id) = binding {
+                return super::setup::still_active(app, id, &s.scope_tag()).await;
+            }
+            Ok(true)
+        };
+        match allowed.await {
             Ok(true) => match app.slack.paws_notice(&row.actor, &row.message()).await {
                 Delivery::Sent(_) => "sent",
                 Delivery::Uncertain => "uncertain",
@@ -243,11 +252,11 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(send_fixture_event(&app, &event).await, StatusCode::ACCEPTED);
         }
-        drain(&app, s).await.unwrap();
+        drain(&app, s, None).await.unwrap();
         assert!(slack.paws_notices.lock().unwrap().is_empty());
         seed(&app, &s.workspace).await;
 
-        let (first, concurrent) = tokio::join!(drain(&app, s), drain(&app, s));
+        let (first, concurrent) = tokio::join!(drain(&app, s, None), drain(&app, s, None));
         first.unwrap();
         concurrent.unwrap();
         assert_eq!(
@@ -259,7 +268,7 @@ mod tests {
             let event = question_event(kind, "q_first");
             assert_eq!(send_fixture_event(&app, &event).await, StatusCode::ACCEPTED);
         }
-        drain(&app, s).await.unwrap();
+        drain(&app, s, None).await.unwrap();
         assert_eq!(slack.paws_notices.lock().unwrap().len(), 1);
         let suppressed: String = sqlx::query_scalar(
             "SELECT state FROM paws_notification_events WHERE event_id='question_opened-q_first'",
@@ -279,7 +288,7 @@ mod tests {
         .execute(&app.db)
         .await
         .unwrap();
-        drain(&app, s).await.unwrap();
+        drain(&app, s, None).await.unwrap();
         assert_eq!(slack.paws_notices.lock().unwrap().len(), 1);
         let denied: String = sqlx::query_scalar(
             "SELECT state FROM paws_notification_events WHERE event_id='question_opened-q_second'",

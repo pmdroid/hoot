@@ -18,6 +18,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod handoff_origin;
+pub(crate) mod setup;
 
 const SUB: &str = "paws-webhook-subscription";
 const ID: &str = "paws-webhook-id";
@@ -246,10 +247,12 @@ fn validate(s: &Settings, event: &Envelope) -> Result<EventData> {
 }
 
 pub(crate) fn routes() -> Router<App> {
-    Router::new().route(
-        "/api/integrations/paws/v1/webhooks",
-        post(receive).layer(DefaultBodyLimit::max(LIMIT)),
-    )
+    Router::new()
+        .route(
+            "/api/integrations/paws/v1/webhooks",
+            post(receive).layer(DefaultBodyLimit::max(LIMIT)),
+        )
+        .merge(setup::routes())
 }
 
 async fn receive(
@@ -260,6 +263,16 @@ async fn receive(
     let Some(s) = &app.paws_notifications else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
+    receive_for(&app, s, headers, body, true).await
+}
+
+async fn receive_for(
+    app: &App,
+    s: &Settings,
+    headers: HeaderMap,
+    body: Bytes,
+    enabled: bool,
+) -> Result<Response, ApiError> {
     let id = authenticated(s, &headers, &body, chrono::Utc::now().timestamp())
         .map_err(|_| ApiError::forbidden())?;
     let invalid = || ApiError::bad("Invalid Paws webhook");
@@ -284,6 +297,9 @@ async fn receive(
     }
     if headers.contains_key(CHALLENGE) {
         return Err(invalid());
+    }
+    if !enabled {
+        return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
     }
     validate_scope(s, &event).map_err(|_| invalid())?;
     if !matches!(
@@ -497,22 +513,25 @@ pub(crate) async fn drain(app: &App, settings: &Settings) -> Result<()> {
 }
 
 pub async fn run(app: App, mut stop: tokio::sync::watch::Receiver<()>) {
-    let Some(settings) = &app.paws_notifications else {
-        // The supervisor treats any worker exit as fatal until draining.
-        let _ = stop.changed().await;
-        return;
-    };
-    let mut ticks = tokio::time::interval(Duration::from_secs(3));
-    let mut cleanup = tokio::time::interval(Duration::from_secs(600));
+    let tick = Duration::from_secs(3);
+    let sweep = Duration::from_secs(600);
+    let now = tokio::time::Instant::now();
+    let mut ticks = tokio::time::interval_at(now + tick, tick);
+    let mut cleanup = tokio::time::interval_at(now + sweep, sweep);
     loop {
         tokio::select! {
             _ = stop.changed() => break,
             _ = ticks.tick() => {
-                if drain(&app, settings).await.is_err() {
-                    tracing::warn!(event="paws.notice", reason="processing_failed");
+                if let Some(settings) = &app.paws_notifications {
+                    if drain(&app, settings).await.is_err() {
+                        tracing::warn!(event="paws.notice", reason="processing_failed");
+                    }
+                    if handoff_origin::drain(&app, settings, None).await.is_err() {
+                        tracing::warn!(event="paws.notice", reason="handoff_origin_processing_failed");
+                    }
                 }
-                if handoff_origin::drain(&app, settings).await.is_err() {
-                    tracing::warn!(event="paws.notice", reason="handoff_origin_processing_failed");
+                if setup::drain(&app).await.is_err() {
+                    tracing::warn!(event="paws.notice", reason="installed_binding_processing_failed");
                 }
             }
             _ = cleanup.tick() => {
@@ -521,7 +540,8 @@ pub async fn run(app: App, mut stop: tokio::sync::watch::Receiver<()>) {
                 let origins = sqlx::query("DELETE FROM paws_notification_origins WHERE team_id=$1 AND generation=$2 AND expires_at<clock_timestamp()")
                     .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await;
                 let handoff_origins = handoff_origin::cleanup(&app).await;
-                if events.is_err() || origins.is_err() || handoff_origins.is_err() {
+                let pending_bindings = setup::cleanup(&app).await;
+                if events.is_err() || origins.is_err() || handoff_origins.is_err() || pending_bindings.is_err() {
                     tracing::warn!(event="paws.notice", reason="cleanup_failed");
                 }
             }

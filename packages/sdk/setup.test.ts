@@ -211,6 +211,31 @@ const sources = {
 const t = (id: string, extra: object = {}) => field.text({ id, label: id, ...extra });
 const bad = (options: any) => () => defineSetup(options);
 
+test("notification setup is declarative and names an operation, not a URL", () => {
+  const notificationSetup = {
+    protocol: "paws_project_webhook_v1",
+    originOperation: "account",
+    title: "Queue updates",
+    description: "Receive workflow updates.",
+    instructions: "Paste the code from Queue.",
+  } as const;
+  const setup = defineSetup({ ...base, notificationSetup });
+  expect(setup.entry.notification_setup).toEqual({
+    protocol: "paws_project_webhook_v1",
+    origin_operation: "account",
+    title: "Queue updates",
+    description: "Receive workflow updates.",
+    instructions: "Paste the code from Queue.",
+  });
+  for (const invalid of [
+    { ...notificationSetup, originOperation: "unreviewed" },
+    { ...notificationSetup, url: "https://unreviewed.example" },
+    { ...notificationSetup, protocol: "custom_script" },
+    { ...notificationSetup, title: "<b>unsafe</b>" },
+  ])
+    expect(bad({ ...base, notificationSetup: invalid })).toThrow();
+});
+
 test("setup carries only bounded inline path icons", () => {
   const icon = { path: "M2 2H22V22H2Z", color: "#7c3aed" };
   const setup = defineSetup({ ...base, icon });
