@@ -192,6 +192,18 @@ async fn finish_silent(app: &App, job: &Job) -> Result<()> {
     Ok(())
 }
 
+/// A result can ask for clarification, or return ordinary tool data. A
+/// similarly named field in an ordinary result must not suspend the run.
+fn clarification(data: &Value) -> Option<(&str, Option<&[Value]>)> {
+    let object = data.as_object()?;
+    let question = object.get("clarification")?.as_str()?;
+    match (object.len(), object.get("choices")) {
+        (1, None) => Some((question, None)),
+        (2, Some(rows)) => Some((question, Some(rows.as_array()?.as_slice()))),
+        _ => None,
+    }
+}
+
 pub(in crate::worker) async fn offer_choices(
     app: &App,
     job: &Job,
@@ -204,13 +216,9 @@ pub(in crate::worker) async fn offer_choices(
         } else {
             data
         };
-        let Some(question) = input["clarification"].as_str() else {
+        let Some((question, rows)) = clarification(input) else {
             return Ok(false);
         };
-        let rows = input["choices"].as_array();
-        if rows.is_none() && !input.as_object().is_some_and(|m| m.len() == 1) {
-            return Ok(false);
-        }
         if job.scheduled
             || job.watch_parent.is_some()
             || job.edit_of.is_some()
@@ -458,6 +466,25 @@ mod tests {
         (0..n)
             .map(|i| json!({"label":format!("Team {i}"),"value":format!("team-{i}")}))
             .collect()
+    }
+
+    #[test]
+    fn only_explicit_clarification_results_pause_the_run() {
+        assert!(
+            clarification(&json!({"repositories":[{"repo":"hoot","default_branch":"main"}]}))
+                .is_none()
+        );
+        assert!(
+            clarification(
+                &json!({"data":"retained","clarification":"from the source","choices":[]})
+            )
+            .is_none()
+        );
+        assert!(clarification(&json!({"clarification":"Not a picker","choices":null})).is_none());
+        assert!(clarification(&json!({"clarification":"Name a team"})).is_some());
+        assert!(
+            clarification(&json!({"clarification":"Pick a team","choices":options(2)})).is_some()
+        );
     }
 
     #[test]
