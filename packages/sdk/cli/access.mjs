@@ -58,6 +58,7 @@ export function permissions(input, setup) {
       "method",
       "mcp",
       "mcp_tool",
+      "public_citations",
       "origin",
       "route",
       "argument_path",

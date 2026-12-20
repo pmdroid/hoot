@@ -372,13 +372,9 @@ pub(crate) async fn resume(
             .await
             .map_err(|_| "stage_failed")?
     } else {
-        crate::worker::response(
-            &app.tools.registry,
-            &answer.text,
-            &answer.notes.links,
-            j.pinned_grants(),
-        )
-        .map_err(|_| "render_failed")?
+        crate::worker::response_for_run(app, &job, &answer.text, &answer.notes)
+            .await
+            .map_err(|_| "render_failed")?
     };
     if text.trim().is_empty() {
         return Err("empty_continuation");

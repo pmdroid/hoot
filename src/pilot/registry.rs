@@ -2067,3 +2067,134 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
     server.abort();
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn installed_exa_mcp_uses_only_reviewed_search(db: PgPool) -> Result<()> {
+    use axum::{Json, http::Method, response::IntoResponse, routing::any};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut p = Pilot::new(db).await?;
+    let bytes = include_bytes!("../../extensions/exa/exa.hoot");
+    let staged = p
+        .post(
+            "/api/apps/stage",
+            json!({"kind":"local","bytes":STANDARD.encode(bytes)}),
+        )
+        .await?;
+    let review = p.post("/api/apps/review", staged).await?;
+    let access = &review["candidate"]["access"];
+    assert_eq!(access["origins"], json!(["https://mcp.exa.ai"]));
+    for entry in access["operations"].as_object().unwrap().values() {
+        assert_eq!(entry["mcp_tool"], "web_search_exa");
+        assert_eq!(entry["access"], "read");
+        assert_eq!(entry["route"], "/mcp");
+    }
+    p.post(
+        "/api/apps/installs",
+        json!({"action":"approve","id":review["id"],"digest":review["digest"],"approve_capabilities":true}),
+    ).await?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = calls.clone();
+    let server = axum::Router::new().route("/mcp", any(move |method: Method, headers: HeaderMap, uri: axum::http::Uri, bytes: axum::body::Bytes| {
+        let seen = seen.clone();
+        async move {
+            assert_eq!(headers["x-api-key"], "fixture-exa-mcp-key");
+            assert!(uri.query().is_none());
+            if method != Method::POST {
+                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+            }
+            let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+            let id = &rpc["id"];
+            match rpc["method"].as_str().unwrap() {
+                // The legacy server skips modern discovery and uses MCP initialize.
+                "server/discover" => StatusCode::BAD_REQUEST.into_response(),
+                "initialize" => Json(json!({
+                    "jsonrpc":"2.0","id":id,"result":{
+                        "protocolVersion":"2025-11-25",
+                        "serverInfo":{"name":"Synthetic Exa","version":"1.0.0"},
+                        "capabilities":{"tools":{}}
+                    }
+                })).into_response(),
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/call" => {
+                    assert_eq!(rpc["params"]["name"], "web_search_exa");
+                    seen.lock().unwrap().push(rpc["params"]["arguments"].clone());
+                    Json(json!({"jsonrpc":"2.0","id":id,"result":{"content":[{
+                        "type":"text","text":"Title: Public document\nURL: https://www.example.org/docs\nPublished: N/A\nAuthor: N/A\nHighlights:\nA short synthetic excerpt."
+                    }]}})).into_response()
+                }
+                other => panic!("unexpected MCP method {other}"),
+            }
+        }
+    }));
+    let mock = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    p.app.http = crate::broker::tests::client();
+    Arc::get_mut(&mut p.app.setup).unwrap().endpoint = Some(base.clone());
+    let view = load(&p.app, None).await?;
+    let schema = &view.setup.entry("exa").unwrap().revision;
+    let tested = p.post(
+        "/api/apps/setup/exa/test",
+        json!({"schema_revision":schema,"auth":"exa","fields":{"api_key":"fixture-exa-mcp-key"}}),
+    ).await?;
+    assert_eq!(tested["ok"], true);
+    p.post(
+        "/api/apps/setup/exa/save",
+        json!({"revision":0,"schema_revision":schema,"auth":"exa","candidate":tested["candidate"]}),
+    )
+    .await?;
+    let broker = view.installed["exa"]
+        .broker(&p.app, "exa", None)
+        .with_rewrite(&base);
+    let result = broker
+        .setup_read(
+            "exa",
+            "shared",
+            "search",
+            json!({"query":"public test topic"}),
+            None,
+        )
+        .await?;
+    let link = "https://www.example.org/docs";
+    assert_eq!(
+        result,
+        json!({"results":[{
+            "title":"Public document","citation":link,"highlight":"A short synthetic excerpt."
+        }]})
+    );
+    assert!(view.installed.contains_key("exa"));
+    let paused = p.post("/api/settings/pause", json!({})).await?;
+    let plugin = paused["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["id"] == "exa")
+        .unwrap();
+    p.post("/api/settings/activate",json!({"revision":paused["revision"],"channel":"C1","sources":[],"plugins":[{"id":"exa","revision":plugin["revision"],"connection":plugin["connection"],"access":"read"}]})).await?;
+    let reference = &digest(link.as_bytes())[..16];
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("exa_web_search", json!({"query":"public test topic"}))]),
+        smart_reply(&format!("Read the source [[ref:{reference}]].")),
+    ]);
+    p.ask(1, "U2", "Search for public test topic").await?;
+    assert!(
+        p.slack
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|row| row.3.contains(&format!("<{link}>")))
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![
+            json!({"query":"W3C Web standards documentation","numResults":1}),
+            json!({"query":"public test topic","numResults":5}),
+            json!({"query":"public test topic","numResults":5}),
+        ]
+    );
+    mock.abort();
+    Ok(())
+}

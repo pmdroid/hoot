@@ -1,6 +1,7 @@
 import { credential, defineAccess, http } from "@pmdroid/hoot/access";
 
-const origin = "https://api.exa.ai";
+const origin = "https://mcp.exa.ai";
+const mcpTool = "web_search_exa";
 
 export default defineAccess({
   plugin: "exa",
@@ -10,7 +11,12 @@ export default defineAccess({
     headers: [{ name: "x-api-key", field: "api_key" }],
   }),
   operations: {
-    search: http.post("read", origin, "/search", { maxBytes: 32768, timeoutMs: 10000 }),
-    connection: http.post("read", origin, "/search", { maxBytes: 8192, timeoutMs: 10000 }),
+    search: http.mcp("read", origin, "/mcp", {
+      mcpTool,
+      publicCitations: true,
+      maxBytes: 32768,
+      timeoutMs: 10000,
+    }),
+    connection: http.mcp("read", origin, "/mcp", { mcpTool, maxBytes: 8192, timeoutMs: 10000 }),
   },
 });

@@ -41,6 +41,7 @@ pub(crate) struct Approval {
     pub argument_paths: Vec<String>,
     pub mcp: BTreeMap<String, String>,
     pub mcp_tools: BTreeMap<String, String>,
+    pub public_citations: Vec<String>,
     #[serde(default)]
     pub credential_prefix: BTreeMap<String, String>,
     /// Reviewed shared GraphQL documents by operation. Reviewers must check
@@ -128,6 +129,10 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
         ensure!(
             op.mcp.as_ref() == approval.mcp.get(name),
             "unapproved MCP version"
+        );
+        ensure!(
+            op.public_citations == approval.public_citations.contains(name),
+            "unapproved public citations"
         );
         ensure!(
             op.mcp_tool.as_ref() == approval.mcp_tools.get(name),

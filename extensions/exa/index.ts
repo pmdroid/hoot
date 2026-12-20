@@ -1,4 +1,4 @@
-import { defineHttpPlugin } from "@pmdroid/hoot";
+import { defineHttpPlugin, mcp } from "@pmdroid/hoot";
 
 export const QUERY_BYTES = 320;
 export const MAX_RESULTS = 5;
@@ -55,15 +55,8 @@ function citationUrl(value: unknown): string | null {
   return value;
 }
 
-function searchBody(query: string, numResults: number) {
-  return {
-    body: {
-      query,
-      type: "auto",
-      numResults,
-      contents: { text: false, highlights: { maxCharacters: HIGHLIGHT_BYTES } },
-    },
-  };
+function searchRequest(query: string, numResults: number) {
+  return mcp.callTool("web_search_exa", { query, numResults });
 }
 
 function publicQuery(value: unknown) {
@@ -75,16 +68,48 @@ function publicQuery(value: unknown) {
   return query;
 }
 
+// The server's default is plain-text blocks, not structuredContent.
+// https://github.com/exa-labs/exa-mcp-server/blob/main/src/tools/webSearch.ts
+// Only the four documented header lines frame a result. Drop notices and
+// never project the optional full Text: fallback.
+function rows(data: unknown): unknown[] {
+  const result = mcp.result(data);
+  const structured = result.structuredContent;
+  if (structured !== undefined) {
+    if (
+      structured === null ||
+      typeof structured !== "object" ||
+      !Array.isArray((structured as Record<string, unknown>).results)
+    )
+      throw new Error("Exa did not return valid search results.");
+    return (structured as { results: unknown[] }).results;
+  }
+  const content = Array.isArray(result.content) ? result.content : [];
+  if (content.length !== 1 || content[0]?.type !== "text" || typeof content[0]?.text !== "string")
+    throw new Error("Exa did not return valid search results.");
+  const text: string = content[0].text;
+  const body = text.replace(/^(?:Note: [^\n]*\n)+\n/, "");
+  if (body.trim() === "No search results found. Please try a different query.") return [];
+  const blocks = body.split("\n\n---\n\n").slice(0, MAX_RESULTS);
+  return blocks.map((block) => {
+    const header =
+      /^Title: ([^\n]*)\nURL: ([^\n]+)\nPublished: [^\n]*\nAuthor: [^\n]*(?:\n|$)/.exec(block);
+    if (!header) throw new Error("Exa did not return valid search results.");
+    const payload = block.slice(header[0].length);
+    return {
+      title: header[1],
+      url: header[2],
+      highlights: payload.startsWith("Highlights:\n")
+        ? [payload.slice("Highlights:\n".length)]
+        : [],
+    };
+  });
+}
+
 function project(data: unknown) {
-  if (
-    data === null ||
-    typeof data !== "object" ||
-    !Array.isArray((data as Record<string, unknown>).results)
-  )
-    throw new Error("Exa did not return search results.");
   const results = [];
   const seen = new Set<string>();
-  for (const item of (data as { results: unknown[] }).results.slice(0, MAX_RESULTS)) {
+  for (const item of rows(data).slice(0, MAX_RESULTS)) {
     if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
     const row = item as Record<string, unknown>;
     const url = citationUrl(row.url);
@@ -93,7 +118,7 @@ function project(data: unknown) {
     const highlights = Array.isArray(row.highlights) ? row.highlights : [];
     results.push({
       title: clean(row.title, TITLE_BYTES) || "Untitled result",
-      url,
+      citation: url,
       highlight:
         highlights
           .slice(0, 3)
@@ -106,12 +131,12 @@ function project(data: unknown) {
 
 export default defineHttpPlugin("exa", {
   search: {
-    plan: (args) => searchBody(publicQuery(args.query), MAX_RESULTS),
+    plan: (args) => searchRequest(publicQuery(args.query), MAX_RESULTS),
     project,
   },
   connection: {
     // Setup never uses the installer's text or a user-provided query.
-    plan: () => searchBody(PUBLIC_TEST_QUERY, 1),
+    plan: () => searchRequest(PUBLIC_TEST_QUERY, 1),
     project: (data) => {
       project(data);
       return { valid: true };

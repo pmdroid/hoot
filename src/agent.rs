@@ -17,6 +17,7 @@ use std::sync::Mutex;
 pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
+    public_citations: std::collections::BTreeMap<String, public_citations::Receipt>,
     pending: Option<(rig::AgentRun, pause::Binding)>,
     spare_time: Option<std::time::Duration>,
     pub checkpoint: Option<String>,
@@ -73,6 +74,7 @@ impl Notes {
 type Shared = Arc<Mutex<Notes>>;
 
 mod probe;
+mod public_citations;
 use probe::Recent;
 use std::sync::{Arc, OnceLock};
 
@@ -319,7 +321,10 @@ where
         question.push_str(&summary);
     } else if let (Some(call), Some(scope)) = (command, scope.as_ref()) {
         let result = crate::worker::plugin(&scope.0, &scope.1, &call, None).await?;
-        let summary = notes.lock().unwrap().summary(result);
+        let summary = notes
+            .lock()
+            .unwrap()
+            .summary_plugin(&scope.0, &scope.1, &call, result);
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&summary);
     } else if !memory_only && let Some(minutes) = input.explicit {

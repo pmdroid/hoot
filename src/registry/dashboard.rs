@@ -154,6 +154,10 @@ pub(crate) fn approval(m: &Value) -> Result<Value> {
         .iter()
         .filter_map(|(name, v)| (v["argument_path"] == true).then_some(name))
         .collect::<Vec<_>>();
+    let public_citations = ops
+        .iter()
+        .filter_map(|(name, op)| (op["public_citations"] == true).then_some(name))
+        .collect::<Vec<_>>();
     let mcp_tools = ops
         .iter()
         .filter_map(|(k, v)| v.get("mcp_tool").map(|name| (k, name)))
@@ -187,7 +191,7 @@ pub(crate) fn approval(m: &Value) -> Result<Value> {
         .map(|(k, v)| (k, &v["access"]))
         .collect::<BTreeMap<_, _>>();
     Ok(
-        json!({"version":1,"plugins":{(m["id"].as_str().context("id")?):{"origins":access["origins"],"operations":operations,"credential":credential,"mcp":mcp,"mcp_tools":mcp_tools,"graphql":graphql,"text":text,"routes":routes,"routeFields":route_fields,"argument_paths":argument_paths,"noteLinks":access.get("noteLinks").cloned().unwrap_or_else(||json!({}))}}}),
+        json!({"version":1,"plugins":{(m["id"].as_str().context("id")?):{"origins":access["origins"],"operations":operations,"credential":credential,"mcp":mcp,"mcp_tools":mcp_tools,"public_citations":public_citations,"graphql":graphql,"text":text,"routes":routes,"routeFields":route_fields,"argument_paths":argument_paths,"noteLinks":access.get("noteLinks").cloned().unwrap_or_else(||json!({}))}}}),
     )
 }
 

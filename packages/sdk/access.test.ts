@@ -615,3 +615,22 @@ test("note link templates can only add display destinations", () => {
     expect(() => defineAccess({ ...base, noteLinks: { [bad]: "Item" } })).toThrow();
   }
 });
+
+test("public citations opt in a specific read without granting a destination", () => {
+  expect(http.mcp("read", API, "/mcp", { mcpTool: "search", publicCitations: true })).toMatchObject(
+    {
+      access: "read",
+      origin: API,
+      route: "/mcp",
+      mcp_tool: "search",
+      public_citations: true,
+    },
+  );
+  expect(http.mcp("read", API, "/mcp", { mcpTool: "other" })).not.toHaveProperty(
+    "public_citations",
+  );
+  expect(() => http.mcp("read", API, "/mcp", { publicCitations: true })).toThrow();
+  expect(() =>
+    http.mcp("write", API, "/mcp", { mcpTool: "search", publicCitations: true }),
+  ).toThrow();
+});

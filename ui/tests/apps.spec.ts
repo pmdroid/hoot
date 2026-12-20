@@ -1554,6 +1554,10 @@ test("the portable Exa archive renders a private API-key setup and fixed-search 
       "Testing the connection runs one fixed public search and can count toward Exa usage.",
     ),
   ).toBeVisible();
+  await expect(
+    page.getByText(/Connect to Exa’s hosted MCP with a dedicated API key/),
+  ).toBeVisible();
+  await expect(page.locator('path[fill="#1018EB"]')).toHaveAttribute("d", /M13\.7604/);
   const key = page.getByLabel("Exa API key", { exact: true });
   await expect(key).toHaveAttribute("type", "password");
   await expect(page.getByRole("button", { name: "Test connection" })).toBeVisible();
@@ -1572,4 +1576,60 @@ test("the portable Exa archive renders a private API-key setup and fixed-search 
   await key.fill("fixture-exa-not-a-real-key");
   await page.getByRole("button", { name: "Test connection" }).click();
   await expect(page.getByText(/^Connection works/)).toBeVisible();
+});
+
+test("Exa install review distinguishes public citations from network destinations", async ({
+  api,
+  page,
+}) => {
+  const bytes = readFileSync(resolve(process.cwd(), "../extensions/exa/exa.hoot"));
+  const m = JSON.parse(bytes.toString())["manifest.json"];
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  await button(page, "Add connection").click();
+  await button(page, "Manage plugins").click();
+  await page.getByLabel("Package source").selectOption("local");
+  await page.getByLabel("Local .hoot file").setInputFiles({
+    name: "exa.hoot",
+    mimeType: "application/octet-stream",
+    buffer: bytes,
+  });
+  api.expect({
+    path: "apps/stage",
+    body: { kind: "local", bytes: bytes.toString("base64") },
+    response: { id: "exa-test" },
+  });
+  api.expect({
+    path: "apps/review",
+    body: { id: "exa-test" },
+    response: {
+      id: "exa-test",
+      source: "Local archive",
+      plugin: "exa",
+      digest: "fixture-digest",
+      action: "install",
+      candidate: {
+        version: m.version,
+        access: m.access.plugins[0],
+        tools: m.tools.providers[0].tools,
+        skills: m.skills.skills,
+        auth: m.setup.plugins[0].auth,
+      },
+      prior: null,
+    },
+  });
+  await button(page, "Review package").click();
+  await expect(
+    page.getByText(
+      /search · read · POST https:\/\/mcp\.exa\.ai\/mcp · May cite public HTTPS results \(no page access\)/,
+    ),
+  ).toBeVisible();
+  await expect(
+    page.getByText(
+      /connection · read · POST https:\/\/mcp\.exa\.ai\/mcp · MCP auto · web_search_exa/,
+    ),
+  ).toBeVisible();
+  await expect(button(page, "Approve install")).toBeDisabled();
+  await shot(page, "exa-mcp-review-desktop");
 });

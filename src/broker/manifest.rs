@@ -191,6 +191,8 @@ pub(crate) struct Operation {
     pub mcp: Option<String>,
     pub mcp_tool: Option<String>,
     #[serde(default)]
+    pub public_citations: bool,
+    #[serde(default)]
     pub credential_prefix: Option<String>,
     pub origin: String,
     pub route: String,
@@ -488,6 +490,14 @@ impl Operation {
             "POST" => {}
             _ => ensure!(self.access == Access::Write, "method must be a write"),
         }
+        ensure!(
+            !self.public_citations
+                || (self.access == Access::Read
+                    && (self.mcp.is_none() || self.mcp_tool.is_some())
+                    && self.regions.is_empty()
+                    && self.text.is_none()),
+            "public citations require a specific reviewed read"
+        );
         if let Some(name) = &self.mcp_tool {
             ensure!(
                 self.mcp.is_some() && super::mcp::tool_name(name),

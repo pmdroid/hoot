@@ -68,6 +68,8 @@ export interface OperationOptions {
   mcp?: typeof mcp.version | "auto";
   /** Bind tools/call to one reviewed remote tool. Unbound reads only list tools. */
   mcpTool?: string;
+  /** Allow reviewed reads to return public HTTPS evidence links, never requests. */
+  publicCitations?: boolean;
   /** Override the credential header prefix for this operation only. */
   credentialPrefix?: Exclude<CredentialPrefix, "">;
   /** Exact regional destinations selected by the approved site grant. */
@@ -203,6 +205,16 @@ function rest(
     (!options.mcp || !/^[a-zA-Z0-9_.-]{1,128}$/.test(options.mcpTool))
   )
     fail("Invalid MCP tool");
+  if (
+    options.publicCitations !== undefined &&
+    (typeof options.publicCitations !== "boolean" ||
+      (options.publicCitations &&
+        (access !== "read" ||
+          (options.mcp && !options.mcpTool) ||
+          options.regions ||
+          options.text)))
+  )
+    fail("Public citations require a specific reviewed read");
   if (options.credentialPrefix !== undefined && !validPrefix(options.credentialPrefix))
     fail("Invalid credential prefix");
   if (
@@ -215,6 +227,7 @@ function rest(
     method,
     ...(options.argumentPath && { argument_path: true }),
     ...(options.mcpTool && { mcp_tool: options.mcpTool }),
+    ...(options.publicCitations && { public_citations: true }),
     ...(options.mcp && { mcp: options.mcp }),
     ...(options.credentialPrefix && { credential_prefix: options.credentialPrefix }),
     origin: origin(base),

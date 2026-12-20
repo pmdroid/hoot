@@ -143,5 +143,5 @@ jobs:
         run: |
           extensions/paws/build.sh
           git diff --exit-code -- extensions/paws/paws.hoot
-          cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status
-          cargo test --locked --all-features --lib paws_webhooks::tests
+          cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status installed_exa_mcp_uses_only_reviewed_search
+          cargo test --locked --all-features --lib paws_webhooks::tests public_https_evidence_only_comes_from_the_reviewed_results_field external_citations_only_render_with_a_current_run_receipt public_receipts_reject_stale_runs_leases_and_grants

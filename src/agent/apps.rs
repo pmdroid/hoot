@@ -18,7 +18,12 @@ pub(super) async fn explicit(
             return Err(Failure::Revoked);
         }
         let row = Box::pin(crate::worker::plugin(app, job, &call, None)).await?;
-        return Ok(Some(citation.lock().unwrap().summary(row)));
+        return Ok(Some(
+            citation
+                .lock()
+                .unwrap()
+                .summary_plugin(app, job, &call, row),
+        ));
     }
     let words: Vec<_> = job.text.split_whitespace().collect();
     let [cmd] = words.as_slice() else {
@@ -47,5 +52,10 @@ pub(super) async fn explicit(
         return Ok(None);
     };
     let summary = Box::pin(crate::worker::plugin(app, job, &call, None)).await?;
-    Ok(Some(citation.lock().unwrap().summary(summary)))
+    Ok(Some(
+        citation
+            .lock()
+            .unwrap()
+            .summary_plugin(app, job, &call, summary),
+    ))
 }

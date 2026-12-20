@@ -131,7 +131,7 @@ pub(crate) async fn observed_plugin(
     }
 }
 
-async fn plugin_scope(
+pub(crate) async fn plugin_scope(
     app: &App,
     job: &Job,
     call: &crate::tools::Invocation,
@@ -210,11 +210,38 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
     crate::recall::recheck(app, job).await
 }
 
+pub(crate) async fn response_for_run(
+    app: &App,
+    job: &Job,
+    text: &str,
+    notes: &agent::Notes,
+) -> Result<String> {
+    let public = notes.live_public_citations(app, job, text).await;
+    response_with_public(
+        &app.tools.registry,
+        text,
+        &notes.links,
+        job.pinned_grants(),
+        &public,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn response(
     registry: &crate::broker::Registry,
     text: &str,
     links: &std::collections::BTreeMap<String, String>,
     source: &[crate::Grant],
+) -> Result<String> {
+    response_with_public(registry, text, links, source, &Default::default())
+}
+
+fn response_with_public(
+    registry: &crate::broker::Registry,
+    text: &str,
+    links: &std::collections::BTreeMap<String, String>,
+    source: &[crate::Grant],
+    public: &std::collections::BTreeSet<String>,
 ) -> Result<String> {
     // Filter model tokens before expanding references. Never mine thread text for links.
     let clean = text
@@ -256,7 +283,9 @@ pub(crate) fn response(
             break;
         };
         if let Some(url) = links.get(id)
-            && (registry.citation(url).is_some() || crate::slack::citation(url, source).is_some())
+            && (public.contains(id)
+                || registry.citation(url).is_some()
+                || crate::slack::citation(url, source).is_some())
         {
             answer.push_str(&format!("<{url}>"));
         }
@@ -429,12 +458,7 @@ async fn investigate_with_context(
             {
                 return Ok(Read::notice(crate::visuals::NO_MARKUP.into()));
             }
-            let Ok(mut text) = response(
-                &app.tools.registry,
-                &answer.text,
-                &notes.links,
-                job.pinned_grants(),
-            ) else {
+            let Ok(mut text) = response_for_run(app, job, &answer.text, &notes).await else {
                 return Ok(explain(job, Gap::Incomplete, None));
             };
             let claimed = crate::notes::claim(&text)
@@ -1359,6 +1383,29 @@ mod tests {
             body.replace(" <@U1>", "")
         );
     }
+    #[test]
+    fn external_citations_only_render_with_a_current_run_receipt() {
+        let registry = crate::broker::Registry::bundled();
+        let link = "https://www.example.org/docs";
+        let links = std::collections::BTreeMap::from([("seen".into(), link.to_owned())]);
+        let reply = "Source [[ref:seen]], fake [[ref:unknown]].";
+        assert_eq!(
+            response(&registry, reply, &links, &[]).unwrap(),
+            "Source , fake ."
+        );
+        assert_eq!(
+            response_with_public(
+                &registry,
+                reply,
+                &links,
+                &[],
+                &std::collections::BTreeSet::from(["seen".into()])
+            )
+            .unwrap(),
+            format!("Source <{link}>, fake .")
+        );
+    }
+
     #[test]
     fn only_selected_current_evidence_is_linked() {
         let source = crate::fixtures::citation_grants("example", "app", "5", "prod");

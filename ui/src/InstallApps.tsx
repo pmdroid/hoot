@@ -65,6 +65,7 @@ type Release = {
         origin: string;
         mcp?: string;
         mcp_tool?: string;
+        public_citations?: boolean;
       }
     >;
     credential: { kind: string; fields: { name: string; label: string }[] };
@@ -127,7 +128,8 @@ function permissions(r: Release) {
           op.method +
           " " +
           op.origin +
-          op.route,
+          op.route +
+          (op.public_citations ? " · May cite public HTTPS results" : ""),
         op,
       ),
     ),
@@ -280,6 +282,7 @@ function ReviewDetails({
           {id} · {op.access} · {op.method} {op.origin}
           {op.route}
           {op.argument_path && " · IDs supplied by tool arguments"}
+          {op.public_citations && " · May cite public HTTPS results (no page access)"}
           {op.mcp &&
             " · MCP " +
               op.mcp +

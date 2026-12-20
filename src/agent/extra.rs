@@ -141,7 +141,11 @@ impl Context {
                 "Draft only. Hoot will show the exact preview. No change has been applied.",
             ));
         }
-        Ok(ToolOutput::text(notes.summary(summary)))
+        let data = match &action {
+            Action::Plugin(call) => notes.summary_plugin(app, job, call, summary),
+            _ => notes.summary(summary),
+        };
+        Ok(ToolOutput::text(data))
     }
 }
 

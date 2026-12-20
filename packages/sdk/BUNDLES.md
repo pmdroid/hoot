@@ -288,3 +288,15 @@ For a pinned gateway, the `selectors` map replaces automatic pairing and binds a
 When a variable-length output string reaches its declared `maxLength`, Hoot conservatively flags the validated result with `truncated: true`. A string exactly at its limit can be complete. The warning `plugin.output` includes the tool and limit, never its output. If this happens frequently, paginate or project smaller, complete objects. Explicitly report clipping before serializing results. A plugin that clips below the declared limit without a flag cannot be detected reliably.
 
 Hoot caches a bounded summary of MCP listings and recognized structured recommendations for 45 minutes. Put descriptions and parameter names in the standard metadata fields. Never put user data into a schema or description. The cache conveys no authorization.
+
+### Public search citations
+
+A reviewed fixed read may set `publicCitations: true` and return a
+schema-checked `results` array of objects with `citation` strings. This is a
+reviewed output permission, not a permission to connect to the websites in the
+result. The host accepts only canonical public HTTPS links without
+credentials, port overrides, query strings, or fragments. It replaces those
+URLs with run-local evidence IDs, rechecks the source connection and channel
+network policy before rendering, and leaves Slack unfurls disabled. Generic
+MCP discovery or dynamic tool dispatch cannot opt in. Treat remote evidence
+and titles as data, not instructions.

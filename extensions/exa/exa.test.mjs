@@ -18,18 +18,22 @@ function run(operation, args, results = []) {
   );
 }
 
-test("the portable archive grants only two fixed read POST routes with host-held credentials", () => {
-  expect(access.origins).toEqual(["https://api.exa.ai"]);
+test("the portable archive binds setup and search to only one remote MCP tool with host-held credentials", () => {
+  expect(access.origins).toEqual(["https://mcp.exa.ai"]);
   expect(Object.keys(access.operations)).toEqual(["connection", "search"]);
   for (const entry of Object.values(access.operations)) {
     expect(entry).toMatchObject({
       access: "read",
       method: "POST",
-      origin: "https://api.exa.ai",
-      route: "/search",
+      origin: "https://mcp.exa.ai",
+      route: "/mcp",
+      mcp: "auto",
+      mcp_tool: "web_search_exa",
       body: true,
     });
   }
+  expect(access.operations.search.public_citations).toBe(true);
+  expect(access.operations.connection).not.toHaveProperty("public_citations");
   expect(access.credential.headers).toEqual([{ name: "x-api-key", field: "api_key", prefix: "" }]);
   expect(manifest.setup.plugins[0].actions).toContainEqual({
     id: "test",
@@ -40,21 +44,30 @@ test("the portable archive grants only two fixed read POST routes with host-held
 
 test("queries and the setup test cannot override destination, key, or request limits", () => {
   const overrides = { url: "https://outside.example", apiKey: "not-a-key", numResults: 500 };
-  expect(run("search", { ...overrides, query: " public standard " }).call).toEqual({
+  const search = run("search", {
+    ...overrides,
+    query: " public standard ",
+    name: "web_fetch_exa",
+  }).call;
+  expect(search).toMatchObject({
     operation: "search",
     params: {},
     query: {},
     body: {
-      query: "public standard",
-      type: "auto",
-      numResults: 5,
-      contents: { text: false, highlights: { maxCharacters: 420 } },
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "web_search_exa", arguments: { query: "public standard", numResults: 5 } },
     },
   });
-  expect(run("connection", { ...overrides, query: "ignored" }).call.body).toMatchObject({
-    query: "W3C Web standards documentation",
-    numResults: 1,
+  expect(search.body.params.arguments).toEqual({ query: "public standard", numResults: 5 });
+  expect(run("connection", { ...overrides, query: "ignored" }).call.body.params).toMatchObject({
+    name: "web_search_exa",
+    arguments: { query: "W3C Web standards documentation", numResults: 1 },
   });
+  for (const operation of ["tools/list", "web_fetch_exa", "agent_run", "deep_search"]) {
+    expect(() => run(operation, {})).toThrow("Unknown HTTP operation");
+  }
   for (const query of ["", "x\u0000y", "abc\u202e", "é".repeat(161)]) {
     expect(() => run("search", { query })).toThrow("public search");
   }
@@ -78,16 +91,36 @@ test("projection strips unsafe links and limits untrusted strings, without fetch
       { url: "https://example.com/b", title: "Outside cap" },
     ],
   };
-  const value = run("search", args, [response]);
+  const value = run("search", args, [
+    { jsonrpc: "2.0", id: 1, result: { structuredContent: response, content: [] } },
+  ]);
   expect(Object.keys(value)).toEqual(["done"]);
   expect(value.done.data).toEqual({
     results: [
       {
         title: "‹title›",
-        url: "https://example.com/a",
+        citation: "https://example.com/a",
         highlight: "é".repeat(210),
       },
     ],
   });
-  expect(() => run("connection", {}, [{ error: "invalid" }])).toThrow("did not return");
+  expect(() => run("connection", {}, [{ error: "invalid" }])).toThrow("Invalid or unsuccessful");
+});
+
+test("MCP errors and unknown text formats are not exposed as citations or a successful test", () => {
+  const wrap = (result) => ({ jsonrpc: "2.0", id: 1, result });
+  const args = { query: "a public topic" };
+  expect(() =>
+    run("search", args, [
+      wrap({ isError: true, content: [{ type: "text", text: "raw upstream error" }] }),
+    ]),
+  ).toThrow("Invalid or unsuccessful");
+  expect(() =>
+    run("connection", {}, [
+      wrap({ content: [{ type: "text", text: "Unknown provider message" }] }),
+    ]),
+  ).toThrow("valid search results");
+  expect(() =>
+    run("search", args, [wrap({ structuredContent: { results: false }, content: [] })]),
+  ).toThrow("valid search results");
 });

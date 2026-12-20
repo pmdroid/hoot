@@ -1,38 +1,120 @@
 [
   {
     "operation": "search",
-    "args": { "query": "W3C WCAG 2.2 focus appearance documentation" },
+    "args": {
+      "query": "W3C WCAG 2.2 focus appearance documentation"
+    },
     "response": {
-      "requestId": "not-returned",
-      "results": [
-        {
-          "title": "A public specification",
-          "url": "https://www.w3.org/TR/WCAG22/",
-          "highlights": ["  A short\npublic excerpt. "],
-          "text": "Raw full pages are not returned."
-        },
-        { "title": "Unsafe link", "url": "javascript:invalid()", "highlights": [] },
-        { "title": "Duplicate", "url": "https://www.w3.org/TR/WCAG22/", "highlights": [] },
-        { "title": "Private host", "url": "https://server.internal/dashboard" },
-        { "title": null, "url": "https://www.example.org/documents" },
-        { "title": "Outside the result cap", "url": "https://example.net/" }
-      ]
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "ignored when structured results are present"
+          }
+        ],
+        "structuredContent": {
+          "requestId": "not-returned",
+          "results": [
+            {
+              "title": "A public specification",
+              "url": "https://www.w3.org/TR/WCAG22/",
+              "highlights": ["  A short\npublic excerpt. "],
+              "text": "Raw full pages are not returned."
+            },
+            {
+              "title": "Unsafe link",
+              "url": "javascript:invalid()",
+              "highlights": []
+            },
+            {
+              "title": "Duplicate",
+              "url": "https://www.w3.org/TR/WCAG22/",
+              "highlights": []
+            },
+            {
+              "title": "Private host",
+              "url": "https://server.internal/dashboard"
+            },
+            {
+              "title": null,
+              "url": "https://www.example.org/documents"
+            },
+            {
+              "title": "Outside the result cap",
+              "url": "https://example.net/"
+            }
+          ]
+        }
+      }
     },
     "expected": {
       "results": [
         {
           "title": "A public specification",
-          "url": "https://www.w3.org/TR/WCAG22/",
-          "highlight": "A short public excerpt."
+          "highlight": "A short public excerpt.",
+          "citation": "https://www.w3.org/TR/WCAG22/"
         },
-        { "title": "Untitled result", "url": "https://www.example.org/documents", "highlight": "" }
+        {
+          "title": "Untitled result",
+          "highlight": "",
+          "citation": "https://www.example.org/documents"
+        }
       ]
     }
   },
   {
     "operation": "search",
-    "args": { "query": "synthetic empty result" },
-    "response": { "results": [] },
-    "expected": { "results": [] }
+    "args": {
+      "query": "synthetic empty result"
+    },
+    "response": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "No search results found. Please try a different query."
+          }
+        ]
+      }
+    },
+    "expected": {
+      "results": []
+    }
+  },
+  {
+    "operation": "search",
+    "args": {
+      "query": "W3C public guidance"
+    },
+    "response": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Note: A source restriction was relaxed.\n\nTitle: Public documentation\nURL: https://www.w3.org/TR/WCAG22/\nPublished: N/A\nAuthor: N/A\nHighlights:\nShort public excerpt.\n\n---\n\nTitle: Full-text fallback\nURL: https://www.example.org/documents\nPublished: N/A\nAuthor: N/A\nText: Do not return this text."
+          }
+        ]
+      }
+    },
+    "expected": {
+      "results": [
+        {
+          "title": "Public documentation",
+          "highlight": "Short public excerpt.",
+          "citation": "https://www.w3.org/TR/WCAG22/"
+        },
+        {
+          "title": "Full-text fallback",
+          "highlight": "",
+          "citation": "https://www.example.org/documents"
+        }
+      ]
+    }
   }
 ]
