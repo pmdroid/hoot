@@ -137,5 +137,6 @@ jobs:
       - name: Check the Paws plugin from install to confirmed write
         run: |
           extensions/paws/build.sh
+          git diff --exit-code -- extensions/paws/paws.hoot
           cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status
           cargo test --locked --all-features --lib paws_webhooks::tests

@@ -13,4 +13,4 @@ ln -s "$sdk" node_modules/@pmdroid/hoot
 "$sdk/node_modules/.bin/tsc" --noEmit --strict --skipLibCheck --module NodeNext --target ES2022 ./*.ts
 bun "$sdk/cli/hoot.mjs" test
 bun "$sdk/cli/hoot.mjs" build
-cp plugin.hoot "$here/plugin.hoot"
+cp plugin.hoot "$here/paws.hoot"

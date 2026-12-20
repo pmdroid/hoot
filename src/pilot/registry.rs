@@ -1617,14 +1617,14 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL and extensions/paws/build.sh"]
+#[ignore = "requires disposable PostgreSQL"]
 async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -> Result<()> {
     use crate::paws_webhooks::{self, ISSUE, issue_event, send_fixture_event};
     use base64::{Engine, engine::general_purpose::STANDARD};
     let mut p = Pilot::new(db.clone()).await?;
     let notification_config = Arc::new(paws_webhooks::fixture_settings());
     p.app.paws_notifications = Some(notification_config.clone());
-    let bytes = std::fs::read("extensions/paws/plugin.hoot")?;
+    let bytes = std::fs::read("extensions/paws/paws.hoot")?;
     let local = |bytes: &[u8]| json!({"kind":"local","bytes":STANDARD.encode(bytes)});
     let staged = p.post("/api/apps/stage", local(&bytes)).await?;
     let review = p.post("/api/apps/review", staged).await?;

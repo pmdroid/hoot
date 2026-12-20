@@ -5,14 +5,8 @@ From Slack, ask Hoot to open a new implementation issue in an approved Paws proj
 ## Connect one Paws project
 
 1. Deploy a Paws version with the Hoot integration API. Configure its `PAWS_HOOT_*` settings for one Linear organization, team and project, the exact Hoot callback (`https://your-hoot.example/auth/paws/callback`), and a newly generated integration token. Store only the digest in Paws and keep the original token for Hoot. Do not use a dashboard cookie, runner token, or personal Linear API key.
-2. Build the same reusable archive for any Paws deployment. From this repository:
-
-   ```sh
-   npm ci --prefix packages/sdk --ignore-scripts
-   extensions/paws/build.sh
-   ```
-
-3. Run an updated Hoot version that supports configuring the Paws destination during install. Open **Apps → Manage plugins → Install or update → Local archive** and upload `extensions/paws/plugin.hoot`. Enter the exact HTTPS URL of your Paws **control plane**, not the marketing site. Do not include a path, query, fragment, or credentials. Choose **Review destination**, check the displayed origin and permissions, then approve.
+2. Download the reusable [paws.hoot](./paws.hoot) archive using GitHub’s **Download raw file** button. No build is needed. To regenerate it from source, run `npm ci --prefix packages/sdk --ignore-scripts` and `extensions/paws/build.sh` from the repository root.
+3. Run an updated Hoot version that supports configuring the Paws destination during install. Open **Apps → Manage plugins → Install or update → Local archive** and upload `paws.hoot`. Enter the exact HTTPS URL of your Paws **control plane**, not the marketing site. Do not include a path, query, fragment, or credentials. Choose **Review destination**, check the displayed origin and permissions, then approve.
 4. Open the **Paws** card, paste the integration token, **Test connection**, then save. The test creates no issue. In the target channel's **Tools & access**, grant **Read only** for status or **Allow writes** for implementation. Workspace and channel network restrictions still apply.
 
 To change servers, disconnect the existing Paws connection and revoke or rotate its old token. Upload the **same archive**, enter the new HTTPS origin and review the new destination. Reconnect with the new token and reapprove channel access. The URL cannot be changed from Slack or by the plugin itself.
