@@ -25,10 +25,8 @@ fn connection_failure(provider: &str, error: &anyhow::Error) -> Failure {
     let Some(error) = error.downcast_ref::<settings::OAuthAuthorizationFailure>() else {
         return Failure::Revoked;
     };
-    let app = match provider {
-        "github" => "GitHub",
-        "linear" => "Linear",
-        _ => return Failure::Revoked,
+    let Some(app) = settings::credentials::oauth_display_name(provider) else {
+        return Failure::Revoked;
     };
     Failure::Connection {
         app,

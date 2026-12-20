@@ -13,7 +13,7 @@
   "src/settings/setup/host.rs": 2,
   "src/settings/setup/manifest.rs": 1,
   "src/settings/setup/reader.rs": 3,
-  "src/settings/setup/shared.rs": 29,
+  "src/settings/setup/shared.rs": 30,
   "src/settings/setup/values.rs": 1,
   "src/slack/markdown.rs": 2,
   "src/tools.rs": 2,

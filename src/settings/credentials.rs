@@ -77,6 +77,16 @@ pub(crate) fn oauth(provider: &str) -> anyhow::Result<&'static Auth> {
     Ok(&oauth_form(provider)?.auth)
 }
 
+pub(crate) fn oauth_display_name(provider: &str) -> Option<&'static str> {
+    let label = oauth_form(provider).ok()?.label.as_str();
+    Some(
+        label
+            .strip_suffix(" user OAuth")
+            .or_else(|| label.strip_suffix(" OAuth"))
+            .unwrap_or(label),
+    )
+}
+
 fn env_client<'a>(app: &'a App, provider: &str) -> Option<&'a (String, String)> {
     match provider {
         p if p == connection::id() => app.config.linear_client.as_ref(),
