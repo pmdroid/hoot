@@ -1134,6 +1134,7 @@ impl Offer {
             return None;
         }
         Some(match extra::parse(name, raw)? {
+            Action::Review(_) => Effect::BoundedLocal(1),
             Action::Mockup(_) => Effect::Stage,
             Action::Render(_) => Effect::Render,
             action if action.preview() => Effect::Draft,

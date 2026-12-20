@@ -1011,3 +1011,37 @@ test("workspace network changes require an explicit mode and a preview", async (
   await expect(network.getByRole("checkbox", { name: "api.github.com" })).toBeChecked();
   await expect(network.getByRole("button", { name: "Save workspace rules" })).toHaveCount(0);
 });
+
+
+test("operator-configured independent reviewer is visible without changing the primary model", async ({
+  page,
+  api,
+}) => {
+  api.settings = {
+    ...live,
+    openrouter: { model: flash.id, tools: true, review_model: "example/reviewer" },
+  };
+  api.expectPost("models", {}, { models });
+  await page.setViewportSize(desktopViewport);
+  const catalog = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/models");
+  await page.goto("/?settings=intelligence");
+  await catalog;
+  await expect(page.getByText("Independent review", { exact: true })).toBeVisible();
+  await expect(page.getByText("example/reviewer", { exact: true })).toBeVisible();
+  await expect(page.getByText("Configured by the operator.", { exact: false })).toBeVisible();
+  await expect(page.getByText(flash.id, { exact: true }).first()).toBeVisible();
+  if (process.env.HOOT_REVIEW_SCREENSHOT) {
+    await page.screenshot({ path: process.env.HOOT_REVIEW_SCREENSHOT });
+  }
+});
+
+test("independent reviewer is off by default", async ({ page, api }) => {
+  api.settings = live;
+  api.expectPost("models", {}, { models });
+  const catalog = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/models");
+  await page.goto("/?settings=intelligence");
+  await catalog;
+  await expect(
+    page.getByText("Off. The operator can configure a different review model."),
+  ).toBeVisible();
+});
