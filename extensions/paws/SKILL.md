@@ -5,7 +5,7 @@ Use Paws when someone explicitly asks to start implementation or check a known i
 - Name one independently reviewable change. State current and expected behavior and the verified path, symbol, or entry point if known. If the change, repo, or verification is unclear, ask before filing rather than guessing.
 - Include one concrete acceptance check: the test or steps and the expected result. Mention what stays unchanged only if it bounds the work.
 - Route to the connected Paws project; use `[repo=owner/name]` only when the eligible repo is verified and an explicit selector is needed. Link only to context the recipients can access. Never copy secrets, private Slack context, or code excerpts.
-- Keep the title within 100 UTF-8 bytes and the brief within 480. If several independently shippable changes are requested or the acceptance check cannot fit, propose ordered slices in chat and ask which one to start. Do not file an umbrella issue or start a batch without explicit authorization. If separately authorized, file bounded slices in dependency order.
+- Keep the title within 100 UTF-8 bytes and the brief within 480. If several independently shippable changes are requested or the acceptance check cannot fit, propose ordered slices in chat and ask which one to start. Do not file an umbrella issue or start a batch without explicit authorization. Separately authorized independent slices can be filed individually. If one depends on another, start only the prerequisite; wait until it is verifiably satisfied before starting the next authorized slice, or use a Linear workflow that records real blockers. Call order and prose are not blockers.
 
 **Synthetic example:** Show the empty search state
 
