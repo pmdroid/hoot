@@ -1,6 +1,6 @@
 import { credential, defineAccess, http } from "@pmdroid/hoot/access";
-// Generated as a literal by build.sh. Only the reviewed manifest uses it.
-import { origin } from "./origin.js";
+// This non-routable marker is replaced only in Hoot’s administrator review.
+const origin = "https://paws-configure.invalid";
 
 const base = "/api/integrations/hoot/v1";
 

@@ -12,6 +12,7 @@ export default defineSetup({
   },
   summary: "Start implementation issues in an approved Paws project and check their status.",
   guide: [
+    "The destination is the Paws server URL approved during plugin installation.",
     "Use a dedicated Paws integration token scoped to the intended Linear project.",
     "Test the token and save the connection. The test does not start work.",
     "Each requester links their own Paws account before their first write.",
