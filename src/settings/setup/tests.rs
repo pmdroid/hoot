@@ -1316,6 +1316,12 @@ mod pg {
                 )
                 .await;
                 assert_eq!(status, StatusCode::OK, "{plugin} {res}");
+                if plugin == "github" {
+                    assert_eq!(
+                        res,
+                        json!({"ok":true,"repositories":["acme/api"],"possibly_more":false})
+                    );
+                }
                 if round == 0 {
                     sqlx::query("UPDATE channel_settings SET pending_sources=array_remove(pending_sources,$1) WHERE channel='C1'").bind(plugin).execute(&db).await?;
                 } else if round == 1 {

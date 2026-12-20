@@ -199,7 +199,9 @@ export const projections = defineRestPlugin("github", {
         .filter((row) => row.full_name !== null)
         .slice(0, limit);
       const page = typeof args.cursor === "string" ? Number(args.cursor) : 1;
-      return items.length === limit && page < 100 ? { items, cursor: String(page + 1) } : { items };
+      return (data.more ?? items.length === limit) && page < 100
+        ? { items, cursor: String(page + 1) }
+        : { items };
     },
   },
   repositories: {

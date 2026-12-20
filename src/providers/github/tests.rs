@@ -202,9 +202,17 @@ async fn app_installation_uses_jwt_and_read_only_tokens() -> Result<()> {
         match (method, uri.path()) {
             (Method::GET, "/app/installations") => {
                 assert!(auth.starts_with("Bearer ey"));
-                Json(
-                    json!([{"id":6,"account":{"login":"other"}},{"id":7,"account":{"login":"acme"}}]),
-                )
+                let query = uri.query().unwrap();
+                assert!(query.contains("per_page=100"));
+                if query.contains("page=2") {
+                    Json(json!([{"id":7,"account":{"login":"acme"}}]))
+                } else {
+                    Json(Value::Array(
+                        (100..200)
+                            .map(|id| json!({"id":id,"account":{"login":format!("other-{id}")}}))
+                            .collect(),
+                    ))
+                }
             }
             (Method::POST, "/app/installations/7/access_tokens") => {
                 assert!(auth.starts_with("Bearer ey"));
@@ -240,10 +248,14 @@ async fn app_installation_uses_jwt_and_read_only_tokens() -> Result<()> {
             .is_err()
     );
     let key = crate::broker::connection::prepare(&client, "github", "acme", "123", &pem).await?;
-    client
+    let test = client
         .broker()
         .test_connection("github", &key, "acme")
         .await?;
+    assert_eq!(
+        test.data,
+        json!({"items":[{"full_name":"acme/hoot","description":null}]})
+    );
     assert!(
         client
             .broker()

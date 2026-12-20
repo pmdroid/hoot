@@ -481,6 +481,8 @@ pub(crate) async fn drain(app: &App, settings: &Settings) -> Result<()> {
 
 pub async fn run(app: App, mut stop: tokio::sync::watch::Receiver<()>) {
     let Some(settings) = &app.paws_notifications else {
+        // The supervisor treats any worker exit as fatal until draining.
+        let _ = stop.changed().await;
         return;
     };
     let mut ticks = tokio::time::interval(Duration::from_secs(3));
@@ -515,6 +517,29 @@ mod tests {
     use axum::{body::Body, http::Request};
     use serde_json::json;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn unconfigured_worker_stays_supervised_until_shutdown() {
+        let mut app = crate::fixtures::offline_app();
+        app.paws_notifications = None;
+        let (stop, receiver) = tokio::sync::watch::channel(());
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(run(app, receiver));
+
+        // This is the completion the serve supervisor watches for; an
+        // unconfigured worker must not complete while serving.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), workers.join_next())
+                .await
+                .is_err()
+        );
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(1), workers.join_next())
+            .await
+            .expect("worker drains on shutdown")
+            .expect("worker was not removed by the cancelled join")
+            .expect("worker did not panic");
+    }
 
     pub(crate) const ISSUE: &str = "ad7167f1-4eb1-4c73-8d1d-b6badc481a42";
     pub(crate) fn settings() -> Settings {

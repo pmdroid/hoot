@@ -1484,6 +1484,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_truncated_planning_reply_is_retried_without_partial_arguments() {
+        let mut cut = tool(r#"{"minutes":"PLANTED-PARTIAL"#);
+        cut["choices"][0]["finish_reason"] = json!("length");
+        let (calls, result) = exercise(
+            input(true),
+            vec![cut.clone(), reads(23, 23), cut, text()],
+            Ok(evidence()),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(*calls.reads.lock().unwrap(), [23]);
+        let requests = calls.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0]["max_tokens"], MAX_OUTPUT);
+        assert!(requests[1]["max_tokens"].as_u64().unwrap() > MAX_OUTPUT);
+        assert_eq!(requests[2]["max_tokens"], MAX_OUTPUT);
+        assert!(requests[3].get("tools").is_none());
+        assert!(requests[3].to_string().contains("truncated_reply"));
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.to_string().contains("PLANTED-PARTIAL"))
+        );
+    }
+
+    #[tokio::test]
     async fn malformed_call_is_replaced_and_later_batches_still_run() {
         let mut bad = tool("{PLANTED");
         let message = &mut bad["choices"][0]["message"];

@@ -333,6 +333,21 @@ test("sign-in and Apps link to the embedded guides", async ({ page, api }) => {
   }
 });
 
+test("Connections explains the Slack working indicator scope without marking replies offline", async ({
+  page,
+  api,
+}) => {
+  api.settings = { ...live, slack_working_scope_missing: true };
+  await page.goto("/?connections");
+  const slack = page.getByRole("region", { name: "Slack", exact: true });
+  await expect(slack.getByText("Status limited")).toBeVisible();
+  await expect(slack).toContainText("Check the app’s bot scopes and reinstall it");
+  api.settings = { ...live, slack_working_scope_missing: false };
+  await page.reload();
+  await expect(slack.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(slack.getByText("Status limited")).toHaveCount(0);
+});
+
 test("Connections and Settings are addressable and survive refresh", async ({ page, api }) => {
   api.settings = live;
   await page.goto("/");

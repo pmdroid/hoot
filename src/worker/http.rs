@@ -223,7 +223,7 @@ pub(super) async fn run(
         )
         .await
         .map(zeroize::Zeroizing::new)
-        .map_err(|_| Failure::Revoked)?;
+        .map_err(|error| super::connection_failure(&call.plugin, &error))?;
         let (reader, writer) =
             crate::providers::connection::credentials(&key).map_err(|_| Failure::Revoked)?;
         let (key, access) = match commit {
@@ -337,7 +337,7 @@ pub(super) async fn run(
         }
         let key = crate::settings::run_secret(app, principal.plugin(), job.scope_revision)
             .await
-            .map_err(|_| Failure::Revoked)?;
+            .map_err(|error| super::connection_failure(principal.plugin(), &error))?;
         let summary = broker
             .connected_read(
                 principal.plugin(),
@@ -359,7 +359,7 @@ pub(super) async fn run(
         let key = zeroize::Zeroizing::new(
             crate::settings::run_secret(app, &call.plugin, job.scope_revision)
                 .await
-                .map_err(|_| Failure::Revoked)?,
+                .map_err(|error| super::connection_failure(&call.plugin, &error))?,
         );
         let summary = broker
             .scoped_read(
@@ -382,7 +382,7 @@ pub(super) async fn run(
         let key = zeroize::Zeroizing::new(
             crate::settings::run_secret(app, &grant.plugin, job.scope_revision)
                 .await
-                .map_err(|_| Failure::Revoked)?,
+                .map_err(|error| super::connection_failure(&grant.plugin, &error))?,
         );
         broker.paired(&grant.plugin, &key).map_err(|_| failed)?
     } else {

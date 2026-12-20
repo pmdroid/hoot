@@ -1221,9 +1221,18 @@ impl Broker {
         if let Some(r) = &self.runtime {
             r.check().await?;
         }
-        receive(req, MAX_TOKEN_RESPONSE, Duration::from_secs(15))
+        let kind = if form.contains(&("grant_type", "refresh_token")) {
+            ResponseKind::OAuthRefresh
+        } else {
+            ResponseKind::Json
+        };
+        receive_page(req, MAX_TOKEN_RESPONSE, Duration::from_secs(15), kind, None)
             .await
-            .map_err(|_| anyhow::Error::from(ReadFailure::Denied))
+            .map(|(data, _)| data)
+            .map_err(|err| match err {
+                Failure::Rejected(inner) if inner.is::<crate::settings::RefreshRejected>() => inner,
+                _ => ReadFailure::Denied.into(),
+            })
     }
 
     #[cfg(test)]
@@ -1322,6 +1331,7 @@ async fn receive(
 
 enum ResponseKind {
     Json,
+    OAuthRefresh,
     Registration,
     PawsIssue,
 }
@@ -1482,6 +1492,17 @@ async fn receive_page(
             let code = status.as_u16();
             if code == 401 && matches!(kind, ResponseKind::PawsIssue) {
                 return Err(Failure::Rejected(paws::UserGrantRejected.into()));
+            }
+            if matches!(code, 400 | 401)
+                && matches!(kind, ResponseKind::OAuthRefresh)
+                && response_body(&mut response, limit).await.is_ok_and(|body| {
+                    matches!(
+                        body["error"].as_str(),
+                        Some("invalid_grant" | "bad_refresh_token")
+                    )
+                })
+            {
+                return Err(Failure::Rejected(crate::settings::RefreshRejected.into()));
             }
             let retry_after = response
                 .headers()

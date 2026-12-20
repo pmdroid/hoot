@@ -55,12 +55,73 @@ pub(super) fn valid(name: &str, raw: &str) -> bool {
     }
 }
 
+// Report one fixed, actionable issue without reflecting model-provided
+// fields or values. The serde check above still rejects duplicate keys.
+pub(super) fn argument_problem(name: &str, value: &Value) -> Option<&'static str> {
+    if !owned(name) {
+        return None;
+    }
+    if name != "memory_read" && !value["revision"].as_i64().is_some_and(revision_ok) {
+        return Some("memory_revision");
+    }
+    if matches!(name, "memory_write" | "memory_append")
+        && !value["markdown"].as_str().is_some_and(|markdown| {
+            (name != "memory_append" || !markdown.trim().is_empty())
+                && notes::validate(markdown).is_ok()
+        })
+    {
+        return Some("memory_markdown");
+    }
+    if name == "memory_edit" {
+        if !value["old"]
+            .as_str()
+            .is_some_and(|old| !old.is_empty() && old.len() <= MAX_BYTES)
+        {
+            return Some("memory_old");
+        }
+        if !value["new"]
+            .as_str()
+            .is_some_and(|new| notes::validate(new).is_ok())
+        {
+            return Some("memory_new");
+        }
+    }
+    Some(if name == "memory_read" {
+        "memory_read_fields"
+    } else if name == "memory_edit" {
+        "memory_edit_fields"
+    } else {
+        "memory_write_fields"
+    })
+}
+
+pub(super) fn argument_hint(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "memory_revision" => {
+            "Set revision to the exact integer returned by memory_read; use 0 only for a new document."
+        }
+        "memory_markdown" => {
+            "Set markdown to a plain Markdown string within the advertised byte limit, without credentials or control characters. An append cannot be empty."
+        }
+        "memory_old" => {
+            "Set old to a nonempty exact passage from memory_read, within the advertised byte limit."
+        }
+        "memory_new" => {
+            "Set new to replacement Markdown (or an empty string to delete the passage), within the advertised byte limit and without credentials or control characters."
+        }
+        "memory_read_fields" => "Call memory_read with an empty JSON object: {}.",
+        "memory_edit_fields" => "Use exactly the keys revision, old, and new, once each.",
+        "memory_write_fields" => "Use exactly the keys revision and markdown, once each.",
+        _ => return None,
+    })
+}
+
 fn schema(example: Value, properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","examples":[example],"properties":properties,"required":required,"additionalProperties":false})
 }
 
 fn text(description: &str) -> Value {
-    json!({"type":"string","description":description,"maxLength":MAX_BYTES,"x-maxUtf8Bytes":MAX_BYTES})
+    json!({"type":"string","description":format!("{description} Up to {MAX_BYTES} UTF-8 bytes."),"maxLength":MAX_BYTES,"x-maxUtf8Bytes":MAX_BYTES})
 }
 
 fn revision() -> Value {
@@ -75,7 +136,17 @@ fn result(error: Error) -> ToolOutput {
         Error::Conflict => ("conflict", "stale_revision_or_ambiguous_text"),
         Error::Storage => ("unavailable", "storage_unavailable"),
     };
-    ToolOutput::text(json!({"status":status,"saved":false,"reason":reason}).to_string())
+    let hint = match error {
+        Error::Denied => "You cannot change this document from this request.",
+        Error::Invalid => "Check the revision and Markdown fields against the tool schema.",
+        Error::Conflict => {
+            "Call memory_read again. Use its current revision and choose an exact passage that occurs once."
+        }
+        Error::Storage => {
+            "The document service is unavailable. Continue without claiming anything was saved."
+        }
+    };
+    ToolOutput::text(json!({"status":status,"saved":false,"reason":reason,"hint":hint}).to_string())
 }
 
 async fn read(host: &Arc<(App, Job)>, _: Read) -> ToolOutput {
@@ -166,15 +237,15 @@ memory_tool!(
     &[]
 );
 memory_tool!(write, WriteTool, Write, "memory_write", false,
-    "Replace the entire channel MEMORY.md at the revision you read. Use empty Markdown only to clear it on request. Only store scope-safe text from the current request and this document.",
+    "Read MEMORY.md first, then replace its entire body at that exact revision. Use empty Markdown only to clear it on request. Only store scope-safe text from the current request and this document.",
     {"revision":0,"markdown":"# Checkout\n\nCheckout uses Redis."},
     json!({"revision":revision(),"markdown":text("Complete Markdown body.")}), &["revision","markdown"]);
 memory_tool!(append, AppendTool, Write, "memory_append", false,
-    "Append Markdown to this channel's MEMORY.md. Use only scope-safe content from the current speaker's request.",
+    "Read MEMORY.md first, then append nonempty Markdown at its exact revision. Use only scope-safe content from the current speaker's request.",
     {"revision":1,"markdown":"Checkout uses Redis."},
     json!({"revision":revision(),"markdown":text("Nonempty Markdown to append.")}), &["revision","markdown"]);
 memory_tool!(edit, EditTool, Edit, "memory_edit", false,
-    "Replace exactly one unique passage in this channel's MEMORY.md. Use an empty replacement to remove it.",
+    "Read MEMORY.md first, then replace exactly one unique passage at its exact revision. Use an empty replacement to remove it.",
     {"revision":1,"old":"Redis","new":"Postgres"},
     json!({"revision":revision(),"old":text("Exact unique passage."),"new":text("Replacement Markdown.")}),
     &["revision","old","new"]);
@@ -196,5 +267,58 @@ pub(super) fn register(
             .tool(EditTool(scope))
     } else {
         builder
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_validation_names_the_field_without_reflecting_input() {
+        for (name, raw, code) in [
+            (
+                "memory_write",
+                r#"{"revision":"0","markdown":"PLANTED"}"#,
+                "memory_revision",
+            ),
+            (
+                "memory_append",
+                r#"{"revision":1,"markdown":" "}"#,
+                "memory_markdown",
+            ),
+            (
+                "memory_edit",
+                r#"{"revision":1,"old":"","new":"clean"}"#,
+                "memory_old",
+            ),
+            (
+                "memory_edit",
+                r#"{"revision":1,"old":"data","new":7}"#,
+                "memory_new",
+            ),
+            (
+                "memory_write",
+                r#"{"revision":1,"revision":2,"markdown":"hi"}"#,
+                "memory_write_fields",
+            ),
+            (
+                "memory_read",
+                r#"{"scope":"PLANTED"}"#,
+                "memory_read_fields",
+            ),
+        ] {
+            assert!(!valid(name, raw));
+            assert_eq!(crate::agent::invalid_cause(name, raw), code);
+            assert!(!crate::agent::argument_hint(code).contains("PLANTED"));
+        }
+        assert!(valid(
+            "memory_write",
+            r###"{"revision":0,"markdown":"## Topic"}"###
+        ));
+        assert!(valid(
+            "memory_edit",
+            r#"{"revision":1,"old":"Remove this.","new":""}"#
+        ));
     }
 }

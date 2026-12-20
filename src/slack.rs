@@ -1,6 +1,12 @@
 //! Slack Web API adapter. Slack owns the identities and channel membership.
 //! The application policy decides what a verified participant may do.
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc, Once,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{RequestBuilder, StatusCode};
@@ -27,10 +33,13 @@ pub(crate) mod tests;
 const API: &str = "https://slack.com/api";
 const MAX_PAGES: usize = 100;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+static WARN_WORKING_SCOPE: Once = Once::new();
 
 pub struct Client {
     http: reqwest::Client,
     config: Arc<Config>,
+    working_scope_missing: AtomicBool,
+    working_reaction_used: AtomicBool,
     #[cfg(test)]
     test_api: Option<String>,
 }
@@ -39,6 +48,8 @@ pub fn new(http: reqwest::Client, config: Arc<Config>) -> Client {
     Client {
         http,
         config,
+        working_scope_missing: AtomicBool::new(false),
+        working_reaction_used: AtomicBool::new(false),
         #[cfg(test)]
         test_api: None,
     }
@@ -339,7 +350,7 @@ pub(crate) fn proposal_update(
     let mut title = None;
     let mut headline = match outcome {
         None => "⏳ Applying change…".into(),
-        Some(Expired) => "Approval expired".into(),
+        Some(Expired) => "Approval expired. Ask again to request a new approval.".into(),
         Some(Cancelled) if !authorized => "Cancelled".into(),
         Some(Cancelled) => format!("Cancelled by {actor}"),
         Some(Changed) => "Access or the proposal changed. Request a fresh proposal.".into(),
@@ -712,6 +723,34 @@ impl Client {
 }
 
 impl Client {
+    async fn working_reaction(&self, job: &Job, add: bool) -> Result<()> {
+        let (method, harmless) = if add {
+            ("reactions.add", "already_reacted")
+        } else {
+            ("reactions.remove", "no_reaction")
+        };
+        let (status, result) = request(self.api_post(method).json(&json!({
+            "channel": job.channel,
+            "timestamp": job.root,
+            "name": "eyes"
+        })))
+        .await?;
+        ensure!(
+            status.is_success() && (result["ok"] == true || result["error"] == harmless),
+            "Slack working reaction unavailable"
+        );
+        Ok(())
+    }
+
+    async fn native_working_available(&self, job: &Job, state: &str) {
+        self.working_scope_missing.store(false, Ordering::Relaxed);
+        if state != "processing" && self.working_reaction_used.load(Ordering::Relaxed) {
+            // Consider a bot reinstalled while a request is in flight. Any
+            // fallback reaction on this root still needs to be cleared.
+            let _ = self.working_reaction(job, false).await;
+        }
+    }
+
     async fn session_status(&self, job: &Job, state: &str, fallback: &str) -> Result<()> {
         ensure!(
             job.team_id == self.config.team_id && job.generation == self.config.generation,
@@ -735,6 +774,7 @@ impl Client {
             Ok((status, data)) if status.is_success() && data["ok"] == true => {
                 // A missing Stop subscription keeps the noninteractive native
                 // indicator. Do not send a duplicate legacy status.
+                self.native_working_available(job, state).await;
                 return Ok(());
             }
             Ok((status, data)) => {
@@ -789,8 +829,46 @@ impl Client {
                 "thread_ts": job.root,
                 "status": fallback
             }));
-        read(legacy).await?;
-        Ok(())
+        let (status, data) = request(legacy).await?;
+        if status.is_success() && data["ok"] == true {
+            self.native_working_available(job, state).await;
+            return Ok(());
+        }
+        // Expose no task text, actor or credentials. Do not post a fallback
+        // after an ambiguous response or a channel permission error.
+        let error = data["error"].as_str().unwrap_or_default();
+        let scope_missing = status.is_success() && error == "missing_scope";
+        if scope_missing {
+            self.working_scope_missing.store(true, Ordering::Relaxed);
+            WARN_WORKING_SCOPE.call_once(|| {
+                tracing::warn!(
+                    event = "slack.status",
+                    outcome = "fallback",
+                    reason = "missing_scope",
+                    "Slack denied the working indicator scope; check Slack app permissions and reinstall"
+                );
+            });
+        }
+        ensure!(
+            status == StatusCode::NOT_FOUND
+                || (status.is_success()
+                    && matches!(
+                        error,
+                        "missing_scope"
+                            | "not_allowed_token_type"
+                            | "unknown_method"
+                            | "method_not_found"
+                            | "deprecated_endpoint"
+                            | "method_deprecated"
+                            | "feature_disabled"
+                    )),
+            "Slack session status unavailable"
+        );
+        let add = state == "processing";
+        if add {
+            self.working_reaction_used.store(true, Ordering::Relaxed);
+        }
+        self.working_reaction(job, add).await
     }
 }
 
@@ -824,6 +902,22 @@ impl Slack for Client {
             Ok((status, response)) => delivery(status, &response, channel),
             Err(_) => Delivery::Uncertain,
         }
+    }
+    async fn approval_dm(&self, user: &str) -> Option<String> {
+        if !valid_id(user, "UW") {
+            return None;
+        }
+        let data = read(self.api_post("conversations.open").json(&json!({
+            "users":user,"return_im":true
+        })))
+        .await
+        .ok()?;
+        let channel = &data["channel"];
+        let id = channel["id"].as_str()?;
+        // Request the complete DM object so a response for a different
+        // participant (or a public / multi-person conversation) is rejected.
+        (valid_id(id, "D") && channel["is_im"] == true && channel["user"] == user)
+            .then(|| id.to_owned())
     }
     async fn personal_reply(&self, channel: &str, text: &str) -> Result<()> {
         ensure!(valid_id(channel, "D"), "invalid direct message");
@@ -1070,6 +1164,32 @@ impl Slack for Client {
         self.add_owl(&job.channel, &job.ts).await
     }
 
+    fn working_scope_missing(&self) -> bool {
+        self.working_scope_missing.load(Ordering::Relaxed)
+    }
+
+    async fn withdraw_acknowledgement(&self, job: &Job) -> Result<()> {
+        ensure!(
+            job.team_id == self.config.team_id
+                && job.generation == self.config.generation
+                && !job.scheduled
+                && job.watch_parent.is_none()
+                && !job.ts.starts_with("button:"),
+            "invalid reaction target"
+        );
+        let (status, data) = request(self.api_post("reactions.remove").json(&json!({
+            "channel": job.channel,
+            "timestamp": job.ts,
+            "name": "owl",
+        })))
+        .await?;
+        ensure!(
+            status.is_success() && (data["ok"] == true || data["error"] == "no_reaction"),
+            "Slack reaction unavailable"
+        );
+        Ok(())
+    }
+
     async fn working(&self, job: &Job, status: &str) -> Result<()> {
         let state = if status.is_empty() {
             "active"
@@ -1246,16 +1366,30 @@ impl Slack for Client {
             );
             return Delivery::Rejected;
         };
+        let mut dm = None;
         if let Some(proposal) = &job.proposal {
-            body["user"] = json!(job.actor);
+            dm = proposal["approval_dm"]
+                .as_str()
+                .filter(|id| valid_id(id, "D"));
+            if let Some(channel) = dm {
+                body["channel"] = json!(channel);
+                body.as_object_mut().unwrap().remove("thread_ts");
+                let root = job.root.replace('.', "");
+                body["blocks"].as_array_mut().unwrap().push(json!({
+                    "type":"context","elements":[{"type":"mrkdwn",
+                    "text":format!("<https://app.slack.com/archives/{}/p{root}|Original request>", job.channel)}]
+                }));
+            } else {
+                body["user"] = json!(job.actor);
+            }
             body.as_object_mut().unwrap().remove("reply_broadcast");
             body["text"] = json!(markdown::escaped(text));
             body["parse"] = json!("none");
             add_controls(&mut body, job.id, proposal);
         }
-        let private = job.proposal.is_some();
+        let ephemeral = job.proposal.is_some() && dm.is_none();
         let req = self
-            .api_post(if private {
+            .api_post(if ephemeral {
                 "chat.postEphemeral"
             } else {
                 "chat.postMessage"
@@ -1269,10 +1403,10 @@ impl Slack for Client {
                 let truncated = data["response_metadata"]["warnings"]
                     .as_array()
                     .is_some_and(|warnings| warnings.iter().any(|w| w == "message_truncated"));
-                let delivery = if private {
+                let delivery = if ephemeral {
                     private_delivery(status, &data, &job.channel)
                 } else {
-                    delivery(status, &data, &job.channel)
+                    delivery(status, &data, dm.unwrap_or(&job.channel))
                 };
                 let (outcome, reason) = match &delivery {
                     Delivery::Sent(_) if truncated => ("sent", "truncated"),

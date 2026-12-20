@@ -216,8 +216,12 @@ async fn button(app: &App, p: &Value) -> Result<()> {
         return crate::visuals::admit(app, click).await;
     }
     let ephemeral = p["container"]["is_ephemeral"] == true;
+    let durable_private = p["container"]["channel_id"]
+        .as_str()
+        .is_some_and(|channel| !ephemeral && valid_id(channel, "D"));
     if p["container"]["type"] != "message"
         || (!ephemeral
+            && !durable_private
             && (super::private_message(&p["container"]) || super::private_message(&p["message"])))
         || p["message"]
             .get("user")
@@ -229,7 +233,7 @@ async fn button(app: &App, p: &Value) -> Result<()> {
         return Ok(());
     };
     let verb = match action["action_id"].as_str() {
-        Some("hoot_always") if ephemeral => "always",
+        Some("hoot_always") if ephemeral || durable_private => "always",
         Some("hoot_confirm") => "confirm",
         Some("hoot_cancel") => "cancel",
         _ => return Ok(()),
@@ -248,21 +252,24 @@ async fn button(app: &App, p: &Value) -> Result<()> {
         return Ok(());
     };
     if !valid_id(actor, "UW")
-        || !valid_id(channel, "C")
+        || !(valid_id(channel, "C") || durable_private)
         || !timestamp(message)
         || action["type"] != "button"
         || action["block_id"] != format!("proposal:{id}")
     {
         return Ok(());
     }
-    let root:Option<String>=sqlx::query_scalar(
-        "SELECT r.root FROM queue_runs r JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
-         WHERE w.active AND r.id=$1 AND r.team_id=$2 AND r.generation=$3 AND r.channel=$4
-         AND coalesce(r.proposal->>'ephemeral','false')=$7 AND r.reply_ts=$5 AND r.reply_ts<>r.root AND r.actor=$6 AND r.stage='sent' AND r.proposal IS NOT NULL
+    let origin:Option<(String,String)>=sqlx::query_as(
+        "SELECT r.channel,r.root FROM queue_runs r JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
+         WHERE w.active AND r.id=$1 AND r.team_id=$2 AND r.generation=$3
+         AND (($8 AND r.proposal->>'approval_dm'=$4 AND coalesce(r.proposal->>'ephemeral','false')='true')
+           OR (NOT $8 AND r.channel=$4 AND r.proposal->>'approval_dm' IS NULL
+               AND coalesce(r.proposal->>'ephemeral','false')=$7))
+         AND r.reply_ts=$5 AND r.reply_ts<>r.root AND r.actor=$6 AND r.stage='sent' AND r.proposal IS NOT NULL
          AND r.consumed_at IS NULL AND r.proposal_until>clock_timestamp() AND r.expires_at>clock_timestamp()")
-        .bind(id).bind(&cfg.team_id).bind(cfg.generation).bind(channel).bind(message).bind(actor).bind(if ephemeral {"true"} else {"false"})
+        .bind(id).bind(&cfg.team_id).bind(cfg.generation).bind(channel).bind(message).bind(actor).bind(if ephemeral {"true"} else {"false"}).bind(durable_private)
         .fetch_optional(&app.db).await?;
-    if root.is_none() {
+    if origin.is_none() {
         tracing::info!(
             event = "slack.button",
             outcome = "ignored",
@@ -272,12 +279,17 @@ async fn button(app: &App, p: &Value) -> Result<()> {
             "button click does not match a pending proposal"
         );
     }
-    if let Some(root) = root {
-        if p["message"].get("thread_ts").is_some_and(|ts| ts != &root)
+    if let Some((origin_channel, root)) = origin {
+        // The DM card is top-level. An action always re-enters the original
+        // channel/thread, where worker policy and grants are checked again.
+        let target_thread = if durable_private { message } else { &root };
+        if p["message"]
+            .get("thread_ts")
+            .is_some_and(|ts| ts != target_thread)
             || p["message"].get("ts").is_some_and(|ts| ts != message)
             || p["container"]
                 .get("thread_ts")
-                .is_some_and(|ts| ts != &root)
+                .is_some_and(|ts| ts != target_thread)
         {
             return Ok(());
         }
@@ -299,7 +311,7 @@ async fn button(app: &App, p: &Value) -> Result<()> {
             app,
             &Event {
                 team_id: cfg.team_id.clone(),
-                channel: channel.into(),
+                channel: origin_channel,
                 actor: actor.into(),
                 root,
                 ts: key.clone(),

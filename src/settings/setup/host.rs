@@ -662,6 +662,24 @@ impl Host<'_> {
             return Err(Error::Bad("No accessible resources were found."));
         }
         let Some(fields) = unsaved else {
+            if super::shared::bundled(entry)
+                && plugin == "github"
+                && operation == "setup_repositories"
+            {
+                let repositories: Vec<_> = result
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .ok_or(Error::Unavailable)?
+                    .iter()
+                    .take(30)
+                    .map(|item| item["full_name"].as_str().ok_or(Error::Unavailable))
+                    .collect::<Outcome<_>>()?;
+                return Ok(json!({
+                    "ok": true,
+                    "repositories": repositories,
+                    "possibly_more": result.get("cursor").is_some()
+                }));
+            }
             return Ok(json!({"ok": true}));
         };
         let id = self

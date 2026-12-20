@@ -37,6 +37,50 @@ test("discovery preserves exact installation IDs and ignores suspended or unrela
     run("repositories", {}, [{ installations: installations.slice(0, 2) }], "oauth"),
   ).toThrow();
 });
+test("app discovery pages only the configured App's installations and is bounded", () => {
+  const first = Array.from({ length: 100 }, (_, id) => ({
+    id: id + 1,
+    account: { login: "other" },
+  }));
+  const match = [{ id: 233, account: { login: "Acme" } }];
+  expect(run("setup_installations", {}, [first], "discovery")).toMatchObject({
+    call: { operation: "setup_installations", query: { per_page: 100, page: 2 } },
+  });
+  expect(run("setup_installations", {}, [first, match], "discovery")).toEqual({
+    done: { data: { id: "233" }, link: "" },
+  });
+  expect(() => run("setup_installations", {}, [first, first, first], "discovery")).toThrow();
+  expect(() =>
+    run("setup_installations", {}, [[{ id: 233, account: { login: "elsewhere" } }]], "discovery"),
+  ).toThrow();
+});
+
+test("setup repositories returns the bounded names with an honest partial marker", () => {
+  expect(run("setup_repositories", {}, [])).toMatchObject({
+    call: { operation: "repositories", query: { page: 1, per_page: 30 } },
+  });
+  const page = {
+    repositories: Array.from({ length: 30 }, (_, i) => ({
+      name: `repo-${i}`,
+      owner: { login: "ACME" },
+    })),
+    total_count: 30,
+  };
+  const exact = run("setup_repositories", {}, [page]);
+  expect(exact).toMatchObject({
+    done: { data: { items: [{ full_name: "acme/repo-0" }, ...Array(29).fill(expect.anything())] } },
+  });
+  expect(exact).not.toHaveProperty("done.data.cursor");
+  expect(run("setup_repositories", {}, [{ ...page, total_count: 31 }])).toMatchObject({
+    done: { data: { cursor: "2" } },
+  });
+  expect(() =>
+    run("setup_repositories", {}, [
+      { repositories: [{ owner: { login: "other" }, name: "private" }] },
+    ]),
+  ).toThrow();
+});
+
 test("membership stops after ten complete pages, with no fallback to public search", () => {
   const page = { repositories: Array(30).fill({ owner: { login: "acme" }, name: "other" }) };
   const args = { repo: "hoot", query: "request" };

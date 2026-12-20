@@ -109,6 +109,7 @@ pub(crate) enum Failure {
     Revoked,
     Unavailable,
     Missing(&'static str),
+    Connection { app: &'static str, reconnect: bool },
     App(&'static str),
     Read(crate::broker::ReadFailure),
     Temporary(crate::providers::retry::Temporary),
@@ -175,6 +176,9 @@ pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
     if !value.is_object() {
         return "not_object";
     }
+    if let Some(problem) = memory::argument_problem(name, &value) {
+        return problem;
+    }
     if name == "artifact_create_html"
         && let Some(problem) = value["html"].as_str().and_then(crate::artifacts::problem)
     {
@@ -184,6 +188,9 @@ pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
 }
 
 pub(crate) fn argument_hint(code: &str) -> &'static str {
+    if let Some(hint) = memory::argument_hint(code) {
+        return hint;
+    }
     match code {
         "malformed_json" | "not_object" => "Supply one JSON object with unique keys.",
         "schema" => {
@@ -191,6 +198,10 @@ pub(crate) fn argument_hint(code: &str) -> &'static str {
         }
         _ => crate::artifacts::hint(code),
     }
+}
+
+pub(crate) fn memory_write_tool(name: &str) -> bool {
+    matches!(name, "memory_write" | "memory_append" | "memory_edit")
 }
 
 // Rig normally lets the model recover from tool errors. A failed or denied
@@ -204,7 +215,7 @@ impl AgentHook for StopOnToolFailure {
                 return OutcomeAction::stop("Tool unavailable");
             };
             if memory::owned(name) {
-                if matches!(name, "memory_write" | "memory_append" | "memory_edit")
+                if memory_write_tool(name)
                     && let Ok(v) = serde_json::from_str::<Value>(&result.output().render())
                 {
                     let mut notes = self.1.lock().unwrap();
@@ -517,6 +528,9 @@ where
     // Synthesis uses the same authorized callback and cannot dispatch tools.
     let response = tokio::time::timeout_at(budget.cutoff(), async { prompt.await }).await;
     let paused = notes.lock().unwrap().pending.is_some();
+    if let Some(error @ Failure::Connection { .. }) = failure.get() {
+        return Err(*error);
+    }
     let text = match response {
         _ if paused && failure.get().is_none() => String::new(),
         Ok(Ok(response)) if failure.get().is_none() => response.output(),

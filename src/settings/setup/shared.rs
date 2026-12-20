@@ -153,6 +153,19 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
             json!("App credentials are missing. Configure them to reconnect."),
         );
     }
+    if raw.starts_with("oauth:") {
+        let revision = if plugin == "github" {
+            w.github_key_revision
+        } else {
+            w.linear_key_revision
+        };
+        if settings::oauth::needs_reconnect(app, plugin, revision).await? {
+            saved.details.insert(
+                "problem".into(),
+                json!("Needs reconnect. Reconnect this account in Apps."),
+            );
+        }
+    }
     if !fields.is_empty() {
         saved.credentials.insert(choice.into(), fields);
     }

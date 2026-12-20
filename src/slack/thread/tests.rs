@@ -214,7 +214,7 @@ async fn expansion_follows_cursor_without_changing_scope() {
                 {"ts":"12.000001","thread_ts":q["ts"],"bot_id":"B1","text":"PR merged"},
                 {"ts":q["latest"],"thread_ts":q["ts"],"user":"U2","text":"current"}]}))
         } else {
-            Json(json!({"ok":true,"messages":[root],"response_metadata":{"next_cursor":"second"}}))
+            Json(json!({"ok":true,"messages":[],"response_metadata":{"next_cursor":"second"}}))
         }
     });
     let api = Router::new().route("/conversations.replies", replies);
@@ -232,6 +232,106 @@ async fn expansion_follows_cursor_without_changing_scope() {
     assert_eq!(result["messages"][1]["text"], "pause");
     assert_eq!(result["coverage"], json!({"from":job.root,"before":job.ts}));
     assert_eq!(result["truncated"], false);
+    server.abort();
+}
+
+#[tokio::test]
+async fn expansion_follows_time_pages_before_sampling_the_tail() {
+    let mut job = fixtures::job("1700000000.000001");
+    // The root is three days old; the middle reply is outside the one-hour tail.
+    job.ts = "1700259200.000001".into();
+    let replies = get(|headers: HeaderMap, Query(q): Params| async move {
+        assert_eq!(headers["authorization"], "Bearer bot-test");
+        assert_eq!(q["channel"], "C1");
+        assert_eq!(q["ts"], "1700000000.000001");
+        assert_eq!(q["latest"], "1700259200.000001");
+        assert_eq!(q["inclusive"], "true");
+        assert!(!q.contains_key("cursor"));
+        match q["oldest"].as_str() {
+            "1700000000.000001" => Json(json!({"ok":true,"has_more":true,"messages":[
+                {"ts":q["ts"],"user":"U1","text":"old root"},
+                {"ts":"1700000100.000001","thread_ts":q["ts"],"user":"U2","text":"old reply"},
+                {"ts":"1700259199.000001","thread_ts":q["ts"],"channel":"C2","user":"U3","text":"other channel"}
+            ]})),
+            "1700000100.000002" => Json(json!({"ok":true,"messages":[
+                {"ts":"1700086400.000001","thread_ts":q["ts"],"user":"U2","text":"middle reply"},
+                {"ts":"1700086400.000002","thread_ts":q["ts"],"user":"U2","is_ephemeral":true,"text":"private"},
+                {"ts":"1700086400.000003","thread_ts":q["ts"],"team":"T2","user":"U2","text":"other workspace"},
+                {"ts":q["latest"],"thread_ts":q["ts"],"user":"U2","text":"current"}
+            ]})),
+            oldest => panic!("unexpected page selector {oldest}"),
+        }
+    });
+    let api = Router::new().route("/conversations.replies", replies);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = slack::new(reqwest::Client::new(), Arc::new(fixtures::config()));
+    client.test_api = Some(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let result = client
+        .expanded_thread(&job)
+        .await
+        .unwrap()
+        .expanded(&job, false, |_| Some("ref".into()));
+    let texts: Vec<_> = result["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["old root", "old reply", "middle reply"]);
+    assert_eq!(result["gaps"], false);
+    assert_eq!(result["coverage"], json!({"from":job.root,"before":job.ts}));
+    server.abort();
+}
+
+#[tokio::test]
+async fn repeated_cursor_stops_the_walk_and_still_samples_the_tail() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe = calls.clone();
+    let replies = get(move |Query(q): Params| {
+        let probe = probe.clone();
+        async move {
+            let count = probe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(q["ts"], "9.000001");
+            assert_eq!(q["latest"], "9000.000002");
+            match count {
+                0 | 1 => {
+                    assert_eq!(q["oldest"], q["ts"]);
+                    assert_eq!(
+                        q.get("cursor").map(String::as_str),
+                        (count == 1).then_some("repeat")
+                    );
+                    Json(
+                        json!({"ok":true,"response_metadata":{"next_cursor":"repeat"},"messages":[
+                            {"ts":q["ts"],"user":"U1","text":"old root"}
+                        ]}),
+                    )
+                }
+                2 => {
+                    assert_ne!(q["oldest"], q["ts"]);
+                    assert!(!q.contains_key("cursor"));
+                    Json(json!({"ok":true,"messages":[
+                        {"ts":"9000.000001","thread_ts":q["ts"],"user":"U2","text":"tail reply"}
+                    ]}))
+                }
+                _ => panic!("unexpected extra page"),
+            }
+        }
+    });
+    let api = Router::new().route("/conversations.replies", replies);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = slack::new(reqwest::Client::new(), Arc::new(fixtures::config()));
+    client.test_api = Some(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let job = follow();
+    let result = client
+        .expanded_thread(&job)
+        .await
+        .unwrap()
+        .expanded(&job, false, |_| Some("ref".into()));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+    assert_eq!(result["messages"][1]["text"], "tail reply");
+    assert_eq!(result["gaps"], true);
     server.abort();
 }
 

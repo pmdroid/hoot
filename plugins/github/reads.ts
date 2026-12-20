@@ -5,6 +5,9 @@ import { isMcpOperation, mcpTools, type McpOperation } from "./mcp";
 import { searchQuery } from "./query";
 
 const RUN_STATUS_SET = new Set<string>(RUN_STATUSES);
+const INSTALLATION_PAGE_SIZE = 100;
+const INSTALLATION_PAGES = 3;
+const SETUP_REPOSITORY_PAGE_SIZE = 30;
 
 const segment = (s: unknown): s is string =>
   typeof s === "string" && /^[a-zA-Z0-9._-]{1,100}$/.test(s) && s !== "." && s !== "..";
@@ -378,9 +381,24 @@ export function read({ operation: op, args, results, connection }: Invocation): 
   requireValue(typeof owner === "string" && /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(owner));
   if (mode === "discovery") {
     requireValue(op === "setup_installations");
-    return results.length
-      ? { done: { data: { id: installation(results[0], owner) }, link: "" } }
-      : call(restOperation(op, mode), {}, { per_page: 100 });
+    requireValue(results.length <= INSTALLATION_PAGES);
+    for (const rows of results) {
+      requireValue(Array.isArray(rows) && rows.length <= INSTALLATION_PAGE_SIZE);
+      const match = rows.find(
+        (row) => same(row?.account?.login, owner) && row.suspended_at == null,
+      );
+      if (match) return { done: { data: { id: decimalId(match.id) }, link: "" } };
+      requireValue(rows.length === INSTALLATION_PAGE_SIZE);
+    }
+    requireValue(results.length < INSTALLATION_PAGES);
+    return call(
+      op,
+      {},
+      {
+        per_page: INSTALLATION_PAGE_SIZE,
+        ...(results.length ? { page: results.length + 1 } : {}),
+      },
+    );
   }
   const listing = op === "repositories" || op === "setup_repositories";
   const { repo, number, git_ref: ref } = args;
@@ -589,7 +607,9 @@ export function read({ operation: op, args, results, connection }: Invocation): 
   const id = oauth ? installation(results[0]?.installations, owner) : null;
   let i = oauth ? 1 : 0;
   const setup = op === "setup_repositories";
-  const limit = setup ? Math.min(args.limit ?? 100, 100) : 30;
+  const limit = setup
+    ? Math.min(args.limit ?? SETUP_REPOSITORY_PAGE_SIZE, SETUP_REPOSITORY_PAGE_SIZE)
+    : 30;
   for (let page = 1; page <= 10; page++) {
     const current = listing ? (setup ? Number(args.cursor ?? 1) : (args.page ?? 1)) : page;
     requireValue(Number.isInteger(current) && current >= 1 && current <= (setup ? 100 : 10));
@@ -610,7 +630,15 @@ export function read({ operation: op, args, results, connection }: Invocation): 
         description: row.description,
       };
     });
-    if (setup) requireValue(rows.length > 0);
+    if (setup) {
+      requireValue(rows.length > 0);
+      const total = results[i - 1]?.total_count;
+      const more =
+        Number.isSafeInteger(total) && total >= rows.length
+          ? (current - 1) * limit + rows.length < total
+          : rows.length === limit;
+      return project(op, { repositories, more }, { ...args, owner, page: current, limit });
+    }
     if (listing) return project(op, { repositories }, { ...args, owner, page: current });
     const matched = rows.find((row) => same(row.name, repo));
     if (!matched) {

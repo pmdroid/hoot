@@ -31,6 +31,9 @@ pub(crate) mod credentials;
 pub(crate) mod grants;
 mod installed;
 mod oauth;
+#[cfg(test)]
+pub(crate) use oauth::expire_fixture as expire_oauth_fixture;
+pub(crate) use oauth::{AuthorizationFailure as OAuthAuthorizationFailure, RefreshRejected};
 pub mod setup;
 mod vault;
 // The legacy schema has one site-scoped key pair. Keep the slot bound
@@ -161,6 +164,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
             "thread_retention_days": app.config.threads.days,
             "diagnostic_filter": crate::telemetry::effective_filter().1
         },
+        "slack_working_scope_missing": app.slack.working_scope_missing(),
         "workspace_network": workspace_network,
         "network_policy": workspace_network,
         "plugins":plugins,
@@ -956,7 +960,7 @@ async fn persist_checked(
          VALUES ($1,$2,$3,$4,$5,$6)
          ON CONFLICT (team_id, provider) DO UPDATE SET
             revision=excluded.revision, key_id=excluded.key_id,
-            nonce=excluded.nonce, ciphertext=excluded.ciphertext",
+            nonce=excluded.nonce, ciphertext=excluded.ciphertext, needs_reconnect=false",
     ).bind(&w.team_id).bind(provider).bind(sealed.revision).bind(sealed.key_id)
         .bind(sealed.nonce).bind(sealed.ciphertext).execute(&mut *tx).await?;
     audit(

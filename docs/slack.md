@@ -30,14 +30,24 @@ Follow the [installation guide](installation.md) to migrate PostgreSQL and set t
 | `channels:read` | List channels and check visibility and membership. |
 | `users:read` | Verify bot identity, active members and workspace roles. |
 | `chat:write` | Show progress and post replies in the original thread. |
-| `reactions:write` | Mark each accepted message with 🦉. |
+| `reactions:write` | Mark accepted messages with 🦉 and show fallback working status. |
+| `assistant:write` | Optional App Agent scope. Add it if Slack asks for it for your installation’s native assistant status. |
 | `files:write` | Optional. Post requested mockups and diagrams as images. |
 | `im:history` | Optional. Receive `message.im` events for private DM memory. |
-| `im:write` | Optional. Send **Download HTML** files to the requester's direct messages. |
+| `im:write` | Send durable, requester-only approval cards and **Download HTML** files in direct messages. Without this scope, approval cards fall back to ephemeral thread replies. |
+
+For an installation where Slack specifically asks for the App Agent scope, add `assistant:write` to the existing list rather than replacing its other scopes. The equivalent addition in a Slack app manifest is:
+
+```yaml
+oauth_config:
+  scopes:
+    bot:
+      - assistant:write
+```
 
 Hoot adds 🦉 to each message it starts reading, including follow-ups in active threads. The owl stays on that message after the reply. Existing installations should add `reactions:write` under **OAuth & Permissions → Bot Token Scopes** and reinstall the app. If Slack denies the reaction, Hoot still answers.
 
-After a brief delay on a working request, Hoot asks Slack to show the native **Working…** indicator in the original thread. Slack controls this wording. The session stays `processing` during work, becomes `suspended` while waiting for private input or approval, and returns to `active` when work ends or stops. If Slack reports that the native method is unavailable or unsupported, Hoot tries [the legacy thread status](https://docs.slack.dev/reference/methods/assistant.threads.setStatus/), which shows **Hoot is working…** instead and can update the label as work progresses. Hoot does not send a fallback when Slack denies channel access, rate-limits a call, or leaves the result uncertain. Replies still work if the indicator does not. A missing `agent_session_stopped` subscription keeps the native indicator, but without a Stop button. To enable Slack’s native Stop button, add the `agent_session_stopped` event under **Event Subscriptions → Subscribe to bot events** and reinstall. Text Stop continues to work without it. A Stop click cancels only the authenticated requester’s in-flight work begun before that event in the exact root and confirms once. Slack does not clear the session indicator automatically, so Hoot reconciles it after cancellation.
+After a brief delay on a working request, Hoot asks Slack to show the native **Working…** indicator in the original thread. Slack controls this wording. The session stays `processing` during work, becomes `suspended` while waiting for private input or approval, and returns to `active` when work ends or stops. If Slack reports that the native method is unavailable or unsupported, Hoot tries [the legacy thread status](https://docs.slack.dev/reference/methods/assistant.threads.setStatus/), which shows **Hoot is working…** instead and can update the label as work progresses. If neither status API is supported, Hoot adds 👀 to the thread root while working and removes it when work pauses, ends, or stops. If Slack reports a missing status scope, Hoot logs one warning per process and shows **Status limited** on the Slack row under **Connections**. Review the Slack app’s bot scopes and reinstall after changing them. Hoot does not send a fallback when Slack denies channel access, rate-limits a call, or leaves the result uncertain. Replies still work if the indicator does not. A missing `agent_session_stopped` subscription keeps the native indicator, but without a Stop button. To enable Slack’s native Stop button, add the `agent_session_stopped` event under **Event Subscriptions → Subscribe to bot events** and reinstall. Text Stop continues to work without it. A Stop click cancels only the authenticated requester’s in-flight work begun before that event in the exact root and confirms once. Slack does not clear the session indicator automatically, so Hoot reconciles it after cancellation.
 
 For meaningful multi-step work Rig may call `update_plan`. Hoot posts one editable [Plan block](https://docs.slack.dev/reference/block-kit/blocks/plan-block/) in the original thread with two to eight plain public tasks. Later snapshots edit the same message at its recorded timestamp; final answers remain separate. Pauses show generic waiting text with no action details. Completion, timeout, failure and Stop reconcile terminal task states honestly. Progress messages never enter shared conversation history or count as evidence. If Slack rejects plan blocks or progress delivery fails, the ordinary answer still arrives once and no fallback message flood is posted. Synthetic checklist example:
 
@@ -72,13 +82,15 @@ To enable private DM memory, enable the Messages tab and user messages in **App 
 
 ### Approving a change
 
-Hoot sends the proposed change and buttons as an ephemeral message in the original thread. Only the requester can see the card or approve or cancel it within ten minutes. Hoot checks the Slack user, workspace, channel and original message receipt again on click. A shared connection or a shared thread does not give another person approval rights. The first accepted decision replaces the buttons on that reply. Cancellation names the requester. Approval shows progress while Hoot rechecks access and applies the change.
+With `im:write`, Hoot sends the approval card as a persistent direct message to the requester and links to the original thread. The channel does not receive the proposed details. If the app cannot open the requester’s DM, Hoot uses a requester-only ephemeral message in the original thread instead. Hoot does not fall back after an uncertain send.
 
-Hoot uses Slack’s short-lived response URL to replace the private card with the result. It encrypts that URL in the proposal. If Slack supplies no usable URL, Hoot sends a separate private receipt. Hoot never falls back to a public message. A verified issue creation includes the approved title and issue link. A start receipt means the task has started. If access or the proposal changed, review a fresh proposal. If Hoot could not verify the outcome, check the service before requesting another change. Hoot can retry the Slack edit without repeating the operation.
+Only the requester can approve or cancel within ten minutes. Hoot verifies the original workspace, channel, thread, access and exact card receipt on every decision. Another person in the thread, including an admin, cannot approve on the requester’s behalf. An admin who requested an action may still use the channel policy controls on their own private card, when available.
+
+The first accepted decision removes the controls. Hoot updates a durable DM card in place. For ephemeral fallback, it uses Slack’s encrypted, short-lived response URL when available, otherwise it sends a separate private receipt. It never posts proposal details or results publicly as part of approval delivery. A verified issue creation includes the approved title and issue link. A start receipt means the task has started. If access or the proposal changed, review a fresh proposal. If Hoot could not verify the outcome, check the service before requesting another change. Hoot can retry the Slack edit without repeating the operation.
 
 ### Expiry and interrupted approvals
 
-After ten minutes, the controls stop working and a worker sends a private **Approval expired** notice. Slack may drop ephemeral messages when you are offline or reload the client. If the card disappears, request a new proposal. No click is needed. The database deadline applies to both buttons and text decisions. A decision accepted before the deadline can finish later. Extra clicks have no effect.
+After ten minutes the approval becomes invalid, the working status is cleared, and the durable DM says **Approval expired. Ask again to request a new approval.** Ephemeral fallback messages can disappear on reload or when you’re offline. If yours disappears, ask Hoot for a fresh proposal. No click is needed to expire a proposal. A decision accepted before the deadline can finish later. Extra clicks have no effect.
 
 After a restart, workers recover interrupted approvals from saved receipts. Without a definitive receipt, Hoot reports an unverified outcome. Check the service before starting another request. Restarting a worker never repeats the write. If the requester or service loses access, the replacement can show just the status, without a name, title or link.
 

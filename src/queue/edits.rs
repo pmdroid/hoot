@@ -33,13 +33,14 @@ pub(crate) async fn update(app: &App, job: &Job) -> Result<EditDelivery> {
         edit_ts: String,
         edit_outcome: Option<Json<Outcome>>,
         private: bool,
+        approval_dm: Option<String>,
         hook: Option<String>,
         continuation_reply: Option<Vec<u8>>,
         edit_of: Uuid,
     }
     let target: Option<Target> = sqlx::query_as(
         "SELECT r.edit_ts,r.edit_outcome,r.continuation_reply,r.edit_of,coalesce(p.proposal->>'ephemeral','false')='true' AS private,
-         p.proposal->>'response_hook' AS hook FROM queue_runs r
+         p.proposal->>'approval_dm' AS approval_dm, p.proposal->>'response_hook' AS hook FROM queue_runs r
          JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
          JOIN queue_runs p ON p.id=r.edit_of AND p.reply_ts=r.edit_ts
            AND (p.team_id,p.generation,p.channel,p.root,p.actor,p.scope_revision)
@@ -58,6 +59,7 @@ pub(crate) async fn update(app: &App, job: &Job) -> Result<EditDelivery> {
         edit_ts: ts,
         edit_outcome: outcome,
         private,
+        approval_dm,
         hook,
         continuation_reply,
         edit_of,
@@ -99,11 +101,19 @@ pub(crate) async fn update(app: &App, job: &Job) -> Result<EditDelivery> {
         {
             crate::slack::append_result(&mut body, &text, job);
         }
-        body["user"] = serde_json::json!(job.actor);
-        body["thread_ts"] = serde_json::json!(job.root);
-        app.slack
-            .update_private(&body, hook.as_ref().map(|v| v.as_str()), progress)
-            .await
+        if let Some(dm) = approval_dm {
+            if !crate::slack::valid_id(&dm, "D") {
+                return Ok(Rejected("target_invalid"));
+            }
+            body["channel"] = serde_json::json!(dm);
+            app.slack.update(&body).await
+        } else {
+            body["user"] = serde_json::json!(job.actor);
+            body["thread_ts"] = serde_json::json!(job.root);
+            app.slack
+                .update_private(&body, hook.as_ref().map(|v| v.as_str()), progress)
+                .await
+        }
     } else {
         app.slack.update(&body).await
     };
@@ -159,6 +169,12 @@ pub(crate) async fn deliver(app: &App, job: &Job) -> Result<()> {
             reason
         }
     };
+    if job.ts.starts_with("expiry:")
+        && let Some(origin) = job.edit_of
+    {
+        let _ = crate::plan::stop_origin(app, origin).await;
+        worker::reconcile_session_status(app, job).await;
+    }
     tracing::info!(
         event = "slack.edit",
         reason,
@@ -173,6 +189,10 @@ pub(crate) async fn deliver(app: &App, job: &Job) -> Result<()> {
 pub(crate) async fn finish(app: &App, job: &Job, outcome: Outcome) -> Result<()> {
     let result = sqlx::query(
         "UPDATE queue_runs r SET edit_version=2,edit_outcome=$3,stage='send',
+            proposal=CASE WHEN r.proposal IS NOT NULL THEN r.proposal ||
+                jsonb_strip_nulls(jsonb_build_object('approval_dm', (
+                    SELECT p.proposal->>'approval_dm' FROM queue_runs p WHERE p.id=r.edit_of
+                ))) END,
             answer='',attempts=0,ready_at=greatest(ready_at,now()),token=NULL,lease_until=NULL
          FROM channel_workspace w WHERE r.id=$1 AND r.token=$2 AND r.stage='read'
            AND r.edit_version=1 AND r.lease_until>clock_timestamp() AND r.expires_at>clock_timestamp()

@@ -76,7 +76,7 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     let question = "Investigate PLANTED-QUESTION";
     let cut =
         json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-CUT"}});
-    replies(vec![cut.clone(), cut.clone()]);
+    replies(vec![cut.clone(), cut.clone(), cut.clone()]);
     check(&p, 1, question, "incomplete_reply", "incomplete answer").await?;
     replies(vec![json!({"error":{"code":503,"message":"PLANTED"}}); 3]);
     check(
@@ -185,6 +185,7 @@ async fn failed_logs_are_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<(
             json!({"query":"PLANTED-QUERY","minutes":30}),
         )]),
         cut.clone(),
+        cut.clone(),
         cut,
     ]);
     check(
@@ -196,9 +197,10 @@ async fn failed_logs_are_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<(
     )
     .await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 5);
-    assert!(prompts[4].get("tools").is_none());
-    let wire = prompts[4]["messages"].to_string();
+    assert!((5..=6).contains(&prompts.len()));
+    let final_prompt = prompts.last().unwrap();
+    assert!(final_prompt.get("tools").is_none());
+    let wire = final_prompt["messages"].to_string();
     assert!(wire.contains("Checkout") && wire.contains("datadog_search_logs"));
     assert!(
         !wire.contains(

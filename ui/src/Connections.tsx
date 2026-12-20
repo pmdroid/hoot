@@ -292,10 +292,14 @@ export function Connections() {
       key: "core:slack",
       plugin: "slack",
       name: "Slack",
-      summary: "Discuss requests and get answers in Slack.",
+      summary: settings.slack_working_scope_missing
+        ? "Slack denied the native working indicator. Check the app’s bot scopes and reinstall it to restore the indicator."
+        : "Discuss requests and get answers in Slack.",
       account: session.team,
       auth: "Slack sign-in",
-      health: { label: "Connected", tone: "good" },
+      health: settings.slack_working_scope_missing
+        ? { label: "Status limited", tone: "warn" }
+        : { label: "Connected", tone: "good" },
       channels: settings.channels?.length ?? 0,
       writes: false,
       connection: null,

@@ -796,7 +796,7 @@ async fn ci_history_forced_final_answer_keeps_earlier_coverage(db: PgPool) -> Re
     p.providers.choices.lock().unwrap().extend([
         guide(),
         batch(&[("github_list_workflow_runs", run_args(&start, &end, "main"))]),
-        json!({"finish_reason":"length","message":{"role":"assistant","content":"cut off"}}),
+        json!({"finish_reason":"content_filter","message":{"role":"assistant","content":null}}),
         smart_reply("Final synthesis used the earlier coverage."),
     ]);
     p.ask(

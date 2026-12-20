@@ -21,6 +21,21 @@ mod summary;
 pub(crate) use summary::process as summarize;
 pub use summary::run_summaries;
 
+fn connection_failure(provider: &str, error: &anyhow::Error) -> Failure {
+    let Some(error) = error.downcast_ref::<settings::OAuthAuthorizationFailure>() else {
+        return Failure::Revoked;
+    };
+    let app = match provider {
+        "github" => "GitHub",
+        "linear" => "Linear",
+        _ => return Failure::Revoked,
+    };
+    Failure::Connection {
+        app,
+        reconnect: matches!(error, settings::OAuthAuthorizationFailure::Reconnect),
+    }
+}
+
 pub(crate) async fn query(
     app: &App,
     job: &Job,
@@ -54,14 +69,6 @@ pub(crate) async fn query(
         .approved()
         .find(|g| g.plugin == provider)
         .ok_or(Failure::Revoked)?;
-    let key = settings::run_secret(app, provider, job.scope_revision)
-        .await
-        .map_err(|_| {
-            denied(
-                "credential",
-                "connect or reconnect the provider in Apps for this channel's scope",
-            )
-        })?;
     policy::verify_audience(app, job)
         .await
         .map_err(policy::audience::failure)?;
@@ -82,6 +89,9 @@ pub(crate) async fn query(
         );
         return Err(Failure::Revoked);
     }
+    let key = settings::run_secret(app, provider, job.scope_revision)
+        .await
+        .map_err(|error| connection_failure(provider, &error))?;
     app.providers
         .query(&key, &w, action, commit)
         .await
@@ -472,6 +482,16 @@ async fn investigate_with_context(
                 "The {provider} connection is missing. Ask a Hoot admin to connect it in Apps."
             ),
         ),
+        Err(Failure::Connection { app, reconnect }) => {
+            let text = if reconnect {
+                format!("{app} needs to be reconnected. A Hoot admin can reconnect it in Apps.")
+            } else {
+                format!(
+                    "I couldn't refresh the {app} connection. Try again shortly or ask a Hoot admin to check it in Apps."
+                )
+            };
+            failed("connection_unavailable", text)
+        }
         Err(Failure::App(provider)) => failed(
             "provider_failed",
             format!("I couldn't verify the {provider} result in this channel's approved scope."),
@@ -1066,7 +1086,7 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
             if let Some(visual) = crate::visuals::stored(app, job).await? {
                 return crate::visuals::deliver(app, job, visual, started).await;
             }
-            let delivery = queue::dispatch(app, job, app.slack.post(job, answer)).await?;
+            let delivery = queue::dispatch_reply(app, job, answer).await?;
             settle(app, job, delivery, started).await
         }
         Stage::Sent => anyhow::bail!("already delivered"),

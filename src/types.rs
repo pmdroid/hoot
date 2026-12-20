@@ -329,6 +329,11 @@ pub trait Slack: Send + Sync {
     async fn paws_notice(&self, _user: &str, _text: &str) -> Delivery {
         Delivery::Rejected
     }
+    /// Open a one-to-one DM for the verified requester before dispatching an approval.
+    /// Neither a failed open nor a retry may send approval contents to a public channel.
+    async fn approval_dm(&self, _user: &str) -> Option<String> {
+        None
+    }
     async fn personal_reply(&self, channel: &str, text: &str) -> anyhow::Result<()>;
     async fn invite(&self, channel: &str, url: &str) -> anyhow::Result<()>;
     async fn recent(&self, channel: &str, query: &str) -> anyhow::Result<serde_json::Value>;
@@ -360,7 +365,15 @@ pub trait Slack: Send + Sync {
     async fn channels(&self) -> anyhow::Result<Vec<Channel>>;
     /// True if Slack added the reaction, false if it was already present.
     async fn acknowledge(&self, job: &Job) -> anyhow::Result<bool>;
+    /// Remove only this bot's own receipt reaction for a cancelled message.
+    async fn withdraw_acknowledgement(&self, _job: &Job) -> anyhow::Result<()> {
+        Ok(())
+    }
     async fn working(&self, job: &Job, status: &str) -> anyhow::Result<()>;
+    /// Last observed missing scope on this installation's Slack status calls.
+    fn working_scope_missing(&self) -> bool {
+        false
+    }
     /// Native Slack agent-session lifecycle state: processing, suspended or active.
     async fn agent_status(&self, job: &Job, status: &str) -> anyhow::Result<()> {
         self.working(

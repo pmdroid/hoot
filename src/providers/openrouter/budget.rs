@@ -153,6 +153,7 @@ impl Limits {
     }
 }
 const FINAL_TIME: Duration = Duration::from_secs(13);
+const TRUNCATED_PLANNING_OUTPUT: u64 = 4000;
 
 pub(super) const PER_REQUEST: u64 = 720_000;
 
@@ -170,6 +171,8 @@ struct State {
     tokens: usize,
     results: Vec<(String, String)>,
     failed_reads: Vec<String>,
+    #[serde(default)]
+    planning_retry_used: bool,
     empty: bool,
     #[serde(skip)]
     gap: Option<&'static str>,
@@ -272,7 +275,12 @@ impl Budget {
 
     // Debit a full generation before dispatch, including retries. Only a
     // validated usage report can release the unused portion.
-    fn reserve(&self, body: &mut Value, final_round: bool) -> Result<Grant, &'static str> {
+    fn reserve(
+        &self,
+        body: &mut Value,
+        final_round: bool,
+        retry_larger_than: Option<u64>,
+    ) -> Result<Grant, &'static str> {
         let mut state = self.state.lock().unwrap();
         let left = self.limits.attempts - state.requests;
         let calls = self.limits.calls - state.ledger.calls;
@@ -313,7 +321,8 @@ impl Budget {
         };
         let available = tokens.checked_sub(held).ok_or("token_limit")?;
         let answer = final_round || !self.tools;
-        let cap = self.limits.phase_cap(answer, final_round);
+        let price_output = answer || retry_larger_than.is_some();
+        let cap = self.limits.phase_cap(price_output, final_round);
         let target = cap.saturating_sub(FRAMING);
         // Schemas are part of the serialized body, so none are added here.
         // The output floor is the least output() would accept.
@@ -371,9 +380,16 @@ impl Budget {
         let target = match (answer, time >= FINAL_TIME) {
             (true, true) => ("final_tokens", self.limits.final_tokens.max(MAX_OUTPUT)),
             (true, false) => ("time", MAX_OUTPUT),
+            (false, _) if retry_larger_than.is_some() => (
+                "planning_retry",
+                self.limits.final_tokens.max(TRUNCATED_PLANNING_OUTPUT),
+            ),
             (false, _) => ("planning", MAX_OUTPUT),
         };
-        let (output, binding) = self.limits.output(input, available, target, answer)?;
+        let (output, binding) = self.limits.output(input, available, target, price_output)?;
+        if retry_larger_than.is_some_and(|previous| output <= previous) {
+            return Err("truncated_reply");
+        }
         let debit = self.limits.debit(input, output);
         // `bytes` is the serialized estimate with framing, never a token count.
         tracing::info!(
@@ -470,17 +486,20 @@ impl Budget {
         let mut turn = None;
         let mut attempt = 1;
         let mut retrying_timeout = false;
+        let mut retry_larger_than = None;
         loop {
             let mut request = body.clone();
-            let grant = self.reserve(&mut request, final_round).map_err(|reason| {
-                if retrying_timeout && reason != "deadline" {
-                    return Failure::Stopped(Gap::ProviderTimeout);
-                }
-                if !final_round {
-                    self.stop(reason);
-                }
-                Failure::Model
-            })?;
+            let grant = self
+                .reserve(&mut request, final_round, retry_larger_than.take())
+                .map_err(|reason| {
+                    if retrying_timeout && reason != "deadline" {
+                        return Failure::Stopped(Gap::ProviderTimeout);
+                    }
+                    if !final_round {
+                        self.stop(reason);
+                    }
+                    Failure::Model
+                })?;
             let call = Call {
                 model: model.clone(),
                 turn: *turn.get_or_insert_with(|| stats.round(&offered)),
@@ -592,7 +611,10 @@ impl Budget {
                         continue;
                     }
                     Err(r) => {
-                        let tool = r.tool.and_then(|t| offered.iter().find(|o| **o == t));
+                        let tool = r
+                            .tool
+                            .as_deref()
+                            .and_then(|t| offered.iter().find(|o| **o == t));
                         call.log(
                             attempt,
                             start,
@@ -616,15 +638,39 @@ impl Budget {
                                 },
                             );
                         }
-                        if r.reason == "invalid_arguments" {
+                        if r.reason == "truncated_reply"
+                            && !final_round
+                            && self.tools
+                            && grant.left > 1
+                            && self.limits.model_output > grant.output
+                        {
+                            let mut state = self.state.lock().unwrap();
+                            if !state.planning_retry_used {
+                                // Discard the entire response, including any partial call.
+                                // The original request and current limits govern the retry.
+                                state.planning_retry_used = true;
+                                retry_larger_than = Some(grant.output);
+                                attempt += 1;
+                                continue;
+                            }
+                        }
+                        let terminal = if r.reason == "invalid_arguments" {
                             stats.exhausted(
                                 "repairs",
                                 repair::MAX_REPAIRS as u64,
                                 repair::MAX_REPAIRS as u64,
                                 "synthesizing",
                             );
-                            self.stop("repair_limit");
-                        }
+                            let stop = if r.tool.as_deref().is_some_and(agent::memory_write_tool) {
+                                "memory_arguments"
+                            } else {
+                                "repair_limit"
+                            };
+                            self.stop(stop);
+                            stop
+                        } else {
+                            r.reason
+                        };
                         stats.rejected(r.reason);
                         if !final_round
                             && matches!(
@@ -639,7 +685,7 @@ impl Budget {
                         {
                             self.stop(r.reason);
                         }
-                        return Err(Failure::Stopped(Gap::stopped(r.reason)));
+                        return Err(Failure::Stopped(Gap::stopped(terminal)));
                     }
                 },
                 Err(err) => {
@@ -756,6 +802,9 @@ impl Budget {
                     self.stats.partial(gap);
                     return Ok(format!("Partial answer. {}\n{summary}", stop_reason(gap)));
                 }
+                if gap == "memory_arguments" {
+                    return Ok(format!("{summary}\n\n{}", stop_reason(gap)));
+                }
                 return Ok(summary.to_owned());
             }
             Ok(Err(Failure::Stopped(Gap::Incomplete))) if Gap::stopped(gap) != Gap::Incomplete => {
@@ -870,9 +919,15 @@ fn synthesis(
     } else {
         "State that reason accurately."
     };
-    let system = format!(
-        "{INSTRUCTIONS}\nSummarize evidence only. Host stop reason ({gap}): {reason} {instruction} Never infer tool availability or remaining counts from this final turn. Supplied results came from executed tools. Answer from their data even if further calls stopped. Never say a completed lookup did not run. Failed operations: {failed_reads:?}. Explain material gaps alongside the affected finding. Never infer an outage. Use only supplied evidence. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied."
-    );
+    let system = if gap == "memory_arguments" {
+        format!(
+            "{INSTRUCTIONS}\nThe optional MEMORY.md change could not be validated and no rejected call ran. Answer the user's substantive request from the question, supplied evidence and general knowledge where appropriate. Do not invent external facts or completed actions. Do not claim that you changed memory. Hoot will disclose that separately. If the user only requested a memory change, do not pretend it happened."
+        )
+    } else {
+        format!(
+            "{INSTRUCTIONS}\nSummarize evidence only. Host stop reason ({gap}): {reason} {instruction} Never infer tool availability or remaining counts from this final turn. Supplied results came from executed tools. Answer from their data even if further calls stopped. Never say a completed lookup did not run. Failed operations: {failed_reads:?}. Explain material gaps alongside the affected finding. Never infer an outage. Use only supplied evidence. State what could not be verified and flag truncated results. If there are no results, say so. Do not suggest model setup for local limits. Never claim a draft was applied."
+        )
+    };
     body["messages"] =
         json!([{"role":"system","content":system},{"role":"user","content":question}]);
     // Share space across all completed results. Never include a rejected
@@ -905,10 +960,10 @@ fn serialized_ceiling_and_model_window_are_independent() {
         Arc::default(),
     );
     let mut body = json!({"messages":[{"role":"system","content":"test"},{"role":"user","content":"⏱".repeat(170000)}]});
-    budget.reserve(&mut body, false).unwrap();
+    budget.reserve(&mut body, false, None).unwrap();
     assert!((500_000..=524_288).contains(&body.to_string().len()));
     body["messages"][1]["content"] = json!("⏱".repeat(180000));
-    assert_eq!(budget.reserve(&mut body, false), Err("context_limit"));
+    assert_eq!(budget.reserve(&mut body, false, None), Err("context_limit"));
     assert_eq!(budget.state.lock().unwrap().requests, 1);
     let small = Limits {
         context: 8192,
@@ -1026,7 +1081,7 @@ async fn near_65k_answers_keep_the_profile_output_within_every_limit() {
     // Adequate cost: the wire request keeps 8,000 and the old 65,891-token
     // rejection now fits because every configured limit allows it.
     let b = budget(limits("3600000"));
-    let grant = b.reserve(&mut body.clone(), false).unwrap();
+    let grant = b.reserve(&mut body.clone(), false, None).unwrap();
     assert!(grant.input > 65_536);
     assert_eq!((grant.output, grant.binding), (8000, "final_tokens"));
     b.state.lock().unwrap().requests = 0;
@@ -1036,7 +1091,7 @@ async fn near_65k_answers_keep_the_profile_output_within_every_limit() {
 
     // Lower affordability shrinks output to what worst-case prices allow.
     let l = limits("1500000");
-    let grant = budget(l).reserve(&mut body.clone(), false).unwrap();
+    let grant = budget(l).reserve(&mut body.clone(), false, None).unwrap();
     assert_eq!(grant.binding, "cost");
     assert!((1800..8000).contains(&grant.output));
     let worst = grant.input as u64 * PROMPT_USD_PER_MILLION + grant.output * OUTPUT_USD_PER_MILLION;
@@ -1060,7 +1115,7 @@ async fn near_65k_answers_keep_the_profile_output_within_every_limit() {
         ..limits("3600000")
     };
     assert_eq!(
-        budget(small).reserve(&mut body.clone(), false),
+        budget(small).reserve(&mut body.clone(), false, None),
         Err("context_limit")
     );
     let data = json!({"usage":usage});
@@ -1092,7 +1147,7 @@ async fn unaffordable_requests_never_reach_the_provider_and_restores_keep_spend(
         ..quick
     };
     let first = Budget::new(two, Instant::now() + quick.duration, true, Arc::default());
-    first.reserve(&mut body.clone(), true).unwrap();
+    first.reserve(&mut body.clone(), true, None).unwrap();
     let mut restarted = Budget::new(two, Instant::now() + quick.duration, true, Arc::default());
     restarted.restore(first.snapshot().unwrap()).unwrap();
     let (old, new) = (first.state.lock().unwrap(), restarted.state.lock().unwrap());
@@ -1103,7 +1158,7 @@ async fn unaffordable_requests_never_reach_the_provider_and_restores_keep_spend(
     drop((old, new));
     // The remaining allowance no longer covers a turn plus synthesis.
     assert_eq!(
-        restarted.reserve(&mut body.clone(), false),
+        restarted.reserve(&mut body.clone(), false, None),
         Err("cost_limit")
     );
 }

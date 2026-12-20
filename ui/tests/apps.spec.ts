@@ -498,6 +498,26 @@ test("OAuth and GitHub App choices drive fields, file checks and the connect red
   await expect(button(page, "Install or update App")).toBeVisible();
 });
 
+test("List repositories shows the bounded GitHub preview", async ({ page, api }) => {
+  const setup = bundled.find((entry) => entry.id === "github")!;
+  api.set({
+    ...state(setup, { revision: 4, schema_revision: setup.revision, auth: "github_app" }),
+    connected: true,
+    account: "acme",
+  });
+  api.expect({
+    path: "apps/setup/github/test",
+    body: { schema_revision: setup.revision, auth: "github_app", values: {}, private: {} },
+    response: { ok: true, repositories: ["acme/api", "acme/hoot"], possibly_more: true },
+  });
+  await page.goto("/?app=github");
+  await button(page, "List repositories").click();
+  const list = page.getByRole("region", { name: "Accessible repositories" });
+  await expect(list.getByRole("listitem")).toHaveText(["acme/api", "acme/hoot"]);
+  await expect(list.getByText("More repositories may be available on GitHub.")).toBeVisible();
+  await shot(page, "github-repositories-desktop");
+});
+
 test("a connect action never leaves the dashboard origin", async ({ page, api }) => {
   api.set(
     state(github, {
