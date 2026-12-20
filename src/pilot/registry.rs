@@ -2170,11 +2170,13 @@ async fn installed_exa_mcp_uses_only_reviewed_search(db: PgPool) -> Result<()> {
         .as_array()
         .unwrap()
         .iter()
-        .find(|plugin| plugin["id"] == "exa")
-        .unwrap();
+        .find(|plugin| plugin["plugin"] == "exa")
+        .expect("saved Exa connection is available in channel settings");
+    assert_eq!(plugin["connection"], 1);
     p.post("/api/settings/activate",json!({"revision":paused["revision"],"channel":"C1","sources":[],"plugins":[{"id":"exa","revision":plugin["revision"],"connection":plugin["connection"],"access":"read"}]})).await?;
     let reference = &digest(link.as_bytes())[..16];
     p.providers.choices.lock().unwrap().extend([
+        batch(&[("load_skill", json!({"id":"exa/public_web_search"}))]),
         batch(&[("exa_web_search", json!({"query":"public test topic"}))]),
         smart_reply(&format!("Read the source [[ref:{reference}]].")),
     ]);
