@@ -133,6 +133,14 @@ impl Failure {
             Self::Revoked => ("access_revoked", None),
             Self::Unavailable => ("unavailable", None),
             Self::Missing(p) => ("missing_connection", Some(p)),
+            Self::Connection { app, reconnect } => (
+                if reconnect {
+                    "reconnect_required"
+                } else {
+                    "connection_unavailable"
+                },
+                Some(app),
+            ),
             Self::App(p) => ("provider_failed", Some(p)),
             Self::Read(reason) => (reason.reason(), Some("plugin")),
             Self::Temporary(_) => ("model_temporary", None),

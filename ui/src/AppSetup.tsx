@@ -239,6 +239,8 @@ function SetupForm({
     message?: string;
     error?: unknown;
     authorizationUrls?: URL[];
+    repositories?: string[];
+    possiblyMore?: boolean;
   }>({});
   const stored = [
     ...(connection?.stored ?? []),
@@ -391,6 +393,8 @@ function SetupForm({
       }
       setDraft(result.candidate);
       setNotice({
+        repositories: result.repositories,
+        possiblyMore: result.possibly_more,
         message: result.candidate
           ? "Connection works. Save within " +
             Math.max(1, Math.floor((result.expires_in ?? 300) / 60)) +
@@ -772,6 +776,19 @@ function SetupForm({
           </section>
         )}
         <Notice message={notice.message} error={notice.error} good={!!notice.message} />
+        {notice.repositories && (
+          <section className="panel pad stack" aria-label="Accessible repositories">
+            <h2>Accessible repositories</h2>
+            <ul>
+              {notice.repositories.map((repository) => (
+                <li key={repository}>{repository}</li>
+              ))}
+            </ul>
+            {notice.possiblyMore && (
+              <p>More repositories may be available in the connected account.</p>
+            )}
+          </section>
+        )}
         <div className="actions">
           <button type="submit" className="button primary" disabled={busy || !auth}>
             {auth?.oauth

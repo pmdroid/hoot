@@ -67,6 +67,7 @@ export type Settings = {
   revision: number;
   channel: string | null;
   github?: string | null;
+  slack_working_scope_missing?: boolean;
   github_app_available?: boolean;
   github_oauth_available?: boolean;
   linear_oauth_available?: boolean;

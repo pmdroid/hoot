@@ -142,7 +142,7 @@ export default defineAccess({
     ),
   },
   operations: {
-    setup_installations: get("/app/installations", "per_page"),
+    setup_installations: pages("/app/installations"),
     installations: get("/user/installations", "per_page"),
     user_repositories: pages("/user/installations/{installation}/repositories"),
     repositories: pages("/installation/repositories"),

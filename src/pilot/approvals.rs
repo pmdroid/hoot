@@ -39,6 +39,72 @@ fn writes(p: &Pilot) -> usize {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    p.slack.durable_approvals.store(true, Ordering::Relaxed);
+    let id = proposal(&p, 1).await?;
+    let (card, ts): (Value, String) =
+        sqlx::query_as("SELECT proposal,reply_ts FROM queue_runs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&p.app.db)
+            .await?;
+    assert_eq!(card["approval_dm"], "DU2");
+    assert_eq!(
+        p.slack.approval_dms.lock().unwrap().as_slice(),
+        &[("U2".to_owned(), "DU2".to_owned())]
+    );
+    let click = |actor: &str, channel: &str, ephemeral: bool, receipt: &str| {
+        json!({"type":"interactive","envelope_id":"card","payload":{
+            "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":actor},
+            "container":{"type":"message","channel_id":channel,"is_ephemeral":ephemeral,"message_ts":receipt},
+            "actions":[{"type":"button","action_id":"hoot_confirm","block_id":format!("proposal:{id}"),"value":id}]
+        }})
+    };
+    for spoof in [
+        click("U3", "DU2", false, &ts),
+        click("U2", "DU3", false, &ts),
+        click("U2", "C1", true, &ts),
+        click("U2", "DU2", false, "100.000004"),
+    ] {
+        slack::commit(&p.app, &spoof).await?;
+        assert!(queue::claim(&p.app).await?.is_none());
+    }
+    let accepted = click("U2", "DU2", false, &ts);
+    slack::commit(&p.app, &accepted).await?;
+    p.step(Stage::Read).await?;
+    p.step(Stage::Send).await?;
+    slack::commit(&p.app, &accepted).await?;
+    assert!(queue::claim(&p.app).await?.is_none());
+    assert_eq!(writes(&p), 1);
+    assert!(
+        p.slack
+            .updates
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|edit| edit["channel"] == "DU2")
+    );
+    let second = proposal(&p, 3).await?;
+    due(&p, second).await?;
+    edits::sweep(&p.app).await?;
+    p.step(Stage::Send).await?;
+    let edits = p.slack.updates.lock().unwrap();
+    let last = edits.last().unwrap();
+    assert_eq!(last["channel"], "DU2");
+    assert_eq!(
+        last["text"],
+        "Approval expired. Ask again to request a new approval."
+    );
+    assert!(!last.to_string().contains("Confidential title"));
+    assert!(!last.to_string().contains("button"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn idle_workers_expire_one_card_without_traffic(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
@@ -71,7 +137,10 @@ async fn idle_workers_expire_one_card_without_traffic(db: PgPool) -> Result<()> 
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     let edits = p.slack.updates.lock().unwrap();
     assert_eq!(edits.len(), 1);
-    assert_eq!(edits[0]["text"], "Approval expired");
+    assert_eq!(
+        edits[0]["text"],
+        "Approval expired. Ask again to request a new approval."
+    );
     assert_eq!(edits[0]["ts"], "200.000001");
     assert!(!edits[0].to_string().contains("button"));
     Ok(())
@@ -146,7 +215,7 @@ async fn boundary_retry_and_revoked_actor(db: PgPool) -> Result<()> {
     p.step(Stage::Send).await?;
     assert_eq!(
         p.slack.updates.lock().unwrap()[0]["text"],
-        "Approval expired"
+        "Approval expired. Ask again to request a new approval."
     );
     assert_eq!(writes(&p), 0);
 

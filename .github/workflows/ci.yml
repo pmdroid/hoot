@@ -43,7 +43,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
-      - run: bun test plugins/host-boundary.test.ts
+      - run: npm ci --prefix packages/sdk --ignore-scripts --no-audit --no-fund
+      - run: bun test plugins/host-boundary.test.ts plugins/github
 
   dashboard-browser:
     name: Dashboard browser tests
@@ -127,6 +128,10 @@ jobs:
         run: |
           cargo test --locked --all-features --lib working_indicator
           cargo test --locked --all-features --lib -- --ignored progress_tracks_real_work progress_clears_when_synthesis_times_out
+      - name: Verify integration reliability fixes
+        run: |
+          cargo test --locked --all-features --lib -- app_installation_uses_jwt_and_read_only_tokens approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post expansion_follows_time_pages_before_sampling_the_tail repeated_memory_schema_errors_still_answer_the_question one_truncated_planning_reply_is_retried_without_partial_arguments
+          cargo test --locked --all-features --lib -- --ignored durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt revoked_before_dispatch
       - name: Check channel network restrictions against PostgreSQL
         run: cargo test --locked --all-features --lib -- --ignored network_restrictions
       - name: Check the Paws plugin from install to confirmed write

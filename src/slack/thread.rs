@@ -1,7 +1,7 @@
 //! Ephemeral evidence for one admitted Slack event. No model-supplied selectors.
 use super::{Client, Job, Value, json, read, timestamp, valid_id};
 use crate::Turn;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 mod tests;
@@ -75,6 +75,35 @@ fn has_more(page: &Value) -> bool {
         || page["response_metadata"]["next_cursor"]
             .as_str()
             .is_some_and(|s| !s.is_empty())
+}
+
+fn slack_time(at: u64) -> String {
+    format!("{}.{:06}", at / 1_000_000, at % 1_000_000)
+}
+
+// Slack can signal another time-based page without returning a cursor. Use
+// only a timestamp from the server's scoped response, and advance past it.
+fn next_oldest(job: &Job, page: &Value, oldest: &str) -> Option<String> {
+    let lower = time(oldest)?;
+    let cutoff = time(&job.ts)?;
+    let next = page["messages"]
+        .as_array()?
+        .iter()
+        .take(100)
+        .filter(|m| {
+            (m["ts"] == job.root || m["thread_ts"] == job.root)
+                && m.get("thread_ts").is_none_or(|ts| ts == &job.root)
+                && m.get("channel")
+                    .is_none_or(|channel| channel == &job.channel)
+                && ["team", "source_team", "user_team"]
+                    .iter()
+                    .all(|key| m.get(*key).is_none_or(|team| team == &job.team_id))
+        })
+        .filter_map(|m| m["ts"].as_str().and_then(time))
+        .filter(|at| *at >= lower && *at < cutoff)
+        .max()?
+        .checked_add(1)?;
+    (next < cutoff).then(|| slack_time(next))
 }
 
 impl Thread {
@@ -290,20 +319,17 @@ impl Client {
         // well, without walking an arbitrarily long incident thread.
         let end = time(&job.ts)?;
         let window = ((end - time(&job.root)?) / 10).clamp(1, 3_600_000_000);
-        let tail = format!(
-            "{}.{:06}",
-            (end - window) / 1_000_000,
-            (end - window) % 1_000_000
-        );
+        let tail = slack_time(end - window);
         let mut cursor = String::new();
-        let mut oldest = &job.root;
+        let mut seen_cursors = BTreeSet::new();
+        let mut oldest = job.root.clone();
         let pages = if expanded { 4 } else { 1 };
         for n in 0..=pages {
             let mut request = self.get("conversations.replies").query(&[
                 ("channel", &*job.channel),
                 ("ts", &job.root),
                 ("latest", &job.ts),
-                ("oldest", oldest),
+                ("oldest", &oldest),
                 ("inclusive", "true"),
                 ("limit", "100"),
             ]);
@@ -321,18 +347,30 @@ impl Client {
             if !has_more(&page) {
                 break;
             }
-            cursor = page["response_metadata"]["next_cursor"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            if n + 1 < pages && (1..=512).contains(&cursor.len()) {
-                continue;
+            if n + 1 < pages {
+                let next_cursor = page["response_metadata"]["next_cursor"]
+                    .as_str()
+                    .unwrap_or_default();
+                if (1..=512).contains(&next_cursor.len())
+                    && !next_cursor.trim().is_empty()
+                    && seen_cursors.insert(next_cursor.to_owned())
+                {
+                    cursor = next_cursor.to_owned();
+                    continue;
+                }
+                if next_cursor.is_empty()
+                    && let Some(next) = next_oldest(job, &page, &oldest)
+                {
+                    oldest = next;
+                    cursor.clear();
+                    continue;
+                }
             }
             result.incomplete = true;
-            if oldest == &tail || time(&tail)? <= time(&job.root)? {
+            if n == pages || time(&tail)? <= time(&oldest)? {
                 break;
             }
-            oldest = &tail;
+            oldest = tail.clone();
             cursor.clear();
         }
         if !result.has_root(job) && !result.filtered_root {

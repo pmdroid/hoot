@@ -58,6 +58,8 @@ pub struct FakeSlack {
     pub roots: Mutex<std::collections::HashMap<String, Value>>,
     pub thread_page: Mutex<Option<Value>>,
     pub thread_reads: AtomicUsize,
+    pub durable_approvals: AtomicBool,
+    pub approval_dms: Mutex<Vec<(String, String)>>,
     pub paws_notices: Mutex<Vec<(String, String)>>,
     pub invitations: Mutex<Vec<(String, String)>>,
     pub acknowledgements: Mutex<Vec<(String, String)>>,
@@ -164,6 +166,11 @@ impl Slack for FakeSlack {
             .unwrap()
             .push((user.into(), text.into()));
         Delivery::Sent("12345.001".into())
+    }
+    async fn approval_dm(&self, user: &str) -> Option<String> {
+        self.durable_approvals
+            .load(Ordering::Relaxed)
+            .then(|| format!("D{user}"))
     }
     async fn personal_reply(&self, channel: &str, text: &str) -> Result<()> {
         self.ephemeral(channel, "", None, text).await
@@ -333,6 +340,12 @@ impl Slack for FakeSlack {
         if self.rate_limit.swap(false, Ordering::Relaxed) {
             return Delivery::Retry;
         }
+        if let Some(dm) = j.proposal.as_ref().and_then(|p| p["approval_dm"].as_str()) {
+            self.approval_dms
+                .lock()
+                .unwrap()
+                .push((j.actor.clone(), dm.into()));
+        }
         let text = j
             .slack_parts
             .as_ref()
@@ -388,6 +401,7 @@ pub struct FakeProviders {
     pub deny_chat: AtomicBool,
     pub grants: Mutex<Vec<String>>,
     pub refresh_scope: Mutex<Option<String>>,
+    pub reject_github_refresh: AtomicBool,
     pub choices: Mutex<std::collections::VecDeque<Value>>,
     pub calls: Mutex<Vec<(String, bool)>>,
     pub next_result: Mutex<Option<Value>>,
@@ -521,6 +535,11 @@ impl Providers for FakeProviders {
             if form.contains(&("grant_type", "refresh_token")) {
                 ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");
                 self.grants.lock().unwrap().push("github-refresh".into());
+                if self.reject_github_refresh.load(Ordering::Relaxed) {
+                    return Ok(
+                        json!({"error":"bad_refresh_token", "error_description":"private provider information"}),
+                    );
+                }
                 return Ok(
                     json!({"access_token":"rotated","refresh_token":"next","expires_in":28800}),
                 );

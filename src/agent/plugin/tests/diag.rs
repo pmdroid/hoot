@@ -190,7 +190,7 @@ async fn a_truncated_reply_is_its_finish_reason_not_a_call_limit() {
     );
     let (log, result, requests) = ask(vec![Ok(cut)]).await;
     assert!(result.unwrap().text.contains("incomplete"));
-    assert_eq!(requests, 2);
+    assert_eq!(requests, 3);
     for line in log.lines("model.call") {
         has(&line, &["reason=truncated_reply", "finish=length"]);
     }

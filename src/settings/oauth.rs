@@ -273,6 +273,12 @@ async fn exchange(
     }
     let provider = credentials::oauth_form(provider)?.provider.as_str();
     let data = app.providers.oauth_token(provider, &form).await?;
+    if matches!(
+        data["error"].as_str(),
+        Some("bad_refresh_token" | "invalid_grant")
+    ) {
+        return Err(RefreshRejected.into());
+    }
     Token::parse(&data, granted_writes(provider, &data, writes)?)
 }
 
@@ -298,6 +304,51 @@ fn granted_writes(provider: &str, data: &Value, requested: bool) -> anyhow::Resu
     Ok(requested && !spec.write_scopes.is_empty() && spec.write_scopes.iter().all(granted))
 }
 
+#[derive(Debug)]
+pub(crate) struct RefreshRejected;
+
+impl std::fmt::Display for RefreshRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OAuth refresh grant rejected")
+    }
+}
+
+impl std::error::Error for RefreshRejected {}
+
+#[derive(Debug)]
+pub(crate) enum AuthorizationFailure {
+    Reconnect,
+    Unavailable,
+}
+
+impl std::fmt::Display for AuthorizationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Reconnect => "OAuth account needs reconnecting",
+            Self::Unavailable => "OAuth refresh is temporarily unavailable",
+        })
+    }
+}
+
+impl std::error::Error for AuthorizationFailure {}
+
+pub(super) async fn needs_reconnect(
+    app: &App,
+    provider: &str,
+    revision: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT needs_reconnect FROM connection_credentials
+         WHERE team_id=$1 AND provider=$2 AND revision=$3",
+    )
+    .bind(&app.config.team_id)
+    .bind(provider)
+    .bind(revision)
+    .fetch_optional(&app.db)
+    .await
+    .map(Option::unwrap_or_default)
+}
+
 pub(super) async fn authorization(
     app: &App,
     provider: &str,
@@ -321,18 +372,29 @@ pub(super) async fn authorization(
             crate::diag::connection_outcome("oauth.refresh", provider, start, None);
             return header(token);
         }
-        Err(Refresh::Client) => "client_missing",
-        Err(Refresh::Grant) => "refresh_failed",
+        Err(Refresh::Client | Refresh::Reconnect) => {
+            crate::diag::connection_outcome(
+                "oauth.refresh",
+                provider,
+                start,
+                Some("refresh_failed"),
+            );
+            return Err(AuthorizationFailure::Reconnect.into());
+        }
+        Err(Refresh::Stale) => anyhow::bail!("connection changed"),
+        Err(Refresh::Grant) => "temporarily_unavailable",
         Err(Refresh::Store) => "error",
     };
     crate::diag::connection_outcome("oauth.refresh", provider, start, Some(reason));
-    anyhow::bail!("OAuth refresh failed")
+    Err(AuthorizationFailure::Unavailable.into())
 }
 
 /// Where a refresh failed. The grant step is the provider token exchange.
 enum Refresh {
     Client,
     Grant,
+    Reconnect,
+    Stale,
     Store,
 }
 
@@ -348,6 +410,13 @@ impl From<sqlx::Error> for Refresh {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct RefreshBundle {
+    #[sqlx(flatten)]
+    bundle: Bundle,
+    needs_reconnect: bool,
+}
+
 /// The current token and whether this call exchanged a grant.
 async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(Token, bool), Refresh> {
     // Never acquire another database connection while holding the refresh lock.
@@ -357,8 +426,20 @@ async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(Token, boo
     // Refresh tokens rotate. Serialize only near expiry and reread after locking
     // so a concurrent worker can use the already refreshed pair.
     let mut tx = app.db.begin().await?;
-    let bundle=sqlx::query_as::<_,Bundle>("SELECT revision,key_id,nonce,ciphertext FROM connection_credentials WHERE provider=$3 AND team_id=$1 AND revision=$2 FOR UPDATE")
- .bind(&app.config.team_id).bind(revision).bind(provider).fetch_one(&mut *tx).await?;
+    let (bundle, reconnect) = sqlx::query_as::<_, RefreshBundle>(
+        "SELECT revision,key_id,nonce,ciphertext,needs_reconnect FROM connection_credentials
+         WHERE provider=$3 AND team_id=$1 AND revision=$2 FOR UPDATE",
+    )
+    .bind(&app.config.team_id)
+    .bind(revision)
+    .bind(provider)
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|row| (row.bundle, row.needs_reconnect))
+    .ok_or(Refresh::Stale)?;
+    if reconnect {
+        return Err(Refresh::Reconnect);
+    }
     let current = decode(&Zeroizing::new(bundle.open(
         &app.config,
         provider,
@@ -367,7 +448,7 @@ async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(Token, boo
     if current.expires > Utc::now().timestamp() + 120 {
         return Ok((current, false));
     }
-    let next = exchange(
+    let next = match exchange(
         app,
         provider,
         &creds,
@@ -375,7 +456,23 @@ async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(Token, boo
         current.writes,
     )
     .await
-    .map_err(|_| Refresh::Grant)?;
+    {
+        Ok(token) => token,
+        Err(error) if error.is::<RefreshRejected>() => {
+            sqlx::query(
+                "UPDATE connection_credentials SET needs_reconnect=true
+                 WHERE team_id=$1 AND provider=$2 AND revision=$3",
+            )
+            .bind(&app.config.team_id)
+            .bind(provider)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Err(Refresh::Reconnect);
+        }
+        Err(_) => return Err(Refresh::Grant),
+    };
     let sealed = Bundle::seal(&app.config, provider, revision, "active", &next.encode()?)?;
     sqlx::query("UPDATE connection_credentials SET key_id=$1,nonce=$2,ciphertext=$3 WHERE team_id=$4 AND provider=$6 AND revision=$5")
  .bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).bind(&app.config.team_id).bind(revision).bind(provider).execute(&mut *tx).await?;
@@ -388,6 +485,37 @@ async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(Token, boo
         .bind(&app.config.team_id).bind(app.config.generation).bind(revision).execute(&app.db).await?;
     }
     Ok((next, true))
+}
+
+#[cfg(test)]
+pub(crate) async fn expire_fixture(app: &App, provider: &str) -> anyhow::Result<i64> {
+    let bundle = stored_bundle(app, provider, None).await?;
+    let mut token = decode(&Zeroizing::new(bundle.open(
+        &app.config,
+        provider,
+        "active",
+    )?))?;
+    token.expires = 0;
+    let sealed = Bundle::seal(
+        &app.config,
+        provider,
+        bundle.revision,
+        "active",
+        &token.encode()?,
+    )?;
+    sqlx::query(
+        "UPDATE connection_credentials SET key_id=$1,nonce=$2,ciphertext=$3
+                WHERE team_id=$4 AND provider=$5 AND revision=$6",
+    )
+    .bind(sealed.key_id)
+    .bind(sealed.nonce)
+    .bind(sealed.ciphertext)
+    .bind(&app.config.team_id)
+    .bind(provider)
+    .bind(bundle.revision)
+    .execute(&app.db)
+    .await?;
+    Ok(bundle.revision)
 }
 
 #[cfg(test)]

@@ -893,6 +893,88 @@ async fn working_indicator_falls_back_only_when_native_status_is_unavailable() -
 }
 
 #[tokio::test]
+async fn working_indicator_uses_and_clears_a_content_free_reaction_on_missing_scope() -> Result<()> {
+    use axum::{Json, Router, extract::State, http::Uri};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    };
+
+    #[derive(Default)]
+    struct Mock {
+        mode: AtomicU8,
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+    async fn slack(
+        State(mock): State<Arc<Mock>>,
+        uri: Uri,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        mock.calls
+            .lock()
+            .unwrap()
+            .push((uri.path().to_owned(), body));
+        Json(match (uri.path(), mock.mode.load(Ordering::Relaxed)) {
+            ("/agents.sessions.setStatus", 2) => json!({"ok":true}),
+            ("/assistant.threads.setStatus", 1) => json!({"ok":false,"error":"not_in_channel"}),
+            ("/agents.sessions.setStatus" | "/assistant.threads.setStatus", _) => {
+                json!({"ok":false,"error":"missing_scope"})
+            }
+            ("/reactions.add", _) => json!({"ok":false,"error":"already_reacted"}),
+            ("/reactions.remove", _) => json!({"ok":false,"error":"no_reaction"}),
+            _ => unreachable!(),
+        })
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let mock = Arc::new(Mock::default());
+    let route = Router::new().fallback(slack).with_state(mock.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, route).await });
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(base);
+    let job = crate::fixtures::job(ROOT);
+    assert!(!client.working_scope_missing());
+    client.working(&job, "is reading private material…").await?;
+    assert!(client.working_scope_missing());
+    client.agent_status(&job, "suspended").await?;
+    client.working(&job, "").await?;
+    {
+        let calls = mock.calls.lock().unwrap();
+        let reactions: Vec<_> = calls
+            .iter()
+            .filter(|(path, _)| path.starts_with("/reactions."))
+            .collect();
+        assert_eq!(reactions.len(), 3);
+        assert_eq!(reactions[0].0, "/reactions.add");
+        assert_eq!(reactions[1].0, "/reactions.remove");
+        assert_eq!(reactions[2].0, "/reactions.remove");
+        for (_, body) in reactions {
+            assert_eq!(
+                *body,
+                json!({"channel":job.channel,"timestamp":ROOT,"name":"eyes"})
+            );
+        }
+    }
+
+    mock.mode.store(1, Ordering::Relaxed);
+    mock.calls.lock().unwrap().clear();
+    assert!(client.working(&job, "is working…").await.is_err());
+    assert_eq!(mock.calls.lock().unwrap().len(), 2);
+
+    mock.mode.store(2, Ordering::Relaxed);
+    mock.calls.lock().unwrap().clear();
+    client.agent_status(&job, "active").await?;
+    assert!(!client.working_scope_missing());
+    assert_eq!(mock.calls.lock().unwrap()[1].0, "/reactions.remove");
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn web_api_uploads_privately_posts_inline_and_downloads_by_direct_message() -> Result<()> {
     use axum::{Json, Router, body::Bytes, extract::State, http::Uri};
     use std::sync::{Arc, Mutex};
@@ -1164,6 +1246,54 @@ async fn edit_errors_have_safe_causes_and_honor_retry_after() -> Result<()> {
 }
 
 #[tokio::test]
+async fn approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post() -> Result<()> {
+    use axum::{Json, Router, routing::post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut client = new(
+        reqwest::Client::builder().no_proxy().build()?,
+        Arc::new(crate::fixtures::config()),
+    );
+    client.test_api = Some(format!("http://{}", listener.local_addr()?));
+    let router = Router::new()
+        .route(
+            "/conversations.open",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["return_im"], true);
+                Json(match body["users"].as_str() {
+                    Some("U2") => json!({"ok":true,"channel":{"id":"D2","is_im":true,"user":"U2"}}),
+                    Some("U3") => json!({"ok":true,"channel":{"id":"D2","is_im":true,"user":"U2"}}),
+                    Some("U4") => json!({"ok":false,"error":"missing_scope"}),
+                    _ => json!({"ok":true,"channel":{"id":"C2","is_im":false,"user":"U1"}}),
+                })
+            }),
+        )
+        .route(
+            "/chat.postMessage",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["channel"], "D2");
+                assert!(body.get("thread_ts").is_none() && body.get("user").is_none());
+                assert!(body["text"].as_str().unwrap().contains("proposal details"));
+                assert!(body.to_string().contains("hoot_confirm"));
+                assert!(body.to_string().contains("Original request"));
+                assert_eq!(body["unfurl_links"], false);
+                Json(json!({"ok":true,"channel":"D2","ts":TS}))
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let dm = client.approval_dm("U2").await.unwrap();
+    assert!(client.approval_dm("U3").await.is_none());
+    assert!(client.approval_dm("U4").await.is_none());
+    assert!(client.approval_dm("U1").await.is_none());
+    let mut job = crate::fixtures::job(ROOT);
+    job.proposal = Some(json!({"action":{"Plugin":{}},"ephemeral":true,"approval_dm":dm}));
+    assert!(
+        matches!(client.post(&job, "Proposed action\nproposal details").await, Delivery::Sent(ts) if ts == TS)
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn approval_and_no_hook_receipt_are_requester_only() -> Result<()> {
     use axum::{Json, Router, routing::post};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1188,7 +1318,10 @@ async fn approval_and_no_hook_receipt_are_requester_only() -> Result<()> {
                 assert_eq!(buttons["elements"][0]["action_id"], "hoot_confirm");
                 assert_eq!(buttons["elements"][1]["action_id"], "hoot_cancel");
             } else {
-                assert_eq!(body["text"], "Approval expired");
+                assert_eq!(
+                    body["text"],
+                    "Approval expired. Ask again to request a new approval."
+                );
             }
             Json(json!({"ok":true,"message_ts":TS}))
         }),

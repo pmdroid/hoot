@@ -13,6 +13,7 @@ use crate::{
     settings::{self, Selection, Target, credentials, oauth},
     workspace,
 };
+use anyhow::Context as _;
 use anyhow::{Result, ensure};
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
@@ -72,11 +73,13 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
         WHERE c.team_id=$1 AND c.generation=$2 AND g.plugin_id=$3 AND g.connection_id='shared' AND g.operation='read' ORDER BY c.name,c.channel")
         .bind(&w.team_id).bind(w.generation).bind(plugin).fetch_all(&app.db).await?;
     saved.details.insert("channels".into(), json!(channels));
-    let raw = match settings::stored_bundle(app, plugin, None)
+    let (raw, revision) = match settings::stored_bundle(app, plugin, None)
         .await
-        .and_then(|b| b.open(&app.config, plugin, "active"))
-    {
-        Ok(v) => Zeroizing::new(v),
+        .and_then(|b| {
+            b.open(&app.config, plugin, "active")
+                .map(|raw| (raw, b.revision))
+        }) {
+        Ok((v, revision)) => (Zeroizing::new(v), revision),
         Err(_) => {
             saved.details.insert(
                 "problem".into(),
@@ -153,11 +156,46 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
             json!("App credentials are missing. Configure them to reconnect."),
         );
     }
+    if raw.starts_with("oauth:") && settings::oauth::needs_reconnect(app, plugin, revision).await? {
+        saved.details.insert(
+            "problem".into(),
+            json!("Needs reconnect. Reconnect this account in Apps."),
+        );
+    }
     if !fields.is_empty() {
         saved.credentials.insert(choice.into(), fields);
     }
     saved.choice = Some(choice.into());
     Ok(saved)
+}
+
+pub(super) fn inventory(
+    entry: &Entry,
+    operation: &str,
+    result: &serde_json::Map<String, Value>,
+) -> Result<Option<Value>> {
+    // This built-in setup test verifies repositories within one saved installation.
+    if entry.id != "github" || operation != "setup_repositories" {
+        return Ok(None);
+    }
+    let items = result
+        .get("items")
+        .and_then(Value::as_array)
+        .context("missing verified inventory")?;
+    let repositories = items
+        .iter()
+        .take(30)
+        .map(|item| {
+            item["full_name"]
+                .as_str()
+                .context("missing repository name")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(json!({
+        "ok": true,
+        "repositories": repositories,
+        "possibly_more": result.get("cursor").is_some()
+    })))
 }
 
 fn refused(e: ApiError) -> Refused {

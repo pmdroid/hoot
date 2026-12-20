@@ -22,7 +22,8 @@ async fn desired(app: &App, job: &Job, exclude: Option<Uuid>) -> &'static str {
                AND r.scope_revision=$5 AND w.active AND r.expires_at>now()
                AND (($6::uuid IS NULL OR r.id<>$6) AND (
                  (r.mcp_ticket IS NOT NULL AND r.mcp_until>clock_timestamp())
-                 OR (r.proposal IS NOT NULL AND r.proposal_until>clock_timestamp()))))",
+                 OR (r.stage IN ('read','send','reconcile','sent') AND r.consumed_at IS NULL
+                   AND r.proposal IS NOT NULL AND r.proposal_until>clock_timestamp()))))",
     )
     .bind(&job.team_id)
     .bind(job.generation)

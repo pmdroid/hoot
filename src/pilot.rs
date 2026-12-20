@@ -1759,6 +1759,34 @@ async fn github_oauth_and_tool_access_require_separate_channel_approval(db: PgPo
             .contains(url)
     );
     assert_eq!(p.slack.sent.lock().unwrap()[3].3, "It merged.");
+    let revision = settings::expire_oauth_fixture(&p.app, "github").await?;
+    p.providers
+        .reject_github_refresh
+        .store(true, Ordering::Relaxed);
+    for n in [5, 6] {
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(batch(&[("github_list_repositories", json!({}))]));
+        p.ask(n, "U2", "Which repositories can you see?").await?;
+        let posts = p.slack.sent.lock().unwrap();
+        let message = &posts.last().unwrap().3;
+        assert!(message.contains("GitHub needs to be reconnected"));
+        assert!(message.contains("in Apps"));
+        assert!(!message.contains("private provider information"));
+    }
+    assert_eq!(
+        *p.providers.grants.lock().unwrap(),
+        ["github", "github-refresh"]
+    );
+    let needs_reconnect: bool = sqlx::query_scalar(
+        "SELECT needs_reconnect FROM connection_credentials WHERE provider='github' AND revision=$1",
+    )
+    .bind(revision)
+    .fetch_one(&p.app.db)
+    .await?;
+    assert!(needs_reconnect);
     p.post(
         "/api/settings/disconnect",
         json!({"provider":"github","revision":workspace(&p.app).await?.revision}),

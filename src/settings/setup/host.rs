@@ -662,6 +662,11 @@ impl Host<'_> {
             return Err(Error::Bad("No accessible resources were found."));
         }
         let Some(fields) = unsaved else {
+            if let Some(inventory) = super::shared::inventory(entry, &operation, &result)
+                .map_err(|_| Error::Unavailable)?
+            {
+                return Ok(inventory);
+            }
             return Ok(json!({"ok": true}));
         };
         let id = self
