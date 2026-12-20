@@ -9,6 +9,7 @@ use axum::{
 use chrono::Utc;
 use url::Url;
 
+const PROVIDER: &str = "linear";
 const AUTHORIZE: &str = "https://linear.app/oauth/authorize";
 const TOKEN: &str = "https://api.linear.app/oauth/token";
 const GRAPHQL: &str = "https://api.linear.app/graphql";
@@ -16,41 +17,42 @@ const SCOPE: &str = "read,issues:create";
 const MAX_RESPONSE: usize = 32 * 1024;
 
 #[derive(Clone)]
-pub(crate) struct PersonalLinearConfig {
+pub(crate) struct PersonalOAuthConfig {
     client_id: String,
     organization_id: Uuid,
 }
 
-impl PersonalLinearConfig {
+impl PersonalOAuthConfig {
     pub(crate) fn from_env() -> anyhow::Result<Option<Self>> {
         let client = std::env::var("HOOT_PERSONAL_LINEAR_CLIENT_ID");
         let organization = std::env::var("HOOT_PERSONAL_LINEAR_ORGANIZATION_ID");
         match (client, organization) {
             (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => Ok(None),
             (Ok(client_id), Ok(organization)) => {
-                ensure!(valid_token(&client_id), "invalid personal Linear client ID");
+                ensure!(valid_token(&client_id), "invalid personal OAuth client ID");
                 let organization_id = Uuid::parse_str(&organization)
-                    .context("invalid personal Linear organization ID")?;
+                    .context("invalid personal OAuth organization ID")?;
                 ensure!(
                     !organization_id.is_nil(),
-                    "invalid personal Linear organization ID"
+                    "invalid personal OAuth organization ID"
                 );
                 Ok(Some(Self {
                     client_id,
                     organization_id,
                 }))
             }
-            _ => anyhow::bail!("configure both personal Linear client and organization IDs"),
+            _ => anyhow::bail!("configure both personal OAuth client and organization IDs"),
         }
     }
 
     fn redirect(&self, public_url: &str) -> String {
-        format!("{public_url}/auth/me/plugins/linear/callback")
+        format!("{public_url}/auth/me/plugins/{PROVIDER}/callback")
     }
 
     fn registration(&self, public_url: &str) -> anyhow::Result<String> {
         let descriptor = serde_json::to_string(&(
-            "linear-user/v1",
+            "personal-oauth-user/v1",
+            PROVIDER,
             &self.client_id,
             self.organization_id,
             self.redirect(public_url),
@@ -79,12 +81,12 @@ impl PersonalLinearConfig {
     }
 }
 
-async fn approved<'a>(app: &'a App, provider: &str) -> Result<&'a PersonalLinearConfig, ApiError> {
+async fn approved<'a>(app: &'a App, provider: &str) -> Result<&'a PersonalOAuthConfig, ApiError> {
     let config = app
         .config
-        .personal_linear
+        .personal_oauth
         .as_ref()
-        .filter(|_| provider == "linear")
+        .filter(|_| provider == PROVIDER)
         .ok_or_else(ApiError::forbidden)?;
     // The app-actor registration and callbacks cannot be repurposed.
     if !app.config.public_url.starts_with("https://")
@@ -142,9 +144,9 @@ pub(super) async fn callback(
 ) -> impl IntoResponse {
     let connected = finish(&app, &provider, &headers, q).await.is_ok();
     let message = if connected {
-        "Your personal Linear account is connected. You can close this tab."
+        "Your personal account is connected. You can close this tab."
     } else {
-        "Could not connect your personal Linear account. Start again from Hoot."
+        "Could not connect your personal account. Start again from Hoot."
     };
     (
         [
@@ -192,7 +194,7 @@ impl TokenResponse {
                 && self.expires_in > 60
                 && valid_token(&self.access_token)
                 && valid_token(&self.refresh_token),
-            "unexpected personal Linear token"
+            "unexpected personal OAuth token"
         );
         now.checked_add((self.expires_in - 30).min(86_400))
             .context("invalid token lifetime")
@@ -214,7 +216,10 @@ struct Organization {
 }
 
 fn viewer(body: Value, organization_id: Uuid) -> anyhow::Result<Uuid> {
-    ensure!(body.get("errors").is_none(), "Linear viewer unavailable");
+    ensure!(
+        body.get("errors").is_none(),
+        "personal OAuth viewer unavailable"
+    );
     let actor: Viewer = serde_json::from_value(body["data"]["viewer"].clone())?;
     ensure!(
         !actor.id.is_nil()
@@ -222,7 +227,7 @@ fn viewer(body: Value, organization_id: Uuid) -> anyhow::Result<Uuid> {
             && actor.active
             && !actor.guest
             && actor.organization.id == organization_id,
-        "wrong personal Linear actor"
+        "wrong personal OAuth actor"
     );
     Ok(actor.id)
 }
@@ -269,7 +274,7 @@ async fn finish(
     let permit =
         pending.authorize_exchange(&state, &bound, &session.id, fence, Utc::now().timestamp())?;
     let uri = config.redirect(&app.config.public_url);
-    // PKCE is the proof for this separate Linear user-actor registration.
+    // PKCE is the proof for this separate user-actor registration.
     // The client uses HTTPS and refuses redirects, including on token POST.
     let token: TokenResponse = response(
         app.http
@@ -315,8 +320,8 @@ async fn finish(
 mod tests {
     use super::*;
 
-    fn config() -> PersonalLinearConfig {
-        PersonalLinearConfig {
+    fn config() -> PersonalOAuthConfig {
+        PersonalOAuthConfig {
             client_id: "personal-fixture".into(),
             organization_id: Uuid::from_u128(1),
         }
@@ -396,7 +401,7 @@ mod tests {
         );
         let configured = |personal| -> anyhow::Result<App> {
             let mut fixture = crate::fixtures::config();
-            fixture.personal_linear = Some(personal);
+            fixture.personal_oauth = Some(personal);
             let mut app = App::new(db.clone(), fixture)?;
             app.slack = std::sync::Arc::new(crate::fixtures::FakeSlack::default());
             Ok(app)
@@ -427,7 +432,7 @@ mod tests {
         assert_eq!(count, 1);
         // Changing the registration after consent invalidates the stored PKCE
         // material before network exchange. The consumed state is not revived.
-        let app = configured(PersonalLinearConfig {
+        let app = configured(PersonalOAuthConfig {
             client_id: "rotated-fixture".into(),
             ..config()
         })?;

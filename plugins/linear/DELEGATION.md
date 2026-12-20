@@ -69,3 +69,8 @@ The callback verifies the non-guest active human and configured Linear
 organization and stores the encrypted grant. It cannot open or delegate
 issues. The shared workspace OAuth remains separate. Do not enable this
 outside staging before verifying Linear registration and callback behavior.
+
+The six provider mentions allowed in `src/settings/personal_oauth.rs` are the
+approved provider ID, its three protocol URLs, and its two opt-in environment
+keys. They stay host-owned because this code exchanges and sends personal
+credentials. Neither plugin source nor a request can supply a token endpoint.

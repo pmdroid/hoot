@@ -36,7 +36,7 @@ mod personal_oauth;
 #[cfg(test)]
 pub(crate) use oauth::expire_fixture as expire_oauth_fixture;
 pub(crate) use oauth::{AuthorizationFailure as OAuthAuthorizationFailure, RefreshRejected};
-pub(crate) use personal_oauth::PersonalLinearConfig;
+pub(crate) use personal_oauth::PersonalOAuthConfig;
 pub mod setup;
 mod vault;
 // The legacy schema has one site-scoped key pair. Keep the slot bound
