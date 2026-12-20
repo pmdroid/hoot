@@ -28,7 +28,7 @@ const tools = defineTools({
   displayName: "Paws",
   description: "Delegate implementation to Paws and read its current issue status.",
   instructions:
-    "Start work only on explicit request. Include the implementation and acceptance criteria, never private thread history or secrets. Hoot uses the requester’s personal authorization and channel approval policy. Delegated is not running, completion is not merge, and only report an observed status. After an uncertain start, reconcile in Paws instead of retrying.",
+    "Start work only on explicit request. File one testable change with current and expected behavior and a concrete acceptance check. Propose slices before filing oversized work. Never include private thread history or secrets. Hoot uses the requester’s personal authorization and channel approval policy. Delegated is not running, completion is not merge, and only report an observed status. After an uncertain start, reconcile in Paws instead of retrying.",
   tools: [
     tool({
       name: "issue_status",
@@ -50,12 +50,12 @@ const tools = defineTools({
       input: z.strictObject({
         title: line(100).describe("Short implementation title, at most 100 UTF-8 bytes."),
         description: line(480).describe(
-          "Scope and acceptance criteria in Markdown, at most 480 UTF-8 bytes.",
+          "One bounded change: current and expected behavior, verified technical context if known, and a concrete acceptance check. At most 480 UTF-8 bytes.",
         ),
       }),
       example: {
-        title: "Improve empty states",
-        description: "Show helpful empty states. Add a UI regression test.",
+        title: "Show the empty search state",
+        description: "In `src/search/results.tsx`, a successful search with zero hits renders a blank panel. Show 'No results' for zero hits only; leave loading and error states unchanged. Add a UI regression test for an empty response.",
       },
       output: issue,
     }),
