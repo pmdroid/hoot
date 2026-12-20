@@ -17,7 +17,7 @@ use std::{env, time::Duration};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-mod linear_origin;
+mod handoff_origin;
 
 const SUB: &str = "paws-webhook-subscription";
 const ID: &str = "paws-webhook-id";
@@ -511,8 +511,8 @@ pub async fn run(app: App, mut stop: tokio::sync::watch::Receiver<()>) {
                 if drain(&app, settings).await.is_err() {
                     tracing::warn!(event="paws.notice", reason="processing_failed");
                 }
-                if linear_origin::drain(&app, settings).await.is_err() {
-                    tracing::warn!(event="paws.notice", reason="linear_origin_processing_failed");
+                if handoff_origin::drain(&app, settings).await.is_err() {
+                    tracing::warn!(event="paws.notice", reason="handoff_origin_processing_failed");
                 }
             }
             _ = cleanup.tick() => {
@@ -520,9 +520,8 @@ pub async fn run(app: App, mut stop: tokio::sync::watch::Receiver<()>) {
                     .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await;
                 let origins = sqlx::query("DELETE FROM paws_notification_origins WHERE team_id=$1 AND generation=$2 AND expires_at<clock_timestamp()")
                     .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await;
-                let linear_origins = sqlx::query("DELETE FROM linear_paws_notification_origins WHERE team_id=$1 AND generation=$2 AND expires_at<clock_timestamp()")
-                    .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await;
-                if events.is_err() || origins.is_err() || linear_origins.is_err() {
+                let handoff_origins = handoff_origin::cleanup(&app).await;
+                if events.is_err() || origins.is_err() || handoff_origins.is_err() {
                     tracing::warn!(event="paws.notice", reason="cleanup_failed");
                 }
             }

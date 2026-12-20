@@ -77,6 +77,18 @@ impl Notice {
     }
 }
 
+pub(super) async fn cleanup(app: &App) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM linear_paws_notification_origins
+        WHERE team_id=$1 AND generation=$2 AND expires_at<clock_timestamp()",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .execute(&app.db)
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn drain(app: &App, s: &Settings) -> Result<()> {
     let cfg = &app.config;
     let mut tx = app.db.begin().await?;
