@@ -514,7 +514,9 @@ test("List repositories shows the bounded GitHub preview", async ({ page, api })
   await button(page, "List repositories").click();
   const list = page.getByRole("region", { name: "Accessible repositories" });
   await expect(list.getByRole("listitem")).toHaveText(["acme/api", "acme/hoot"]);
-  await expect(list.getByText("More repositories may be available in the connected account.")).toBeVisible();
+  await expect(
+    list.getByText("More repositories may be available in the connected account."),
+  ).toBeVisible();
   await shot(page, "github-repositories-desktop");
 });
 

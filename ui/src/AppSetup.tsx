@@ -784,7 +784,9 @@ function SetupForm({
                 <li key={repository}>{repository}</li>
               ))}
             </ul>
-            {notice.possiblyMore && <p>More repositories may be available in the connected account.</p>}
+            {notice.possiblyMore && (
+              <p>More repositories may be available in the connected account.</p>
+            )}
           </section>
         )}
         <div className="actions">
