@@ -1,0 +1,448 @@
+//! Opt-in member OAuth, independent of shared Apps and the Paws transport.
+//! The approved provider descriptor is host code, never plugin/user input.
+use super::*;
+use crate::broker::personal_oauth::{PersonalBinding, PersonalConsent, StartProof};
+use axum::{
+    extract::{Path, Query},
+    response::IntoResponse,
+};
+use chrono::Utc;
+use url::Url;
+
+const AUTHORIZE: &str = "https://linear.app/oauth/authorize";
+const TOKEN: &str = "https://api.linear.app/oauth/token";
+const GRAPHQL: &str = "https://api.linear.app/graphql";
+const SCOPE: &str = "read,issues:create";
+const MAX_RESPONSE: usize = 32 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct PersonalLinearConfig {
+    client_id: String,
+    organization_id: Uuid,
+}
+
+impl PersonalLinearConfig {
+    pub(crate) fn from_env() -> anyhow::Result<Option<Self>> {
+        let client = std::env::var("HOOT_PERSONAL_LINEAR_CLIENT_ID");
+        let organization = std::env::var("HOOT_PERSONAL_LINEAR_ORGANIZATION_ID");
+        match (client, organization) {
+            (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => Ok(None),
+            (Ok(client_id), Ok(organization)) => {
+                ensure!(valid_token(&client_id), "invalid personal Linear client ID");
+                let organization_id = Uuid::parse_str(&organization)
+                    .context("invalid personal Linear organization ID")?;
+                ensure!(
+                    !organization_id.is_nil(),
+                    "invalid personal Linear organization ID"
+                );
+                Ok(Some(Self {
+                    client_id,
+                    organization_id,
+                }))
+            }
+            _ => anyhow::bail!("configure both personal Linear client and organization IDs"),
+        }
+    }
+
+    fn redirect(&self, public_url: &str) -> String {
+        format!("{public_url}/auth/me/plugins/linear/callback")
+    }
+
+    fn registration(&self, public_url: &str) -> anyhow::Result<String> {
+        let descriptor = serde_json::to_string(&(
+            "linear-user/v1",
+            &self.client_id,
+            self.organization_id,
+            self.redirect(public_url),
+            AUTHORIZE,
+            TOKEN,
+            GRAPHQL,
+            SCOPE,
+        ))?;
+        Ok(crate::broker::state_digest(&descriptor))
+    }
+
+    fn authorization(&self, public_url: &str, proof: &StartProof) -> anyhow::Result<Url> {
+        let mut target = Url::parse(AUTHORIZE)?;
+        target
+            .query_pairs_mut()
+            .append_pair("client_id", &self.client_id)
+            .append_pair("redirect_uri", &self.redirect(public_url))
+            .append_pair("response_type", "code")
+            .append_pair("actor", "user")
+            .append_pair("scope", SCOPE)
+            .append_pair("prompt", "consent")
+            .append_pair("state", &proof.state)
+            .append_pair("code_challenge", &proof.challenge)
+            .append_pair("code_challenge_method", "S256");
+        Ok(target)
+    }
+}
+
+async fn approved<'a>(app: &'a App, provider: &str) -> Result<&'a PersonalLinearConfig, ApiError> {
+    let config = app
+        .config
+        .personal_linear
+        .as_ref()
+        .filter(|_| provider == "linear")
+        .ok_or_else(ApiError::forbidden)?;
+    // The app-actor registration and callbacks cannot be repurposed.
+    if !app.config.public_url.starts_with("https://")
+        || credentials::client(app, provider)
+            .await?
+            .is_some_and(|(id, _)| id == config.client_id)
+    {
+        return Err(ApiError::forbidden());
+    }
+    Ok(config)
+}
+
+fn binding(app: &App, session: &auth::Session, provider: &str) -> PersonalBinding {
+    PersonalBinding {
+        workspace: app.config.team_id.clone(),
+        workspace_generation: app.config.generation,
+        member: session.actor.clone(),
+        provider: provider.to_owned(),
+        connection: "shared".into(),
+    }
+}
+
+pub(super) async fn start(
+    State(app): State<App>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let config = approved(&app, &provider).await?;
+    let session = auth::member_session(&app, &headers, true).await?;
+    let bound = binding(&app, &session, &provider);
+    let store = personal_grants::PersonalStore::new(&app, bound.clone())?
+        .for_registration(config.registration(&app.config.public_url)?);
+    let (pending, proof) = PersonalConsent::new(
+        bound,
+        session.id,
+        store.fence().await?,
+        Utc::now().timestamp(),
+    )?;
+    let url = config.authorization(&app.config.public_url, &proof)?;
+    store.persist(pending).await?;
+    Ok(Json(json!({"url":url.as_str()})))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Callback {
+    state: Option<String>,
+    code: Option<String>,
+}
+
+pub(super) async fn callback(
+    State(app): State<App>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<Callback>,
+) -> impl IntoResponse {
+    let connected = finish(&app, &provider, &headers, q).await.is_ok();
+    let message = if connected {
+        "Your personal Linear account is connected. You can close this tab."
+    } else {
+        "Could not connect your personal Linear account. Start again from Hoot."
+    };
+    (
+        [
+            ("cache-control", "no-store"),
+            ("referrer-policy", "no-referrer"),
+            ("x-content-type-options", "nosniff"),
+        ],
+        message,
+    )
+}
+
+fn valid_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 4096 && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: Zeroizing<String>,
+    refresh_token: Zeroizing<String>,
+    expires_in: i64,
+    scope: String,
+    token_type: String,
+}
+
+#[derive(Serialize)]
+struct VerifiedGrant {
+    access_token: Zeroizing<String>,
+    refresh_token: Zeroizing<String>,
+    expires_at: i64,
+    organization_id: Uuid,
+    actor_id: Uuid,
+}
+
+impl TokenResponse {
+    fn expiry(&self, now: i64) -> anyhow::Result<i64> {
+        let mut actual: Vec<_> = self
+            .scope
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect();
+        actual.sort_unstable();
+        ensure!(
+            actual == ["issues:create", "read"]
+                && self.token_type.eq_ignore_ascii_case("bearer")
+                && self.expires_in > 60
+                && valid_token(&self.access_token)
+                && valid_token(&self.refresh_token),
+            "unexpected personal Linear token"
+        );
+        now.checked_add((self.expires_in - 30).min(86_400))
+            .context("invalid token lifetime")
+    }
+}
+
+#[derive(Deserialize)]
+struct Viewer {
+    id: Uuid,
+    app: bool,
+    active: bool,
+    guest: bool,
+    organization: Organization,
+}
+
+#[derive(Deserialize)]
+struct Organization {
+    id: Uuid,
+}
+
+fn viewer(body: Value, organization_id: Uuid) -> anyhow::Result<Uuid> {
+    ensure!(body.get("errors").is_none(), "Linear viewer unavailable");
+    let actor: Viewer = serde_json::from_value(body["data"]["viewer"].clone())?;
+    ensure!(
+        !actor.id.is_nil()
+            && !actor.app
+            && actor.active
+            && !actor.guest
+            && actor.organization.id == organization_id,
+        "wrong personal Linear actor"
+    );
+    Ok(actor.id)
+}
+
+async fn response<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> anyhow::Result<T> {
+    ensure!(
+        response.status().is_success(),
+        "personal OAuth provider rejected request"
+    );
+    let mut data = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= MAX_RESPONSE - data.len(),
+            "personal OAuth response too large"
+        );
+        data.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&data)?)
+}
+
+async fn finish(
+    app: &App,
+    provider: &str,
+    headers: &HeaderMap,
+    q: Callback,
+) -> Result<(), ApiError> {
+    let config = approved(app, provider).await?;
+    let session = auth::member_session(app, headers, false).await?;
+    let (state, code) = q.state.zip(q.code).ok_or_else(stale)?;
+    let code = Zeroizing::new(code);
+    if !valid_token(&code) {
+        return Err(stale());
+    }
+    let bound = binding(app, &session, provider);
+    let store = personal_grants::PersonalStore::new(app, bound.clone())?
+        .for_registration(config.registration(&app.config.public_url)?);
+    let pending = store
+        .consume(&state, &session.id)
+        .await?
+        .ok_or_else(stale)?;
+    let fence = store.fence().await?;
+    let permit =
+        pending.authorize_exchange(&state, &bound, &session.id, fence, Utc::now().timestamp())?;
+    let uri = config.redirect(&app.config.public_url);
+    // PKCE is the proof for this separate Linear user-actor registration.
+    // The client uses HTTPS and refuses redirects, including on token POST.
+    let token: TokenResponse = response(
+        app.http
+            .post(TOKEN)
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", config.client_id.as_str()),
+                ("redirect_uri", uri.as_str()),
+                ("code", code.as_str()),
+                ("code_verifier", permit.verifier.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(anyhow::Error::from)?,
+    )
+    .await?;
+    let expiry = token.expiry(Utc::now().timestamp())?;
+    let body = response(app.http.post(GRAPHQL)
+        .bearer_auth(token.access_token.as_str())
+        .json(&json!({"query":"query HootPersonalViewer { viewer { id app active guest organization { id } } }"}))
+        .send().await.map_err(anyhow::Error::from)?).await?;
+    let actor_id = viewer(body, config.organization_id)?;
+    let current = auth::member_session(app, headers, false).await?;
+    if current.id != session.id || Utc::now().timestamp() >= expiry {
+        return Err(stale());
+    }
+    permit.commit_guard(&binding(app, &current, provider), fence)?;
+    let sealed = Zeroizing::new(
+        serde_json::to_string(&VerifiedGrant {
+            access_token: token.access_token,
+            refresh_token: token.refresh_token,
+            expires_at: expiry,
+            organization_id: config.organization_id,
+            actor_id,
+        })
+        .map_err(anyhow::Error::from)?,
+    );
+    store.save_consent(fence, &sealed, &current.id).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> PersonalLinearConfig {
+        PersonalLinearConfig {
+            client_id: "personal-fixture".into(),
+            organization_id: Uuid::from_u128(1),
+        }
+    }
+
+    #[test]
+    fn consent_is_for_the_user_actor_and_distinct_callback() -> anyhow::Result<()> {
+        let target = config().authorization(
+            "https://hoot.example",
+            &StartProof {
+                state: Zeroizing::new("state".into()),
+                challenge: "challenge".into(),
+            },
+        )?;
+        let params: std::collections::BTreeMap<_, _> = target.query_pairs().collect();
+        assert_eq!(params["actor"], "user");
+        assert_eq!(params["scope"], "read,issues:create");
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(
+            params["redirect_uri"],
+            "https://hoot.example/auth/me/plugins/linear/callback"
+        );
+        assert_ne!(
+            config().registration("https://hoot.example")?,
+            config().registration("https://other.example")?,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn token_requires_exact_scopes_and_proven_lifetime() -> anyhow::Result<()> {
+        let mut token: TokenResponse = serde_json::from_value(json!({
+            "access_token":"fixture", "refresh_token":"refresh-fixture", "expires_in":3600, "scope":"read issues:create", "token_type":"Bearer",
+        }))?;
+        assert_eq!(token.expiry(200)?, 3770);
+        token.scope = "read,issues:create,write".into();
+        assert!(token.expiry(200).is_err());
+        token.scope = SCOPE.into();
+        token.expires_in = 60;
+        assert!(token.expiry(200).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn viewer_must_be_an_active_non_guest_human_in_the_configured_organization()
+    -> anyhow::Result<()> {
+        let org = config().organization_id;
+        let actor = Uuid::from_u128(2);
+        let valid = json!({"data":{"viewer":{
+            "id":actor,"app":false,"active":true,"guest":false,"organization":{"id":org},
+        }}});
+        assert_eq!(viewer(valid.clone(), org)?, actor);
+        assert!(viewer(valid.clone(), Uuid::from_u128(3)).is_err());
+        for (field, value) in [("app", true), ("guest", true), ("active", false)] {
+            let mut invalid = valid.clone();
+            invalid["data"]["viewer"][field] = json!(value);
+            assert!(viewer(invalid, org).is_err());
+        }
+        let mut partial = valid;
+        partial["errors"] = json!([{"message":"synthetic"}]);
+        assert!(viewer(partial, org).is_err());
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn member_start_is_distinct_from_shared_admin_and_callback_is_private(
+        db: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let app = crate::fixtures::app(db.clone()).await;
+        let headers = auth::test_headers(&app, "U2").await;
+        assert!(auth::require(&app, &headers, true).await.is_err());
+        assert!(
+            start(State(app.clone()), Path("linear".into()), headers.clone())
+                .await
+                .is_err()
+        );
+        let configured = |personal| -> anyhow::Result<App> {
+            let mut fixture = crate::fixtures::config();
+            fixture.personal_linear = Some(personal);
+            let mut app = App::new(db.clone(), fixture)?;
+            app.slack = std::sync::Arc::new(crate::fixtures::FakeSlack::default());
+            Ok(app)
+        };
+        let app = configured(config())?;
+        sqlx::query("INSERT INTO plugin_settings(team_id,plugin_id,connection_id,revision,schema_revision,settings,updated_by)
+            VALUES ('T1','linear','shared',1,repeat('a',64),'{}','U1')")
+            .execute(&db).await?;
+        let Json(body) = start(State(app.clone()), Path("linear".into()), headers.clone())
+            .await
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let url = Url::parse(body["url"].as_str().context("consent URL")?)?;
+        let state = url
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .context("state")?
+            .1
+            .into_owned();
+        let callback = || Callback {
+            state: Some(state.clone()),
+            code: Some("fixture-never-exchanged".into()),
+        };
+        let other = auth::test_headers(&app, "U3").await;
+        assert!(finish(&app, "linear", &other, callback()).await.is_err());
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM personal_plugin_oauth_pending")
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(count, 1);
+        // Changing the registration after consent invalidates the stored PKCE
+        // material before network exchange. The consumed state is not revived.
+        let app = configured(PersonalLinearConfig {
+            client_id: "rotated-fixture".into(),
+            ..config()
+        })?;
+        assert!(finish(&app, "linear", &headers, callback()).await.is_err());
+        assert!(finish(&app, "linear", &headers, callback()).await.is_err());
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM personal_plugin_oauth_pending")
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(count, 0);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM personal_plugin_grants WHERE ciphertext IS NOT NULL",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(count, 0);
+        Ok(())
+    }
+}

@@ -134,6 +134,11 @@ jobs:
           cargo test --locked --all-features --lib -- --ignored durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt revoked_before_dispatch
       - name: Check channel network restrictions against PostgreSQL
         run: cargo test --locked --all-features --lib -- --ignored network_restrictions
+      - name: Check isolated Linear member authorization
+        run: |
+          bun test plugins/linear/delegation.test.ts
+          cargo test --locked --all-features --lib settings::personal_oauth::tests
+          cargo test --locked --all-features --lib -- --ignored personal_grants_are_encrypted_bound_and_single_use member_start_is_distinct_from_shared_admin_and_callback_is_private
       - name: Check the Paws plugin from install to confirmed write
         run: |
           extensions/paws/build.sh

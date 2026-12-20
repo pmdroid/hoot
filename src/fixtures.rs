@@ -19,6 +19,7 @@ pub fn config() -> Config {
         bot_token: "bot-test".into(),
         client_id: "client".into(),
         linear_client: Some(("test-client".into(), "test-secret".into())),
+        personal_linear: None,
         github_app: None,
         mcp_reads: Default::default(),
         mcp_status: None,

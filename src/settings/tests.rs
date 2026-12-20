@@ -19,6 +19,7 @@ fn config() -> Config {
         bot_token: String::new(),
         client_id: String::new(),
         linear_client: None,
+        personal_linear: None,
         github_app: None,
         mcp_reads: Default::default(),
         mcp_status: None,
