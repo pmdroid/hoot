@@ -360,16 +360,15 @@ pub(super) async fn click(app: &App, p: &Value, action: &Value) -> Result<bool> 
         .bind(p["container"]["message_ts"].as_str())
         .execute(&app.db).await?;
     if saved.rows_affected() == 1
-        && let Some(url) = p["response_url"]
-            .as_str()
-            .filter(|s| crate::slack::response_hook(s))
+        && let (Some(dm), Some(ts)) = (
+            p["container"]["channel_id"].as_str(),
+            p["container"]["message_ts"].as_str(),
+        )
     {
         let slack = app.slack.clone();
-        let hook = Zeroizing::new(url.to_owned());
+        let body = json!({"channel":dm,"ts":ts,"text":"Selection saved. Continuing…","blocks":[]});
         tokio::spawn(async move {
-            let _ = slack
-                .replace_login(&hook, "Selection saved. Continuing…")
-                .await;
+            let _ = slack.update(&body).await;
         });
     }
     Ok(true)
