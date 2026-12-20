@@ -1462,78 +1462,86 @@ test("customer app views prioritize branding, usage and named channel access", a
   await app.getByRole("button", { name: "Save channel access" }).click();
 });
 
-test("configure and review the exact Paws server before installing a reusable archive", async ({
-  page,
-  api,
-}) => {
-  const bytes = Buffer.from("portable Paws archive fixture");
-  const origin = "https://paws.example.test";
-  const template = {
-    id: "raw",
-    source: "Local archive",
-    plugin: "paws",
-    digest: "template-digest",
-    action: "install",
-    pawsDestinationRequired: true,
-    candidate: {
-      version: "1.3.0",
-      access: {
-        origins: ["https://paws-configure.invalid"],
-        operations: {},
-        credential: { kind: "api_key", fields: [] },
+for (const [plugin, label] of [
+  ["paws", "Paws server URL"],
+  ["queue", "Queue service URL"],
+]) {
+  test(`configure and review the exact ${plugin} destination before installing a reusable archive`, async ({
+    page,
+    api,
+  }) => {
+    const bytes = Buffer.from(`portable ${plugin} archive fixture`);
+    const origin = `https://${plugin}.example.test`;
+    const template = {
+      id: "raw",
+      source: "Local archive",
+      plugin,
+      digest: "template-digest",
+      action: "install",
+      destinationField: { label },
+      candidate: {
+        version: "1.4.0",
+        access: {
+          origins: ["https://plugin-destination.invalid"],
+          operations: {},
+          credential: { kind: "api_key", fields: [] },
+        },
+        tools: [],
+        skills: [],
+        auth: [],
       },
-      tools: [],
-      skills: [],
-      auth: [],
-    },
-    prior: null,
-  };
-  const bound = {
-    ...template,
-    id: "bound",
-    digest: "bound-digest",
-    pawsDestinationRequired: false,
-    evidence: { pawsTemplateDigest: template.digest },
-    candidate: {
-      ...template.candidate,
-      access: { ...template.candidate.access, origins: [origin] },
-    },
-  };
-  await page.goto("/");
-  await page.getByRole("link", { name: "Connections" }).click();
-  await button(page, "Add connection").click();
-  await button(page, "Manage plugins").click();
-  await page.getByLabel("Package source").selectOption("local");
-  await page.getByLabel("Local .hoot file").setInputFiles({
-    name: "paws.hoot",
-    mimeType: "application/octet-stream",
-    buffer: bytes,
+      prior: null,
+    };
+    const bound = {
+      ...template,
+      id: "bound",
+      digest: "bound-digest",
+      destinationField: null,
+      evidence: { templateDigest: template.digest },
+      candidate: {
+        ...template.candidate,
+        access: { ...template.candidate.access, origins: [origin] },
+      },
+    };
+    await page.goto("/");
+    await page.getByRole("link", { name: "Connections" }).click();
+    await button(page, "Add connection").click();
+    await button(page, "Manage plugins").click();
+    await page.getByLabel("Package source").selectOption("local");
+    await page.getByLabel("Local .hoot file").setInputFiles({
+      name: `${plugin}.hoot`,
+      mimeType: "application/octet-stream",
+      buffer: bytes,
+    });
+    api.expect({
+      path: "apps/stage",
+      body: { kind: "local", bytes: bytes.toString("base64") },
+      response: { id: template.id },
+    });
+    api.expect({ path: "apps/review", body: { id: template.id }, response: template });
+    await button(page, "Review package").click();
+    await expect(button(page, "Approve install")).toHaveCount(0);
+    await page.getByLabel(label).fill(origin);
+    if (plugin === "queue" && process.env.DESTINATION_SETUP_SCREENSHOT)
+      await page.screenshot({
+        path: process.env.DESTINATION_SETUP_SCREENSHOT,
+        animations: "disabled",
+      });
+    api.expect({
+      path: "apps/review",
+      body: { id: template.id, destination: { origin, digest: template.digest } },
+      response: bound,
+    });
+    await button(page, "Review destination").click();
+    await expect(page.getByText(origin, { exact: false }).first()).toBeVisible();
+    await expect(button(page, "Approve install")).toBeDisabled();
+    await page.getByLabel(/I approve these capabilities/).check();
+    api.expect({
+      path: "apps/installs",
+      body: { id: bound.id, digest: bound.digest, action: "approve", approve_capabilities: true },
+      response: { revision: 1 },
+    });
+    await button(page, "Approve install").click();
+    await expect(button(page, "Approve install")).toHaveCount(0);
   });
-  api.expect({
-    path: "apps/stage",
-    body: { kind: "local", bytes: bytes.toString("base64") },
-    response: { id: template.id },
-  });
-  api.expect({ path: "apps/review", body: { id: template.id }, response: template });
-  await button(page, "Review package").click();
-  await expect(button(page, "Approve install")).toHaveCount(0);
-  await page.getByLabel("Paws server URL").fill(origin);
-  if (process.env.PAWS_SETUP_SCREENSHOT)
-    await page.screenshot({ path: process.env.PAWS_SETUP_SCREENSHOT, animations: "disabled" });
-  api.expect({
-    path: "apps/review",
-    body: { id: template.id, paws_destination: { origin, digest: template.digest } },
-    response: bound,
-  });
-  await button(page, "Review destination").click();
-  await expect(page.getByText(origin, { exact: false }).first()).toBeVisible();
-  await expect(button(page, "Approve install")).toBeDisabled();
-  await page.getByLabel(/I approve these capabilities/).check();
-  api.expect({
-    path: "apps/installs",
-    body: { id: bound.id, digest: bound.digest, action: "approve", approve_capabilities: true },
-    response: { revision: 1 },
-  });
-  await button(page, "Approve install").click();
-  await expect(button(page, "Approve install")).toHaveCount(0);
-});
+}

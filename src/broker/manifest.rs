@@ -48,6 +48,7 @@ pub(crate) struct Declaration {
     pub version: u32,
     pub plugin: String,
     pub origins: Vec<String>,
+    pub destination: Option<Destination>,
     #[serde(default, rename = "noteLinks")]
     pub note_links: BTreeMap<String, String>,
     pub credential: Credential,
@@ -55,6 +56,15 @@ pub(crate) struct Declaration {
     #[serde(default, rename = "routeFields")]
     pub route_fields: Vec<String>,
     pub connection: Option<Connection>,
+}
+
+/// A single HTTPS origin supplied by an administrator before installation.
+pub(crate) const DESTINATION_ORIGIN: &str = "https://plugin-destination.invalid";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Destination {
+    pub label: String,
 }
 
 /// Merge one operation's exchange extras into the fixed body. Only new keys
@@ -562,6 +572,33 @@ impl Declaration {
         for (i, o) in self.origins.iter().enumerate() {
             origin(o)?;
             ensure!(!self.origins[..i].contains(o), "duplicate origin");
+        }
+        if let Some(destination) = &self.destination {
+            let label = destination.label.as_bytes();
+            ensure!(
+                (1..=60).contains(&label.len())
+                    && label[0].is_ascii_alphabetic()
+                    && label
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-'))
+                    && self.origins == [DESTINATION_ORIGIN]
+                    && self.note_links.is_empty()
+                    && self.connection.is_none()
+                    && matches!(self.credential, Credential::ApiKey { .. })
+                    && self.operations.values().all(|op| {
+                        op.origin == DESTINATION_ORIGIN
+                            && op.mcp.is_none()
+                            && op.graphql.is_none()
+                            && op.text.is_none()
+                            && op.regions.is_empty()
+                    }),
+                "unsupported configurable destination"
+            );
+        } else {
+            ensure!(
+                !self.origins.iter().any(|o| o == DESTINATION_ORIGIN),
+                "destination field required"
+            );
         }
         ensure!(!self.operations.is_empty(), "no operations");
         ensure!(

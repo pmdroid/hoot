@@ -288,3 +288,15 @@ For a pinned gateway, the `selectors` map replaces automatic pairing and binds a
 When a variable-length output string reaches its declared `maxLength`, Hoot conservatively flags the validated result with `truncated: true`. A string exactly at its limit can be complete. The warning `plugin.output` includes the tool and limit, never its output. If this happens frequently, paginate or project smaller, complete objects. Explicitly report clipping before serializing results. A plugin that clips below the declared limit without a flag cannot be detected reliably.
 
 Hoot caches a bounded summary of MCP listings and recognized structured recommendations for 45 minutes. Put descriptions and parameter names in the standard metadata fields. Never put user data into a schema or description. The cache conveys no authorization.
+
+### Administrator-configured destinations
+
+A portable API-key HTTP plugin can declare one destination at install time by using
+`destination: { label: "Service server URL" }` in `defineAccess`. Use the exported
+`DESTINATION_ORIGIN` as the only entry in `origins` and as the origin of each HTTP
+operation. Routes and credential placement are still fixed when you build.
+The dashboard asks for one HTTPS origin while reviewing a local archive, then
+shows the concrete permissions and fingerprints before the administrator approves.
+The runtime and planner cannot supply or replace the server URL. This version
+does not support mixed fixed destinations, OAuth, GraphQL, or MCP in the same
+declaration. Disconnect a configured instance before reviewing a different origin.
