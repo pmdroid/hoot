@@ -17,6 +17,8 @@ use std::{env, time::Duration};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod handoff_origin;
+
 const SUB: &str = "paws-webhook-subscription";
 const ID: &str = "paws-webhook-id";
 const WHEN: &str = "paws-webhook-timestamp";
@@ -165,7 +167,7 @@ struct Envelope {
     occurred_at: Option<chrono::DateTime<chrono::Utc>>,
     workspace_id: Option<String>,
     project_id: Option<String>,
-    data: Option<EventData>,
+    data: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -177,6 +179,7 @@ struct EventData {
     pull_number: Option<u32>,
     head: Option<String>,
     question_id: Option<String>,
+    session_id: Option<String>,
 }
 fn label(raw: &str) -> bool {
     (1..=100).contains(&raw.len())
@@ -186,14 +189,20 @@ fn label(raw: &str) -> bool {
         && !matches!(raw, "." | "..")
 }
 
-fn validate(s: &Settings, event: &Envelope) -> Result<()> {
+fn validate_scope(s: &Settings, event: &Envelope) -> Result<()> {
     ensure!(
         event.occurred_at.is_some()
             && event.workspace_id.as_deref() == Some(&s.workspace)
             && event.project_id.as_deref() == Some(&s.project),
         "wrong webhook project"
     );
-    let d = event.data.as_ref().context("missing event data")?;
+    Ok(())
+}
+
+fn validate(s: &Settings, event: &Envelope) -> Result<EventData> {
+    validate_scope(s, event)?;
+    let d: EventData =
+        serde_json::from_str(event.data.as_deref().context("missing event data")?.get())?;
     ensure!(
         !d.issue_id.is_nil() && issue_key(&d.issue_key),
         "invalid issue identity"
@@ -207,6 +216,7 @@ fn validate(s: &Settings, event: &Envelope) -> Result<()> {
                 .split('/')
                 .collect();
             d.question_id.is_none()
+                && d.session_id.is_none()
                 && d.head.as_deref().is_some_and(|h| hex(h, 40))
                 && d.pull_number.is_some_and(|n| {
                     n != 0
@@ -214,10 +224,11 @@ fn validate(s: &Settings, event: &Envelope) -> Result<()> {
                     if label(owner) && label(repo) && *number == n.to_string())
                 })
         }
-        "question.opened" => {
+        "question.opened" | "question.answered" => {
             d.head.is_none()
                 && d.pull_number.is_none()
                 && d.question_id.as_deref().is_some_and(opaque)
+                && d.session_id.as_deref().is_none_or(opaque)
                 && d.url
                     .strip_prefix("https://linear.app/")
                     .is_some_and(|path| {
@@ -231,7 +242,7 @@ fn validate(s: &Settings, event: &Envelope) -> Result<()> {
         _ => false,
     };
     ensure!(ok, "invalid webhook event");
-    Ok(())
+    Ok(d)
 }
 
 pub(crate) fn routes() -> Router<App> {
@@ -274,12 +285,18 @@ async fn receive(
     if headers.contains_key(CHALLENGE) {
         return Err(invalid());
     }
-    validate(s, &event).map_err(|_| invalid())?;
-    let d = event.data.ok_or_else(invalid)?;
-    sqlx::query("INSERT INTO paws_notification_events (team_id,generation,subscription,event_id,issue_id,kind,link,scope_tag)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING")
+    validate_scope(s, &event).map_err(|_| invalid())?;
+    if !matches!(
+        event.kind.as_str(),
+        "pull_request.ready" | "question.opened" | "question.answered"
+    ) {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let d = validate(s, &event).map_err(|_| invalid())?;
+    sqlx::query("INSERT INTO paws_notification_events (team_id,generation,subscription,event_id,issue_id,kind,link,scope_tag,question_id)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING")
         .bind(&app.config.team_id).bind(app.config.generation).bind(&s.subscription).bind(id)
-        .bind(d.issue_id).bind(event.kind).bind(d.url).bind(s.scope_tag())
+        .bind(d.issue_id).bind(event.kind).bind(d.url).bind(s.scope_tag()).bind(d.question_id)
         .execute(&app.db).await.map_err(|_| ApiError::internal())?;
     Ok(StatusCode::ACCEPTED.into_response())
 }
@@ -401,7 +418,7 @@ pub(crate) async fn drain(app: &App, settings: &Settings) -> Result<()> {
         WHERE e.team_id=$1 AND e.generation=$2 AND e.subscription=$3 AND e.state='pending'
         AND e.retry_at<=clock_timestamp() AND e.expires_at>clock_timestamp()
         AND o.expires_at>clock_timestamp() AND o.origin=$4
-        AND e.scope_tag=$5
+        AND e.scope_tag=$5 AND e.kind <> 'question.answered'
         ORDER BY e.expires_at,e.event_id LIMIT 1 FOR UPDATE OF e SKIP LOCKED",
     )
     .bind(&cfg.team_id)
@@ -494,13 +511,17 @@ pub async fn run(app: App, mut stop: tokio::sync::watch::Receiver<()>) {
                 if drain(&app, settings).await.is_err() {
                     tracing::warn!(event="paws.notice", reason="processing_failed");
                 }
+                if handoff_origin::drain(&app, settings).await.is_err() {
+                    tracing::warn!(event="paws.notice", reason="handoff_origin_processing_failed");
+                }
             }
             _ = cleanup.tick() => {
                 let events = sqlx::query("DELETE FROM paws_notification_events WHERE team_id=$1 AND generation=$2 AND retain_until<clock_timestamp()")
                     .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await;
                 let origins = sqlx::query("DELETE FROM paws_notification_origins WHERE team_id=$1 AND generation=$2 AND expires_at<clock_timestamp()")
                     .bind(&app.config.team_id).bind(app.config.generation).execute(&app.db).await;
-                if events.is_err() || origins.is_err() {
+                let handoff_origins = handoff_origin::cleanup(&app).await;
+                if events.is_err() || origins.is_err() || handoff_origins.is_err() {
                     tracing::warn!(event="paws.notice", reason="cleanup_failed");
                 }
             }
@@ -627,7 +648,12 @@ mod tests {
         }
         let mut extra = original.clone();
         extra["data"]["actor"] = json!("U2");
-        assert!(serde_json::from_value::<Envelope>(extra).is_err());
+        assert!(validate(&s, &serde_json::from_value(extra).unwrap()).is_err());
+        let duplicate = original.to_string().replace(
+            r#""issue_key":"DEMO-2""#,
+            r#""issue_key":"DEMO-2","issue_key":"DEMO-9""#,
+        );
+        assert!(validate(&s, &serde_json::from_str(&duplicate).unwrap()).is_err());
         let mut question = original;
         question["type"] = json!("question.opened");
         question["data"] = json!({"issue_id":ISSUE,"issue_key":"DEMO-2",
