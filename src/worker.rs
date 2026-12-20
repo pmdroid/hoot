@@ -298,7 +298,7 @@ const NO_DATA: &str =
 fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
     let (reason, message) = gap.description();
     let Some(text) = answer else {
-        return Read::notice(failure_reply(job, reason, message.into()));
+        return Read::incomplete(failure_reply(job, reason, message.into()));
     };
     tracing::info!(
         event = "run.investigate",
@@ -306,10 +306,12 @@ fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
         reason,
         "investigation result"
     );
-    Read::notice(format!(
-        "{text}\nReference: {}",
-        telemetry::reference(job.id)
-    ))
+    let text = format!("{text}\nReference: {}", telemetry::reference(job.id));
+    if gap == Gap::Context {
+        Read::notice(text) // A deliberate question can leave the plan waiting for the requester.
+    } else {
+        Read::incomplete(text)
+    }
 }
 
 fn follow_up(job: &Job) -> bool {
@@ -364,7 +366,7 @@ async fn investigate_with_context(
             limits.model_output = output.unwrap_or(u64::MAX);
         }
         Err(_) => {
-            return Ok(Read::notice(failure_reply(
+            return Ok(Read::incomplete(failure_reply(
                 job,
                 "model_temporary",
                 "I couldn't verify the model's context window. Please try again in a moment."
@@ -404,10 +406,7 @@ async fn investigate_with_context(
         |_| async { Err(Failure::Model) },
     ))
     .await;
-    if result.is_err() && job.watch_parent.is_none() {
-        let _ = crate::plan::failed(app, job).await;
-    }
-    let failed = |reason, text| Ok(Read::notice(failure_reply(job, reason, text)));
+    let failed = |reason, text| Ok(Read::incomplete(failure_reply(job, reason, text)));
     match result {
         Ok(answer) => {
             let notes = answer.notes;
@@ -477,12 +476,14 @@ async fn investigate_with_context(
                     Read::Answer {
                         text,
                         eligible: !notes.setup,
+                        incomplete: false,
                     }
                 }
                 Some(gap) => explain(job, gap, Some(text)),
                 None => Read::Answer {
                     text,
                     eligible: !notes.setup,
+                    incomplete: false,
                 },
             })
         }
@@ -517,7 +518,11 @@ async fn investigate_with_context(
 
 pub(crate) enum Read {
     Edit(crate::actions::Outcome),
-    Answer { text: String, eligible: bool },
+    Answer {
+        text: String,
+        eligible: bool,
+        incomplete: bool,
+    },
     Silent(&'static str),
 }
 
@@ -526,6 +531,15 @@ impl Read {
         Self::Answer {
             text,
             eligible: false,
+            incomplete: false,
+        }
+    }
+
+    fn incomplete(text: String) -> Self {
+        Self::Answer {
+            text,
+            eligible: false,
+            incomplete: true,
         }
     }
 }
@@ -1026,18 +1040,28 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 Ok(Read::Answer {
                     text: answer,
                     eligible,
+                    incomplete,
                 }) => {
                     // Host setup links and partial-answer references are appended
                     // after model validation. Keep them inside the persisted envelope.
-                    let (answer, eligible) = if answer.len() > crate::limits::ANSWER_BYTES {
+                    let (answer, eligible, incomplete) = if answer.len()
+                        > crate::limits::ANSWER_BYTES
+                    {
                         (
                             failure_reply(job, "context_limit", Gap::Size.description().1.into()),
                             false,
+                            true,
                         )
                     } else {
-                        (answer, eligible)
+                        (answer, eligible, incomplete)
                     };
-                    let _ = crate::plan::done(app, job).await;
+                    // A safe partial answer can still be delivered after the work failed.
+                    // Delivery of the notice must not turn the checklist into a success.
+                    if incomplete {
+                        let _ = crate::plan::failed(app, job).await;
+                    } else {
+                        let _ = crate::plan::done(app, job).await;
+                    }
                     queue::complete_turn(app, job, &answer, eligible).await?;
                     tracing::info!(
                         event = "run.read",
@@ -1279,6 +1303,7 @@ mod tests {
         let Read::Answer {
             text: reply,
             eligible: false,
+            incomplete: true,
         } = (async { explain(&job, Gap::Incomplete, None) })
             .instrument(telemetry::run_span(&job))
             .await

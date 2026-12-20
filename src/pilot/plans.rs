@@ -295,6 +295,22 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
         .fetch_one(&p.app.db)
         .await?;
     assert_eq!(state, terminal);
+    if terminal == "failed" {
+        // The user still receives observed facts, but the checklist must not say
+        // the investigation completed when the model could not reach a conclusion.
+        p.step(Stage::Send).await?;
+        assert!(p.slack.sent.lock().unwrap().iter().any(|(_, _, _, reply)| {
+            reply.contains("Partial answer.")
+                && reply.contains("couldn't verify a conclusion")
+                && !reply.contains("PLANTED-ERROR")
+        }));
+        assert!(p.slack.updates.lock().unwrap().iter().any(|body| {
+            body["blocks"][0]["title"] == "Could not finish"
+                && body["blocks"][0]["tasks"]
+                    .as_array()
+                    .is_some_and(|tasks| tasks.iter().any(|task| task["status"] == "error"))
+        }));
+    }
     let labels = p.slack.labels.lock().unwrap();
     assert_eq!(labels.first().map(String::as_str), Some("is working…"));
     assert_eq!(labels.last().map(String::as_str), Some(""));
