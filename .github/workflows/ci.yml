@@ -70,6 +70,13 @@ jobs:
         working-directory: ui
       - run: npm run typecheck && npm test
         working-directory: ui
+        env:
+          HOOT_MCP_PREVIEW_ERROR_SHOT: ${{ runner.temp }}/mcp-preview-error.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-preview-error
+          path: ${{ runner.temp }}/mcp-preview-error.png
+          if-no-files-found: error
 
   embedded-upgrades:
     runs-on: ubuntu-24.04
@@ -211,7 +218,7 @@ jobs:
         run: cargo test --locked --all-features --lib -- runtime_frame_is_exactly_once native_reviewed_read_rechecks_catalog
       - name: Verify native MCP catalog review and revocation
         run: |
-          cargo test --locked --all-features --lib -- --ignored native_mcp_catalog_admin_can_review_and_revoke_exact_receipt
+          cargo test --locked --all-features --lib -- --ignored native_mcp_catalog_admin_can_review_and_revoke_exact_receipt native_preview_keeps_permission_failure_internal
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_catalog'
           db="${DATABASE_URL%/*}/hoot_native_catalog"
           for migration in migrations/*.sql; do
