@@ -44,7 +44,7 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
                 "/v1/projects/p1/items?limit=5&state=closed" => {
                     axum::Json(json!({"items":[{"id":"a1"}]})).into_response()
                 }
-                "/v1/projects/p1/detail?id=team-choice" => axum::Json(json!({
+                "/v1/projects/p1/teams" => axum::Json(json!({
                     "clarification":"Which Queue team should handle this?",
                     "choices":[{"label":"Desktop","value":"p2"}, {"label":"Platform","value":"p1"}]
                 }))
@@ -498,6 +498,23 @@ async fn network_restrictions_gate_broker_transport_and_channel_deny_wins(
     Ok(())
 }
 
+async fn assert_dm_choice_waiting(db: &PgPool, id: uuid::Uuid) -> Result<()> {
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT stage='read' AND token IS NULL AND ready_at>now()
+            AND mcp_ticket IS NOT NULL AND mcp_choice IS NULL AND mcp_selected IS NULL
+            AND mcp_delivery_channel='DU1' AND mcp_message_ts='123.000999'
+         FROM queue_runs WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    assert!(
+        waiting,
+        "the original ready time, requester and DM receipt must remain pinned"
+    );
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
@@ -506,17 +523,13 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
     let (p, _, log) = fixture(db.clone()).await?;
     p.slack.supports_choices.store(true, Ordering::Relaxed);
     p.slack.durable_approvals.store(true, Ordering::Relaxed);
-    choose(
-        &p,
-        "http_fixture_detail",
-        json!({"project":"p1","id":"team-choice"}),
-    );
+    choose(&p, "http_fixture_choose_team", json!({"project":"p1"}));
     let mut event = question(1, "U1", "Create a Queue item for a team");
     event.mention = true;
     assert!(queue::admit(&p.app, &event).await?);
     let first = p.take(Stage::Read).await?;
     worker::process(&p.app, &first).await?;
-    assert!(queue::claim(&p.app).await?.is_none());
+    assert_dm_choice_waiting(&db, first.id).await?;
     let (channel, actor, root, blocks) = p.slack.choice_cards.lock().unwrap()[0].clone();
     assert_eq!(
         (&channel, &actor, &root),
@@ -535,7 +548,7 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
         &json!({"type":"interactive","envelope_id":"choice","payload":click}),
     )
     .await?;
-    assert!(queue::claim(&p.app).await?.is_none());
+    assert_dm_choice_waiting(&db, first.id).await?;
     click["user"]["id"] = json!("U1");
     click["container"]["channel_id"] = json!("C1");
     crate::slack::commit(
@@ -543,7 +556,7 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
         &json!({"type":"interactive","envelope_id":"channel-click","payload":click}),
     )
     .await?;
-    assert!(queue::claim(&p.app).await?.is_none());
+    assert_dm_choice_waiting(&db, first.id).await?;
     assert_eq!(
         sqlx::query_as::<_, (String, String)>("SELECT mcp_delivery_channel,mcp_message_ts FROM queue_runs WHERE id=$1 AND token IS NULL")
             .bind(first.id).fetch_one(&db).await?,
@@ -558,7 +571,7 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
         &json!({"type":"interactive","envelope_id":"choice","payload":click}),
     )
     .await?;
-    assert!(queue::claim(&p.app).await?.is_none());
+    assert_dm_choice_waiting(&db, first.id).await?;
     click["container"]["message_ts"] = json!("123.000999");
     click["actions"][0]["selected_option"]["value"] = json!("p1");
     crate::slack::commit(
@@ -566,7 +579,7 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
         &json!({"type":"interactive","envelope_id":"choice","payload":click}),
     )
     .await?;
-    assert!(queue::claim(&p.app).await?.is_none());
+    assert_dm_choice_waiting(&db, first.id).await?;
     click["actions"][0]["selected_option"]["value"] = json!("1");
     sqlx::query(
         "UPDATE queue_runs SET mcp_until=clock_timestamp()-interval '1 second' WHERE id=$1",
@@ -610,8 +623,6 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
             .await?,
         1
     );
-    // Exercise the existing thread text confirmation path for the later write.
-    p.slack.durable_approvals.store(false, Ordering::Relaxed);
     choose(
         &p,
         "http_fixture_create",
@@ -634,19 +645,13 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
                         .is_some_and(|text| text.contains("\"value\":\"p1\""))
                 })
     }));
-    assert_eq!(
-        *log.lock().unwrap(),
-        ["/v1/projects/p1/detail?id=team-choice"]
-    );
+    assert_eq!(*log.lock().unwrap(), ["/v1/projects/p1/teams"]);
     // A fresh confirmation, not the option click, authorizes the write.
     p.step(Stage::Send).await?;
-    p.ask(2, "U1", &format!("confirm {}", first.id)).await?;
+    p.confirm_private_proposal(first.id, "U1", "DU1").await?;
     assert_eq!(
         *log.lock().unwrap(),
-        [
-            "/v1/projects/p1/detail?id=team-choice",
-            "/v1/projects/p1/items"
-        ]
+        ["/v1/projects/p1/teams", "/v1/projects/p1/items"]
     );
     Ok(())
 }
@@ -654,16 +659,22 @@ async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn plugin_choice_fallback_stays_private(db: PgPool) -> Result<()> {
-    let (p, _, log) = fixture(db).await?;
-    choose(
-        &p,
-        "http_fixture_detail",
-        json!({"project":"p1","id":"team-choice"}),
-    );
+    let (p, _, log) = fixture(db.clone()).await?;
+    choose(&p, "http_fixture_choose_team", json!({"project":"p1"}));
     assert!(queue::admit(&p.app, &question(1, "U1", "Create a Queue item for a team")).await?);
     let read = p.take(Stage::Read).await?;
     worker::process(&p.app, &read).await?;
-    assert!(queue::claim(&p.app).await?.is_none());
+    let canceled: bool = sqlx::query_scalar(
+        "SELECT stage='cancelled' AND mcp_ticket IS NULL AND mcp_selected IS NULL
+         FROM queue_runs WHERE id=$1",
+    )
+    .bind(read.id)
+    .fetch_one(&db)
+    .await?;
+    assert!(
+        canceled,
+        "fallback must end this run without leaving a resumable choice"
+    );
     assert!(p.slack.sent.lock().unwrap().is_empty());
     let notes = p.slack.ephemerals.lock().unwrap();
     assert!(notes.iter().any(|(c, u, text)| c == "C1"
@@ -671,9 +682,6 @@ async fn plugin_choice_fallback_stays_private(db: PgPool) -> Result<()> {
         && text.contains("Desktop")
         && text.contains("Platform")
         && !text.contains("p1")));
-    assert_eq!(
-        *log.lock().unwrap(),
-        ["/v1/projects/p1/detail?id=team-choice"]
-    );
+    assert_eq!(*log.lock().unwrap(), ["/v1/projects/p1/teams"]);
     Ok(())
 }

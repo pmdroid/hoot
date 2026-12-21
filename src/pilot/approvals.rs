@@ -921,7 +921,18 @@ async fn linear_preview_keeps_project_choice_while_waiting_for_team(db: PgPool) 
     let second_block = p.slack.choice_cards.lock().unwrap()[1].3[1]["block_id"].clone();
     assert_ne!(second_block, first_block);
     crate::slack::commit(&p.app, &selection(first_block)).await?;
-    assert!(queue::claim(&p.app).await?.is_none());
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT stage='read' AND token IS NULL AND ready_at>now() AND mcp_selected IS NULL
+                AND mcp_choice IS NULL AND mcp_delivery_channel='DU2'
+         FROM queue_runs WHERE id=$1",
+    )
+    .bind(first.id)
+    .fetch_one(&db)
+    .await?;
+    assert!(
+        waiting,
+        "stale first-card click must leave the same run parked for its second choice"
+    );
     crate::slack::commit(&p.app, &selection(second_block)).await?;
 
     prepare(
@@ -947,7 +958,7 @@ async fn linear_preview_keeps_project_choice_while_waiting_for_team(db: PgPool) 
     }));
     assert_eq!(writes(&p), 0);
     p.step(Stage::Send).await?;
-    p.ask(2, "U2", &format!("confirm {}", first.id)).await?;
+    p.confirm_private_proposal(first.id, "U2", "DU2").await?;
     assert_eq!(writes(&p), 1);
     Ok(())
 }
