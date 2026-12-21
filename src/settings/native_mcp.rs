@@ -2,7 +2,7 @@
 //! enable, or execute. Discovery is a separate guarded read-only action.
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -33,6 +33,25 @@ use crate::{
 
 const LIMIT: i64 = 64;
 const STARTERS: &str = include_str!("mcp-starters.json");
+static STARTER_ICONS: LazyLock<BTreeMap<String, Value>> = LazyLock::new(|| {
+    let starters: Vec<Value> = serde_json::from_str(STARTERS).unwrap_or_default();
+    let mut icons = BTreeMap::new();
+    for starter in starters {
+        let (Some(icon), Some(endpoints)) = (starter.get("icon"), starter["endpoints"].as_array())
+        else {
+            continue;
+        };
+        for endpoint in endpoints {
+            if let Some(url) = endpoint["url"]
+                .as_str()
+                .and_then(|raw| url::Url::parse(raw).ok())
+            {
+                icons.insert(url.to_string(), icon.clone());
+            }
+        }
+    }
+    icons
+});
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
@@ -84,7 +103,8 @@ impl Connection {
             "display_name": self.display_name,
             "endpoint": self.endpoint,
             "auth": self.auth,
-            "status": status
+            "status": status,
+            "icon": STARTER_ICONS.get(&self.endpoint)
         })
     }
 
@@ -129,6 +149,33 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Private {
     .bind(LIMIT)
     .fetch_all(&app.db)
     .await?;
+    // The live approval binding already matches the exact credential
+    // instance, endpoint, generation and (for OAuth) entitled actor.
+    let outcomes: BTreeMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT c.id, CASE
+            WHEN d.connection_id IS NOT NULL THEN CASE
+                WHEN d.tool_count IS NULL THEN 'failed'
+                WHEN d.tool_count=0 THEN 'empty' ELSE 'tools' END
+            ELSE CASE WHEN a.tool_count>0 THEN 'tools' ELSE 'empty' END END
+         FROM native_mcp_catalog_current_connections c
+         JOIN workspace w USING(team_id,generation)
+         LEFT JOIN native_mcp_discovery_status d
+          ON (d.team_id,d.generation,d.connection_id,d.revision,d.endpoint,d.credential_instance,d.network_revision)
+           =(c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,w.network_revision)
+         LEFT JOIN native_mcp_catalog_current_approvals a
+          ON (a.team_id,a.generation,a.connection_id,a.revision,a.endpoint,a.credential_instance)
+           =(c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance)
+          AND w.network_revision=1
+         WHERE c.team_id=$1 AND c.generation=$2 AND (c.oauth_actor IS NULL OR c.oauth_actor=$3)
+           AND (d.connection_id IS NOT NULL OR a.connection_id IS NOT NULL)",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(&admin.actor)
+    .fetch_all(&app.db)
+    .await?
+    .into_iter()
+    .collect();
     let mut connections = Vec::with_capacity(rows.len());
     for row in rows {
         let stored: AuthDraft =
@@ -152,7 +199,13 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Private {
             }
             _ => "saved",
         };
-        connections.push(row.public(status));
+        let mut value = row.public(status);
+        if status != "needs_authorization"
+            && let Some(outcome) = outcomes.get(&row.id)
+        {
+            value["discovery"] = json!(outcome);
+        }
+        connections.push(value);
     }
     private(json!({"connections":connections}))
 }
@@ -455,8 +508,77 @@ async fn discover(
 ) -> Private {
     let admin = auth::require(&app, &headers, true).await?;
     let revision = parse(body)?.revision;
-    let (preview, _) = fetch_preview(app, Arc::new(admin), id, revision).await?;
-    private(serde_json::to_value(preview).map_err(anyhow::Error::from)?)
+    let admin = Arc::new(admin);
+    let before = current_catalog_binding(&app, &admin, id, revision).await?;
+    let policy: i64 = sqlx::query_scalar(
+        "SELECT network_revision FROM workspace WHERE team_id=$1 AND generation=$2",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_one(&app.db)
+    .await?;
+    match fetch_preview(app.clone(), admin.clone(), id, revision).await {
+        Ok((preview, reviewed)) if reviewed == before => {
+            save_discovery(
+                &app,
+                &admin,
+                id,
+                revision,
+                policy,
+                &before,
+                Some(preview.tools.len() as i32),
+            )
+            .await?;
+            private(serde_json::to_value(preview).map_err(anyhow::Error::from)?)
+        }
+        Ok(_) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "MCP connection changed during discovery.",
+        )),
+        Err(error) => {
+            // Report only the sanitized existing error. A stale, disconnected
+            // or unauthorized attempt must not change the new connection state.
+            let _ = save_discovery(&app, &admin, id, revision, policy, &before, None).await;
+            Err(error)
+        }
+    }
+}
+
+async fn save_discovery(
+    app: &App,
+    admin: &auth::Session,
+    id: Uuid,
+    revision: i64,
+    policy: i64,
+    reviewed: &super::native_mcp_approvals::Binding,
+    count: Option<i32>,
+) -> Result<(), ApiError> {
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, admin).await?;
+    let changed = sqlx::query(
+        "INSERT INTO native_mcp_discovery_status
+           (team_id,generation,connection_id,revision,endpoint,credential_instance,network_revision,tool_count)
+         SELECT c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,w.network_revision,$9
+         FROM native_mcp_catalog_current_connections c JOIN workspace w USING(team_id,generation)
+         WHERE (c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,w.network_revision)
+            =($1,$2,$3,$4,$5,$6,$7)
+           AND (c.oauth_actor IS NULL OR c.oauth_actor=$8)
+         ON CONFLICT (team_id,generation,connection_id) DO UPDATE SET
+           revision=EXCLUDED.revision, endpoint=EXCLUDED.endpoint,
+           credential_instance=EXCLUDED.credential_instance, network_revision=EXCLUDED.network_revision,
+           tool_count=EXCLUDED.tool_count",
+    )
+    .bind(&app.config.team_id).bind(app.config.generation).bind(id).bind(revision)
+    .bind(&reviewed.endpoint).bind(&reviewed.instance).bind(policy).bind(&admin.actor).bind(count)
+    .execute(&mut *tx).await?;
+    if changed.rows_affected() != 1 {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "MCP connection changed during discovery.",
+        ));
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 pub(super) async fn fetch_preview(
@@ -684,6 +806,72 @@ mod tests {
         Ok(())
     }
 
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn native_discovery_oauth_status_follows_the_current_actor_and_grant(
+        db: PgPool,
+    ) -> anyhow::Result<()> {
+        let app = fixtures::app(db.clone()).await;
+        assert_eq!(
+            session(&app, post("/api/claim", json!({})), "U1", true)
+                .await?
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        sqlx::query(
+            "INSERT INTO dashboard_admin(team_id,actor,name) VALUES ($1,'U2','Other admin')",
+        )
+        .bind(&app.config.team_id)
+        .execute(&db)
+        .await?;
+        sqlx::query("UPDATE workspace SET active=true WHERE team_id=$1")
+            .bind(&app.config.team_id)
+            .execute(&db)
+            .await?;
+        let endpoint = "https://mcp.exa.ai/mcp";
+        let application = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO native_mcp_oauth_apps(team_id,generation,id,revision,display_name,resource,specification) VALUES ($1,$2,$3,1,'Synthetic app',$4,'{}')")
+            .bind(&app.config.team_id).bind(app.config.generation).bind(application).bind(endpoint).execute(&db).await?;
+        sqlx::query("INSERT INTO native_mcp_connections(team_id,generation,id,revision,display_name,endpoint,auth) VALUES ($1,$2,$3,1,'Synthetic Exa',$4,$5)")
+            .bind(&app.config.team_id).bind(app.config.generation).bind(id).bind(endpoint)
+            .bind(json!({"kind":"oauth_app","app_id":application})).execute(&db).await?;
+        sqlx::query("INSERT INTO native_mcp_oauth_grants(team_id,generation,connection_id,connection_revision,app_id,app_revision,actor,expires_at,key_id,nonce,ciphertext) VALUES ($1,$2,$3,1,$4,1,'U1',now()+interval '10 minutes','synthetic',decode(repeat('11',24),'hex'),decode(repeat('22',40),'hex'))")
+            .bind(&app.config.team_id).bind(app.config.generation).bind(id).bind(application).execute(&db).await?;
+        sqlx::query("INSERT INTO native_mcp_discovery_status(team_id,generation,connection_id,revision,endpoint,credential_instance,network_revision,tool_count)
+          SELECT c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,w.network_revision,2
+          FROM native_mcp_catalog_current_connections c JOIN workspace w USING(team_id,generation) WHERE c.id=$1")
+            .bind(id).execute(&db).await?;
+        let settings_app = &app;
+        let listed = |actor: &'static str| async move {
+            let result = session(
+                settings_app,
+                Request::get("/api/apps/mcp-connections").body(RouterBody::empty())?,
+                actor,
+                false,
+            )
+            .await?;
+            assert_eq!(result.status(), StatusCode::OK);
+            let value: Value = serde_json::from_slice(&to_bytes(result.into_body(), 8192).await?)?;
+            Ok::<_, anyhow::Error>(value["connections"][0].clone())
+        };
+        let mine = listed("U1").await?;
+        assert_eq!(mine["status"], "authorized");
+        assert_eq!(mine["discovery"], "tools");
+        assert_eq!(mine["icon"]["color"], "#1018EB");
+        let other = listed("U2").await?;
+        assert_eq!(other["status"], "needs_authorization");
+        assert!(other["discovery"].is_null());
+        sqlx::query("DELETE FROM native_mcp_oauth_grants WHERE connection_id=$1")
+            .bind(id)
+            .execute(&db)
+            .await?;
+        let expired = listed("U1").await?;
+        assert_eq!(expired["status"], "needs_authorization");
+        assert!(expired["discovery"].is_null());
+        Ok(())
+    }
+
     #[test]
     fn credentials_reject_case_aliases_without_reporting_values() {
         let fields = BTreeMap::from([
@@ -707,7 +895,8 @@ mod tests {
         let catalog = session(&app, starter_request()?, "U1", false).await?;
         assert_eq!(catalog.status(), StatusCode::OK);
         assert_eq!(catalog.headers()[header::CACHE_CONTROL], "no-store");
-        let actual: Value = serde_json::from_slice(&to_bytes(catalog.into_body(), 64 * 1024).await?)?;
+        let actual: Value =
+            serde_json::from_slice(&to_bytes(catalog.into_body(), 64 * 1024).await?)?;
         assert_eq!(actual["starters"], serde_json::from_str::<Value>(STARTERS)?);
 
         let path = "/api/apps/mcp-connections";

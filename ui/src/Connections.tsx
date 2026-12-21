@@ -1,5 +1,10 @@
 import { AppDetailsDialog } from "./AppDetailsDialog";
-import { McpConnectionDetails, McpDirectory, useMcpConnections } from "./McpConnections";
+import {
+  McpConnectionDetails,
+  McpDirectory,
+  mcpConnectionHealth,
+  useMcpConnections,
+} from "./McpConnections";
 import { McpOAuthApps, useNativeMcpOAuth } from "./McpOAuthApps";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
@@ -351,12 +356,8 @@ export function Connections() {
     name: row.display_name,
     summary: new URL(row.endpoint).hostname,
     auth: "",
-    health:
-      row.status === "needs_authorization"
-        ? { label: "Needs authorization", tone: "warn" }
-        : row.status === "verified"
-          ? { label: "Verified", tone: "good" }
-          : { label: "Saved, not tested", tone: "neutral" },
+    icon: row.icon,
+    health: mcpConnectionHealth(row),
     channels: null,
     hostedConnection: row.id,
     writes: false,

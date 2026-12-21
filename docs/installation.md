@@ -71,6 +71,7 @@ GRANT SELECT, INSERT, DELETE ON mcp_tool_catalog_approvals,
 GRANT SELECT, INSERT, UPDATE, DELETE ON native_mcp_connections,
     native_mcp_oauth_pending, native_mcp_oauth_grants TO hoot_app;
 GRANT SELECT, INSERT ON native_mcp_oauth_apps TO hoot_app;
+GRANT SELECT, INSERT, UPDATE ON native_mcp_discovery_status TO hoot_app;
 GRANT SELECT ON channel_workspace, native_mcp_catalog_current_connections,
     native_mcp_catalog_current_approvals TO hoot_app;
 -- Recording a Linear origin takes a row lock through this join view.

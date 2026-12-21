@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError } from "./api";
 import { catalogFingerprint, McpCatalogReview } from "./McpCatalogReview";
 import { SearchField, StatusPill } from "./controls";
@@ -42,7 +42,31 @@ type Saved = {
   display_name: string;
   endpoint: string;
   status: "saved" | "needs_authorization" | "authorized" | "verified";
+  discovery?: "tools" | "empty" | "failed";
+  icon?: McpStarter["icon"];
 };
+
+export function mcpConnectionHealth(row: Saved) {
+  if (row.status === "needs_authorization")
+    return { label: "Needs authorization", tone: "warn" } as const;
+  if (row.discovery === "tools") return { label: "Tools discovered", tone: "good" } as const;
+  if (row.discovery === "empty") return { label: "No tools found", tone: "neutral" } as const;
+  if (row.discovery === "failed") return { label: "Discovery failed", tone: "warn" } as const;
+  return { label: row.status === "authorized" ? "Authorized" : "Saved", tone: "neutral" } as const;
+}
+
+function trustedIcon(icon: McpStarter["icon"]): McpStarter["icon"] {
+  if (
+    !icon ||
+    typeof icon.path !== "string" ||
+    icon.path.length > 4096 ||
+    !/^[Mm][0-9MmLlHhVvCcSsQqTtAaZz., +-]+$/.test(icon.path) ||
+    typeof icon.color !== "string" ||
+    !/^#[0-9a-f]{6}$/i.test(icon.color)
+  )
+    return undefined;
+  return icon;
+}
 
 function savedConnection(value: unknown): Saved {
   if (!value || typeof value !== "object") throw new Error("Invalid connection");
@@ -70,6 +94,11 @@ function savedConnection(value: unknown): Saved {
     display_name: row.display_name,
     endpoint: row.endpoint,
     status: row.status,
+    discovery:
+      row.discovery === "tools" || row.discovery === "empty" || row.discovery === "failed"
+        ? row.discovery
+        : undefined,
+    icon: trustedIcon(row.icon),
   };
 }
 
@@ -107,22 +136,34 @@ export function useMcpConnections(enabled: boolean) {
     window.addEventListener("pageshow", recheck);
     return () => window.removeEventListener("pageshow", recheck);
   }, [enabled]);
-  const refresh = () => {
+  const refresh = useCallback(() => {
     setOptions((current) =>
       current.state === "ready" ? current : { state: "loading", connections: [] },
     );
     setRetry((n) => n + 1);
-  };
+  }, []);
   return {
     ...((enabled ? options : { state: "hidden", connections: [] }) as Options),
     refresh,
+    observe: useCallback((id: string, revision: number, discovery: "tools" | "empty") => {
+      setOptions((current) => ({
+        ...current,
+        connections: current.connections.map((row) =>
+          row.id === id && row.revision === revision && row.status !== "needs_authorization"
+            ? { ...row, discovery }
+            : row,
+        ),
+      }));
+    }, []),
     add: (next: Saved) =>
       setOptions(({ connections }) => ({ state: "ready", connections: [...connections, next] })),
     advance: (id: string, expected: number, revision: number) =>
       setOptions((current) => ({
         ...current,
         connections: current.connections.map((row) =>
-          row.id === id && row.revision === expected ? { ...row, revision } : row,
+          row.id === id && row.revision === expected
+            ? { ...row, revision, status: "needs_authorization", discovery: undefined }
+            : row,
         ),
       })),
     remove: (id: string) =>
@@ -218,6 +259,7 @@ export function McpConnectionDetails({
   const [snapshot, setSnapshot] = useState<Discovery>();
   const [discovery, setDiscovery] = useState<{ key: string; error?: string }>();
   const [attempt, setAttempt] = useState(0);
+  const { observe, refresh } = model;
   const row = model.connections.find((entry) => entry.id === connectionId);
   const revision = row?.revision;
   const canDiscover = revision !== undefined && row?.status !== "needs_authorization";
@@ -247,9 +289,11 @@ export function McpConnectionDetails({
           throw new Error("Duplicate tool names");
         setSnapshot({ actor: session.actor, revision, fingerprint, tools });
         setDiscovery({ key: discoveryKey });
+        observe(connectionId, revision, tools.length ? "tools" : "empty");
       })
       .catch((error) => {
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted) {
+          refresh();
           setDiscovery({
             key: discoveryKey,
             error:
@@ -259,9 +303,10 @@ export function McpConnectionDetails({
                   ? "Hoot could not load tools right now. Try again later."
                   : "Hoot could not load tools. Check the server URL and authentication, then retry.",
           });
+        }
       });
     return () => controller.abort();
-  }, [canDiscover, connectionId, discoveryKey, request, revision, session.actor]);
+  }, [canDiscover, connectionId, discoveryKey, observe, refresh, request, revision, session.actor]);
 
   if (!row) return null;
   return (
@@ -282,16 +327,8 @@ export function McpConnectionDetails({
                 <small>{row.endpoint}</small>
               </div>
               <div className="actions">
-                <StatusPill tone={row.status === "verified" ? "good" : "neutral"}>
-                  {row.status === "verified"
-                    ? "Verified"
-                    : row.status === "needs_authorization"
-                      ? "Needs authorization"
-                      : preview
-                        ? "Previewed, not enabled"
-                        : row.status === "authorized"
-                          ? "Authorized, not tested"
-                          : "Saved, not tested"}
+                <StatusPill tone={mcpConnectionHealth(row).tone}>
+                  {mcpConnectionHealth(row).label}
                 </StatusPill>
                 {disconnect !== row.id && row.status === "needs_authorization" && hasOAuth && (
                   <button

@@ -35,9 +35,12 @@ async function dashboard(
         endpoint: string;
         auth: object;
         status: string;
+        discovery?: "tools" | "empty" | "failed";
+        icon?: { color: string; path: string };
       }
     | undefined;
   let persisted: typeof nativeOAuth;
+  let discoveryResult: "tools" | "empty" | "failed" = "tools";
   let receipt: {
     id: string;
     revision: number;
@@ -236,25 +239,36 @@ async function dashboard(
     ) {
       writes.push({ path: pathname, body: request.postDataJSON() });
       expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
-      if (pathname.endsWith("/discover"))
+      if (pathname.endsWith("/discover")) {
+        if (persisted) persisted.discovery = discoveryResult;
+        if (discoveryResult === "failed")
+          return route.fulfill({ status: 400, json: { error: "Discovery failed" } });
         return route.fulfill({
           json: {
             fingerprint: previewHash,
-            tools: [
-              {
-                name: "search_docs",
-                description: "Search the synthetic documentation index.",
-                input_schema: { type: "object", properties: { query: { type: "string" } } },
-              },
-              {
-                name: "lookup_page",
-                description: "<script>do_not_run()</script>",
-                input_schema: { type: "object", properties: { page_id: { type: "string" } } },
-              },
-            ],
+            tools:
+              discoveryResult === "empty"
+                ? []
+                : [
+                    {
+                      name: "search_docs",
+                      description: "Search the synthetic documentation index.",
+                      input_schema: { type: "object", properties: { query: { type: "string" } } },
+                    },
+                    {
+                      name: "lookup_page",
+                      description: "<script>do_not_run()</script>",
+                      input_schema: { type: "object", properties: { page_id: { type: "string" } } },
+                    },
+                  ],
           },
         });
-      if (pathname !== path) return route.fulfill({ json: { disconnected: true } });
+      }
+      if (pathname !== path) {
+        persisted = undefined;
+        nativeOAuth = undefined;
+        return route.fulfill({ json: { disconnected: true } });
+      }
       const { display_name, endpoint, auth } = request.postDataJSON();
       const connection = {
         id,
@@ -263,6 +277,9 @@ async function dashboard(
         endpoint,
         auth,
         status: auth.kind === "oauth_app" ? "needs_authorization" : "saved",
+        icon: starters.find((candidate) =>
+          candidate.endpoints.some((site) => site.url === endpoint),
+        )?.icon,
       };
       if (auth.kind === "oauth_app") nativeOAuth = connection;
       if (catalog) persisted = connection;
@@ -274,7 +291,13 @@ async function dashboard(
   await page.setViewportSize({ width: 1440, height: 985 });
   await page.goto("/?connections");
   await expect(page.getByRole("heading", { name: "Connections", level: 1 })).toBeVisible();
-  return { errors, writes };
+  return {
+    errors,
+    writes,
+    setDiscovery: (outcome: typeof discoveryResult) => {
+      discoveryResult = outcome;
+    },
+  };
 }
 
 async function manageSaved(page: Page, name: string) {
@@ -352,7 +375,7 @@ test("opens the Apps directory, reuses a starter, and saves without activating t
   const row = page
     .getByRole("dialog", { name: "Manage " + saved.display_name })
     .getByRole("article", { name: saved.display_name });
-  await expect(row.getByText("Previewed, not enabled")).toBeVisible();
+  await expect(row.getByText("Tools discovered", { exact: true })).toBeVisible();
   await expect(
     row
       .getByRole("region", { name: "Tools for this connection" })
@@ -391,6 +414,48 @@ test("opens the Apps directory, reuses a starter, and saves without activating t
   await expect(page.getByText("Connection disconnected.")).toBeVisible();
   await expect(row).toHaveCount(0);
   expect(log.writes[2]).toEqual({ path: path + "/" + id + "/disconnect", body: { revision: 1 } });
+  expect(log.errors).toEqual([]);
+});
+
+test("discovery status survives reload and does not brand custom endpoints", async ({ page }) => {
+  const log = await dashboard(page, true, false, {});
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Set up Exa" }).click();
+  await dialog.locator('input[type="password"]').fill("synthetic-key");
+  await dialog.getByRole("button", { name: "Save server settings" }).click();
+  const row = page.getByRole("region", { name: "Exa", exact: true });
+  await expect(row.getByText("Tools discovered", { exact: true })).toBeVisible();
+  await page.goto("/?connections");
+  await expect(row.getByText("Tools discovered", { exact: true })).toBeVisible();
+  const exa = starters.find((starter) => starter.id === "exa");
+  expect(exa).toBeDefined();
+  await expect(row.locator('path[fill="#1018EB"]')).toHaveAttribute("d", exa!.icon.path);
+  if (process.env.HOOT_MCP_DISCOVERY_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_DISCOVERY_SHOT });
+
+  log.setDiscovery("empty");
+  await manageSaved(page, "Exa");
+  await expect(row.getByText("No tools found", { exact: true })).toBeVisible();
+  await page.goto("/?connections");
+  await expect(row.getByText("No tools found", { exact: true })).toBeVisible();
+
+  log.setDiscovery("failed");
+  await manageSaved(page, "Exa");
+  await expect(row.getByText("Discovery failed", { exact: true })).toBeVisible();
+  await page.goto("/?connections");
+  await expect(row.getByText("Discovery failed", { exact: true })).toBeVisible();
+
+  const custom = await directory(page);
+  await custom.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await custom.getByLabel("Connection name").fill("Exa-looking custom server");
+  await custom.getByLabel("Server URL").fill("https://mcp.exa.ai/custom");
+  await custom.getByLabel("Authentication").selectOption("none");
+  await custom.getByRole("button", { name: "Save server settings" }).click();
+  await expect(
+    page
+      .getByRole("region", { name: "Exa-looking custom server", exact: true })
+      .locator('path[fill="#1018EB"]'),
+  ).toHaveCount(0);
   expect(log.errors).toEqual([]);
 });
 
@@ -668,7 +733,7 @@ test("registers a public OAuth app, then authorizes only the matching native con
   await row.getByRole("button", { name: "Authorize with OAuth" }).click();
   await page.waitForURL(/native_mcp_oauth=connected/);
   row = await manageSaved(page, "Example OAuth");
-  await expect(row.getByText("Previewed, not enabled")).toBeVisible();
+  await expect(row.getByText("Tools discovered", { exact: true })).toBeVisible();
   if (process.env.HOOT_MCP_OAUTH_AUTHORIZED_SHOT)
     await page.screenshot({ path: process.env.HOOT_MCP_OAUTH_AUTHORIZED_SHOT });
   expect(log.writes[2]).toEqual({ path: path + "/" + id + "/oauth", body: { revision: 1 } });
@@ -744,7 +809,7 @@ test("explicitly reviews native tools, classifies one read and revokes without n
   });
   await page.reload();
   await expect(review.getByText("2 approved · 1 marked read-only")).toBeVisible();
-  await expect(row.getByText("Previewed, not enabled")).toBeVisible();
+  await expect(row.getByText("Tools discovered", { exact: true })).toBeVisible();
   await review.getByRole("button", { name: "Revoke catalog approval" }).click();
   expect(log.writes).toHaveLength(4);
   await review.getByRole("button", { name: "Confirm revoke" }).click();
