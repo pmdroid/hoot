@@ -204,7 +204,9 @@ impl AgentHook for Trace {
         let elapsed_ms = start.map(ms);
         match event.tool_result().filter(|r| r.is_success()) {
             Some(r) => {
-                let (outcome, reason, shape) = result(r.output().as_text());
+                let structured = r.output().as_json().map(Value::to_string);
+                let (outcome, reason, shape) =
+                    result(r.output().as_text().or(structured.as_deref()));
                 if reason.is_some() {
                     tracing::warn!(
                         event = "tool.call",
@@ -416,4 +418,17 @@ mod tests {
         assert_eq!(result(Some(r#"{"name":"x"}"#)).0, "ok");
         assert_eq!(result(None).0, "ok");
     }
+}
+
+#[test]
+fn native_evidence_trace_marks_partial_and_failed_reads() {
+    use crate::agent::plugin::native_evidence;
+    let partial = native_evidence(Some(serde_json::json!({"text": ["prefix".repeat(2000)]})));
+    assert_eq!(result(Some(&partial.render())).0, "partial");
+    let unavailable = native_evidence(None);
+    let (outcome, reason, _) = result(Some(&unavailable.render()));
+    assert_eq!(outcome, "unavailable");
+    assert_eq!(reason, Some("provider_failed"));
+    let empty = native_evidence(Some(serde_json::json!({"text": []})));
+    assert_eq!(result(Some(&empty.render())).0, "empty");
 }
