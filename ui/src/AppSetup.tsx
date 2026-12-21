@@ -1,3 +1,5 @@
+import { McpToolCatalog } from "./McpToolCatalog";
+import { McpSkillsReview } from "./McpSkillsReview";
 import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
@@ -199,17 +201,27 @@ export function AppSetup({ id, compact = false }: { id: string; compact?: boolea
         </button>
       </div>
     );
+  const connection = connectionOf(state!);
   return (
     <div className="stack">
       {entry.notification_setup && (
         <NotificationSetup plugin={entry.id} declaration={entry.notification_setup} />
       )}
       {(!entry.notification_setup || entry.auth.length > 0 || entry.sections.length > 0) && (
-        <SetupForm
-          state={state!}
-          entry={entry}
-          connection={connectionOf(state!)}
-          compact={compact}
+        <SetupForm state={state!} entry={entry} connection={connection} compact={compact} />
+      )}
+      {state?.mcp_tool_preview && connection && !connection.needs_review && (
+        <McpToolCatalog
+          key={entry.id + entry.revision + connection.revision}
+          plugin={entry.id}
+          revision={entry.revision}
+        />
+      )}
+      {state?.mcp_skill_preview && connectionOf(state) && !state.needs_review && (
+        <McpSkillsReview
+          key={entry.id + entry.revision}
+          plugin={entry.id}
+          revision={entry.revision}
         />
       )}
     </div>

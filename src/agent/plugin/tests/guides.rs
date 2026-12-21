@@ -526,7 +526,7 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
     let cached = [(
         "example".into(),
         "shared".into(),
-        json!({"name":"Gmail.SendEmail","parameters":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"Gmail.SendEmail","description":"Send email","parameters":{"type":"object","properties":{},"additionalProperties":false}}),
     )];
     for mode in ["approved", "wrong_connection", "read_only"] {
         let mut live = w.clone();
@@ -538,7 +538,13 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
             live.grants.0.retain(|g| g.operation != Write);
         }
         let offer = Arc::new(catalog.offer(&live));
-        let server = rig::tool::server::ToolServer::new().run();
+        let server = rig::tool::server::ToolServer::new()
+            .retrieved_tools(
+                remote::ACTIVE_LIMIT,
+                remote::Index(offer.clone()),
+                Default::default(),
+            )
+            .run();
         let host = Host::new(live);
         let _refresh = remote::Refresh::new(
             server.clone(),
@@ -547,7 +553,8 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
             Default::default(),
             &cached,
         );
-        let defs = server.tool_defs(None).await.unwrap();
+        assert!(server.tool_defs(None).await.unwrap().is_empty());
+        let defs = server.tool_defs(Some("send email".into())).await.unwrap();
         if mode == "approved" {
             assert_eq!(defs.len(), 1);
             let alias = defs[0].name.as_str();
@@ -565,4 +572,177 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
         assert!(host.calls.lock().unwrap().is_empty());
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn rig_retrieves_bounded_matches_from_all_pages() -> Result<()> {
+    use crate::Access::{Read, Write};
+    let archive: Value =
+        serde_json::from_slice(include_bytes!("../../../../tests/fixtures/mcp.hoot"))?;
+    let m = &archive["manifest.json"];
+    let approved = crate::registry::dashboard::approval(m)?;
+    let registry = broker::Registry::new(
+        broker::manifest::parse(&m["access"].to_string())?,
+        &broker::policy::parse(&approved.to_string())?,
+    );
+    registry.get("example")?;
+    let tools = m["tools"].to_string();
+    let manifest = json!({"version":1,"tools_sha256":format!("{:x}",Sha256::digest(&tools)),"plugins":[m["skills"]]});
+    let access = Arc::new(registry);
+    let release = crate::registry::Portable {
+        access: access.clone(),
+        planner: crate::plugins::Planner::new("example", archive["plugin.js"].as_str().unwrap()),
+        digest: format!("{:x}", Sha256::digest(archive.to_string())),
+        revision: 1,
+    };
+    let installed = [("example".to_owned(), Arc::new(release))].into();
+    let catalog = Arc::new(
+        Catalog::build(&tools, access, &installed)?.with_skills(&tools, &manifest.to_string())?,
+    );
+    let mut w = workspace();
+    for (operation, cap) in [(Read, "example"), (Write, "execute")] {
+        w.grants.0.push(crate::Grant {
+            plugin: "example".into(),
+            operation,
+            connection: "shared".into(),
+            approved: true,
+            revision: 1,
+            resource: json!({"gateway":"support"}),
+            capabilities: vec![cap.into()],
+        });
+    }
+    let reads = broker::mcp::reads::Reads::default();
+    let endpoint = "https://api.example.example/mcp/support";
+    for page in 0..3 {
+        let mut request = json!({"method":"tools/list","params":{}});
+        let mut result = json!({"tools":[]});
+        if page != 1 {
+            result["tools"] = json!(
+                (0..40)
+                    .map(|i| json!({
+                        "name": format!("monitor_{}", i + page * 40),
+                        "description": "Monitor operations",
+                        "inputSchema":{"type":"object"}
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        if page > 0 {
+            request["params"]["cursor"] = json!(format!("page-{page}"));
+        }
+        if page < 2 {
+            result["nextCursor"] = json!(format!("page-{}", page + 1));
+        } else {
+            result["tools"].as_array_mut().unwrap().push(json!({
+                "name":"Gmail.SendEmail","description":"Send email","inputSchema":{"type":"object"}
+            }));
+        }
+        reads.observe(
+            &Default::default(),
+            "example",
+            endpoint,
+            "shared",
+            &request,
+            &json!({"result":result}),
+        );
+        let metadata = reads.take_metadata("example");
+        assert_eq!(metadata.is_some(), page == 2);
+    }
+
+    let offer = Arc::new(catalog.offer(&w));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let check = offer.clone();
+    let host = Host::new(w);
+    let seen = requests.clone();
+    let dispatch = Dispatch::Fake(host.clone());
+    let builder = openrouter::builder(
+        "google/flash",
+        Arc::new(openrouter::Budget::new(
+            crate::limits::Policy::default().resolve("quick"),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(90),
+            true,
+            Arc::default(),
+        )),
+        Some(&offer),
+        move |request| {
+            let mut seen = seen.lock().unwrap();
+            let reply = if seen.is_empty() {
+                batch(&[(remote::SEARCH, json!({"query":"send email"}))])
+            } else {
+                text()
+            };
+            seen.push(request);
+            async move { Ok(reply) }
+        },
+        Arc::new(OnceLock::new()),
+        Arc::new(move |name, raw| check.validate(name, raw)),
+    )?;
+    let rig = offer.register(builder, dispatch.clone()).build();
+    let server = rig.tool_server_handle().clone();
+    let _refresh = remote::Refresh::new(server.clone(), offer.clone(), Some(dispatch), reads, &[]);
+    let count = server
+        .toolset()
+        .names()
+        .filter(|n| n.starts_with("mcp_example_"))
+        .count();
+    assert_eq!(count, 81);
+    assert!(
+        server
+            .tool_defs(None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|item| !item.name.as_str().starts_with("mcp_example_"))
+    );
+    let pause =
+        crate::agent::pause::Pause::new(Default::default(), 5, Some((server, offer.clone())));
+    rig.prompt("Find a monitor")
+        .add_hook(pause)
+        .tool_concurrency(1)
+        .max_turns(5)
+        .await?;
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let first: Vec<_> = offered(&requests[0])
+        .into_iter()
+        .filter(|n| n.starts_with("mcp_example_"))
+        .collect();
+    assert_eq!(first.len(), remote::ACTIVE_LIMIT);
+    assert!(first.iter().all(|n| n.starts_with("mcp_example_monitor_")));
+    let next: Vec<_> = offered(&requests[1])
+        .into_iter()
+        .filter(|n| n.starts_with("mcp_example_"))
+        .collect();
+    assert!(next.len() <= remote::ACTIVE_LIMIT);
+    let tool = next
+        .iter()
+        .find(|n| n.starts_with("mcp_example_gmail_sendemail_"))
+        .expect("targeted search retrieves the last page");
+    let call = offer.dispatcher(tool, "{}").unwrap();
+    assert_eq!(call.tool, "example_call");
+    assert_eq!(call.args, json!({"name":"Gmail.SendEmail"}));
+    assert!(host.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn imported_overlay_does_not_unlock_an_existing_shipped_guide() {
+    let mut offer = paired().offer(&generic::read_only());
+    assert!(!offer.active("memo_fixture_count_words"));
+    let id = uuid::Uuid::new_v4();
+    offer
+        .imports
+        .simulate_load(crate::mcp_skill_store::Snapshot {
+            id,
+            plugin_id: "memo_fixture".into(),
+            uri: "skill://fixture/guide/SKILL.md".into(),
+            name: "guide".into(),
+            description: "Synthetic".into(),
+            sha256: "c".repeat(64),
+            bytes: 1,
+            read_tool: "memo_fixture_count_words".into(),
+            tool_revision: "fixture".into(),
+        });
+    assert!(offer.imported_used());
+    assert!(!offer.active("memo_fixture_count_words"));
 }

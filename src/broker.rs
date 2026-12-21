@@ -800,7 +800,12 @@ impl Broker {
                 planned.access
             } {
                 Access::Read => {
-                    self.read(&planned, &headers)
+                    let watch = observe.map(|(reads, policy)| mcp::CatalogObservation {
+                        reads,
+                        policy,
+                        connection,
+                    });
+                    self.read_with_catalog(&planned, &headers, watch)
                         .await
                         .map_err(|e| {
                             if planned.input["results"]
@@ -825,6 +830,7 @@ impl Broker {
             if let Some((reads, policy)) = observe
                 && planned.mcp.is_some()
                 && let Some(body) = planned.body.as_ref()
+                && body["method"] != "tools/list"
             {
                 reads.observe(
                     policy,
@@ -930,10 +936,19 @@ impl Broker {
         planned: &Planned,
         headers: &[(String, Zeroizing<String>)],
     ) -> Result<(Value, String)> {
+        self.read_with_catalog(planned, headers, None).await
+    }
+
+    async fn read_with_catalog(
+        &self,
+        planned: &Planned,
+        headers: &[(String, Zeroizing<String>)],
+        watch: Option<mcp::CatalogObservation<'_>>,
+    ) -> Result<(Value, String)> {
         let mut attempt = 1;
         loop {
             self.check().await?;
-            match self.send(planned, headers).await {
+            match self.send(planned, headers, watch).await {
                 Ok(value) => return Ok(value),
                 Err(Failure::Temporary { delay, reason: _ })
                     if retry::wait(
@@ -982,7 +997,7 @@ impl Broker {
             planned.body.as_mut().context("missing issue brief")?["request_id"] =
                 Value::String(request_id);
         }
-        let result = self.send(planned, headers).await.map(|p| p.0);
+        let result = self.send(planned, headers, None).await.map(|p| p.0);
         let outcome = match &result {
             Ok(_) => Outcome::Succeeded,
             Err(Failure::Rejected(_)) => Outcome::Failed,
@@ -1018,6 +1033,7 @@ impl Broker {
         &self,
         planned: &Planned,
         headers: &[(String, Zeroizing<String>)],
+        watch: Option<mcp::CatalogObservation<'_>>,
     ) -> Result<(Value, String), Failure> {
         self.check_target(&planned.url)
             .await
@@ -1033,13 +1049,14 @@ impl Broker {
             req = req.header(name.as_str(), value);
         }
         if planned.mcp.is_some() {
-            return mcp::hosted(
+            return mcp::hosted_catalog(
                 self.registry
                     .get(&planned.plugin)
                     .map_err(Failure::Rejected)?,
                 Some(self),
                 req,
                 planned,
+                watch,
             )
             .await;
         }

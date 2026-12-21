@@ -187,6 +187,7 @@ async fn response(app: &App, w: &Workspace) -> Response {
         "openrouter": (!w.model.is_empty()).then(|| json!({
             "model": w.model,
             "tools": w.tools,
+            "review_model": crate::review::model_for(app, &w.model),
         })),
         "github_app_available":configured("github_app"),
         "github_oauth_available": configured("github_oauth"),
