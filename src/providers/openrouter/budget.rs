@@ -50,7 +50,7 @@ fn output_guidance(limits: Limits, cap: u64, answer_retry: bool) -> String {
     // A rough English estimate, not a promise for code or other languages.
     let words = |n: u64| n.saturating_mul(3) / 4;
     let mut notice = format!(
-        "Run output ceilings: planning {planning} tokens (~{} words); final answer {answer} tokens (~{} words). This response: at most {cap} tokens (~{} words), including any reasoning. Keep planning text short. Use update_plan for public progress when offered.",
+        "Run output ceilings: planning {planning} tokens (~{} words); final answer {answer} tokens (~{} words). This response: at most {cap} tokens (~{} words), including any reasoning. Keep planning text short. Use an offered progress tool for public updates.",
         words(planning),
         words(answer),
         words(cap)
