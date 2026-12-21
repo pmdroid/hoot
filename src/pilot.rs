@@ -954,8 +954,10 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             q.mention = true;
             q.root = q.ts.clone();
             p.app.policy = if denied {
+                // The first request loads the app's guide; the second selects
+                // the read. Revoke once that selection has come back.
                 Arc::new(RevokeAfterSelection {
-                    after: p.providers.prompts.lock().unwrap().len() + 1,
+                    after: p.providers.prompts.lock().unwrap().len() + 2,
                     providers: p.providers.clone(),
                     operation: op,
                 })
@@ -966,6 +968,14 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             p.step(Stage::Read).await?;
             if denied {
                 assert!(queue::claim(&p.app).await?.is_none());
+                // The selected read was refused by policy, once per app.
+                let refused: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM audit_log WHERE action='access.deny' AND operation=$1",
+                )
+                .bind(format!("{op:?}"))
+                .fetch_one(&p.app.db)
+                .await?;
+                assert_eq!(refused, i as i64 + 1);
             } else {
                 p.step(Stage::Send).await?;
                 assert!(!p.slack.sent.lock().unwrap()[i].3.contains("https://"));
@@ -975,14 +985,17 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             if i == 0 {
                 assert_eq!(calls[i], target);
             } else {
-                assert!(calls[i].starts_with("/api/v1/monitor/search?"));
+                // The fake answers only a request carrying both Datadog keys.
+                assert!(calls[i].starts_with(signals::MONITORS_MCP));
+                assert!(calls[i].contains("status:alert"));
             }
         }
     }
     assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
     let prompts = p.providers.prompts.lock().unwrap();
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
-    assert_eq!(prompts.len(), 6);
+    // Per app: guide load, read and answer, then guide load and the refused read.
+    assert_eq!(prompts.len(), 10);
     Ok(())
 }
 
@@ -1065,27 +1078,37 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
             p.step(Stage::Send).await?;
         }
         let prompts = p.providers.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 4);
-        let offered = prompts[0]["tools"].as_array().unwrap();
-        assert!(offered.iter().any(|t| t["function"]["name"] == tool));
+        // The native root takes a guide load, the read and the answer. Each
+        // text-only follow-up that reaches the model takes one request.
+        assert_eq!(prompts.len(), 5);
+        let offers = |i: usize, name: &str| {
+            (prompts[i]["tools"].as_array().unwrap().iter()).any(|t| t["function"]["name"] == name)
+        };
+        // The read is offered from the request after its guide loads.
+        assert!(!offers(0, tool) && offers(1, tool));
+        for i in 0..3 {
+            assert!(!offers(i, "sentry_list_issues"));
+        }
+        assert!(prompts[3].get("tools").is_none());
         assert!(
-            !offered
-                .iter()
-                .any(|t| t["function"]["name"] == "sentry_list_issues")
-        );
-        assert!(prompts[2].get("tools").is_none());
-        assert!(
-            prompts[2]["messages"]
+            prompts[3]["messages"]
                 .to_string()
                 .contains("Approved evidence")
         );
-        assert!(prompts[3]["messages"].to_string().contains(command));
+        assert!(prompts[4].get("tools").is_none());
+        assert!(prompts[4]["messages"].to_string().contains(command));
         let external = p.providers.external.lock().unwrap();
         if i == 0 {
             assert_eq!(external.as_slice(), [target, target]);
         } else {
+            // The native read and the explicit command both ask for
+            // alerting monitors only.
             assert_eq!(external.len(), 2);
-            assert!(external.iter().all(|s| s.contains("status%3Aalert")));
+            assert!(
+                external
+                    .iter()
+                    .all(|s| s.starts_with(signals::MONITORS_MCP) && s.contains("status:alert"))
+            );
         }
         assert!(p.providers.reads.lock().unwrap().is_empty());
         let posts = p.slack.sent.lock().unwrap();
@@ -1301,8 +1324,9 @@ async fn a_failed_logs_read_preserves_the_monitor_finding_and_relevant_gap(
     .await?;
     assert_eq!(p.providers.calls.lock().unwrap().len(), 2);
     let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3);
-    let final_input = prompts[2]["messages"].to_string();
+    // Guide load, the monitor read, the failed logs read, then the answer.
+    assert_eq!(prompts.len(), 4);
+    let final_input = prompts[3]["messages"].to_string();
     assert!(final_input.contains("Checkout") && final_input.contains("denied"));
     assert!(!final_input.contains("synthetic read failure"));
     Ok(())
