@@ -59,36 +59,6 @@ fn execute(source: &str, input: Vec<u8>) -> rquickjs::Result<Option<String>> {
     })
 }
 
-pub(crate) fn citation(url: &str, grants: &[crate::Grant]) -> Option<String> {
-    let parsed = url::Url::parse(url).ok()?;
-    if parsed.as_str() != url || url.contains(['|', '<', '>']) {
-        return None;
-    }
-    for &(id, source) in BUNDLES {
-        let Some(scope) = crate::broker::scoped::scope(id) else {
-            continue;
-        };
-        if !parsed.host_str()?.ends_with(&format!(".{}", scope.domain)) {
-            continue;
-        }
-        let grant = grants
-            .iter()
-            .find(|g| g.plugin == id && scope.supports(g))?;
-        let resource = &grant.resource;
-        let input=serde_json::to_vec(&serde_json::json!({"operation":"citation","resource":resource,"args":{"url":url},"results":[]})).ok()?;
-        let output: Value = serde_json::from_str(&execute(source, input).ok()??).ok()?;
-        let label = output["done"]["data"]["label"].as_str()?;
-        if label.len() <= 100
-            && label
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b" #._-".contains(&c))
-        {
-            return Some(label.into());
-        }
-    }
-    None
-}
-
 pub(crate) fn check_registration(source: &str) -> Result<()> {
     ensure!(
         validate(source, None).as_deref() == Some("true"),

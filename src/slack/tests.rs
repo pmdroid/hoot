@@ -250,6 +250,24 @@ fn only_canonical_scoped_sentry_citations_become_links() {
     ] {
         assert!(citation(&bad, &source()).is_none());
     }
+    // The host renders each label from the reviewed link shapes.
+    let list = url.replace("/17", "");
+    assert_eq!(
+        citation(&list, &source()),
+        Some(format!("<{}|Sentry issues>", list.replace('&', "&amp;")))
+    );
+    let releases = "https://northstar.sentry.io/releases/?project=42";
+    assert_eq!(
+        citation(releases, &source()),
+        Some(format!("<{releases}|Sentry releases>"))
+    );
+    // Without a live grant for the plugin, the same links stay plain text.
+    let mut revoked = source();
+    revoked[0].approved = false;
+    for link in [url, list.as_str(), releases] {
+        assert!(citation(link, &[]).is_none());
+        assert!(citation(link, &revoked).is_none());
+    }
 }
 
 #[test]

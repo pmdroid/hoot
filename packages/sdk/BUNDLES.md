@@ -145,6 +145,27 @@ The kernel, host binary, loader, database and build pipeline are trusted.
 The sandbox does not cover kernel exploits, timing channels or author-side
 Bun builds. Never build uploaded TypeScript on a service host.
 
+### Link labels
+
+Hoot labels the links in a Slack reply from reviewed data. It never calls a
+bundle to label a link, and a planner returns only the link itself.
+
+For reads on a reviewed shared API-key connection, the host approval lists
+each link shape those reads may return, a label for it and the form of every
+value: a host name label, a canonical positive number or a plain name. Hoot
+matches the exact link text against those shapes without decoding it. Scope
+values in the link must equal the channel's live read grant, unless that
+grant covers all resources. Any other link under the reviewed domain stays
+plain text, and so does every such link when the channel has no live read
+grant for the plugin. These labels use only ASCII letters, digits, spaces and
+`#._-` and are at most 100 bytes. A new link shape or label is a host change
+that needs review.
+
+A shared `connection` declaration carries its own reviewed `citations` and
+`labels` templates, which the host fills in the same way. Its `patterns` are
+ECMAScript, so each pattern check runs in a fresh child like any other
+ECMAScript check.
+
 ## Hosted MCP servers
 
 To connect a Streamable HTTP server, run

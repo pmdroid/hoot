@@ -5,6 +5,9 @@ use super::*;
 use crate::{Grant, providers::apps::Summary};
 use serde::Deserialize;
 
+mod citations;
+pub(crate) use citations::citation;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Scope {
@@ -14,6 +17,9 @@ pub(crate) struct Scope {
     pub domain: String,
     routes: BTreeMap<String, String>,
     constraints: BTreeMap<String, BTreeMap<String, String>>,
+    /// Link shapes a read may cite and the label the host shows for each.
+    #[serde(default)]
+    citations: citations::Citations,
 }
 
 pub(crate) fn scope(plugin: &str) -> Option<&'static Scope> {
