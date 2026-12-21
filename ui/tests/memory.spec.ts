@@ -228,7 +228,10 @@ test("editor saves plain Markdown with the read revision and retains the new bod
   await expect(document).toContainText("Use the new rota.");
 });
 
-test("recent changes name who saved each one and how, without document text", async ({ page }) => {
+test("recent changes name who saved each one and how, without document text", async ({
+  page,
+  api,
+}) => {
   await page.goto("/?memory");
   const changes = page.getByRole("region", { name: "Recent changes" });
   await expect(changes.getByRole("listitem")).toHaveText([
@@ -243,6 +246,7 @@ test("recent changes name who saved each one and how, without document text", as
     /Saved in the dashboard by U1.*Replaced · 246 → 17 bytes/,
     /approved in Slack by U7/,
   ]);
+  expect(api.writes).toEqual([{ markdown: "Use the new rota.", revision: 1 }]);
   await page.getByRole("combobox", { name: "Channel" }).selectOption("C2");
   await expect(documentOf(page)).toContainText("This document is empty.");
   await expect(changes).toHaveCount(0);
