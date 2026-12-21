@@ -104,18 +104,16 @@ impl Pause {
 
     /// Rig intersects this allow-list with any other hook's, then advertises
     /// and executes only the result. Names come from the actual registrations.
-    async fn active_tools(&self) -> Option<Result<Vec<String>, ()>> {
+    async fn active_tools(&self, query: Option<String>) -> Option<Result<Vec<String>, ()>> {
         let (server, offer) = self.select.as_ref()?;
-        Some(server.tool_defs(None).await.map_err(|_| ()).map(|defs| {
-            let mut names: Vec<_> = defs
-                .iter()
+        // Rig validates every explicitly allowed name against the tools
+        // retrieved for this turn. Use the same query as its runner, then
+        // intersect eligibility without ever enabling an unretrieved alias.
+        Some(server.tool_defs(query).await.map_err(|_| ()).map(|defs| {
+            defs.iter()
                 .map(|d| d.name.to_string())
                 .filter(|name| offer.active(name))
-                .collect();
-            // Rig retrieves these candidates after this policy hook. Existing
-            // always-exposed registrations retain their original selection path.
-            names.extend(offer.remote_names());
-            names
+                .collect()
         }))
     }
 }
@@ -137,7 +135,14 @@ impl AgentHook for Pause {
         if matches!(run.next_step(), Ok(AgentRunStep::CallModel { .. })) {
             *self.run.lock().unwrap() = Some(run);
         }
-        match self.active_tools().await {
+        let query = event.prompt.rag_text().or_else(|| {
+            event
+                .history
+                .iter()
+                .rev()
+                .find_map(|message| message.rag_text())
+        });
+        match self.active_tools(query).await {
             None => CompletionCallAction::Continue,
             Some(Ok(names)) => CompletionCallAction::patch(RequestPatch::new().active_tools(names)),
             Some(Err(())) => CompletionCallAction::stop("Tool selection unavailable"),

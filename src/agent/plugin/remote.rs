@@ -71,10 +71,6 @@ impl Route {
 }
 
 impl Offer {
-    pub(in crate::agent) fn remote_names(&self) -> Vec<String> {
-        self.remote.lock().unwrap().keys().cloned().collect()
-    }
-
     pub(super) fn remote_active(&self, name: &str) -> bool {
         name != SEARCH || !self.remote.lock().unwrap().is_empty()
     }
