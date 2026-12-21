@@ -1764,4 +1764,5 @@ fn approval_rejects_retargeting_a_read_only_post() {
     assert!(Registry::new(manifest, approvals()).get("datadog").is_err());
 }
 
+mod egress;
 mod stateless;

@@ -238,7 +238,7 @@ pub(super) async fn run(
         };
         let target = commit.map(|c| c.0);
         let request = graphql::invoke(
-            &app.http,
+            &app.egress,
             &call.plugin,
             key,
             &call.operation,
@@ -291,7 +291,7 @@ pub(super) async fn run(
         Broker::new(
             app.tools.registry.clone(),
             Arc::new(PgStore(app.clone())),
-            app.http.clone(),
+            app.egress.clone(),
         )
     }
     .scoped(&grant.resource)

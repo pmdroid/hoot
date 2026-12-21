@@ -251,6 +251,8 @@ Store the encryption key and its ID in a secret manager, separately from databas
 
 If a reverse proxy terminates HTTPS, forward requests to the loopback address, preserve the browser's `Origin` and cookies, and pass through the Slack callback query. Disable logging of request bodies, callback queries and credentials. The service needs outbound TLS to Slack, OpenRouter and Sentry.
 
+Apps reach only public addresses. Hoot resolves the hostname of an app destination, OAuth endpoint or hosted MCP server for each new connection and refuses it if any address in the answer is private, loopback, link-local or otherwise reserved. It connects directly to the checked address, follows no redirects and ignores `HTTPS_PROXY` for these calls. A server that is reachable only on a private network cannot be used as an app destination.
+
 ## 4. Connect the workspace
 
 1. Follow [Set up Slack](slack.md) for the app, scopes, redirect URL and all eight `SLACK_` variables. The bot token, app-level token and sign-in client secret serve different purposes.

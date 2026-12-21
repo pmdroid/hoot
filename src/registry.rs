@@ -503,7 +503,7 @@ impl Portable {
         let mut b = broker::Broker::new(
             self.access.clone(),
             Arc::new(crate::settings::grants::PgStore(app.clone())),
-            app.http.clone(),
+            app.egress.clone(),
         );
         b.runtime = Some(Dispatch {
             id: id.into(),

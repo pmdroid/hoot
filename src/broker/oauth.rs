@@ -431,14 +431,12 @@ impl super::manifest::Registration {
     }
 
     /// Resolve only after admission. Discovery can confirm a pin, never replace it.
-    pub(crate) async fn verified_endpoint(&self, http: &reqwest::Client) -> Result<&str> {
+    pub(crate) async fn verified_endpoint(&self, http: &crate::egress::Client) -> Result<&str> {
         if self.source == super::manifest::RegistrationSource::Metadata {
-            let metadata = super::receive(
-                http.get(self.metadata_url()?),
-                64 * 1024,
-                std::time::Duration::from_secs(8),
-            )
-            .await?;
+            let url = Url::parse(&self.metadata_url()?)?;
+            crate::egress::admit(&url)?;
+            let metadata =
+                super::receive(http.get(url), 64 * 1024, std::time::Duration::from_secs(8)).await?;
             self.verify_metadata(&metadata)?;
         }
         Ok(&self.registration_endpoint)
@@ -469,6 +467,34 @@ mod registration_tests {
             json!({"issuer":issuer,"registration_endpoint":"https://other.example/register"}),
         ] {
             assert!(r.verify_metadata(&document).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issuer_metadata_is_not_fetched_from_a_private_destination() -> Result<()> {
+        use crate::egress::{Client, Refused, fake_dns};
+        let registration = |issuer: &str| {
+            serde_json::from_value::<super::super::manifest::Registration>(json!({
+                "source":"metadata","issuer":issuer,
+                "registration_endpoint":"https://api.example/register",
+                "token_endpoint_auth_method":"none"
+            }))
+        };
+        let http = Client::new()?;
+        fake_dns::answer("auth.example", &["10.0.0.7"]);
+        let error = registration("https://auth.example/org/")?
+            .verified_endpoint(&http)
+            .await
+            .unwrap_err();
+        assert!(error.is::<Refused>());
+        assert_eq!(fake_dns::lookups("auth.example"), 1);
+        for issuer in ["https://192.168.0.4/", "https://issuer.internal/org/"] {
+            let error = registration(issuer)?
+                .verified_endpoint(&http)
+                .await
+                .unwrap_err();
+            assert!(error.is::<Refused>(), "{issuer}");
         }
         Ok(())
     }

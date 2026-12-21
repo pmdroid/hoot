@@ -12,6 +12,7 @@ pub(crate) mod broker;
 mod channels;
 pub mod config;
 pub(crate) mod diag;
+mod egress;
 mod limits;
 mod mcp_skill_store;
 mod notes;
@@ -58,6 +59,8 @@ pub struct App {
     pub db: PgPool,
     pub config: Arc<Config>,
     pub http: reqwest::Client,
+    /// For destinations chosen by a plugin or an admin. Reaches only public addresses.
+    pub(crate) egress: egress::Client,
     #[cfg(test)]
     pub(crate) broker_endpoint: Option<String>,
     pub slack: Arc<dyn Slack>,
@@ -103,6 +106,7 @@ impl App {
             }),
             config,
             http,
+            egress: egress::Client::new()?,
             #[cfg(test)]
             broker_endpoint: None,
             policy: Arc::new(TeamPolicy),

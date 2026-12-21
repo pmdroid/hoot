@@ -313,7 +313,7 @@ pub(super) async fn test_keys(
     let broker = Broker::new(
         broker::Registry::bundled(),
         std::sync::Arc::new(PgStore(app.clone())),
-        app.http.clone(),
+        app.egress.clone(),
     )
     .scoped(&json!({"site":site}))
     .paired(plugin, key)?;
