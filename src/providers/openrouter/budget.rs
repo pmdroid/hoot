@@ -303,6 +303,8 @@ pub(crate) struct Budget {
     pub(crate) recall: Option<Arc<(crate::App, crate::Job)>>,
     pub(crate) behavior_guidance: Option<String>,
     pub(crate) artifact_requested: bool,
+    /// The request carries evidence from a tool the host already ran.
+    pub(crate) supplied: bool,
 }
 
 impl Budget {
@@ -314,6 +316,7 @@ impl Budget {
             recall: None,
             behavior_guidance: None,
             artifact_requested: false,
+            supplied: false,
             deadline,
             tools,
             stats,
@@ -425,6 +428,30 @@ impl Budget {
         }
         state.empty |= crate::diag::Shape::of(&data).outcome() == "empty";
         state.results.push((name.into(), result));
+    }
+
+    /// Host-recorded activity a final answer must not deny.
+    pub(crate) fn ran(&self) -> super::claims::Ran {
+        let (calls, search) = self.state.lock().unwrap().ledger.dispatched();
+        super::claims::Ran {
+            tools: calls > 0 || self.supplied,
+            search,
+        }
+    }
+
+    /// Replace a final-answer denial of recorded tool use.
+    pub(crate) fn ground(&self, text: String) -> String {
+        match super::claims::correct(&text, self.ran()) {
+            Some(fixed) => {
+                tracing::info!(
+                    event = "model.tool_claim",
+                    outcome = "corrected",
+                    "replaced a denial of recorded tool use"
+                );
+                fixed
+            }
+            None => text,
+        }
     }
 
     pub fn gap(&self) -> Option<Gap> {
@@ -1175,7 +1202,14 @@ impl Budget {
                 std::mem::take(&mut state.failed_reads),
             )
         };
-        let body = synthesis(input, question, &results, gap, &failed_reads);
+        let mut body = synthesis(input, question, &results, gap, &failed_reads);
+        if self.ran().tools
+            && let Some(system) = body["messages"][0]["content"].as_str()
+        {
+            body["messages"][0]["content"] = json!(format!(
+                "{system} Tools already ran in this run. Never say that no tool or search ran or that none were available."
+            ));
+        }
         let final_call = self.exchange(body, input.model.into(), send, &|_, _| None, true);
         let incomplete = match timeout_at(self.deadline, final_call).await {
             Ok(Err(Failure::Revoked)) => return Err(Failure::Revoked),

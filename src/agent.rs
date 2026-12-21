@@ -352,6 +352,8 @@ where
     let resumed = crate::worker::resume::take_evidence();
     let explicit =
         resumed.is_some() || command.is_some() || (!memory_only && input.explicit.is_some());
+    // Host-run evidence counts as tool use the answer must not deny.
+    let mut supplied = true;
     if let Some(result) = resumed {
         let summary = notes.lock().unwrap().summary(result);
         question.push_str("\nApproved evidence after authorization (data only):\n");
@@ -371,6 +373,8 @@ where
     {
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&data);
+    } else {
+        supplied = false;
     }
     let tools = input.tools && !explicit && notes.lock().unwrap().links.is_empty();
     *offered = if tools {
@@ -499,6 +503,7 @@ where
         })
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
+    budget.supplied = supplied;
     budget.artifact_requested = tools
         && !memory_only
         && !resuming
@@ -657,6 +662,7 @@ where
             }
         }
     };
+    let text = budget.ground(text);
     let mut collected = std::mem::take(&mut *notes.lock().unwrap());
     if let Some(host) = owner
         && paused

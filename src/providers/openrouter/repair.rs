@@ -40,6 +40,15 @@ pub(super) enum Decision {
 }
 
 impl Ledger {
+    /// Dispatched calls, and whether a dispatched read is named a search.
+    pub(super) fn dispatched(&self) -> (usize, bool) {
+        let search = self
+            .reads
+            .iter()
+            .any(|(name, _)| name.to_ascii_lowercase().contains("search"));
+        (self.provider_reads + self.local_calls, search)
+    }
+
     // Only dispatched batches enter Rig history. Repair feedback and reuse
     // are local to one exchange and their IDs remain spent.
     pub(super) fn matches_history(&self, messages: &Value) -> bool {
