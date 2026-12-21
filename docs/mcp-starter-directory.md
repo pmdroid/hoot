@@ -60,3 +60,8 @@ Registration is not authorization, and authorization is not catalog approval. An
 Use **Discover tools** to preview the current list. **Review catalog** lets a workspace administrator review up to the full discovered catalog or choose a subset. Mark a tool read-only only after independently verifying that it cannot change state. Discovery results and provider hints do not classify tools or grant access. Confirm the review to save it against the displayed catalog fingerprint.
 
 Catalog review is not a channel grant and does not make tools callable. To remove an approval, open **Review catalog** and confirm revocation. You can revoke without contacting the provider. If the catalog or connection changed, discover the tools again before approving.
+
+## Try it in a channel
+
+See the [hosted MCP smoke test](try-hosted-mcp.md) for the separate channel grant
+and a low-risk public search. Reviewing a catalog alone still grants nothing.
