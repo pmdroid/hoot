@@ -41,7 +41,8 @@ const RESERVE: Duration = Duration::from_secs(5);
 /// The alt text and title of a picture the model did not describe.
 pub(crate) const TITLE: &str = "Generated image";
 
-pub(crate) const IMAGES_OFF: &str = "Image generation is off in this channel. A Hoot admin can turn it on in the dashboard.";
+pub(crate) const IMAGES_OFF: &str =
+    "Image generation is off in this channel. A Hoot admin can turn it on in the dashboard.";
 const POSTING: &str = "Hoot posts the picture in this thread with a Regenerate button. No approval is needed. Reply with one short caption sentence.";
 const STOP: &str = "Tell the person this reason in one plain sentence. Do not call image_generate again in this message.";
 
@@ -135,12 +136,13 @@ async fn reserve(
 }
 
 async fn settle(pool: &sqlx::PgPool, id: Uuid, outcome: &str, cost: Option<u64>) {
-    let saved = sqlx::query("UPDATE image_generations SET outcome=$2,cost_micro_usd=$3 WHERE id=$1")
-        .bind(id)
-        .bind(outcome)
-        .bind(cost.map(|cost| i64::try_from(cost).unwrap_or(i64::MAX)))
-        .execute(pool)
-        .await;
+    let saved =
+        sqlx::query("UPDATE image_generations SET outcome=$2,cost_micro_usd=$3 WHERE id=$1")
+            .bind(id)
+            .bind(outcome)
+            .bind(cost.map(|cost| i64::try_from(cost).unwrap_or(i64::MAX)))
+            .execute(pool)
+            .await;
     if saved.is_err() {
         // The row stays 'started', which still counts against the daily cap.
         tracing::warn!(

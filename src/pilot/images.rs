@@ -118,8 +118,14 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
     sqlx::query("UPDATE workspace SET image_model='maker/painter'")
         .execute(&p.app.db)
         .await?;
-    let run = p.draw(2, "Image generation is off in this channel.").await?;
-    assert!(p.providers.prompts.lock().unwrap()[first..].iter().any(offers));
+    let run = p
+        .draw(2, "Image generation is off in this channel.")
+        .await?;
+    assert!(
+        p.providers.prompts.lock().unwrap()[first..]
+            .iter()
+            .any(offers)
+    );
     assert!(p.told().contains("Image generation is off in this channel"));
     assert_eq!(
         p.image_decisions(run).await?,
@@ -137,7 +143,11 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
         .unwrap()
         .push_back(smart_reply("Owls hunt at night."));
     p.ask(3, "U1", "When do owls hunt?").await?;
-    assert!(!p.providers.prompts.lock().unwrap()[before..].iter().any(offers));
+    assert!(
+        !p.providers.prompts.lock().unwrap()[before..]
+            .iter()
+            .any(offers)
+    );
 
     // 4. An admin turned the permission on. One request goes out with the
     // admin's model on the pinned route, and the picture is posted in the
@@ -156,7 +166,10 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
         let images = p.providers.images.lock().unwrap();
         assert_eq!(images.requests.len(), 1);
         let (model, provider, prompt, timeout) = &images.requests[0];
-        assert_eq!((model.as_str(), provider.as_str()), ("maker/painter", "studio"));
+        assert_eq!(
+            (model.as_str(), provider.as_str()),
+            ("maker/painter", "studio")
+        );
         assert_eq!(prompt, PROMPT);
         assert!(*timeout <= std::time::Duration::from_secs(60));
         assert!(*timeout >= std::time::Duration::from_secs(10));
@@ -211,7 +224,11 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
 
     // 5. There is no HTML behind a generated image, so a forged Download
     // click is answered privately and posts nothing.
-    slack::commit(&p.app, &click(crate::visuals::DOWNLOAD, &handle, &message, "5.1.a")).await?;
+    slack::commit(
+        &p.app,
+        &click(crate::visuals::DOWNLOAD, &handle, &message, "5.1.a"),
+    )
+    .await?;
     p.step(Stage::Read).await?;
     for _ in 0..100 {
         if !p.slack.ephemerals.lock().unwrap().is_empty() {
@@ -228,13 +245,22 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
 
     // 6. Regenerate by the requester runs the original request again. It is
     // a new paid request that counts against the caps and posts version 2.
-    p.providers.images.lock().unwrap().answers.push_back(Ok(None));
+    p.providers
+        .images
+        .lock()
+        .unwrap()
+        .answers
+        .push_back(Ok(None));
     p.providers
         .choices
         .lock()
         .unwrap()
         .extend(picture("Here is another owl."));
-    slack::commit(&p.app, &click(crate::visuals::REGENERATE, &handle, &message, "6.1.a")).await?;
+    slack::commit(
+        &p.app,
+        &click(crate::visuals::REGENERATE, &handle, &message, "6.1.a"),
+    )
+    .await?;
     p.step(Stage::Read).await?;
     p.step(Stage::Send).await?;
     assert_eq!(p.image_requests(), 2);
@@ -262,7 +288,11 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
         .lock()
         .unwrap()
         .answers
-        .push_back(Err(Fault::new(Class::Unavailable, "PLANTED-PROVIDER-WORDS").status(502).into()));
+        .push_back(Err(Fault::new(
+            Class::Unavailable,
+            "PLANTED-PROVIDER-WORDS",
+        )
+        .status(502)));
     p.providers.choices.lock().unwrap().extend([
         batch(&[(crate::images::TOOL, json!({"prompt":PROMPT}))]),
         json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
@@ -278,7 +308,10 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
     assert_eq!(p.image_posts().len(), seen.posts);
     let told = p.told();
     assert!(told.contains("is busy or failed"), "{told}");
-    assert!(told.contains("already used its one image request"), "{told}");
+    assert!(
+        told.contains("already used its one image request"),
+        "{told}"
+    );
     assert!(!told.contains("PLANTED-PROVIDER-WORDS"));
     assert!(p.providers.choices.lock().unwrap().is_empty());
 
@@ -311,8 +344,11 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
         .lock()
         .unwrap()
         .answers
-        .push_back(Err(Fault::new(Class::Rejected, "PLANTED-PROVIDER-WORDS").status(400).into()));
-    p.draw(9, "The image provider refused that request.").await?;
+        .push_back(Err(
+            Fault::new(Class::Rejected, "PLANTED-PROVIDER-WORDS").status(400)
+        ));
+    p.draw(9, "The image provider refused that request.")
+        .await?;
     assert_eq!(p.image_requests(), seen.requests + 1);
     assert_eq!(p.image_posts().len(), seen.posts);
     let told = p.told();
@@ -331,8 +367,9 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
         .lock()
         .unwrap()
         .answers
-        .push_back(Err(Fault::new(Class::Timeout, "deadline").into()));
-    p.draw(10, "The image provider did not answer in time.").await?;
+        .push_back(Err(Fault::new(Class::Timeout, "deadline")));
+    p.draw(10, "The image provider did not answer in time.")
+        .await?;
     assert_eq!(p.image_requests(), seen.requests + 1);
     assert_eq!(p.image_posts().len(), seen.posts);
     assert!(p.told().contains("did not answer in time"));
@@ -391,7 +428,12 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
     sqlx::query("UPDATE image_generations SET created_at=now() - interval '25 hours'")
         .execute(&p.app.db)
         .await?;
-    p.providers.images.lock().unwrap().answers.push_back(Ok(Some(120_000)));
+    p.providers
+        .images
+        .lock()
+        .unwrap()
+        .answers
+        .push_back(Ok(Some(120_000)));
     p.providers.choices.lock().unwrap().extend([
         batch(&[(crate::images::TOOL, json!({"prompt":PROMPT}))]),
         smart_reply("Here is today's owl."),
@@ -418,7 +460,11 @@ async fn image_generation_follows_the_model_the_permission_and_the_caps(db: PgPo
 
     // Nothing the prompt or the provider said reached the logs.
     assert!(!log.lines("image.generate").is_empty());
-    log.assert_safe(&["PRIVATE-PROMPT", "PLANTED-PROVIDER-WORDS", "carrying a letter"]);
+    log.assert_safe(&[
+        "PRIVATE-PROMPT",
+        "PLANTED-PROVIDER-WORDS",
+        "carrying a letter",
+    ]);
     Ok(())
 }
 

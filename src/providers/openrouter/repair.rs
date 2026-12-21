@@ -189,16 +189,12 @@ impl Ledger {
         // a model run, including when both are proposed in a parallel batch.
         if bounded.contains_key(agent::LOAD_IMPORTED_SKILL)
             && (unclassified_local_effect
-                || self
-                    .effects
-                    .iter()
-                    .chain(&effects)
-                    .any(|effect| {
-                        matches!(
-                            effect,
-                            Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
-                        )
-                    }))
+                || self.effects.iter().chain(&effects).any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Draft | Effect::Stage | Effect::Render | Effect::Image
+                    )
+                }))
         {
             return Err(refuse("imported_reference_requires_read_only"));
         }

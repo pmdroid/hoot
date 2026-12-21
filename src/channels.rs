@@ -49,10 +49,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/channels/{id}/access", get(access))
         .route("/api/channels/{id}/quick-checks", post(quick_checks::save))
         .route("/api/channels/{id}/mockups", post(mockups::save))
-        .route(
-            "/api/channels/{id}/image-generation",
-            post(images::save),
-        )
+        .route("/api/channels/{id}/image-generation", post(images::save))
         .route("/api/channels/{id}/activity", get(activity))
         .route("/api/channels/{id}/artifacts", get(artifacts))
         .route(

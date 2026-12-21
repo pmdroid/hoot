@@ -37,7 +37,10 @@ async fn read(
 /// The permission as the channel's Tools & access tab shows it.
 pub(super) async fn state(app: &App, channel: &str) -> Result<Value, ApiError> {
     let row = read(&app.db, &app.config.team_id, app.config.generation, channel).await?;
-    Ok(dto(row.unwrap_or_default(), crate::images::model(app).await.is_some()))
+    Ok(dto(
+        row.unwrap_or_default(),
+        crate::images::model(app).await.is_some(),
+    ))
 }
 
 /// Whether the channel's permission is on right now. Reads only.
@@ -228,11 +231,10 @@ async fn image_generation_follows_the_channel_permission_and_every_decision_is_a
         Some((false, 2))
     );
     // Mockups have their own switch and revision.
-    let other: (bool, i64) = sqlx::query_as(
-        "SELECT mockups,mockups_revision FROM channel_settings WHERE channel='C1'",
-    )
-    .fetch_one(&pool)
-    .await?;
+    let other: (bool, i64) =
+        sqlx::query_as("SELECT mockups,mockups_revision FROM channel_settings WHERE channel='C1'")
+            .fetch_one(&pool)
+            .await?;
     assert_eq!(other, (false, 0));
 
     let changes: Vec<(String, String, Vec<String>)> = sqlx::query_as(
