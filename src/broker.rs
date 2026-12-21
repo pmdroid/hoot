@@ -1527,12 +1527,9 @@ async fn receive_page(
             }
             if matches!(code, 400 | 401)
                 && matches!(kind, ResponseKind::OAuthRefresh)
-                && response_body(&mut response, limit).await.is_ok_and(|body| {
-                    matches!(
-                        body["error"].as_str(),
-                        Some("invalid_grant" | "bad_refresh_token")
-                    )
-                })
+                && response_body(&mut response, limit)
+                    .await
+                    .is_ok_and(|body| crate::oauth_flow::refresh_rejected(&body))
             {
                 return Err(Failure::Rejected(crate::settings::RefreshRejected.into()));
             }

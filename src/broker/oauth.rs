@@ -3,14 +3,14 @@
 //! finish on another. Tokens are bound to the workspace, plugin and connection
 //! by the encrypted store. Refresh is serialized under a row lock and rereads
 //! the grant, so concurrent replicas rotate a refresh token once.
-use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
+
+use crate::oauth_flow::{self, Consent, PLUGIN, Pkce, Redeem};
 
 use super::{
     Broker, connection_id,
@@ -23,8 +23,6 @@ use super::{
 pub(crate) mod registration;
 
 const STATE_TTL: i64 = 600;
-/// Refresh when the access token has less than this many seconds left.
-const MARGIN: i64 = 120;
 
 /// Keep this stable: providers register it as the redirect URI.
 pub(crate) fn redirect_uri(public_url: &str, plugin: &str) -> String {
@@ -62,32 +60,17 @@ impl Token {
         previous: Option<&str>,
         resource: Option<String>,
     ) -> Result<Self> {
-        let get = |name: &str| {
-            data[name]
-                .as_str()
-                .filter(|s| {
-                    !s.is_empty() && s.len() <= 4096 && s.bytes().all(|b| b.is_ascii_graphic())
-                })
-                .map(str::to_owned)
-        };
-        let expires = match data.get("expires_in") {
-            None | Some(Value::Null) => i64::MAX,
-            Some(ttl) => {
-                let ttl = ttl
-                    .as_i64()
-                    .filter(|n| *n > MARGIN)
-                    .context("invalid expiry")?;
-                Utc::now()
-                    .timestamp()
-                    .checked_add(ttl)
-                    .context("invalid expiry")?
-            }
-        };
+        let mut tokens = PLUGIN.tokens(data)?;
         Ok(Self {
-            access: get("access_token").context("missing access token")?,
+            access: std::mem::take(&mut *tokens.access),
             // Providers that do not rotate refresh tokens omit a new one.
-            refresh: get("refresh_token").or_else(|| previous.map(str::to_owned)),
-            expires,
+            refresh: tokens
+                .refresh
+                .as_mut()
+                .map(|token| std::mem::take(&mut **token))
+                .or_else(|| previous.map(str::to_owned)),
+            // A token without a stated lifetime is never refreshed.
+            expires: tokens.expires.unwrap_or(i64::MAX),
             writes,
             resource,
         })
@@ -99,7 +82,7 @@ impl Token {
         serde_json::from_str(raw).context("invalid stored grant")
     }
     fn fresh(&self) -> bool {
-        self.expires > Utc::now().timestamp() + MARGIN
+        oauth_flow::fresh(self.expires)
     }
     fn header(&self) -> Zeroizing<String> {
         Zeroizing::new(format!("Bearer {}", self.access))
@@ -154,13 +137,11 @@ struct Credentials {
 }
 
 impl Credentials {
-    fn append<'a>(&'a self, form: &mut Vec<(&'a str, &'a str)>) {
-        form.push(("client_id", &self.id));
-        if let Some(secret) = &self.secret {
-            form.push(("client_secret", secret));
-        }
-        if let Some(resource) = &self.resource {
-            form.push(("resource", resource));
+    fn token_client(&self) -> oauth_flow::Client<'_> {
+        oauth_flow::Client {
+            id: &self.id,
+            secret: self.secret.as_ref().map(|secret| secret.as_str()),
+            resource: self.resource.as_deref(),
         }
     }
 
@@ -251,39 +232,27 @@ pub(crate) async fn start(
     let declaration = broker.registry.get(plugin)?;
     let spec = client(declaration)?;
     let credentials = secrets(broker, declaration, connection, &spec).await?;
-    let mut url = super::manifest::endpoint(spec.authorization_url)?;
-    let state = credentials.state(&URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()));
-    let mut verifier = None;
-    {
-        let mut query = url.query_pairs_mut();
-        query
-            .append_pair("client_id", &credentials.id)
-            .append_pair("redirect_uri", &redirect_uri(public_url, plugin))
-            .append_pair("response_type", "code")
-            .append_pair("state", &state);
-        if let Some(resource) = &credentials.resource {
-            query.append_pair("resource", resource);
-        }
-        let mut scopes = spec.scopes.to_vec();
-        if writes {
-            ensure!(
-                !spec.write_scopes.is_empty() || spec.allow_write_without_scope,
-                "plugin declares no write scope"
-            );
-            scopes.extend_from_slice(spec.write_scopes);
-        }
-        if !scopes.is_empty() {
-            query.append_pair("scope", &scopes.join(spec.separator));
-        }
-        if spec.pkce {
-            let v = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(v.as_bytes()));
-            query
-                .append_pair("code_challenge", &challenge)
-                .append_pair("code_challenge_method", "S256");
-            verifier = Some(Zeroizing::new(v));
-        }
-    }
+    let endpoint = super::manifest::endpoint(spec.authorization_url)?;
+    let state = credentials.state(&PLUGIN.state.mint());
+    let scope = oauth_flow::requested_scope(
+        spec.scopes,
+        spec.write_scopes,
+        writes,
+        spec.allow_write_without_scope,
+        spec.separator,
+    )
+    .map_err(|_| anyhow!("plugin declares no write scope"))?;
+    let proof = spec.pkce.then(Pkce::new);
+    let url = PLUGIN.authorization_url(Consent {
+        endpoint,
+        client_id: &credentials.id,
+        redirect_uri: &redirect_uri(public_url, plugin),
+        state: &state,
+        scope: scope.as_deref(),
+        resource: credentials.resource.as_deref(),
+        challenge: proof.as_ref().map(|proof| proof.challenge.as_str()),
+        extra: &[],
+    });
     broker
         .store()?
         .put_state(
@@ -293,7 +262,7 @@ pub(crate) async fn start(
                 connection: connection.into(),
                 session: session.into(),
                 writes,
-                verifier,
+                verifier: proof.map(|proof| proof.verifier),
                 expires: Utc::now().timestamp() + STATE_TTL,
             },
         )
@@ -312,7 +281,7 @@ pub(crate) async fn finish(
     code: &str,
     public_url: &str,
 ) -> Result<()> {
-    ensure!(!state.is_empty() && state.len() <= 128, "invalid state");
+    ensure!(PLUGIN.state.accepts(state), "invalid state");
     let pending = broker
         .store()?
         .take_state(
@@ -323,7 +292,7 @@ pub(crate) async fn finish(
         )
         .await?
         .context("invalid or expired state")?;
-    ensure!(!code.is_empty() && code.len() <= 4096, "invalid code");
+    ensure!(PLUGIN.accepts_code(code), "invalid code");
     let declaration = broker.registry.get(plugin)?;
     let spec = client(declaration)?;
     ensure!(spec.pkce == pending.verifier.is_some(), "invalid state");
@@ -333,15 +302,14 @@ pub(crate) async fn finish(
         "changed OAuth destination"
     );
     let uri = redirect_uri(public_url, plugin);
-    let mut form = vec![
-        ("grant_type", "authorization_code"),
-        ("code", code),
-        ("redirect_uri", uri.as_str()),
-    ];
-    credentials.append(&mut form);
-    if let Some(v) = &pending.verifier {
-        form.push(("code_verifier", v.as_str()));
-    }
+    let form = PLUGIN.token_form(
+        &credentials.token_client(),
+        &Redeem::Code {
+            code,
+            redirect_uri: &uri,
+            verifier: pending.verifier.as_ref().map(|verifier| verifier.as_str()),
+        },
+    );
     let data = broker.token(spec.token_url, &form, None).await?;
     let token = Token::parse(&data, pending.writes, None, credentials.resource)?;
     broker
@@ -402,8 +370,7 @@ pub(super) async fn authorization(
         .refresh
         .as_deref()
         .context("grant cannot be refreshed")?;
-    let mut form = vec![("grant_type", "refresh_token"), ("refresh_token", refresh)];
-    credentials.append(&mut form);
+    let form = PLUGIN.token_form(&credentials.token_client(), &Redeem::Refresh(refresh));
     let data = broker.token(spec.token_url, &form, None).await?;
     let next = Token::parse(&data, current.writes, Some(refresh), credentials.resource)?;
     lock.replace(&next.encode()?).await?;
