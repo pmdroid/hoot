@@ -3,7 +3,7 @@
 A provider's catalog and the tools sent to the model are different things.
 The catalog is the server's list for the authenticated connection. Rig
 retrieves at most eight relevant catalog tools per model request using a local
-index. The model can refine its query using `hoot_find_mcp_tools`. The index
+BM25 index. The model can refine its query using `hoot_find_mcp_tools`. It weights tool names above descriptions and gives rarer terms more weight. The index
 does not send prompts to an embedding service. The worker still checks the
 grants, credential scope, live connection, destination and normal write
 approval before dispatching anything. The catalog never grants access.

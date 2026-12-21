@@ -1,5 +1,7 @@
 //! Rig sees a native tool. Only the original, granted dispatcher can run it.
 //! An offer is local to one run, including approval pauses.
+mod rank;
+
 use super::*;
 use broker::mcp::reads::Reads;
 use rig::{
@@ -25,17 +27,9 @@ impl Query {
         if self.query.len() > 160 {
             return None;
         }
-        let terms = words(&self.query);
+        let terms = rank::tokens(&self.query);
         (!terms.is_empty() && terms.len() <= 12).then_some(terms)
     }
-}
-
-fn words(value: &str) -> Vec<String> {
-    value
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect()
 }
 
 pub(super) fn search_effect(raw: &str) -> Option<Effect> {
@@ -48,6 +42,7 @@ pub(super) struct Route {
     dispatcher: String,
     name: String,
     description: String,
+    document: rank::Document,
     selection: Option<(String, String)>,
     arguments: Option<&'static str>,
     schema: schema::Shape,
@@ -80,33 +75,18 @@ impl Offer {
         name != SEARCH || !self.remote.lock().unwrap().is_empty()
     }
 
-    fn ranked(&self, terms: &[String], limit: usize) -> Vec<(String, Arc<Route>, usize)> {
+    fn ranked(&self, terms: &[String], limit: usize) -> Vec<(String, Arc<Route>, f64)> {
         let routes = self.remote.lock().unwrap();
-        let mut matches = Vec::new();
-        for (alias, route) in routes.iter() {
-            let names = words(&format!("{} {}", route.plugin, route.name));
-            let info = words(&route.description);
-            let score: usize = terms
+        rank::rank(
+            terms,
+            routes
                 .iter()
-                .map(|term| {
-                    if names.contains(term) {
-                        4
-                    } else if names.iter().any(|name| name.starts_with(term)) {
-                        2
-                    } else if info.contains(term) {
-                        1
-                    } else {
-                        0
-                    }
-                })
-                .sum();
-            if score > 0 {
-                matches.push((alias.clone(), route.clone(), score));
-            }
-        }
-        matches.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
-        matches.truncate(limit);
-        matches
+                .map(|(id, route)| (id.as_str(), &route.document)),
+            limit,
+        )
+        .into_iter()
+        .filter_map(|(id, score)| Some((id.to_owned(), routes.get(id)?.clone(), score)))
+        .collect()
     }
 
     pub(super) fn remote_search(self: &Arc<Self>, dispatch: Dispatch) -> Option<DynamicTool> {
@@ -208,16 +188,13 @@ impl VectorStoreIndex for Index {
                 score: f64::MAX,
             })
             .collect();
-        let words = words(&req.query().chars().take(4096).collect::<String>());
+        let words = rank::tokens(&req.query().chars().take(4096).collect::<String>());
         for (id, _, score) in self.0.ranked(&words, limit) {
             if result.len() >= limit {
                 break;
             }
             if !result.iter().any(|item| item.id == id) {
-                result.push(VectorSearchIdResult {
-                    id,
-                    score: score as f64,
-                });
+                result.push(VectorSearchIdResult { id, score });
             }
         }
         Ok(result)
@@ -337,16 +314,19 @@ impl Refresh {
             return None;
         }
         let key = ToolName::new(alias.clone()).ok()?;
+        let description: String = item["description"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(240)
+            .collect();
+        let document = rank::Document::new(plugin, name, &description);
         let route = Arc::new(Route {
             plugin: plugin.into(),
             dispatcher: t.name.clone(),
             name: name.into(),
-            description: item["description"]
-                .as_str()
-                .unwrap_or_default()
-                .chars()
-                .take(240)
-                .collect(),
+            description,
+            document,
             selection,
             arguments,
             schema,
