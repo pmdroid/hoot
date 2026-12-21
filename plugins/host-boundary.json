@@ -25,15 +25,15 @@
   "src/types.rs": 11,
   "src/web.rs": 2,
   "src/worker/http.rs": 2,
-  "ui/src/Activation.tsx": 38,
+  "ui/src/Activation.tsx": 29,
   "ui/src/AppSetup.tsx": 1,
-  "ui/src/Connections.tsx": 8,
-  "ui/src/Dashboard.tsx": 12,
+  "ui/src/Connections.tsx": 6,
+  "ui/src/Dashboard.tsx": 9,
   "ui/src/ModelPicker.tsx": 1,
-  "ui/src/OpenRouter.tsx": 3,
-  "ui/src/Overview.tsx": 20,
+  "ui/src/OpenRouter.tsx": 2,
+  "ui/src/Overview.tsx": 15,
   "ui/src/main.tsx": 21,
   "ui/src/setup.ts": 2,
-  "ui/src/shared.tsx": 39,
-  "ui/src/types.ts": 13
+  "ui/src/shared.tsx": 31,
+  "ui/src/types.ts": 11
 }

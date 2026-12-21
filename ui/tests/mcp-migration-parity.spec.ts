@@ -1,5 +1,4 @@
 import { expect, test } from "@playwright/test";
-import datadog from "../../plugins/datadog/access";
 import github from "../../plugins/github/access";
 import linear from "../../plugins/linear/access";
 import sentry from "../../plugins/sentry/access";
@@ -20,7 +19,7 @@ const transports = (declaration: Declaration) =>
   new Set(Object.values(declaration.operations).map((op) => (op.mcp ? "mcp" : "http")));
 
 test("MCP presets are separate from the scoped bundled integrations", () => {
-  for (const declaration of [datadog, linear, sentry])
+  for (const declaration of [linear, sentry])
     expect(transports(declaration)).toEqual(new Set(["mcp", "http"]));
 
   expect(starter("linear").endpoints[0]?.url).toBe("https://mcp.linear.app/mcp");
@@ -54,21 +53,5 @@ test("MCP presets are separate from the scoped bundled integrations", () => {
   expect(starter("datadog").endpoints.find(({ label }) => label === "EU1")?.url).toBe(
     "https://mcp.datadoghq.eu/v1/mcp",
   );
-  expect(datadog.credential).toMatchObject({
-    kind: "api_key",
-    headers: [
-      { name: "DD-API-KEY", field: "api_key" },
-      { name: "DD-APPLICATION-KEY", field: "application_key" },
-    ],
-  });
-  expect(datadog.operations.monitors).toMatchObject({
-    route: "/api/unstable/mcp-server/mcp",
-    mcp_tool: "search_datadog_monitors",
-  });
-  expect(datadog.operations.logs).toMatchObject({
-    route: "/api/v2/logs/events/search",
-    access: "read",
-  });
-
   expect(starter("exa").endpoints).toEqual([{ label: "Exa", url: "https://mcp.exa.ai/mcp" }]);
 });

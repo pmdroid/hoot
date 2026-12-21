@@ -160,7 +160,7 @@ export function Heading({ children }: { children: string }) {
     </h1>
   );
 }
-export function Guide({ provider }: { provider?: Provider | "slack" }) {
+export function Guide({ provider }: { provider?: Provider | "slack" | "datadog" }) {
   const label = provider ? names[provider] + " setup guide" : "Setup guides";
   return (
     <a
@@ -240,7 +240,7 @@ export function Notice({
 
 export function Preview() {
   const {
-    settings: { sentry, linear, datadog, github },
+    settings: { sentry, linear, github },
   } = useDashboard();
   const scope =
     sentry && sentry.project !== "*" ? " in " + sentry.project + " · " + sentry.environment : "";
@@ -259,19 +259,12 @@ export function Preview() {
             ["Sam", "Is it finished?"],
             ["Hoot", "No. Linear still shows In Progress."],
           ]
-        : !sentry && datadog
-          ? [
-              ["Alex", "@Hoot datadog"],
-              ["Hoot", "The checkout monitor is in Alert."],
-              ["Sam", "Does that cover the last hour?"],
-              ["Hoot", "That is its current state only."],
-            ]
-          : [
-              ["Alex", "@Hoot sentry 30m"],
-              ["Hoot", "Sentry recorded a timeout" + scope + " in the last 30 minutes."],
-              ["Sam", "How many times did it happen?"],
-              ["Hoot", "Sentry counted seven occurrences in that window."],
-            ];
+        : [
+            ["Alex", "@Hoot sentry 30m"],
+            ["Hoot", "Sentry recorded a timeout" + scope + " in the last 30 minutes."],
+            ["Sam", "How many times did it happen?"],
+            ["Hoot", "Sentry counted seven occurrences in that window."],
+          ];
   return (
     <aside className="panel preview stack">
       <div className="row">
@@ -293,9 +286,7 @@ export function Preview() {
           <div className="tight">
             <strong>{who}</strong>
             <p>{text}</p>
-            {i === 1 && (sentry || (!linear && !datadog && !github)) && (
-              <small>Sentry · Example issue</small>
-            )}
+            {i === 1 && (sentry || (!linear && !github)) && <small>Sentry · Example issue</small>}
           </div>
         </div>
       ))}

@@ -741,8 +741,7 @@ for (const setup of bundled) {
       const choice = setup.auth.find((a) => a.kind === "apiKey") ?? setup.auth[0];
       const auth = choice.id;
       const schema_revision = setup.revision;
-      const values: Record<string, string> =
-        id === "datadog" ? { site: "datadoghq.eu" } : id === "sentry" ? { scope: "all" } : {};
+      const values: Record<string, string> = id === "sentry" ? { scope: "all" } : {};
       const path = "apps/setup/" + id + "/";
       const fresh = { ...state(setup, { revision: 3 }), connected: false };
       const current = {
@@ -751,7 +750,7 @@ for (const setup of bundled) {
           auth,
           values,
           credentials: { [auth]: true },
-          stored: id === "datadog" ? { applicationKey: true } : {},
+          stored: {},
         }),
         connected: true,
         account: "Northstar",
@@ -831,13 +830,7 @@ for (const setup of bundled) {
         } else {
           const api_key = "key" + round;
           await page.getByLabel(choice.fields[0].label, { exact: true }).fill(api_key);
-          const extra =
-            id === "datadog" ? { applicationKey: { action: "replace", value: "app" } } : {};
-          if (id === "datadog") {
-            await page.getByLabel("Datadog site").selectOption("datadoghq.eu");
-            await page.getByLabel("Application key").fill("app");
-          }
-          const input = { ...body, private: extra, fields: { api_key } };
+          const input = { ...body, fields: { api_key } };
           api.expect({
             path: path + "test",
             body: input,
@@ -861,7 +854,6 @@ for (const setup of bundled) {
               auth,
               values,
               candidate: CANDIDATE,
-              ...(id === "datadog" ? { private: extra } : {}),
             },
             response: current,
             after: () => api.set(current),

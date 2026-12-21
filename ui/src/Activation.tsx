@@ -90,7 +90,7 @@ function ChannelEditor({ channel }: { channel: string }) {
   const [verified, setVerified] = useState<Channel | null>(null);
   const selected = settings.channels?.find((c) => c.id === (verified?.id ?? channel));
   const active = selected?.active ?? (settings.active && channel === settings.channel);
-  const sources = (["sentry", "linear", "github", "datadog"] as const).filter((p) => settings[p]);
+  const sources = (["sentry", "linear", "github"] as const).filter((p) => settings[p]);
   const plugins = settings.plugins ?? [];
   const [changes, setChanges] = useState<Record<string, Access>>({});
   const accessFor = (item: ChannelPlugin): Access =>
@@ -446,13 +446,8 @@ function ChannelEditor({ channel }: { channel: string }) {
         {settings.linear && !pending.includes("linear") && (
           <ConnectionSummary provider="linear" value={settings.linear} />
         )}
-        {settings.datadog && !pending.includes("datadog") && (
-          <ConnectionSummary provider="datadog" value={settings.datadog} />
-        )}
-        {(settings.linear || settings.datadog) && !openrouter?.tools && (
-          <small>
-            For text-only models use @Hoot linear ENG-42 or @Hoot datadog with a connected app.
-          </small>
+        {settings.linear && !openrouter?.tools && (
+          <small>For text-only models use @Hoot linear ENG-42 with a connected app.</small>
         )}
         {pending.map((provider) => (
           <div key={provider} className="stack selection">
@@ -462,9 +457,7 @@ function ChannelEditor({ channel }: { channel: string }) {
                 ? sourceName(sentry)
                 : provider === "github"
                   ? settings.github
-                  : provider === "linear"
-                    ? settings.linear
-                    : settings.datadog}
+                  : settings.linear}
             </small>
             {provider === "linear" && settings.linear_writes && (
               <strong>Participants can confirm Linear changes.</strong>
