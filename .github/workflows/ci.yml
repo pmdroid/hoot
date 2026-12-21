@@ -180,7 +180,7 @@ jobs:
           cargo test --locked --all-features --lib -- --include-ignored artifacts::
           HOOT_TEST_RENDER=1 cargo test --locked --all-features --lib -- --exact artifacts::tests::screenshot --nocapture
           cargo test --locked --all-features --lib -- visuals::tests page_intent_is_distinct_from_a_test_mock_or_source_request
-          cargo test --locked --all-features --lib -- --ignored mockups_follow_the_channel_permission_and_every_decision_is_audited channels_from_before_the_permission_keep_mockups a_channel_without_the_mockups_permission_gets_the_text_diagram a_mock_page_gets_layout_facts_and_posts_only_its_corrected_render an_unrendered_html_mock_never_pastes_source_into_slack clipped_html_mock_posts_the_png_instead_of_the_partial_markup
+          cargo test --locked --all-features --lib -- --ignored mockups_follow_the_channel_permission_and_every_decision_is_audited channels_from_before_the_permission_keep_mockups a_channel_without_the_mockups_permission_gets_the_text_diagram a_mock_page_gets_layout_facts_and_posts_only_its_corrected_render an_unrendered_html_mock_never_pastes_source_into_slack clipped_html_mock_posts_the_png_instead_of_the_partial_markup a_second_person_changes_the_mockup_and_gets_the_next_version changes_at_the_same_time_keep_their_parent_and_only_posted_versions_count
           db="${DATABASE_URL%/*}/hoot_quick_checks"
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0087_mockups_permission.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0087_mockups_permission.sql

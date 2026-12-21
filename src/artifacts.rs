@@ -42,6 +42,14 @@ impl Preset {
             Some(_) => return None,
         })
     }
+    /// The name `named` reads back. A diagram has none.
+    pub(crate) fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Diagram => None,
+            Self::Phone => Some("phone"),
+            Self::Desktop => Some("desktop"),
+        }
+    }
     /// Width and height in CSS pixels.
     pub fn size(self) -> (u32, u32) {
         match self {

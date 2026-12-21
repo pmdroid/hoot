@@ -70,7 +70,7 @@ pub(crate) async fn local(
                 .map_err(crate::policy::audience::failure);
         }
         SlackSearch(_) | SlackHistory(_) => Operation::SlackRead,
-        Mockup(_) | Render(_) => Operation::Upload,
+        Mockup(_) | Render(_) | Revise(_) => Operation::Upload,
         _ => Operation::Configure,
     };
     worker::authorized(app, j, &[op])
@@ -143,6 +143,18 @@ pub(crate) async fn local(
                 visuals::refuse(notes)
             } else {
                 visuals::render_once(&*app.renderer, notes, allowed).await?
+            }
+        }
+        // The same two checks as a render: a person asked for the change in
+        // their own message, and the channel has the Mockups permission.
+        Revise(_) => {
+            let allowed = visuals::directed(j, &w.reply_mode);
+            if allowed && !crate::channels::mockups::allowed(app, j).await {
+                visuals::refuse(notes)
+            } else {
+                visuals::revise(app, j, notes, allowed)
+                    .await
+                    .map_err(|_| Failure::App("HTML mockup"))?
             }
         }
         _ => return Err(Failure::Model),

@@ -101,7 +101,7 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentr
 | Datadog | `datadog_list_alerting_monitors`, `datadog_list_monitors`, `datadog_search_logs`, `datadog_query_metrics`, `datadog_search_traces` |
 | Sentry | `sentry_list_projects`, `sentry_list_environments`, `sentry_list_issues` (fixed scope) or `sentry_list_project_issues` (all projects), `sentry_get_issue`, `sentry_search_events`, `sentry_get_stack_trace`, `sentry_list_releases` |
 | Slack | `slack_read_channel`, `slack_search_messages`, `slack_set_response_mode` |
-| Visuals | `artifact_create_html`, `artifact_render_png` |
+| Visuals | `artifact_create_html`, `artifact_render_png`, `artifact_revise` |
 | Building | `wait`, and `check_run` where a Hoot admin turned quick checks on for the channel |
 | Configuration | `hoot_list_connections`, `hoot_manage_connection` |
 

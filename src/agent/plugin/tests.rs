@@ -1219,6 +1219,25 @@ async fn the_quick_check_needs_the_channel_permission_and_timed_runs_get_neither
 }
 
 #[tokio::test]
+async fn opening_a_stored_mockup_is_offered_to_people_only_and_once_per_run() {
+    let (names, result) = offered_to(|_| (), vec![text()]).await;
+    assert!(result.is_ok());
+    assert!(names.iter().any(|n| n == "artifact_revise"));
+    let (names, _) = offered_to(|job| job.scheduled = true, vec![text()]).await;
+    assert!(!names.iter().any(|n| n.starts_with("artifact_")));
+    let (names, _) = offered_to(
+        |job| job.watch_parent = Some(uuid::Uuid::new_v4()),
+        vec![text()],
+    )
+    .await;
+    assert!(!names.iter().any(|n| n.starts_with("artifact_")));
+
+    let offer = Offer::default();
+    assert!(offer.validate("artifact_revise", "{}") == Some(Effect::BoundedLocal(1)));
+    assert!(offer.validate("artifact_revise", r#"{"version":1}"#).is_none());
+}
+
+#[tokio::test]
 async fn a_wait_rechecks_live_scope_before_its_timer_and_an_unoffered_check_never_runs() {
     let started = std::time::Instant::now();
     let (_, result) = offered_to(

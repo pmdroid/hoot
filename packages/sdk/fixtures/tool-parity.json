@@ -14,6 +14,7 @@
     "memory_read",
     "artifact_create_html",
     "artifact_render_png",
+    "artifact_revise",
     "update_plan",
     "wait"
   ],

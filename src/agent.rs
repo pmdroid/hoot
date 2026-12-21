@@ -43,6 +43,9 @@ pub(crate) struct Notes {
     pub visual: Option<crate::visuals::Visual>,
     /// Renders this run has used, whether or not they produced a picture.
     pub renders: u8,
+    /// The stored version `artifact_revise` opened. This run's picture
+    /// becomes its next version.
+    pub revises: Option<uuid::Uuid>,
     pub render_failed: bool,
     /// The render was refused because the channel has no Mockups permission.
     pub mockups_off: bool,
