@@ -1,4 +1,5 @@
-.PHONY: bootstrap ts-tools format format-check-ts format-check lint lint-ts test check test-db test-ui
+.PHONY: bootstrap ts-tools format format-check-ts format-check lint lint-ts test check test-db test-ui \
+	require-database
 
 # TypeScript and JavaScript sources checked by Oxfmt and Oxlint. New plugins
 # under plugins/ are covered without changes here. Ignore files and
@@ -47,14 +48,19 @@ lint: lint-ts
 	npm --prefix ui run typecheck
 	cargo clippy --locked --all-targets --all-features -- -D warnings
 
-test:
+# A few tests outside the PostgreSQL suite also create test databases, so
+# every Rust test run needs a server. Fail before compiling when none is named.
+require-database:
+	@test -n "$$DATABASE_URL" || \
+		(echo "Set DATABASE_URL to a disposable PostgreSQL server, for example DATABASE_URL=postgresql://localhost/hoot_test. The tests create and drop their own databases there. Never use a production server." >&2; exit 1)
+
+test: require-database
 	bun test packages/sdk plugins
 	cargo test --locked --all-features
 
-check: format-check lint test
+check: require-database format-check lint test
 
-test-db:
-	@test -n "$$DATABASE_URL" || (echo "Set DATABASE_URL to a disposable PostgreSQL server" >&2; exit 1)
+test-db: require-database
 	cargo test --locked --all-features -- --ignored
 
 test-ui:

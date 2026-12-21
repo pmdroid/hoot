@@ -28,14 +28,14 @@ Install stable Rust via rustup, Make, a C toolchain, system CA certificates, Bun
 
 ```sh
 make bootstrap
-make check
+DATABASE_URL=postgresql://localhost/hoot_test make check
 cargo build --release --locked
 ./target/release/hoot --help
 ```
 
 `make bootstrap` installs locked dependencies with `npm ci` in the repository root, `ui/` and `packages/sdk/`, then runs Cargo. The root install provides the pinned Oxfmt and Oxlint, so no global tools are needed. Cargo bundles the [React and TypeScript UI](ui/src) and turns the Markdown guides into static HTML in its build directory. Run `make bootstrap` after a clean checkout or lockfile change. Bun bundles every `plugins/<id>/index.ts` found by [build.rs](build.rs), currently the [Linear](plugins/linear/index.ts), [Datadog](plugins/datadog/index.ts), [Sentry](plugins/sentry/index.ts) and [GitHub](plugins/github/index.ts) plugins, into the executable during the Cargo build. Bun and Node.js are needed only for builds and tests. See the [plugin SDK](packages/sdk/README.md) for the host contract.
 
-`make check` runs Oxfmt, Oxlint, the UI type check, rustfmt, Clippy with warnings denied, the Bun tests and the offline Rust test suite. Oxfmt and Oxlint cover TypeScript and JavaScript in `ui/`, `packages/sdk/` and `plugins/`, including tests, configuration, build scripts and new plugins. They use the shared [.oxfmtrc.json](.oxfmtrc.json) and [.oxlintrc.json](.oxlintrc.json). Dependencies, build output, test reports and ignored files are skipped.
+`make check` runs Oxfmt, Oxlint, the UI type check, rustfmt, Clippy with warnings denied, the Bun tests and the Rust tests outside the PostgreSQL suite. A few of those Rust tests create test databases, so `make check` and `make test` need `DATABASE_URL` set to a disposable PostgreSQL server and stop at once without it. `make format-check` and `make lint` need no database. Oxfmt and Oxlint cover TypeScript and JavaScript in `ui/`, `packages/sdk/` and `plugins/`, including tests, configuration, build scripts and new plugins. They use the shared [.oxfmtrc.json](.oxfmtrc.json) and [.oxlintrc.json](.oxlintrc.json). Dependencies, build output, test reports and ignored files are skipped.
 
 To fix a failed check locally:
 
@@ -46,7 +46,7 @@ The [CI workflow](.github/workflows/ci.yml) runs `make format-check-ts` and `mak
 
 Paws requests the native toolchain from [vm.packages](.agents/paws.yaml) on `main`. Runner installation is asynchronous. Closeout waits up to three minutes for the tools before running `make bootstrap`. For a paused run, verify `command -v make cc ld ar pkg-config` on the assigned runner before retrying.
 
-The PostgreSQL suite needs a **disposable** server and a role with permission to create test databases. It creates and drops isolated databases through SQLx. Never point it at a production instance.
+`make test` and the PostgreSQL suite need a **disposable** server and a role with permission to create test databases. They create and drop isolated databases through SQLx. Never point them at a production instance.
 
 ```sh
 DATABASE_URL=postgresql://localhost/hoot_test make test-db

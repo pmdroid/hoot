@@ -8,10 +8,12 @@ Use the release executable for your platform, or build from the repository with 
 
 ```sh
 make bootstrap
-make check
+DATABASE_URL=postgresql://localhost/hoot_test make check
 cargo build --release --locked
 ./target/release/hoot --version
 ```
+
+`make check` runs tests that create and drop their own databases, so it needs `DATABASE_URL` set to a disposable PostgreSQL server. Never use the server that holds Hoot's data.
 
 The executable includes the React dashboard, these guides, and SQLx migrations. Copy `target/release/hoot` to a directory on the service user's `PATH`. The host running Hoot needs no Bun or Node.js installation, web assets, source checkout or Rust toolchain.
 
