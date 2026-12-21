@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError } from "./api";
 import { catalogFingerprint, McpCatalogReview } from "./McpCatalogReview";
 import { SearchField, StatusPill } from "./controls";
-import { mcpDirectory, type McpStarter } from "./mcp-directory";
+import { type McpStarter, validateMcpDirectory } from "./mcp-directory";
 import { httpsOAuthUrl, nativeId, type OAuthApp } from "./McpOAuthApps";
 import { Mark, PluginMark, useDashboard } from "./shared";
 
@@ -737,10 +737,26 @@ export function McpDirectory({
   onBack: () => void;
   onSave: (row: Saved) => void;
 }) {
+  const { request } = useDashboard();
+  const [directory, setDirectory] = useState<readonly McpStarter[]>();
+  const [directoryError, setDirectoryError] = useState(false);
+  const [directoryAttempt, setDirectoryAttempt] = useState(0);
   const [selection, setSelection] = useState<DraftSelection>();
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(pageSize);
   const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    request<{ starters: unknown }>("apps/mcp-starters", undefined, controller.signal)
+      .then((body) => {
+        if (!Array.isArray(body?.starters)) throw new Error("Invalid MCP starter catalog");
+        if (!controller.signal.aborted) setDirectory(validateMcpDirectory(body.starters));
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setDirectoryError(true);
+      });
+    return () => controller.abort();
+  }, [request, directoryAttempt]);
   useEffect(() => {
     if (!selection) heading.current?.focus();
   }, [selection]);
@@ -755,7 +771,7 @@ export function McpDirectory({
       />
     );
   const needle = query.trim().toLowerCase();
-  const matches = mcpDirectory.filter((entry) =>
+  const matches = (directory ?? []).filter((entry) =>
     [entry.name, entry.summary, entry.id, entry.category].some((text) =>
       text?.toLowerCase().includes(needle),
     ),
@@ -797,7 +813,25 @@ export function McpDirectory({
             <span aria-hidden="true">›</span>
           </button>
         ))}
-        {!matches.length && <p>No starter server matches. You can still add a custom server.</p>}
+        {directoryError && (
+          <div className="row">
+            <p role="alert">Could not load starter servers. You can still add a custom server.</p>
+            <button
+              className="button"
+              type="button"
+              onClick={() => {
+                setDirectoryError(false);
+                setDirectoryAttempt((attempt) => attempt + 1);
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        )}
+        {!directory && !directoryError && <p role="status">Loading starter servers…</p>}
+        {directory && !matches.length && (
+          <p>No starter server matches. You can still add a custom server.</p>
+        )}
         {matches.length > limit && (
           <button className="button" type="button" onClick={() => setLimit(limit + pageSize)}>
             Show more servers

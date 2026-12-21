@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { resolve } from "node:path";
+import starters from "../../src/settings/mcp-starters.json" with { type: "json" };
 
 const path = "/api/apps/mcp-connections";
 const id = "89115c67-ecc6-4c04-9ad7-3cae62563458";
@@ -102,6 +103,8 @@ async function dashboard(
       return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
     if (pathname === "/api/apps/setup")
       return route.fulfill({ json: { version: 1, connection: "shared", plugins: [] } });
+    if (pathname === "/api/apps/mcp-starters" && request.method() === "GET")
+      return route.fulfill({ json: { starters } });
     if (pathname === oauthPath) {
       if (!withOAuth) return route.fulfill({ status: 404, json: { error: "Unavailable" } });
       const template = "https://hoot.local/auth/mcp/{id}/callback";
@@ -221,6 +224,39 @@ async function directory(page: Page) {
   await page.getByRole("button", { name: "MCP server", exact: true }).click();
   return page.getByRole("dialog", { name: "Add MCP server" });
 }
+
+test("loads starters only from the backend and can retry an unavailable catalog", async ({
+  page,
+}) => {
+  const log = await dashboard(page);
+  let requests = 0;
+  await page.route("**/api/apps/mcp-starters", (route) => {
+    expect(route.request().method()).toBe("GET");
+    requests++;
+    if (requests === 1) return route.fulfill({ status: 503, json: { error: "Unavailable" } });
+    return route.fulfill({
+      json: {
+        starters: [
+          {
+            ...starters[0],
+            id: "test-catalog-server",
+            name: "Backend-only server",
+            endpoints: [{ label: "Fixture", url: "https://catalog.example.test/mcp" }],
+          },
+        ],
+      },
+    });
+  });
+  const dialog = await directory(page);
+  await expect(dialog.getByRole("alert")).toContainText("Could not load starter servers");
+  await expect(dialog.getByRole("button", { name: "Add a custom MCP server" })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Retry", exact: true }).click();
+  await dialog.getByRole("button", { name: "Set up Backend-only server" }).click();
+  await expect(dialog.getByLabel("Server URL")).toHaveValue("https://catalog.example.test/mcp");
+  expect(requests).toBe(2);
+  expect(log.writes).toEqual([]);
+  expect(log.errors).toEqual([]);
+});
 
 test("opens the Apps directory, reuses a starter, and saves without activating tools", async ({
   page,
