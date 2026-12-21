@@ -489,7 +489,7 @@ them on sign-out.
 ## Connect a hosted MCP server
 
 Use **Connections → Add connection → MCP server** for standard hosted MCP.
-Do not use an archive for an MCP-only server. See the [staging smoke test](try-hosted-mcp.md)
+Do not use an archive for an MCP-only server. See the [staging smoke test](https://github.com/pmdroid/hoot/blob/main/docs/try-hosted-mcp.md)
 for review, channel access, and supported authentication.
 
 ## Install a plugin from Apps
