@@ -79,9 +79,10 @@ export function useModelPicker(savedId?: string, excludeId?: string) {
 type Props = {
   picker: ReturnType<typeof useModelPicker>;
   reload: () => void;
+  showPrimaryGuidance?: boolean;
 };
 
-export function ModelPicker({ picker, reload }: Props) {
+export function ModelPicker({ picker, reload, showPrimaryGuidance = true }: Props) {
   const { models, selected, open, loading, error, unavailable } = picker.catalog;
   const [query, setQuery] = useState("");
   const trigger = useRef<HTMLButtonElement>(null);
@@ -198,7 +199,7 @@ export function ModelPicker({ picker, reload }: Props) {
           </div>
         )}
       </div>
-      {selected && (
+      {selected && showPrimaryGuidance && (
         <div className="tight">
           <strong>{mode(selected.tools)}</strong>
           <p>

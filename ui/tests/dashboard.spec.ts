@@ -1140,6 +1140,7 @@ test("workspace admins can turn independent review off and choose a separate mod
   await save.click();
   await expect(review.getByText(/Currently using/)).toContainText(chat.id);
   await expect(mode).toHaveValue("selected");
+  await expect(review.getByText(/Use explicit commands/)).toHaveCount(0);
   await expect(page.getByText("Currently saved: " + flash.id, { exact: true })).toBeVisible();
   await expect(save).toBeDisabled();
   if (process.env.HOOT_REVIEW_SCREENSHOT) {

@@ -298,7 +298,13 @@ function IndependentReviewSettings() {
               </select>
             </label>
             {mode === "inherit" && <small>{saved.default_model ?? "No operator model set."}</small>}
-            {enabled && <ModelPicker picker={picker} reload={() => void picker.load()} />}
+            {enabled && (
+              <ModelPicker
+                picker={picker}
+                reload={() => void picker.load()}
+                showPrimaryGuidance={false}
+              />
+            )}
             {enabled && primary === model && (
               <small>Pick a different model from the primary chat model.</small>
             )}
