@@ -296,6 +296,8 @@ For admins this means that removal is not instant for work already under way. If
 
 To stop a request in progress without waiting for the window, choose **Pause this channel** before you remove the person. The request's next read is then refused.
 
+The dashboard has a window of the same length for pages that only display. After Slack confirms that a signed-in person is an active member, the session, workspace settings, Apps and hosted MCP lists reuse that answer for up to 30 seconds instead of asking Slack for every request. Saving a setting, approving, connecting an app, signing in and choosing admins ask Slack every time, and a refusal there ends the reuse at once. Dashboard roles are read from the database on every request, so removing a Hoot admin is never delayed.
+
 ### Audience throttling
 
 Concurrent reads in one queue lease share a successful Slack membership check for up to 30 seconds, as described under Removing someone from a channel. Delivery and subsequent claims check again. Database grants, connection changes and lease checks remain live.

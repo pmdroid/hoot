@@ -334,7 +334,7 @@ async fn discover_metadata(
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Private {
-    auth::require(&app, &headers, false).await?;
+    auth::require_read(&app, &headers).await?;
     let rows: Vec<(Uuid, i64, String, String)> = sqlx::query_as(
         "SELECT a.id,a.revision,a.display_name,a.resource
          FROM native_mcp_oauth_apps a JOIN workspace w USING(team_id,generation)
