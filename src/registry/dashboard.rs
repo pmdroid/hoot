@@ -77,6 +77,26 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
     ))
 }
 
+fn release_conflict() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "That plugin version already belongs to a different archive or publisher. Use the original archive or publish a new version.",
+    )
+}
+
+fn install_error(error: anyhow::Error) -> ApiError {
+    if error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|error| error.constraint())
+        == Some("plugin_release_source_immutable")
+    {
+        release_conflict()
+    } else {
+        stale()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
 enum Source {
@@ -467,6 +487,29 @@ async fn commit(
             if !approve_capabilities || digest != a.digest {
                 return Err(stale());
             }
+            let data: Value = serde_json::from_slice(&a.payload).map_err(|_| stale())?;
+            let release = data["manifest.json"]["version"]
+                .as_str()
+                .ok_or_else(stale)?;
+            // An altered template can serialize to a previously installed
+            // effective digest. Check the source even on restore/rollback.
+            let different: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM plugin_versions
+                 WHERE team_id=$1 AND plugin_id=$2 AND release=$3
+                   AND (publisher<>$4 OR release_source_digest<>
+                     public.hoot_archive_source_digest($4,$5,$6)))",
+            )
+            .bind(&app.config.team_id)
+            .bind(&a.plugin_id)
+            .bind(release)
+            .bind(&a.source)
+            .bind(&digest)
+            .bind(&a.evidence)
+            .fetch_one(&mut *tx)
+            .await?;
+            if different {
+                return Err(release_conflict());
+            }
             if !a.known && !a.evidence.is_null() {
                 sqlx::query("INSERT INTO plugin_provenance(team_id,plugin_id,digest,evidence) VALUES($1,$2,$3,$4)")
                   .bind(&app.config.team_id).bind(&a.plugin_id).bind(&digest).bind(&a.evidence).execute(&mut *tx).await?;
@@ -477,7 +520,6 @@ async fn commit(
             req.reviewed_digest = Some(digest.clone());
             req.publisher = Some(a.source);
             req.target = Some(digest);
-            let data: Value = serde_json::from_slice(&a.payload).map_err(|_| stale())?;
             if destination::unresolved(&data) {
                 return Err(ApiError::bad(
                     "Set and review the plugin destination first.",
@@ -515,7 +557,7 @@ async fn commit(
         .bind(&req.plugin)
         .execute(&mut *tx)
         .await?;
-    let revision = change(team, tx, req, upload).await.map_err(|_| stale())?;
+    let revision = change(team, tx, req, upload).await.map_err(install_error)?;
     Ok(Json(json!({"revision":revision})))
 }
 

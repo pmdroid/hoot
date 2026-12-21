@@ -10,6 +10,8 @@ The Paws app is for signed **Pull request ready** and **Question opened** update
 
 Starting with 1.8.0, upgrading an existing Paws app drops the old issue-action credentials and requires a new notification setup code, even at the same server URL. The signing connection is tied to the reviewed installation revision and is not silently transferred. Workspace and channel access rules still apply.
 
+To change servers, disconnect the app in Hoot and disable the old subscription in Paws. Upload the **same archive**, review and approve the new HTTPS destination, then connect with a fresh setup code from the new Paws instance. Hoot keeps the release history without carrying credentials or channel access to another server.
+
 ## Start work through Linear
 
 Use Hoot's **Linear** app and your own linked Linear account to create or update the issue and delegate it to Paws. For an explicit Paws implementation request, Hoot uses the [Paws delegation skill](SKILL.md): research, independent plan review, then one small, testable issue. If review is unavailable or inconclusive, it should not file the issue. Hoot follows the channel’s write settings. The original requester can receive private Paws questions and PR links once notifications are connected. “Pull request ready” does not mean it has merged.
