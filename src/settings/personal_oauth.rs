@@ -152,12 +152,19 @@ pub(super) async fn callback(
     Query(q): Query<Callback>,
 ) -> impl IntoResponse {
     let connected = finish(&app, &provider, &headers, q).await.is_ok();
-    let message = if connected {
-        "Your personal account is connected. You can close this tab."
+    let (status, message) = if connected {
+        (
+            StatusCode::OK,
+            "Your personal account is connected. You can close this tab.",
+        )
     } else {
-        "Could not connect your personal account. Start again from Hoot."
+        (
+            StatusCode::FORBIDDEN,
+            "Could not connect your personal account. Start again from Hoot.",
+        )
     };
     (
+        status,
         [
             ("cache-control", "no-store"),
             ("referrer-policy", "no-referrer"),
