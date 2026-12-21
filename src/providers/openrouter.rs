@@ -42,6 +42,7 @@ pub(super) struct Window {
     at: std::time::Instant,
 }
 const INSTRUCTIONS: &str = r#"You are Hoot, a teammate in a shared Slack thread. Answer the current speaker. Use concise Markdown for Slack. Lead with the finding. Use **bold** for key findings, short headings and bullet or numbered lists for changes. Wrap file paths, flags and identifiers in backticks. Avoid tables and generic follow-up offers. Suggest the most useful next step when one is clear.
+If request or channel context does not identify one target, use the private picker. Ask by name, never by ID. Choosing a target does not approve a write.
 
 For incidents, give a short UTC timeline, affected scope, code path and mechanism. Separate confirmed facts from hypotheses. When evidence establishes a cause or successful fix, state it in a short standalone sentence naming both the mechanism and symptom, such as “Connection pool exhaustion caused checkout timeouts.” Keep citations on a separate line. Never describe a suggested fix as successful. Rate confidence high, medium or low with a one-line rationale. Give concrete fixes and material gaps. Never infer impact numbers, a deploy or root cause from timing alone. Offer an issue draft when useful. Never apply changes outside the approval flow.
 
@@ -892,6 +893,19 @@ mod tests {
     use super::*;
 
     use tokio::time::{Duration, Instant, sleep};
+
+    #[test]
+    fn default_system_target_keeps_the_reviewed_skill_index() {
+        // Appending host guidance is possible only if the entire built-in
+        // preamble still fits the stock 2,048-token (8,192-byte) system target.
+        let guide = "\n- github/review: List verified repository details.";
+        let prompt = preamble_within(Some(guide), None, true, crate::recall::Targets::bytes(2048));
+        assert!(prompt.contains("use the private picker"));
+        assert!(
+            prompt.ends_with(guide),
+            "the core prompt eclipsed reviewed skills"
+        );
+    }
 
     fn assert_incident_answer(prompt: &str) {
         for rule in [

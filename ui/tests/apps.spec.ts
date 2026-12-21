@@ -93,6 +93,7 @@ type Post = {
 };
 type Api = {
   apps: AppsResponse;
+  pawsNotifications: "available" | "pending" | "connected" | "server_managed";
   set: (state: AppState) => void;
   /** Queue an expected POST. Every queued POST must arrive, in order, with this body. */
   expect: (post: Partial<Post> & { path: string; body: object | null }) => void;
@@ -104,6 +105,7 @@ const test = base.extend<{ api: Api }>({
     const failures: string[] = [];
     const posts: Post[] = [];
     const api: Api = {
+      pawsNotifications: "available",
       apps: {
         version: 1,
         connection: "shared",
@@ -178,6 +180,10 @@ const test = base.extend<{ api: Api }>({
       if (path === "/api/apps/installs")
         return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
       if (path === "/api/apps/setup") return route.fulfill({ json: api.apps });
+      if (/^\/api\/apps\/setup\/[^/]+\/mcp-skills\/approved$/.test(path))
+        return route.fulfill({ json: { approved: [] } });
+      if (/^\/api\/apps\/(?:paws|queue)\/notifications$/.test(path))
+        return route.fulfill({ json: { state: api.pawsNotifications } });
       return reject();
     });
     await use(api);
@@ -197,6 +203,111 @@ const picker = (page: Page, label: string) =>
   page.getByRole("button", { name: new RegExp("^" + label + ":") });
 const shot = (page: Page, name: string) =>
   page.screenshot({ path: "test-results/screenshots/" + name + ".png", fullPage: true });
+
+test("Paws connects notifications using only a one-time code and reloads status", async ({
+  page,
+  api,
+}) => {
+  const archive = JSON.parse(
+    readFileSync(resolve(process.cwd(), "../extensions/paws/paws.hoot"), "utf8"),
+  ) as { "manifest.json": { setup: SetupManifest } };
+  const paws = archive["manifest.json"].setup.plugins[0]!;
+  api.apps.plugins.push(state(paws));
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  await card(page, "Paws")
+    .getByRole("button", { name: /set up|connect/i })
+    .click();
+  const drawer = page.getByRole("dialog", { name: "Manage Paws" });
+  const notifications = drawer.getByRole("region", { name: "Paws notifications" });
+  const code = notifications.getByLabel("One-time setup code");
+  await expect(code).toHaveAttribute("type", "password");
+  await expect(code).toHaveValue("");
+  await shot(page, "paws-notifications-setup");
+  const token = "paws-whs1.01ARZ3NDEKTSV4RRFFQ69G5FAV." + "a".repeat(43);
+  const path = "apps/paws/notifications";
+  await code.fill(" " + token + " ");
+  api.expect({
+    path,
+    body: { setupToken: token },
+    status: 409,
+    response: { error: "Paws is still verifying the callback." },
+    after: () => {
+      api.pawsNotifications = "pending";
+    },
+  });
+  await notifications.getByRole("button", { name: "Connect notifications" }).click();
+  await expect(notifications.getByText("Paws is still verifying the callback.")).toBeVisible();
+  await notifications.getByRole("button", { name: "Check connection" }).click();
+  await expect(notifications.getByText("Setup pending")).toBeVisible();
+  await expect(code).toHaveValue(" " + token + " ");
+  api.expect({
+    path,
+    body: { setupToken: token },
+    response: {
+      workspaceId: "workspace",
+      projectId: "project",
+      subscriptionId: "subscription",
+      revision: 2,
+    },
+    after: () => {
+      api.pawsNotifications = "connected";
+    },
+  });
+  await notifications.getByRole("button", { name: "Retry connection" }).click();
+  await expect(notifications.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(code).toHaveCount(0);
+  await page.reload();
+  await expect(notifications.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(code).toHaveCount(0);
+  await shot(page, "paws-notifications-connected");
+});
+
+test("a second reviewed declaration reuses notification setup without Paws naming", async ({
+  page,
+  api,
+}) => {
+  api.apps.plugins.push(
+    state({
+      ...entry("sample_agent"),
+      id: "queue",
+      display_name: "Queue",
+      auth: [],
+      actions: [],
+      sections: [],
+      sources: [],
+      notification_setup: {
+        protocol: "paws_project_webhook_v1",
+        origin_operation: "verify_origin",
+        title: "Queue updates",
+        description: "Receive Queue delivery events.",
+        instructions: "Copy a setup code from the Queue admin page.",
+        action_credentials_label: "Queue actions",
+      },
+    }),
+  );
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  await card(page, "Queue")
+    .getByRole("button", { name: /set up|connect/i })
+    .click();
+  const panel = page.getByRole("region", { name: "Queue updates" });
+  await expect(panel.getByText("Receive Queue delivery events.")).toBeVisible();
+  await expect(panel.getByText("Copy a setup code from the Queue admin page.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Queue actions" })).toHaveCount(0);
+  await expect(panel.getByLabel("One-time setup code")).toHaveValue("");
+  await expect(panel.getByText(/Paws/)).toHaveCount(0);
+  const code = "temporary-code-from-compatible-queue";
+  await panel.getByLabel("One-time setup code").fill(code);
+  api.expect({
+    path: "apps/queue/notifications",
+    body: { setupToken: code },
+    response: { revision: 2 },
+  });
+  await panel.getByRole("button", { name: "Connect notifications" }).click();
+  await expect(panel.getByText("Connected", { exact: true })).toBeVisible();
+});
 
 test("installed pixel icons render without a network request", async ({ page, api }) => {
   const app = api.apps.plugins.find((p) => p.setup.id === "beacon_ops")!;
@@ -1536,4 +1647,79 @@ test("configure and review the exact Paws server before installing a reusable ar
   });
   await button(page, "Approve install").click();
   await expect(button(page, "Approve install")).toHaveCount(0);
+});
+
+test("admin approves exact MCP skill text with an existing read prerequisite, then revokes", async ({
+  page,
+  api,
+}) => {
+  const app = saved();
+  api.set({ ...app, mcp_skill_preview: true });
+  await page.goto("/?app=sample_agent");
+  const skills = page.getByRole("region", { name: "MCP skills" });
+  await expect(skills.getByRole("heading", { name: "MCP skills" })).toBeVisible();
+  const uri = "skill://example/incident-guide/SKILL.md";
+  api.expect({
+    path: "apps/setup/sample_agent/mcp-skills/list",
+    body: { schema_revision: REV },
+    response: {
+      skills: [
+        {
+          uri,
+          name: "incident-guide",
+          description: "Read the incident response checklist.",
+          reviewable: true,
+        },
+        {
+          uri: "skill://example/tool-scripts/SKILL.md",
+          name: "tool-scripts",
+          description: "This manifest contains supporting files.",
+          reviewable: false,
+        },
+      ],
+    },
+  });
+  await skills.getByRole("button", { name: "Discover skills" }).click();
+  await expect(skills.getByRole("button", { name: "Unsupported format" })).toBeDisabled();
+  const text =
+    '# Incident guide\n\nCheck the incident timeline before escalating.\n\n<img src="https://not-fetched.example.test/track.png">';
+  const receipt = "11111111-1111-4111-8111-111111111111";
+  const sha256 = "c".repeat(64);
+  const tool = "sample_agent_lookup";
+  api.expect({
+    path: "apps/setup/sample_agent/mcp-skills/preview",
+    body: { schema_revision: REV, uri },
+    response: {
+      preview: { uri, name: "incident-guide", sha256, instructions: text },
+      receipt,
+      read_tools: [{ name: tool }],
+    },
+  });
+  await skills.getByRole("button", { name: "Preview skill" }).click();
+  const preview = skills.getByRole("region", { name: "Verified skill preview" });
+  await expect(preview.locator("pre")).toHaveText(text);
+  await expect(preview.locator("img, script, a")).toHaveCount(0);
+  await expect(preview.getByText("Not approved.", { exact: false })).toBeVisible();
+  const approve = preview.getByRole("button", { name: "Approve this snapshot" });
+  await expect(approve).toBeDisabled();
+  await preview.getByLabel("Existing read tool required").selectOption(tool);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await skills.screenshot({ path: "test-results/screenshots/mcp-skill-approve-desktop.png" });
+  api.expect({
+    path: "apps/setup/sample_agent/mcp-skills/approve",
+    body: { receipt, sha256, read_tool: tool },
+    response: { approved: [{ id: receipt, uri, name: "incident-guide", sha256, read_tool: tool }] },
+  });
+  await approve.click();
+  await expect(preview).toHaveCount(0);
+  const approved = skills.getByRole("region", { name: "Approved snapshots" });
+  await expect(approved).toContainText("requires " + tool);
+  api.expect({
+    path: "apps/setup/sample_agent/mcp-skills/revoke",
+    body: { id: receipt },
+    response: { approved: [] },
+  });
+  await approved.getByRole("button", { name: "Revoke snapshot" }).click();
+  await expect(approved).toHaveCount(0);
+  await expect(skills.getByRole("status")).toHaveText("Snapshot revoked.");
 });

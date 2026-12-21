@@ -76,6 +76,7 @@ pub(super) struct Pause {
     attempts: usize,
     /// The live registrations and the run's offer that select each round's tools.
     select: Option<(ToolServerHandle, Arc<Offer>)>,
+    imports: Option<(Arc<Offer>, plugin::Dispatch)>,
 }
 impl Pause {
     pub(super) fn new(
@@ -88,7 +89,17 @@ impl Pause {
             notes,
             attempts,
             select,
+            imports: None,
         }
+    }
+
+    pub(super) fn guard_imports(
+        mut self,
+        offer: Arc<Offer>,
+        dispatch: Option<plugin::Dispatch>,
+    ) -> Self {
+        self.imports = dispatch.map(|dispatch| (offer, dispatch));
+        self
     }
 
     /// Rig intersects this allow-list with any other hook's, then advertises
@@ -109,6 +120,12 @@ impl AgentHook for Pause {
         _: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
+        if let Some((offer, dispatch)) = &self.imports
+            && let Err(error) = offer.check_imports(dispatch).await
+        {
+            dispatch.mark_failure(error);
+            return CompletionCallAction::stop("Imported MCP reference is no longer approved");
+        }
         let mut run = AgentRun::new(event.prompt.clone())
             .with_history(event.history.iter().cloned())
             .max_turns(self.attempts);
@@ -214,6 +231,10 @@ pub(super) fn seal(
     budget: &openrouter::Budget,
     offer: &Offer,
 ) -> Option<String> {
+    if offer.imported_used() {
+        // A paused write cannot carry externally imported text into a resumed turn.
+        return None;
+    }
     let mut limits = input.limits;
     limits.duration = input.deadline.saturating_duration_since(Instant::now());
     let (run, binding) = notes.pending.take()?;

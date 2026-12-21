@@ -29,4 +29,14 @@ export default defineSetup({
   ],
   sections: [],
   actions: { test: { operation: "connection" } },
+  notificationSetup: {
+    protocol: "paws_project_webhook_v1",
+    originOperation: "connection",
+    title: "Paws notifications",
+    description:
+      "Connect Paws updates for work Hoot links to a Slack requester. Questions and review-ready pull requests can reach that person privately.",
+    instructions:
+      "Create a setup code in Paws under Workspace → Webhooks, then paste it below. This doesn’t change what Hoot can do in a channel.",
+    actionCredentialsLabel: "Issue actions",
+  },
 });

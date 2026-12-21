@@ -1,5 +1,7 @@
 //! Hoot enforces operation and login policy. Rig and rmcp own the MCP client.
 mod hosted;
+pub(crate) mod skill_host;
+pub(crate) mod skill_review;
 pub(super) use hosted::hosted;
 pub(super) const AUTO: &str = "auto";
 pub(super) const SDK_VERSION: &str = "2026-07-28";

@@ -212,6 +212,45 @@ function clarify(clarification) {
   return done({ clarification });
 }
 
+/** Display-only text for a choice. The value remains the exact key or ID. */
+function choiceName(value) {
+  return Array.from(
+    label(value)
+      .replace(/\p{Cf}/gu, "")
+      .replaceAll("<", "‹")
+      .replaceAll(">", "›")
+      .trim(),
+  )
+    .slice(0, 30)
+    .join("");
+}
+
+function teamChoice(row) {
+  const value = label(row.key);
+  check(/^[A-Z0-9]{1,32}$/.test(value));
+  const name = row.name == null ? "" : choiceName(row.name);
+  return { label: name ? name + " (" + value + ")" : value, value };
+}
+
+function projectChoice(row) {
+  const value = uuid(row.id);
+  const name = choiceName(row.name);
+  return { label: name ? name + " (" + value + ")" : value, value };
+}
+
+function clarifyChoices(question, choices, partial, narrow) {
+  if (!choices.length) return clarify(question);
+  const unique = [...new Map(choices.map((choice) => [choice.value, choice])).values()];
+  if (!partial && unique.length <= 25) return done({ clarification: question, choices: unique });
+  return clarify(
+    question +
+      " Visible matches: " +
+      unique.map((choice) => choice.label).join(", ") +
+      ". " +
+      narrow,
+  );
+}
+
 /**
  * @param {string} operation
  * @param {Record<string, any>} input
@@ -229,7 +268,7 @@ function mutate(operation, input, target, response) {
       ...(input.description != null ? { description: input.description } : {}),
       ...(input.project != null ? { projectId: uuid(target.project) } : {}),
     };
-    if (input.project == null) check(input.team && target.project == null);
+    if (input.project == null) check(target.project == null);
     step = request("issueCreate", { input: fields });
   } else {
     check(input.identifier === target.identifier);
@@ -470,14 +509,24 @@ export default definePlugin({
           });
         }
         if (operation === "Create" && q.project == null) {
-          if (!q.team)
-            return clarify("Which team key should own the issue? A project is optional.");
-          if (!first) return request("team", { key: q.team });
-          if (!rows(first.teams).length)
-            return clarify("Which visible Linear team key should I use?");
+          if (!first)
+            return q.team == null
+              ? request("setup_teams", { limit: 26, after: null })
+              : request("team", { key: q.team });
+          const visible = rows(first.teams);
+          if (!visible.length)
+            return clarify("I couldn't find a visible Linear team. Which team key should I use?");
+          if (q.team == null && (visible.length !== 1 || more(first.teams)))
+            return clarifyChoices(
+              "Which team should own the issue? A project is optional.",
+              visible.map(teamChoice),
+              more(first.teams),
+              "There may be more teams. List teams or give an exact team key.",
+            );
+          const team = q.team ?? teamChoice(visible[0]).value;
           return done({
-            team: q.team,
-            team_id: matchingId(first.teams, "key", q.team),
+            team,
+            team_id: matchingId(visible, "key", team),
             project: null,
           });
         }
@@ -485,18 +534,37 @@ export default definePlugin({
         let selected = "";
         if (q.project != null) {
           const selector = label(q.project);
-          const filter = valid(selector)
+          const exact = valid(selector)
             ? { id: { eq: selector } }
             : { name: { eqIgnoreCase: selector } };
+          const team = operation === "Create" ? q.team : null;
+          const filter = {
+            ...exact,
+            ...(team != null ? { accessibleTeams: { some: { key: { eq: team } } } } : {}),
+          };
           if (!first) return request("project", { filter });
           const choices = rows(first.projects);
+          for (const choice of choices) {
+            check(
+              valid(selector)
+                ? uuid(choice.id) === selector
+                : label(choice.name).toLowerCase() === selector.toLowerCase(),
+            );
+            if (team != null) {
+              const teams = Array.isArray(choice.teams) ? choice.teams : rows(choice.teams);
+              check(teams.some((t) => t.key === team));
+            }
+          }
           if (choices.length !== 1 || more(first.projects)) {
-            const options = choices.map((p) => label(p.name) + " (" + uuid(p.id) + ")");
-            return clarify(
-              options.length
-                ? "Which Linear project should I use? Please specify a name or ID. Matches include " +
-                    options.join(", ")
-                : "I couldn’t find a matching Linear project. Which accessible project should I use?",
+            if (!choices.length)
+              return clarify(
+                "I couldn't find a matching Linear project. Which accessible project should I use?",
+              );
+            return clarifyChoices(
+              "Which Linear project should I use? Please specify a name or ID.",
+              choices.map(projectChoice),
+              more(first.projects),
+              "There may be more projects. List projects or give an exact project ID.",
             );
           }
           const p = choices[0];
@@ -511,11 +579,12 @@ export default definePlugin({
             const onlyTeam = details.teams.length === 1 && !details.more_teams;
             const team = q.team ?? (onlyTeam ? details.teams[0] : null);
             if (!details.teams.includes(team)) {
-              return clarify(
-                "Which team should own the issue in " +
-                  details.name +
-                  "? Visible team keys: " +
-                  JSON.stringify(details.teams),
+              const teams = Array.isArray(p.teams) ? p.teams : rows(p.teams);
+              return clarifyChoices(
+                "Which team should own the issue in " + choiceName(details.name) + "?",
+                teams.map(teamChoice),
+                details.more_teams,
+                "There may be more teams. List teams or give an exact team key.",
               );
             }
             return done({
