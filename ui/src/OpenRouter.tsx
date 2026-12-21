@@ -307,7 +307,7 @@ function IndependentReviewSettings() {
             </button>
           </fieldset>
           <Notice error={error} message="" good={false} />
-          {error && (
+          {Boolean(error) && (
             <button type="button" className="link" onClick={() => void reload()}>
               Reload settings
             </button>
