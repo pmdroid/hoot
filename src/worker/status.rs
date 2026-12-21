@@ -48,6 +48,19 @@ pub(crate) async fn reconcile(app: &App, job: &Job) -> Result<()> {
     Ok(())
 }
 
+/// The local paused bit also suppresses a shared answer after a privately
+/// delivered terminal clarification. Distinguish it from a parked receipt.
+pub(super) async fn cancelled_without_continuation(app: &App, job: &Job) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM queue_runs
+         WHERE id=$1 AND stage='cancelled' AND mcp_ticket IS NULL)",
+    )
+    .bind(job.id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap_or(false)
+}
+
 pub(crate) async fn current_waiting(app: &App, job: &Job) -> bool {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM queue_runs WHERE id=$1 AND token=$2

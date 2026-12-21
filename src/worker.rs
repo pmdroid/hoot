@@ -907,7 +907,16 @@ async fn guarded_read(app: &App, job: &Job) -> Result<Result<Read>> {
         );
     }
     if job.paused.load(std::sync::atomic::Ordering::Acquire) {
-        return answer; // The parking path owns the suspended state after releasing the lease.
+        // A durable picker or login parks the run and owns its suspended
+        // status. A text-only clarification also short-circuits model
+        // processing, but cancels the run instead of parking it. Clear its
+        // busy label after the progress updater has stopped, without touching
+        // another run's indicator in the same thread.
+        if status::cancelled_without_continuation(app, job).await && !other_active(app, job).await {
+            let _ = cosmetic_status(app, job, "").await;
+            let _ = status::reconcile(app, job).await;
+        }
+        return answer;
     }
     if status::current_waiting(app, job).await {
         let _ = crate::plan::waiting(app, job).await;
