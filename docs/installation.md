@@ -707,3 +707,28 @@ Migration 0061 extends the existing paused-run receipt with requester-private ch
 It needs no new runtime table grants. Interactive choices use the same Slack DM scopes as private approvals (`im:write` and `chat:write`). Hoot posts one durable DM, binds its receipt to the original run, and resumes only from the requester’s selection. If private DM delivery cannot be attempted, Hoot can show the choice labels in a requester-only notice. An uncertain send is never repeated.
 Stop newer replicas before `migrations/rollback/0061_structured_plugin_choices.sql`; the
 rollback cancels pending choices and preserves ordinary URL sign-in continuations.
+
+
+### Native MCP follow-up tool suggestions
+
+Migration 0082 keeps up to three hashes of tools used per authorized native read
+run. A follow-up can reserve one slot inside the existing discovery limit for
+a prior tool from the same requester and exact reviewed connection. Hoot only
+uses a confirmed, retained turn; forgetting it, revoking its grant, changing the
+scope, or rotating the connection removes the suggestion. The tool still has to
+pass the current run's full read checks. The hint cannot execute the tool by itself.
+
+For deployments with separate schema owner and runtime roles, grant only function
+execution to the database role running the workers. Do not grant direct access to
+native credential, catalog, grant or delivery tables for this feature.
+
+```sql
+GRANT EXECUTE ON FUNCTION
+    public.hoot_native_mcp_record_tool(uuid,uuid,uuid,text),
+    public.hoot_native_mcp_recent_tools(uuid,uuid,uuid)
+TO hoot_runtime;
+```
+
+Replace `hoot_runtime` with the actual runtime role. Without these optional
+grants, Hoot continues to use ordinary BM25 discovery. Rollback 0082 discards only
+these ranking hints, not approved connections, answers or delivery receipts.
