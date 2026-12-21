@@ -424,8 +424,15 @@ async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review
         id = new_id;
         a = Attempt::get(&mut tx, &app, id).await?;
     }
-    let data = serde_json::from_slice(&a.payload).map_err(|_| stale())?;
+    let data: Value = serde_json::from_slice(&a.payload).map_err(|_| stale())?;
     let destination_field = destination::field(&data);
+    let prior: Option<Value> = a
+        .prior
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()
+        .map_err(|_| stale())?;
+    let model = model_text::review(&data, prior.as_ref());
     let saved: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM plugin_settings WHERE team_id=$1 AND plugin_id=$2)",
     )
@@ -437,7 +444,7 @@ async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review
     Ok(Json(
         json!({"saved":saved,"id":id,"destinationField":destination_field,"plugin":a.plugin_id,"revision":a.expected,"action":a.action(),"digest":a.digest,"source":a.source,"priorSource":a.previous_source,"evidence":a.evidence,
         "callback":broker::oauth::redirect_uri(&app.config.public_url, &a.plugin_id),
-        "candidate":describe(&a.payload)?,"prior":a.prior.as_deref().map(describe).transpose()?}),
+        "candidate":describe(&a.payload)?,"prior":a.prior.as_deref().map(describe).transpose()?,"model":model}),
     ))
 }
 

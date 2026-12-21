@@ -16,6 +16,7 @@ mod release;
 pub(crate) mod updates;
 pub use updates::scheduler;
 mod destination;
+mod model_text;
 mod snapshot;
 mod upgrades;
 pub use snapshot::listen;

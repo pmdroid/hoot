@@ -1239,10 +1239,41 @@ test("installed app shows worker lag, refused channel access and rollback change
       digest: "first",
       candidate,
       prior,
+      model: [
+        {
+          id: "provider:instructions",
+          kind: "provider",
+          group: "Provider notes",
+          label: "Instructions added to every run that offers its tools",
+          text: m.tools.providers[0].instructions,
+          bytes: m.tools.providers[0].instructions.length,
+          status: "changed",
+          previous: "Older provider note.",
+        },
+        {
+          id: "tool:queue_old:description",
+          kind: "tool",
+          group: "queue_old",
+          label: "Description",
+          text: null,
+          bytes: 0,
+          status: "removed",
+          previous: "Text of a tool this version drops.",
+        },
+      ],
     },
   });
   await button(page, "Review rollback").click();
   await expect(page.getByText("Removed · Destination https://extra.example")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Text the model will see" })).toBeVisible();
+  await expect(page.getByText("1 changed · 0 added · 1 removed")).toBeVisible();
+  const instructions = page.locator('[data-model-text="provider:instructions"]');
+  await expect(instructions.getByText("Changed", { exact: true })).toBeVisible();
+  await expect(instructions.getByText("Older provider note.")).toBeVisible();
+  await expect(instructions.getByText(m.tools.providers[0].instructions)).toBeVisible();
+  const dropped = page.locator('[data-model-text="tool:queue_old:description"]');
+  await expect(dropped.getByText("Removed", { exact: true })).toBeVisible();
+  await expect(dropped.getByText("Text of a tool this version drops.")).toBeVisible();
   await expect(button(page, "Approve rollback")).toBeDisabled();
   await page.getByLabel(/I approve these capabilities/).check();
   api.expect({

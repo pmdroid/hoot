@@ -1109,6 +1109,7 @@ main:has(.plugin-install-review) > .dashboard-page-heading { display: none }
 .install-review-list { display: grid; gap: 12px; list-style: none; padding: 0 }
 .install-review-list > li + li { border-top: 1px solid var(--line); padding-top: 12px }
 .install-review-fingerprint { background: var(--base); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px }
+.install-review-text { max-height: 14rem; overflow: auto; margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--base); border: 1px solid var(--line); border-radius: 8px; font-size: .86em }
 .install-review-fingerprint > div { min-width: 0 }
 .install-review-fingerprint code { overflow-wrap: anywhere; user-select: all }
 .plugin-install-review .stack > button, .plugin-install-review .tight > button { justify-self: start }
