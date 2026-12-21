@@ -5,7 +5,7 @@ use crate::broker::mcp::{
     skill_host,
     skill_review::{Installation, Review, uri_name},
 };
-use crate::{ApiError, App, auth};
+use crate::{ApiError, App, auth, mcp_skill_store as skills};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json,
@@ -15,6 +15,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use uuid::Uuid;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,7 +125,7 @@ async fn open(
     actor: Arc<auth::Session>,
     plugin: &str,
     revision: &str,
-) -> Result<Review<skill_host::Client>> {
+) -> Result<(Review<skill_host::Client>, Saved)> {
     let found = crate::registry::load(app, None).await?;
     let installed = found.installed.get(plugin).context("inactive MCP plugin")?;
     let entry = found.setup.entry(plugin).context("invalid MCP settings")?;
@@ -151,7 +152,10 @@ async fn open(
         None => broker,
     };
     let client = skill_host::Client::new(broker, plugin.into()).await?;
-    Review::negotiate(client, saved.installation).await
+    Ok((
+        Review::negotiate(client, saved.installation.clone()).await?,
+        saved,
+    ))
 }
 
 async fn read_allowed(app: &App, headers: &HeaderMap) -> Result<Arc<auth::Session>, ApiError> {
@@ -174,6 +178,7 @@ pub(super) async fn list(
     let skills = tokio::time::timeout(Duration::from_secs(10), async {
         open(&app, actor, &plugin, &request.schema_revision)
             .await?
+            .0
             .list()
             .await
     })
@@ -195,15 +200,110 @@ pub(super) async fn preview(
     if uri_name(&request.uri).is_none() {
         return Err(ApiError::bad("Invalid MCP skill URI."));
     }
-    let preview = tokio::time::timeout(Duration::from_secs(10), async {
-        open(&app, actor, &plugin, &request.schema_revision)
-            .await?
-            .preview(&request.uri, &[], &BTreeMap::new())
-            .await
+    let (proposal, pin) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut review, pin) = open(&app, actor, &plugin, &request.schema_revision).await?;
+        Ok::<_, anyhow::Error>((
+            review.preview(&request.uri, &[], &BTreeMap::new()).await?,
+            pin,
+        ))
     })
     .await
     .map_err(|_| Error::Unavailable)?
     .map_err(|_| Error::Unavailable)?;
-    auth::require(&app, &headers, true).await?;
-    Ok(Json(json!({"preview": preview})))
+    let actor = auth::require(&app, &headers, true).await?;
+    let tools = crate::registry::load(&app, None)
+        .await?
+        .tools
+        .mcp_skill_tools(&plugin);
+    let receipt = skills::draft(
+        &app,
+        &actor,
+        &proposal,
+        skills::Pin {
+            bundle: &pin.digest,
+            setup: &pin.schema,
+            settings_revision: pin.settings_revision,
+            credential_revision: pin.credential_revision,
+        },
+    )
+    .await?;
+    Ok(Json(
+        json!({"preview": proposal, "receipt": receipt, "read_tools": tools}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Approve {
+    receipt: Uuid,
+    sha256: String,
+    read_tool: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Revoke {
+    id: Uuid,
+}
+
+pub(super) async fn approved(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    auth::require(&app, &headers, false).await?;
+    Ok(Json(
+        json!({"approved": skills::approved(&app, Some(&plugin)).await?}),
+    ))
+}
+
+pub(super) async fn approve(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    body: Body<Approve>,
+) -> Response {
+    let actor = read_allowed(&app, &headers).await?;
+    let request = parse(body)?;
+    if request.sha256.len() != 64
+        || !request
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(ApiError::bad("Invalid MCP skill digest."));
+    }
+    let found = crate::registry::load(&app, None).await?;
+    let tool = found
+        .tools
+        .mcp_skill_tools(&plugin)
+        .into_iter()
+        .find(|tool| tool.name == request.read_tool)
+        .ok_or_else(|| ApiError::bad("Choose an existing reviewed MCP read tool."))?;
+    skills::approve(
+        &app,
+        &actor,
+        &plugin,
+        request.receipt,
+        &request.sha256,
+        &tool,
+    )
+    .await?;
+    Ok(Json(
+        json!({"approved": skills::approved(&app, Some(&plugin)).await?}),
+    ))
+}
+
+pub(super) async fn revoke(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    body: Body<Revoke>,
+) -> Response {
+    let actor = auth::require(&app, &headers, true).await?;
+    let request = parse(body)?;
+    skills::revoke(&app, &actor, &plugin, request.id).await?;
+    Ok(Json(
+        json!({"approved": skills::approved(&app, Some(&plugin)).await?}),
+    ))
 }
