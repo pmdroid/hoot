@@ -70,16 +70,6 @@ jobs:
         working-directory: ui
       - run: npm run typecheck && npm test
         working-directory: ui
-        env:
-          HOOT_INLINE_MCP_OAUTH_SHOT: ${{ github.event.pull_request.number == 264 && 'test-results/mcp-inline-oauth-desktop.png' || '' }}
-      - name: Upload manual OAuth desktop evidence
-        if: github.event.pull_request.number == 264
-        uses: actions/upload-artifact@v4
-        with:
-          name: mcp-inline-oauth-desktop
-          path: ui/test-results/mcp-inline-oauth-desktop.png
-          if-no-files-found: error
-          retention-days: 14
 
   embedded-upgrades:
     runs-on: ubuntu-24.04
