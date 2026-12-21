@@ -1,4 +1,6 @@
 import { AppDetailsDialog } from "./AppDetailsDialog";
+import { McpDirectory, McpSavedConnections, useMcpConnections } from "./McpConnections";
+import { McpOAuthApps, useNativeMcpOAuth } from "./McpOAuthApps";
 import { useBrowserTraversal } from "./navigation";
 import { useNavigate } from "react-router";
 import { useEffect, useRef, useState } from "react";
@@ -6,7 +8,7 @@ import { AppCards, AppSetup, useApps } from "./AppSetup";
 import { GrantEditor, type GrantEditorProps } from "./Channels";
 import { SearchField, StatusPill } from "./controls";
 import { appName, appSource } from "./appPresentation";
-import { Guide, Heading, Notice, PluginMark, useDashboard } from "./shared";
+import { Guide, Heading, Mark, Notice, PluginMark, useDashboard } from "./shared";
 import {
   CATEGORY_LABELS,
   action,
@@ -285,6 +287,13 @@ export function Connections() {
     () => new URLSearchParams(location.search).get("connection") ?? undefined,
   );
   const [adding, setAdding] = useState(false);
+  const [addingMcp, setAddingMcp] = useState(false);
+  const [managingMcpOAuth, setManagingMcpOAuth] = useState(false);
+  const [mcpMessage, setMcpMessage] = useState("");
+  const canManageMcp = session.role === "owner" || session.role === "admin";
+  const mcp = useMcpConnections(canManageMcp);
+  const mcpOAuth = useNativeMcpOAuth(canManageMcp && mcp.state === "ready");
+  const addDrawer = useRef<HTMLElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const restore = useRef<HTMLElement | null>(null);
   const core: ConnectionRow[] = [
@@ -350,6 +359,8 @@ export function Connections() {
     void route("/?" + params);
     setDrawer(key);
     setAdding(false);
+    setAddingMcp(false);
+    setManagingMcpOAuth(false);
   }
   function close() {
     const params = new URLSearchParams(location.search);
@@ -359,24 +370,51 @@ export function Connections() {
     setDrawer(undefined);
     restore.current?.focus();
   }
+  function closeAdd() {
+    setAdding(false);
+    setAddingMcp(false);
+    setManagingMcpOAuth(false);
+    addButton.current?.focus();
+    requestAnimationFrame(() => addButton.current?.focus());
+  }
+  useEffect(() => {
+    if (adding && !addingMcp) addDrawer.current?.querySelector<HTMLElement>("button")?.focus();
+  }, [adding, addingMcp]);
   useBrowserTraversal(() => {
     setDrawer(new URLSearchParams(location.search).get("connection") ?? undefined);
   });
   useEffect(() => {
     if (!drawer && !adding) return;
-    function escape(event: KeyboardEvent) {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      if (drawer) close();
-      else {
-        setAdding(false);
-        addButton.current?.focus();
+    function handleKey(event: KeyboardEvent) {
+      if (event.key === "Escape" && !busy) {
+        event.preventDefault();
+        if (drawer) close();
+        else closeAdd();
+      }
+      if (event.key !== "Tab" || !adding || !addDrawer.current) return;
+      const items = [
+        ...addDrawer.current.querySelectorAll<HTMLElement>(
+          "a[href],button:not(:disabled),input:not(:disabled),select:not(:disabled)",
+        ),
+      ].filter((item) => item.offsetParent !== null);
+      const first = items[0];
+      const last = items.at(-1);
+      if (!first) event.preventDefault();
+      else if (!addDrawer.current.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
       }
     }
-    document.addEventListener("keydown", escape);
-    return () => document.removeEventListener("keydown", escape);
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- Close the current drawer; URL state is the source.
-  }, [drawer, adding]);
+  }, [drawer, adding, busy]);
   const drawerRow = rows.find((row) => row.key === drawer);
   const savedGrants = drawerRow
     ? settings.plugins?.find(
@@ -477,6 +515,8 @@ export function Connections() {
           </div>
         )}
       </div>
+      {mcpMessage && <p role="status">{mcpMessage}</p>}
+      <McpSavedConnections model={mcp} hasOAuth={!!mcpOAuth.data} />
       {pendingAccess && (
         <div className="between divider">
           <p>New channel access needs review before it is shared.</p>
@@ -574,54 +614,99 @@ export function Connections() {
         <div
           className="drawer-backdrop"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) {
-              setAdding(false);
-              addButton.current?.focus();
-            }
+            if (event.target === event.currentTarget && !busy) closeAdd();
           }}
         >
-          <aside className="drawer" role="dialog" aria-modal="true" aria-label="Add connection">
-            <div className="between">
-              <h2>Add connection</h2>
+          <aside
+            ref={addDrawer}
+            className="drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label={
+              managingMcpOAuth ? "MCP OAuth apps" : addingMcp ? "Add MCP server" : "Add connection"
+            }
+          >
+            <div className="between connections-drawer-title">
+              <h2>
+                {managingMcpOAuth
+                  ? "MCP OAuth apps"
+                  : addingMcp
+                    ? "Add MCP server"
+                    : "Add connection"}
+              </h2>
               <button
                 type="button"
                 className="link"
                 aria-label="Close"
-                onClick={() => {
-                  setAdding(false);
-                  addButton.current?.focus();
-                }}
+                onClick={closeAdd}
+                disabled={busy}
               >
                 ×
               </button>
             </div>
-            <p>Choose a service to set up.</p>
-            <div className="stack">
-              {rows
-                .filter((row) => row.hasSetup)
-                .map((row) => (
-                  <button
-                    key={row.key}
-                    type="button"
-                    className="button connections-service"
-                    onClick={() => select(row.key, addButton.current)}
-                  >
-                    <PluginMark name={row.name} icon={row.icon} />
-                    <span>{row.name}</span>
-                    <span aria-hidden="true">›</span>
-                  </button>
-                ))}
-              <button
-                type="button"
-                className="button primary"
-                onClick={() => {
-                  setAdding(false);
-                  navigate("plugins");
+            {managingMcpOAuth ? (
+              <McpOAuthApps model={mcpOAuth} onBack={() => setManagingMcpOAuth(false)} />
+            ) : addingMcp ? (
+              <McpDirectory
+                available={mcp.state === "ready"}
+                oauthApps={mcpOAuth.data?.applications}
+                onManageOAuth={() => setManagingMcpOAuth(true)}
+                onBack={() => setAddingMcp(false)}
+                onSave={(row) => {
+                  mcp.add(row);
+                  setMcpMessage(
+                    row.status === "needs_authorization"
+                      ? "MCP settings saved. Authorize this server in the list below."
+                      : "MCP settings saved. No channel access was granted.",
+                  );
+                  closeAdd();
                 }}
-              >
-                Manage plugins
-              </button>
-            </div>
+              />
+            ) : (
+              <>
+                <p>Choose a service to set up.</p>
+                <div className="stack">
+                  {canManageMcp && (
+                    <button
+                      type="button"
+                      className="button connections-service"
+                      onClick={() => {
+                        setMcpMessage("");
+                        setAddingMcp(true);
+                      }}
+                    >
+                      <Mark name="apps" />
+                      <span>MCP server</span>
+                      <span aria-hidden="true">›</span>
+                    </button>
+                  )}
+                  {rows
+                    .filter((row) => row.hasSetup)
+                    .map((row) => (
+                      <button
+                        key={row.key}
+                        type="button"
+                        className="button connections-service"
+                        onClick={() => select(row.key, addButton.current)}
+                      >
+                        <PluginMark name={row.name} icon={row.icon} />
+                        <span>{row.name}</span>
+                        <span aria-hidden="true">›</span>
+                      </button>
+                    ))}
+                  <button
+                    type="button"
+                    className="button primary"
+                    onClick={() => {
+                      closeAdd();
+                      navigate("plugins");
+                    }}
+                  >
+                    Manage plugins
+                  </button>
+                </div>
+              </>
+            )}
           </aside>
         </div>
       )}

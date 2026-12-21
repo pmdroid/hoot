@@ -28,11 +28,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LATEST: ProtocolVersion = ProtocolVersion::V_2026_07_28;
-const PREVIOUS: ProtocolVersion = ProtocolVersion::V_2025_11_25;
+pub(super) const LATEST: ProtocolVersion = ProtocolVersion::V_2026_07_28;
+pub(super) const PREVIOUS: ProtocolVersion = ProtocolVersion::V_2025_11_25;
 // Limit both discovery and initialize. The SDK default also accepts older
 // revisions. The server cannot initiate agent calls or approve its own input.
-struct HootClient(ClientConfig);
+pub(super) struct HootClient(pub(super) ClientConfig);
 impl rmcp::Service<RoleClient> for HootClient {
     fn get_info(&self) -> ClientConfig {
         self.0.clone()
@@ -196,6 +196,70 @@ fn transport_failure(error: ServiceError) -> Failure {
     Failure::Unknown(anyhow!("MCP transport failed"))
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::broker) struct CatalogObservation<'a> {
+    pub reads: &'a super::reads::Reads,
+    pub policy: &'a super::reads::Policy,
+    pub connection: &'a str,
+}
+
+impl CatalogObservation<'_> {
+    async fn collect(
+        &self,
+        declaration: &Declaration,
+        guard: Option<&dyn Guard>,
+        plan: &Planned,
+        connection: &McpConnection,
+        first: Value,
+    ) -> Result<(), Failure> {
+        let mut request = plan.body.clone().ok_or_else(invalid)?;
+        let mut reply = first;
+        let mut seen = std::collections::BTreeSet::new();
+        let first_page = request["params"]["cursor"].is_null();
+        for _ in 0..super::reads::MAX_PAGES {
+            self.reads.observe(
+                self.policy,
+                &plan.plugin,
+                plan.url.as_str(),
+                self.connection,
+                &request,
+                &reply,
+            );
+            // An explicit cursor continuation never starts a second background
+            // walk. Existing plugin functions keep seeing their original page.
+            let Some(cursor) = reply["result"]["nextCursor"].as_str().filter(|cursor| {
+                first_page && !cursor.is_empty() && cursor.len() <= super::reads::MAX_CURSOR_BYTES
+            }) else {
+                return Ok(());
+            };
+            if !seen.insert(cursor.to_owned()) || seen.len() >= super::reads::MAX_PAGES {
+                return Ok(());
+            }
+            if let Some(guard) = guard {
+                guard.check().await.map_err(Failure::Rejected)?;
+                guard
+                    .check_target(&plan.url)
+                    .await
+                    .map_err(Failure::Rejected)?;
+            }
+            request = json!({"method":"tools/list","params":{"cursor":cursor}});
+            let next =
+                serde_json::from_value::<ClientRequest>(request.clone()).map_err(|_| invalid())?;
+            if !matches!(next, ClientRequest::ListToolsRequest(_)) {
+                return Err(invalid());
+            }
+            let page = connection
+                .peer()
+                .send_request(next)
+                .await
+                .map_err(transport_failure)?;
+            reply = json!({"jsonrpc":"2.0","id":1,"result":page});
+            super::check_reply(&reply, declaration)?;
+        }
+        Ok(())
+    }
+}
+
 async fn dispatch(
     d: &Declaration,
     guard: Option<&dyn Guard>,
@@ -203,6 +267,7 @@ async fn dispatch(
     plan: &Planned,
     key: Key,
     end: tokio::time::Instant,
+    watch: Option<CatalogObservation<'_>>,
 ) -> Result<Value, Failure> {
     if let Some(g) = guard {
         g.check().await.map_err(Failure::Rejected)?;
@@ -236,9 +301,26 @@ async fn dispatch(
     if let Some(g) = guard {
         g.check().await.map_err(Failure::Rejected)?;
     }
-    // Send one page or one approved call. Hoot must see input_required before
-    // any continuation, so do not drive follow-up rounds automatically.
     let result = connection.peer().send_request(call).await;
+    // Restore the plugin envelope ID after rmcp correlates the wire response.
+    let reply = match result {
+        Ok(result) => Ok(json!({"jsonrpc":"2.0","id":1,"result":result})),
+        Err(ServiceError::McpError(error)) => Ok(json!({"jsonrpc":"2.0","id":1,"error":error})),
+        Err(error) => Err(transport_failure(error)),
+    }
+    .and_then(|reply| {
+        super::check_reply(&reply, d)?;
+        Ok(reply)
+    });
+    if let (Some(watch), Ok(first)) = (watch, &reply)
+        && body["method"] == "tools/list"
+    {
+        // Discovery is advisory, bounded independently of the plugin's
+        // result, and uses the same MCP peer and guarded credential.
+        let collection = watch.collect(d, guard, plan, &connection, first.clone());
+        let remaining = end.saturating_duration_since(tokio::time::Instant::now());
+        let _ = tokio::time::timeout((remaining / 2).min(Duration::from_secs(4)), collection).await;
+    }
     // Session cleanup cannot change the outcome of a completed write.
     let remaining = end.saturating_duration_since(tokio::time::Instant::now()) / 2;
     let _ = tokio::time::timeout(
@@ -246,14 +328,7 @@ async fn dispatch(
         connection.close(),
     )
     .await;
-    // Restore the plugin envelope ID after rmcp correlates the wire response.
-    let reply = match result {
-        Ok(result) => json!({"jsonrpc":"2.0","id":1,"result":result}),
-        Err(ServiceError::McpError(error)) => json!({"jsonrpc":"2.0","id":1,"error":error}),
-        Err(error) => return Err(transport_failure(error)),
-    };
-    super::check_reply(&reply, d)?;
-    Ok(reply)
+    reply
 }
 
 pub(in crate::broker) async fn hosted(
@@ -262,10 +337,20 @@ pub(in crate::broker) async fn hosted(
     req: reqwest::RequestBuilder,
     plan: &Planned,
 ) -> Result<(Value, String), Failure> {
+    hosted_catalog(d, guard, req, plan, None).await
+}
+
+pub(in crate::broker) async fn hosted_catalog(
+    d: &Declaration,
+    guard: Option<&dyn Guard>,
+    req: reqwest::RequestBuilder,
+    plan: &Planned,
+    watch: Option<CatalogObservation<'_>>,
+) -> Result<(Value, String), Failure> {
     let req = req.build().map_err(|_| invalid())?;
     let key = cache_key(&req, &plan.plugin);
     let end = tokio::time::Instant::now() + plan.timeout;
-    let result = tokio::time::timeout_at(end, dispatch(d, guard, &req, plan, key, end))
+    let result = tokio::time::timeout_at(end, dispatch(d, guard, &req, plan, key, end, watch))
         .await
         .unwrap_or_else(|_| Err(Failure::Unknown(anyhow!("MCP timeout"))));
     if result.is_err()

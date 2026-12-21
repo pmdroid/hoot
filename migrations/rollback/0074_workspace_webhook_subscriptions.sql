@@ -15,5 +15,5 @@ ALTER TABLE paws_webhook_bindings ADD CONSTRAINT paws_webhook_bindings_check CHE
         AND project_id IS NOT NULL AND subscription_revision > 0 AND subscription_revision IS NOT NULL)
 );
 ALTER TABLE paws_notification_events DROP COLUMN project_id;
-DELETE FROM _sqlx_migrations WHERE version = 67;
+DELETE FROM _sqlx_migrations WHERE version = 74;
 COMMIT;
