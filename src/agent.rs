@@ -496,6 +496,12 @@ where
         })
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
+    budget.artifact_requested = tools
+        && !memory_only
+        && !resuming
+        && scope.as_ref().zip(live.as_ref()).is_some_and(|(scope, w)| {
+            !scope.1.scheduled && crate::visuals::directed(&scope.1, &w.reply_mode)
+        });
     if !memory_only && let Some(scope) = scope.as_ref() {
         budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
     }
@@ -629,10 +635,13 @@ where
                 Ok(text) => text,
                 Err(Failure::Revoked) => return Err(Failure::Revoked),
                 Err(err) => {
-                    // Host clarification and a validated text outline remain usable
-                    // even if the caption request failed.
+                    // A validated image, a text outline, or a host clarification
+                    // remain usable even if the final caption request failed.
                     let notes = notes.lock().unwrap();
-                    if !notes.render_failed && notes.clarification.is_none() {
+                    if notes.visual.is_none()
+                        && !notes.render_failed
+                        && notes.clarification.is_none()
+                    {
                         return Err(err);
                     }
                     String::new()

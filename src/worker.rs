@@ -374,15 +374,19 @@ async fn investigate_with_context(
     if !job.scheduled && initial.missing && !queue::history::project::direct(&job.text) {
         return Ok(Read::notice("I couldn't read the original Slack post. Could you paste the alert or share the incident time window?".into()));
     }
+    let mock_requested = crate::visuals::page_requested(&job.text)
+        && !job.scheduled
+        && crate::visuals::directed(job, &queue::live_workspace(app, job).await?.reply_mode);
     let key = settings::run_secret(app, "openrouter", job.scope_revision).await?;
     let mut limits = limits;
     authorized(app, job, &[Operation::ModelInput])
         .await
         .context("job authorization lost")?;
-    match app.providers.model_limits(&key, &job.model).await {
-        Ok((window, output)) => {
-            limits.context = limits.context.min(window.unwrap_or(usize::MAX));
-            limits.model_output = output.unwrap_or(u64::MAX);
+    match app.providers.model_budget(&key, &job.model).await {
+        Ok(model) => {
+            limits.context = limits.context.min(model.context.unwrap_or(usize::MAX));
+            limits.model_output = model.output.unwrap_or(u64::MAX);
+            limits.price_nanos = model.price_nanos;
         }
         Err(_) => {
             return Ok(Read::incomplete(failure_reply(
@@ -461,6 +465,11 @@ async fn investigate_with_context(
                     .await
                     .map(Read::notice);
             }
+            // A page mock is not delivered unless the host actually rendered it.
+            // This also covers exhausted or tool-disabled model recovery.
+            if mock_requested {
+                return Ok(Read::incomplete(crate::visuals::MOCK_NOT_RENDERED.into()));
+            }
             // Generated markup never reaches Slack, even if the model pasted it.
             if (notes.page.is_some() || crate::visuals::requested(&job.text))
                 && crate::artifacts::has_markup(&answer.text)
@@ -514,6 +523,11 @@ async fn investigate_with_context(
                 },
             })
         }
+        Err(Failure::Stopped(Gap::Size)) if mock_requested => Ok(explain(
+            job,
+            Gap::Size,
+            Some(crate::visuals::MOCK_NOT_RENDERED.into()),
+        )),
         Err(Failure::Stopped(gap)) => Ok(explain(job, gap, None)),
         Err(Failure::Missing(provider)) => failed(
             "connection_missing",
@@ -537,6 +551,11 @@ async fn investigate_with_context(
         ),
         Err(Failure::Read(_)) => failed("provider_failed", NO_DATA.into()),
         Err(Failure::Temporary(_)) => Ok(explain(job, Gap::Upstream, None)),
+        Err(Failure::Model) if mock_requested => Ok(explain(
+            job,
+            Gap::Unknown,
+            Some(crate::visuals::MOCK_NOT_RENDERED.into()),
+        )),
         Err(Failure::Model) => Ok(explain(job, Gap::Unknown, None)),
         Err(Failure::Unavailable) => failed("provider_failed", NO_DATA.into()),
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),

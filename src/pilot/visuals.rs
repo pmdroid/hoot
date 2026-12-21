@@ -523,12 +523,23 @@ async fn a_mock_page_gets_layout_facts_and_posts_only_its_corrected_render(
     p.connected().await?;
     *p.renderer.measures.lock().unwrap() = Some((600, 2000));
     let alt = "Sign-up screen with a heading, two fields and a button.";
+    let rows = (1..=12)
+        .map(|id| {
+            format!(
+                "<article class=\"sample\"><h2>Form section {id}</h2><label>Example field {id}</label><p>Helper copy for one synthetic account. This example has no network or external data.</p><button>Save example section {id}</button></article>"
+            )
+        })
+        .collect::<String>();
+    let html = format!(
+        "<main class=\"card\"><h1>Sign up</h1><label>Email</label><p class=\"go\">Continue</p>{rows}</main>"
+    );
+    assert!(html.len() > 2_400);
     let page = |css: &str| {
         batch(&[
             (
                 "artifact_create_html",
                 json!({
-                    "html":"<main class=\"card\"><h1>Sign up</h1><label>Email</label><p class=\"go\">Continue</p></main>",
+                    "html":html,
                     "css":css,
                     "screen":"phone",
                     "alt":alt,
@@ -546,8 +557,12 @@ async fn a_mock_page_gets_layout_facts_and_posts_only_its_corrected_render(
         .lock()
         .unwrap()
         .extend([first, fixed, smart_reply("Here is the sign-up screen.")]);
-    p.mention(1, "U1", "Mock up a phone sign-up screen for me")
-        .await?;
+    p.mention(
+        1,
+        "U1",
+        "Make me an HTML mock of a phone sign-up screen",
+    )
+    .await?;
 
     // Two renders, one upload and one post: only the corrected page is shown.
     assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 2);
@@ -576,6 +591,34 @@ async fn a_mock_page_gets_layout_facts_and_posts_only_its_corrected_render(
             .await?,
         0
     );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn an_unrendered_html_mock_never_pastes_source_into_slack(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let raw = "```html\n<main>Mock placeholder</main>\n```";
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([smart_reply(raw), smart_reply(raw)]);
+    p.mention(1, "U1", "Make me an HTML mock of the issues screen")
+        .await?;
+    p.mention(2, "U1", "Show me the code for my HTML mock")
+        .await?;
+
+    assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 0);
+    assert!(p.posted().is_empty());
+    assert!(p.slack.files.lock().unwrap().is_empty());
+    let sent = p.slack.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].3.contains(crate::visuals::MOCK_NOT_RENDERED));
+    assert!(!sent[0].3.contains("Mock placeholder"));
+    assert!(!sent[0].3.contains("```"));
+    assert!(sent[1].3.contains("Mock placeholder"));
     Ok(())
 }
 
@@ -625,5 +668,44 @@ async fn a_channel_without_the_mockups_permission_gets_the_text_diagram(db: PgPo
             .await?;
     assert_eq!(decisions[1], ("access.allow".into(), "mockups_on".into()));
     assert_eq!(decisions.len(), 2);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn clipped_html_mock_posts_the_png_instead_of_the_partial_markup(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.connected().await?;
+    let mut config = fixtures::config();
+    config.limits = crate::limits::Policy::load(|key| match key {
+        "HOOT_REQUEST_MICRO_USD" => Some("3600000".into()),
+        "HOOT_RUN_MICRO_USD" => Some("36720000".into()),
+        _ => None,
+    })?;
+    p.app.config = Arc::new(config);
+    let mut clipped = smart_reply("<main>Unfinished mock source</main>");
+    clipped["finish_reason"] = json!("length");
+    let create = batch(&[(
+        "artifact_create_html",
+        json!({"html":"<main><h1>Issues</h1><p>Ready for review</p></main>",
+               "screen":"desktop","alt":"Issues overview with a ready item."}),
+    )]);
+    p.providers.choices.lock().unwrap().extend([
+        clipped, create, batch(&[("artifact_render_png", json!({}))]),
+        smart_reply("Here is the issues screen."),
+    ]);
+    p.mention(1, "U1", "Make me an HTML mock of the issues screen").await?;
+    assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(p.slack.files.lock().unwrap().len(), 1);
+    let posts = p.posted();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["blocks"][1]["alt_text"], "Issues overview with a ready item.");
+    assert!(!crate::artifacts::has_markup(&posts[0].to_string()));
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts[1]["tool_choice"]["function"]["name"], "artifact_create_html");
+    assert_eq!(prompts[0]["tools"], prompts[1]["tools"]);
+    assert!(prompts[1]["max_tokens"].as_u64() > prompts[0]["max_tokens"].as_u64());
+    assert!(!prompts[1].to_string().contains("Unfinished mock source"));
     Ok(())
 }

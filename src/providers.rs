@@ -65,6 +65,10 @@ impl Providers for Client {
         anyhow::bail!("unsupported provider")
     }
     async fn model_limits(&self, key: &str, model: &str) -> Result<(Option<usize>, Option<u64>)> {
+        let model = self.window(key, model).await?;
+        Ok((model.context, model.output))
+    }
+    async fn model_budget(&self, key: &str, model: &str) -> Result<crate::ModelBudget> {
         self.window(key, model).await
     }
     async fn models(&self, key: &str) -> Result<Vec<Model>> {
@@ -137,7 +141,7 @@ impl Client {
         let req = request.bearer_auth(key);
         let direct = operation == "openrouter.chat";
         let result = if operation == "openrouter.chat" {
-            let timeout = self.limits.chat_timeout;
+            let timeout = openrouter::chat_attempt_timeout(self.limits.chat_timeout);
             receive(req.timeout(timeout).send(), max_bytes, timeout).await
         } else if direct {
             receive(req.send(), max_bytes, retry::deadline()).await
