@@ -132,9 +132,15 @@ impl Limits {
     /// The smallest run allowance Policy::load accepts: one planning turn
     /// as large as synthesis input, plus the held-back synthesis.
     pub(crate) fn minimum_run_tokens(self) -> usize {
-        // Validate startup against the unscaled affordable ceiling. The
-        // runtime cap can still shrink with catalog metadata or restoration.
-        let bytes = self.phase_cap(true, false);
+        // Preserve the minimum startup allowance for a compact answer. A
+        // larger request-dollar cap can increase runtime input headroom, but
+        // should not make an existing smaller run-token setting invalid.
+        let baseline = Self {
+            per_request: self.per_request.min(PER_REQUEST),
+            price_nanos: None,
+            ..self
+        };
+        let bytes = baseline.phase_cap(true, false);
         self.debit(bytes, MAX_OUTPUT).saturating_add(
             self.debit(bytes, self.final_tokens.max(MAX_OUTPUT).min(self.model_output)),
         )
@@ -1833,6 +1839,7 @@ fn synthesis_bound_scales_with_request_budget_and_token_reserve() {
     limits.per_request = 3_600_000;
     assert!(limits.phase_cap(true, true) > default * 5);
     limits.tokens = 100_000;
+    assert!(limits.minimum_run_tokens() <= limits.tokens);
     limits.price_nanos = Some([100, 400]);
     assert!(limits.synthesis_debit() <= limits.tokens / 2);
 }
