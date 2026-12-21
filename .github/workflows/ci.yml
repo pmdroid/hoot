@@ -70,6 +70,16 @@ jobs:
         working-directory: ui
       - run: npm run typecheck && npm test
         working-directory: ui
+        env:
+          HOOT_REVIEW_SCREENSHOT: ${{ github.event.pull_request.number == 257 && 'test-results/independent-review-desktop.png' || '' }}
+      - name: Upload the independent review desktop evidence
+        if: github.event.pull_request.number == 257
+        uses: actions/upload-artifact@v4
+        with:
+          name: independent-review-desktop
+          path: ui/test-results/independent-review-desktop.png
+          if-no-files-found: error
+          retention-days: 14
 
   embedded-upgrades:
     runs-on: ubuntu-24.04
