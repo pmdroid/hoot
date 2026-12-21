@@ -335,6 +335,30 @@ pub(crate) fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// DER prefix of an Ed25519 SubjectPublicKeyInfo. The raw key follows.
+pub(crate) const ED25519_SPKI: [u8; 12] = [0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0];
+/// Length of an Ed25519 public key in DER SubjectPublicKeyInfo form.
+pub(crate) const PUBLIC_KEY_LEN: usize = 44;
+/// Length of a detached Ed25519 signature.
+pub(crate) const SIGNATURE_LEN: usize = 64;
+
+/// The raw key inside an Ed25519 DER SubjectPublicKeyInfo.
+pub(crate) fn public_key(der: &[u8]) -> Result<&[u8]> {
+    der.strip_prefix(&ED25519_SPKI)
+        .filter(|raw| raw.len() == PUBLIC_KEY_LEN - ED25519_SPKI.len())
+        .context("expected Ed25519 SPKI")
+}
+
+/// Check a detached Ed25519 signature over the exact archive bytes. This is
+/// the only signature check: the offline command and the registry both use it.
+pub(crate) fn verify(public_key_der: &[u8], bytes: &[u8], signature: &[u8]) -> Result<()> {
+    let raw = public_key(public_key_der)?;
+    ensure!(signature.len() == SIGNATURE_LEN, "invalid signature");
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, raw)
+        .verify(bytes, signature)
+        .map_err(|_| anyhow::anyhow!("invalid signature"))
+}
+
 /// Trust comes from outside the archive. A pin must identify reviewed code.
 pub enum Trust<'a> {
     Digest(&'a str),
@@ -351,15 +375,11 @@ pub fn check(path: &Path, trust: Trust<'_>) -> Result<String> {
         Trust::Ed25519 {
             public_key,
             signature,
-        } => {
-            let key = read(public_key, 44)?;
-            let raw = key
-                .strip_prefix(&[0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0])
-                .context("expected Ed25519 SPKI")?;
-            ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, raw)
-                .verify(&bytes, &read(signature, 64)?)
-                .map_err(|_| anyhow::anyhow!("invalid signature"))?;
-        }
+        } => verify(
+            &read(public_key, PUBLIC_KEY_LEN)?,
+            &bytes,
+            &read(signature, SIGNATURE_LEN)?,
+        )?,
     }
     let archive = decode(&bytes)?;
     crate::plugins::check_registration(&archive.source)?;
