@@ -12,6 +12,6 @@ Starting with 1.8.0, upgrading an existing Paws app drops the old issue-action c
 
 ## Start work through Linear
 
-Use Hoot's **Linear** app and your own linked Linear account to create or update the issue and delegate it to Paws. Hoot follows the channel’s write settings. The original requester can receive private Paws questions and PR links once notifications are connected. “Pull request ready” does not mean it has merged.
+Use Hoot's **Linear** app and your own linked Linear account to create or update the issue and delegate it to Paws. For an explicit Paws implementation request, Hoot uses the [Paws delegation skill](SKILL.md): research, independent plan review, then one small, testable issue. If review is unavailable or inconclusive, it should not file the issue. Hoot follows the channel’s write settings. The original requester can receive private Paws questions and PR links once notifications are connected. “Pull request ready” does not mean it has merged.
 
 See [the staging guide](../../docs/hoot-paws-notification-staging.md) for end-to-end checks. To reproduce the checked-in archive, install the locked dependencies with `npm ci --prefix packages/sdk --ignore-scripts` and run `extensions/paws/build.sh` from the repository root.
