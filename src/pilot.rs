@@ -2620,6 +2620,7 @@ mod grants;
 
 mod recall;
 mod visuals;
+mod images;
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]

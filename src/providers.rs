@@ -109,6 +109,24 @@ impl Providers for Client {
     async fn chat(&self, key: &str, request: &Value) -> Result<Value> {
         self.completion(key, request).await
     }
+    async fn image_models(&self, key: &str) -> Result<Vec<crate::ImageModel>> {
+        self.image_catalog(key).await
+    }
+    async fn image_route(
+        &self,
+        key: &str,
+        model: &str,
+        prompt_bytes: usize,
+    ) -> Result<crate::ImageRoute> {
+        self.image_endpoints(key, model, prompt_bytes).await
+    }
+    async fn image(
+        &self,
+        key: &str,
+        request: &crate::ImageRequest<'_>,
+    ) -> Result<crate::ImageMade> {
+        self.image_request(key, request).await
+    }
 }
 
 impl Client {
@@ -139,12 +157,15 @@ impl Client {
             .map_err(|_| retry::temporary().context(Fault::new(Class::Busy, "provider busy")))?;
         let start = Instant::now();
         let req = request.bearer_auth(key);
-        let direct = operation == "openrouter.chat";
+        // A chat round and an image request are sent once. Rig retries chat,
+        // and a paid image request is never repeated.
+        let direct = matches!(operation, "openrouter.chat" | openrouter::images::OPERATION);
         let result = if operation == "openrouter.chat" {
             let timeout = openrouter::chat_attempt_timeout(self.limits.chat_timeout);
             receive(req.timeout(timeout).send(), max_bytes, timeout).await
         } else if direct {
-            receive(req.send(), max_bytes, retry::deadline()).await
+            let timeout = openrouter::images::attempt_timeout();
+            receive(req.timeout(timeout).send(), max_bytes, timeout).await
         } else {
             retry::read(operation, req, max_bytes).await
         };
