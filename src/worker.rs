@@ -18,6 +18,14 @@ use crate::{
     policy, queue, settings, telemetry,
 };
 
+mod recovery;
+pub use recovery::report_exhausted;
+/// Settle a read error as the worker would. Tests use it for failures the
+/// fixtures cannot produce.
+#[cfg(test)]
+pub(crate) async fn recover(app: &App, job: &Job, e: anyhow::Error) -> Result<()> {
+    recovery::recover(app, job, e, std::time::Instant::now()).await
+}
 mod status;
 mod summary;
 #[cfg(test)]
@@ -43,6 +51,9 @@ pub(crate) async fn query(
     action: &crate::tools::Action,
     commit: Option<&serde_json::Value>,
 ) -> Result<crate::providers::apps::Summary, Failure> {
+    // From here the attempt may reach a provider, so the queue no longer
+    // repeats it on its own.
+    job.acted.store(true, std::sync::atomic::Ordering::Release);
     if let crate::tools::Action::Plugin(call) = action {
         if commit.is_some() {
             return Err(Failure::Revoked);
@@ -120,6 +131,7 @@ pub(crate) async fn observed_plugin(
     commit: Option<(&serde_json::Value, uuid::Uuid)>,
     reads: Option<&crate::broker::mcp::reads::Reads>,
 ) -> Result<crate::providers::apps::Summary, Failure> {
+    job.acted.store(true, std::sync::atomic::Ordering::Release);
     let live = plugin_scope(app, job, call).await?;
     progress(if call.writes {
         ProgressPhase::Preparing
@@ -206,7 +218,7 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
             code = c.code.as_deref(),
             "requester or channel no longer verified"
         );
-        return Err(e);
+        return Err(e.context(recovery::Unverified));
     }
     let live = queue::live_workspace(app, job).await?;
     if let Some(grants) = &job.grants {
@@ -391,12 +403,19 @@ async fn investigate_with_context(
             limits.model_output = model.output.unwrap_or(u64::MAX);
             limits.price_nanos = model.price_nanos;
         }
-        Err(_) => {
+        Err(e) => {
+            const TEXT: &str =
+                "I couldn't verify the model's context window. Please try again in a moment.";
+            // Nothing has run yet, so a temporary failure can wait for another attempt.
+            if recovery::repeatable(job)
+                && let Some((_, after)) = recovery::transient(&e)
+            {
+                return Err(recovery::Unavailable::new("model_temporary", TEXT, after).into());
+            }
             return Ok(Read::incomplete(failure_reply(
                 job,
                 "model_temporary",
-                "I couldn't verify the model's context window. Please try again in a moment."
-                    .into(),
+                TEXT.into(),
             )));
         }
     }
@@ -531,6 +550,14 @@ async fn investigate_with_context(
             Gap::Size,
             Some(crate::visuals::MOCK_NOT_RENDERED.into()),
         )),
+        // The model provider failed before any tool ran. The queue may run
+        // the attempt again; the same notice follows if it does not.
+        Err(Failure::Stopped(Gap::ProviderTimeout)) if recovery::repeatable(job) => {
+            Err(recovery::Unavailable::gap(Gap::ProviderTimeout, Duration::ZERO).into())
+        }
+        Err(Failure::Temporary(t)) if recovery::repeatable(job) => {
+            Err(recovery::Unavailable::gap(Gap::Upstream, t.0).into())
+        }
         Err(Failure::Stopped(gap)) => Ok(explain(job, gap, None)),
         Err(Failure::Missing(provider)) => failed(
             "connection_missing",
@@ -753,6 +780,8 @@ async fn read_with_limits(
         ));
     }
     if let Some(ticket) = job.mcp_ticket {
+        // A resumed run continues earlier work. The queue never repeats it.
+        job.acted.store(true, std::sync::atomic::Ordering::Release);
         return Box::pin(resume::continue_run(app, job, ticket, deadline, *limits)).await;
     }
     if let Some((id, cancel)) = crate::actions::decision(job) {
@@ -1177,30 +1206,8 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 }
                 // A new lease is needed after a worker crash. A denied or unverifiable
                 // actor must never receive a fallback message or enter shared history.
-                Err(e) => {
-                    let c = telemetry::cause(&e);
-                    let _ = crate::plan::stopped(app, job).await;
-                    queue::cancel(app, job).await?;
-                    let reason = if e.is::<tokio::time::error::Elapsed>() {
-                        "read_timeout"
-                    } else if c.detail == Some("access denied") {
-                        "policy_denied"
-                    } else if c.detail == Some("job authorization lost") {
-                        "authorization_lost"
-                    } else {
-                        c.reason
-                    };
-                    tracing::warn!(
-                        event = "run.read",
-                        outcome = "cancelled",
-                        reason,
-                        cause = c.detail,
-                        code = c.code.as_deref(),
-                        "run cancelled without a reply"
-                    );
-                    finish("cancelled", reason, started);
-                    Ok(())
-                }
+                // Other failures are retried when that is safe, or reported once.
+                Err(e) => recovery::recover(app, job, e, started).await,
             }
         }
         Stage::Send => {

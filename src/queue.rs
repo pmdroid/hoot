@@ -1010,6 +1010,93 @@ async fn release(app: &App, job: &Job, next: &str) -> Result<()> {
     Ok(())
 }
 
+/// Release a read for another attempt after `delay`, keeping its text, its
+/// receipt reaction and its place in the thread. Like every delayed row it
+/// becomes claimable once `ready_at` has passed. Returns false when no claim
+/// is left or the run would expire first, so the caller reports the failure
+/// instead. Approval edits and parked runs are never released this way.
+pub(crate) async fn retry_read(app: &App, job: &Job, delay: std::time::Duration) -> Result<bool> {
+    let delay = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+    let updated = sqlx::query(
+        "UPDATE queue_runs SET token=NULL, lease_until=NULL,
+            ready_at=greatest(ready_at,clock_timestamp() + $3::bigint * interval '1 millisecond')
+         WHERE id=$1 AND token=$2 AND stage='read' AND attempts < $4
+            AND edit_version IS NULL AND mcp_ticket IS NULL
+            AND lease_until > clock_timestamp()
+            AND expires_at > clock_timestamp() + $3::bigint * interval '1 millisecond'",
+    )
+    .bind(job.id)
+    .bind(job.token)
+    .bind(delay)
+    .bind(MAX_ATTEMPTS)
+    .execute(&app.db)
+    .await?;
+    Ok(updated.rows_affected() == 1)
+}
+
+/// A read whose attempts ran out while no worker held it, for example after
+/// repeated restarts, is never claimed again and would expire without a word.
+/// Take one such admitted run with a fresh lease so the worker can tell its
+/// requester. The extra attempt makes this a single try: `claim` skips the
+/// run already and this query never matches it again. The same audience and
+/// thread checks as a normal claim apply, and a failed check cancels quietly.
+pub(crate) async fn claim_exhausted(app: &App) -> Result<Option<Job>> {
+    loop {
+        let job: Option<Job> = sqlx::query_as(
+            "WITH candidate AS (
+                SELECT r.id FROM queue_runs r
+                JOIN channel_workspace w USING (team_id, generation, channel, scope_revision)
+                WHERE w.active AND r.team_id=$1 AND r.generation=$2
+                  AND r.stage='read' AND r.attempts=$4 AND r.admitted
+                  AND r.edit_version IS NULL AND r.mcp_ticket IS NULL
+                  AND r.watch_parent IS NULL AND r.ts NOT LIKE 'button:%'
+                  AND r.ready_at <= now() AND r.expires_at > now()
+                  AND (r.lease_until IS NULL OR r.lease_until <= now())
+                ORDER BY r.ready_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
+             )
+             UPDATE queue_runs r SET token=$3,
+                 lease_until=least(r.expires_at,clock_timestamp() + interval '30 seconds'),
+                 proposal=NULL, proposal_until=NULL, attempts=r.attempts+1
+             FROM candidate WHERE r.id=candidate.id RETURNING r.*,
+                 (1000 * extract(epoch FROM clock_timestamp()-r.received_at))::bigint AS claim_ms,
+                 greatest(0,1000 * extract(epoch FROM r.ready_at-r.received_at))::bigint AS delay_ms,
+                 least(r.expires_at,clock_timestamp() + interval '8 minutes') AS deadline",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(Uuid::new_v4())
+        .bind(MAX_ATTEMPTS)
+        .fetch_optional(&app.db)
+        .await?;
+        let Some(mut job) = job else { return Ok(None) };
+        job.claimed = Some(std::time::Instant::now());
+        let reason = if guard(app, &job, policy::verify_audience(app, &job))
+            .await?
+            .is_err()
+        {
+            if job.audience.limited() {
+                audience_limited(app, &job).await?;
+                continue;
+            }
+            "audience_unverified"
+        } else if !admit_speaker(app, &job).await? {
+            "thread_closed"
+        } else {
+            return Ok(Some(job));
+        };
+        cancel(app, &job).await?;
+        tracing::info!(
+            event = "run.finish",
+            outcome = "cancelled",
+            reason,
+            run_id = %job.id,
+            stage = job.stage.as_str(),
+            attempt = job.attempts,
+            "exhausted run cancelled at claim"
+        );
+    }
+}
+
 /// Conversation content has a shorter lifetime than delivery deduplication.
 pub async fn cleanup(app: &App) -> Result<()> {
     sqlx::query("UPDATE queue_runs SET mcp_sealed=NULL WHERE team_id=$1 AND generation=$2 AND mcp_until<=now() AND mcp_sealed IS NOT NULL")
