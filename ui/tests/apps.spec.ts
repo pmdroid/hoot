@@ -94,6 +94,7 @@ type Post = {
 type Api = {
   apps: AppsResponse;
   pawsNotifications: "available" | "pending" | "connected" | "server_managed";
+  pawsNotificationProject?: string | null;
   set: (state: AppState) => void;
   /** Queue an expected POST. Every queued POST must arrive, in order, with this body. */
   expect: (post: Partial<Post> & { path: string; body: object | null }) => void;
@@ -188,7 +189,9 @@ const test = base.extend<{ api: Api }>({
       if (/^\/api\/apps\/setup\/[^/]+\/mcp-skills\/approved$/.test(path))
         return route.fulfill({ json: { approved: [] } });
       if (/^\/api\/apps\/(?:paws|queue)\/notifications$/.test(path))
-        return route.fulfill({ json: { state: api.pawsNotifications } });
+        return route.fulfill({
+          json: { state: api.pawsNotifications, projectId: api.pawsNotificationProject },
+        });
       return reject();
     });
     await use(api);
@@ -252,12 +255,13 @@ test("Paws connects notifications using only a one-time code and reloads status"
     body: { setupToken: token },
     response: {
       workspaceId: "workspace",
-      projectId: "project",
+      projectId: null,
       subscriptionId: "subscription",
       revision: 2,
     },
     after: () => {
       api.pawsNotifications = "connected";
+      api.pawsNotificationProject = null;
     },
   });
   await notifications.getByRole("button", { name: "Retry connection" }).click();
@@ -266,7 +270,8 @@ test("Paws connects notifications using only a one-time code and reloads status"
   await page.reload();
   await expect(notifications.getByText("Connected", { exact: true })).toBeVisible();
   await expect(code).toHaveCount(0);
-  await shot(page, "paws-notifications-connected");
+  await expect(notifications.getByText(/all projects.*linked work/)).toBeVisible();
+  await shot(page, "paws-notifications-workspace-connected");
 });
 
 test("a second reviewed declaration reuses notification setup without Paws naming", async ({
