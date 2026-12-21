@@ -1646,3 +1646,53 @@ test("configure and review the exact Paws server before installing a reusable ar
   await button(page, "Approve install").click();
   await expect(button(page, "Approve install")).toHaveCount(0);
 });
+
+test("admin can review a verified remote MCP skill as inert text", async ({ page, api }) => {
+  const app = saved();
+  api.set({ ...app, mcp_skill_preview: true });
+  await page.goto("/?app=sample_agent");
+  const skills = page.getByRole("region", { name: "MCP skills" });
+  await expect(skills.getByRole("heading", { name: "MCP skills" })).toBeVisible();
+  const uri = "skill://example/incident-guide/SKILL.md";
+  api.expect({
+    path: "apps/setup/sample_agent/mcp-skills/list",
+    body: { schema_revision: REV },
+    response: {
+      skills: [
+        {
+          uri,
+          name: "incident-guide",
+          description: "Read the incident response checklist.",
+          reviewable: true,
+        },
+        {
+          uri: "skill://example/tool-scripts/SKILL.md",
+          name: "tool-scripts",
+          description: "This manifest contains supporting files.",
+          reviewable: false,
+        },
+      ],
+    },
+  });
+  await skills.getByRole("button", { name: "Discover skills" }).click();
+  await expect(skills.getByRole("button", { name: "Unsupported format" })).toBeDisabled();
+  const text =
+    '# Incident guide\n\nCheck the incident timeline before escalating.\n\n<img src="https://not-fetched.example.test/track.png">';
+  api.expect({
+    path: "apps/setup/sample_agent/mcp-skills/preview",
+    body: { schema_revision: REV, uri },
+    response: {
+      preview: { uri, name: "incident-guide", sha256: "c".repeat(64), instructions: text },
+    },
+  });
+  await skills.getByRole("button", { name: "Preview skill" }).click();
+  const preview = skills.getByRole("region", { name: "Verified skill preview" });
+  await expect(preview.locator("pre")).toHaveText(text);
+  await expect(preview.locator("img, script, a")).toHaveCount(0);
+  await expect(preview.getByText("Not installed.", { exact: false })).toBeVisible();
+  await expect(preview.getByRole("button", { name: "Approve", exact: false })).toHaveCount(0);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await skills.screenshot({ path: "test-results/screenshots/mcp-skill-admin-preview.png" });
+  await preview.getByRole("button", { name: "Close preview" }).click();
+  await expect(preview).toHaveCount(0);
+});

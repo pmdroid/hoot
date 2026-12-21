@@ -1,3 +1,4 @@
+import { McpSkillsReview } from "./McpSkillsReview";
 import { AppDetailsDialog } from "./AppDetailsDialog";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
@@ -210,6 +211,13 @@ export function AppSetup({ id, compact = false }: { id: string; compact?: boolea
           entry={entry}
           connection={connectionOf(state!)}
           compact={compact}
+        />
+      )}
+      {state?.mcp_skill_preview && connectionOf(state) && !state.needs_review && (
+        <McpSkillsReview
+          key={entry.id + entry.revision}
+          plugin={entry.id}
+          revision={entry.revision}
         />
       )}
     </div>

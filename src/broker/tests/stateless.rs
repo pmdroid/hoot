@@ -459,3 +459,102 @@ async fn hosted_mcp_binds_oauth_and_session_to_one_reviewed_call() {
     assert_eq!(&seen.lock().unwrap()[11..], ["server/discover"]);
     server.abort();
 }
+
+#[tokio::test]
+async fn admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change() {
+    use crate::broker::mcp::{
+        skill_host,
+        skill_review::{Installation, Review},
+    };
+    let plugin = "key_fixture";
+    let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let mut approval: Value = serde_json::from_str(FIXTURE_APPROVAL).unwrap();
+    let key = manifest["plugins"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["plugin"] == plugin)
+        .unwrap();
+    let operation = &mut key["operations"]["metrics"];
+    operation["route"] = json!("/mcp");
+    operation["method"] = json!("POST");
+    operation["body"] = json!(true);
+    operation["mcp"] = json!("2026-07-28");
+    operation["query"] = json!([]);
+    approval["plugins"][plugin]["mcp"] = json!({"metrics":"2026-07-28"});
+    approval["plugins"][plugin]["routes"] = json!({"metrics":"POST /mcp"});
+    let registry = mcp_registry(&manifest, &approval);
+    assert!(skill_host::available(&registry, plugin));
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let api = Router::new().route("/mcp", axum::routing::post(
+        move |headers: HeaderMap, Json(request): Json<Value>| {
+            let log = log.clone();
+            async move {
+                assert_eq!(headers["x-api-key"], "synthetic-api-key");
+                assert_eq!(headers["mcp-protocol-version"], "2026-07-28");
+                assert_eq!(headers["mcp-method"], request["method"].as_str().unwrap());
+                let method = request["method"].as_str().unwrap();
+                log.lock().unwrap().push(method.to_owned());
+                let mut result = match method {
+                    "server/discover" => json!({"supportedVersions":["2026-07-28"],
+                        "capabilities":{"resources":{},"extensions":{"io.modelcontextprotocol/skills":{}}}
+                    }),
+                    "skills/list" => json!({"skills":[]}),
+                    _ => panic!("unexpected operation on the host-only transport"),
+                };
+                result["ttlMs"] = json!(1);
+                result["cacheScope"] = json!("private");
+                result["resultType"] = json!("complete");
+                Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let store = Memory::default();
+    store.set_fields(
+        plugin,
+        SHARED,
+        &[
+            ("api_key", b"synthetic-api-key"),
+            ("app_key", b"synthetic-app-key"),
+        ],
+    );
+    let broker =
+        Broker::new(Arc::new(registry), Arc::new(store.clone()), client()).with_rewrite(&base);
+    let client = skill_host::Client::new(broker, plugin.into())
+        .await
+        .unwrap();
+    let mut discovery = Review::negotiate(
+        client,
+        Installation {
+            workspace: "fixture".into(),
+            generation: 1,
+            plugin: plugin.into(),
+            connection: SHARED.into(),
+            revision: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(discovery.list().await.unwrap().is_empty());
+    store.set_fields(
+        plugin,
+        SHARED,
+        &[
+            ("api_key", b"new-synthetic-key"),
+            ("app_key", b"synthetic-app-key"),
+        ],
+    );
+    assert!(discovery.list().await.is_err());
+    assert_eq!(*calls.lock().unwrap(), ["server/discover", "skills/list"]);
+    assert!(!mcp::permitted(
+        &json!({"jsonrpc":"2.0","id":1,"method":"skills/list"}),
+        Access::Read,
+        None
+    ));
+    server.abort();
+}

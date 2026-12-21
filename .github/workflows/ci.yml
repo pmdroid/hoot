@@ -134,6 +134,10 @@ jobs:
           cargo test --locked --all-features --lib -- --ignored durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt revoked_before_dispatch
       - name: Check channel network restrictions against PostgreSQL
         run: cargo test --locked --all-features --lib -- --ignored network_restrictions
+      - name: Check admin MCP skill discovery and preview
+        run: |
+          cargo test --locked --test mcp_skill_review
+          cargo test --locked --all-features --lib admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change
       - name: Check the Paws plugin from install to confirmed write
         run: |
           extensions/paws/build.sh
