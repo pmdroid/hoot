@@ -18,6 +18,7 @@ use crate::{
 mod budget;
 pub(crate) mod compact;
 pub(crate) mod history;
+pub(crate) mod images;
 mod repair;
 pub(crate) use budget::Budget;
 

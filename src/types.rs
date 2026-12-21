@@ -149,6 +149,9 @@ pub struct VisualPost {
     pub caption: String,
     pub alt_text: String,
     pub version: i32,
+    /// A picture from the image model, which has no HTML to download.
+    #[serde(default)]
+    pub generated: bool,
 }
 /// Why a Slack file call failed, without any Slack response body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,6 +424,40 @@ pub struct ModelBudget {
     pub price_nanos: Option<[u64; 2]>,
 }
 
+/// An image model an admin may pick: it declares PNG output and a square
+/// picture, so one fixed request fits it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageModel {
+    pub id: String,
+    pub name: String,
+}
+
+/// The one provider route an image request is pinned to, with the listed
+/// price of one picture on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageRoute {
+    /// The provider's slug, as the model's endpoint list names it.
+    pub provider: String,
+    /// Listed price of one request in micro-USD, rounded up.
+    pub micro_usd: u64,
+    /// Whether the route takes the fixed 1K resolution tier.
+    pub resolution: bool,
+}
+
+/// One image request. Everything but the prompt is fixed by the host.
+pub struct ImageRequest<'a> {
+    pub model: &'a str,
+    pub route: &'a ImageRoute,
+    pub prompt: &'a str,
+    pub timeout: std::time::Duration,
+}
+
+/// The provider's answer: the decoded picture and what it says it charged.
+pub struct ImageMade {
+    pub png: Vec<u8>,
+    pub cost_micro_usd: Option<u64>,
+}
+
 #[async_trait::async_trait]
 pub trait Providers: Send + Sync {
     async fn query(
@@ -467,4 +504,22 @@ pub trait Providers: Send + Sync {
         key: &str,
         request: &serde_json::Value,
     ) -> anyhow::Result<serde_json::Value>;
+    /// Image models this key can pick. Reads the catalog and costs nothing.
+    async fn image_models(&self, _key: &str) -> anyhow::Result<Vec<ImageModel>> {
+        anyhow::bail!("image generation unsupported")
+    }
+    /// The cheapest route of `model` whose listed price can be worked out
+    /// before a request, for a prompt of at most `prompt_bytes`. Costs nothing.
+    async fn image_route(
+        &self,
+        _key: &str,
+        _model: &str,
+        _prompt_bytes: usize,
+    ) -> anyhow::Result<ImageRoute> {
+        anyhow::bail!("image generation unsupported")
+    }
+    /// One paid image request. Never retried.
+    async fn image(&self, _key: &str, _request: &ImageRequest<'_>) -> anyhow::Result<ImageMade> {
+        anyhow::bail!("image generation unsupported")
+    }
 }
