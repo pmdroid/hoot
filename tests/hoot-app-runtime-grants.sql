@@ -41,9 +41,7 @@ BEGIN
       JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
        AND c.relname::text NOT IN (
-           'note_scopes', 'note_files', 'note_operations', 'note_revisions',
-           'note_deletions', 'note_maintenance', 'native_mcp_run_reads',
-           'native_mcp_delivery_reads', 'plugin_release_sources'
+           'native_mcp_run_reads', 'native_mcp_delivery_reads', 'plugin_release_sources'
        )
        AND NOT has_table_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,DELETE')
        AND NOT has_any_column_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES');
@@ -51,12 +49,10 @@ BEGIN
         RAISE EXCEPTION 'unclassified public tables after migrations: %', missing;
     END IF;
 
-    -- Legacy notes data and the security-definer-owned ledger tables should
-    -- remain inaccessible directly to the runtime role.
+    -- The security-definer-owned ledger tables should remain inaccessible
+    -- directly to the runtime role.
     FOREACH relation IN ARRAY ARRAY[
-        'note_scopes', 'note_files', 'note_operations', 'note_revisions',
-        'note_deletions', 'note_maintenance', 'native_mcp_run_reads',
-        'native_mcp_delivery_reads', 'plugin_release_sources'
+        'native_mcp_run_reads', 'native_mcp_delivery_reads', 'plugin_release_sources'
     ] LOOP
         IF has_table_privilege(current_user,relation,
             'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
