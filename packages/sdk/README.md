@@ -46,7 +46,7 @@ The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/provide
 
 `build.rs` bundles every directory with a `plugins/<id>/index.ts` as `$OUT_DIR/<id>.js` and registers it in the generated `$OUT_DIR/bundles.rs`. The directory name is the plugin id. No list in Rust needs editing. Test-only bundles are discovered the same way from `packages/sdk/fixtures/<dir>/index.ts`, registered as `<dir>_fixture` in test builds only.
 
-A plugin whose tools use `defineToolPlugin` (see [Tools without provider Rust](#tools-without-provider-rust)) needs nothing else. Providers that predate the generic path still load their bundle in their Rust module and declare a `rest::Spec` list until their migrations remove it. [Sentry](https://github.com/pmdroid/hoot/blob/main/src/providers/sentry.rs) is the reference REST provider. Add Bun tests beside the plugin and Rust tests that run the built bundle.
+A plugin whose tools use `defineToolPlugin` (see [Tools without provider Rust](#tools-without-provider-rust)) needs nothing else. The [broker](https://github.com/pmdroid/hoot/blob/main/src/broker.rs) loads each bundled plugin and performs the calls its [access manifest](#declaring-network-access-and-credentials-access-manifest-v1) declares. The [Sentry plugin](https://github.com/pmdroid/hoot/blob/main/plugins/sentry/index.ts) is the reference for REST reads. Add Bun tests beside the plugin and Rust tests that run the built bundle.
 
 ## Declaring tools and skills
 
