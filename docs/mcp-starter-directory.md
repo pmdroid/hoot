@@ -1,7 +1,8 @@
 # Maintaining the MCP starter directory
 
-The Apps directory loads `ui/src/mcp-starters.json` as data and validates it
-with `ui/src/mcp-directory.ts`. It provides reviewed form
+Hoot bundles `src/settings/mcp-starters.json` and serves it from the admin-only
+`GET /api/apps/mcp-starters` route. Apps validates the response with
+`ui/src/mcp-directory.ts`. The catalog provides reviewed form
 presets, not installed plugins. The five starters use the same connection
 form as a custom server. Selecting an entry never opens a connection,
 registers an OAuth app, grants channel access, or approves a tool.

@@ -142,6 +142,12 @@ export function McpCatalogReview({
             </strong>
             <StatusPill tone="accent">Catalog approved</StatusPill>
           </div>
+          {receipt.read_count === 0 && (
+            <p>
+              This connection can’t be shared with a channel yet. Revoke this approval, discover
+              tools again, and mark the tools you’ve verified as read-only.
+            </p>
+          )}
           {preview && preview.fingerprint !== receipt.fingerprint && (
             <p>
               This approval is for a different catalog. Revoke it before approving the latest

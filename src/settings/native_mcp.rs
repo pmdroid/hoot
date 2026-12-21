@@ -28,9 +28,11 @@ use crate::{
 };
 
 const LIMIT: i64 = 64;
+const STARTERS: &str = include_str!("mcp-starters.json");
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
+        .route("/api/apps/mcp-starters", get(list_starters))
         .route("/api/apps/mcp-connections", get(list).post(save))
         .route("/api/apps/mcp-connections/{id}/discover", post(discover))
         .route(
@@ -103,6 +105,12 @@ pub(super) fn credential_purpose(
         endpoint,
         auth,
     ))?)
+}
+
+async fn list_starters(State(app): State<App>, headers: HeaderMap) -> Private {
+    auth::require(&app, &headers, false).await?;
+    let starters: Value = serde_json::from_str(STARTERS).context("invalid bundled MCP starters")?;
+    private(json!({ "starters": starters }))
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Private {
@@ -579,6 +587,16 @@ mod tests {
         // Claim through the production Apps/dashboard router with synthetic Slack.
         let claimed = session(&app, post("/api/claim", json!({})), "U1", true).await?;
         assert_eq!(claimed.status(), StatusCode::NO_CONTENT);
+        let starter_path = "/api/apps/mcp-starters";
+        let starter_request = || Request::get(starter_path).body(RouterBody::empty());
+        let denied = session(&app, starter_request()?, "U2", false).await?;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let catalog = session(&app, starter_request()?, "U1", false).await?;
+        assert_eq!(catalog.status(), StatusCode::OK);
+        assert_eq!(catalog.headers()[header::CACHE_CONTROL], "no-store");
+        let actual: Value = serde_json::from_slice(&to_bytes(catalog.into_body(), 64 * 1024).await?)?;
+        assert_eq!(actual["starters"], serde_json::from_str::<Value>(STARTERS)?);
+
         let path = "/api/apps/mcp-connections";
         let input = json!({
             "display_name":"Fixture MCP", "endpoint":"https://mcp.example.org/mcp",
