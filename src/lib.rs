@@ -20,6 +20,7 @@ mod plan;
 mod plugins;
 #[doc(hidden)]
 pub use plugins::plugin_worker;
+pub use plugins::{Isolation, isolation as plugin_isolation};
 mod recall;
 pub mod registry;
 mod review;
@@ -122,6 +123,13 @@ pub fn check_renderer(app: &App) {
     tokio::spawn(async move {
         let _ = renderer.check().await;
     });
+}
+
+/// Log in the background which kernel layers isolate plugin workers on this
+/// host. A host that offers fewer layers keeps running plugins and says so.
+pub fn check_plugin_isolation() {
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(plugins::report_isolation));
 }
 
 /// Installation changes invalidate outstanding work without reopening the owner claim.

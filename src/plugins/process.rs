@@ -9,10 +9,11 @@ use std::{
 const VERSION: u8 = 1;
 const RUN: u8 = 1;
 const REGISTER: u8 = 2;
+const STATUS: u8 = 3;
 const WALL: Duration = Duration::from_secs(3);
 
 fn serve(parent: u32) -> Option<()> {
-    sandbox::restrict(parent).ok()?;
+    let layers = sandbox::restrict(parent).ok()?;
     let mut pipe = io::stdin().lock();
     let mut header = [0; 10];
     pipe.read_exact(&mut header).ok()?;
@@ -48,6 +49,8 @@ fn serve(parent: u32) -> Option<()> {
     let result = match header[1] {
         RUN => execute(source, input),
         REGISTER if input.is_empty() => with_planner(source, |_, _| Ok(Some("true".into()))),
+        // Runs no plugin code: the reply is the layers this worker applied.
+        STATUS if source.is_empty() && input.is_empty() => Ok(serde_json::to_string(&layers).ok()),
         _ => return None,
     };
     let (status, json) = match result {
@@ -114,7 +117,7 @@ impl Deadline<'_> {
         }
     }
 
-    fn exchange(&self, source: &str, input: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    fn exchange(&self, op: u8, source: &str, input: &[u8]) -> io::Result<Vec<u8>> {
         let mut cmd = Command::new("/proc/self/exe");
         cmd.env_clear()
             .current_dir("/")
@@ -136,8 +139,6 @@ impl Deadline<'_> {
         let mut child = Reap(cmd.spawn()?);
         let mut tx = child.0.stdin.take().unwrap();
         let mut rx = child.0.stdout.take().unwrap();
-        let op = if input.is_some() { RUN } else { REGISTER };
-        let input = input.unwrap_or_default();
         let mut header = vec![VERSION, op];
         header.extend((source.len() as u32).to_be_bytes());
         header.extend((input.len() as u32).to_be_bytes());
@@ -194,13 +195,16 @@ pub(super) fn invoke(source: &str, input: Option<&[u8]>, cancelled: &AtomicBool)
         cancelled,
     };
     let failed = |class| Fault::new(class, "plugin execution failed");
-    let reply = timer.exchange(source, input).map_err(|e| {
-        failed(if e.kind() == io::ErrorKind::TimedOut {
-            Class::PluginTimeout
-        } else {
-            Class::PluginException
-        })
-    })?;
+    let op = if input.is_some() { RUN } else { REGISTER };
+    let reply = timer
+        .exchange(op, source, input.unwrap_or_default())
+        .map_err(|e| {
+            failed(if e.kind() == io::ErrorKind::TimedOut {
+                Class::PluginTimeout
+            } else {
+                Class::PluginException
+            })
+        })?;
     match reply.as_slice() {
         [VERSION, 0, body @ ..] if body.len() <= MAX_OUTPUT => {
             String::from_utf8(body.to_vec()).map_err(|_| failed(Class::PluginOutput).into())
@@ -208,6 +212,20 @@ pub(super) fn invoke(source: &str, input: Option<&[u8]>, cancelled: &AtomicBool)
         [VERSION, 2] => Err(failed(Class::PluginTimeout).into()),
         [VERSION, 3] => Err(failed(Class::PluginException).into()),
         _ => Err(failed(Class::PluginOutput).into()),
+    }
+}
+
+/// Start one jailed worker that runs no plugin code and ask which layers it
+/// applied.
+pub(super) fn status() -> Result<Isolation> {
+    let timer = Deadline {
+        end: Instant::now() + WALL,
+        cancelled: &AtomicBool::new(false),
+    };
+    let reply = timer.exchange(STATUS, "", &[])?;
+    match reply.as_slice() {
+        [VERSION, 0, body @ ..] => Ok(serde_json::from_slice(body)?),
+        _ => anyhow::bail!("plugin isolation unavailable"),
     }
 }
 
@@ -333,8 +351,25 @@ fn wall_deadline_kills_and_reaps_even_without_a_js_interrupt() {
         cancelled: &AtomicBool::new(false),
     };
     assert_eq!(
-        timer.exchange("hang", Some(b"null")).unwrap_err().kind(),
+        timer.exchange(RUN, "hang", b"null").unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
     assert!(check_registration("globalThis.hootRun=x=>x").is_ok());
+}
+
+#[test]
+fn a_fresh_worker_reports_its_layers_and_the_host_logs_them() {
+    let (log, _guard) = crate::telemetry::capture::Capture::start();
+    let layers = isolation().unwrap();
+    println!("plugin worker isolation on this kernel: {layers}");
+    report_isolation();
+    let events = log.named("plugin.isolation");
+    assert_eq!(events.len(), 1);
+    let outcome = if layers.missing().is_empty() {
+        "full"
+    } else {
+        "reduced"
+    };
+    assert_eq!(events[0]["outcome"], outcome);
+    log.assert_safe(&[]);
 }

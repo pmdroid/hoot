@@ -231,6 +231,9 @@ async fn run(command: &str) -> Result<()> {
         println!("{}", hoot::registry::apply(&app, &input).await?);
         return Ok(());
     }
+    if command == "serve" {
+        hoot::check_plugin_isolation();
+    }
     if dedicated {
         tokio::select! {_=hoot::registry::scheduler(app)=>anyhow::bail!("Scheduler stopped"),_=stop()=>return Ok(())}
     }
@@ -265,6 +268,11 @@ async fn run(command: &str) -> Result<()> {
                 .verify_socket()
                 .await
                 .context("Slack Socket Mode handshake failed")?;
+        }
+        // Informational: a host with fewer layers still passes.
+        match tokio::task::spawn_blocking(hoot::plugin_isolation).await? {
+            Ok(layers) => println!("Plugin worker isolation: {layers}."),
+            Err(_) => println!("Plugin worker isolation: unavailable on this host."),
         }
         println!("Configuration, database and Slack bot checks passed.");
         return Ok(());

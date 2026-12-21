@@ -1,5 +1,7 @@
 use std::io;
 
+use super::Isolation;
+
 #[cfg(target_arch = "x86_64")]
 const ARCH: u32 = 0xc000003e;
 #[cfg(target_arch = "aarch64")]
@@ -95,15 +97,52 @@ fn filter() -> Vec<libc::sock_filter> {
     rules
 }
 
-pub(super) fn restrict(parent: u32) -> io::Result<()> {
-    let mut rules = filter();
-    let program = libc::sock_fprog {
-        len: rules.len() as u16,
-        filter: rules.as_mut_ptr(),
-    };
+/// Whether an optional layer is missing because this kernel does not offer
+/// it, judged from the error of the call that just failed. Any other error
+/// is returned, and the worker stops before it reads input.
+fn unsupported(codes: &[i32]) -> io::Result<bool> {
+    let error = io::Error::last_os_error();
+    if error.raw_os_error().is_some_and(|c| codes.contains(&c)) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+/// Ask the kernel to refuse executable memory for the rest of this process
+/// (Linux 6.3). The lock cannot be lifted again and does not depend on the
+/// syscall filter. Older kernels answer EINVAL.
+fn lock_memory() -> io::Result<bool> {
+    // SAFETY: both calls only read or set flags of the calling process.
+    unsafe {
+        // A program started with this flag would get executable mappings
+        // for every readable one.
+        let persona = libc::personality(0xffff_ffff);
+        if persona == -1
+            || (persona & libc::READ_IMPLIES_EXEC != 0
+                && libc::personality((persona & !libc::READ_IMPLIES_EXEC) as libc::c_ulong) == -1)
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::prctl(
+            libc::PR_SET_MDWE,
+            libc::PR_MDWE_REFUSE_EXEC_GAIN as libc::c_ulong,
+            0,
+            0,
+            0,
+        ) == 0
+        {
+            return Ok(true);
+        }
+    }
+    unsupported(&[libc::EINVAL])
+}
+
+/// Every layer except the syscall filter, in the order the kernel needs.
+fn confine(parent: u32) -> io::Result<Isolation> {
     let failed = || Err(io::Error::last_os_error());
-    // Single-threaded, before reading stdin. The kernel copies the filter
-    // synchronously. Both pipes are private and stderr goes to /dev/null.
+    // SAFETY: single-threaded, before reading stdin. Every call changes only
+    // this process. Both pipes are private and stderr goes to /dev/null.
     unsafe {
         if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
             || parent == 0
@@ -114,31 +153,52 @@ pub(super) fn restrict(parent: u32) -> io::Result<()> {
         {
             return failed();
         }
-        for (resource, n) in [
-            (libc::RLIMIT_CORE, 0),
-            (libc::RLIMIT_AS, 256 << 20),
-            (libc::RLIMIT_CPU, 2),
-            (libc::RLIMIT_NOFILE, 3),
-            (libc::RLIMIT_FSIZE, 0),
-        ] {
-            let limit = libc::rlimit {
-                rlim_cur: n,
-                rlim_max: n,
-            };
-            if libc::setrlimit(resource, &limit) != 0 {
-                return failed();
-            }
+    }
+    let layers = Isolation {
+        exec_lock: lock_memory()?,
+    };
+    for (resource, n) in [
+        (libc::RLIMIT_CORE, 0),
+        (libc::RLIMIT_AS, 256 << 20),
+        (libc::RLIMIT_CPU, 2),
+        (libc::RLIMIT_NOFILE, 3),
+        (libc::RLIMIT_FSIZE, 0),
+    ] {
+        let limit = libc::rlimit {
+            rlim_cur: n,
+            rlim_max: n,
+        };
+        // SAFETY: `limit` is a valid rlimit for the duration of the call.
+        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+            return failed();
         }
-        if libc::prctl(
+    }
+    Ok(layers)
+}
+
+/// Jail the worker and report which optional layers this kernel applied. The
+/// syscall filter is mandatory and goes on last, because the calls that set
+/// up the other layers are not on its allowlist.
+pub(super) fn restrict(parent: u32) -> io::Result<Isolation> {
+    let layers = confine(parent)?;
+    let mut rules = filter();
+    let program = libc::sock_fprog {
+        len: rules.len() as u16,
+        filter: rules.as_mut_ptr(),
+    };
+    // SAFETY: `program` points at `rules`, which outlives the call. The
+    // kernel copies the filter synchronously.
+    if unsafe {
+        libc::prctl(
             libc::PR_SET_SECCOMP,
             libc::SECCOMP_MODE_FILTER,
             &program,
             0,
             0,
-        ) != 0
-        {
-            return failed();
-        }
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
     }
-    Ok(())
+    Ok(layers)
 }
