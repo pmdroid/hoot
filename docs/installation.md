@@ -244,7 +244,7 @@ Remove `MIGRATION_DATABASE_URL` from the runtime environment. Hoot rejects it on
 
 ## 3. Configure the service
 
-The repository's `.env.example` lists every variable. Inject values into the Hoot process through your service manager. Hoot reads the environment at startup and does not load dotenv files.
+The repository's `.env.example` lists every variable that configures the `hoot` commands. Optional ones are commented out. Inject values into the Hoot process through your service manager. Hoot reads the environment at startup and does not load dotenv files.
 
 | Runtime variable | What to set |
 | --- | --- |
