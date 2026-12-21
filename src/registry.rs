@@ -395,10 +395,11 @@ async fn change(
                 (None, None) => None,
             };
             let signed_before = signed_before(&mut tx, team, id).await?;
-            let record =
-                app.config
-                    .plugin_signatures
-                    .admit(&publisher, &payload, proof, signed_before)?;
+            let record = app
+                .config
+                .plugin_signatures
+                .admit(&publisher, &payload, proof, signed_before)
+                .inspect_err(|reason| reason.log(id))?;
             let mut approval = r.approval;
             ensure!(
                 approval.get(signature::KEY).is_none(),
@@ -567,22 +568,19 @@ async fn change(
         // An unsigned archive is allowed only without configured keys. Say so
         // plainly wherever the result is recorded.
         match &signature {
-            Some(record) => tracing::info!(
+            Some(_) => tracing::info!(
                 event = "plugins.signature",
                 outcome = "verified",
                 plugin = %id,
-                publisher = %version.publisher,
-                action = %r.action,
+                operation = %r.action,
                 revision = rev + 1,
-                key = %record.key,
                 "Installed a plugin archive with a verified signature"
             ),
             None => tracing::warn!(
                 event = "plugins.signature",
                 outcome = "unsigned",
                 plugin = %id,
-                publisher = %version.publisher,
-                action = %r.action,
+                operation = %r.action,
                 revision = rev + 1,
                 "Installed an unsigned plugin archive"
             ),

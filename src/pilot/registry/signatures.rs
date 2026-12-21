@@ -190,6 +190,7 @@ async fn unsigned_archives_install_only_without_configured_keys(db: PgPool) -> R
     let key = Signer::new();
     let files = Files::new()?;
     let a = fixtures::app(db.clone()).await;
+    let (logs, _guard) = crate::telemetry::capture::Capture::start();
     // No keys are configured: a signature cannot be checked, so it is refused
     // rather than ignored.
     let mut signed = release("install", 0, false);
@@ -221,6 +222,34 @@ async fn unsigned_archives_install_only_without_configured_keys(db: PgPool) -> R
     later["signature"] = files.write("later.sig", &key.sign(&bytes))?;
     assert_eq!(apply(&strict, &later.to_string()).await?, 4);
     assert_eq!(recorded(&db, &digest(&bytes)).await?["key"], key.id());
+
+    // Operators see every decision, and an unsigned install is a warning.
+    let seen: Vec<_> = logs
+        .named("plugins.signature")
+        .into_iter()
+        .map(|e| {
+            let field = |name: &str| e.get(name).cloned().unwrap_or_default();
+            [
+                field("level"),
+                field("outcome"),
+                field("reason"),
+                field("operation"),
+                field("revision"),
+            ]
+            .join(" ")
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "WARN rejected untrusted_signature  ",
+            "WARN unsigned  install 1",
+            "WARN unsigned  update 2",
+            "WARN rejected signature_required  ",
+            "INFO verified  install 4",
+        ]
+    );
+    logs.assert_safe(&[&key.id(), &digest(&bytes)]);
     Ok(())
 }
 

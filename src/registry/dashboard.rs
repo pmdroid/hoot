@@ -361,6 +361,7 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
                 detached.as_deref().map(signature::Proof::Detached),
                 signed_before(&mut tx, team, id).await?,
             )
+            .inspect_err(|reason| reason.log(id))
             .map_err(|reason| refused(&reason))?,
     };
     let evidence = join(evidence, record.as_ref());

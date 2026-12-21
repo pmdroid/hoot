@@ -132,12 +132,30 @@ impl Rejected {
                 "The archive signature does not match a key trusted for this publisher. Check the signature file and the configured keys."
             }
             Self::Required => {
-                "This publisher requires a signed archive. Supply its plugin.hoot.sig signature."
+                "This deployment requires a signed archive from this publisher. Supply its plugin.hoot.sig signature."
             }
             Self::SignedBefore => {
                 "Earlier releases of this app were signed. Supply a signature from a trusted key to replace it."
             }
         }
+    }
+}
+
+impl Rejected {
+    /// Record the refusal for operators. Only fixed values reach the log.
+    pub(crate) fn log(&self, plugin: &str) {
+        let reason = match self {
+            Self::Untrusted => "untrusted_signature",
+            Self::Required => "signature_required",
+            Self::SignedBefore => "signed_before",
+        };
+        tracing::warn!(
+            event = "plugins.signature",
+            outcome = "rejected",
+            reason,
+            plugin,
+            "Refused a plugin archive for its signature"
+        );
     }
 }
 
