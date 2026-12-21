@@ -34,6 +34,16 @@ BEGIN
         END IF;
     END LOOP;
 
+    IF NOT has_column_privilege(current_user,'channel_workspace','scope_revision','UPDATE')
+        OR has_column_privilege(current_user,'channel_workspace','channel','UPDATE') THEN
+        RAISE EXCEPTION 'the channel workspace row-lock grant has the wrong scope';
+    END IF;
+    BEGIN
+        UPDATE channel_workspace SET scope_revision=scope_revision WHERE false;
+        RAISE EXCEPTION 'the channel workspace join view unexpectedly permits updates';
+    EXCEPTION WHEN object_not_in_prerequisite_state OR feature_not_supported THEN
+        NULL; -- The column privilege is only for the row lock on this join view.
+    END;
     IF has_column_privilege(current_user,'linear_paws_notification_origins','actor','UPDATE')
         OR has_column_privilege(current_user,'plugin_reviews','actor','UPDATE') THEN
         RAISE EXCEPTION 'runtime role can change an unrelated review or origin identity';

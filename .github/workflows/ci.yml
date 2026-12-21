@@ -178,6 +178,13 @@ jobs:
           grants, closing, _ = sections[1].partition("\n```")
           assert closing and grants.strip(), "missing documented runtime grants"
           print(grants)
+          print("BEGIN; SET LOCAL ROLE hoot_app;")
+          print("PREPARE hoot_record_origin AS")
+          print(Path("src/paws_webhooks/record_linear_origin.sql").read_text() + ";")
+          invocation = "EXECUTE hoot_record_origin(" + ",".join(["NULL"] * 22) + ");"
+          print("EXPLAIN (COSTS OFF) " + invocation)
+          print(invocation)
+          print("ROLLBACK;")
           PY
           psql "$db" -v ON_ERROR_STOP=1 -f tests/hoot-app-runtime-grants.sql
       - name: Verify native MCP settings and discovery

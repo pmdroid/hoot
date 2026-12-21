@@ -73,6 +73,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON native_mcp_connections,
 GRANT SELECT, INSERT ON native_mcp_oauth_apps TO hoot_app;
 GRANT SELECT ON channel_workspace, native_mcp_catalog_current_connections,
     native_mcp_catalog_current_approvals TO hoot_app;
+-- Recording a Linear origin takes a row lock through this join view.
+GRANT UPDATE (scope_revision) ON channel_workspace TO hoot_app;
 GRANT EXECUTE ON FUNCTION mcp_skill_snapshots_current(), mcp_tool_catalog_approvals_current(),
     hoot_native_mcp_live_read(uuid, uuid, text, uuid, boolean),
     hoot_native_mcp_record_read(uuid, uuid, uuid),
