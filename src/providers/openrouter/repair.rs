@@ -165,6 +165,16 @@ impl Ledger {
                 // Drafts are previews. The host stages only the first and
                 // returns explicit deferred feedback for subsequent proposals.
                 effects.insert(effect);
+            } else if matches!(effect, Effect::Stage | Effect::Render) {
+                // A mockup is staged and rendered at most twice per run: the
+                // first version and one correction. The count is part of the
+                // snapshot, so a resumed run cannot start over.
+                let count = bounded.entry(name).or_default();
+                *count += 1;
+                if *count > crate::visuals::MAX_RENDERS as usize {
+                    return Err(refuse("repeated_call"));
+                }
+                effects.insert(effect);
             } else if self.effects.contains(&effect) || !effects.insert(effect) {
                 return Err(refuse("repeated_call"));
             }

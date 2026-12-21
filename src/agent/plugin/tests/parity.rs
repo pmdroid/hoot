@@ -271,7 +271,7 @@ fn host_boundaries_match_the_published_units() {
         (
             "artifact_create_html",
             "html",
-            format!("<p>{}a</p>", "é".repeat(1196)),
+            format!("<p>{}a</p>", "é".repeat(8188)),
         ),
     ] {
         assert!(offer.valid(name, &json!({(field):exact}).to_string()));

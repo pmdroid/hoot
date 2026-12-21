@@ -516,6 +516,71 @@ async fn corrected_html_renders_only_the_valid_batch(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn a_mock_page_gets_layout_facts_and_posts_only_its_corrected_render(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    *p.renderer.measures.lock().unwrap() = Some((600, 2000));
+    let alt = "Sign-up screen with a heading, two fields and a button.";
+    let page = |css: &str| {
+        batch(&[
+            (
+                "artifact_create_html",
+                json!({
+                    "html":"<main class=\"card\"><h1>Sign up</h1><label>Email</label><p class=\"go\">Continue</p></main>",
+                    "css":css,
+                    "screen":"phone",
+                    "alt":alt,
+                }),
+            ),
+            ("artifact_render_png", json!({})),
+        ])
+    };
+    let mut first = page(".card{width:600px;padding:16px}");
+    first["message"]["tool_calls"][0]["id"] = json!("first-page");
+    first["message"]["tool_calls"][1]["id"] = json!("first-render");
+    let fixed = page(".card{padding:16px}@media (max-width:400px){.go{width:100%}}");
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend([first, fixed, smart_reply("Here is the sign-up screen.")]);
+    p.mention(1, "U1", "Mock up a phone sign-up screen for me")
+        .await?;
+
+    // Two renders, one upload and one post: only the corrected page is shown.
+    assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(p.slack.files.lock().unwrap().len(), 1);
+    let posts = p.posted();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["blocks"][1]["alt_text"], alt);
+    assert!(!crate::artifacts::has_markup(&posts[0].to_string()));
+    {
+        // The model saw the layout facts of the first render, never the page.
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        let seen = prompts[1].to_string();
+        assert!(seen.contains("overflows_sideways"));
+        assert!(seen.contains("390x844"));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM visual_artifacts")
+            .fetch_one(&p.app.db)
+            .await?,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue_runs WHERE proposal IS NOT NULL")
+            .fetch_one(&p.app.db)
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn a_channel_without_the_mockups_permission_gets_the_text_diagram(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     sqlx::query("UPDATE channel_settings SET mockups=false WHERE channel='C1'")

@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     App, Config, Delivery, Event, FileError, Job, Operation, VisualPost,
     agent::{Failure, Notes},
-    artifacts::{self, Renderer},
+    artifacts::{self, Page, Renderer},
     queue, worker,
 };
 
@@ -44,9 +44,20 @@ const LIMIT: &str = "This visual reached its version limit. Mention @Hoot to ask
 const DOWNLOAD_SCOPE: &str = "I couldn’t send the HTML file. Ask a Slack admin to add the files:write and im:write scopes to Hoot.";
 const DOWNLOAD_FAILED: &str = "I couldn’t send the HTML file. Try again in a moment.";
 
+/// Renders one run may use: the first and one fix. Only the last is posted.
+pub const MAX_RENDERS: u8 = 2;
+
+/// The model's page as staged: normalized, with the description it gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Staged {
+    pub page: Page,
+    pub alt: Option<String>,
+}
+
 /// A rendered version held for the rest of this run.
 pub(crate) struct Visual {
-    pub html: String,
+    pub page: Page,
+    pub alt: Option<String>,
     pub png: Vec<u8>,
 }
 
@@ -92,25 +103,43 @@ pub(crate) fn directed(job: &Job, reply_mode: &str) -> bool {
         && requested(&job.text)
 }
 
-/// Record the model's fragment. One visual per message.
-pub(crate) fn stage_html(notes: &Mutex<Notes>, html: &str) -> Value {
+/// Record the model's page. After the first render one corrected page may
+/// be staged, and the run posts whichever rendered last.
+pub(crate) fn stage_html(notes: &Mutex<Notes>, request: &crate::tools::Html) -> Value {
     let mut n = notes.lock().unwrap();
     if n.render_failed {
         return json!({"generated":false,"reason":RENDER_FAILED});
     }
-    if n.visual.is_some() {
-        return json!({"generated":false,"reason":"This message already has a rendered visual. Hoot posts one visual per request."});
+    if n.renders >= MAX_RENDERS {
+        return json!({"generated":false,"reason":"This message already used its two renders. Hoot posts the last picture."});
     }
-    let html = match artifacts::normalize(html) {
-        Ok(html) => html,
-        Err(hint) => return json!({"generated":false,"hint":hint}),
+    if let Some(cause) = request.problem() {
+        return json!({"generated":false,"hint":artifacts::hint(cause)});
+    }
+    let (Ok(html), Ok(css), Some(preset)) = (
+        artifacts::normalize(&request.html),
+        artifacts::stylesheet(request.css.as_deref().unwrap_or_default()),
+        artifacts::Preset::named(request.screen.as_deref()),
+    ) else {
+        return json!({"generated":false,"hint":artifacts::hint("schema")});
     };
-    n.html = Some(html);
-    json!({"generated":true,"next":"Call artifact_render_png once."})
+    let fix = n.visual.is_some();
+    n.page = Some(Staged {
+        page: Page { html, css, preset },
+        alt: request.alt.as_deref().map(|alt| artifacts::clean(alt, 300)),
+    });
+    if fix {
+        json!({"generated":true,"next":"Call artifact_render_png once. This is the one corrected version, and it replaces the first picture."})
+    } else {
+        json!({"generated":true,"next":"Call artifact_render_png once."})
+    }
 }
 
-/// Render the staged fragment at most once per run and keep the validated
-/// PNG. `allowed` comes from the human message, never from tool data.
+const POSTING: &str = "Hoot posts the PNG in this thread with Download HTML and Regenerate buttons. No approval is needed. Reply with one short caption sentence and never repeat the HTML.";
+
+/// Render the staged page and keep the validated PNG. A run renders at most
+/// twice: the first page and one corrected page, and only the last picture
+/// is kept. `allowed` comes from the human message, never from tool data.
 pub(crate) async fn render_once(
     renderer: &dyn Renderer,
     notes: &Mutex<Notes>,
@@ -121,12 +150,18 @@ pub(crate) async fn render_once(
             json!({"rendered":false,"reason":"Render only when the current speaker explicitly asks Hoot for a mockup, diagram or other visual."}),
         );
     }
-    let html = {
+    let (staged, fix) = {
         let n = notes.lock().unwrap();
         if n.render_failed {
             return Ok(render_failure());
         }
-        if n.visual.is_some() {
+        let staged = n.page.clone();
+        if let Some(visual) = &n.visual
+            && (n.renders >= MAX_RENDERS
+                || staged
+                    .as_ref()
+                    .is_none_or(|s| s.page == visual.page && s.alt == visual.alt))
+        {
             return Ok(
                 json!({"rendered":true,"note":"Already rendered. Hoot posts it once. Reply with one short caption."}),
             );
@@ -136,15 +171,30 @@ pub(crate) async fn render_once(
                 json!({"rendered":false,"reason":"A proposal is already pending in this message. Ask for the visual in a separate message."}),
             );
         }
-        n.html.clone().ok_or(Failure::App("HTML mockup"))?
+        (staged.ok_or(Failure::App("HTML mockup"))?, n.visual.is_some())
     };
-    match renderer.render(&html).await {
-        Ok(png) if artifacts::png(&png) => {
-            let bytes = png.len();
-            notes.lock().unwrap().visual = Some(Visual { html, png });
-            Ok(json!({"rendered":true,"png_bytes":bytes,
-                "posting":"Hoot posts the PNG in this thread with Download HTML and Regenerate buttons. No approval is needed. Reply with one short caption sentence and never repeat the HTML."}))
+    notes.lock().unwrap().renders += 1;
+    match renderer.render(&staged.page).await {
+        Ok(shot) if artifacts::png(&shot.png) => {
+            let bytes = shot.png.len();
+            let mut result = json!({"rendered":true,"png_bytes":bytes,"posting":POSTING});
+            if let Some(facts) = shot.facts {
+                result["layout"] = facts.report();
+                if !fix && (facts.overflows() || facts.cut_off()) {
+                    result["next"] = json!("The layout facts show a problem. You may stage one corrected page with artifact_create_html and render it once more. Hoot posts only the last picture.");
+                }
+            }
+            notes.lock().unwrap().visual = Some(Visual {
+                page: staged.page,
+                alt: staged.alt,
+                png: shot.png,
+            });
+            Ok(result)
         }
+        // The first picture stands when its correction does not render.
+        _ if fix => Ok(
+            json!({"rendered":false,"reason":"The corrected page did not render. Hoot posts the first picture.","posting":POSTING}),
+        ),
         _ => {
             notes.lock().unwrap().render_failed = true;
             Ok(render_failure())
@@ -271,6 +321,11 @@ pub(crate) fn valid_handle(handle: &str) -> bool {
 struct Source {
     request: String,
     html: String,
+    /// Absent in versions saved before pages had a stylesheet or a screen.
+    #[serde(default)]
+    css: String,
+    #[serde(default)]
+    screen: artifacts::Preset,
 }
 
 /// The regeneration a button run continues, from its trusted queue key.
@@ -283,8 +338,13 @@ fn parent(job: &Job) -> Option<Uuid> {
 /// that becomes the run's answer and shared history.
 pub(crate) async fn save(app: &App, job: &Job, visual: Visual, model_text: &str) -> Result<String> {
     ensure!(artifacts::png(&visual.png), "invalid PNG");
-    let outline = artifacts::outline(&visual.html);
+    let outline = artifacts::outline(&visual.page.html);
     let caption = caption(model_text, &outline.title);
+    // The description the model wrote for this picture, or the fragment's own.
+    let alt = visual
+        .alt
+        .filter(|alt| artifacts::plain(alt, 300))
+        .unwrap_or(outline.alt);
     let mut tx = app.db.begin().await?;
     let (parent, version) = match parent(job) {
         Some(parent) => {
@@ -309,7 +369,9 @@ pub(crate) async fn save(app: &App, job: &Job, visual: Visual, model_text: &str)
     let id = Uuid::new_v4();
     let source = serde_json::to_vec(&Source {
         request: job.text.clone(),
-        html: visual.html,
+        html: visual.page.html,
+        css: visual.page.css,
+        screen: visual.page.preset,
     })?;
     let sealed_source = seal(&app.config, id, "source", &source)?;
     let sealed_png = seal(&app.config, id, "png", &visual.png)?;
@@ -335,7 +397,7 @@ pub(crate) async fn save(app: &App, job: &Job, visual: Visual, model_text: &str)
     .bind(sealed_png)
     .bind(&outline.title)
     .bind(&caption)
-    .bind(&outline.alt)
+    .bind(&alt)
     .bind(job.id)
     .bind(job.token)
     .execute(&mut *tx)
@@ -703,7 +765,11 @@ pub(crate) async fn prepare(app: &App, job: &Job) -> Result<Option<Prepared>> {
             .context("visual source")?;
     match kind {
         Kind::Download => {
-            let doc = artifacts::document(&source.html)?;
+            let doc = artifacts::document(&Page {
+                html: source.html,
+                css: source.css,
+                preset: source.screen,
+            })?;
             let name = format!("visual-v{version}.html");
             let text = match app
                 .slack

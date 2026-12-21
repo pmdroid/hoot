@@ -3,7 +3,7 @@
 //! inside and answers the debugging pipe. The real browser is covered by
 //! `artifacts::tests::screenshot`.
 use super::*;
-use crate::artifacts::Renderer;
+use crate::artifacts::{Page, Preset, Renderer};
 use serde_json::Value;
 use std::{
     io::{BufRead, Write},
@@ -88,6 +88,10 @@ fn namespace(kind: &str) -> String {
         .into_owned()
 }
 
+fn hi() -> Page {
+    Page::diagram("<p>Hi</p>")
+}
+
 fn methods(facts: &Value) -> Vec<&str> {
     facts["methods"]
         .as_array()
@@ -105,7 +109,7 @@ async fn a_render_runs_jailed_with_scripts_off_and_leaves_nothing_behind() {
     assert!(!browser.available());
     assert_eq!(browser.check().await, Ok(()));
     assert!(browser.available());
-    assert!(png(&browser.render("<p>Hi</p>").await.unwrap()));
+    assert!(png(&browser.render(&hi()).await.unwrap().png));
 
     let launches = fake.launches();
     // The start-up test and the render. A passed test is never repeated.
@@ -133,6 +137,7 @@ async fn a_render_runs_jailed_with_scripts_off_and_leaves_nothing_behind() {
                 "Emulation.setDeviceMetricsOverride",
                 "Page.getFrameTree",
                 "Page.setDocumentContent",
+                "Page.getLayoutMetrics",
                 "Page.captureScreenshot",
                 "Browser.close",
             ]
@@ -151,7 +156,7 @@ async fn a_browser_without_its_sandbox_is_refused_before_it_sees_content() {
     let browser = Chromium::at(&fake.browser);
     assert_eq!(browser.check().await, Err("sandbox_missing"));
     assert!(!browser.available());
-    let error = browser.render("<p>Hi</p>").await.unwrap_err();
+    let error = browser.render(&hi()).await.unwrap_err();
     assert_eq!(refusal(&error), "sandbox_missing");
     // One launch only: the failed test is kept, and the render starts nothing.
     let launches = fake.launches();
@@ -166,11 +171,76 @@ async fn a_browser_without_its_sandbox_is_refused_before_it_sees_content() {
 }
 
 #[tokio::test]
+#[ignore = "requires unprivileged user namespaces"]
+async fn a_page_is_laid_out_for_its_screen_and_measured_without_scripts() {
+    let fake = Fake::new("sandboxed");
+    let browser = Chromium::at(&fake.browser);
+    let phone = Page {
+        html: "<main class='page'>Hi</main>".into(),
+        css: ".page{display:grid}@media (max-width:400px){.page{gap:4px}}".into(),
+        preset: Preset::Phone,
+    };
+    let shot = browser.render(&phone).await.unwrap();
+    // The fake reports a page 130.5 pixels too wide and 5000 pixels long.
+    let facts = shot.facts.unwrap();
+    assert_eq!((facts.page_width, facts.page_height), (521, 5000));
+    assert!(facts.overflows() && facts.cut_off());
+    assert_eq!(crate::artifacts::dimensions(&shot.png), Some((780, 5064)));
+    let seen = &fake.launches()[1];
+    assert_eq!(
+        seen["screen"],
+        json!({"width":390,"height":844,"deviceScaleFactor":2,"mobile":false})
+    );
+    // The picture is the screen's width and stops at three screens.
+    assert_eq!(
+        seen["shot"],
+        json!({"format":"png","captureBeyondViewport":true,
+            "clip":{"x":0,"y":0,"width":390,"height":2532,"scale":1}})
+    );
+    let document = seen["document"].as_str().unwrap();
+    assert!(document.contains(
+        "<style>.page{display:grid}@media (max-width:400px){.page{gap:4px}}</style><main class=\"page\">Hi</main>"
+    ));
+    assert!(document.contains("default-src 'none'"));
+    assert_eq!(seen["scripts_disabled"], true);
+    assert!(!methods(seen).iter().any(|m| m.starts_with("Runtime.")));
+
+    // A desktop page that fits is one screen, and a diagram keeps its canvas.
+    let fits = Fake::new("fits");
+    let browser = Chromium::at(&fits.browser);
+    let desktop = Page {
+        preset: Preset::Desktop,
+        ..hi()
+    };
+    let shot = browser.render(&desktop).await.unwrap();
+    let facts = shot.facts.unwrap();
+    assert_eq!((facts.page_width, facts.page_height), (1440, 900));
+    assert!(!facts.overflows() && !facts.cut_off());
+    assert_eq!(crate::artifacts::dimensions(&shot.png), Some((1440, 900)));
+    let shot = browser.render(&hi()).await.unwrap();
+    assert_eq!(crate::artifacts::dimensions(&shot.png), Some((1200, 900)));
+    assert_eq!(fits.launches()[2]["shot"], json!({"format":"png"}));
+    assert_eq!(
+        fits.launches()[2]["screen"],
+        json!({"width":1200,"height":900,"deviceScaleFactor":1,"mobile":false})
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires unprivileged user namespaces"]
+async fn a_picture_larger_than_its_screen_allows_is_refused() {
+    let fake = Fake::new("oversize");
+    let browser = Chromium::at(&fake.browser);
+    assert_eq!(browser.check().await, Err("browser_failed"));
+    assert!(browser.render(&hi()).await.is_err());
+}
+
+#[tokio::test]
 async fn a_host_without_the_browser_is_refused() {
     let browser = Chromium::at("/nonexistent/chromium");
     assert_eq!(browser.check().await, Err("browser_missing"));
     assert!(!browser.available());
-    let error = browser.render("<p>Hi</p>").await.unwrap_err();
+    let error = browser.render(&hi()).await.unwrap_err();
     assert_eq!(refusal(&error), "browser_missing");
 }
 
@@ -180,10 +250,11 @@ async fn renders_take_turns() {
     let fake = Fake::new("sandboxed");
     let browser = Chromium::at(&fake.browser);
     assert_eq!(browser.check().await, Ok(()));
+    let pages = ["<p>1</p>", "<p>2</p>", "<p>3</p>"].map(Page::diagram);
     let (a, b, c) = tokio::join!(
-        browser.render("<p>1</p>"),
-        browser.render("<p>2</p>"),
-        browser.render("<p>3</p>")
+        browser.render(&pages[0]),
+        browser.render(&pages[1]),
+        browser.render(&pages[2])
     );
     assert!(a.is_ok() && b.is_ok() && c.is_ok());
     assert_eq!(fake.launches().len(), 4);
@@ -214,7 +285,7 @@ async fn a_stuck_browser_is_killed_at_the_time_limit() {
     let mut browser = Chromium::at(&fake.browser);
     browser.time = Duration::from_millis(700);
     assert_eq!(browser.check().await, Ok(()));
-    assert!(browser.render("<p>Hi</p>").await.is_err());
+    assert!(browser.render(&hi()).await.is_err());
     let launches = fake.launches();
     assert_eq!(launches.len(), 2);
     assert_eq!(
@@ -376,6 +447,15 @@ fn fake_browser() {
         if method == "Emulation.setScriptExecutionDisabled" {
             facts["scripts_disabled"] = request["params"]["value"].clone();
         }
+        if method == "Emulation.setDeviceMetricsOverride" {
+            facts["screen"] = request["params"].clone();
+        }
+        if method == "Page.setDocumentContent" {
+            facts["document"] = request["params"]["html"].clone();
+        }
+        if method == "Page.captureScreenshot" {
+            facts["shot"] = request["params"].clone();
+        }
         record(&facts);
         let result = match method.as_str() {
             "Target.createTarget" => json!({"targetId":"page"}),
@@ -385,6 +465,13 @@ fn fake_browser() {
             ]}),
             "Target.attachToTarget" => json!({"sessionId":"session"}),
             "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"frame"}}}),
+            // A page 130 pixels wider than its screen and 5000 pixels long,
+            // or whatever the mode says.
+            "Page.getLayoutMetrics" => json!({"cssContentSize":{
+                "x":0,"y":0,
+                "width":facts["screen"]["width"].as_f64().unwrap() + if mode == "fits" { 0. } else { 130.5 },
+                "height":if mode == "fits" { 10. } else { 5000. },
+            }}),
             "Page.captureScreenshot" => {
                 if mode == "hungry" {
                     let held = vec![1u8; 128 * 1024 * 1024];
@@ -395,7 +482,18 @@ fn fake_browser() {
                     std::thread::sleep(Duration::from_secs(60));
                 }
                 std::thread::sleep(Duration::from_millis(150));
-                let mut picture = b"\x89PNG\r\n\x1a\n".to_vec();
+                // A header for the size asked for, in device pixels.
+                let scale = facts["screen"]["deviceScaleFactor"].as_u64().unwrap() as u32;
+                let side = |name: &str| {
+                    let css = request["params"]["clip"][name]
+                        .as_u64()
+                        .or(facts["screen"][name].as_u64())
+                        .unwrap() as u32;
+                    (css * if mode == "oversize" { 3 } else { scale }).to_be_bytes()
+                };
+                let mut picture = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+                picture.extend(side("width"));
+                picture.extend(side("height"));
                 picture.resize(2000, 0);
                 json!({"data":STANDARD.encode(picture)})
             }
