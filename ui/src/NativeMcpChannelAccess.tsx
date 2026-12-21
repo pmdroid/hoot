@@ -363,7 +363,7 @@ export function NativeMcpChannelAccess({
         setNotice(
           toggle
             ? write
-              ? "Approved writes allowed. Each one follows this channel’s write policy."
+              ? "Approved writes allowed. Each one asks the requester to confirm unless this channel’s write approvals list it."
               : "Approved writes turned off for this connection."
             : next
               ? "Hosted MCP connection shared with this channel."
@@ -447,9 +447,9 @@ export function NativeMcpChannelAccess({
                     {grant.writes ? "Approved writes allowed" : "Approved writes not allowed"}
                   </strong>
                   <small className="muted">
-                    Writes run as the connection’s shared account. This channel’s write policy
-                    decides which ones need the requester’s confirmation. After a turn has read MCP
-                    data, every write asks.
+                    Writes run as the connection’s shared account. Each one asks the requester to
+                    confirm the exact call unless this channel’s write approvals list it, and every
+                    write asks after the turn has read MCP data.
                   </small>
                 </div>
                 <button
@@ -529,8 +529,8 @@ export function NativeMcpChannelAccess({
                     onChange={(event) => setAllowWrites(event.target.checked)}
                   />
                   <span>
-                    Also allow approved writes. They run as the connection’s shared account and
-                    follow this channel’s write policy.
+                    Also allow approved writes. They run as the connection’s shared account and ask
+                    the requester to confirm unless this channel’s write approvals list them.
                   </span>
                 </label>
               )}

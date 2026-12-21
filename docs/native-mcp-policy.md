@@ -137,14 +137,13 @@ a keyless server), never as the person who asked.
   for the requester to confirm the exact call on a card, even if the channel's
   write policy exempts that tool. Plugin writes, visuals and staged changes
   stay unavailable in such a turn.
-- The channel's write policy (**Channel actions**) decides whether it needs
-  the requester's confirmation, exactly as for plugin writes. When the policy
-  allows all writes, which is the default for a channel that has never saved
-  one, the write runs without a confirmation card. Otherwise it needs
-  confirmation unless its key, `native-mcp/{approval id}/{tool}`, is listed
-  as an exception. The key names the approval, so a new approval never
-  inherits an exception listed for an earlier one. Before turning on writes,
-  save a write policy for the channel if each write should be confirmed.
+- It needs the requester's confirmation by default. It runs without a
+  confirmation card only where the channel's saved write policy (**Review
+  write approvals**) requires confirmation and lists its key,
+  `native-mcp/{approval id}/{tool}`, as an exception. A channel that never
+  saved a policy, or one whose policy lets all (plugin) writes run without
+  asking, still asks for every native write. The key names the approval, so a
+  new approval never inherits an exception listed for an earlier one.
 
 Before Hoot shows the confirmation or runs the write, it checks the reviewed
 input schema and the policy's argument rules. A denied write is never shown or sent. The

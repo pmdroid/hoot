@@ -355,15 +355,13 @@ const NORMAL: u8 = 0;
 const BROKEN: u8 = 1;
 const DRIFT: u8 = 2;
 
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
-    db: PgPool,
-) -> Result<()> {
-    use std::sync::atomic::AtomicU8;
-    let mut p = Pilot::new(db.clone()).await?;
-    let writes = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let mode = Arc::new(AtomicU8::new(NORMAL));
+/// The synthetic notes server of the write tests: one read (`LOOKUP`) and
+/// one write (`NOTE`), behind the shared `KEY`.
+async fn serve_notes(
+    p: &mut Pilot,
+    writes: Arc<Mutex<Vec<Value>>>,
+    mode: Arc<std::sync::atomic::AtomicU8>,
+) -> Result<tokio::task::JoinHandle<()>> {
     let peer = Router::new().route(
         "/mcp",
         any({
@@ -438,21 +436,24 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
     Arc::get_mut(&mut p.app.setup)
         .expect("unique native setup fixture")
         .endpoint = Some(fixture);
+    Ok(task)
+}
 
+/// Save, review and share the notes connection with C1 (reads only). The
+/// administrator pins the team every write may target.
+async fn share_notes(p: &Pilot) -> Result<(Uuid, Uuid, Value)> {
     let base = "/api/apps/mcp-connections";
     let saved = p.post(base, json!({
         "display_name":"Fixture Notes", "endpoint":ENDPOINT, "auth":{"kind":"headers","names":["x-api-key"]},
         "credentials":{"x-api-key":KEY}
     })).await?;
     let connection: Uuid = serde_json::from_value(saved["connection"]["id"].clone())?;
-    let note = alias(connection, NOTE);
     let preview = p
         .post(
             &format!("{base}/{connection}/discover"),
             json!({"revision":1}),
         )
         .await?;
-    // The administrator pins the team every write may target.
     let approval = p
         .post(
             &format!("{base}/{connection}/approval"),
@@ -467,7 +468,7 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
     assert_eq!(approval["approval"]["read_count"], 1);
     let approval_id: Uuid = serde_json::from_value(approval["approval"]["id"].clone())?;
     let route = "/api/channels/C1/native-mcp";
-    let (_, empty) = channel_grant(&p, route, None).await?;
+    let (_, empty) = channel_grant(p, route, None).await?;
     let grant = p
         .post(
             route,
@@ -476,6 +477,23 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
         )
         .await?;
     assert_eq!(grant["grant"]["writes"], false);
+    Ok((connection, approval_id, grant))
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
+    db: PgPool,
+) -> Result<()> {
+    use std::sync::atomic::AtomicU8;
+    let mut p = Pilot::new(db.clone()).await?;
+    let writes = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let mode = Arc::new(AtomicU8::new(NORMAL));
+    let task = serve_notes(&mut p, writes.clone(), mode.clone()).await?;
+    let base = "/api/apps/mcp-connections";
+    let route = "/api/channels/C1/native-mcp";
+    let (connection, approval_id, grant) = share_notes(&p).await?;
+    let note = alias(connection, NOTE);
     let key = format!("native-mcp/{approval_id}/{NOTE}");
     let review = p
         .post("/api/channel/actions", json!({"channel":"C1"}))
@@ -1128,6 +1146,99 @@ async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -
         .fetch_one(&db)
         .await?;
     assert_eq!(stage, "cancelled");
+    task.abort();
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn hosted_mcp_writes_ask_by_default_unless_listed(db: PgPool) -> Result<()> {
+    // No saved write policy, unlike `Pilot::new`.
+    let mut p = Pilot::fresh(db.clone()).await?;
+    fixtures::activate_channel(&p.app).await;
+    let writes = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let task = serve_notes(
+        &mut p,
+        writes.clone(),
+        Arc::new(std::sync::atomic::AtomicU8::new(NORMAL)),
+    )
+    .await?;
+    let route = "/api/channels/C1/native-mcp";
+    let (connection, approval_id, grant) = share_notes(&p).await?;
+    let grant = p
+        .post(
+            route,
+            json!({"expected_scope_revision":grant["scope_revision"],"expected_grant":grant["grant"]["id"],
+                   "approval":approval_id,"writes":true}),
+        )
+        .await?;
+    assert_eq!(grant["grant"]["writes"], true);
+    let (note, key) = (
+        alias(connection, NOTE),
+        format!("native-mcp/{approval_id}/{NOTE}"),
+    );
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    // Plugin writes keep their default; native writes don't inherit it.
+    assert_eq!(review["allow_all"], true);
+    assert!(
+        review["available"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(key))
+    );
+    let args = json!({"title":"Synthetic note","team":"ENG"});
+    let ask_write = |n: u32| {
+        let (p, note, args) = (&p, note.clone(), args.clone());
+        async move {
+            {
+                let mut choices = p.providers.choices.lock().unwrap();
+                choices.clear();
+                choices.extend([batch(&[(&note, args)]), smart_reply("Done.")]);
+            }
+            let id = p
+                .ask(n, "U1", &format!("{NOTE_TEXT} titled Synthetic note"))
+                .await?;
+            anyhow::Ok(
+                sqlx::query_scalar::<_, Option<Value>>(
+                    "SELECT proposal FROM queue_runs WHERE id=$1",
+                )
+                .bind(id)
+                .fetch_one(&p.app.db)
+                .await?
+                .is_some(),
+            )
+        }
+    };
+
+    // A channel that never saved a write policy asks first.
+    assert!(ask_write(1).await?, "a native write asks by default");
+    assert!(writes.lock().unwrap().is_empty());
+
+    // So does a saved policy that lets plugin writes run without asking.
+    p.post(
+        "/api/channel/actions",
+        json!({"channel":"C1","version":review["version"],"allow_all":true}),
+    )
+    .await?;
+    assert!(
+        ask_write(2).await?,
+        "allowing all writes doesn't cover native writes"
+    );
+    assert!(writes.lock().unwrap().is_empty());
+
+    // An administrator exempts this one native write explicitly.
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    p.post(
+        "/api/channel/actions",
+        json!({"channel":"C1","version":review["version"],"allow_all":false,"tools":[key]}),
+    )
+    .await?;
+    assert!(!ask_write(3).await?, "a listed native write runs at once");
+    assert_eq!(*writes.lock().unwrap(), [args]);
     task.abort();
     Ok(())
 }

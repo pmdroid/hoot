@@ -292,9 +292,12 @@ pub(crate) async fn reserve(
     Ok(Some(receipt))
 }
 
-/// The native MCP counterpart of [`reserve`]: the same channel write policy
-/// decides whether an approved native write may run without the requester's
-/// confirmation, and the run's reservation makes it at most one attempt.
+/// The native MCP counterpart of [`reserve`], with confirmation as the
+/// default: an approved native write runs without the requester's
+/// confirmation only where the channel's saved write policy lists its exact
+/// key. Neither a channel that never saved a policy nor one that allows all
+/// (plugin) writes exempts a native write. The run's reservation makes it at
+/// most one attempt.
 pub(crate) async fn reserve_native(
     app: &App,
     j: &Job,
@@ -313,7 +316,7 @@ pub(crate) async fn reserve_native(
     let cur = current(&mut tx, app, &j.channel)
         .await
         .map_err(|_| anyhow!("channel unavailable"))?;
-    if !cur.allow_all && !cur.tools.iter().any(|tool| tool == key) {
+    if cur.version.is_none() || !cur.tools.iter().any(|tool| tool == key) {
         return Ok(None);
     }
     let live = sqlx::query(

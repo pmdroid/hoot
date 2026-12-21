@@ -65,6 +65,8 @@ function Editor({ channel }: { channel: Channel }) {
   }
   if (!review) return <Notice error={error} message={error ? "" : "Loading approval settings…"} />;
   if (!review.available.length) return <small>No write tools are shared with this channel.</small>;
+  // Approved hosted MCP writes ask unless listed here, whatever the default.
+  const native = review.available.some((tool) => tool.startsWith("native-mcp/"));
   const unchanged =
     allowAll === review.allow_all &&
     (allowAll || JSON.stringify([...tools].sort()) === JSON.stringify([...review.tools].sort()));
@@ -88,6 +90,12 @@ function Editor({ channel }: { channel: Channel }) {
         Require confirmation for writes
       </label>
       {!allowAll && <small>Optional: allow specific tools without confirmation.</small>}
+      {native && (
+        <small>
+          Approved hosted MCP writes (<code>native-mcp/…</code>) always ask for confirmation unless
+          you require confirmation above and list them here.
+        </small>
+      )}
       {!allowAll &&
         review.available.map((tool) => (
           <label key={tool} className="row">

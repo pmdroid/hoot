@@ -38,9 +38,10 @@ between a person and the shared account. Scope the shared credential to what
 the channel may change.
 
 Approved writes run only where the channel's native grant for that
-connection has writes turned on, and only through the channel write policy
-and the same confirmation card plugin writes use (see
-[Writes](native-mcp-policy.md#writes)).
+connection has writes turned on, and only through the same confirmation card
+plugin writes use. Each native write asks the requester to confirm by default;
+a write runs without asking only where the channel's saved write policy lists
+that tool as an exception (see [Writes](native-mcp-policy.md#writes)).
 
 A channel can share several connections at once, for example one for GitHub,
 one for Sentry and one for Linear. Each is shared, switched to writes and

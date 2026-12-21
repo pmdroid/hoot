@@ -756,6 +756,12 @@ Stop newer replicas before `migrations/rollback/0090_native_mcp_channel_writes.s
 the rollback removes the switch and the function, and pending native write
 confirmations then abort without contacting the server.
 
+Native writes ask for confirmation by default: a channel that never saved a
+write policy, or whose policy lets all plugin writes run without asking, still
+shows a card for every native write. Only a saved policy that lists the tool's
+`native-mcp/{approval id}/{tool}` key as an exception skips the card. This
+needs no migration; plugin write behaviour is unchanged.
+
 ### Several native MCP connections per channel
 
 Migration 0091 lets a channel share more than one native MCP connection: one

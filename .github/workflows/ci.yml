@@ -261,7 +261,7 @@ jobs:
         run: |
           cargo test --locked --all-features --lib -- native_evidence native_schema_accepts_only_known_dialect_and_reviewed_arguments
           cargo test --locked --all-features --lib -- native_aliases_are_stable_and_distinct_across_connections
-          cargo test --locked --all-features --lib -- --ignored hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals hosted_mcp_channel_shares_several_independent_connections
+          cargo test --locked --all-features --lib -- --ignored hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals hosted_mcp_channel_shares_several_independent_connections hosted_mcp_writes_ask_by_default_unless_listed
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_runtime'
           db="${DATABASE_URL%/*}/hoot_native_channel_runtime"
           for migration in migrations/*.sql; do
