@@ -1,5 +1,6 @@
 //! The PostgreSQL inbox, worker leases and Slack outbox share one timeline.
 //! None of these functions holds a database lock across a provider call.
+mod budget;
 pub(crate) mod edits;
 pub mod history;
 mod lease;
@@ -22,6 +23,10 @@ pub struct Admission {
     pub run: Option<Uuid>,
     pub reason: &'static str,
     pub reply_mode: Option<String>,
+    /// An admission budget was full. `reason` names which one.
+    pub refused: bool,
+    /// The requester may be told once, after the acknowledgement.
+    pub notify: bool,
 }
 
 impl Admission {
@@ -30,6 +35,16 @@ impl Admission {
             run: None,
             reason,
             reply_mode: reply_mode.map(Into::into),
+            refused: false,
+            notify: false,
+        })
+    }
+
+    fn refused(reason: &'static str, reply_mode: Option<&str>, notify: bool) -> Result<Self> {
+        Ok(Self {
+            refused: true,
+            notify,
+            ..Self::ignored(reason, reply_mode)?
         })
     }
 }
@@ -56,6 +71,18 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
             ts,
             elapsed_ms,
             "Slack message queued"
+        ),
+        Ok(a) if a.refused => tracing::info!(
+            event = "slack.admission",
+            outcome = "refused",
+            reason = a.reason,
+            reply_mode = a.reply_mode.as_deref(),
+            mention = event.mention,
+            event_ref,
+            channel,
+            ts,
+            elapsed_ms,
+            "Slack message refused, an admission budget is full"
         ),
         Ok(a) => tracing::info!(
             event = "slack.admission",
@@ -86,7 +113,11 @@ pub async fn admit(app: &App, event: &Event) -> Result<bool> {
             )
         }
     }
-    Ok(result?.run.is_some())
+    let admission = result?;
+    if admission.notify {
+        tokio::spawn(budget::notice(app.clone(), event.clone(), admission.reason));
+    }
+    Ok(admission.run.is_some())
 }
 
 async fn admission(app: &App, event: &Event) -> Result<Admission> {
@@ -227,6 +258,22 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
         }
     }
 
+    // Budgets come after Stop and before the thread position, so every
+    // admission takes its locks in one order. A refusal keeps only the retry
+    // identifiers, like other ignored events.
+    let charged = !budget::exempt(event);
+    let over = if charged {
+        budget::exceeded(&mut tx, app, event, ws.generation).await?
+    } else {
+        None
+    };
+    if opens_thread && let Some(reason) = over {
+        let addressed = event.mention || project_reply;
+        let notify = budget::refuse(&mut tx, event, ws.generation, reason, addressed).await?;
+        tx.commit().await?;
+        return Admission::refused(reason, mode, notify);
+    }
+
     // Reserve a position for overlapping turns. Only a verified speaker may
     // extend the session. Pending predecessors are resolved in cutoff order.
     let allocate = if opens_thread {
@@ -258,11 +305,17 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
         tx.commit().await?;
         return Admission::ignored("thread_inactive", mode);
     };
+    if let Some(reason) = over {
+        // A follow-up in a live thread. Its reserved position stays unused.
+        let notify = budget::refuse(&mut tx, event, ws.generation, reason, true).await?;
+        tx.commit().await?;
+        return Admission::refused(reason, mode, notify);
+    }
 
     sqlx::query(
         "INSERT INTO queue_runs (id, team_id, generation, channel, root, scope_revision,
-          actor, ts, text, cutoff, model_revision, model, tools, org, project, project_id, environment, mention, grants, project_reply)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
+          actor, ts, text, cutoff, model_revision, model, tools, org, project, project_id, environment, mention, grants, project_reply, budgeted)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)",
     )
     .bind(id)
     .bind(&event.team_id)
@@ -283,6 +336,7 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
     .bind(ws.environment)
     .bind(event.mention)
     .bind(sqlx::types::Json(&snapshot)).bind(project_reply)
+    .bind(charged)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -300,6 +354,8 @@ async fn admission(app: &App, event: &Event) -> Result<Admission> {
         run: Some(id),
         reason,
         reply_mode: Some(ws.reply_mode),
+        refused: false,
+        notify: false,
     })
 }
 
@@ -433,9 +489,25 @@ pub(crate) async fn native_stop(
 
 /// One atomic claim, including recovery of expired leases. A run keeps the
 /// model chosen at admission even if the workspace switches models mid-turn.
+///
+/// Deliveries go first: they are short and finish work already paid for.
+/// Reads are shared out. The channel with the fewest reads in progress goes
+/// first, then the channel served least recently, then the same two rules
+/// for the member, then the oldest run. A deep backlog in one channel or
+/// from one member therefore waits behind everyone else's next run instead
+/// of in front of it. Both inputs are read once per claim from this
+/// statement's snapshot, so workers that claim at the same instant can still
+/// pick neighbours from one channel; the next claim sees them.
 pub async fn claim(app: &App) -> Result<Option<Job>> {
     let job: Option<Job> = sqlx::query_as(
-        "WITH candidate AS (
+        "WITH busy AS MATERIALIZED (
+            SELECT channel, actor FROM queue_runs
+            WHERE team_id=$1 AND generation=$2 AND stage='read' AND lease_until > now()
+         ), served AS MATERIALIZED (
+            SELECT channel, actor, max(claimed_at) AS at FROM queue_runs
+            WHERE team_id=$1 AND generation=$2 AND claimed_at > now() - interval '15 minutes'
+            GROUP BY channel, actor
+         ), candidate AS (
             SELECT r.id FROM queue_runs r
             JOIN channel_workspace w USING (team_id, generation, channel, scope_revision)
             WHERE w.active AND r.team_id=$1 AND r.generation=$2
@@ -450,9 +522,15 @@ pub async fn claim(app: &App) -> Result<Option<Job>> {
                    AND prev.cutoff < r.cutoff AND NOT prev.admitted AND prev.stage='read'
                    AND prev.expires_at > now() AND (prev.attempts < 5 OR prev.lease_until > now())
               ))
-            ORDER BY r.ready_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
+            ORDER BY r.stage='read',
+              CASE WHEN r.stage='read' THEN (SELECT count(*) FROM busy b WHERE b.channel=r.channel) END NULLS FIRST,
+              CASE WHEN r.stage='read' THEN (SELECT max(s.at) FROM served s WHERE s.channel=r.channel) END NULLS FIRST,
+              CASE WHEN r.stage='read' THEN (SELECT count(*) FROM busy b WHERE b.actor=r.actor) END NULLS FIRST,
+              CASE WHEN r.stage='read' THEN (SELECT max(s.at) FROM served s WHERE s.actor=r.actor) END NULLS FIRST,
+              r.ready_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
          )
          UPDATE queue_runs r SET token=$3, lease_until=least(r.expires_at,clock_timestamp() + interval '30 seconds'),
+             claimed_at=CASE WHEN r.stage='read' THEN clock_timestamp() ELSE r.claimed_at END,
              proposal=CASE WHEN r.stage='read' THEN NULL ELSE r.proposal END,
              proposal_until=CASE WHEN r.stage='read' THEN NULL ELSE r.proposal_until END,
              attempts=r.attempts+1

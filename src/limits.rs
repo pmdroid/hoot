@@ -17,6 +17,8 @@ pub struct Policy {
     micros: usize,
     per_request: usize,
     profiles: [[usize; 4]; 3],
+    actor_runs: usize,
+    channel_runs: usize,
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -63,6 +65,12 @@ impl Policy {
         limits.attempts += add;
         limits.local += self.local.saturating_sub(limits.local).min(add);
         limits.reads += self.reads.saturating_sub(limits.reads).min(add);
+    }
+
+    /// Open runs one member and one channel may hold at admission, in that
+    /// order. PostgreSQL counts them, so every replica must use the same values.
+    pub(crate) fn open_runs(self) -> (i64, i64) {
+        (self.actor_runs as i64, self.channel_runs as i64)
     }
 
     pub(crate) fn request_ceilings(self) -> (i32, i32) {
@@ -127,6 +135,8 @@ impl Policy {
             context: setting("HOOT_CONTEXT_TOKENS", 1048576, 4096, 1048576)?,
             tokens: setting("HOOT_RUN_TOKENS", 1_000_000, 8192, 10_000_000)?,
             micros: setting("HOOT_RUN_MICRO_USD", 5_040_000, 1_440_000, 36_720_000)?,
+            actor_runs: setting("HOOT_MEMBER_OPEN_RUNS", 8, 1, 1000)?,
+            channel_runs: setting("HOOT_CHANNEL_OPEN_RUNS", 24, 1, 1000)?,
         };
         // Apply Budget::reserve's rules to each profile: one planning turn
         // no smaller than synthesis, plus the held-back synthesis itself.
@@ -145,6 +155,10 @@ impl Policy {
         ensure!(
             policy.micros >= policy.per_request * 2,
             "HOOT_RUN_MICRO_USD must cover two requests"
+        );
+        ensure!(
+            policy.channel_runs >= policy.actor_runs,
+            "HOOT_CHANNEL_OPEN_RUNS must not be below HOOT_MEMBER_OPEN_RUNS"
         );
         Ok(policy)
     }
@@ -281,6 +295,18 @@ mod tests {
     }
 
     #[test]
+    fn open_run_budgets_default_and_override() {
+        assert_eq!(Policy::default().open_runs(), (8, 24));
+        let policy = Policy::load(|k| match k {
+            "HOOT_MEMBER_OPEN_RUNS" => Some("2".into()),
+            "HOOT_CHANNEL_OPEN_RUNS" => Some("3".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(policy.open_runs(), (2, 3));
+    }
+
+    #[test]
     fn intent_and_startup_validation() {
         let raised = Policy::load(|k| match k {
             "HOOT_PROVIDER_TIMEOUT_SECS" => Some("45".into()),
@@ -319,6 +345,10 @@ mod tests {
             ("HOOT_RUN_TOKENS", "8192"),
             ("HOOT_MAX_REQUEST_BYTES", "bad"),
             ("HOOT_RUN_MICRO_USD", "1"),
+            ("HOOT_MEMBER_OPEN_RUNS", "0"),
+            ("HOOT_MEMBER_OPEN_RUNS", "25"),
+            ("HOOT_CHANNEL_OPEN_RUNS", "7"),
+            ("HOOT_CHANNEL_OPEN_RUNS", "1001"),
         ] {
             assert!(Policy::load(|k| (k == key).then(|| value.into())).is_err());
         }
