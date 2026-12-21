@@ -80,6 +80,9 @@ GRANT EXECUTE ON FUNCTION mcp_skill_snapshots_current(), mcp_tool_catalog_approv
     hoot_native_mcp_live_read(uuid, uuid, text, uuid, boolean),
     hoot_native_mcp_record_read(uuid, uuid, uuid),
     hoot_native_mcp_delivery_read(uuid, uuid) TO hoot_app;
+-- Optional: keep one previously used, still-authorized tool in discovery.
+GRANT EXECUTE ON FUNCTION hoot_native_mcp_record_tool(uuid, uuid, uuid, text),
+    hoot_native_mcp_recent_tools(uuid, uuid, uuid) TO hoot_app;
 ```
 
 Keep the runtime role separate from the schema owner. Do not give `hoot_app` direct access to `native_mcp_run_reads` or `native_mcp_delivery_reads`: host functions enforce the current run and lease before reading or recording those receipts.
@@ -734,17 +737,8 @@ uses a confirmed, retained turn; forgetting it, revoking its grant, changing the
 scope, or rotating the connection removes the suggestion. The tool still has to
 pass the current run's full read checks. The hint cannot execute the tool by itself.
 
-For deployments with separate schema owner and runtime roles, grant only function
-execution to the database role running the workers. Do not grant direct access to
-native credential, catalog, grant or delivery tables for this feature.
-
-```sql
-GRANT EXECUTE ON FUNCTION
-    public.hoot_native_mcp_record_tool(uuid,uuid,uuid,text),
-    public.hoot_native_mcp_recent_tools(uuid,uuid,uuid)
-TO hoot_runtime;
-```
-
-Replace `hoot_runtime` with the actual runtime role. Without these optional
-grants, Hoot continues to use ordinary BM25 discovery. Rollback 0082 discards only
-these ranking hints, not approved connections, answers or delivery receipts.
+The runtime grant block above includes the two optional function privileges for
+this hint. Omit or revoke those two privileges on the runtime role to keep
+ordinary BM25 discovery only. Do not grant additional direct table access for this
+feature. Rollback 0082 discards only ranking hints, not approved connections,
+answers or delivery receipts.
