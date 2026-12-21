@@ -1,8 +1,10 @@
--- Run after applying the grant block copied from docs/installation.md.
+-- Run through the documented runtime-grants CI step.
 -- The CI connection owns the test database; the statements below do not.
 BEGIN;
 INSERT INTO workspace(team_id,generation,active) VALUES ('DCR_RUNTIME_TEST',1,true);
 SET LOCAL ROLE hoot_app;
+
+-- Include production DCR claim here (expanded by the CI driver).
 
 -- security_invoker views and functions also need access to their base tables.
 SELECT count(*) FROM channel_workspace;
