@@ -58,6 +58,8 @@ pub(crate) struct AuthorizationMetadata {
     pub token_endpoint: String,
     #[serde(default)]
     pub scopes_supported: Vec<String>,
+    #[serde(default)]
+    pub registration_endpoint: Option<String>,
     response_types_supported: Vec<String>,
     token_endpoint_auth_methods_supported: Vec<String>,
     code_challenge_methods_supported: Vec<String>,

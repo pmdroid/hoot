@@ -27,6 +27,8 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod dcr;
+
 const LIMIT: i64 = 32;
 const BUNDLE_PROVIDER: &str = "native_mcp_oauth";
 type Private = Result<([(header::HeaderName, &'static str); 1], Json<Value>), ApiError>;
@@ -35,6 +37,10 @@ pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/api/apps/mcp-oauth-apps", get(list).post(register))
         .route("/api/apps/mcp-oauth-apps/discover", post(discover))
+        .route(
+            "/api/apps/mcp-oauth-apps/register-public-client",
+            post(dcr::register),
+        )
         .route("/api/apps/mcp-connections/{id}/oauth", post(start))
         .route("/auth/mcp/{application}/callback", get(callback))
 }
@@ -320,6 +326,10 @@ async fn discover_metadata(
         "authorization_endpoint":spec.authorization_endpoint,"token_endpoint":spec.token_endpoint,
         "resource_metadata_url":spec.resource_metadata_url,
         "scopes_supported":scopes,
+        "registration_endpoint":doc.registration_endpoint.as_deref()
+            .and_then(|raw| native_oauth::url(raw).ok())
+            .filter(|endpoint| endpoint.origin() == issuer.origin())
+            .map(|endpoint| endpoint.to_string()),
     }))
 }
 
@@ -371,9 +381,27 @@ async fn register(State(app): State<App>, headers: HeaderMap, body: Body<Registe
     verify(&app, &admin, &input.application, resource)
         .await
         .map_err(|_| rejected())?;
+    save_application(
+        &app,
+        &admin,
+        input.id,
+        selected.display_name(),
+        resource,
+        input.application,
+    )
+    .await
+}
+
+async fn save_application(
+    app: &App,
+    admin: &auth::Session,
+    id: Uuid,
+    display_name: &str,
+    resource: &str,
+    specification: Application,
+) -> Private {
     let mut tx = app.db.begin().await?;
-    auth::check_write(&mut tx, &admin).await?;
-    let id = input.id;
+    auth::check_write(&mut tx, admin).await?;
     if id.is_nil() {
         return Err(rejected());
     }
@@ -385,7 +413,7 @@ async fn register(State(app): State<App>, headers: HeaderMap, body: Body<Registe
                 WHERE a.team_id=w.team_id AND a.generation=w.generation)<$7
          ON CONFLICT(team_id,generation,id) DO NOTHING RETURNING id")
         .bind(&app.config.team_id).bind(app.config.generation).bind(id)
-        .bind(selected.display_name()).bind(resource).bind(sqlx::types::Json(input.application)).bind(LIMIT)
+        .bind(display_name).bind(resource).bind(sqlx::types::Json(specification)).bind(LIMIT)
         .fetch_optional(&mut *tx).await?;
     saved.ok_or_else(stale)?;
     audit(
@@ -396,10 +424,8 @@ async fn register(State(app): State<App>, headers: HeaderMap, body: Body<Registe
     )
     .await?;
     tx.commit().await?;
-    private(
-        json!({"id":id,"revision":1,"display_name":selected.display_name(),
-        "resource":resource,"redirect_uri":redirect_uri(&app,id)}),
-    )
+    private(json!({"id":id,"revision":1,"display_name":display_name,
+        "resource":resource,"redirect_uri":redirect_uri(app,id)}))
 }
 
 // Must be called only inside the same transaction as the native connection

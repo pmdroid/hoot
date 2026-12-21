@@ -81,6 +81,7 @@ type DiscoveredOAuth = {
   authorization_endpoint: string;
   token_endpoint: string;
   resource_metadata_url?: string;
+  registration_endpoint?: string;
   scopes_supported: string[];
 };
 
@@ -93,6 +94,7 @@ function discoveredOAuth(value: unknown, resource: string): DiscoveredOAuth {
     !httpsOAuthUrl(row.authorization_endpoint) ||
     !httpsOAuthUrl(row.token_endpoint) ||
     (row.resource_metadata_url != null && !httpsOAuthUrl(row.resource_metadata_url)) ||
+    (row.registration_endpoint != null && !httpsOAuthUrl(row.registration_endpoint)) ||
     !Array.isArray(row.scopes_supported) ||
     row.scopes_supported.length > 48 ||
     !row.scopes_supported.every(
@@ -165,6 +167,7 @@ export function McpOAuthApps({
   const [authorizeValue, setAuthorize] = useState("");
   const [tokenValue, setToken] = useState("");
   const [scopeValue, setScopes] = useState("");
+  const [dcrBlocked, setDcrBlocked] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus(), [draft]);
   const config = model.data;
@@ -202,6 +205,73 @@ export function McpOAuthApps({
         failure instanceof ApiError && failure.status === 400
           ? failure.message
           : "OAuth discovery was unavailable. You can enter the settings manually.",
+      );
+    });
+  }
+
+  function finishRegistration(output: unknown, resource: string) {
+    const app = appRecord(output);
+    if (
+      app.id !== draft ||
+      new URL(app.resource).href !== new URL(resource).href ||
+      app.redirect_uri !== redirect
+    )
+      throw new Error("The registration did not match the reviewed settings");
+    model.add(app);
+    if (inline) {
+      inline.onRegistered(app);
+      return;
+    }
+    setDraft("");
+    setMessage(
+      "OAuth app registered in Hoot. Choose it on a matching MCP server to authorize access.",
+    );
+  }
+
+  function registerAtProvider(form: HTMLFormElement | null) {
+    if (!form || busy || dcrBlocked || !discovered?.registration_endpoint || !draft || !redirect)
+      return;
+    const values = new FormData(form);
+    const read = (name: string) => String(values.get(name) ?? "").trim();
+    const scopes = scopeValue.split(/\s+/).filter(Boolean);
+    const resource = httpsOAuthUrl(read("resource"));
+    const display_name = read("display_name");
+    if (
+      !display_name ||
+      !resource ||
+      new URL(resource).href !== discovered.resource ||
+      issuerValue !== discovered.issuer ||
+      authorizeValue !== discovered.authorization_endpoint ||
+      tokenValue !== discovered.token_endpoint ||
+      new Set(scopes).size !== scopes.length ||
+      !scopes.every((scope) => discovered.scopes_supported.includes(scope))
+    ) {
+      setError(
+        "Enter an app name and review the discovered endpoints and supported scopes before registering.",
+      );
+      return;
+    }
+    setError("");
+    setDcrBlocked(true);
+    void write(async () => {
+      const result = await request<unknown>(api + "/register-public-client", {
+        id: draft,
+        display_name,
+        resource: discovered.resource,
+        issuer: discovered.issuer,
+        authorization_endpoint: discovered.authorization_endpoint,
+        token_endpoint: discovered.token_endpoint,
+        registration_endpoint: discovered.registration_endpoint,
+        resource_metadata_url: discovered.resource_metadata_url,
+        scopes,
+      });
+      finishRegistration(result, discovered.resource);
+    }).catch((failure: unknown) => {
+      if (failure instanceof ApiError && failure.status === 400) setDcrBlocked(false);
+      setError(
+        failure instanceof ApiError
+          ? failure.message
+          : "Hoot could not confirm automatic registration. Check the app list or use manual setup; Hoot will not retry it.",
       );
     });
   }
@@ -252,22 +322,7 @@ export function McpOAuthApps({
             : {}),
         },
       });
-      const app = appRecord(output);
-      if (
-        app.id !== draft ||
-        new URL(app.resource).href !== new URL(resource).href ||
-        app.redirect_uri !== redirect
-      )
-        throw new Error("The registration did not match the reviewed settings");
-      model.add(app);
-      if (inline) {
-        inline.onRegistered(app);
-        return;
-      }
-      setDraft("");
-      setMessage(
-        "OAuth app registered in Hoot. Choose it on a matching MCP server to authorize access.",
-      );
+      finishRegistration(output, resource);
     }).catch(() =>
       setError(
         "Hoot could not confirm the OAuth registration. Review the provider settings and reload before trying again.",
@@ -319,6 +374,7 @@ export function McpOAuthApps({
             disabled={busy}
             onClick={() => {
               resetDiscovery();
+              setDcrBlocked(false);
               setDraft(crypto.randomUUID());
               setMessage("");
             }}
@@ -362,7 +418,9 @@ export function McpOAuthApps({
                 Discover OAuth settings
               </button>
               {discovered && (
-                <p role="status">Review the advertised endpoints below. No scopes were selected.</p>
+                <p role="status">
+                  Review the advertised endpoints below. Hoot does not select scopes automatically.
+                </p>
               )}
               <small>You can also enter the provider’s public client settings manually.</small>
             </div>
@@ -440,6 +498,24 @@ export function McpOAuthApps({
               Enter only the scopes the server needs. This connection has no refresh token and
               expires within one hour.
             </p>
+            {discovered?.registration_endpoint && (
+              <div className="tight">
+                <strong>Automatic public registration</strong>
+                <small>
+                  Hoot will send the callback and selected scopes to{" "}
+                  {discovered.registration_endpoint}. This creates a public client; it does not sign
+                  in or grant tools.
+                </small>
+                <button
+                  className="button"
+                  type="button"
+                  disabled={dcrBlocked}
+                  onClick={(event) => registerAtProvider(event.currentTarget.form)}
+                >
+                  Register public client at provider
+                </button>
+              </div>
+            )}
             {error && <p role="alert">{error}</p>}
             <button className="button primary">Save OAuth app</button>
           </fieldset>

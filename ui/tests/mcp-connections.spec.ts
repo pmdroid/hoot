@@ -46,6 +46,7 @@ async function dashboard(
     read_count: number;
   } | null = null;
   let conflict = catalog?.conflict;
+  let dcrPosts = 0;
   const oauthPath = "/api/apps/mcp-oauth-apps";
   const writes: { path: string; body: unknown }[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -139,6 +140,7 @@ async function dashboard(
             token_endpoint: "https://oauth.example.test/token",
             resource_metadata_url: "https://example.test/metadata",
             scopes_supported: ["read:docs", "read:search"],
+            registration_endpoint: "https://oauth.example.test/register",
           },
         });
       }
@@ -148,6 +150,17 @@ async function dashboard(
           error:
             "Allow https://oauth.example.test in Network restrictions, then retry OAuth discovery.",
         },
+      });
+    }
+    if (pathname === oauthPath + "/register-public-client" && request.method() === "POST") {
+      dcrPosts++;
+      const body = request.postDataJSON();
+      writes.push({ path: pathname, body });
+      expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      expect.soft(dcrPosts).toBe(1);
+      return route.fulfill({
+        status: 409,
+        json: { error: "Provider outcome unknown. Hoot will not send the request again." },
       });
     }
     if (pathname === oauthPath) {
@@ -482,6 +495,37 @@ test("regional Datadog and its two header presets stay distinct", async ({ page 
   expect(log.errors).toEqual([]);
 });
 
+test("automatic public registration needs a click and leaves uncertain results recoverable manually", async ({
+  page,
+}) => {
+  const log = await dashboard(page, true, true);
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await dialog.getByLabel("Server URL").fill("https://example.test/mcp");
+  await dialog.getByLabel("Authentication").selectOption("oauth");
+  await dialog.getByRole("button", { name: "Set up OAuth app" }).click();
+  await dialog.getByRole("button", { name: "Discover OAuth settings" }).click();
+  const register = dialog.getByRole("button", { name: "Register public client at provider" });
+  await expect(register).toBeVisible();
+  expect(log.writes).toHaveLength(0);
+  await dialog.getByLabel("OAuth app name").fill("Example public client");
+  await dialog.getByRole("checkbox", { name: "read:docs" }).check();
+  if (process.env.HOOT_DCR_MCP_OAUTH_SHOT) {
+    await register.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: process.env.HOOT_DCR_MCP_OAUTH_SHOT });
+  }
+  await register.click();
+  await expect(dialog.getByRole("alert")).toContainText("Hoot will not send the request again");
+  await expect(register).toBeDisabled();
+  await expect(dialog.getByLabel("Public client ID")).toBeEditable();
+  expect(log.writes).toHaveLength(1);
+  expect(log.writes[0]?.body).toMatchObject({
+    scopes: ["read:docs"],
+    registration_endpoint: "https://oauth.example.test/register",
+  });
+  expect(log.writes[0]?.body).not.toHaveProperty("client_id");
+});
+
 test("discovers OAuth metadata before choosing scopes or registering a public client", async ({
   page,
 }) => {
@@ -502,8 +546,6 @@ test("discovers OAuth metadata before choosing scopes or registering a public cl
   await dialog.getByRole("checkbox", { name: "read:docs" }).check();
   await dialog.getByLabel("Public client ID").fill("example-public-client");
   await dialog.getByLabel("OAuth app name").fill("Example public client");
-  if (process.env.HOOT_DISCOVER_MCP_OAUTH_SHOT)
-    await page.screenshot({ path: process.env.HOOT_DISCOVER_MCP_OAUTH_SHOT });
   await dialog.getByRole("button", { name: "Save OAuth app" }).click();
   await expect(dialog.getByLabel("Registered OAuth app")).toBeVisible();
   expect(log.writes[0]?.body).toMatchObject({
