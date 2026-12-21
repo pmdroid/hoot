@@ -64,12 +64,15 @@ pub(crate) struct Approval {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Approved {
+    OriginOnly,
     HostAuthorization {
         pair_identity: Option<String>,
         resource: serde_json::Value,
     },
     /// Header names the credential may fill, compared case-insensitively.
-    ApiKey { headers: Vec<String> },
+    ApiKey {
+        headers: Vec<String>,
+    },
     Oauth2 {
         authorization_url: String,
         token_url: String,
@@ -82,7 +85,9 @@ pub(crate) enum Approved {
     },
     /// `exchange` is the full origin plus route template, or absent when the
     /// signed JWT itself is the credential.
-    PrivateKey { exchange: Option<String> },
+    PrivateKey {
+        exchange: Option<String>,
+    },
 }
 
 pub(crate) fn parse(raw: &str) -> Result<Approvals> {
@@ -185,6 +190,7 @@ pub(crate) fn admit(declaration: &Declaration, approval: Option<&Approval>) -> R
         .as_ref()
         .context("unapproved credential")?;
     match (&declaration.credential, approved) {
+        (Credential::OriginOnly { .. }, Approved::OriginOnly) => {}
         (
             Credential::HostAuthorization {
                 resource,

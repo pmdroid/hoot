@@ -98,7 +98,7 @@ export type Action = { id: ActionId; label: string; operation?: string; confirm?
 export type PluginIcon = string | { path: string; color: string };
 export type NotificationSetup = {
   protocol: "paws_project_webhook_v1";
-  origin_operation: string;
+  origin_operation?: string;
   title: string;
   description: string;
   instructions: string;

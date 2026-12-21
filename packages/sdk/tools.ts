@@ -226,8 +226,7 @@ export function defineTools<const Operation extends string, const Name extends s
   if (!plugin || typeof plugin.id !== "string" || !PLUGIN_ID.test(plugin.id)) fail("provider id");
   const id = plugin.id;
   if (RESERVED_PROVIDERS.includes(id)) fail(`provider id ${id} is reserved`);
-  if (!Array.isArray(plugin.operations) || !plugin.operations.length)
-    fail(`${id} planner must list its operations`);
+  if (!Array.isArray(plugin.operations)) fail(`${id} planner must list its operations`);
   const operations = new Set<string>(plugin.operations);
   prose(displayName, LIMITS.displayName, "display name");
   if (displayName.includes("\n")) fail("display name must be one line");
@@ -235,7 +234,13 @@ export function defineTools<const Operation extends string, const Name extends s
   if (instructions !== undefined) prose(instructions, LIMITS.instructions, "instructions");
   if (writeInstructions !== undefined)
     prose(writeInstructions, LIMITS.instructions, "write instructions");
-  if (!Array.isArray(tools) || !tools.length || tools.length > LIMITS.tools)
+  if (
+    !Array.isArray(tools) ||
+    tools.length > LIMITS.tools ||
+    (tools.length === 0 &&
+      (operations.size > 0 || instructions !== undefined || writeInstructions !== undefined)) ||
+    (tools.length > 0 && operations.size === 0)
+  )
     fail(`${id} tool list`);
   if (writeInstructions !== undefined && !tools.some((t) => t?.access === "write"))
     fail(`${id} write instructions need a write tool`);

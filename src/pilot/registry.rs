@@ -1624,7 +1624,7 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
     let mut p = Pilot::new(db.clone()).await?;
     let notification_config = Arc::new(paws_webhooks::fixture_settings());
     p.app.paws_notifications = Some(notification_config.clone());
-    let bytes = std::fs::read("extensions/paws/paws.hoot")?;
+    let bytes = include_bytes!("../../tests/fixtures/paws-actions-1.7.0.hoot").to_vec();
     let local = |bytes: &[u8]| json!({"kind":"local","bytes":STANDARD.encode(bytes)});
     let staged = p.post("/api/apps/stage", local(&bytes)).await?;
     let review = p.post("/api/apps/review", staged).await?;
@@ -2121,5 +2121,68 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
     assert_eq!(access.operations["items"].origin, target);
     assert_eq!(access.operations["items"].route, "/items");
     assert_eq!(access.operations["alerts"].route, "/alerts");
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn installed_paws_notifications_only_has_no_actions_and_keeps_linear(
+    db: PgPool,
+) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let p = Pilot::new(db).await?;
+    let bytes = std::fs::read("extensions/paws/paws.hoot")?;
+    let stage = p
+        .post(
+            "/api/apps/stage",
+            json!({"kind":"local","bytes":STANDARD.encode(bytes)}),
+        )
+        .await?;
+    let unbound = p.post("/api/apps/review", stage).await?;
+    let reviewed = p
+        .post(
+            "/api/apps/review",
+            json!({
+                "id":unbound["id"],
+                "destination":{"origin":"https://paws.example.test","digest":unbound["digest"]}
+            }),
+        )
+        .await?;
+    assert_eq!(reviewed["candidate"]["access"]["operations"], json!({}));
+    assert_eq!(
+        reviewed["candidate"]["access"]["credential"]["kind"],
+        "origin_only"
+    );
+    assert_eq!(reviewed["candidate"]["tools"], json!([]));
+    assert_eq!(reviewed["candidate"]["auth"], json!([]));
+    p.post("/api/apps/installs", json!({
+        "action":"approve","id":reviewed["id"],"digest":reviewed["digest"],"approve_capabilities":true
+    })).await?;
+    let view = load(&p.app, None).await?;
+    assert!(
+        view.installed["paws"]
+            .access
+            .get("paws")?
+            .operations
+            .is_empty()
+    );
+    let setup = view.setup.entry("paws").unwrap();
+    assert!(setup.auth.is_empty() && setup.actions.is_empty());
+    assert!(
+        setup
+            .notification_setup
+            .as_ref()
+            .is_some_and(|n| n.origin_operation.is_none())
+    );
+    assert!(view.setup.entry("linear").is_some());
+    let status = dashboard(
+        &p.app,
+        &p.headers,
+        "/api/apps/paws/notifications",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(status, json!({"state":"available"}));
     Ok(())
 }

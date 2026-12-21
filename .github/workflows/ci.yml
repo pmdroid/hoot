@@ -66,10 +66,28 @@ jobs:
       - run: npm ci --prefix packages/sdk --ignore-scripts
       - run: npm ci --ignore-scripts
         working-directory: ui
+      # Temporary draft-only bootstrap; removed once the exact archive is checked in.
+      - name: Build the notifications-only Paws archive and print its receipt
+        if: github.event_name == 'pull_request' && github.head_ref == 'dot/paws-notification-only' && github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          extensions/paws/build.sh
+          sha256sum extensions/paws/paws.hoot
+          printf 'PAWS_NOTIFICATION_ARCHIVE_BASE64='
+          base64 -w0 extensions/paws/paws.hoot
+          printf '\n'
       - run: npx --no-install playwright install --with-deps chromium
         working-directory: ui
       - run: npm run typecheck && npm test
         working-directory: ui
+      - name: Save the notifications-only deployment archive and desktop captures
+        if: always() && github.event_name == 'pull_request' && github.head_ref == 'dot/paws-notification-only' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: paws-notification-only-evidence
+          path: |
+            extensions/paws/paws.hoot
+            ui/test-results/screenshots/paws-notifications-setup.png
+            ui/test-results/screenshots/paws-notifications-workspace-connected.png
 
   embedded-upgrades:
     runs-on: ubuntu-24.04
@@ -221,7 +239,7 @@ jobs:
           cargo test --locked --all-features --lib generic_destination_
           cargo test --locked --all-features --lib -- --ignored generic_destination_installs_queue
           git diff --exit-code -- extensions/paws/paws.hoot
-          cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status
+          cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status installed_paws_notifications_only_has_no_actions_and_keeps_linear
           cargo test --locked --all-features --lib paws_webhooks::tests
           cargo test --locked --all-features --lib -- paws_webhooks::setup::tests paws_webhooks::handoff_origin::tests paws_webhooks::handoff_origin::tests
       - name: Check that only the sign-in surface answers without a login

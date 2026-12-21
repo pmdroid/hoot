@@ -352,6 +352,26 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
         let data = version.validate()?;
         if let Some(old) = previous {
             let before = old.validate()?;
+            let credential = |v: &Value| {
+                v["manifest.json"]["access"]["plugins"][0]["credential"]["kind"] == "origin_only"
+            };
+            if old.source == "archive" && !credential(&before) && credential(&data) {
+                ensure!(reviewed, "review the notification-only replacement");
+                // Drop obsolete action authority before admitting the new
+                // origin-only release, even if the server did not change.
+                for sql in [
+                    "DELETE FROM plugin_credentials WHERE team_id=$1 AND plugin_id IN ($2,$2 || ':settings')",
+                    "DELETE FROM plugin_settings WHERE team_id=$1 AND plugin_id=$2",
+                    "DELETE FROM plugin_grants WHERE team_id=$1 AND plugin_id=$2",
+                    "DELETE FROM plugin_oauth_clients WHERE team_id=$1 AND plugin_id=$2",
+                ] {
+                    sqlx::query(sql)
+                        .bind(team)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
             if old.source == "archive" && destination::origin(&before) != destination::origin(&data)
             {
                 let connected: bool = sqlx::query_scalar(

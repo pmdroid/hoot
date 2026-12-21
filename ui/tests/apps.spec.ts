@@ -230,6 +230,9 @@ test("Paws connects notifications using only a one-time code and reloads status"
     .click();
   const drawer = page.getByRole("dialog", { name: "Manage Paws" });
   const notifications = drawer.getByRole("region", { name: "Paws notifications" });
+  await expect(drawer.getByText("Issue actions", { exact: true })).toHaveCount(0);
+  await expect(drawer.getByLabel("Paws integration token")).toHaveCount(0);
+  await expect(drawer.getByRole("button", { name: "Test connection" })).toHaveCount(0);
   const code = notifications.getByLabel("One-time setup code");
   await expect(code).toHaveAttribute("type", "password");
   await expect(code).toHaveValue("");

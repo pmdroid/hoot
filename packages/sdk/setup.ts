@@ -189,8 +189,8 @@ export interface Actions<Operation extends string = string> {
 export interface NotificationSetup<Operation extends string> {
   /** An implemented host handshake, not a URL or planner action. */
   protocol: "paws_project_webhook_v1";
-  /** The host trusts only the HTTPS origin of this reviewed operation. */
-  originOperation: Operation;
+  /** Legacy action-capable apps pin the origin to this operation. Omit for origin-only access. */
+  originOperation?: Operation;
   title: string;
   description: string;
   instructions: string;
@@ -515,11 +515,13 @@ function condition(raw: unknown, what: string): Out {
   }
   const c = only(raw, ["field", "equals"], `${what} visibleWhen`);
   const v = c.equals;
-  if (!(
-    typeof v === "string" ||
-    typeof v === "boolean" ||
-    (typeof v === "number" && Number.isFinite(v))
-  ))
+  if (
+    !(
+      typeof v === "string" ||
+      typeof v === "boolean" ||
+      (typeof v === "number" && Number.isFinite(v))
+    )
+  )
     fail(`${what} visibleWhen needs equals, oneOf or auth`);
   return { field: c.field, equals: v };
 }
@@ -837,11 +839,14 @@ export function defineSetup<const Operation extends string>(
       ],
       "notification setup",
     );
-    if (n.protocol !== "paws_project_webhook_v1" || !operations.has(n.originOperation))
+    if (
+      n.protocol !== "paws_project_webhook_v1" ||
+      (n.originOperation !== undefined && !operations.has(n.originOperation))
+    )
       fail("unsupported notification setup protocol or origin operation");
     notification_setup = {
       protocol: n.protocol,
-      origin_operation: n.originOperation,
+      ...(n.originOperation === undefined ? {} : { origin_operation: n.originOperation }),
       title: prose(n.title, SETUP_LIMITS.label, "notification title"),
       description: prose(n.description, SETUP_LIMITS.help, "notification description"),
       instructions: prose(n.instructions, SETUP_LIMITS.help, "notification instructions"),
