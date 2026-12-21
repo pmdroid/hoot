@@ -124,7 +124,7 @@ pub(crate) async fn attach(
     while end > 0 {
         let content = envelope(&doc.markdown[..end], end < doc.markdown.len());
         let message = json!({"role":"user","content":content});
-        if message.to_string().len() + 1 <= room {
+        if message.to_string().len() < room {
             body["messages"].as_array_mut()?.insert(at, message);
             return Some(Attached {
                 content,

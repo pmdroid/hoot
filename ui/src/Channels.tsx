@@ -2771,7 +2771,3 @@ export function WorkspaceGuidance({
     </section>
   );
 }
-
-export function useWorkspaceGuidance() {
-  return WorkspaceGuidance;
-}

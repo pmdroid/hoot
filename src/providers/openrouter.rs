@@ -559,7 +559,7 @@ fn triage_cap(limits: Limits) -> usize {
 }
 
 // Rig owns OpenRouter chat encoding, decoding, call IDs and tool-result replay.
-#[allow(dead_code)]
+#[cfg(test)]
 fn preamble(guidance: Option<&str>, tools: bool) -> String {
     preamble_within(guidance, None, tools, usize::MAX)
 }

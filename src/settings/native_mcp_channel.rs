@@ -32,6 +32,7 @@ use crate::{
 };
 
 type Private = Result<([(header::HeaderName, &'static str); 1], Json<Value>), ApiError>;
+type Candidate = (Option<i64>, Option<Uuid>, Option<Uuid>, Option<Uuid>);
 
 pub(super) fn routes() -> Router<App> {
     Router::new().route("/api/channels/{channel}/native-mcp", get(active).post(set))
@@ -64,7 +65,7 @@ async fn active(
 ) -> Private {
     let actor = auth::require(&app, &headers, false).await?;
     channel_member(&app, &actor.actor, &channel).await?;
-    let candidate: Option<(Option<i64>, Option<Uuid>, Option<Uuid>, Option<Uuid>)> =
+    let candidate: Option<Candidate> =
         sqlx::query_as(
             "SELECT CASE WHEN cs.active AND w.active THEN cs.scope_revision END,
                     x.id,x.approval,x.connection

@@ -1680,7 +1680,7 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
         review["candidate"]["access"]["operations"]["create"]["access"],
         "write"
     );
-    assert!(load(&p.app, None).await?.installed.get("paws").is_none());
+    assert!(!load(&p.app, None).await?.installed.contains_key("paws"));
     let not_installed = dashboard(
         &p.app,
         &p.headers,
@@ -2141,7 +2141,7 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
         .await?;
     assert_eq!(bound["candidate"]["access"]["origins"], json!([target]));
     assert!(bound["destinationField"].is_null());
-    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+    assert!(!load(&p.app, None).await?.installed.contains_key("queue"));
     p.post("/api/apps/installs", json!({"action":"approve","id":bound["id"],"digest":bound["digest"],"approve_capabilities":true})).await?;
     let snapshot = load(&p.app, None).await?;
     let access = snapshot.installed["queue"].access.get("queue")?;
@@ -2169,7 +2169,7 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
         json!({"action":"remove","plugin":"queue","revision":first_revision}),
     )
     .await?;
-    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+    assert!(!load(&p.app, None).await?.installed.contains_key("queue"));
 
     // A different source can normalize to the exact same effective bytes.
     // It must not inherit the existing approval just because its digest is known.
@@ -2194,7 +2194,7 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
             .contains("different archive or publisher"),
         "{conflict}"
     );
-    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+    assert!(!load(&p.app, None).await?.installed.contains_key("queue"));
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM plugin_credentials WHERE plugin_id='queue' AND team_id='T1'"
