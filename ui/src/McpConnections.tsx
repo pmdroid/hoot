@@ -215,52 +215,64 @@ export function McpConnectionDetails({
   const { request, write, busy, session } = useDashboard();
   const [disconnect, setDisconnect] = useState<string>();
   const [message, setMessage] = useState("");
-  const [previews, setPreviews] = useState<Record<string, Discovery>>({});
-  const [review, setReview] = useState<{ id: string; actor: string; revision: number }>();
-  const [discovering, setDiscovering] = useState<string>();
-  function discover(row: Saved) {
-    setMessage("");
-    setDiscovering(row.id);
-    setPreviews({});
-    void write(async () => {
-      const result = await request<{ tools: unknown; fingerprint: unknown }>(
-        api + "/" + encodeURIComponent(row.id) + "/discover",
-        { revision: row.revision },
-      );
-      const tools = parsePreview(result.tools);
-      const fingerprint = catalogFingerprint(result.fingerprint);
-      if (new Set(tools.map((tool) => tool.name)).size !== tools.length)
-        throw new Error("Duplicate tool names");
-      setPreviews({
-        [row.id]: { actor: session.actor, revision: row.revision, fingerprint, tools },
-      });
-    })
-      .catch((error) =>
-        setMessage(
-          error instanceof ApiError && error.status === 404
-            ? "Tool discovery isn’t available on this Hoot server."
-            : "Hoot could not preview this catalog. Check the server URL and authentication settings.",
-        ),
-      )
-      .finally(() => setDiscovering(undefined));
-  }
+  const [snapshot, setSnapshot] = useState<Discovery>();
+  const [discovery, setDiscovery] = useState<{ key: string; error?: string }>();
+  const [attempt, setAttempt] = useState(0);
   const row = model.connections.find((entry) => entry.id === connectionId);
+  const revision = row?.revision;
+  const canDiscover = revision !== undefined && row?.status !== "needs_authorization";
+  const discoveryKey = JSON.stringify([connectionId, revision, session.actor, attempt]);
+  const discovering = canDiscover && discovery?.key !== discoveryKey;
+  const discoveryError = discovery?.key === discoveryKey ? discovery.error : undefined;
+
+  function refreshTools() {
+    setMessage("");
+    setSnapshot(undefined);
+    setAttempt((n) => n + 1);
+  }
+
+  useEffect(() => {
+    if (!canDiscover || revision === undefined) return;
+    const controller = new AbortController();
+    request<{ tools: unknown; fingerprint: unknown }>(
+      api + "/" + encodeURIComponent(connectionId) + "/discover",
+      { revision },
+      controller.signal,
+    )
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        const tools = parsePreview(result.tools);
+        const fingerprint = catalogFingerprint(result.fingerprint);
+        if (new Set(tools.map((tool) => tool.name)).size !== tools.length)
+          throw new Error("Duplicate tool names");
+        setSnapshot({ actor: session.actor, revision, fingerprint, tools });
+        setDiscovery({ key: discoveryKey });
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted)
+          setDiscovery({
+            key: discoveryKey,
+            error:
+              error instanceof ApiError && error.status === 404
+                ? "Tool discovery isn’t available on this Hoot server."
+                : "Hoot could not load tools. Check the server URL and authentication, then retry.",
+          });
+      });
+    return () => controller.abort();
+  }, [canDiscover, connectionId, discoveryKey, request, revision, session.actor]);
+
   if (!row) return null;
   return (
     <div className="stack">
       {message && <p role="status">{message}</p>}
+      {discoveryError && <p role="status">{discoveryError}</p>}
       {(() => {
-        const snapshot = previews[row.id];
         const preview =
           snapshot?.revision === row.revision &&
           snapshot.actor === session.actor &&
           row.status !== "needs_authorization"
             ? snapshot
             : undefined;
-        const reviewing =
-          review?.id === row.id &&
-          review.revision === row.revision &&
-          review.actor === session.actor;
         return (
           <article className="stack divider" key={row.id} aria-label={row.display_name}>
             <div className="between actions mcp-saved-row">
@@ -312,30 +324,6 @@ export function McpConnectionDetails({
                     Authorize with OAuth
                   </button>
                 )}
-                {disconnect !== row.id && row.status !== "needs_authorization" && (
-                  <button className="button" disabled={busy} onClick={() => discover(row)}>
-                    {discovering === row.id
-                      ? "Discovering tools…"
-                      : preview
-                        ? "Refresh preview"
-                        : "Discover tools"}
-                  </button>
-                )}
-                {disconnect !== row.id && !reviewing && (
-                  <button
-                    className="button"
-                    disabled={busy}
-                    onClick={() =>
-                      setReview({
-                        id: row.id,
-                        revision: row.revision,
-                        actor: session.actor,
-                      })
-                    }
-                  >
-                    Review catalog
-                  </button>
-                )}
                 {disconnect === row.id ? (
                   <>
                     <button
@@ -358,8 +346,7 @@ export function McpConnectionDetails({
                           if (receipt.disconnected !== true)
                             throw new Error("Disconnect not confirmed");
                           model.remove(row.id);
-                          setReview((current) => (current?.id === row.id ? undefined : current));
-                          setPreviews(({ [row.id]: _, ...rest }) => rest);
+                          setSnapshot(undefined);
                           setDisconnect(undefined);
                           onDisconnect();
                         }).catch(() =>
@@ -380,8 +367,14 @@ export function McpConnectionDetails({
               </div>
             </div>
             <p>Saved server settings do not grant tools or channel access.</p>
-            {preview && <ToolPreviewResults tools={preview.tools} />}
-            {reviewing && disconnect !== row.id && (
+            {discovering && <p role="status">Discovering tools…</p>}
+            {preview && (
+              <details>
+                <summary>Tool descriptions</summary>
+                <ToolPreviewResults tools={preview.tools} />
+              </details>
+            )}
+            {canDiscover && disconnect !== row.id && (
               <McpCatalogReview
                 key={row.id + ":" + row.revision + ":" + session.actor}
                 path={api + "/" + encodeURIComponent(row.id) + "/approval"}
@@ -392,10 +385,9 @@ export function McpConnectionDetails({
                     names: preview.tools.map(({ name }) => name),
                   }
                 }
-                onClose={() => setReview(undefined)}
-                onDiscover={() => discover(row)}
-                canDiscover={row.status !== "needs_authorization"}
-                onInvalidatePreview={() => setPreviews({})}
+                onDiscover={refreshTools}
+                canDiscover={!discovering}
+                onInvalidatePreview={() => setSnapshot(undefined)}
               />
             )}
           </article>

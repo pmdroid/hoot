@@ -54,7 +54,6 @@ export function McpCatalogReview({
   path,
   revision,
   preview,
-  onClose,
   onDiscover,
   canDiscover,
   onInvalidatePreview,
@@ -62,7 +61,6 @@ export function McpCatalogReview({
   path: string;
   revision: number;
   preview?: ReviewedPreview;
-  onClose: () => void;
   onDiscover: () => void;
   canDiscover: boolean;
   onInvalidatePreview: () => void;
@@ -109,17 +107,9 @@ export function McpCatalogReview({
 
   const receipt = loaded && "receipt" in loaded ? loaded.receipt : undefined;
   return (
-    <section className="panel pad stack mcp-review" aria-label="MCP catalog review">
-      <div className="between actions">
-        <h3>Catalog review</h3>
-        <button className="button" disabled={busy} onClick={onClose}>
-          Close catalog review
-        </button>
-      </div>
-      <p>
-        Catalog approval records your review. It does not make tools callable or grant channel
-        access.
-      </p>
+    <section className="panel pad stack mcp-review" aria-label="Tools for this connection">
+      <h3>Tools</h3>
+      <p>Saving a tool selection does not share this connection with any channel.</p>
       {notice && <p role="status">{notice}</p>}
       {!loaded && <p role="status">Loading catalog approval…</p>}
       {loaded && "error" in loaded && (
@@ -140,7 +130,7 @@ export function McpCatalogReview({
             <strong>
               {receipt.tool_count} approved · {receipt.read_count} marked read-only
             </strong>
-            <StatusPill tone="accent">Catalog approved</StatusPill>
+            <StatusPill tone="accent">Tool access saved</StatusPill>
           </div>
           {receipt.read_count === 0 && (
             <p>
@@ -192,10 +182,10 @@ export function McpCatalogReview({
       )}
       {receipt === null && !preview && (
         <div className="between actions">
-          <p>No catalog approval. Discover the current tool list before reviewing it.</p>
+          <p>Tool access hasn’t been configured yet.</p>
           {canDiscover && (
             <button className="button" disabled={busy} onClick={onDiscover}>
-              Discover for review
+              Refresh tools
             </button>
           )}
         </div>
@@ -224,7 +214,7 @@ export function McpCatalogReview({
               )
                 throw new Error("Unexpected catalog approval receipt");
               setLoaded({ receipt: saved });
-              setNotice("Catalog approved. No channel access was granted.");
+              setNotice("Tool access saved. No channel access was granted.");
             }).catch(fail);
           }}
         />
@@ -243,13 +233,11 @@ function Selection({
   onApprove: (selection: CatalogSelection, reads: string[]) => void;
 }) {
   const { busy } = useDashboard();
-  const [mode, setMode] = useState<"all" | "subset">("all");
-  const [included, setIncluded] = useState<string[]>([]);
+  const [included, setIncluded] = useState<string[]>(() => [...preview.names]);
   const [reads, setReads] = useState<string[]>([]);
-  const [confirmed, setConfirmed] = useState(false);
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(12);
-  const count = mode === "all" ? preview.names.length : included.length;
+  const count = included.length;
   const needle = query.trim().toLowerCase();
   const matches = preview.names.filter((name) => name.toLowerCase().includes(needle));
   const toggle = (values: string[], name: string, checked: boolean) =>
@@ -261,27 +249,14 @@ function Selection({
       className="stack"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!busy && confirmed && count)
-          onApprove(mode === "all" ? { mode: "all" } : { mode: "subset", names: included }, reads);
+        if (!busy && count)
+          onApprove(
+            count === preview.names.length ? { mode: "all" } : { mode: "subset", names: included },
+            reads,
+          );
       }}
     >
       <fieldset className="stack" disabled={busy}>
-        <label>
-          Tools to approve
-          <select
-            value={mode}
-            onChange={(event) => {
-              const next = event.target.value === "subset" ? "subset" : "all";
-              setMode(next);
-              setConfirmed(false);
-              if (next === "subset")
-                setReads((current) => current.filter((name) => included.includes(name)));
-            }}
-          >
-            <option value="all">All discovered tools</option>
-            <option value="subset">Selected tools only</option>
-          </select>
-        </label>
         <p>
           {count} selected · {reads.length} marked read-only
         </p>
@@ -300,28 +275,25 @@ function Selection({
         />
         <div className="stack mcp-review-tools">
           {matches.slice(0, limit).map((name) => {
-            const chosen = mode === "all" || included.includes(name);
+            const chosen = included.includes(name);
             return (
               <div className="between actions divider" key={name}>
                 <strong>{name}</strong>
                 <div className="actions">
-                  {mode === "subset" && (
-                    <label className="row">
-                      <input
-                        type="checkbox"
-                        aria-label={"Include " + name}
-                        checked={chosen}
-                        onChange={(event) => {
-                          const checked = event.target.checked;
-                          setIncluded((current) => toggle(current, name, checked));
-                          if (!checked)
-                            setReads((current) => current.filter((item) => item !== name));
-                          setConfirmed(false);
-                        }}
-                      />{" "}
-                      Include
-                    </label>
-                  )}
+                  <label className="row">
+                    <input
+                      type="checkbox"
+                      aria-label={"Include " + name}
+                      checked={chosen}
+                      onChange={(event) => {
+                        const checked = event.target.checked;
+                        setIncluded((current) => toggle(current, name, checked));
+                        if (!checked)
+                          setReads((current) => current.filter((item) => item !== name));
+                      }}
+                    />{" "}
+                    Include
+                  </label>
                   <label className="row">
                     <input
                       type="checkbox"
@@ -331,7 +303,6 @@ function Selection({
                       onChange={(event) => {
                         const checked = event.target.checked;
                         setReads((current) => toggle(current, name, checked));
-                        setConfirmed(false);
                       }}
                     />{" "}
                     Read-only
@@ -347,16 +318,8 @@ function Selection({
             </button>
           )}
         </div>
-        <label className="row">
-          <input
-            type="checkbox"
-            checked={confirmed}
-            onChange={(event) => setConfirmed(event.target.checked)}
-          />
-          I reviewed the selected tools and verified any read-only classifications.
-        </label>
-        <button className="button primary mcp-back" disabled={!confirmed || !count}>
-          Approve catalog
+        <button className="button primary mcp-back" disabled={!count}>
+          Save tool access
         </button>
       </fieldset>
     </form>
