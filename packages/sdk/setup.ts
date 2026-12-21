@@ -515,13 +515,11 @@ function condition(raw: unknown, what: string): Out {
   }
   const c = only(raw, ["field", "equals"], `${what} visibleWhen`);
   const v = c.equals;
-  if (
-    !(
-      typeof v === "string" ||
-      typeof v === "boolean" ||
-      (typeof v === "number" && Number.isFinite(v))
-    )
-  )
+  if (!(
+    typeof v === "string" ||
+    typeof v === "boolean" ||
+    (typeof v === "number" && Number.isFinite(v))
+  ))
     fail(`${what} visibleWhen needs equals, oneOf or auth`);
   return { field: c.field, equals: v };
 }
@@ -815,16 +813,6 @@ export function defineSetup<const Operation extends string>(
       out.confirm = prose(r.confirm, SETUP_LIMITS.confirm, "rotate confirmation");
     actions.push(out);
   }
-  const d = only(a.disconnect ?? {}, ["label", "confirm"], "disconnect action");
-  actions.push({
-    id: "disconnect",
-    label: label(d.label, "Disconnect", "disconnect"),
-    confirm:
-      d.confirm === undefined
-        ? `Disconnect ${displayName}? Hoot deletes its saved credentials and settings.`
-        : prose(d.confirm, SETUP_LIMITS.confirm, "disconnect confirmation"),
-  });
-
   let notification_setup: Out | undefined;
   if (o.notificationSetup !== undefined) {
     const n = only(
@@ -859,6 +847,25 @@ export function defineSetup<const Operation extends string>(
       }),
     };
   }
+  const d = only(a.disconnect ?? {}, ["label", "confirm"], "disconnect action");
+  const hasActionSetup =
+    auth.length ||
+    fields.size ||
+    notification_setup === undefined ||
+    notification_setup.origin_operation !== undefined;
+  if (hasActionSetup) {
+    actions.push({
+      id: "disconnect",
+      label: label(d.label, "Disconnect", "disconnect"),
+      confirm:
+        d.confirm === undefined
+          ? `Disconnect ${displayName}? Hoot deletes its saved credentials and settings.`
+          : prose(d.confirm, SETUP_LIMITS.confirm, "disconnect confirmation"),
+    });
+  } else if (a.disconnect !== undefined) {
+    fail("notification-only setup cannot declare a disconnect action");
+  }
+
   const entry = canonical({
     id,
     display_name: displayName,
