@@ -13,8 +13,12 @@ type Evidence = {
   notes?: string;
   templateDigest?: string;
 };
+// What the host says about the archive's detached signature. `key` is the
+// fingerprint of the trusted key that verified it.
+type Signature = { state: "verified" | "unsigned"; key?: string };
 type Installed = {
   update?: { failed: boolean; version?: string; digest?: string; notes?: string };
+  signature?: string | null;
   plugin: string;
   name?: string | null;
   icon?: import("./setup").PluginIcon | null;
@@ -43,6 +47,7 @@ type Inventory = {
     tools: number;
     digest: string;
     evidence?: Evidence;
+    signature?: string | null;
   }[];
 
   pending: Pending[];
@@ -107,6 +112,7 @@ type Review = Pending & {
   prior: Release | null;
   priorSource: string | null;
   evidence?: Evidence | null;
+  signature?: Signature | null;
   saved: boolean;
   destinationField?: { label: string } | null;
 };
@@ -286,14 +292,22 @@ function ReviewDetails({
           {review.source !== "Local archive" && <p>{review.source}</p>}
         </div>
       </div>
-      <div className="notice error">
-        <strong>Publisher identity unverified.</strong>{" "}
-        {review.evidence?.integrity
-          ? "npm integrity and bundle hashes checked."
-          : "Bundle hashes checked."}{" "}
-        Compare the {review.evidence?.templateDigest ? "original archive " : ""}SHA-256 with a
-        trusted copy before approving.
-      </div>
+      {review.signature?.state === "verified" ? (
+        <div className="notice good">
+          <strong>Signature verified.</strong> This archive is signed with a key this deployment
+          trusts for {review.source}. Key fingerprint <code>{review.signature.key}</code>. Review
+          the capabilities and destinations before approving.
+        </div>
+      ) : (
+        <div className="notice error">
+          <strong>Unsigned archive. Publisher identity unverified.</strong>{" "}
+          {review.evidence?.integrity
+            ? "npm integrity and bundle hashes checked."
+            : "Bundle hashes checked."}{" "}
+          Compare the {review.evidence?.templateDigest ? "original archive " : ""}SHA-256 with a
+          trusted copy before approving.
+        </div>
+      )}
       {incompatible && (
         <p className="notice error" role="alert">
           Saved settings conflict with this release. Disconnect the app before changing its setup
@@ -598,10 +612,16 @@ export function InstallApps() {
     setInventory(await request<Inventory>("apps/installs"));
     await inspect(id);
   }
-  function commit(input: object, destination: "apps" | "plugins" = "plugins") {
+  function commit(input: object, destination: "apps" | "plugins" = "plugins", archive = false) {
     void run(async () => {
-      await request("apps/installs", input);
-      reload("Plugin change committed.", destination);
+      const done = await request<{ signature?: Signature } | undefined>("apps/installs", input);
+      // An approved archive without a signature must not look like a signed one.
+      reload(
+        archive && done?.signature?.state === "unsigned"
+          ? "Plugin change committed. The archive is unsigned."
+          : "Plugin change committed.",
+        destination,
+      );
     });
   }
   if (review)
@@ -634,6 +654,7 @@ export function InstallApps() {
                   approve_capabilities: true,
                 },
                 review.action === "install" ? "apps" : "plugins",
+                true,
               )
             }
           />
@@ -683,7 +704,14 @@ export function InstallApps() {
                 </span>
                 <span>{item.tools === 1 ? "1 tool" : item.tools + " tools"}</span>
                 <AppDetailsDialog title="Trust evidence">
-                  {item.source !== "embedded" && <p>Publisher identity unverified</p>}
+                  {item.source !== "embedded" &&
+                    (item.signature ? (
+                      <p>
+                        Signature verified · Key <code>{item.signature}</code>
+                      </p>
+                    ) : (
+                      <p>Unsigned archive · Publisher identity unverified</p>
+                    ))}
                   <p>{item.evidence?.reference ?? item.evidence?.integrity}</p>
                   {item.runtime && <p>Runtime · {item.runtime}</p>}
                   <code>SHA-256 {item.digest}</code>
@@ -727,7 +755,18 @@ export function InstallApps() {
               const file = form.get("file");
               if (!(file instanceof File) || !file.name.endsWith(".hoot") || file.size > 2097152)
                 throw new Error("Choose a .hoot archive up to 2 MiB.");
-              await stage({ kind: "local", bytes: await encode(file) });
+              // The detached signature is optional here. The host decides
+              // whether this deployment requires one.
+              const signature = form.get("signature");
+              if (!(signature instanceof File) || !signature.name)
+                return stage({ kind: "local", bytes: await encode(file) });
+              if (signature.size > 1024)
+                throw new Error("Choose the plugin.hoot.sig file that belongs to this archive.");
+              await stage({
+                kind: "local",
+                bytes: await encode(file),
+                signature: await encode(signature),
+              });
             });
           }}
         >
@@ -768,10 +807,16 @@ export function InstallApps() {
               </label>
             </>
           ) : (
-            <label>
-              Local .hoot file
-              <input required name="file" type="file" accept=".hoot" />
-            </label>
+            <>
+              <label>
+                Local .hoot file
+                <input required name="file" type="file" accept=".hoot" />
+              </label>
+              <label>
+                Signature file (plugin.hoot.sig), if the publisher signs releases
+                <input name="signature" type="file" accept=".sig" />
+              </label>
+            </>
           )}
           <button className="button primary">Review package</button>
         </form>
@@ -985,6 +1030,13 @@ export function InstallApps() {
                   <p>
                     Package fingerprint · <code>{item.digest}</code>
                   </p>
+                )}
+                {item.signature ? (
+                  <p>
+                    Signature · Verified with key <code>{item.signature}</code>
+                  </p>
+                ) : (
+                  <p>Signature · None. This archive is unsigned.</p>
                 )}
               </AppDetailsDialog>
             </article>
