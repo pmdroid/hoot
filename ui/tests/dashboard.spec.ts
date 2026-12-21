@@ -1043,33 +1043,107 @@ test("operator-configured independent reviewer is visible without changing the p
 }) => {
   api.settings = {
     ...live,
-    openrouter: { model: flash.id, tools: true, review_model: "example/reviewer" },
+    independent_review: {
+      mode: "inherit",
+      model: null,
+      effective_model: "example/reviewer",
+      default_model: "example/reviewer",
+    },
   };
   api.expectPost("models", {}, { models });
   await page.setViewportSize(desktopViewport);
-  const catalog = page.waitForResponse(
-    (response) => new URL(response.url()).pathname === "/api/models",
-  );
   await page.goto("/?settings=intelligence");
-  await catalog;
-  await expect(page.getByText("Independent review", { exact: true })).toBeVisible();
-  await expect(page.getByText("example/reviewer", { exact: true })).toBeVisible();
-  await expect(page.getByText("Configured by the operator.", { exact: false })).toBeVisible();
-  await expect(page.getByText(flash.id, { exact: true }).first()).toBeVisible();
-  if (process.env.HOOT_REVIEW_SCREENSHOT) {
-    await page.screenshot({ path: process.env.HOOT_REVIEW_SCREENSHOT });
-  }
+  const review = page.getByRole("region", { name: "Independent review" });
+  await expect(review.getByText(/Currently using/)).toContainText("example/reviewer");
+  await expect(review.getByRole("combobox", { name: "Review mode" })).toHaveValue("inherit");
+  await expect(page.getByText("Currently saved: " + flash.id, { exact: true })).toBeVisible();
 });
 
 test("independent reviewer is off by default", async ({ page, api }) => {
-  api.settings = live;
+  api.settings = {
+    ...live,
+    independent_review: {
+      mode: "inherit",
+      model: null,
+      effective_model: null,
+      default_model: null,
+    },
+  };
   api.expectPost("models", {}, { models });
-  const catalog = page.waitForResponse(
-    (response) => new URL(response.url()).pathname === "/api/models",
-  );
   await page.goto("/?settings=intelligence");
-  await catalog;
-  await expect(
-    page.getByText("Off. The operator can configure a different review model."),
-  ).toBeVisible();
+  const review = page.getByRole("region", { name: "Independent review" });
+  await expect(review.getByText("Currently off.", { exact: true })).toBeVisible();
+  await expect(review.getByText("No operator model set.")).toBeVisible();
+});
+
+test("workspace admins can turn independent review off and choose a separate model", async ({
+  page,
+  api,
+}) => {
+  api.role = "admin";
+  const inherited = {
+    ...live,
+    independent_review: {
+      mode: "inherit" as const,
+      model: null,
+      effective_model: "example/reviewer",
+      default_model: "example/reviewer",
+    },
+  };
+  const off = {
+    ...inherited,
+    revision: 5,
+    independent_review: {
+      ...inherited.independent_review,
+      mode: "off" as const,
+      effective_model: null,
+    },
+  };
+  const selected = {
+    ...off,
+    revision: 6,
+    independent_review: {
+      ...off.independent_review,
+      mode: "selected" as const,
+      model: chat.id,
+      effective_model: chat.id,
+    },
+  };
+  api.settings = inherited;
+  api.expectPost("models", {}, { models });
+  api.expectPost("settings/independent-review", { revision: 4, mode: "off" }, off);
+  api.expectPost("models", {}, { models });
+  api.expectPost("models", {}, { models }); // Reviewer's picker loads on request.
+  api.expectPost(
+    "settings/independent-review",
+    { revision: 5, mode: "selected", model: chat.id },
+    selected,
+  );
+  api.expectPost("models", {}, { models }); // Primary picker after saving.
+  api.expectPost("models", {}, { models }); // Saved reviewer picker after saving.
+
+  await page.setViewportSize(desktopViewport);
+  await page.goto("/?settings=intelligence");
+  const review = page.getByRole("region", { name: "Independent review" });
+  const mode = review.getByRole("combobox", { name: "Review mode" });
+  const save = review.getByRole("button", { name: "Save independent review" });
+  await mode.selectOption("off");
+  await save.click();
+  await expect(review.getByText("Currently off.", { exact: true })).toBeVisible();
+  await expect(mode).toHaveValue("off");
+  await mode.selectOption("selected");
+  await expect(save).toBeDisabled();
+  await review.getByRole("button", { name: "Load models" }).click();
+  await expect(review.getByRole("button", { name: /DeepSeek R1/ })).toBeVisible();
+  await expect(review.getByRole("button", { name: /Gemini Flash/ })).toHaveCount(0);
+  await review.getByRole("button", { name: /DeepSeek R1/ }).click();
+  await save.click();
+  await expect(review.getByText(/Currently using/)).toContainText(chat.id);
+  await expect(mode).toHaveValue("selected");
+  await expect(page.getByText("Currently saved: " + flash.id, { exact: true })).toBeVisible();
+  await expect(save).toBeDisabled();
+  if (process.env.HOOT_REVIEW_SCREENSHOT) {
+    await review.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: process.env.HOOT_REVIEW_SCREENSHOT });
+  }
 });
