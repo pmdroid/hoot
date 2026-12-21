@@ -94,6 +94,8 @@ pub fn routes() -> Router<App> {
         .route("/api/channel", post(preview))
         .route("/api/channel/actions", post(approvals::configure))
         .route("/api/models", post(models))
+        .route("/api/image-models", post(image_models))
+        .route("/api/settings/image-model", post(save_image_model))
         .route("/api/settings/credentials", post(credentials::save))
         .route("/api/settings/test", post(test))
         .route("/api/settings/save", post(save))
@@ -244,6 +246,95 @@ async fn save_independent_review(
     response(&app, &saved).await
 }
 
+/// The image models an admin may pick: those that fit Hoot's one fixed
+/// request. Reads OpenRouter's public listing with the saved key and makes
+/// no paid request.
+async fn image_models(State(app): State<App>, headers: HeaderMap) -> Response {
+    auth::require(&app, &headers, true).await?;
+    let key = key_for(&app, Provider::OpenRouter, None).await?;
+    let models = app
+        .providers
+        .image_models(&key)
+        .await
+        .map_err(|_| ApiError::bad("Cannot load OpenRouter image models. Check the API key and retry."))?;
+    Ok(Json(json!({ "models": models })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageModelChange {
+    revision: i64,
+    /// `None` turns image generation off for the whole workspace.
+    model: Option<String>,
+}
+
+/// Pick or clear the workspace's image model. Picking one tests it without
+/// spending: the model must fit the fixed request, and it needs a route
+/// whose listed price for one picture is within the price cap.
+async fn save_image_model(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Body<ImageModelChange>,
+) -> Response {
+    let admin = auth::require(&app, &headers, true).await?;
+    let req = parse(body)?;
+    let w = workspace(&app).await?;
+    if w.revision != req.revision {
+        return Err(stale());
+    }
+    let chosen = match req.model.as_deref() {
+        None => "",
+        Some(model) if crate::providers::openrouter::images::valid_model(model) => {
+            let key = key_for(&app, Provider::OpenRouter, None).await?;
+            if !app
+                .providers
+                .image_models(&key)
+                .await
+                .map_err(|_| ApiError::bad("Cannot load the OpenRouter image catalog."))?
+                .into_iter()
+                .any(|candidate| candidate.id == model)
+            {
+                return Err(ApiError::bad(
+                    "Choose an image model from the available list.",
+                ));
+            }
+            // The longest prompt, so the listed price is the most a request costs.
+            let route = app
+                .providers
+                .image_route(&key, model, crate::images::MAX_PROMPT * 4)
+                .await
+                .map_err(|_| {
+                    ApiError::bad(
+                        "This model has no route with a price Hoot can check before a request. Choose another.",
+                    )
+                })?;
+            if route.micro_usd > app.config.limits.image_price_cap() {
+                return Err(ApiError::bad(
+                    "This model's listed price for one picture is above the price cap. Choose another, or raise HOOT_IMAGE_MICRO_USD.",
+                ));
+            }
+            model
+        }
+        Some(_) => return Err(ApiError::bad("Invalid image model.")),
+    };
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &admin).await?;
+    let saved = sqlx::query_as::<_, Workspace>(
+        "UPDATE workspace SET image_model=$4,revision=revision+1
+         WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
+    )
+    .bind(&w.team_id)
+    .bind(w.generation)
+    .bind(req.revision)
+    .bind(chosen)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(stale)?;
+    audit(&mut tx, &w.team_id, &admin.actor, "settings.image_model").await?;
+    tx.commit().await?;
+    response(&app, &saved).await
+}
+
 async fn response(app: &App, w: &Workspace) -> Response {
     let override_model = crate::review::model_override(app).await?;
     let operator_model = app.config.review_model.as_deref();
@@ -299,6 +390,11 @@ async fn response(app: &App, w: &Workspace) -> Response {
             "model": override_model.as_deref().filter(|model| !model.is_empty()),
             "effective_model": review_model,
             "default_model": operator_model,
+        },
+        "image_generation": {
+            "model": crate::images::model(app).await,
+            "price_cap_micro_usd": app.config.limits.image_price_cap(),
+            "per_channel_per_day": app.config.limits.images_per_day(),
         },
         "github_app_available":configured("github_app"),
         "github_oauth_available": configured("github_oauth"),

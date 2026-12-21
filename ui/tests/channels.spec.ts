@@ -1419,3 +1419,60 @@ test("a member sees the mockups state without a switch", async ({ page }) => {
   await expect(mockups.getByText("Only a Hoot admin can change this.")).toBeVisible();
   await expect(mockups.getByRole("checkbox")).toHaveCount(0);
 });
+
+test("an admin turns image generation on for one channel", async ({ page }) => {
+  let state = { enabled: false, revision: 4, available: true };
+  const saves: unknown[] = [];
+  await page.route("**/api/channels/C123/access", (route) =>
+    route.fulfill({ json: { entries: [], admin: true, image_generation: state } }),
+  );
+  await page.route("**/api/channels/C123/image-generation", (route) => {
+    const body = route.request().postDataJSON() as { revision: number; enabled: boolean };
+    saves.push(body);
+    if (body.revision !== state.revision)
+      return route.fulfill({
+        status: 409,
+        json: { error: "Image generation changed. Reload and try again." },
+      });
+    state = { ...state, enabled: body.enabled, revision: state.revision + 1 };
+    return route.fulfill({ json: state });
+  });
+  await page.goto("/?channel=C123&tab=access&test-mode=admin");
+  const images = page.getByRole("region", { name: "Image generation" });
+  await expect(images.getByText("Off", { exact: true })).toBeVisible();
+  await expect(images.getByText("Each picture is a paid request")).toBeVisible();
+  const allow = images.getByRole("checkbox", { name: "Allow image generation in this channel" });
+  await expect(allow).not.toBeChecked();
+  await expect(images.getByRole("button", { name: "Save image generation" })).toBeDisabled();
+  await allow.check();
+  await images.getByRole("button", { name: "Save image generation" }).click();
+  await expect(page.getByText("Image generation is on for this channel.")).toBeVisible();
+  expect(saves).toEqual([{ revision: 4, enabled: true }]);
+  await expect(images.getByText("On", { exact: true })).toBeVisible();
+  await expect(allow).toBeChecked();
+
+  // A change made elsewhere is reported and nothing is overwritten.
+  state = { ...state, revision: 9 };
+  await allow.uncheck();
+  await images.getByRole("button", { name: "Save image generation" }).click();
+  await expect(images.getByRole("alert")).toContainText("Image generation changed.");
+  expect(state.enabled).toBe(true);
+});
+
+test("a member sees the image generation state without a switch", async ({ page }) => {
+  await page.route("**/api/channels/C123/access", (route) =>
+    route.fulfill({
+      json: {
+        entries: [],
+        admin: false,
+        image_generation: { enabled: true, revision: 2, available: false },
+      },
+    }),
+  );
+  await page.goto("/?channel=C123&tab=access");
+  const images = page.getByRole("region", { name: "Image generation" });
+  await expect(images.getByText("Unavailable", { exact: true })).toBeVisible();
+  await expect(images.getByText("No image model is picked for this workspace")).toBeVisible();
+  await expect(images.getByText("Only a Hoot admin can change this.")).toBeVisible();
+  await expect(images.getByRole("checkbox")).toHaveCount(0);
+});

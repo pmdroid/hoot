@@ -10,6 +10,7 @@ mod artifacts;
 pub mod auth;
 pub(crate) mod broker;
 mod channels;
+mod images;
 pub mod config;
 pub(crate) mod diag;
 mod limits;
