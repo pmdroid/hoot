@@ -14,6 +14,8 @@ pub(crate) enum ProgressPhase {
         reason = "only emitted by an actual independent review adapter"
     )]
     IndependentReview,
+    /// A bounded `wait` inside one turn. The label never carries the duration.
+    Waiting,
     Writing,
 }
 
@@ -25,6 +27,7 @@ impl ProgressPhase {
             Self::Researching => "is checking sources…",
             Self::Preparing => "is preparing the requested change…",
             Self::IndependentReview => "is running an independent review…",
+            Self::Waiting => "is waiting before checking again…",
             Self::Writing => "is writing the answer…",
         }
     }
@@ -141,5 +144,19 @@ mod tests {
         let writing = work.checklist().unwrap();
         assert_eq!(writing.tasks[2].status, PlanStatus::Complete);
         assert_eq!(writing.tasks[3].status, PlanStatus::InProgress);
+    }
+
+    #[test]
+    fn a_wait_shows_a_fixed_label_and_adds_no_checklist_step() {
+        let mut work = Progress::default();
+        work.observe(ProgressPhase::Reviewing);
+        assert!(work.observe(ProgressPhase::Waiting));
+        assert_eq!(work.phase.label(), "is waiting before checking again…");
+        assert!(work.checklist().is_none());
+        work.observe(ProgressPhase::Researching);
+        work.observe(ProgressPhase::Researching);
+        let before = work.checklist().unwrap().tasks.len();
+        work.observe(ProgressPhase::Waiting);
+        assert_eq!(work.checklist().unwrap().tasks.len(), before);
     }
 }

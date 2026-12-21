@@ -1185,6 +1185,9 @@ impl Offer {
         }
         Some(match extra::parse(name, raw)? {
             Action::Review(_) => Effect::BoundedLocal(1),
+            // Hard per-run caps. Each call also counts against the local limit.
+            Action::Check(_) => Effect::BoundedLocal(crate::plugins::CHECKS_PER_RUN),
+            Action::Wait(_) => Effect::BoundedLocal(wait::MAX_WAITS),
             Action::Mockup(_) => Effect::Stage,
             Action::Render(_) => Effect::Render,
             action if action.preview() => Effect::Draft,

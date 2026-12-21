@@ -100,6 +100,7 @@ Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentr
 | Sentry | `sentry_list_projects`, `sentry_list_environments`, `sentry_list_issues` (fixed scope) or `sentry_list_project_issues` (all projects), `sentry_get_issue`, `sentry_search_events`, `sentry_get_stack_trace`, `sentry_list_releases` |
 | Slack | `slack_read_channel`, `slack_search_messages`, `slack_set_response_mode` |
 | Visuals | `artifact_create_html`, `artifact_render_png` |
+| Building | `wait`, and `check_run` where a Hoot admin turned quick checks on for the channel |
 | Configuration | `hoot_list_connections`, `hoot_manage_connection` |
 
 Requested mockups and diagrams are posted as images in the thread without a preview, with **Download HTML** and **Regenerate** buttons for the requester. Hoot previews one action per investigation in a private Slack message visible only to the requester. The requester uses the action or **Cancel** button in the Slack preview within ten minutes. Hoot consumes each proposal once and rechecks access before applying it. If a write times out, verify the result before making a new request. Proposals and follow-up state share the PostgreSQL queue's 24-hour retention. See [Slack setup](docs/slack.md) for response modes, channel search, connection management, mockups and diagrams.
