@@ -496,6 +496,12 @@ where
         })
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
+    budget.artifact_requested = tools
+        && !memory_only
+        && !resuming
+        && scope.as_ref().zip(live.as_ref()).is_some_and(|(scope, w)| {
+            !scope.1.scheduled && crate::visuals::directed(&scope.1, &w.reply_mode)
+        });
     if !memory_only && let Some(scope) = scope.as_ref() {
         budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
     }

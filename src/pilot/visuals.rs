@@ -670,3 +670,42 @@ async fn a_channel_without_the_mockups_permission_gets_the_text_diagram(db: PgPo
     assert_eq!(decisions.len(), 2);
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn clipped_html_mock_posts_the_png_instead_of_the_partial_markup(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.connected().await?;
+    let mut config = fixtures::config();
+    config.limits = crate::limits::Policy::load(|key| match key {
+        "HOOT_REQUEST_MICRO_USD" => Some("3600000".into()),
+        "HOOT_RUN_MICRO_USD" => Some("36720000".into()),
+        _ => None,
+    })?;
+    p.app.config = Arc::new(config);
+    let mut clipped = smart_reply("<main>Unfinished mock source</main>");
+    clipped["finish_reason"] = json!("length");
+    let create = batch(&[(
+        "artifact_create_html",
+        json!({"html":"<main><h1>Issues</h1><p>Ready for review</p></main>",
+               "screen":"desktop","alt":"Issues overview with a ready item."}),
+    )]);
+    p.providers.choices.lock().unwrap().extend([
+        clipped, create, batch(&[("artifact_render_png", json!({}))]),
+        smart_reply("Here is the issues screen."),
+    ]);
+    p.mention(1, "U1", "Make me an HTML mock of the issues screen").await?;
+    assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(p.slack.files.lock().unwrap().len(), 1);
+    let posts = p.posted();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["blocks"][1]["alt_text"], "Issues overview with a ready item.");
+    assert!(!crate::artifacts::has_markup(&posts[0].to_string()));
+    let prompts = p.providers.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts[1]["tool_choice"]["function"]["name"], "artifact_create_html");
+    assert_eq!(prompts[0]["tools"], prompts[1]["tools"]);
+    assert!(prompts[1]["max_tokens"].as_u64() > prompts[0]["max_tokens"].as_u64());
+    assert!(!prompts[1].to_string().contains("Unfinished mock source"));
+    Ok(())
+}
