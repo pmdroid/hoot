@@ -15,7 +15,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::Redirect,
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use chrono::Utc;
@@ -228,7 +228,20 @@ struct Discover {
     resource: String,
 }
 
-async fn discover(State(app): State<App>, headers: HeaderMap, body: Body<Discover>) -> Private {
+fn blocked_response(error: &OAuthNetworkBlocked) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"error":error.to_string()})),
+    )
+        .into_response()
+}
+
+async fn discover(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Body<Discover>,
+) -> Result<Response, ApiError> {
     let admin = auth::require(&app, &headers, true).await?;
     let resource = native_oauth::url(&parse(body)?.resource).map_err(|_| rejected())?;
     let result = tokio::time::timeout(
@@ -237,8 +250,11 @@ async fn discover(State(app): State<App>, headers: HeaderMap, body: Body<Discove
     )
     .await;
     match result {
-        Ok(Ok(data)) => private(data),
-        Ok(Err(err)) if err.is::<OAuthNetworkBlocked>() => Err(ApiError::bad(err.to_string())),
+        Ok(Ok(data)) => Ok(private(data)?.into_response()),
+        Ok(Err(err)) if err.is::<OAuthNetworkBlocked>() => Ok(blocked_response(
+            err.downcast_ref::<OAuthNetworkBlocked>()
+                .expect("checked error type"),
+        )),
         _ => Err(ApiError::bad(
             "No compatible public OAuth metadata was found. Check the server URL or enter the OAuth details manually.",
         )),

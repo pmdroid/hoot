@@ -98,7 +98,7 @@ function discoveredOAuth(value: unknown, resource: string): DiscoveredOAuth {
     !row.scopes_supported.every(
       (scope) =>
         typeof scope === "string" &&
-        /^[!#-\[\]-~]{1,128}$/.test(scope) &&
+        /^[!#-\x5B\x5D-~]{1,128}$/.test(scope) &&
         scope !== "offline_access",
     )
   )

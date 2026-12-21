@@ -502,11 +502,15 @@ test("discovers OAuth metadata before choosing scopes or registering a public cl
   await dialog.getByRole("checkbox", { name: "read:docs" }).check();
   await dialog.getByLabel("Public client ID").fill("example-public-client");
   await dialog.getByLabel("OAuth app name").fill("Example public client");
+  if (process.env.HOOT_DISCOVER_MCP_OAUTH_SHOT)
+    await page.screenshot({ path: process.env.HOOT_DISCOVER_MCP_OAUTH_SHOT });
   await dialog.getByRole("button", { name: "Save OAuth app" }).click();
   await expect(dialog.getByLabel("Registered OAuth app")).toBeVisible();
-  expect(log.writes[0]?.body.application).toMatchObject({
-    scopes: ["read:docs"],
-    resource_metadata_url: "https://example.test/metadata",
+  expect(log.writes[0]?.body).toMatchObject({
+    application: {
+      scopes: ["read:docs"],
+      resource_metadata_url: "https://example.test/metadata",
+    },
   });
 });
 
