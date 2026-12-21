@@ -140,7 +140,7 @@ jobs:
           cargo test --locked --all-features --lib admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change
       - name: Check gated imported skill use and rollback
         run: |
-          cargo test --locked --all-features --lib overlay_never_registers_a_plugin_operation_or_unlocks_a_guide imported_overlay_does_not_unlock_an_existing_shipped_guide imported_references_and_side_effects_cannot_share_a_run
+          cargo test --locked --all-features --lib -- overlay_never_registers_a_plugin_operation_or_unlocks_a_guide imported_overlay_does_not_unlock_an_existing_shipped_guide imported_references_and_side_effects_cannot_share_a_run
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_mcp_approval'
           db="${DATABASE_URL%/*}/hoot_mcp_approval"
           for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
