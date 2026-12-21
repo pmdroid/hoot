@@ -1,5 +1,5 @@
 .PHONY: bootstrap ts-tools format format-check-ts format-check lint lint-ts test check test-db test-ui \
-	require-database bun-version
+	require-database bun-version check-archives
 
 # TypeScript and JavaScript sources checked by Oxfmt and Oxlint. New plugins
 # under plugins/ are covered without changes here. Ignore files and
@@ -72,6 +72,11 @@ check: require-database format-check lint test
 
 test-db: require-database
 	cargo test --locked --all-features -- --ignored
+
+# Rebuild every committed .hoot archive from its sources and fail when the
+# bytes differ. Needs the pinned Bun and npm ci in packages/sdk.
+check-archives:
+	tests/archives.sh
 
 test-ui:
 	npm --prefix ui test
