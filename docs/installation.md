@@ -217,6 +217,18 @@ Drain queued work and stop the older replicas before applying migration 0052 wit
 
 From **Memory**, choose a channel to view the Markdown. A channel you can access appears even when its document is empty. Authorized edits replace the body at its current revision. If a concurrent edit wins, reload and reconcile before saving. Keep requester-only results and secrets out of shared Markdown. DMs are never shown on the shared dashboard. A memory document is context, not permission to use a tool or take an action.
 
+### Upgrading past the bundled GitHub, Sentry, Datadog and Linear plugins
+
+These four plugins are no longer compiled in; their native MCP starters
+replace them. On first start, Hoot disables each installed copy, records a
+`retire` entry in the plugin history and keeps its stored credentials and
+grants. Its tools are no longer offered and work pinned to it stops. **Apps →
+Connections → Replaced integrations** lists it with a button that adds the
+matching native connection and an **Uninstall** action that deletes its
+stored secrets and grants. Nothing is copied into native connections. See
+[Upgrading past the bundled plugins](https://github.com/pmdroid/hoot/blob/main/docs/upgrading-bundled-plugins.md) for
+setup, scoping and rollback.
+
 ### Upgrading app credentials
 
 1. Back up PostgreSQL and separately secure the original HOOT_ENCRYPTION_KEY and HOOT_ENCRYPTION_KEY_ID. Retain the existing environment and key mounts. Keep request bodies out of proxy logs.
