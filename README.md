@@ -18,6 +18,8 @@ Start with installation, then connect Slack, OpenRouter and at least one of GitH
 | [Linear](docs/linear.md) | Project search, confirmed issue changes and follow-ups |
 | [Datadog](docs/datadog.md) | Monitor discovery, logs, metrics and APM |
 
+For general hosted MCP tools, [add a server directly](docs/try-hosted-mcp.md) instead of installing a plugin archive. Existing bundled connectors still handle their scoped and provider-specific workflows.
+
 For optional coding delegation, install the [Cursor Cloud Agents plugin](extensions/cursor/README.md) from its local archive.
 
 ## Build and test

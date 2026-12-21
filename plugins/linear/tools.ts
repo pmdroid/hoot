@@ -173,7 +173,7 @@ const tools = defineTools({
       access: "write",
       capabilities: WRITE,
       description:
-        "Draft a new Linear issue for confirmation, only on explicit request. Set delegate_to_paws only if the user explicitly requests Paws and you have the exact approved project ID. For a new issue a team key alone is enough. Draft a short title, including for a test issue. Include a project only when requested. The description is optional. Omit unknown fields and ask about ambiguous choices. Nothing is created until the requester confirms.",
+        "Create a new Linear issue only on explicit request; Hoot applies the channel's confirmation policy. For Paws, first load linear/delegate_to_paws and complete its research and independent review. Set delegate_to_paws only on explicit request and with the exact approved project ID. For ordinary issues omit unknown fields; a team key alone is enough and the description is optional. Ask about ambiguous choices.",
       input: z.strictObject({
         team: team(
           "Team that owns the issue. When omitted, Hoot resolves a sole visible team or asks for a choice.",
@@ -261,6 +261,13 @@ export default definePlugin({
         "linear_add_comment",
         "linear_update_status",
       ],
+    }),
+    defineSkill({
+      name: "delegate_to_paws",
+      description:
+        "For explicit Paws implementation requests: research, independently review, then file one small Linear issue with the requester’s linked account.",
+      instructions: "./skills/delegate-to-paws.md",
+      tools: ["linear_create_issue"],
     }),
     defineSkill({
       name: "follow",

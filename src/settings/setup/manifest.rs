@@ -238,7 +238,7 @@ pub(crate) enum NotificationProtocol {
 #[serde(deny_unknown_fields)]
 pub(crate) struct NotificationSetup {
     pub protocol: NotificationProtocol,
-    pub origin_operation: String,
+    pub origin_operation: Option<String>,
     title: String,
     description: String,
     instructions: String,
@@ -255,7 +255,9 @@ impl NotificationSetup {
                     .any(|ch| ch.is_control() || matches!(ch, '<' | '>'))
         }
         ensure!(
-            id_like(&self.origin_operation, 64, true)
+            self.origin_operation
+                .as_deref()
+                .is_none_or(|op| id_like(op, 64, true))
                 && plain(&self.title, 80)
                 && plain(&self.description, 300)
                 && plain(&self.instructions, 300)

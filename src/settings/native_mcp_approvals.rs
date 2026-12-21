@@ -73,7 +73,7 @@ struct Approval {
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
 pub(super) struct Binding {
     pub(super) endpoint: String,
-    instance: String,
+    pub(super) instance: String,
 }
 
 /// Caller checks the current dashboard admin in the same transaction. Only
@@ -342,16 +342,26 @@ mod tests {
         // Synthetic network peer. The route still resolves the saved exact
         // HTTPS settings, workspace egress and credentials for every frame.
         let drift = Arc::new(AtomicBool::new(false));
+        let upstream_denies = Arc::new(AtomicBool::new(false));
+        let server_denies = upstream_denies.clone();
         let page_reads = Arc::new(AtomicUsize::new(0));
+        let empty = Arc::new(AtomicBool::new(false));
+        let server_empty = empty.clone();
         let server_drift = drift.clone();
         let server_reads = page_reads.clone();
         let peer = Router::new().route(
             "/mcp",
             any(move |method: Method, headers: HeaderMap, body: axum::body::Bytes| {
+                let empty = server_empty.clone();
                 let drift = server_drift.clone();
+                let denies = server_denies.clone();
                 let page_reads = server_reads.clone();
                 async move {
                     assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture-native-secret");
+                    if denies.load(Ordering::SeqCst) {
+                        return (StatusCode::UNAUTHORIZED, "synthetic private upstream text")
+                            .into_response();
+                    }
                     if method != Method::POST {
                         return StatusCode::METHOD_NOT_ALLOWED.into_response();
                     }
@@ -370,6 +380,9 @@ mod tests {
                         Some("tools/list") => {
                             assert_eq!(headers["mcp-session-id"],"fixture-catalog-session");
                             page_reads.fetch_add(1, Ordering::SeqCst);
+                            if empty.load(Ordering::SeqCst) {
+                                return Json(reply(json!({"tools":[]}))).into_response();
+                            }
                             let read = if drift.load(Ordering::SeqCst) {"changed"} else {"get_item"};
                             Json(reply(json!({"tools":[
                                 {"name":read,"description":"Lookup item","inputSchema":{"type":"object","additionalProperties":false}},
@@ -407,6 +420,19 @@ mod tests {
         let connection: Uuid = serde_json::from_value(saved["connection"]["id"].clone())?;
         let discover = format!("{base}/{connection}/discover");
         let catalog = format!("{base}/{connection}/approval");
+        assert!(
+            saved["connection"]["icon"].is_null(),
+            "a custom endpoint is unbranded"
+        );
+        let listed = || async {
+            let response = request(&app, "U1", base, "GET", None, false).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let listed: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 8192).await?)?;
+            assert!(!listed.to_string().contains("fixture-native-secret"));
+            Ok::<Value, anyhow::Error>(listed["connections"][0]["discovery"].clone())
+        };
+        assert!(listed().await?.is_null());
 
         let forbidden = request(&app, "U2", &catalog, "GET", None, false).await?;
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
@@ -425,11 +451,27 @@ mod tests {
         .await?;
         assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
         assert_eq!(page_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(listed().await?, "failed");
         sqlx::query("DELETE FROM workspace_network_rules WHERE team_id=$1 AND generation=$2")
             .bind(&app.config.team_id)
             .bind(app.config.generation)
             .execute(&db)
             .await?;
+
+        upstream_denies.store(true, Ordering::SeqCst);
+        let rejected = request(
+            &app,
+            "U1",
+            &discover,
+            "POST",
+            Some(json!({"revision":1})),
+            true,
+        )
+        .await?;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let rejected: Value = serde_json::from_slice(&to_bytes(rejected.into_body(), 1024).await?)?;
+        assert_eq!(rejected, json!({"error":"MCP tools could not be listed for this connection."}));
+        upstream_denies.store(false, Ordering::SeqCst);
 
         let preview = request(
             &app,
@@ -447,6 +489,59 @@ mod tests {
             preview["tools"][1]["untrusted_annotations"]["readOnlyHint"],
             true
         );
+
+        assert_eq!(listed().await?, "tools");
+        empty.store(true, Ordering::SeqCst);
+        let none = request(
+            &app,
+            "U1",
+            &discover,
+            "POST",
+            Some(json!({"revision":1})),
+            true,
+        )
+        .await?;
+        assert_eq!(none.status(), StatusCode::OK);
+        assert_eq!(listed().await?, "empty");
+        empty.store(false, Ordering::SeqCst);
+
+        // A workspace policy revision and a rotated secret both invalidate
+        // discovery status even before another remote request is attempted.
+        sqlx::query("UPDATE workspace SET network_revision=network_revision+1 WHERE team_id=$1")
+            .bind(&app.config.team_id)
+            .execute(&db)
+            .await?;
+        assert!(listed().await?.is_null());
+        let refreshed = request(
+            &app,
+            "U1",
+            &discover,
+            "POST",
+            Some(json!({"revision":1})),
+            true,
+        )
+        .await?;
+        assert_eq!(refreshed.status(), StatusCode::OK);
+        assert_eq!(listed().await?, "tools");
+        let nonce: Vec<u8> =
+            sqlx::query_scalar("SELECT nonce FROM native_mcp_connections WHERE id=$1")
+                .bind(connection)
+                .fetch_one(&db)
+                .await?;
+        sqlx::query(
+            "UPDATE native_mcp_connections SET nonce=decode(repeat('21',24),'hex') WHERE id=$1",
+        )
+        .bind(connection)
+        .execute(&db)
+        .await?;
+        assert!(listed().await?.is_null());
+        // Restore the synthetic connection's original encrypted nonce for the
+        // catalog approval half of this regression.
+        sqlx::query("UPDATE native_mcp_connections SET nonce=$2 WHERE id=$1")
+            .bind(connection)
+            .bind(nonce)
+            .execute(&db)
+            .await?;
         let fingerprint = preview["fingerprint"].as_str().unwrap().to_owned();
         let input = json!({"revision":1,"fingerprint":fingerprint,
             "selection":{"mode":"all"},"read_only":["get_item"]});
@@ -494,7 +589,8 @@ mod tests {
                 .fetch_one(&db)
                 .await?;
         assert_eq!(grants, 0);
-        assert_eq!(page_reads.load(Ordering::SeqCst), 3);
+        // Nonempty preview, empty preview, post-policy refresh, stale approval, successful approval.
+        assert_eq!(page_reads.load(Ordering::SeqCst), 5);
 
         let available = request(&app, "U1", &catalog, "GET", None, false).await?;
         assert_eq!(available.status(), StatusCode::OK);

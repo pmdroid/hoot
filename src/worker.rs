@@ -491,6 +491,7 @@ async fn investigate_with_context(
                     app.config.public_url
                 ));
             }
+            text = with_native_sources(&text, notes.native_sources.as_deref());
             Ok(match notes.gap {
                 Some(Gap::Empty) => {
                     tracing::info!(
@@ -540,6 +541,44 @@ async fn investigate_with_context(
         Err(Failure::Unavailable) => failed("provider_failed", NO_DATA.into()),
         Err(Failure::Revoked) => anyhow::bail!("job authorization lost"),
     }
+}
+
+// The reserved receipt is rendered from actual host activity, not model prose.
+// The completed Slack answer is stored as an encrypted history turn using the
+// existing audience and retention rules. It carries no credential or tool input.
+pub(crate) fn with_native_sources(text: &str, sources: Option<&str>) -> String {
+    let model_footer = |line: &str| {
+        line.trim_start()
+            .trim_start_matches(['*', '_', '`', '>', '#', '-'])
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("sources (hoot):")
+    };
+    if sources.is_none() && !text.lines().any(model_footer) {
+        return text.to_owned();
+    }
+    let clean = text
+        .lines()
+        .filter(|line| !model_footer(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Some(sources) = sources else { return clean };
+    let clean = clean.trim_end();
+    if clean.len() + sources.len() + 2 > crate::limits::ANSWER_BYTES {
+        return clean.to_owned();
+    }
+    format!("{clean}\n\n{sources}")
+}
+
+#[test]
+fn native_sources_footer_is_host_owned() {
+    let text = "Hoot checked the item.\n**Sources (Hoot):** made_up_tool";
+    assert_eq!(with_native_sources(text, None), "Hoot checked the item.");
+    let receipt = "Sources (Hoot): `search_web` (1 returned data, 1 unavailable)";
+    assert_eq!(
+        with_native_sources(text, Some(receipt)),
+        format!("Hoot checked the item.\n\n{receipt}")
+    );
 }
 
 pub(crate) enum Read {

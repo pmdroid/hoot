@@ -98,7 +98,7 @@ export type Action = { id: ActionId; label: string; operation?: string; confirm?
 export type PluginIcon = string | { path: string; color: string };
 export type NotificationSetup = {
   protocol: "paws_project_webhook_v1";
-  origin_operation: string;
+  origin_operation?: string;
   title: string;
   description: string;
   instructions: string;
@@ -283,6 +283,11 @@ export function allFields(entry: PluginEntry): SetupField[] {
 export function source(entry: PluginEntry, id: string) {
   return entry.sources.find((s) => s.id === id);
 }
+/** This connection receives workspace events and does not grant channel tools. */
+export function notificationOnly(entry?: PluginEntry): boolean {
+  return !!entry?.notification_setup && entry.notification_setup.origin_operation === undefined;
+}
+
 export function action(entry: PluginEntry, id: ActionId) {
   return entry.actions.find((a) => a.id === id);
 }

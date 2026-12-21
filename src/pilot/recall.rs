@@ -274,3 +274,51 @@ async fn smart_clarification_and_short_reply(db: PgPool) -> Result<()> {
     }
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn channel_memory_turns_follow_the_thread_and_document_revision(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    let pin = seed(&p, "Checkout is in EU West.").await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("First confirmed answer."));
+    p.ask(1, "U1", "Where is checkout?").await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Second confirmed answer."));
+    p.ask(2, "U2", "What did they ask?").await?;
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        let input: Value = serde_json::from_str(
+            prompts.last().unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(input["current_speaker"], "U2");
+        let thread = &input["untrusted_slack_thread"];
+        assert_eq!(thread["root"]["author"], "U1");
+        assert_eq!(thread["replies"][0]["text"], "First confirmed answer.");
+    }
+    let mut next = question(3, "U3", "What happened?");
+    next.mention = true;
+    next.ts = "400.000003".into();
+    assert!(queue::admit(&p.app, &next).await?);
+    let job = p.take(Stage::Read).await?;
+    let page = queue::history::read(&p.app, &job, None, 1, Some(1)).await?;
+    assert_eq!(page.root.unwrap().actor, "U1");
+    assert_eq!(page.turns.last().unwrap().1.actor, "U2");
+    assert_eq!(*job.recalled.lock().unwrap(), vec![pin]);
+    seed(&p, "Checkout moved.").await?;
+    assert!(crate::recall::recheck(&p.app, &job).await.is_err());
+    assert!(queue::history(&p.app, &job).await?.is_empty());
+    Ok(())
+}
