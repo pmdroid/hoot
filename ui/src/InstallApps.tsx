@@ -1036,7 +1036,7 @@ export function InstallApps() {
                     Signature · Verified with key <code>{item.signature}</code>
                   </p>
                 ) : (
-                  <p>Signature · None. This archive is unsigned.</p>
+                  item.source !== "embedded" && <p>Signature · None. This archive is unsigned.</p>
                 )}
               </AppDetailsDialog>
             </article>
