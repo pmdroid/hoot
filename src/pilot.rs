@@ -756,10 +756,9 @@ async fn nothing_but_the_sign_in_surface_answers_without_a_login(db: PgPool) -> 
     let session: Value = serde_json::from_slice(&to_bytes(response.into_body(), 2048).await?)?;
     assert_eq!(session, json!({"role":"anonymous","team_id":"T1"}));
     // Sign-in and OAuth return pages only send such a caller back or refuse.
-    for route in routes
-        .iter()
-        .filter(|route| route.starts_with("/auth/") && route.ends_with("/callback"))
-    {
+    let paired = format!("/auth/{}/callback", crate::providers::connection::id());
+    assert!(auth::public_route(&paired), "{paired}");
+    for route in auth::CALLBACKS.iter().copied().chain([paired.as_str()]) {
         let path = concrete(route);
         let response = router
             .clone()
@@ -776,6 +775,75 @@ async fn nothing_but_the_sign_in_surface_answers_without_a_login(db: PgPool) -> 
             assert!(!cookie.to_str()?.contains("hoot-session"), "{path}");
         }
     }
+    Ok(())
+}
+
+/// The return pages that answer without a login are the listed ones. Naming a
+/// route like a return page does not open it.
+#[test]
+fn only_listed_return_pages_are_public() {
+    let routes = registered_routes();
+    for listed in auth::CALLBACKS {
+        assert!(
+            routes.iter().any(|route| route == listed),
+            "{listed} is listed as public but no longer registered"
+        );
+        assert!(auth::public_route(listed), "{listed}");
+    }
+    let named_like_one =
+        |route: &&String| route.starts_with("/auth/") && route.ends_with("/callback");
+    assert!(routes.iter().filter(named_like_one).count() > auth::CALLBACKS.len());
+    for route in routes.iter().filter(named_like_one) {
+        assert_eq!(
+            auth::public_route(route),
+            auth::CALLBACKS.contains(&route.as_str()),
+            "{route}"
+        );
+    }
+    let paired = crate::providers::connection::id();
+    assert!(!paired.is_empty());
+    assert!(auth::public_route(&format!("/auth/{paired}/callback")));
+    for route in [
+        "/auth/unlisted/callback",
+        "/auth/callback",
+        "/auth//callback",
+        "/auth/{id}/callback",
+        "/auth/slack/callback/extra",
+        "/auth/plugins/{plugin}/extra/callback",
+        "/api/settings/callback",
+    ] {
+        assert!(!auth::public_route(route), "{route}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_return_page_that_is_not_listed_needs_a_login(db: PgPool) -> Result<()> {
+    use axum::{Router, middleware, routing::get};
+    let app = fixtures::app(db).await;
+    let (cookie, _) = auth::fixture_session(&app, "U1").await?;
+    let router = Router::new()
+        .route("/auth/unlisted/callback", get(|| async { "reached" }))
+        .route("/auth/slack/callback", get(|| async { "reached" }))
+        .layer(middleware::from_fn_with_state(app.clone(), auth::gate))
+        .with_state(app);
+    let status = |path: &'static str, cookie: Option<&str>| {
+        let mut request = Request::get(path);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let router = router.clone();
+        async move { anyhow::Ok(router.oneshot(request.body(Body::empty())?).await?.status()) }
+    };
+    assert_eq!(
+        status("/auth/unlisted/callback", None).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status("/auth/unlisted/callback", Some(&cookie)).await?,
+        StatusCode::OK
+    );
+    assert_eq!(status("/auth/slack/callback", None).await?, StatusCode::OK);
     Ok(())
 }
 

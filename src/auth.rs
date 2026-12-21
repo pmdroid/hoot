@@ -455,11 +455,36 @@ const PUBLIC: &[&str] = &[
     "/api/integrations/paws/v1/webhooks/{id}",
 ];
 
-/// Whether a route template is reachable without a session. Besides [`PUBLIC`],
-/// this covers the browser return pages of Slack sign-in and connection OAuth
-/// (`/auth/.../callback`): they check the session themselves and only redirect.
+/// The browser return pages of Slack sign-in and of connection OAuth. They are
+/// reachable without a session because the browser arrives from another site:
+/// each one checks the session or its own single-use state itself and only
+/// redirects or refuses. A return page is listed here by its full route
+/// template; a new `/auth/.../callback` route stays behind [`gate`] until it is
+/// added. The paired connection's return page is named by its plugin and is
+/// matched in [`public_route`].
+pub(crate) const CALLBACKS: &[&str] = &[
+    "/auth/slack/callback",
+    "/auth/paws/callback",
+    "/auth/github/callback",
+    "/auth/me/plugins/{provider}/callback",
+    "/auth/plugins/{plugin}/callback",
+    "/auth/mcp/{application}/callback",
+];
+
+/// Whether a route template is reachable without a session: exactly the routes
+/// in [`PUBLIC`] and [`CALLBACKS`], plus the return page of the one paired
+/// connection that `settings::routes` registers under that plugin's ID.
 pub(crate) fn public_route(route: &str) -> bool {
-    PUBLIC.contains(&route) || (route.starts_with("/auth/") && route.ends_with("/callback"))
+    PUBLIC.contains(&route) || CALLBACKS.contains(&route) || paired_callback(route)
+}
+
+fn paired_callback(route: &str) -> bool {
+    let id = crate::providers::connection::id();
+    !id.is_empty()
+        && route
+            .strip_prefix("/auth/")
+            .and_then(|rest| rest.strip_suffix("/callback"))
+            == Some(id)
 }
 
 /// Deny by default: a request for any registered route that is not a [`public_route`]
