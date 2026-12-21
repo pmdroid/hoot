@@ -414,6 +414,13 @@ pub trait Slack: Send + Sync {
     async fn reconcile(&self, job: &Job) -> anyhow::Result<Option<String>>; // Some(reply_ts) or leave uncertain
 }
 
+#[derive(Clone, Copy)]
+pub struct ModelBudget {
+    pub context: Option<usize>,
+    pub output: Option<u64>,
+    pub price_nanos: Option<[u64; 2]>,
+}
+
 #[async_trait::async_trait]
 pub trait Providers: Send + Sync {
     async fn query(
@@ -429,6 +436,11 @@ pub trait Providers: Send + Sync {
         _model: &str,
     ) -> anyhow::Result<(Option<usize>, Option<u64>)> {
         Ok((None, None))
+    }
+    /// The optional pair is the exact model's prompt/output ceilings in nano-USD per token.
+    async fn model_budget(&self, key: &str, model: &str) -> anyhow::Result<ModelBudget> {
+        let (context, output) = self.model_limits(key, model).await?;
+        Ok(ModelBudget { context, output, price_nanos: None })
     }
     async fn models(&self, key: &str) -> anyhow::Result<Vec<Model>>;
     async fn test_smart(&self, key: &str, model: &Model) -> anyhow::Result<()>;

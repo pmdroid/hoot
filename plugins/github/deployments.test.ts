@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import access from "./access";
 import plugin from "./index";
 import githubTools from "./tools";
-import { mcp } from "./test-mcp";
 
 const membership = {
   repositories: [{ owner: { login: "acme" }, name: "hoot", default_branch: "main" }],
@@ -98,7 +97,7 @@ test("releases keep draft, prerelease and published values distinct and page wit
 
 test("get_release clips and redacts notes and returns no asset fields", () => {
   const data = done("release_tag", "get_release", { tag: "v1.2.0" }, [
-    mcp(release({ body: "note ".repeat(220) + "ghp_abcdefghijklmnopqrstuvwxyz1234567890" })),
+    release({ body: "note ".repeat(220) + "ghp_abcdefghijklmnopqrstuvwxyz1234567890" }),
   ]);
   expect(data.tag).toBe("v1.2.0");
   expect(data.notes).toHaveLength(1000);
