@@ -1,12 +1,12 @@
 # Hoot
 
-Hoot investigates GitHub repositories, Sentry issues, Linear tickets and Datadog telemetry in shared threads across approved Slack channels. One Rust executable serves the dashboard, connects to Slack over Socket Mode or signed HTTP, and runs four PostgreSQL-backed workers. The React dashboard, setup guides, owl artwork and SQLx migrations are embedded. There is no separate frontend server, Redis, MCP server or personal vendor login.
+Hoot investigates GitHub repositories, Sentry issues, Linear tickets and, through hosted MCP servers such as Datadog, telemetry in shared threads across approved Slack channels. One Rust executable serves the dashboard, connects to Slack over Socket Mode or signed HTTP, and runs four PostgreSQL-backed workers. The React dashboard, setup guides, owl artwork and SQLx migrations are embedded. There is no separate frontend server, Redis, MCP server or personal vendor login.
 
 Plugin execution requires Linux x86-64 or arm64 with seccomp and Linux 5.9 or later. Check the [worker requirements and threat model](packages/sdk/BUNDLES.md#running-isolated-plugins) on every replica before deployment.
 
 ## Setup guides
 
-Start with installation, then connect Slack, OpenRouter and at least one of GitHub, Sentry, Linear or Datadog. The guides also ship with the binary under `/docs`. The sign-in screen and **Apps** cards link directly to the relevant instructions.
+Start with installation, then connect Slack, OpenRouter and at least one of GitHub, Sentry, Linear or a native MCP server such as Datadog. The guides also ship with the binary under `/docs`. The sign-in screen and **Apps** cards link directly to the relevant instructions.
 
 | Guide | What it covers |
 | --- | --- |
@@ -16,7 +16,7 @@ Start with installation, then connect Slack, OpenRouter and at least one of GitH
 | [Sentry](docs/sentry.md) | Project-scoped service account, read permissions, environment, verification and rotation |
 | [GitHub](docs/github.md) | GitHub App installation, optional user OAuth, selected repositories and read-only tools |
 | [Linear](docs/linear.md) | Project search, confirmed issue changes and follow-ups |
-| [Datadog](docs/datadog.md) | Monitor discovery, logs, metrics and APM |
+| [Datadog](docs/datadog.md) | Native MCP connection as a shared service account, scoped with a connection policy |
 
 For general hosted MCP tools, [add a server directly](docs/try-hosted-mcp.md) instead of installing a plugin archive. Existing bundled connectors still handle their scoped and provider-specific workflows.
 
@@ -71,14 +71,14 @@ Hoot starts paused. Sign in as an active Slack workspace owner or admin and conf
 * **Apps → Sentry** — Use a Sentry service account scoped to the selected project with `org:read`, `project:read` and `event:read`. Test the token to discover the organization, project and environment. New connections expose all token-visible projects and environments after channel approval. Choose single-project mode to restrict access. Review the verified target before sharing it with the channel. Hoot verifies them at `sentry.io` and returns up to five grouped issue summaries with UTC time bounds, safe error categories, counts and canonical links. Tool-capable models can also request sanitized in-app frames, event metadata, project releases and issue details.
 * **Apps → GitHub** — Configure the GitHub App in Apps or through environment variables, select **Log in with GitHub** and choose repositories. Approve access separately in each channel. Requires a tool-capable model.
 * **Apps → Linear** — Connect a shared Linear OAuth app or service account API keys to discover visible projects and teams. Migration 0010 pauses existing Linear workspaces for access review. Enable writes only if every eligible participant can request changes.
-* **Apps → Datadog** — Choose a site, then supply the organization API key and service account application key.
+* **Apps → Connections → Datadog** — Pick a site and connect Datadog's hosted MCP server with a service access token. See [Datadog](docs/datadog.md).
 * **Activation** — Invite Hoot and follow its setup link or use **Add channel**. Review the audience and select sources for each channel. Reply modes, history and pending approvals are independent. Everyone eligible in the selected channel has the same read access. Anyone who can read its history can see shared answers. Private channels, DMs and externally shared channels are excluded. Group syncing, per-user rules and private answers are outside this pilot.
 
 Choose an OpenRouter model with tool calling. Ask in your own words and follow up in the thread. Rig can choose several tools as it learns more.
 
 | Slack message | What Hoot can do |
 | --- | --- |
-| `@Hoot what broke in checkout over the last 30 minutes?` | Compare Sentry issues with Datadog telemetry. |
+| `@Hoot what broke in checkout over the last 30 minutes?` | Compare Sentry issues with telemetry from a connected MCP server. |
 | `@Hoot which teams and projects can you see in Linear?` | Discover each independently. |
 | `@Hoot what’s still open for PAS?` | List open Linear issues, including work outside projects. |
 | `Can you draft a test ticket for that team?` | Use the thread context to propose a team issue. By default, the requester confirms before creation. |
@@ -88,17 +88,16 @@ A text-only model can discuss shared evidence. It cannot initiate service reads.
 
 ### Agent loop and sessions
 
-Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. With a tool-capable model, connected Datadog sites also enable `datadog_list_alerting_monitors`. Linear tools, including the `linear_get_issue` lookup, and their guidance come from [plugins/linear/tools.ts](plugins/linear/tools.ts). The model chooses a quick answer (10 calls in 60 seconds), investigation (25 in 180 seconds) or deep dive (50 in 480 seconds) from the request. These are ceilings. Rig can answer immediately, run a batch serially or follow earlier results. See [OpenRouter limits](docs/openrouter.md) for operator settings, context checks and retry accounting. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
+Each question gets a fresh [Rig](https://github.com/0xPlaygrounds/rig) agent. Hoot registers only connected sources as typed Rig tools for models that support them. Rig builds the OpenRouter messages, dispatches the requested tool and sends its result back to the model. Linear tools, including the `linear_get_issue` lookup, and their guidance come from [plugins/linear/tools.ts](plugins/linear/tools.ts). The model chooses a quick answer (10 calls in 60 seconds), investigation (25 in 180 seconds) or deep dive (50 in 480 seconds) from the request. These are ceilings. Rig can answer immediately, run a batch serially or follow earlier results. See [OpenRouter limits](docs/openrouter.md) for operator settings, context checks and retry accounting. An explicit `@Hoot sentry 30m` uses the same read directly and asks the model for a summary with tools disabled. The OpenRouter setup test uses the same agent with synthetic evidence and an empty history.
 
 Slack replies omit source lists by default. Ask for a specific link, such as `@Hoot link me to PR 42 in hoot`. For requested links and material references, the model selects an evidence ID from the current investigation. Hoot inserts the verified link inline. Earlier replies and model-written URLs cannot authorize links. Useful time windows and gaps that affect the conclusion belong in the answer. A failed lookup alone does not establish an outage.
 
-Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentry errors with Datadog traces and find related Linear issues.`
+Try `@Hoot investigate checkout timeouts over the last 30 minutes. Compare Sentry errors with recent deploys and find related Linear issues.`
 
 | Capability | Rig tools |
 | --- | --- |
 | GitHub | `github_list_repositories`, `github_search_code`, `github_read_file`, `github_list_issues`, `github_get_issue`, `github_list_pull_requests`, `github_get_pull_request`, `github_list_pull_request_files`, `github_list_checks` |
 | Linear | `linear_list_projects`, `linear_list_teams`, `linear_get_project`, `linear_list_open_issues`, `linear_search_issue_titles`, `linear_get_issue`, `linear_create_issue`, `linear_add_comment`, `linear_update_status`, `linear_follow_issue` |
-| Datadog | `datadog_list_alerting_monitors`, `datadog_list_monitors`, `datadog_search_logs`, `datadog_query_metrics`, `datadog_search_traces` |
 | Sentry | `sentry_list_projects`, `sentry_list_environments`, `sentry_list_issues` (fixed scope) or `sentry_list_project_issues` (all projects), `sentry_get_issue`, `sentry_search_events`, `sentry_get_stack_trace`, `sentry_list_releases` |
 | Slack | `slack_read_channel`, `slack_search_messages`, `slack_set_response_mode` |
 | Visuals | `artifact_create_html`, `artifact_render_png`, `artifact_revise` |

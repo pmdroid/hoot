@@ -105,7 +105,7 @@ Write plain UTF-8 Markdown beside `tools.ts`. Only the declared files are read, 
 
 ### Migration and revision handling
 
-Keep short `instructions` and `writeInstructions` while supporting older hosts. Move general procedures to the default guide and separate write procedures into a specialist referencing the relevant write tool. Remove inline guidance when all hosts support on-demand loading. Every bundled tool provider now needs a default. Eligibility requires authorization for **every** tool declared by the skill. Keep mutually exclusive reads in separate skills (Sentry fixed and all-project lists) and isolate writes from common reads (Linear). Each Datadog specialist can load directly by ID without fetching the default. Recheck the offer on each selection.
+Keep short `instructions` and `writeInstructions` while supporting older hosts. Move general procedures to the default guide and separate write procedures into a specialist referencing the relevant write tool. Remove inline guidance when all hosts support on-demand loading. Every bundled tool provider now needs a default. Eligibility requires authorization for **every** tool declared by the skill. Keep mutually exclusive reads in separate skills (Sentry fixed and all-project lists) and isolate writes from common reads (Linear). A specialist can load directly by ID without fetching the default. Recheck the offer on each selection.
 
 Cargo watches the plugin and SDK directories and generates `skills.json` alongside `tools.json`. For standalone builds call `buildSkills(provider, pluginDirectory)` from `@pmdroid/hoot/skill-build`. Keep that Node/Bun module out of QuickJS. Version 1 separates metadata from bodies keyed by `plugin/name`. The outer `tools_sha256` matches the host catalog. Each plugin revision hashes the version, plugin ID, single-provider tool manifest digest and sorted skill metadata including SHA-256 body digests. Pin this revision in the reviewed bundle and install, replace or roll back both manifests and the planner together. Never take the expected revision from an unverified download.
 
@@ -115,7 +115,7 @@ Use `eligibleSkills(bundle, offered)` for descriptions and `loadSkill(bundle, pi
 
 Hoot registers each authorized plugin operation as a Rig `DynamicTool` before the first model request. The model can call it immediately and on later turns. A fresh Slack message rebuilds the registry from current grants. Text-only requests have no tools.
 
-`load_skill` supplies optional Markdown guidance, for example `{"id":"datadog/investigate_alert"}`. It never changes tool availability. Each load counts against local and total call limits. The 4 KiB guide index counts toward the combined 32 KiB guide budget. Each body is delivered once per run.
+`load_skill` supplies optional Markdown guidance, for example `{"id":"acme/investigate_alert"}`. It never changes tool availability. Each load counts against local and total call limits. The 4 KiB guide index counts toward the combined 32 KiB guide budget. Each body is delivered once per run.
 
 ### MCP tools
 
@@ -132,7 +132,7 @@ For a gateway that lists remote tools, declare one dynamic MCP call operation wi
 - `input` must be a `z.strictObject`. Every field needs `.describe()` and the constraints the host enforces: ranges, patterns, choices and which fields are optional. Transforms, defaults, dates and other values JSON Schema cannot express are rejected.
 - `example` is checked against the schema. The manifest appends `Example arguments: {...}` to the description Rig sends, because models often ignore JSON Schema `examples`.
 - `access` is `read` or `write`. A write still needs the host's confirmation and receipt. Declaring it does not grant it.
-- `capabilities` names the host connections or permissions that enable the tool, such as `datadog` or `writer`.
+- `capabilities` names the host connections or permissions that enable the tool, such as `acme` or `writer`.
 - `operation` binds the tool to a planner operation. It stays stable when the advertised name changes. `defineRestPlugin` lists its operations automatically. A GraphQL plugin passes `operations` to `definePlugin`.
 - `legacy` maps former advertised names to a current local name. The host accepts them from stored proposals and replays but never advertises them.
 - `instructions` are optional, at most 1,500 characters. Older hosts append them when a provider tool is available.
@@ -149,9 +149,9 @@ For byte-limited text, wrap the string schema with `utf8(z.string().min(1), 100)
 
 When adding or renaming a tool, update the [parity matrix and regression fixtures](TOOL_PARITY.md). The Linear [argument cases](https://github.com/pmdroid/hoot/blob/main/plugins/linear/tool-cases.json) exercise the SDK schema and host validation. The Rig tests compare the generated declarations with the actual OpenRouter request.
 
-For regional reads, declare a `regions` map in the operation options. Each site maps to a listed HTTPS `origin` and an approved evidence `link` (empty for no link). Hoot requires a grant containing exactly that site. Use `clock: true` to receive the same host timestamp in `args.now` during planning and projection. One no-argument read can set `defaultRead: true` for text-only conversations. The [Datadog operations](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/access.ts) show how to declare read-only POST searches and two API key headers.
+For regional reads, declare a `regions` map in the operation options. Each site maps to a listed HTTPS `origin` and an approved evidence `link` (empty for no link). Hoot requires a grant containing exactly that site. Use `clock: true` to receive the same host timestamp in `args.now` during planning and projection. One no-argument read can set `defaultRead: true` for text-only conversations. The [HTTP fixture operations](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/http/access.ts) show how to declare read-only POST searches and two API key headers.
 
-The bundled [Datadog](https://github.com/pmdroid/hoot/blob/main/plugins/datadog/tools.ts) HTTP declarations and the [GraphQL](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/graphql/tools.ts) fixture show complete declarations. [tool-cases.json](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/tool-cases.json) lists arguments that the Bun tests check against the generated schemas and the Rust tests check against host validation. Add cases there when you change a constraint.
+The [HTTP](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/http/tools.ts) and [GraphQL](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/graphql/tools.ts) fixture show complete declarations. [tool-cases.json](https://github.com/pmdroid/hoot/blob/main/packages/sdk/fixtures/tool-cases.json) lists arguments that the Bun tests check against the generated schemas and the Rust tests check against host validation. Add cases there when you change a constraint.
 
 ## Tools without provider Rust
 

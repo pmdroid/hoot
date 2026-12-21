@@ -1,6 +1,8 @@
-# Apps setup parity: Linear, GitHub, Datadog and Sentry
+# Apps setup parity: Linear, GitHub and Sentry
 
-The shared renderer reads the four bundled declarations from `GET /api/apps/setup`. Each needs a bundled planner and approved broker access. An inactive entry has no setup action. Slack and OpenRouter stay in the host.
+The shared renderer reads the three bundled declarations from `GET /api/apps/setup`. Each needs a bundled planner and approved broker access. An inactive entry has no setup action. Slack and OpenRouter stay in the host.
+
+Datadog is no longer a bundled plugin. It connects as a [native MCP server](https://github.com/pmdroid/hoot/blob/main/docs/datadog.md).
 
 ## Matrix
 
@@ -14,9 +16,6 @@ The shared renderer reads the four bundled declarations from `GET /api/apps/setu
 | GitHub | Installation and repository access | `connect` action "Install on GitHub"; `setup_repositories` test lists repositories | Covered |
 | GitHub | Optional user OAuth | `auth.ts` user OAuth form reused; `owner` text field shown for OAuth | Covered |
 | GitHub | Encrypted installation binding kept | Installation form id unchanged | Covered |
-| Datadog | Site selection | `site` select with the six regional sites, default US1 | Covered |
-| Datadog | API key and application key, no monitor ID | `datadog_api_key` API key choice and `applicationKey` secret; no other required field | Covered |
-| Datadog | Test connection against `validate_keys` | `setup_validate` test operation | Covered |
 | Sentry | Token test | `sentry_token` API key choice; `setup_organizations` test | Covered |
 | Sentry | All accessible projects with no manual ID | `scope` select defaults to `all`; organization is optional | Covered |
 | Sentry | One project and environment from discovery | `organizations`, `projects` (searchable) and `environments` sources feed dynamic selects | Covered |
