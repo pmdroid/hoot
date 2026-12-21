@@ -1629,8 +1629,8 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
     let staged = p.post("/api/apps/stage", local(&bytes)).await?;
     let review = p.post("/api/apps/review", staged).await?;
     let approve = |review: &Value| json!({"action":"approve","id":review["id"],"digest":review["digest"],"approve_capabilities":true});
-    let bind = |review: &Value, origin: &str| json!({"id":review["id"],"paws_destination":{"origin":origin,"digest":review["digest"]}});
-    assert_eq!(review["pawsDestinationRequired"], true);
+    let bind = |review: &Value, origin: &str| json!({"id":review["id"],"destination":{"origin":origin,"digest":review["digest"]}});
+    assert_eq!(review["destinationField"]["label"], "Paws server URL");
     for (path, request) in [
         ("/api/apps/installs", approve(&review)),
         (
@@ -1654,8 +1654,8 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
             bind(&unresolved, "https://paws.example.test"),
         )
         .await?;
-    assert_eq!(review["pawsDestinationRequired"], false);
-    assert_eq!(review["evidence"]["pawsTemplateDigest"], digest(&bytes));
+    assert!(review["destinationField"].is_null());
+    assert_eq!(review["evidence"]["templateDigest"], digest(&bytes));
     assert_ne!(review["digest"], unresolved["digest"]);
     dashboard(
         &p.app,
@@ -1685,6 +1685,21 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
     p.post("/api/apps/installs", approve(&review)).await?;
     let view = load(&p.app, None).await?;
     let schema = &view.setup.entry("paws").unwrap().revision;
+    // The generic origin also feeds the merged notification setup declaration;
+    // resolving it must not depend on an integration key or an env subscription.
+    {
+        let mut setup_app = p.app.clone();
+        setup_app.paws_notifications = None;
+        let notification = dashboard(
+            &setup_app,
+            &p.headers,
+            "/api/apps/paws/notifications",
+            None,
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(notification, json!({"state":"available"}));
+    }
     let starts = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let writes = starts.clone();
     let consent = Arc::new(std::sync::Mutex::new(Value::Null));
@@ -2065,5 +2080,46 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
         installed_digest
     );
     server.abort();
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let p = Pilot::new(db).await?;
+    let mut package: Value = serde_json::from_slice(include_bytes!("../registry/queue.hoot"))?;
+    let access = &mut package["manifest.json"]["access"]["plugins"][0];
+    let marker = crate::broker::manifest::DESTINATION_ORIGIN;
+    access["destination"] = json!({"label":"Queue service URL"});
+    access["origins"] = json!([marker]);
+    for op in access["operations"].as_object_mut().unwrap().values_mut() {
+        op["origin"] = json!(marker);
+    }
+    let bytes = serde_json::to_vec(&package)?;
+    let draft = p
+        .post(
+            "/api/apps/stage",
+            json!({"kind":"local","bytes":STANDARD.encode(&bytes)}),
+        )
+        .await?;
+    let review = p.post("/api/apps/review", draft).await?;
+    assert_eq!(review["destinationField"]["label"], "Queue service URL");
+    let target = "https://tenant.queue.example";
+    let bound = p
+        .post(
+            "/api/apps/review",
+            json!({"id":review["id"],"destination":{"origin":target,"digest":review["digest"]}}),
+        )
+        .await?;
+    assert_eq!(bound["candidate"]["access"]["origins"], json!([target]));
+    assert!(bound["destinationField"].is_null());
+    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+    p.post("/api/apps/installs", json!({"action":"approve","id":bound["id"],"digest":bound["digest"],"approve_capabilities":true})).await?;
+    let snapshot = load(&p.app, None).await?;
+    let access = snapshot.installed["queue"].access.get("queue")?;
+    assert_eq!(access.operations["items"].origin, target);
+    assert_eq!(access.operations["items"].route, "/items");
+    assert_eq!(access.operations["alerts"].route, "/alerts");
     Ok(())
 }

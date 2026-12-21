@@ -15,7 +15,7 @@ pub(crate) mod npm;
 mod release;
 pub(crate) mod updates;
 pub use updates::scheduler;
-mod paws_destination;
+mod destination;
 mod snapshot;
 mod upgrades;
 pub use snapshot::listen;
@@ -352,11 +352,8 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
         let data = version.validate()?;
         if let Some(old) = previous {
             let before = old.validate()?;
-            let origin = |data: &Value| {
-                data.pointer("/manifest.json/access/plugins/0/origins")
-                    .cloned()
-            };
-            if id == "paws" && origin(&before) != origin(&data) {
+            if old.source == "archive" && destination::origin(&before) != destination::origin(&data)
+            {
                 let connected: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT FROM plugin_credentials WHERE team_id=$1 AND plugin_id=$2)",
                 )
@@ -364,7 +361,10 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;
-                ensure!(!connected, "disconnect before changing the Paws origin");
+                ensure!(
+                    !connected,
+                    "disconnect before changing the plugin destination"
+                );
             }
             compatible =
                 old.publisher == version.publisher && permissions(&before) == permissions(&data);
@@ -392,8 +392,8 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
         }
         if version.reviewed {
             ensure!(
-                !paws_destination::pending(&data),
-                "configure the Paws destination first"
+                !destination::unresolved(&data),
+                "configure the plugin destination first"
             );
             snapshot::check(&version, &data)?;
         }
