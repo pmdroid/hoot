@@ -31,6 +31,7 @@ pub(crate) mod credentials;
 pub(crate) mod grants;
 mod installed;
 mod native_mcp;
+mod native_mcp_approvals;
 mod native_mcp_oauth;
 mod oauth;
 #[cfg(test)]
@@ -71,6 +72,7 @@ pub fn routes() -> Router<App> {
         )
         .route("/api/apps", get(apps::list))
         .merge(native_mcp::routes())
+        .merge(native_mcp_approvals::routes())
         .merge(native_mcp_oauth::routes())
         .route("/api/channel", post(preview))
         .route("/api/channel/actions", post(approvals::configure))

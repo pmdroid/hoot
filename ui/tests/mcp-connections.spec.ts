@@ -12,7 +12,16 @@ const saved = {
   status: "saved",
 };
 
-async function dashboard(page: Page, available = true, withOAuth = false) {
+const approvalPath = path + "/" + id + "/approval";
+const approvalId = "89115c67-ecc6-4c04-9ad7-3cae62563459";
+const previewHash = "a".repeat(64);
+
+async function dashboard(
+  page: Page,
+  available = true,
+  withOAuth = false,
+  catalog?: { conflict?: boolean },
+) {
   const errors: string[] = [];
   const apps: unknown[] = [];
   let nativeOAuth:
@@ -26,6 +35,15 @@ async function dashboard(page: Page, available = true, withOAuth = false) {
         status: string;
       }
     | undefined;
+  let persisted: typeof nativeOAuth;
+  let receipt: {
+    id: string;
+    revision: number;
+    fingerprint: string;
+    tool_count: number;
+    read_count: number;
+  } | null = null;
+  let conflict = catalog?.conflict;
   const oauthPath = "/api/apps/mcp-oauth-apps";
   const writes: { path: string; body: unknown }[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -104,8 +122,39 @@ async function dashboard(page: Page, available = true, withOAuth = false) {
     }
     if (pathname === path && request.method() === "GET") {
       return available
-        ? route.fulfill({ json: { connections: nativeOAuth ? [nativeOAuth] : [] } })
+        ? route.fulfill({
+            json: { connections: persisted ? [persisted] : nativeOAuth ? [nativeOAuth] : [] },
+          })
         : route.fulfill({ status: 404, json: { error: "Unavailable" } });
+    }
+    if (catalog && pathname === approvalPath && request.method() === "GET")
+      return route.fulfill({ json: { approval: receipt } });
+    if (
+      catalog &&
+      request.method() === "POST" &&
+      (pathname === approvalPath || pathname === approvalPath + "/revoke")
+    ) {
+      const body = request.postDataJSON();
+      writes.push({ path: pathname, body });
+      expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      if (pathname.endsWith("/revoke")) {
+        if (body.id !== receipt?.id)
+          return route.fulfill({ status: 409, json: { error: "Stale" } });
+        receipt = null;
+        return route.fulfill({ json: { revoked: true } });
+      }
+      if (conflict || receipt || body.revision !== 1 || body.fingerprint !== previewHash) {
+        conflict = false;
+        return route.fulfill({ status: 409, json: { error: "Catalog changed" } });
+      }
+      receipt = {
+        id: approvalId,
+        revision: 1,
+        fingerprint: previewHash,
+        tool_count: body.selection.mode === "all" ? 2 : body.selection.names.length,
+        read_count: body.read_only.length,
+      };
+      return route.fulfill({ json: { approval: receipt } });
     }
     if (withOAuth && pathname === path + "/" + id + "/oauth" && request.method() === "POST") {
       writes.push({ path: pathname, body: request.postDataJSON() });
@@ -129,7 +178,7 @@ async function dashboard(page: Page, available = true, withOAuth = false) {
       if (pathname.endsWith("/discover"))
         return route.fulfill({
           json: {
-            fingerprint: "a".repeat(64),
+            fingerprint: previewHash,
             tools: [
               {
                 name: "search_docs",
@@ -155,6 +204,7 @@ async function dashboard(page: Page, available = true, withOAuth = false) {
         status: auth.kind === "oauth_app" ? "needs_authorization" : "saved",
       };
       if (auth.kind === "oauth_app") nativeOAuth = connection;
+      if (catalog) persisted = connection;
       return route.fulfill({ json: { connection } });
     }
     errors.push("Unexpected request " + request.method() + " " + pathname);
@@ -400,5 +450,103 @@ test("registers a public OAuth app, then authorizes only the matching native con
     await page.screenshot({ path: process.env.HOOT_MCP_OAUTH_AUTHORIZED_SHOT });
   expect(log.writes[2]).toEqual({ path: path + "/" + id + "/oauth", body: { revision: 1 } });
   expect(log.writes).toHaveLength(3);
+  expect(log.errors).toEqual([]);
+});
+
+async function saveForReview(page: Page) {
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await dialog.getByLabel("Connection name").fill("Example approval");
+  await dialog.getByLabel("Server URL").fill("https://example.test/mcp");
+  await dialog.getByRole("button", { name: "Save server settings" }).click();
+  const row = page.getByRole("article", { name: "Example approval" });
+  await expect(row).toBeVisible();
+  return row;
+}
+
+test("explicitly reviews native tools, classifies one read and revokes without new discovery", async ({
+  page,
+}) => {
+  const log = await dashboard(page, true, false, {});
+  const row = await saveForReview(page);
+  await row.getByRole("button", { name: "Discover tools", exact: true }).click();
+  await expect(row.getByText("Preview only")).toBeVisible();
+  expect(log.writes.map((item) => item.path)).toEqual([path, path + "/" + id + "/discover"]);
+  await row.getByRole("button", { name: "Review catalog", exact: true }).click();
+  const review = row.getByRole("region", { name: "MCP catalog review" });
+  await expect(review.getByText("2 selected · 0 marked read-only")).toBeVisible();
+  await expect(review.getByRole("button", { name: "Approve catalog" })).toBeDisabled();
+  await review.getByLabel("Mark search_docs read-only").check();
+  await expect(review.getByLabel("Mark lookup_page read-only")).not.toBeChecked();
+  await expect(review.getByRole("button", { name: "Approve catalog" })).toBeDisabled();
+  await review
+    .getByLabel("I reviewed the selected tools and verified any read-only classifications.")
+    .check();
+  await review.scrollIntoViewIfNeeded();
+  if (process.env.HOOT_MCP_REVIEW_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_REVIEW_SHOT });
+  await review.getByRole("button", { name: "Approve catalog" }).click();
+  await expect(review.getByText("2 approved · 1 marked read-only")).toBeVisible();
+  await expect(review.getByText("Catalog approved", { exact: true })).toBeVisible();
+  await expect(
+    review.getByText("does not make tools callable or grant channel access.", { exact: false }),
+  ).toBeVisible();
+  await review.scrollIntoViewIfNeeded();
+  if (process.env.HOOT_MCP_APPROVED_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_APPROVED_SHOT });
+  expect(log.writes[2]).toEqual({
+    path: approvalPath,
+    body: {
+      revision: 1,
+      fingerprint: previewHash,
+      selection: { mode: "all" },
+      read_only: ["search_docs"],
+    },
+  });
+  await page.reload();
+  await row.getByRole("button", { name: "Review catalog", exact: true }).click();
+  await expect(review.getByText("2 approved · 1 marked read-only")).toBeVisible();
+  await expect(row.getByText("Preview only")).toHaveCount(0);
+  await review.getByRole("button", { name: "Revoke catalog approval" }).click();
+  expect(log.writes).toHaveLength(3);
+  await review.getByRole("button", { name: "Confirm revoke" }).click();
+  await expect(review.getByText("Catalog approval revoked.")).toBeVisible();
+  expect(log.writes[3]).toEqual({ path: approvalPath + "/revoke", body: { id: approvalId } });
+  expect(log.writes).toHaveLength(4);
+  expect(log.errors).toEqual([]);
+});
+
+test("requires fresh discovery before retrying a stale native catalog review", async ({ page }) => {
+  const log = await dashboard(page, true, false, { conflict: true });
+  const row = await saveForReview(page);
+  await row.getByRole("button", { name: "Review catalog", exact: true }).click();
+  const review = row.getByRole("region", { name: "MCP catalog review" });
+  await review.getByRole("button", { name: "Discover for review" }).click();
+  await review.getByLabel("Tools to approve").selectOption("subset");
+  await expect(review.getByLabel("Mark search_docs read-only")).toBeDisabled();
+  await review.getByLabel("Include search_docs").check();
+  await review.getByLabel("Mark search_docs read-only").check();
+  await review
+    .getByLabel("I reviewed the selected tools and verified any read-only classifications.")
+    .check();
+  await review.getByRole("button", { name: "Approve catalog" }).click();
+  await expect(
+    review.getByText("The connection or catalog changed.", { exact: false }),
+  ).toBeVisible();
+  await expect(row.getByText("Preview only")).toHaveCount(0);
+  await expect(review.getByRole("button", { name: "Approve catalog" })).toHaveCount(0);
+  expect(log.writes[2]).toEqual({
+    path: approvalPath,
+    body: {
+      revision: 1,
+      fingerprint: previewHash,
+      selection: { mode: "subset", names: ["search_docs"] },
+      read_only: ["search_docs"],
+    },
+  });
+  await review.getByRole("button", { name: "Discover for review" }).click();
+  await expect(review.getByText("2 selected · 0 marked read-only")).toBeVisible();
+  await expect(review.getByRole("button", { name: "Approve catalog" })).toBeDisabled();
+  expect(log.writes).toHaveLength(4);
   expect(log.errors).toEqual([]);
 });
