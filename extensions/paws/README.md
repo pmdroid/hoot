@@ -9,7 +9,7 @@ From Slack, ask Hoot to open a new implementation issue in an approved Paws proj
 3. Run an updated Hoot version that supports configuring plugin destinations during install. Older unbound Paws archives must be downloaded again; installed archives with an approved URL keep working. Open **Apps → Manage plugins → Install or update → Local archive** and upload `paws.hoot`. Enter the exact HTTPS URL of your Paws **control plane**, not the marketing site. Do not include a path, query, fragment, or credentials. Choose **Review destination**, check the displayed origin and permissions, then approve.
 4. Open the **Paws** card, paste the integration token, **Test connection**, then save. The test creates no issue. In the target channel's **Tools & access**, grant **Read only** for status or **Allow writes** for implementation. Workspace and channel network restrictions still apply.
 
-To change servers, disconnect the existing Paws connection and revoke or rotate its old token. Upload the **same archive**, enter the new HTTPS origin and review the new destination. Reconnect with the new token and reapprove channel access. The URL cannot be changed from Slack or by the plugin itself.
+To change servers, disconnect Paws or remove the plugin and revoke or rotate its old token. Upload the **same archive**, enter the new HTTPS origin and review and approve the new destination. Hoot keeps the original release history but does not carry credentials or channel access to the new server. Reconnect with a new token and reapprove channel access. The URL cannot be changed from Slack or by the plugin itself.
 
 ## In Slack
 

@@ -214,6 +214,26 @@ async fn record(tx: &mut Tx<'_>, team: &str, v: &Version, c: Change<'_>) -> Resu
     Ok(())
 }
 
+// Previous effective releases are retained, but their authority must never
+// address a different origin. The workspace and review transaction lock the
+// install decision before this reset and the new revision commit together.
+async fn reset_destination_connection(tx: &mut Tx<'_>, team: &str, plugin: &str) -> Result<()> {
+    for sql in [
+        "DELETE FROM plugin_credentials WHERE team_id=$1 AND plugin_id IN ($2, $2 || ':settings')",
+        "DELETE FROM plugin_settings WHERE team_id=$1 AND plugin_id=$2",
+        "DELETE FROM plugin_grants WHERE team_id=$1 AND plugin_id=$2",
+        "DELETE FROM plugin_oauth_clients WHERE team_id=$1 AND plugin_id=$2",
+        "DELETE FROM connection_credentials WHERE team_id=$1 AND provider=$2",
+    ] {
+        sqlx::query(sql)
+            .bind(team)
+            .bind(plugin)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -354,17 +374,24 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
             let before = old.validate()?;
             if old.source == "archive" && destination::origin(&before) != destination::origin(&data)
             {
-                let connected: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT FROM plugin_credentials WHERE team_id=$1 AND plugin_id=$2)",
-                )
-                .bind(team)
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-                ensure!(
-                    !connected,
-                    "disconnect before changing the plugin destination"
-                );
+                ensure!(reviewed, "review the new plugin destination");
+                if state != "removed" {
+                    let connected: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT FROM plugin_credentials
+                         WHERE team_id=$1 AND plugin_id IN ($2, $2 || ':settings'))
+                         OR EXISTS(SELECT FROM plugin_grants WHERE team_id=$1 AND plugin_id=$2)
+                         OR EXISTS(SELECT FROM connection_credentials WHERE team_id=$1 AND provider=$2)",
+                    )
+                    .bind(team)
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    ensure!(
+                        !connected,
+                        "disconnect before changing the plugin destination"
+                    );
+                }
+                reset_destination_connection(&mut tx, team, id).await?;
             }
             compatible =
                 old.publisher == version.publisher && permissions(&before) == permissions(&data);
