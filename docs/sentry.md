@@ -94,8 +94,6 @@ The reviewed tools are `find_organizations` and `find_projects` for Apps setup a
 
 The Sentry card and setup screen are declared in [plugins/sentry/setup.ts](https://github.com/pmdroid/hoot/blob/main/plugins/sentry/setup.ts) and drawn by the shared Apps renderer. The screen asks for a token and **All accessible projects** by default. For one project and environment, Hoot lists organizations, projects and environments from the token, so no ID is typed. Saved keys, OAuth grants and channel approvals carry over without reconnecting, because the auth choices keep their existing ids.
 
-Until this Hoot build can run the plugin's setup reads, the generated entry is listed as unavailable and Apps keeps the screen described above. The [parity matrix](https://github.com/pmdroid/hoot/blob/main/packages/sdk/SETUP_PARITY.md) lists what remains before the built-in screen is removed.
-
 ## Investigating an earlier alert
 
 Use the original incident time and UTC offset. Slack delivery can lag the event. For example, an event at 15:30 with offset +05:30 occurred at 10:00 UTC. Request `sentry_search_events_range` with a query and `start` of `2026-03-10T10:00:00Z` and `end` of `2026-03-10T10:15:00Z`. The start is included and the end excluded. Use whole seconds, with Z or a numeric offset. Omit `minutes`. Future bounds and intervals exceeding 24 hours are rejected. Live lookbacks still use minutes.
