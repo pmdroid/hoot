@@ -158,7 +158,10 @@ jobs:
           cargo test --locked --all-features --lib broker::mcp::catalog_review::tests
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_mcp_tool_catalog'
           db="${DATABASE_URL%/*}/hoot_mcp_tool_catalog"
-          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
+          for migration in migrations/*.sql; do
+            psql "$db" -v ON_ERROR_STOP=1 -f "$migration"
+            if [ "$migration" = migrations/0066_mcp_tool_catalog_approvals.sql ]; then break; fi
+          done
           psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-tool-catalog-approval.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0066_mcp_tool_catalog_approvals.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0066_mcp_tool_catalog_approvals.sql
