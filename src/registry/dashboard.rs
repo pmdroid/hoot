@@ -128,6 +128,7 @@ pub(crate) fn approval(m: &Value) -> Result<Value> {
     let access = &m["access"]["plugins"][0];
     let c = &access["credential"];
     let credential = match c["kind"].as_str() {
+        Some("origin_only") => json!({"kind":"origin_only"}),
         Some("api_key") => {
             json!({"kind":"api_key","headers":c["headers"].as_array().context("headers")?.iter().map(|h|&h["name"]).collect::<Vec<_>>()})
         }
@@ -571,11 +572,15 @@ pub(super) fn candidate(source: String, payload: Vec<u8>) -> Result<Version> {
     } else {
         "apiKey"
     };
-    if reserved(id)
-        || auth[0]["id"] != id
-        || auth[0]["kind"] != method
-        || auth.as_array().is_none_or(|a| a.len() != 1)
-    {
+    let origin_only = m["access"]["plugins"][0]["credential"]["kind"] == "origin_only";
+    let supported = if origin_only {
+        auth.as_array().is_some_and(|choices| choices.is_empty())
+    } else {
+        auth.as_array().is_some_and(|choices| choices.len() == 1)
+            && auth[0]["id"] == id
+            && auth[0]["kind"] == method
+    };
+    if reserved(id) || !supported {
         anyhow::bail!("unsupported setup");
     }
     let v = Version {

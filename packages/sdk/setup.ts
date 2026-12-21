@@ -189,8 +189,8 @@ export interface Actions<Operation extends string = string> {
 export interface NotificationSetup<Operation extends string> {
   /** An implemented host handshake, not a URL or planner action. */
   protocol: "paws_project_webhook_v1";
-  /** The host trusts only the HTTPS origin of this reviewed operation. */
-  originOperation: Operation;
+  /** Legacy action-capable apps pin the origin to this operation. Omit for origin-only access. */
+  originOperation?: Operation;
   title: string;
   description: string;
   instructions: string;
@@ -813,16 +813,6 @@ export function defineSetup<const Operation extends string>(
       out.confirm = prose(r.confirm, SETUP_LIMITS.confirm, "rotate confirmation");
     actions.push(out);
   }
-  const d = only(a.disconnect ?? {}, ["label", "confirm"], "disconnect action");
-  actions.push({
-    id: "disconnect",
-    label: label(d.label, "Disconnect", "disconnect"),
-    confirm:
-      d.confirm === undefined
-        ? `Disconnect ${displayName}? Hoot deletes its saved credentials and settings.`
-        : prose(d.confirm, SETUP_LIMITS.confirm, "disconnect confirmation"),
-  });
-
   let notification_setup: Out | undefined;
   if (o.notificationSetup !== undefined) {
     const n = only(
@@ -837,11 +827,14 @@ export function defineSetup<const Operation extends string>(
       ],
       "notification setup",
     );
-    if (n.protocol !== "paws_project_webhook_v1" || !operations.has(n.originOperation))
+    if (
+      n.protocol !== "paws_project_webhook_v1" ||
+      (n.originOperation !== undefined && !operations.has(n.originOperation))
+    )
       fail("unsupported notification setup protocol or origin operation");
     notification_setup = {
       protocol: n.protocol,
-      origin_operation: n.originOperation,
+      ...(n.originOperation === undefined ? {} : { origin_operation: n.originOperation }),
       title: prose(n.title, SETUP_LIMITS.label, "notification title"),
       description: prose(n.description, SETUP_LIMITS.help, "notification description"),
       instructions: prose(n.instructions, SETUP_LIMITS.help, "notification instructions"),
@@ -854,6 +847,25 @@ export function defineSetup<const Operation extends string>(
       }),
     };
   }
+  const d = only(a.disconnect ?? {}, ["label", "confirm"], "disconnect action");
+  const hasActionSetup =
+    auth.length ||
+    fields.size ||
+    notification_setup === undefined ||
+    notification_setup.origin_operation !== undefined;
+  if (hasActionSetup) {
+    actions.push({
+      id: "disconnect",
+      label: label(d.label, "Disconnect", "disconnect"),
+      confirm:
+        d.confirm === undefined
+          ? `Disconnect ${displayName}? Hoot deletes its saved credentials and settings.`
+          : prose(d.confirm, SETUP_LIMITS.confirm, "disconnect confirmation"),
+    });
+  } else if (a.disconnect !== undefined) {
+    fail("notification-only setup cannot declare a disconnect action");
+  }
+
   const entry = canonical({
     id,
     display_name: displayName,

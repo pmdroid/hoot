@@ -361,6 +361,10 @@ const SCOPE = /^[\x21-\x7e]+$/;
 
 /** Credential kinds the host knows how to broker. */
 export const credential = {
+  /** One reviewed origin for a host-owned setup handshake, not HTTP access. */
+  originOnly() {
+    return { kind: "origin_only" as const, fields: [] };
+  },
   /** Existing connection loader supplies the complete Authorization header. */
   hostAuthorization: (resource: Record<string, string>, pairIdentity?: string) => ({
     pair_identity: pairIdentity,
@@ -533,7 +537,7 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
       !/^[a-zA-Z][a-zA-Z0-9 -]{0,59}$/.test(field.label) ||
       origins.length !== 1 ||
       origins[0] !== DESTINATION_ORIGIN ||
-      declaration.credential.kind !== "api_key" ||
+      !["api_key", "origin_only"].includes(declaration.credential.kind) ||
       declaration.connection !== undefined ||
       Object.keys(declaration.noteLinks ?? {}).length ||
       Object.values(operations).some(
@@ -565,7 +569,17 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
     }
   }
   const names = Object.keys(operations);
-  if (!names.length || names.some((n) => !OPERATION.test(n))) fail("operation names");
+  if (declaration.credential.kind === "origin_only") {
+    if (
+      origins.length !== 1 ||
+      names.length ||
+      declaration.credential.fields.length ||
+      declaration.connection ||
+      declaration.routeFields?.length ||
+      Object.keys(declaration.noteLinks ?? {}).length
+    )
+      fail("origin-only access cannot declare HTTP operations, credentials, or resources");
+  } else if (!names.length || names.some((n) => !OPERATION.test(n))) fail("operation names");
   if (Object.values(operations).filter((op) => op.default_read).length > 1)
     fail("multiple default reads");
   const bound = declaration.routeFields ?? [];

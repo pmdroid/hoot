@@ -35,7 +35,9 @@ function readGuide(root: string, path: string, seen: Set<string>) {
 
 /** Build only from reviewed declarations. The root is the directory containing tools.ts. */
 export function buildSkills(provider: SkilledProvider, root: string) {
-  const declarations = validateSkills(provider, provider.skills);
+  if (!provider.tools.length && (!Array.isArray(provider.skills) || provider.skills.length))
+    throw new Error("A provider without tools cannot declare skills");
+  const declarations = provider.tools.length ? validateSkills(provider, provider.skills) : [];
   const seen = new Set<string>();
   const bodies: Record<string, string> = {};
   let total = 0;
