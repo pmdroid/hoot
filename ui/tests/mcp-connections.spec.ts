@@ -545,6 +545,27 @@ async function saveForReview(page: Page) {
   return row;
 }
 
+test("distinguishes an internal preview failure from upstream rejection", async ({ page }) => {
+  await dashboard(page, true, false, {});
+  let status = 500;
+  await page.route("**/api/apps/mcp-connections/*/discover", (route) =>
+    route.fulfill({ status, json: { error: "synthetic private failure text" } }),
+  );
+  const row = await saveForReview(page);
+  await expect(page.getByText("Hoot could not load tools right now. Try again later.")).toBeVisible();
+  await expect(page.getByText("Check the server URL", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("synthetic private failure text")).toHaveCount(0);
+  if (process.env.HOOT_MCP_PREVIEW_ERROR_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_PREVIEW_ERROR_SHOT });
+
+  status = 400;
+  await row.getByRole("button", { name: "Refresh tools", exact: true }).click();
+  await expect(
+    page.getByText("Check the server URL and authentication", { exact: false }),
+  ).toBeVisible();
+  await expect(page.getByText("synthetic private failure text")).toHaveCount(0);
+});
+
 test("explicitly reviews native tools, classifies one read and revokes without new discovery", async ({
   page,
 }) => {
