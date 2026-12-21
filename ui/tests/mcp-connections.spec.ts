@@ -22,6 +22,7 @@ async function dashboard(
   available = true,
   withOAuth = false,
   catalog?: { conflict?: boolean },
+  withInstalled = false,
 ) {
   const errors: string[] = [];
   const apps: unknown[] = [];
@@ -100,7 +101,28 @@ async function dashboard(
         },
       });
     if (pathname === "/api/apps/installs")
-      return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
+      return route.fulfill({
+        json: {
+          installed: withInstalled
+            ? [
+                {
+                  plugin: "example_queue",
+                  name: "Example Queue",
+                  version: "1.0.0",
+                  state: "enabled",
+                  source: "Local archive",
+                  connection: 27,
+                  channels: [],
+                  write_channels: [],
+                  writes: false,
+                  oauth: false,
+                },
+              ]
+            : [],
+          pending: [],
+          workers: [],
+        },
+      });
     if (pathname === "/api/apps/setup")
       return route.fulfill({ json: { version: 1, connection: "shared", plugins: [] } });
     if (pathname === "/api/apps/mcp-starters" && request.method() === "GET")
@@ -219,6 +241,13 @@ async function dashboard(
   return { errors, writes };
 }
 
+async function manageSaved(page: Page, name: string) {
+  const card = page.getByRole("region", { name, exact: true });
+  await expect(card).toHaveClass(/connection-row/);
+  await card.getByRole("button", { name: "Manage", exact: true }).click();
+  return page.getByRole("dialog", { name: "Manage " + name }).getByRole("article", { name });
+}
+
 async function directory(page: Page) {
   await page.getByRole("button", { name: "Add connection", exact: true }).click();
   await page.getByRole("button", { name: "MCP server", exact: true }).click();
@@ -261,7 +290,7 @@ test("loads starters only from the backend and can retry an unavailable catalog"
 test("opens the Apps directory, reuses a starter, and saves without activating tools", async ({
   page,
 }) => {
-  const log = await dashboard(page);
+  const log = await dashboard(page, true, false, undefined, true);
   const dialog = await directory(page);
   for (const name of ["Linear", "Datadog", "Sentry", "GitHub", "Exa"]) {
     const item = dialog.getByRole("button", { name: "Set up " + name });
@@ -281,7 +310,17 @@ test("opens the Apps directory, reuses a starter, and saves without activating t
   await dialog.locator('input[type="password"]').fill("synthetic-key");
   await dialog.getByRole("button", { name: "Save server settings" }).click();
   await expect(dialog).toHaveCount(0);
-  const row = page.getByRole("article", { name: saved.display_name });
+  await expect(page.getByRole("region", { name: "Example Queue", exact: true })).toHaveClass(
+    /connection-row/,
+  );
+  await page.getByRole("searchbox", { name: "Search connections" }).fill("Example search");
+  await expect(page.getByRole("region", { name: "Slack", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: saved.display_name, exact: true })).toBeVisible();
+  if (process.env.HOOT_ALL_CONNECTIONS_SHOT) {
+    await page.getByRole("searchbox", { name: "Search connections" }).clear();
+    await page.screenshot({ path: process.env.HOOT_ALL_CONNECTIONS_SHOT });
+  }
+  const row = await manageSaved(page, saved.display_name);
   await expect(row.getByText("Saved, not tested")).toBeVisible();
   await expect(
     page.getByText("Saved server settings do not grant tools or channel access."),
@@ -313,7 +352,7 @@ test("opens the Apps directory, reuses a starter, and saves without activating t
   expect(log.writes).toHaveLength(2);
   expect(log.writes[1]).toEqual({ path: path + "/" + id + "/discover", body: { revision: 1 } });
   await row.getByRole("button", { name: "Confirm disconnect" }).click();
-  await expect(page.getByText("MCP server disconnected.")).toBeVisible();
+  await expect(page.getByText("Connection disconnected.")).toBeVisible();
   await expect(row).toHaveCount(0);
   expect(log.writes[2]).toEqual({ path: path + "/" + id + "/disconnect", body: { revision: 1 } });
   expect(log.errors).toEqual([]);
@@ -452,7 +491,7 @@ test("registers a public OAuth app, then authorizes only the matching native con
   await expect(configure.getByLabel("Registered OAuth app")).toHaveValue(appId);
   await expect(configure.locator('input[type="password"]')).toHaveCount(0);
   await configure.getByRole("button", { name: "Save server settings" }).click();
-  const row = page.getByRole("article", { name: "Example OAuth" });
+  let row = await manageSaved(page, "Example OAuth");
   await expect(row.getByText("Needs authorization")).toBeVisible();
   await expect(row.getByRole("button", { name: "Discover tools" })).toHaveCount(0);
   expect(log.writes).toHaveLength(2);
@@ -480,6 +519,8 @@ test("registers a public OAuth app, then authorizes only the matching native con
     },
   });
   await row.getByRole("button", { name: "Authorize with OAuth" }).click();
+  await page.waitForURL(/native_mcp_oauth=connected/);
+  row = await manageSaved(page, "Example OAuth");
   await expect(row.getByText("Authorized, not tested")).toBeVisible();
   await expect(row.getByRole("button", { name: "Discover tools" })).toBeEnabled();
   if (process.env.HOOT_MCP_OAUTH_AUTHORIZED_SHOT)
@@ -495,7 +536,7 @@ async function saveForReview(page: Page) {
   await dialog.getByLabel("Connection name").fill("Example approval");
   await dialog.getByLabel("Server URL").fill("https://example.test/mcp");
   await dialog.getByRole("button", { name: "Save server settings" }).click();
-  const row = page.getByRole("article", { name: "Example approval" });
+  const row = await manageSaved(page, "Example approval");
   await expect(row).toBeVisible();
   return row;
 }

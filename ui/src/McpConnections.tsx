@@ -201,12 +201,16 @@ function ToolPreviewResults({ tools }: { tools: ToolPreview[] }) {
   );
 }
 
-export function McpSavedConnections({
+export function McpConnectionDetails({
   model,
+  connectionId,
   hasOAuth,
+  onDisconnect,
 }: {
   model: ReturnType<typeof useMcpConnections>;
+  connectionId: string;
   hasOAuth: boolean;
+  onDisconnect: () => void;
 }) {
   const { request, write, busy, session } = useDashboard();
   const [disconnect, setDisconnect] = useState<string>();
@@ -240,39 +244,12 @@ export function McpSavedConnections({
       )
       .finally(() => setDiscovering(undefined));
   }
-  if (model.state === "error")
-    return (
-      <div className="between panel pad">
-        <span>MCP servers could not be loaded.</span>
-        <button className="button" onClick={model.refresh}>
-          Try again
-        </button>
-      </div>
-    );
-  if (!model.connections.length && !message) return null;
+  const row = model.connections.find((entry) => entry.id === connectionId);
+  if (!row) return null;
   return (
-    <section className="panel pad stack" aria-label="MCP servers">
-      <div className="between actions">
-        <div className="stack mcp-intro">
-          <h2>MCP servers</h2>
-          <p>Saved server settings do not grant tools or channel access.</p>
-        </div>
-        {model.connections.length > 0 && (
-          <button
-            className="button"
-            disabled={busy}
-            onClick={() => {
-              setReview(undefined);
-              setPreviews({});
-              model.refresh();
-            }}
-          >
-            Refresh MCP status
-          </button>
-        )}
-      </div>
+    <div className="stack">
       {message && <p role="status">{message}</p>}
-      {model.connections.map((row) => {
+      {(() => {
         const snapshot = previews[row.id];
         const preview =
           snapshot?.revision === row.revision &&
@@ -288,11 +265,7 @@ export function McpSavedConnections({
           <article className="stack divider" key={row.id} aria-label={row.display_name}>
             <div className="between actions mcp-saved-row">
               <div className="row">
-                <Mark name="apps" />
-                <div className="tight">
-                  <strong>{row.display_name}</strong>
-                  <small>{row.endpoint}</small>
-                </div>
+                <small>{row.endpoint}</small>
               </div>
               <div className="actions">
                 <StatusPill tone={row.status === "verified" ? "good" : "neutral"}>
@@ -388,7 +361,7 @@ export function McpSavedConnections({
                           setReview((current) => (current?.id === row.id ? undefined : current));
                           setPreviews(({ [row.id]: _, ...rest }) => rest);
                           setDisconnect(undefined);
-                          setMessage("MCP server disconnected.");
+                          onDisconnect();
                         }).catch(() =>
                           setMessage(
                             "Hoot could not confirm the disconnect. Reload before trying again.",
@@ -406,6 +379,7 @@ export function McpSavedConnections({
                 )}
               </div>
             </div>
+            <p>Saved server settings do not grant tools or channel access.</p>
             {preview && <ToolPreviewResults tools={preview.tools} />}
             {reviewing && disconnect !== row.id && (
               <McpCatalogReview
@@ -426,8 +400,8 @@ export function McpSavedConnections({
             )}
           </article>
         );
-      })}
-    </section>
+      })()}
+    </div>
   );
 }
 
