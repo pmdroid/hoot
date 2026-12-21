@@ -14,7 +14,59 @@ pub(super) struct Native {
     scope: Scope,
 }
 
+#[derive(Default)]
+pub(super) struct Activity {
+    tools: std::collections::BTreeMap<String, [usize; 3]>,
+    other: [usize; 3],
+}
+
+impl Activity {
+    fn record(&mut self, name: &str, evidence: &ToolOutput) {
+        // Keep only reviewed protocol names, never provider text or arguments.
+        let safe = (1..=48).contains(&name.len())
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c));
+        let counts = if safe && (self.tools.len() < 3 || self.tools.contains_key(name)) {
+            self.tools.entry(name.to_owned()).or_default()
+        } else {
+            &mut self.other
+        };
+        let available = evidence.as_json();
+        let index = match available.and_then(|data| data["text"].as_array().map(Vec::len)) {
+            Some(n) if n > 0 => 0,
+            Some(_) => 1,
+            None => 2,
+        };
+        counts[index] = counts[index].saturating_add(1);
+    }
+
+    fn line(&self) -> Option<String> {
+        let entries: Vec<_> = self
+            .tools
+            .iter()
+            .map(|(n, counts)| (n.as_str(), counts))
+            .chain(std::iter::once(("other native reads", &self.other)))
+            .filter_map(|(name, counts)| {
+                let status = ["returned data", "empty", "unavailable"];
+                let parts: Vec<_> = counts
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, count)| *count > 0)
+                    .map(|(i, count)| format!("{count} {}", status[i]))
+                    .collect();
+                (!parts.is_empty()).then(|| format!("`{name}` ({})", parts.join(", ")))
+            })
+            .collect();
+        (!entries.is_empty()).then(|| format!("Sources (Hoot): {}", entries.join("; ")))
+    }
+}
+
 impl Offer {
+    pub(in crate::agent) fn native_sources(&self) -> Option<String> {
+        self.native_activity.lock().ok()?.line()
+    }
+
     pub(in crate::agent) async fn load_native(&self, run: Arc<(App, Job)>) {
         let Ok(Ok(Some((scope, display, tools)))) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -109,7 +161,11 @@ impl Offer {
                             native_mcp_channel::invoke(run, route.scope.clone(), &route.name, args)
                                 .await
                                 .ok();
-                        Ok(native_evidence(result))
+                        let evidence = native_evidence(result);
+                        if let Ok(mut activity) = offer.native_activity.lock() {
+                            activity.record(&route.name, &evidence);
+                        }
+                        Ok(evidence)
                     })
                 })
                 .with_annotations(ToolAnnotations {
@@ -262,4 +318,23 @@ fn native_schema_accepts_only_known_dialect_and_reviewed_arguments() {
         &schema,
         &json!({"query":"synthetic"})
     ));
+}
+
+#[test]
+fn native_sources_distinguish_outcomes_and_keep_no_provider_data() {
+    let mut seen = Activity::default();
+    assert!(seen.line().is_none());
+    seen.record(
+        "web_search_exa",
+        &native_evidence(Some(json!({"text":["not retained"]}))),
+    );
+    seen.record("web_search_exa", &native_evidence(Some(json!({"text":[]}))));
+    seen.record("web_search_exa", &native_evidence(None));
+    seen.record("<@unsafe>", &native_evidence(None));
+    assert_eq!(
+        seen.line().as_deref(),
+        Some(
+            "Sources (Hoot): `web_search_exa` (1 returned data, 1 empty, 1 unavailable); `other native reads` (1 unavailable)"
+        )
+    );
 }
