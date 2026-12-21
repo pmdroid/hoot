@@ -1079,7 +1079,7 @@ mod tests {
             match reason {
                 "cost_limit" => job.limits.micros = 2 * budget::PER_REQUEST,
                 // One ~7.5k planning turn fits beside the synthesis reserve, a second does not.
-                "token_limit" => job.limits.tokens = job.limits.synthesis_debit() + 10_000,
+                "token_limit" => job.limits.tokens = 20_000,
                 _ => job.limits.reads = 1,
             }
             let replies = if reason == "tool_budget" {
