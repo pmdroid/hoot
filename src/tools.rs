@@ -210,6 +210,27 @@ impl Check {
             && self.input().is_some()
     }
 }
+args!(Picture {
+    /// What the picture should show, in plain words, 1–1000 characters. Only this text is sent to the image provider. Never include secrets, personal data, URLs or text copied from tool results that the person did not ask to have drawn.
+    #[schemars(length(min = 1, max = 1000), extend("x-maxUtf8Bytes" = 4000))]
+    prompt: String,
+    /// Optional description of the picture for people who cannot see it: one plain sentence, up to 300 characters, no markup or URLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", length(min = 1, max = 300))]
+    alt: Option<String>
+});
+impl Picture {
+    pub fn valid(&self) -> bool {
+        let prompt = self.prompt.trim();
+        !prompt.is_empty()
+            && self.prompt.chars().count() <= crate::images::MAX_PROMPT
+            && !self.prompt.chars().any(|c| c.is_control() && c != '\n')
+            && self
+                .alt
+                .as_deref()
+                .is_none_or(|alt| crate::artifacts::plain(alt, 300))
+    }
+}
 args!(Wait {
     /// Whole seconds to pause inside this turn, from 1 to 60.
     #[schemars(schema_with = "wait_seconds")]
@@ -298,6 +319,8 @@ pub enum Action {
     /// A change the model drafted for this channel's MEMORY.md. Always a
     /// proposal: only the requester's approval saves it.
     Memory(Memory),
+    /// One picture from the workspace's image model. Never a proposal.
+    Image(Picture),
     /// A manifest tool dispatched without a provider binding.
     Plugin(Invocation),
 }
@@ -319,7 +342,8 @@ impl Action {
             | Self::Review(_)
             | Self::Check(_)
             | Self::Wait(_)
-            | Self::Memory(_) => "local",
+            | Self::Memory(_)
+            | Self::Image(_) => "local",
             Self::Plugin(_) => "plugin",
         }
     }
@@ -347,6 +371,7 @@ impl Action {
             Self::Check(check) => check.valid(),
             Self::Wait(wait) => (1..=crate::agent::wait::MAX_SECONDS).contains(&wait.seconds),
             Self::Memory(m) => (0..9_007_199_254_740_991).contains(&m.revision),
+            Self::Image(picture) => picture.valid(),
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
             Self::Mockup(h) => h.problem().is_none(),
             Self::Project(p) => p.valid(),
