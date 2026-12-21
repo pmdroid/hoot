@@ -118,12 +118,14 @@ export function useNativeMcpOAuth(enabled: boolean) {
 export function McpOAuthApps({
   model,
   onBack,
+  inline,
 }: {
   model: ReturnType<typeof useNativeMcpOAuth>;
   onBack: () => void;
+  inline?: { resource: string; onRegistered: (app: OAuthApp) => void };
 }) {
   const { request, write, busy } = useDashboard();
-  const [draft, setDraft] = useState<string>();
+  const [draft, setDraft] = useState<string>(() => (inline ? crypto.randomUUID() : ""));
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
@@ -137,11 +139,15 @@ export function McpOAuthApps({
     setError("");
     const form = new FormData(event.currentTarget);
     const read = (field: string) => String(form.get(field) ?? "").trim();
+    const canonical = (field: string) => {
+      const url = httpsOAuthUrl(read(field));
+      return url ? new URL(url).href : undefined;
+    };
     const display_name = read("display_name");
-    const resource = httpsOAuthUrl(read("resource"));
-    const issuer = httpsOAuthUrl(read("issuer"));
-    const authorization_endpoint = httpsOAuthUrl(read("authorization_endpoint"));
-    const token_endpoint = httpsOAuthUrl(read("token_endpoint"));
+    const resource = canonical("resource");
+    const issuer = canonical("issuer");
+    const authorization_endpoint = canonical("authorization_endpoint");
+    const token_endpoint = canonical("token_endpoint");
     const client_id = read("client_id");
     const scopes = read("scopes").split(/\s+/).filter(Boolean);
     if (
@@ -172,7 +178,11 @@ export function McpOAuthApps({
       )
         throw new Error("The registration did not match the reviewed settings");
       model.add(app);
-      setDraft(undefined);
+      if (inline) {
+        inline.onRegistered(app);
+        return;
+      }
+      setDraft("");
       setMessage(
         "OAuth app registered in Hoot. Choose it on a matching MCP server to authorize access.",
       );
@@ -189,14 +199,15 @@ export function McpOAuthApps({
         className="link mcp-back"
         type="button"
         onClick={() => {
-          if (draft) {
-            setDraft(undefined);
+          if (inline) onBack();
+          else if (draft) {
+            setDraft("");
             setError("");
           } else onBack();
         }}
         disabled={busy}
       >
-        {draft ? "← OAuth apps" : "← MCP servers"}
+        {inline ? "← Server settings" : draft ? "← OAuth apps" : "← MCP servers"}
       </button>
       <h3 ref={heading} tabIndex={-1}>
         {draft ? "Register OAuth app" : "MCP OAuth apps"}
@@ -253,6 +264,8 @@ export function McpOAuthApps({
                 name="resource"
                 required
                 maxLength={fieldLimit}
+                defaultValue={inline?.resource}
+                readOnly={!!inline}
                 placeholder="https://mcp.example.com/mcp"
               />
             </label>

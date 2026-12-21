@@ -703,7 +703,7 @@ export function Connections() {
             ) : addingMcp ? (
               <McpDirectory
                 available={mcp.state === "ready"}
-                oauthApps={mcpOAuth.data?.applications}
+                oauth={mcpOAuth}
                 onManageOAuth={() => setManagingMcpOAuth(true)}
                 onBack={() => setAddingMcp(false)}
                 onSave={(row) => {
