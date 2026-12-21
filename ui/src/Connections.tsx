@@ -18,6 +18,7 @@ import {
   CATEGORY_LABELS,
   action,
   connectionOf,
+  notificationOnly,
   unsupported,
   type AppState,
   type PluginEntry,
@@ -61,6 +62,7 @@ export type ConnectionRow = {
   writes: boolean;
   connection: number | null;
   hasSetup: boolean;
+  notificationsOnly?: boolean;
   available: boolean;
   connected: boolean;
   connectLabel?: string;
@@ -109,6 +111,7 @@ function manifestRow(state: AppState): ConnectionRow {
     writes: false,
     connection: null,
     hasSetup: true,
+    notificationsOnly: notificationOnly(entry),
     available: !problem,
     connected: !!connectionOf(state),
     connectLabel: action(entry, "connect")?.label ?? "Set up",
@@ -136,6 +139,7 @@ function installedRow(
     writes: item.writes,
     connection: item.connection,
     hasSetup: !!entry,
+    notificationsOnly: notificationOnly(entry),
     available: true,
     connected: item.connection != null || !!(state && connectionOf(state)),
     category: entry?.category,
@@ -508,9 +512,11 @@ export function Connections() {
                   )}
                 </div>
                 <small>
-                  {row.channels === null
-                    ? "Access set per channel"
-                    : `${row.channels} ${row.channels === 1 ? "channel" : "channels"}`}
+                  {row.notificationsOnly
+                    ? "Workspace notifications"
+                    : row.channels === null
+                      ? "Access set per channel"
+                      : `${row.channels} ${row.channels === 1 ? "channel" : "channels"}`}
                 </small>
                 <StatusPill tone={row.health.tone}>{row.health.label}</StatusPill>
                 <div className="actions">
@@ -607,42 +613,45 @@ export function Connections() {
                 )}
               </div>
             </div>
-            <div className="connections-drawer-section">
-              <h3>Channel access</h3>
-              <p>Changes apply to everyone in the selected channel.</p>
-              {drawerRow.hostedConnection && (
-                <p>
-                  Open a channel’s Tools &amp; access to share reviewed tools from this connection.
-                </p>
-              )}
-              {!drawerRow.hostedConnection &&
-                (settings.channels ?? []).map((channel) => (
-                  <div className="connections-drawer-row" key={channel.id}>
-                    <div className="between">
-                      <strong>#{channel.name}</strong>
-                      <div className="actions">
-                        <span className="muted">
-                          {savedGrants?.write_channels.includes(channel.id)
-                            ? "Read & write"
-                            : savedGrants?.channels.includes(channel.id)
-                              ? "Read only"
-                              : "Off"}
-                        </span>
-                        <AppDetailsDialog
-                          title={"Edit access for #" + channel.name}
-                          triggerLabel="Edit access"
-                          closeLabel="Close access editor"
-                        >
-                          <ConnectionChannelAccess channel={channel.id} row={drawerRow} />
-                        </AppDetailsDialog>
+            {!drawerRow.notificationsOnly && (
+              <div className="connections-drawer-section">
+                <h3>Channel access</h3>
+                <p>Changes apply to everyone in the selected channel.</p>
+                {drawerRow.hostedConnection && (
+                  <p>
+                    Open a channel’s Tools &amp; access to share reviewed tools from this
+                    connection.
+                  </p>
+                )}
+                {!drawerRow.hostedConnection &&
+                  (settings.channels ?? []).map((channel) => (
+                    <div className="connections-drawer-row" key={channel.id}>
+                      <div className="between">
+                        <strong>#{channel.name}</strong>
+                        <div className="actions">
+                          <span className="muted">
+                            {savedGrants?.write_channels.includes(channel.id)
+                              ? "Read & write"
+                              : savedGrants?.channels.includes(channel.id)
+                                ? "Read only"
+                                : "Off"}
+                          </span>
+                          <AppDetailsDialog
+                            title={"Edit access for #" + channel.name}
+                            triggerLabel="Edit access"
+                            closeLabel="Close access editor"
+                          >
+                            <ConnectionChannelAccess channel={channel.id} row={drawerRow} />
+                          </AppDetailsDialog>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
-              {!drawerRow.hostedConnection && !settings.channels?.length && (
-                <p>No channels are available.</p>
-              )}
-            </div>
+                  ))}
+                {!drawerRow.hostedConnection && !settings.channels?.length && (
+                  <p>No channels are available.</p>
+                )}
+              </div>
+            )}
             {!drawerRow.hostedConnection && (
               <div className="connections-drawer-section">
                 <button
@@ -704,7 +713,7 @@ export function Connections() {
             ) : addingMcp ? (
               <McpDirectory
                 available={mcp.state === "ready"}
-                oauthApps={mcpOAuth.data?.applications}
+                oauth={mcpOAuth}
                 onManageOAuth={() => setManagingMcpOAuth(true)}
                 onBack={() => setAddingMcp(false)}
                 onSave={(row) => {

@@ -342,6 +342,8 @@ mod tests {
         // Synthetic network peer. The route still resolves the saved exact
         // HTTPS settings, workspace egress and credentials for every frame.
         let drift = Arc::new(AtomicBool::new(false));
+        let upstream_denies = Arc::new(AtomicBool::new(false));
+        let server_denies = upstream_denies.clone();
         let page_reads = Arc::new(AtomicUsize::new(0));
         let empty = Arc::new(AtomicBool::new(false));
         let server_empty = empty.clone();
@@ -352,9 +354,14 @@ mod tests {
             any(move |method: Method, headers: HeaderMap, body: axum::body::Bytes| {
                 let empty = server_empty.clone();
                 let drift = server_drift.clone();
+                let denies = server_denies.clone();
                 let page_reads = server_reads.clone();
                 async move {
                     assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture-native-secret");
+                    if denies.load(Ordering::SeqCst) {
+                        return (StatusCode::UNAUTHORIZED, "synthetic private upstream text")
+                            .into_response();
+                    }
                     if method != Method::POST {
                         return StatusCode::METHOD_NOT_ALLOWED.into_response();
                     }
@@ -450,6 +457,21 @@ mod tests {
             .bind(app.config.generation)
             .execute(&db)
             .await?;
+
+        upstream_denies.store(true, Ordering::SeqCst);
+        let rejected = request(
+            &app,
+            "U1",
+            &discover,
+            "POST",
+            Some(json!({"revision":1})),
+            true,
+        )
+        .await?;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let rejected: Value = serde_json::from_slice(&to_bytes(rejected.into_body(), 1024).await?)?;
+        assert_eq!(rejected, json!({"error":"MCP tools could not be listed for this connection."}));
+        upstream_denies.store(false, Ordering::SeqCst);
 
         let preview = request(
             &app,

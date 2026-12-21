@@ -2,7 +2,7 @@
 //! enable, or execute. Discovery is a separate guarded read-only action.
 use std::{
     collections::BTreeMap,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -379,9 +379,7 @@ async fn for_discovery(
     revision: i64,
 ) -> anyhow::Result<PreviewPin> {
     let mut tx = app.db.begin().await?;
-    auth::check_write(&mut tx, admin)
-        .await
-        .map_err(|_| anyhow::anyhow!("Native MCP review is no longer authorized"))?;
+    auth::check_write(&mut tx, admin).await?;
     let Stored {
         connection,
         key_id,
@@ -466,12 +464,23 @@ struct DiscoveryGuard {
     id: Uuid,
     revision: i64,
     pin: PreviewPin,
+    failure: Arc<Mutex<Option<ApiError>>>,
 }
 
 #[async_trait::async_trait]
 impl Guard for DiscoveryGuard {
     async fn check(&self) -> anyhow::Result<()> {
-        let live = for_discovery(&self.app, &self.actor, self.id, self.revision).await?;
+        let live = for_discovery(&self.app, &self.actor, self.id, self.revision)
+            .await
+            .inspect_err(|error| {
+                // The transport intentionally drops error details. Preserve only
+                // an already-sanitized database failure for a failed preview.
+                if let Some(error) = preview_internal_error(error)
+                    && let Ok(mut failure) = self.failure.lock()
+                {
+                    *failure = Some(error);
+                }
+            })?;
         ensure!(
             live.draft.endpoint() == self.pin.draft.endpoint()
                 && live.draft.display_name() == self.pin.draft.display_name()
@@ -584,8 +593,11 @@ pub(super) async fn fetch_preview(
     ),
     ApiError,
 > {
-    let reviewed = current_catalog_binding(&app, &admin, id, revision).await?;
-    let mut preview = tokio::time::timeout(Duration::from_secs(12), async {
+    let reviewed = current_catalog_binding(&app, &admin, id, revision)
+        .await
+        .map_err(ApiError::native_mcp_preview)?;
+    let guard_failure = Arc::new(Mutex::new(None));
+    let preview = tokio::time::timeout(Duration::from_secs(12), async {
         let pin = for_discovery(&app, &admin, id, revision).await?;
         ensure!(
             reviewed.endpoint == pin.draft.endpoint().as_str(),
@@ -601,6 +613,7 @@ pub(super) async fn fetch_preview(
                 id,
                 revision,
                 pin,
+                failure: guard_failure.clone(),
             };
             return native_discovery::list_fixture(&endpoint, fixture, headers, Arc::new(guard))
                 .await;
@@ -622,6 +635,7 @@ pub(super) async fn fetch_preview(
             id,
             revision,
             pin,
+            failure: guard_failure.clone(),
         };
         native_discovery::list(
             id,
@@ -632,10 +646,27 @@ pub(super) async fn fetch_preview(
         )
         .await
     })
-    .await
-    .map_err(|_| ApiError::bad("MCP discovery timed out."))?
-    .map_err(|_| ApiError::bad("MCP tools could not be listed for this connection."))?;
-    let current = current_catalog_binding(&app, &admin, id, revision).await?;
+    .await;
+    let mut preview = match preview {
+        Ok(Ok(preview)) => preview,
+        Ok(Err(error)) => {
+            return Err(guard_failure
+                .lock()
+                .ok()
+                .and_then(|mut failure| failure.take())
+                .unwrap_or_else(|| preview_error(error)));
+        }
+        Err(_) => {
+            return Err(guard_failure
+                .lock()
+                .ok()
+                .and_then(|mut failure| failure.take())
+                .unwrap_or_else(|| ApiError::bad("MCP discovery timed out.")));
+        }
+    };
+    let current = current_catalog_binding(&app, &admin, id, revision)
+        .await
+        .map_err(ApiError::native_mcp_preview)?;
     if current != reviewed {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -644,6 +675,27 @@ pub(super) async fn fetch_preview(
     }
     preview.fingerprint = reviewed.fingerprint(&app, id, revision, &preview.tools)?;
     Ok((preview, reviewed))
+}
+
+fn preview_internal_error(error: &anyhow::Error) -> Option<ApiError> {
+    error
+        .downcast_ref::<ApiError>()
+        .filter(|error| error.status().is_server_error())
+        .cloned()
+        .or_else(|| {
+            error
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<sqlx::Error>())
+                .find(|error| !matches!(error, sqlx::Error::RowNotFound))
+                .map(ApiError::database)
+        })
+        .map(ApiError::native_mcp_preview)
+}
+
+fn preview_error(error: anyhow::Error) -> ApiError {
+    preview_internal_error(&error).unwrap_or_else(|| {
+        ApiError::bad("MCP tools could not be listed for this connection.")
+    })
 }
 
 async fn current_catalog_binding(
@@ -695,6 +747,63 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(RouterBody::from(data.to_string()))
             .unwrap()
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn native_preview_keeps_permission_failure_internal(db: PgPool) -> anyhow::Result<()> {
+        use axum::response::IntoResponse;
+
+        let failure = sqlx::query(
+            "DO $fixture$ BEGIN RAISE EXCEPTION 'synthetic private database text'
+                     USING ERRCODE = '42501'; END; $fixture$",
+        )
+        .execute(&db)
+        .await
+        .unwrap_err();
+        let (reason, code) = crate::telemetry::database(&failure);
+        assert_eq!((reason, code.as_deref()), ("database_permission", Some("42501")));
+
+        let failure = Err::<(), _>(failure)
+            .context("synthetic private context")
+            .unwrap_err();
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Writer(sink.clone()))
+            .finish();
+        let response = tracing::subscriber::with_default(subscriber, || {
+            preview_error(failure).into_response()
+        });
+        let line = String::from_utf8(log.lock().unwrap().clone())?;
+        assert!(line.contains("dashboard.api_error"));
+        assert!(line.contains("native_mcp_preview"));
+        assert!(line.contains("database_permission"));
+        assert!(line.contains("42501"));
+        assert!(!line.contains("synthetic private"));
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1024).await?)?;
+        assert_eq!(body, json!({"error":"Hoot could not complete that request."}));
+
+        let rejected = preview_error(anyhow::Error::new(ApiError::forbidden()));
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let missing = preview_error(anyhow::Error::new(sqlx::Error::RowNotFound));
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+        Ok(())
     }
 
     #[sqlx::test(migrations = "./migrations")]

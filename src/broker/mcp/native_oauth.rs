@@ -26,6 +26,8 @@ pub(crate) struct Application {
     pub token_endpoint: String,
     pub client_id: String,
     pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_metadata_url: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
@@ -42,16 +44,22 @@ pub(crate) struct Scope {
 }
 
 #[derive(Deserialize)]
-struct ResourceMetadata {
-    resource: String,
-    authorization_servers: Vec<String>,
+pub(crate) struct ResourceMetadata {
+    pub resource: String,
+    pub authorization_servers: Vec<String>,
+    #[serde(default)]
+    pub scopes_supported: Vec<String>,
 }
 
 #[derive(Deserialize)]
-struct AuthorizationMetadata {
-    issuer: String,
-    authorization_endpoint: String,
-    token_endpoint: String,
+pub(crate) struct AuthorizationMetadata {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    #[serde(default)]
+    pub scopes_supported: Vec<String>,
+    #[serde(default)]
+    pub registration_endpoint: Option<String>,
     response_types_supported: Vec<String>,
     token_endpoint_auth_methods_supported: Vec<String>,
     code_challenge_methods_supported: Vec<String>,
@@ -88,7 +96,7 @@ pub(crate) struct Verified {
 // is exact canonically serialized HTTPS, including its path and trailing slash.
 // Public DNS answers and network policy must additionally be checked by the
 // HTTP host at request time. Parsing a URL does not make it a safe destination.
-fn url(raw: &str) -> Result<Url> {
+pub(crate) fn url(raw: &str) -> Result<Url> {
     ensure!(
         raw.len() <= 2048
             && !raw
@@ -124,13 +132,111 @@ fn metadata_url(base: &Url, name: &str) -> Url {
     url
 }
 
+pub(crate) fn resource_metadata_targets(
+    resource: &Url,
+    advertised: Option<&str>,
+) -> Result<Vec<Url>> {
+    if let Some(advertised) = advertised {
+        let candidate = url(advertised)?;
+        ensure!(
+            candidate.origin() == resource.origin(),
+            "OAuth resource metadata must share the MCP origin"
+        );
+        return Ok(vec![candidate]);
+    }
+    let exact = metadata_url(resource, "oauth-protected-resource");
+    let mut root = resource.clone();
+    root.set_path("/");
+    let root = metadata_url(&root, "oauth-protected-resource");
+    if exact == root {
+        Ok(vec![exact])
+    } else {
+        Ok(vec![exact, root])
+    }
+}
+
+pub(crate) fn issuer_metadata_targets(issuer: &Url) -> Vec<Url> {
+    let mut candidates = vec![
+        metadata_url(issuer, "oauth-authorization-server"),
+        metadata_url(issuer, "openid-configuration"),
+    ];
+    if issuer.path() != "/" {
+        let mut oidc = issuer.clone();
+        oidc.set_path(&format!(
+            "{}/.well-known/openid-configuration",
+            issuer.path().trim_end_matches('/')
+        ));
+        if !candidates.contains(&oidc) {
+            candidates.push(oidc);
+        }
+    }
+    candidates
+}
+
+pub(crate) fn advertised_resource_metadata(
+    headers: &mcp_http::header::HeaderMap,
+) -> Result<Option<String>> {
+    let mut selected = None;
+    for field in headers.get_all(mcp_http::header::WWW_AUTHENTICATE) {
+        let raw = field.to_str().context("invalid OAuth challenge")?;
+        ensure!(raw.len() <= 4096, "OAuth challenge exceeds its budget");
+        let Some((scheme, params)) = raw.split_once(' ') else {
+            continue;
+        };
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            continue;
+        }
+        let mut quoted = false;
+        let mut start = 0;
+        let split = params
+            .char_indices()
+            .filter_map(|(i, c)| {
+                if c == '"' {
+                    quoted = !quoted;
+                }
+                (c == ',' && !quoted).then_some(i)
+            })
+            .chain(std::iter::once(params.len()));
+        for end in split {
+            let item = params[start..end].trim();
+            start = end + 1;
+            let Some((name, raw)) = item.split_once('=') else {
+                continue;
+            };
+            if !name.trim().eq_ignore_ascii_case("resource_metadata") {
+                continue;
+            }
+            let value = raw
+                .trim()
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .context("invalid OAuth resource metadata challenge")?;
+            ensure!(
+                !value.contains(['"', '\\']) && selected.is_none(),
+                "ambiguous OAuth resource metadata challenge"
+            );
+            selected = Some(url(value)?.to_string());
+        }
+        ensure!(!quoted, "malformed OAuth challenge");
+    }
+    Ok(selected)
+}
+
+pub(crate) fn valid_scope(scope: &str) -> bool {
+    (1..=128).contains(&scope.len())
+        && scope
+            .bytes()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
+}
+
 impl Application {
+    #[cfg(test)]
     pub(crate) fn metadata_targets(&self, resource: &str) -> Result<(Url, Url)> {
         let resource = url(resource)?;
         let issuer = url(&self.issuer)?;
         Ok((
-            metadata_url(&resource, "oauth-protected-resource"),
-            metadata_url(&issuer, "oauth-authorization-server"),
+            resource_metadata_targets(&resource, self.resource_metadata_url.as_deref())?.remove(0),
+            issuer_metadata_targets(&issuer).remove(0),
         ))
     }
 
@@ -142,9 +248,12 @@ impl Application {
         resource_document: (&Url, &[u8]),
         issuer_document: (&Url, &[u8]),
     ) -> Result<Verified> {
-        let (resource_metadata, issuer_metadata) = self.metadata_targets(resource)?;
+        let resource_candidates =
+            resource_metadata_targets(&url(resource)?, self.resource_metadata_url.as_deref())?;
+        let issuer_candidates = issuer_metadata_targets(&url(&self.issuer)?);
         ensure!(
-            resource_document.0 == &resource_metadata && issuer_document.0 == &issuer_metadata,
+            resource_candidates.contains(resource_document.0)
+                && issuer_candidates.contains(issuer_document.0),
             "native OAuth metadata URL changed"
         );
         ensure!(
@@ -185,12 +294,13 @@ impl Application {
             (1..=256).contains(&self.client_id.len())
                 && self.client_id.bytes().all(|b| b.is_ascii_graphic())
                 && self.scopes.len() <= 16
-                && self.scopes.iter().all(|scope| {
-                    (1..=128).contains(&scope.len())
-                        && scope
-                            .bytes()
-                            .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
-                }),
+                && self.scopes.iter().all(|scope| valid_scope(scope))
+                && self
+                    .scopes
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == self.scopes.len(),
             "invalid OAuth public client ID or reviewed scopes"
         );
         Ok(Verified {
@@ -329,6 +439,49 @@ mod tests {
     const AUTHORIZATION: &str = "https://oauth.example.test/tenant/authorize";
     const TOKEN: &str = "https://token.example.test/tenant/token";
 
+    #[test]
+    fn native_oauth_discovery_prefers_standard_metadata_and_pins_the_challenge()
+    -> anyhow::Result<()> {
+        use mcp_http::header::{HeaderMap, HeaderValue, WWW_AUTHENTICATE};
+        let resource = url("https://mcp.example.test/team/tools")?;
+        let candidates = resource_metadata_targets(&resource, None)?;
+        assert_eq!(
+            candidates.iter().map(Url::as_str).collect::<Vec<_>>(),
+            [
+                "https://mcp.example.test/.well-known/oauth-protected-resource/team/tools",
+                "https://mcp.example.test/.well-known/oauth-protected-resource",
+            ]
+        );
+        let issuer = url("https://auth.example.test/tenant")?;
+        assert_eq!(
+            issuer_metadata_targets(&issuer)
+                .iter()
+                .map(Url::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "https://auth.example.test/.well-known/oauth-authorization-server/tenant",
+                "https://auth.example.test/.well-known/openid-configuration/tenant",
+                "https://auth.example.test/tenant/.well-known/openid-configuration",
+            ]
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static(
+            "Bearer realm=\"with, a comma\", resource_metadata=\"https://mcp.example.test/reviewed\", scope=\"read\""
+        ));
+        let advertised = advertised_resource_metadata(&headers)?;
+        let exact = resource_metadata_targets(&resource, advertised.as_deref())?;
+        assert_eq!(exact[0].as_str(), "https://mcp.example.test/reviewed");
+        assert!(
+            resource_metadata_targets(&resource, Some("https://other.example.test/mcp")).is_err()
+        );
+        headers.append(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer resource_metadata=\"https://mcp.example.test/other\""),
+        );
+        assert!(advertised_resource_metadata(&headers).is_err());
+        Ok(())
+    }
+
     fn app() -> Application {
         Application {
             issuer: ISSUER.into(),
@@ -336,6 +489,7 @@ mod tests {
             token_endpoint: TOKEN.into(),
             client_id: "native-fixture".into(),
             scopes: vec!["tools:read".into(), "openid".into()],
+            resource_metadata_url: None,
         }
     }
 

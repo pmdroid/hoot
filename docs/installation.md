@@ -401,17 +401,18 @@ A `slack.reply` with `outcome="rejected"` names Slack's error code, for example 
 
 ### Tools, models and providers
 
-Inside a run, the agent, the bundled plugins and the provider clients log the steps below. They share the `run{run_id=…}` span, so the same `journalctl --grep 'run_id=…'` shows them. They use these extra fields: `provider`, `plugin`, `tool`, `tools`, `model`, `turn`, `tools_offered`, `tool_calls`, `rounds`, `finish`, `empty`, `partial`, `replayable`, `decision`, `limit`, `used`, `max`, `requests`, `requests_left`, `calls_left`, `invalid_calls`, `corrections`, `skill`, `gates`, `unavailable`, `hint` and the token `input`, `output` and `cost`. Tool names are registered names, never text from the model. A failure adds a fixed `hint` with the next step.
+Inside a run, the agent, the bundled plugins and the provider clients log the steps below. They share the `run{run_id=…}` span, so the same `journalctl --grep 'run_id=…'` shows them. They use these extra fields: `provider`, `plugin`, `tool`, `tools`, `model`, `turn`, `phase`, `output_cap`, `previous_output_cap`, `tools_offered`, `tool_calls`, `rounds`, `finish`, `empty`, `partial`, `replayable`, `decision`, `limit`, `used`, `max`, `requests`, `requests_left`, `calls_left`, `invalid_calls`, `corrections`, `skill`, `gates`, `unavailable`, `hint` and the token `input`, `output` and `cost`. Tool names are registered names, never text from the model. A failure adds a fixed `hint` with the next step.
 
 | Event | What it shows |
 | --- | --- |
 | `agent.scope` | Capabilities of the channel's approved grants, such as `datadog:datadog,linear:linear,linear:writer`. A missing capability explains a missing tool. |
 | `agent.tools` | Tools offered to the model, or `outcome="none"` with `text_only_route`, `explicit_lookup` or `evidence_preloaded`. |
-| `model.call` | Each model attempt: `turn`, `attempt`, `tool_calls`, `finish`, and the budgets left after it: `requests_left` model requests and `calls_left` tool calls. A rejected attempt adds a reason. A local limit is `tool_budget` (too many tool calls), `call_budget` (too many model requests), `token_budget` or `cost_budget`. A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object`, `schema`, or for HTML mockups `unsupported_tag`, `oversize`, `unbalanced`, `unsupported_attribute`, `unsafe_style`, `too_deep`, `empty` or `no_markup`. Errors use `model_error` or `model_temporary`. |
+| `model.call` | Each model attempt: `turn`, `attempt`, `phase`, actual token `output_cap`, `tool_calls`, `finish`, and the budgets left after it: `requests_left` model requests and `calls_left` tool calls. A rejected attempt adds a reason. A local limit is `tool_budget` (too many tool calls), `call_budget` (too many model requests), `token_budget` or `cost_budget`. A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object`, `schema`, or for HTML mockups `unsupported_tag`, `oversize`, `unbalanced`, `unsupported_attribute`, `unsafe_style`, `too_deep`, `empty` or `no_markup`. Errors use `model_error` or `model_temporary`. |
 | `agent.budget` | A local limit was reached: `limit` (`tool_calls`, `model_requests`, `input_tokens`, `output_tokens` or `cost` in hundredths of a cent), `used`, `max`, the `requests` and `tool_calls` so far, and `outcome="synthesizing"` or `outcome="stopped"`. |
 | `model.synthesis` | Hoot stops tool use. The event records the reason, completed batches and remaining requests and calls. |
 | `tool.rejected`, `tool.correction` | A call Rig refused (`unknown_tool`, `disallowed_tool`, `invalid_arguments`) with the run's `invalid_calls`, and `outcome="corrected"` when the next model reply was accepted, with the run's `corrections`. |
 | `model.usage` | Token counts and cost of an accepted model reply. |
+| `model.output_retry` | A length retry was skipped: `phase` (`planning_retry` or `answer_retry`), `previous_output_cap`, and a fixed guard `reason`. Neither the clipped response nor its arguments are logged. |
 | `model.output` | The output allowance before a model request: `output`, the binding `limit` and the serialized estimate in `bytes`. The estimate is not a provider token count. |
 | `tool.call` | Each executed tool with `elapsed_ms` and one outcome: `ok`, `empty` with `count=0`, `partial`, `drafted`, `unavailable` or `error`. |
 | `tool.denied` | The check that refused a call: `credential`, `audience`, `scope_changed`, `gate_revoked` or `invalid_arguments`. A channel policy denial is `policy.deny` with `reason="tool_scope"`. |
@@ -718,3 +719,28 @@ Migration 0061 extends the existing paused-run receipt with requester-private ch
 It needs no new runtime table grants. Interactive choices use the same Slack DM scopes as private approvals (`im:write` and `chat:write`). Hoot posts one durable DM, binds its receipt to the original run, and resumes only from the requester’s selection. If private DM delivery cannot be attempted, Hoot can show the choice labels in a requester-only notice. An uncertain send is never repeated.
 Stop newer replicas before `migrations/rollback/0061_structured_plugin_choices.sql`; the
 rollback cancels pending choices and preserves ordinary URL sign-in continuations.
+
+
+### Native MCP follow-up tool suggestions
+
+Migration 0082 keeps up to three hashes of tools used per authorized native read
+run. A follow-up can reserve one slot inside the existing discovery limit for
+a prior tool from the same requester and exact reviewed connection. Hoot only
+uses a confirmed, retained turn; forgetting it, revoking its grant, changing the
+scope, or rotating the connection removes the suggestion. The tool still has to
+pass the current run's full read checks. The hint cannot execute the tool by itself.
+
+For deployments with separate schema owner and runtime roles, grant only function
+execution to the database role running the workers. Do not grant direct access to
+native credential, catalog, grant or delivery tables for this feature.
+
+```sql
+GRANT EXECUTE ON FUNCTION
+    public.hoot_native_mcp_record_tool(uuid,uuid,uuid,text),
+    public.hoot_native_mcp_recent_tools(uuid,uuid,uuid)
+TO hoot_runtime;
+```
+
+Replace `hoot_runtime` with the actual runtime role. Without these optional
+grants, Hoot continues to use ordinary BM25 discovery. Rollback 0082 discards only
+these ranking hints, not approved connections, answers or delivery receipts.

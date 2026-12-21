@@ -49,6 +49,7 @@ async function dashboard(
     read_count: number;
   } | null = null;
   let conflict = catalog?.conflict;
+  let dcrPosts = 0;
   const oauthPath = "/api/apps/mcp-oauth-apps";
   const writes: { path: string; body: unknown }[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -130,6 +131,41 @@ async function dashboard(
       return route.fulfill({ json: { version: 1, connection: "shared", plugins: [] } });
     if (pathname === "/api/apps/mcp-starters" && request.method() === "GET")
       return route.fulfill({ json: { starters } });
+    if (pathname === oauthPath + "/discover" && request.method() === "POST") {
+      expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      const body = request.postDataJSON();
+      if (body.resource === "https://example.test/mcp") {
+        return route.fulfill({
+          json: {
+            resource: body.resource,
+            issuer: "https://oauth.example.test/",
+            authorization_endpoint: "https://oauth.example.test/authorize",
+            token_endpoint: "https://oauth.example.test/token",
+            resource_metadata_url: "https://example.test/metadata",
+            scopes_supported: ["read:docs", "read:search"],
+            registration_endpoint: "https://oauth.example.test/register",
+          },
+        });
+      }
+      return route.fulfill({
+        status: 400,
+        json: {
+          error:
+            "Allow https://oauth.example.test in Network restrictions, then retry OAuth discovery.",
+        },
+      });
+    }
+    if (pathname === oauthPath + "/register-public-client" && request.method() === "POST") {
+      dcrPosts++;
+      const body = request.postDataJSON();
+      writes.push({ path: pathname, body });
+      expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      expect.soft(dcrPosts).toBe(1);
+      return route.fulfill({
+        status: 409,
+        json: { error: "Provider outcome unknown. Hoot will not send the request again." },
+      });
+    }
     if (pathname === oauthPath) {
       if (!withOAuth) return route.fulfill({ status: 404, json: { error: "Unavailable" } });
       const template = "https://hoot.local/auth/mcp/{id}/callback";
@@ -524,6 +560,113 @@ test("regional Datadog and its two header presets stay distinct", async ({ page 
   expect(log.errors).toEqual([]);
 });
 
+test("automatic public registration needs a click and leaves uncertain results recoverable manually", async ({
+  page,
+}) => {
+  const log = await dashboard(page, true, true);
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await dialog.getByLabel("Server URL").fill("https://example.test/mcp");
+  await dialog.getByLabel("Authentication").selectOption("oauth");
+  await dialog.getByRole("button", { name: "Set up OAuth app" }).click();
+  await dialog.getByRole("button", { name: "Discover OAuth settings" }).click();
+  const register = dialog.getByRole("button", { name: "Register public client at provider" });
+  await expect(register).toBeVisible();
+  expect(log.writes).toHaveLength(0);
+  await dialog.getByLabel("OAuth app name").fill("Example public client");
+  await dialog.getByRole("checkbox", { name: "read:docs" }).check();
+  if (process.env.HOOT_DCR_MCP_OAUTH_SHOT) {
+    await register.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: process.env.HOOT_DCR_MCP_OAUTH_SHOT });
+  }
+  await register.click();
+  await expect(dialog.getByRole("alert")).toContainText("Hoot will not send the request again");
+  await expect(register).toBeDisabled();
+  await expect(dialog.getByLabel("Public client ID")).toBeEditable();
+  expect(log.writes).toHaveLength(1);
+  expect(log.writes[0]?.body).toMatchObject({
+    scopes: ["read:docs"],
+    registration_endpoint: "https://oauth.example.test/register",
+  });
+  expect(log.writes[0]?.body).not.toHaveProperty("client_id");
+});
+
+test("discovers OAuth metadata before choosing scopes or registering a public client", async ({
+  page,
+}) => {
+  const log = await dashboard(page, true, true);
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await dialog.getByLabel("Connection name").fill("Example OAuth");
+  await dialog.getByLabel("Server URL").fill("https://example.test/mcp");
+  await dialog.getByLabel("Authentication").selectOption("oauth");
+  await dialog.getByRole("button", { name: "Set up OAuth app" }).click();
+  await dialog.getByRole("button", { name: "Discover OAuth settings" }).click();
+  await expect(dialog.getByLabel("Authorization endpoint")).toHaveValue(
+    "https://oauth.example.test/authorize",
+  );
+  await expect(dialog.getByLabel("Scopes", { exact: true })).toHaveValue("");
+  await expect(dialog.getByRole("checkbox", { name: "read:docs" })).not.toBeChecked();
+  expect(log.writes).toHaveLength(0);
+  await dialog.getByRole("checkbox", { name: "read:docs" }).check();
+  await dialog.getByLabel("Public client ID").fill("example-public-client");
+  await dialog.getByLabel("OAuth app name").fill("Example public client");
+  await dialog.getByRole("button", { name: "Save OAuth app" }).click();
+  await expect(dialog.getByLabel("Registered OAuth app")).toBeVisible();
+  expect(log.writes[0]?.body).toMatchObject({
+    application: {
+      scopes: ["read:docs"],
+      resource_metadata_url: "https://example.test/metadata",
+    },
+  });
+});
+
+test("keeps manual setup usable when OAuth discovery is blocked", async ({ page }) => {
+  await dashboard(page, true, true);
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await dialog.getByLabel("Server URL").fill("https://other.example.test/mcp");
+  await dialog.getByLabel("Authentication").selectOption("oauth");
+  await dialog.getByRole("button", { name: "Set up OAuth app" }).click();
+  await dialog.getByRole("button", { name: "Discover OAuth settings" }).click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Allow https://oauth.example.test in Network restrictions",
+  );
+  await expect(dialog.getByLabel("Issuer URL")).toBeEditable();
+});
+
+test("sets up a manual OAuth client without leaving Add MCP server", async ({ page }) => {
+  const log = await dashboard(page, true, true);
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await dialog.getByLabel("Connection name").fill("Example OAuth");
+  await dialog.getByLabel("Server URL").fill("https://example.test/mcp");
+  await dialog.getByLabel("Authentication").selectOption("oauth");
+  await expect(dialog.getByRole("button", { name: "Save server settings" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Set up OAuth app" }).click();
+  const redirect = await dialog.getByLabel("Redirect URI").inputValue();
+  await expect(dialog.getByLabel("MCP resource URL")).not.toBeEditable();
+  await expect(dialog.getByLabel("MCP resource URL")).toHaveValue("https://example.test/mcp");
+  await dialog.getByLabel("OAuth app name").fill("Example public client");
+  await dialog.getByLabel("Issuer URL").fill("https://oauth.example.test");
+  await dialog.getByLabel("Authorization endpoint").fill("https://oauth.example.test/authorize");
+  await dialog.getByLabel("Token endpoint").fill("https://oauth.example.test/token");
+  await dialog.getByLabel("Public client ID").fill("example-public-client");
+  await dialog.getByLabel("Scopes", { exact: true }).fill("read:docs");
+  if (process.env.HOOT_INLINE_MCP_OAUTH_SHOT)
+    await page.screenshot({ path: process.env.HOOT_INLINE_MCP_OAUTH_SHOT });
+  await dialog.getByRole("button", { name: "Save OAuth app" }).click();
+  await expect(dialog.getByLabel("Connection name")).toHaveValue("Example OAuth");
+  await expect(dialog.getByLabel("Server URL")).toHaveValue("https://example.test/mcp");
+  await expect(dialog.getByLabel("Registered OAuth app")).toHaveValue(redirect.split("/").at(-2)!);
+  await expect(dialog.locator('input[type="password"]')).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Save server settings" }).click();
+  await expect(
+    page.getByRole("article", { name: "Example OAuth" }).getByText("Needs authorization"),
+  ).toBeVisible();
+  expect(log.writes).toHaveLength(2);
+});
+
 test("registers a public OAuth app, then authorizes only the matching native connection", async ({
   page,
 }) => {
@@ -552,9 +695,9 @@ test("registers a public OAuth app, then authorizes only the matching native con
   await configure.getByRole("button", { name: "Add a custom MCP server" }).click();
   await configure.getByLabel("Connection name").fill("Example OAuth");
   await configure.getByLabel("Server URL").fill("https://other.example.test/mcp");
-  await expect(
-    configure.getByRole("option", { name: "OAuth (registration needed)" }),
-  ).toBeDisabled();
+  await configure.getByLabel("Authentication").selectOption("oauth");
+  await expect(configure.getByRole("button", { name: "Set up OAuth app" })).toBeEnabled();
+  await expect(configure.getByRole("button", { name: "Save server settings" })).toBeDisabled();
   await configure.getByLabel("Server URL").fill("https://example.test/mcp");
   await configure.getByLabel("Authentication").selectOption("oauth");
   await expect(configure.getByLabel("Registered OAuth app")).toHaveValue(appId);
@@ -571,7 +714,7 @@ test("registers a public OAuth app, then authorizes only the matching native con
       display_name: "Example public client",
       resource: "https://example.test/mcp",
       application: {
-        issuer: "https://oauth.example.test",
+        issuer: "https://oauth.example.test/",
         authorization_endpoint: "https://oauth.example.test/authorize",
         token_endpoint: "https://oauth.example.test/token",
         client_id: "example-public-client",
@@ -609,6 +752,29 @@ async function saveForReview(page: Page) {
   await expect(row).toBeVisible();
   return row;
 }
+
+test("distinguishes an internal preview failure from upstream rejection", async ({ page }) => {
+  await dashboard(page, true, false, {});
+  let status = 500;
+  await page.route("**/api/apps/mcp-connections/*/discover", (route) =>
+    route.fulfill({ status, json: { error: "synthetic private failure text" } }),
+  );
+  const row = await saveForReview(page);
+  await expect(
+    page.getByText("Hoot could not load tools right now. Try again later."),
+  ).toBeVisible();
+  await expect(page.getByText("Check the server URL", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("synthetic private failure text")).toHaveCount(0);
+  if (process.env.HOOT_MCP_PREVIEW_ERROR_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_PREVIEW_ERROR_SHOT });
+
+  status = 400;
+  await row.getByRole("button", { name: "Refresh tools", exact: true }).click();
+  await expect(
+    page.getByText("Check the server URL and authentication", { exact: false }),
+  ).toBeVisible();
+  await expect(page.getByText("synthetic private failure text")).toHaveCount(0);
+});
 
 test("explicitly reviews native tools, classifies one read and revokes without new discovery", async ({
   page,
