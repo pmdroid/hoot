@@ -8,7 +8,7 @@
 //! whose processes together hold too much memory, and one render runs at a
 //! time. A host that cannot give this refuses to render and the caller falls
 //! back to text.
-use super::{Pipe, Temp, document, png};
+use super::{Facts, Page, Pipe, Preset, Shot, Temp, dimensions, document, png};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
@@ -80,7 +80,8 @@ impl Chromium {
         {
             return known;
         }
-        let outcome = match tokio::time::timeout(TEST, self.guarded("<p>Hoot</p>")).await {
+        let fixed = Page::diagram("<p>Hoot</p>");
+        let outcome = match tokio::time::timeout(TEST, self.guarded(&fixed)).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(refusal(&e)),
             Err(_) => Err("browser_timeout"),
@@ -103,20 +104,20 @@ impl Chromium {
         outcome
     }
 
-    async fn guarded(&self, html: &str) -> Result<Vec<u8>> {
-        let doc = document(html)?;
+    async fn guarded(&self, page: &Page) -> Result<Shot> {
+        let doc = document(page)?;
         let _slot = self.slot.acquire().await?;
-        capture(&self.binary, doc, self.memory).await
+        capture(&self.binary, doc, page.preset, self.memory).await
     }
 }
 
 #[async_trait::async_trait]
 impl super::Renderer for Chromium {
-    async fn render(&self, html: &str) -> Result<Vec<u8>> {
+    async fn render(&self, page: &Page) -> Result<Shot> {
         if let Err(reason) = self.test().await {
             bail!(Refused(reason));
         }
-        let outcome = match tokio::time::timeout(self.time, self.guarded(html)).await {
+        let outcome = match tokio::time::timeout(self.time, self.guarded(page)).await {
             Ok(outcome) => outcome,
             Err(_) => Err(Refused("browser_timeout").into()),
         };
@@ -172,7 +173,7 @@ impl Drop for Stop {
     }
 }
 
-async fn capture(binary: &Path, doc: String, memory: u64) -> Result<Vec<u8>> {
+async fn capture(binary: &Path, doc: String, preset: Preset, memory: u64) -> Result<Shot> {
     ensure!(binary.is_file(), Refused("browser_missing"));
     let path = std::env::temp_dir().join(format!("hoot-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -240,9 +241,10 @@ async fn capture(binary: &Path, doc: String, memory: u64) -> Result<Vec<u8>> {
         json!({"value":true}),
     )
     .await?;
+    let (width, height) = preset.size();
     pipe.send(
         "Emulation.setDeviceMetricsOverride",
-        json!({"width":1200,"height":900,"deviceScaleFactor":1,"mobile":false}),
+        json!({"width":width,"height":height,"deviceScaleFactor":preset.scale(),"mobile":false}),
     )
     .await?;
     let frame = pipe.send("Page.getFrameTree", json!({})).await?;
@@ -251,16 +253,51 @@ async fn capture(binary: &Path, doc: String, memory: u64) -> Result<Vec<u8>> {
         json!({"frameId":frame["frameTree"]["frame"]["id"],"html":doc}),
     )
     .await?;
-    let shot = pipe
-        .send("Page.captureScreenshot", json!({"format":"png"}))
-        .await?;
+    // Measured by the browser's own layout. No script runs for it.
+    let metrics = pipe.send("Page.getLayoutMetrics", json!({})).await?;
+    let facts = measured(preset, &metrics["cssContentSize"]);
+    let request = match preset {
+        Preset::Diagram => json!({"format":"png"}),
+        // A page is captured from its top to its end, or to the tallest
+        // picture allowed, at the width of its screen.
+        _ => json!({
+            "format":"png",
+            "captureBeyondViewport":true,
+            "clip":{"x":0,"y":0,"width":width,"height":facts.page_height.min(preset.tallest()),"scale":1},
+        }),
+    };
+    let shot = pipe.send("Page.captureScreenshot", request).await?;
     let bytes = STANDARD.decode(shot["data"].as_str().context("screenshot")?)?;
     ensure!(png(&bytes), "invalid screenshot");
+    // The cap on pixels: never more than the screen's own tallest picture.
+    ensure!(
+        dimensions(&bytes).is_some_and(|(wide, tall)| {
+            wide <= width * preset.scale() && tall <= preset.tallest() * preset.scale()
+        }),
+        "oversize screenshot"
+    );
     pipe.session = None;
     let _ = pipe.send("Browser.close", json!({})).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     drop(group);
-    Ok(bytes)
+    Ok(Shot {
+        png: bytes,
+        facts: Some(facts),
+    })
+}
+
+/// The laid-out size of the document, never smaller than its screen and
+/// never a number a page could use to say anything: both are capped.
+fn measured(preset: Preset, content: &serde_json::Value) -> Facts {
+    let (width, height) = preset.size();
+    let side = |name: &str, least: u32| {
+        (content[name].as_f64().unwrap_or_default().ceil().clamp(0., 100_000.) as u32).max(least)
+    };
+    Facts {
+        preset,
+        page_width: side("width", width),
+        page_height: side("height", height),
+    }
 }
 
 /// Every page process the browser lists must run under a system call filter

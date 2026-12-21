@@ -441,7 +441,7 @@ async fn investigate_with_context(
                     job,
                     gap,
                     Some(crate::visuals::fallback(
-                        notes.html.as_deref().unwrap_or_default(),
+                        notes.page.as_ref().map_or("", |s| s.page.html.as_str()),
                         &answer.text,
                         reason,
                     )),
@@ -462,7 +462,7 @@ async fn investigate_with_context(
                     .map(Read::notice);
             }
             // Generated markup never reaches Slack, even if the model pasted it.
-            if (notes.html.is_some() || crate::visuals::requested(&job.text))
+            if (notes.page.is_some() || crate::visuals::requested(&job.text))
                 && crate::artifacts::has_markup(&answer.text)
             {
                 return Ok(Read::notice(crate::visuals::NO_MARKUP.into()));
