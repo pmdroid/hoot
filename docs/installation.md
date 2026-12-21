@@ -646,9 +646,9 @@ Workers share capacity instead of serving strictly oldest first. Answers that ar
 
 Workspace admins can read the current queue at `GET /api/workspace/queue` and under Settings, Advanced in the dashboard. It lists each open request with its channel, the member who asked, stage, state, kind, attempts and age, together with per-channel counts and how many messages were refused in the last hour. It never includes message text or answers.
 
-### Upgrade (0089)
+### Upgrade (0093)
 
-Apply migration 0089 with `hoot migrate` before starting the new release. It adds columns to `queue_runs` and `queue_inbox` and two partial indexes, and needs no new runtime grants. Requests accepted before the upgrade are not counted against either limit and finish normally.
+Apply migration 0093 with `hoot migrate` before starting the new release. It adds columns to `queue_runs` and `queue_inbox` and two partial indexes, and needs no new runtime grants. Requests accepted before the upgrade are not counted against either limit and finish normally.
 
 ## Project threads
 
