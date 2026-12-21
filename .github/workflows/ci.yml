@@ -70,16 +70,6 @@ jobs:
         working-directory: ui
       - run: npm run typecheck && npm test
         working-directory: ui
-        env:
-          HOOT_DISCOVER_MCP_OAUTH_SHOT: ${{ github.event.pull_request.number == 265 && 'test-results/mcp-discover-oauth-desktop.png' || '' }}
-      - name: Upload discovered OAuth desktop evidence
-        if: github.event.pull_request.number == 265
-        uses: actions/upload-artifact@v4
-        with:
-          name: mcp-discover-oauth-desktop
-          path: ui/test-results/mcp-discover-oauth-desktop.png
-          if-no-files-found: error
-          retention-days: 14
 
   embedded-upgrades:
     runs-on: ubuntu-24.04
