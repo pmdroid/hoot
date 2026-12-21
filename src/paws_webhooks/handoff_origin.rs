@@ -21,6 +21,8 @@ struct Notice {
     personal_grant_generation: i64,
     binding_revision: i64,
     issue_identifier: String,
+    linear_user_id: uuid::Uuid,
+    linear_organization_id: uuid::Uuid,
 }
 
 impl Notice {
@@ -50,8 +52,11 @@ impl Notice {
         {
             return Ok::<bool, anyhow::Error>(false);
         }
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM channel_workspace w
+        // The channel grant, both installations and the connection settings
+        // must be exactly the ones the hand-off was recorded under, and the
+        // requester must still hold a personal link under those settings.
+        let linked: Option<i64> = sqlx::query_scalar(
+            "SELECT p.grant_generation FROM channel_workspace w
               JOIN channel_grants g USING(team_id,generation,channel,scope_revision)
               JOIN plugin_installations i USING(team_id,plugin_id)
               JOIN connection_credentials c ON c.team_id=w.team_id AND c.provider=g.plugin_id
@@ -62,11 +67,34 @@ impl Notice {
                 AND w.active AND g.approved AND g.plugin_id='linear' AND g.operation='write'
                 AND g.connection_id=$5 AND g.connection_revision=$6 AND g.resource=$7
                 AND i.state='enabled' AND i.revision=$8 AND c.revision=$6 AND NOT c.needs_reconnect
-                AND ps.revision=$11 AND p.connection_revision=$11 AND p.grant_generation=$10 AND p.ciphertext IS NOT NULL)",
+                AND ps.revision=$11 AND p.connection_revision=$11 AND p.grant_generation>=$10 AND p.ciphertext IS NOT NULL
+              LIMIT 1",
         )
         .bind(&cfg.team_id).bind(cfg.generation).bind(&self.channel).bind(self.scope_revision)
         .bind(&self.connection_id).bind(self.connection_revision).bind(&self.grant_resource)
-        .bind(self.plugin_revision).bind(&self.actor).bind(self.personal_grant_generation).bind(self.personal_connection_revision).fetch_one(&app.db).await?)
+        .bind(self.plugin_revision).bind(&self.actor).bind(self.personal_grant_generation).bind(self.personal_connection_revision).fetch_optional(&app.db).await?;
+        let Some(linked) = linked else {
+            return Ok(false);
+        };
+        if linked == self.personal_grant_generation {
+            // The very link the hand-off was made with.
+            return Ok(true);
+        }
+        // The requester linked again since the hand-off, which every expired
+        // link requires. The notice still reaches them when the new link is
+        // for the same account in the same organization, and only then.
+        let current = crate::settings::personal_oauth::handoff::linked_identity(
+            app,
+            &self.actor,
+            &self.connection_id,
+        )
+        .await?;
+        Ok(current.is_some_and(|current| {
+            current.fence.grant_generation >= linked
+                && current.fence.connection_revision == self.personal_connection_revision
+                && current.user == self.linear_user_id
+                && current.organization == self.linear_organization_id
+        }))
     }
 
     fn message(&self) -> String {
@@ -108,6 +136,7 @@ pub(super) async fn drain(app: &App, s: &Settings, binding: Option<uuid::Uuid>) 
         "SELECT e.event_id,e.kind,o.actor,o.channel,o.thread_ts,o.scope_revision,o.connection_id,
             o.connection_revision,o.plugin_revision,o.grant_resource,
             o.personal_connection_revision,o.personal_grant_generation,o.binding_revision,o.issue_identifier,
+            o.linear_user_id,o.linear_organization_id,
             EXISTS(SELECT 1 FROM paws_notification_events a
               WHERE a.team_id=e.team_id AND a.generation=e.generation AND a.subscription=e.subscription
                 AND a.scope_tag=e.scope_tag AND a.issue_id=e.issue_id AND a.question_id=e.question_id
@@ -371,5 +400,90 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A member who links the same Linear account again still hears about the
+    /// issues they handed off before. Another account or no link does not.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn relinking_the_same_linear_account_keeps_earlier_notices(db: sqlx::PgPool) {
+        use crate::settings::personal_oauth::handoff::{fixture, relink_fixture};
+        let mut app = crate::fixtures::app(db).await;
+        let slack = Arc::new(crate::fixtures::FakeSlack::default());
+        app.slack = slack.clone();
+        let mut s = settings();
+        s.project = None;
+        let binding = paired_origin_fixture(&app, &s).await;
+        grant_channel(&app).await;
+        let project = Uuid::parse_str(PROJECT).unwrap();
+        // Links U2 to Linear user 105 in organization 101.
+        fixture(&mut app, binding, s.workspace.clone(), project)
+            .await
+            .unwrap();
+        let (linear_user, linear_organization) = (Uuid::from_u128(105), Uuid::from_u128(101));
+        let fence = relink_fixture(&app, "U2", Some(linear_user)).await.unwrap();
+        let scope_revision: i64 =
+            sqlx::query_scalar("SELECT scope_revision FROM channel_settings WHERE channel='C1'")
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let resource = json!({});
+        let pinned = require_origin_binding(&app, binding, &s.workspace, project)
+            .await
+            .unwrap();
+        record_linear_origin(
+            &app,
+            LinearOrigin {
+                binding: &pinned,
+                paws_workspace: &s.workspace,
+                paws_project: project,
+                issue: Uuid::parse_str(ISSUE).unwrap(),
+                issue_identifier: "DEMO-2",
+                linear_user,
+                linear_organization,
+                actor: "U2",
+                channel: "C1",
+                thread_ts: "123.000456",
+                scope_revision,
+                connection_id: "shared",
+                connection_revision: 1,
+                plugin_revision: 1,
+                grant_resource: &resource,
+                personal_connection_revision: fence.connection_revision,
+                personal_grant_generation: fence.grant_generation,
+            },
+        )
+        .await
+        .unwrap();
+        let notices = || slack.paws_notices.lock().unwrap().len();
+        let ask = |id: &'static str| {
+            let (app, s) = (&app, &s);
+            async move {
+                let event = question("question.opened", id, PROJECT);
+                assert_eq!(send(app, s, binding, event).await, StatusCode::ACCEPTED);
+                drain(app, s, Some(binding)).await.unwrap();
+            }
+        };
+
+        ask("same-link").await;
+        assert_eq!(notices(), 1);
+        // The same Linear account, linked again: a newer grant generation.
+        let again = relink_fixture(&app, "U2", Some(linear_user)).await.unwrap();
+        assert!(again.grant_generation > fence.grant_generation);
+        ask("linked-again").await;
+        assert_eq!(notices(), 2);
+        // Another Linear account is not the one that handed the issue off.
+        relink_fixture(&app, "U2", Some(Uuid::from_u128(106)))
+            .await
+            .unwrap();
+        ask("other-account").await;
+        assert_eq!(notices(), 2);
+        relink_fixture(&app, "U2", Some(linear_user)).await.unwrap();
+        ask("back-again").await;
+        assert_eq!(notices(), 3);
+        // Unlinking stops the notices, as before.
+        relink_fixture(&app, "U2", None).await.unwrap();
+        ask("unlinked").await;
+        assert_eq!(notices(), 3);
+        assert_eq!(slack.paws_notices.lock().unwrap()[2].0, "U2");
     }
 }
