@@ -160,6 +160,26 @@ jobs:
         run: |
           cargo test --locked --test mcp_skill_review
           cargo test --locked --all-features --lib admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change
+      - name: Verify the documented PostgreSQL runtime role grants
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE ROLE hoot_app NOLOGIN'
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot'
+          db="${DATABASE_URL%/*}/hoot"
+          for migration in migrations/*.sql; do
+            psql "$db" -v ON_ERROR_STOP=1 -f "$migration"
+          done
+          python3 - <<'PY' | psql "$db" -v ON_ERROR_STOP=1
+          from pathlib import Path
+
+          sections = Path("docs/installation.md").read_text().split(
+              "```sql\n-- Hoot runtime grants (CI-checked)\n"
+          )
+          assert len(sections) == 2, "expected one documented runtime grant block"
+          grants, closing, _ = sections[1].partition("\n```")
+          assert closing and grants.strip(), "missing documented runtime grants"
+          print(grants)
+          PY
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/hoot-app-runtime-grants.sql
       - name: Verify native MCP settings and discovery
         run: |
           cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_

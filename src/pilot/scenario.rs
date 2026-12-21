@@ -137,30 +137,17 @@ async fn installation_pool(db: PgPool) -> Result<PgPool> {
     sqlx::raw_sql("CREATE TABLE ticks AS SELECT clock_timestamp()+interval '1 minute' AS t; CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS 'SELECT t FROM ticks'; CREATE FUNCTION public.now() RETURNS timestamptz LANGUAGE sql STABLE AS 'SELECT t FROM ticks';")
         .execute(&db).await?;
     let role = format!("hoot_scenario_{}", uuid::Uuid::new_v4().simple());
-    sqlx::raw_sql(&format!("CREATE ROLE {role} NOLOGIN;
-        GRANT USAGE ON SCHEMA public TO {role};
-        GRANT SELECT ON _sqlx_migrations TO {role};
-        GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
-            dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
-            queue_threads, queue_inbox, queue_runs, thread_wakes, thread_turns,
-            handoff_selections, handoff_destinations, channel_settings, channel_invitations,
-            plugin_credentials, channel_grants, plugin_settings, plugin_setup_candidates,
-            plugin_setup_reads, visual_artifacts, plugin_oauth_state, plugin_oauth_clients,
-            plugin_grants, plugin_write_receipts, memory_documents, memory_dm_receipts,
-            channel_action_policy, channel_action_runs, mcp_context, ticks TO {role};
-        GRANT SELECT, INSERT, UPDATE, DELETE ON queue_plans, slack_thread_status TO {role};
-        GRANT SELECT, INSERT, UPDATE, DELETE ON workspace_network_rules, channel_network_rules TO {role};
-        GRANT SELECT, INSERT ON network_policy_audit TO {role};
-        GRANT SELECT ON channel_workspace TO {role};
-        GRANT SELECT, INSERT, UPDATE, DELETE ON plugin_workers TO {role};
-        GRANT SELECT, INSERT ON plugin_provenance, plugin_notices TO {role};
-        GRANT SELECT, INSERT, UPDATE ON plugin_checks TO {role};
-        GRANT SELECT, INSERT, DELETE ON plugin_reviews TO {role};
-        GRANT SELECT, INSERT ON plugin_versions, plugin_history, plugin_pins TO {role};
-        GRANT SELECT, INSERT, UPDATE ON plugin_installations TO {role};
-        GRANT INSERT ON audit_log TO {role};
-        GRANT USAGE ON SEQUENCE audit_log_id_seq TO {role};
-        GRANT {role} TO CURRENT_USER;"))
+    let docs = include_str!("../../docs/installation.md");
+    let (_, grant_section) = docs
+        .split_once("```sql\n-- Hoot runtime grants (CI-checked)\n")
+        .ok_or_else(|| anyhow::anyhow!("missing documented runtime grant block"))?;
+    let (grants, _) = grant_section.split_once("\n```").ok_or_else(|| anyhow::anyhow!("unterminated runtime grant block"))?;
+    let name: String = sqlx::query_scalar("SELECT current_database()").fetch_one(&db).await?;
+    let database = format!("\"{}\"", name.replace('"', "\"\""));
+    let grants = grants
+        .replace("ON DATABASE hoot TO", &format!("ON DATABASE {database} TO"))
+        .replace("TO hoot_app;", &format!("TO {role};"));
+    sqlx::raw_sql(&format!("CREATE ROLE {role} NOLOGIN;\n{grants}\nGRANT SELECT, UPDATE ON ticks TO {role}; GRANT {role} TO CURRENT_USER;"))
         .execute(&db).await?;
     let options = (*db.connect_options()).clone().options([("search_path", "public,pg_catalog")]);
     let set_role = format!("SET ROLE {role}");
