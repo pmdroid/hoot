@@ -205,6 +205,7 @@ async fn set(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Scope {
     grant: Uuid,
     approval: Uuid,
@@ -384,7 +385,7 @@ pub(crate) async fn recent_tools(app: &App, job: &Job, scope: &Scope) -> Vec<Str
     if job.ts == job.root || job.scheduled || job.watch_parent.is_some() {
         return Vec::new();
     }
-    tokio::time::timeout(
+    let found = tokio::time::timeout(
         std::time::Duration::from_millis(350),
         sqlx::query_scalar::<_, Vec<String>>(
             "SELECT public.hoot_native_mcp_recent_tools($1,$2,$3)",
@@ -396,8 +397,19 @@ pub(crate) async fn recent_tools(app: &App, job: &Job, scope: &Scope) -> Vec<Str
     )
     .await
     .ok()
-    .and_then(|result| result.ok())
-    .unwrap_or_default()
+    .and_then(|result| result.ok());
+    // Counts only. A missing optional privilege or a slow query falls back to BM25.
+    tracing::info!(
+        event = "native_mcp.recent",
+        outcome = if found.is_some() {
+            "read"
+        } else {
+            "unavailable"
+        },
+        hints = found.as_ref().map_or(0, Vec::len),
+        "follow-up tool hints"
+    );
+    found.unwrap_or_default()
 }
 
 pub(crate) async fn record_tool_hint(run: &(App, Job), scope: &Scope, name: &str) {

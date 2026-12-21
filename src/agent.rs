@@ -593,6 +593,11 @@ where
             .filter(|_| !memory_only)
             .map(|h| h.remote.as_slice())
             .unwrap_or_default(),
+        input
+            .history
+            .filter(|_| !memory_only)
+            .map(|h| h.used.as_slice())
+            .unwrap_or_default(),
     );
     let prompt = match saved {
         Some(run) => agent.resume(run),

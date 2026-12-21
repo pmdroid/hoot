@@ -731,8 +731,9 @@ rollback cancels pending choices and preserves ordinary URL sign-in continuation
 ### Native MCP follow-up tool suggestions
 
 Migration 0082 keeps up to three hashes of tools used per authorized native read
-run. A follow-up can reserve one slot inside the existing discovery limit for
-a prior tool from the same requester and exact reviewed connection. Hoot only
+run. A follow-up keeps up to four slots inside the existing discovery limit for
+prior tools: native reads from the same requester and exact reviewed connection,
+and installed MCP routes that the host recorded in the same thread. Hoot only
 uses a confirmed, retained turn; forgetting it, revoking its grant, changing the
 scope, or rotating the connection removes the suggestion. The tool still has to
 pass the current run's full read checks. The hint cannot execute the tool by itself.
