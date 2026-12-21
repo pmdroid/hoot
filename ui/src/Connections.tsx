@@ -710,10 +710,10 @@ export function Connections() {
                   mcp.add(row);
                   setMcpMessage(
                     row.status === "needs_authorization"
-                      ? "MCP settings saved. Authorize this server in the list below."
-                      : "MCP settings saved. No channel access was granted.",
+                      ? "Connection saved. Sign in to discover its tools."
+                      : "Connection saved. No channel access was granted.",
                   );
-                  closeAdd();
+                  select("mcp:" + row.id, addButton.current);
                 }}
               />
             ) : (
