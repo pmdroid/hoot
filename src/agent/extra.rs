@@ -194,7 +194,7 @@ macro_rules! tools{
         pub(super) fn host_owned(name:&str)->bool{
             [$(($name,$bind)),*].iter().any(|(n,b)|*n==name&&b.is_empty())
         }
-        pub(super) fn register(mut builder:rig::AgentBuilder,ctx:&Context)->rig::AgentBuilder{
+        pub(super) fn register(mut builder:rig::AgentBuilder,ctx:&Context,admin:bool)->rig::AgentBuilder{
             $($(if $bind.is_empty(){
                 struct Handler(Context);
                 impl Tool for Handler{
@@ -218,7 +218,8 @@ macro_rules! tools{
                         self.0.invoke(Action::$variant(args)).await
                     }
                 }
-                if ($name != crate::review::TOOL || ctx.review.is_some())
+                if (admin || !settings_tool($name))
+                    && ($name != crate::review::TOOL || ctx.review.is_some())
                     && (!(ctx.scope.1.scheduled || ctx.scope.1.watch_parent.is_some()) || scheduled_read($name)) {
                     builder=builder.tool(Handler(ctx.clone()));
                 }
@@ -226,6 +227,9 @@ macro_rules! tools{
             builder
         }
     }
+}
+fn settings_tool(name: &str) -> bool {
+    matches!(name, "slack_set_response_mode" | "hoot_manage_connection")
 }
 fn scheduled_read(name: &str) -> bool {
     matches!(
