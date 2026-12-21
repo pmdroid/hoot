@@ -1,12 +1,9 @@
 import { credential, defineAccess, http } from "../../packages/sdk/access";
-import { mcpOrigin, mcpRoute, mcpTools } from "./mcp";
 
 const origin = "https://api.github.com";
 const repo = "/repos/{owner}/{repo}";
 const get = (route: string, ...query: string[]) =>
   http.get(origin, route, { query, maxBytes: 1048576 });
-const mcp = (tool: string) =>
-  http.mcp("read", mcpOrigin, mcpRoute, { mcpTool: tool, maxBytes: 1048576 });
 const list = (path: string) => get(repo + path, "per_page", "state", "sort");
 const pages = (path: string) => get(path, "per_page", "page");
 export default defineAccess({
@@ -17,7 +14,7 @@ export default defineAccess({
     "https://github.com/{owner}/{repo}/actions/runs/{number}": "GitHub workflow run",
     "https://github.com/{owner}/{repo}": "GitHub repository",
   },
-  origins: [origin, mcpOrigin],
+  origins: [origin],
   credential: credential.privateKey({
     issuerLabel: "App ID",
     extraFields: [{ name: "installation", kind: "text", label: "Installation ID", max_bytes: 20 }],
@@ -147,13 +144,6 @@ export default defineAccess({
     user_repositories: pages("/user/installations/{installation}/repositories"),
     repositories: pages("/installation/repositories"),
     setup_repositories: pages("/installation/repositories"),
-    search: mcp(mcpTools.search),
-    contents: mcp(mcpTools.contents),
-    pulls: mcp(mcpTools.pulls),
-    issues: mcp(mcpTools.issues),
-    pull: mcp(mcpTools.pull),
-    issue: mcp(mcpTools.issue),
-    files: mcp(mcpTools.files),
     search_rest: get("/search/code", "q", "per_page"),
     contents_rest: get(repo + "/contents/{path}", "ref"),
     pulls_rest: list("/pulls"),
@@ -178,15 +168,12 @@ export default defineAccess({
     statuses: get(repo + "/commits/{sha}/statuses", "per_page", "page"),
     annotations: get(repo + "/check-runs/{check_run_id}/annotations", "per_page", "page"),
     search_issues: get("/search/issues", "q", "per_page", "page"),
-    comments: mcp(mcpTools.comments),
     comments_rest: get(repo + "/issues/{number}/comments", "per_page", "page"),
     labels: pages(repo + "/labels"),
     milestones: get(repo + "/milestones", "state", "per_page"),
-    reviews: mcp(mcpTools.reviews),
     reviews_rest: get(repo + "/pulls/{number}/reviews", "per_page", "page"),
     review_comments: get(repo + "/pulls/{number}/comments", "per_page", "page"),
     releases: get(repo + "/releases", "per_page", "page"),
-    release_tag: mcp(mcpTools.release_tag),
     release_tag_rest: get(repo + "/releases/tags/{tag}"),
     tag_commit: get(repo + "/commits/{ref}"),
     environments: get(repo + "/environments", "per_page"),

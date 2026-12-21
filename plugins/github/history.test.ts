@@ -1,7 +1,7 @@
+import { Buffer } from "node:buffer";
 import { expect, test } from "bun:test";
 import plugin from "./index";
 import githubTools from "./tools";
-import { mcpFile } from "./test-mcp";
 
 const membership = {
   repositories: [{ owner: { login: "acme" }, name: "hoot", default_branch: "main" }],
@@ -261,15 +261,15 @@ test("line history recordings compare a range at each commit and first parent", 
     ],
   ]);
   expect(commits.commits.map((commit: any) => commit.sha)).toEqual([c3, c2, c1]);
-  const file = (sha: string, value: string) => {
+  const file = (value: string) => {
     const lines = Array.from({ length: 12 }, (_, i) =>
       i + 1 === 10 ? value : `line ${i + 1}`,
     ).join("\n");
-    return mcpFile("acme", "hoot", "src/main.rs", sha, "f".repeat(40), lines);
+    return { path: "src/main.rs", sha: "f".repeat(40), type: "file", encoding: "base64", content: Buffer.from(lines).toString("base64") };
   };
   const read = (sha: string, value: string) =>
     done("contents", "read_file", { repo, path: "src/main.rs", start_line: 10, git_ref: sha }, [
-      file(sha, value),
+      file(value),
     ]).text as string;
   const parent = read(c1, "old line");
   const changed = read(c2, "new line");

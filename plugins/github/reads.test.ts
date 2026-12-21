@@ -3,7 +3,7 @@ import plugin from "./index";
 import access from "./access";
 import githubTools from "./tools";
 import { defineAccess, http } from "../../packages/sdk/access";
-import { mcp, mcpFile } from "./test-mcp";
+import { Buffer } from "node:buffer";
 
 const membership = { repositories: [{ owner: { login: "ACME" }, name: "hoot" }] };
 const checksOutput = githubTools.tools.find((t) => t.name === "list_checks")!.output!;
@@ -100,61 +100,45 @@ test("membership stops after ten complete pages, with no fallback to public sear
   expect(() => run("search", { ...args, query: "test repo:other/hoot" }, [])).toThrow();
   expect(() => run("pull", { repo: "hoot", number: 3 }, [membership, { number: 4 }])).toThrow();
 });
-test("file reads bind path and revision and reject binary, sensitive or malformed responses", () => {
+function restFile(path: string, sha: string, text: string) {
+  return { path, sha, type: "file", encoding: "base64", content: Buffer.from(text).toString("base64") };
+}
+
+test("App file reads use REST at the resolved commit and reject unsafe responses", () => {
   const args = { repo: "hoot", path: "src/a b.ts", git_ref: "release/v1" };
   const sha = "b".repeat(40);
   expect(run("contents", args, [membership])).toMatchObject({
-    call: {
-      operation: "commit",
-      params: { owner: "acme", repo: "hoot", sha: "release/v1" },
-    },
+    call: { operation: "commit", params: { owner: "acme", repo: "hoot", sha: "release/v1" } },
   });
   expect(run("contents", args, [membership, { sha }])).toMatchObject({
     call: {
-      operation: "contents",
-      params: {},
-      query: {},
-      body: {
-        method: "tools/call",
-        params: {
-          name: "get_file_contents",
-          arguments: { owner: "acme", repo: "hoot", path: args.path, sha },
-        },
-      },
+      operation: "contents_rest",
+      params: { owner: "acme", repo: "hoot", path: args.path },
+      query: { ref: sha },
+      body: null,
     },
   });
-  const file = mcpFile("acme", "hoot", args.path, sha, "c".repeat(40), "plain text");
+  const file = restFile(args.path, "c".repeat(40), "plain text");
   expect(run("contents", args, [membership, { sha }, file]).done?.data).toMatchObject({
-    path: args.path,
-    text: "plain text\n",
-    sha: "c".repeat(40),
+    path: args.path, text: "plain text\n", sha: "c".repeat(40),
   });
   for (const bad of [
-    { uri: `repo://other/hoot/sha/${sha}/contents/src/a%20b.ts` },
-    { uri: `repo://acme/other/sha/${sha}/contents/src/a%20b.ts` },
-    { uri: `repo://acme/hoot/sha/${"a".repeat(40)}/contents/src/a%20b.ts` },
-    { uri: `repo://acme/hoot/sha/${sha}/contents/other` },
-    { text: "ok\n-----BEGIN PRIVATE KEY-----" },
-    { text: "bin\0ary" },
-    { mimeType: "application/octet-stream" },
-    { blob: "AQ==" },
-  ]) {
-    const response = mcpFile("acme", "hoot", args.path, sha, "c".repeat(40), "plain text");
-    Object.assign(response.result.content[1].resource, bad);
-    expect(() => run("contents", args, [membership, { sha }, response])).toThrow();
-  }
+    { path: "different" },
+    { type: "symlink" },
+    { type: "dir" },
+    { submodule_git_url: "https://github.com/acme/other" },
+    { encoding: "none" },
+    { content: "??==" },
+    restFile(args.path, file.sha, "ok\n-----BEGIN PRIVATE KEY-----"),
+    restFile(args.path, file.sha, "bin\0ary"),
+  ]) expect(() => run("contents", args, [membership, { sha }, { ...file, ...bad }])).toThrow();
+  expect(() => run("contents", { ...args, git_ref: "aaaaaaa" }, [membership, { sha }])).toThrow();
   for (const path of [
-    "../out",
-    "src/.env.local",
-    "secrets.PEM",
-    "src/.git/config",
-    "id_ed25519",
-    "/root",
-    "credentials",
-    "x\\y",
-  ])
-    expect(() => run("contents", { ...args, path }, [])).toThrow();
+    "../out", "src/.env.local", "secrets.PEM", "src/.git/config", "id_ed25519",
+    "/root", "credentials", "x\\y",
+  ]) expect(() => run("contents", { ...args, path }, [])).toThrow();
 });
+
 test("the SDK rejects writes or credential headers in a shared read sequence", () => {
   const { version: _, ...declaration } = access;
   expect(() =>
@@ -182,11 +166,12 @@ test("a frame resolves at the deployed revision after main moves", () => {
   const args = { repo, ...frame, git_ref: deployed };
   const step = run("contents", args, [listing]);
   if (!("call" in step)) throw new Error("expected file request");
-  expect(step.call.body?.params).toMatchObject({
-    name: "get_file_contents",
-    arguments: { owner: "acme", repo, path: frame.path, sha: deployed },
+  expect(step.call).toMatchObject({
+    operation: "contents_rest",
+    params: { owner: "acme", repo, path: frame.path },
+    query: { ref: deployed },
   });
-  const file = mcpFile("acme", repo, frame.path, deployed, "e".repeat(40), "first\nfault()");
+  const file = restFile(frame.path, "e".repeat(40), "first\nfault()");
   expect(run("contents", args, [listing, file])).toMatchObject({
     done: { data: { ...frame, text: "fault()\n" } },
   });
@@ -199,7 +184,7 @@ test("merge containment distinguishes shipped and later PRs with bounded results
     merge_commit_sha: merge,
     merged_at: "2026-01-02T00:00:00Z",
   };
-  expect(run("pull", { repo, number: 42 }, [membership, mcp(pull)])).toMatchObject({
+  expect(run("pull", { repo, number: 42 }, [membership, pull])).toMatchObject({
     done: { data: { merge_commit_sha: merge, merged_at: pull.merged_at } },
   });
   const args = { repo, base: merge, head: deployed };
@@ -658,182 +643,34 @@ test("jobs enforce budgets, bind run_id/sha, cap job steps, and reject invalid a
   expect(() => run("job", { repo: "missing", job_id: "151260277575" }, [membership])).toThrow();
 });
 
-test("hosted MCP reads preserve public tool projections and validate identity", () => {
-  const search = run("search", { repo, query: "rate limiter" }, [
-    membership,
-    mcp({
-      total_count: 1,
-      incomplete_results: false,
-      items: [{ path: "src/rate.rs", repository: "acme/hoot" }],
-    }),
-  ]);
-  expect(search.done?.data).toEqual({
-    paths: ["src/rate.rs"],
-    total: 1,
-    incomplete: false,
+test("all former hosted reads use REST after the App membership check", () => {
+  for (const [op, args] of [
+    ["search", { repo, query: "rate limiter" }],
+    ["contents", { repo, path: "src/a.rs", git_ref: deployed }],
+    ["pulls", { repo }],
+    ["issues", { repo }],
+    ["pull", { repo, number: 42 }],
+    ["issue", { repo, number: 17 }],
+    ["files", { repo, number: 42 }],
+    ["reviews", { repo, number: 42 }],
+    ["comments", { repo, number: 17 }],
+    ["release_tag", { repo, tag: "v1.2.0" }],
+  ] as const) {
+    expect(run(op, args, [])).toMatchObject({ call: { operation: "repositories" } });
+    expect(run(op, args, [membership])).toMatchObject({
+      call: { operation: op + "_rest", body: null },
+    });
+    expect(() => run(op, args, [{ repositories: [{ owner: { login: "acme" }, name: "other" }] }])).toThrow();
+  }
+  const search = run("search", { repo, query: "rate limiter" }, [membership]);
+  expect(search).toMatchObject({ call: { query: { q: "rate limiter repo:acme/hoot" } } });
+  expect(access.origins).toEqual(["https://api.github.com"]);
+  expect(access.credential).toMatchObject({
+    exchange: { origin: "https://api.github.com", route: "/app/installations/{installation}/access_tokens" },
   });
-  const searchCall = run("search", { repo, query: "rate limiter" }, [membership]) as any;
-  expect(searchCall.call.body.params.arguments).toMatchObject({
-    owner: "acme",
-    repo,
-    query: "rate limiter repo:acme/hoot",
-  });
-  expect(() =>
-    run("search", { repo, query: "x" }, [
-      membership,
-      mcp({ items: [{ path: "x", repository: "other/hoot" }], total_count: 1 }),
-    ]),
-  ).toThrow();
-
-  expect(
-    run("pulls", { repo, state: "closed" }, [
-      membership,
-      mcp([
-        {
-          number: 2,
-          title: "Second",
-          state: "closed",
-          user: { login: "octo" },
-          updated_at: "2026-12-02T00:00:00Z",
-          base: { repo: { full_name: "acme/hoot" } },
-        },
-      ]),
-    ]).done?.data,
-  ).toMatchObject({ items: [{ number: 2, author: "octo" }], possibly_more: false });
-  expect(() =>
-    run("pulls", { repo }, [
-      membership,
-      mcp([{ html_url: "https://github.com/other/hoot/pull/2" }]),
-    ]),
-  ).toThrow();
-
-  expect(
-    run("issues", { repo, state: "all" }, [
-      membership,
-      mcp({
-        issues: [
-          {
-            number: 3,
-            title: "Issue",
-            state: "OPEN",
-            user: { login: "octo" },
-            updated_at: "2026-12-02T00:00:00Z",
-            html_url: "https://github.com/acme/hoot/issues/3",
-          },
-        ],
-        totalCount: 1,
-      }),
-    ]).done?.data,
-  ).toMatchObject({ items: [{ number: 3, title: "Issue", author: "octo" }] });
-  expect(() =>
-    run("issues", { repo }, [
-      membership,
-      mcp({ issues: [{ number: 3, html_url: "https://github.com/other/hoot/issues/3" }] }),
-    ]),
-  ).toThrow();
-
-  expect(
-    run("issue", { repo, number: 17 }, [
-      membership,
-      mcp({
-        issue: {
-          number: 17,
-          title: "Bug",
-          body: "Details",
-          state: "open",
-          user: { login: "octo" },
-          updated_at: "2026-12-02T00:00:00Z",
-          html_url: "https://github.com/acme/hoot/issues/17",
-        },
-      }),
-    ]).done?.data,
-  ).toMatchObject({ summary: { number: 17, author: "octo" }, body: "Details" });
-  expect(() =>
-    run("issue", { repo, number: 17 }, [
-      membership,
-      mcp({ issue: { number: 18, html_url: "https://github.com/acme/hoot/issues/18" } }),
-    ]),
-  ).toThrow();
-
-  expect(
-    run("files", { repo, number: 42 }, [
-      membership,
-      mcp([
-        { filename: "src/a.rs", status: "modified", changes: 2, patch: "hidden" },
-        { filename: "src/b.rs", status: "added", changes: 1 },
-      ]),
-    ]).done?.data,
-  ).toEqual({
-    files: [
-      { path: "src/a.rs", status: "modified", changes: 2 },
-      { path: "src/b.rs", status: "added", changes: 1 },
-    ],
-    limit: 20,
-  });
-
-  expect(
-    run("reviews", { repo, number: 42, page: 2 }, [
-      membership,
-      mcp([
-        {
-          id: 101,
-          user: { login: "alice" },
-          state: "APPROVED",
-          submitted_at: "2026-12-02T00:00:00Z",
-          commit_id: "a".repeat(40),
-          body: "ok",
-        },
-      ]),
-    ]).done?.data,
-  ).toMatchObject({ page: 2, reviews: [{ id: "101", author: "alice", state: "APPROVED" }] });
-
-  expect(
-    run("comments", { repo, number: 17, page: 2 }, [
-      membership,
-      mcp({
-        comments: [
-          {
-            id: 9,
-            user: { login: "octo" },
-            created_at: "2026-12-01T00:00:00Z",
-            updated_at: "2026-12-01T00:00:00Z",
-            body: "hello",
-            html_url: "https://github.com/acme/hoot/issues/17#issuecomment-9",
-          },
-        ],
-      }),
-    ]).done?.data,
-  ).toMatchObject({ page: 2, comments: [{ id: "9", author: "octo", excerpt: "hello" }] });
-
-  expect(
-    run("release_tag", { repo, tag: "v1.2.0" }, [
-      membership,
-      mcp({
-        id: 1,
-        tag_name: "v1.2.0",
-        name: "Release",
-        draft: false,
-        prerelease: false,
-        created_at: "2026-12-01T00:00:00Z",
-        published_at: "2026-12-02T00:00:00Z",
-        target_commitish: "main",
-        body: "notes",
-        html_url: "https://github.com/acme/hoot/releases/tag/v1.2.0",
-      }),
-    ]).done?.data,
-  ).toMatchObject({ tag: "v1.2.0", notes: "notes", target: "main" });
-  expect(() =>
-    run("release_tag", { repo, tag: "v1.2.0" }, [
-      membership,
-      mcp({
-        tag_name: "v1.2.0",
-        html_url: "https://github.com/other/hoot/releases/tag/v1.2.0",
-      }),
-    ]),
-  ).toThrow();
 });
 
-test("hosted MCP reads fall back to REST for OAuth connections", () => {
+test("OAuth retains its REST reads and membership check", () => {
   const installations = { installations: [{ id: 7, account: { login: "acme" } }] };
   const userRepos = { repositories: [{ owner: { login: "acme" }, name: "hoot" }] };
   const step = run("pull", { repo, number: 42 }, [installations, userRepos], "oauth") as any;
@@ -878,14 +715,14 @@ function mergeFixture(latest: ReturnType<typeof act>[]) {
   const trace: unknown[] = [];
   const pr = run("pull", { repo, number: 42 }, [
     membership,
-    mcp({
+    {
       number: 42,
       merged: true,
       merged_at: "2026-12-15T18:31:30Z",
       base: { ref: "main" },
       head: { sha: headSha },
       merge_commit_sha: merge,
-    }),
+    },
   ]);
   if (!("done" in pr)) throw new Error("expected merged PR");
   const { base: branch, merge_commit_sha: head_sha } = pr.done.data as {

@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import plugin from "./index";
 import githubTools from "./tools";
 import { searchQuery } from "./query";
-import { mcp } from "./test-mcp";
 
 const membership = {
   repositories: [{ owner: { login: "acme" }, name: "hoot", default_branch: "main" }],
@@ -133,26 +132,13 @@ test("reviews preserve distinct states and redact excerpts", () => {
   const call = run("reviews", { number: 42, page: 2 });
   if (!("call" in call)) throw new Error("expected reviews call");
   expect(call.call).toMatchObject({
-    operation: "reviews",
-    params: {},
-    query: {},
-    body: {
-      method: "tools/call",
-      params: {
-        name: "pull_request_read",
-        arguments: {
-          method: "get_reviews",
-          owner: "acme",
-          repo,
-          pullNumber: 42,
-          page: 2,
-          perPage: 30,
-        },
-      },
-    },
+    operation: "reviews_rest",
+    params: { owner: "acme", repo, number: 42 },
+    query: { page: 2, per_page: 30 },
+    body: null,
   });
   const data = done("reviews", "list_pull_request_reviews", { number: 42, page: 2 }, [
-    mcp([
+    [
       {
         id: 101,
         user: { login: "alice" },
@@ -177,7 +163,7 @@ test("reviews preserve distinct states and redact excerpts", () => {
         commit_id: sha,
         body: "wip",
       },
-    ]),
+    ],
   ]);
   expect(data.reviews.map((r: any) => r.state)).toEqual(["APPROVED", "DISMISSED", "PENDING"]);
   expect(data.reviews[0]).toMatchObject({ id: "101", author: "alice", commit: sha });
@@ -265,7 +251,7 @@ test("review threads group by in_reply_to_id, handle outdated/orphan replies and
 
 test("pull request detail adds review, ref and mergeability fields without changing old fields", () => {
   const old = done("pull", "get_pull_request", { number: 42 }, [
-    mcp({
+    {
       number: 42,
       title: "Fix cart",
       state: "closed",
@@ -279,7 +265,7 @@ test("pull request detail adds review, ref and mergeability fields without chang
       changed_files: 3,
       merge_commit_sha: "a".repeat(40),
       merged_at: "2026-12-02T00:00:00Z",
-    }),
+    },
   ]);
   expect(old).toMatchObject({
     head_sha: "abcdef",
@@ -294,7 +280,7 @@ test("pull request detail adds review, ref and mergeability fields without chang
     mergeable_state: null,
   });
   const detailed = done("pull", "get_pull_request", { number: 42 }, [
-    mcp({
+    {
       number: 42,
       head: { sha: "abcdef", ref: "feature/x" },
       base: { ref: "main" },
@@ -302,7 +288,7 @@ test("pull request detail adds review, ref and mergeability fields without chang
       requested_teams: ["core", "ops"],
       mergeable: null,
       mergeable_state: "unknown",
-    }),
+    },
   ]);
   expect(detailed.requested_reviewers).toHaveLength(10);
   expect(detailed.requested_reviewers[0]).toBe("u0");
