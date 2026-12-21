@@ -2,15 +2,15 @@
 //! Capability discovery here cannot grant tools or load remote instructions.
 use super::{Body, Error, Response, manifest::AuthKind, parse, store, who};
 use crate::broker::mcp::{
-    skill_host,
+    catalog_review, skill_host,
     skill_review::{Installation, Review, uri_name},
 };
-use crate::{ApiError, App, auth, mcp_skill_store as skills};
+use crate::{ApiError, App, auth, broker::Guard as _, mcp_skill_store as skills};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json,
     extract::{Path, State},
-    http::HeaderMap,
+    http::{HeaderMap, header},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -115,17 +115,18 @@ pub(super) async fn annotate(app: &App, response: &mut Value) -> Result<(), ApiE
                 .is_some_and(|auth| auth.kind == AuthKind::ApiKey)
         {
             entry["mcp_skill_preview"] = json!(true);
+            entry["mcp_tool_preview"] = json!(true);
         }
     }
     Ok(())
 }
 
-async fn open(
+async fn transport(
     app: &App,
     actor: Arc<auth::Session>,
     plugin: &str,
     revision: &str,
-) -> Result<(Review<skill_host::Client>, Saved)> {
+) -> Result<(skill_host::Client, Saved)> {
     let found = crate::registry::load(app, None).await?;
     let installed = found.installed.get(plugin).context("inactive MCP plugin")?;
     let entry = found.setup.entry(plugin).context("invalid MCP settings")?;
@@ -152,10 +153,57 @@ async fn open(
         None => broker,
     };
     let client = skill_host::Client::new(broker, plugin.into()).await?;
+    Ok((client, saved))
+}
+
+async fn open(
+    app: &App,
+    actor: Arc<auth::Session>,
+    plugin: &str,
+    revision: &str,
+) -> Result<(Review<skill_host::Client>, Saved)> {
+    let (client, saved) = transport(app, actor, plugin, revision).await?;
     Ok((
         Review::negotiate(client, saved.installation.clone()).await?,
         saved,
     ))
+}
+
+pub(super) async fn catalog(
+    State(app): State<App>,
+    Path(plugin): Path<String>,
+    headers: HeaderMap,
+    body: Body<List>,
+) -> Result<([(header::HeaderName, &'static str); 1], Json<Value>), ApiError> {
+    let actor = read_allowed(&app, &headers).await?;
+    let request = parse(body)?;
+    let catalog = tokio::time::timeout(Duration::from_secs(10), async {
+        let (client, pin) =
+            transport(&app, actor.clone(), &plugin, &request.schema_revision).await?;
+        let items = catalog_review::list(client).await?;
+        let fingerprint = catalog_review::fingerprint(
+            &items,
+            &json!({
+                "installation": pin.installation,
+                "bundle": pin.digest,
+                "setup": pin.schema,
+                "settings_revision": pin.settings_revision,
+                "credential_revision": pin.credential_revision,
+            }),
+        )?;
+        Guard {
+            app: app.clone(),
+            saved: pin,
+            actor,
+        }
+        .check()
+        .await?;
+        Ok::<_, anyhow::Error>(json!({"tools": items, "fingerprint": fingerprint}))
+    })
+    .await
+    .map_err(|_| Error::Unavailable)?
+    .map_err(|_| Error::Unavailable)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(catalog)))
 }
 
 async fn read_allowed(app: &App, headers: &HeaderMap) -> Result<Arc<auth::Session>, ApiError> {

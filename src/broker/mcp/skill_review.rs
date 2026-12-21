@@ -19,6 +19,7 @@ pub const MAX_RESPONSE: usize = 256 * 1024;
 pub enum Request<'a> {
     Discover,
     List(Option<&'a str>),
+    ToolList(Option<&'a str>),
     Get(&'a str),
     Read(&'a str),
 }
@@ -28,6 +29,7 @@ impl Request<'_> {
         match self {
             Self::Discover => "server/discover",
             Self::List(_) => "skills/list",
+            Self::ToolList(_) => "tools/list",
             Self::Get(_) => "skills/get",
             Self::Read(_) => "resources/read",
         }
@@ -35,8 +37,8 @@ impl Request<'_> {
 
     pub fn body(&self, id: u32) -> Value {
         let mut params = match self {
-            Self::Discover | Self::List(None) => json!({}),
-            Self::List(Some(cursor)) => json!({"cursor": cursor}),
+            Self::Discover | Self::List(None) | Self::ToolList(None) => json!({}),
+            Self::List(Some(cursor)) | Self::ToolList(Some(cursor)) => json!({"cursor": cursor}),
             Self::Get(uri) | Self::Read(uri) => json!({"uri": uri}),
         };
         params["_meta"] = json!({
@@ -92,6 +94,40 @@ pub struct Review<T> {
     next: u32,
 }
 
+pub(super) async fn complete(
+    transport: &mut impl ApprovedTransport,
+    request: Request<'_>,
+    id: u32,
+) -> Result<Value> {
+    let bytes = transport
+        .send(request, id)
+        .await
+        .map_err(|_| anyhow::anyhow!("MCP review request failed"))?;
+    ensure!(
+        bytes.len() <= MAX_RESPONSE,
+        "MCP review response exceeds budget"
+    );
+    let mut reply: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("invalid MCP review response"))?;
+    ensure!(
+        reply["jsonrpc"] == "2.0"
+            && reply["id"] == id
+            && reply.get("error").is_none()
+            && reply["result"].is_object(),
+        "invalid MCP review response"
+    );
+    let result = reply["result"].take();
+    ensure!(
+        result["resultType"] == "complete"
+            && result.get("requestState").is_none()
+            && result.get("inputRequests").is_none()
+            && result["ttlMs"].as_u64().is_some()
+            && matches!(result["cacheScope"].as_str(), Some("public" | "private")),
+        "MCP review request did not return a complete snapshot"
+    );
+    Ok(result)
+}
+
 impl<T: ApprovedTransport> Review<T> {
     pub async fn negotiate(transport: T, installation: Installation) -> Result<Self> {
         let mut this = Self {
@@ -117,34 +153,7 @@ impl<T: ApprovedTransport> Review<T> {
     async fn call(&mut self, request: Request<'_>) -> Result<Value> {
         let id = self.next;
         self.next = self.next.checked_add(1).context("MCP request budget")?;
-        let bytes = self
-            .transport
-            .send(request, id)
-            .await
-            .map_err(|_| anyhow::anyhow!("MCP skill request failed"))?;
-        ensure!(
-            bytes.len() <= MAX_RESPONSE,
-            "MCP skill response exceeds budget"
-        );
-        let mut reply: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("invalid MCP skill response"))?;
-        ensure!(
-            reply["jsonrpc"] == "2.0"
-                && reply["id"] == id
-                && reply.get("error").is_none()
-                && reply["result"].is_object(),
-            "invalid MCP skill response"
-        );
-        let result = reply["result"].take();
-        ensure!(
-            result["resultType"] == "complete"
-                && result.get("requestState").is_none()
-                && result.get("inputRequests").is_none()
-                && result["ttlMs"].as_u64().is_some()
-                && matches!(result["cacheScope"].as_str(), Some("public" | "private")),
-            "MCP skill request did not return a complete snapshot"
-        );
-        Ok(result)
+        complete(&mut self.transport, request, id).await
     }
 
     pub async fn list(&mut self) -> Result<Vec<ListedSkill>> {

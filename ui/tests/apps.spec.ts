@@ -1723,3 +1723,53 @@ test("admin approves exact MCP skill text with an existing read prerequisite, th
   await expect(approved).toHaveCount(0);
   await expect(skills.getByRole("status")).toHaveText("Snapshot revoked.");
 });
+
+test("admin previews the MCP tool catalog without granting access", async ({ page, api }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const app = saved();
+  api.set(app);
+  await page.goto("/?app=sample_agent");
+  const catalog = page.getByRole("region", { name: "MCP tool catalog" });
+  await expect(page.getByRole("heading", { name: app.setup.display_name })).toBeVisible();
+  await expect(catalog).toHaveCount(0);
+  api.set({ ...app, mcp_tool_preview: true });
+  await page.reload();
+  await expect(catalog.getByText("Review only", { exact: true })).toBeVisible();
+  const remoteImage = "https://not-fetched.example.test/tool.png";
+  let remoteRequests = 0;
+  await page.route(remoteImage, (route) => {
+    remoteRequests++;
+    return route.abort();
+  });
+  api.expect({
+    path: "apps/setup/sample_agent/mcp-tools/preview",
+    body: { schema_revision: REV },
+    response: {
+      tools: [
+        {
+          name: "list_incidents",
+          description: "List recent incidents in an approved project.",
+          input_schema: { type: "object", properties: { project: { type: "string" } } },
+          untrusted_annotations: { readOnlyHint: true },
+        },
+        {
+          name: "search_deployments",
+          description: `<img src="${remoteImage}">`,
+          input_schema: { type: "object", properties: { term: { type: "string" } } },
+        },
+      ],
+      fingerprint: "a".repeat(64),
+    },
+  });
+  await catalog.getByRole("button", { name: "Discover tools" }).click();
+  await expect(catalog.getByRole("status")).toHaveText("2 tools discovered");
+  await expect(catalog.getByRole("heading", { name: "list_incidents" })).toBeVisible();
+  await expect(catalog.getByLabel("Tool input schema")).toContainText('"project"');
+  await expect(catalog.getByText("Server annotations (unverified)")).toBeVisible();
+  await expect(catalog.getByRole("button", { name: /approve|enable|call/i })).toHaveCount(0);
+  await catalog.screenshot({ path: "test-results/screenshots/mcp-tool-catalog-desktop.png" });
+  await catalog.getByLabel("Inspect a tool").selectOption("search_deployments");
+  await expect(catalog.getByRole("heading", { name: "search_deployments" })).toBeVisible();
+  await expect(catalog.getByText(`<img src="${remoteImage}">`, { exact: true })).toBeVisible();
+  expect(remoteRequests).toBe(0);
+});
