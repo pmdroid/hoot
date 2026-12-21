@@ -566,3 +566,25 @@ async fn cached_schemas_require_the_same_connection_and_dispatcher_grant() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn imported_overlay_does_not_unlock_an_existing_shipped_guide() {
+    let mut offer = paired().offer(&generic::read_only());
+    assert!(!offer.active("memo_fixture_count_words"));
+    let id = uuid::Uuid::new_v4();
+    offer
+        .imports
+        .simulate_load(crate::mcp_skill_store::Snapshot {
+            id,
+            plugin_id: "memo_fixture".into(),
+            uri: "skill://fixture/guide/SKILL.md".into(),
+            name: "guide".into(),
+            description: "Synthetic".into(),
+            sha256: "c".repeat(64),
+            bytes: 1,
+            read_tool: "memo_fixture_count_words".into(),
+            tool_revision: "fixture".into(),
+        });
+    assert!(offer.imported_used());
+    assert!(!offer.active("memo_fixture_count_words"));
+}

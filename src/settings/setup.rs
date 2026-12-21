@@ -16,6 +16,7 @@ use crate::{ApiError, App, auth};
 
 mod host;
 pub(crate) mod manifest;
+mod mcp_skills;
 mod reader;
 mod registration;
 mod shared;
@@ -72,6 +73,14 @@ pub fn routes() -> Router<App> {
         .route("/api/apps/setup", get(describe))
         .route("/api/apps/setup/{plugin}", get(describe_plugin))
         .route("/api/apps/setup/{plugin}/options", post(options))
+        .route(
+            "/api/apps/setup/{plugin}/mcp-skills/list",
+            post(mcp_skills::list),
+        )
+        .route(
+            "/api/apps/setup/{plugin}/mcp-skills/preview",
+            post(mcp_skills::preview),
+        )
         .route("/api/apps/setup/{plugin}/start/{state}", get(shared::start))
         .route(
             "/api/apps/setup/{plugin}/verify-issuer",
@@ -81,6 +90,18 @@ pub fn routes() -> Router<App> {
         .route("/api/apps/setup/{plugin}/test", post(test))
         .route("/api/apps/setup/{plugin}/save", post(save))
         .route("/api/apps/setup/{plugin}/disconnect", post(disconnect))
+        .route(
+            "/api/apps/setup/{plugin}/mcp-skills/approved",
+            get(mcp_skills::approved),
+        )
+        .route(
+            "/api/apps/setup/{plugin}/mcp-skills/approve",
+            post(mcp_skills::approve),
+        )
+        .route(
+            "/api/apps/setup/{plugin}/mcp-skills/revoke",
+            post(mcp_skills::revoke),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
@@ -171,7 +192,11 @@ async fn describe(State(app): State<App>, headers: HeaderMap, query: ScopeQuery)
     let connection = scope(query)?;
     let app = active(app, &connection).await?;
     let store = store::Pg(app.clone());
-    Ok(Json(host(&app, &store).describe(&connection).await?))
+    let mut result = host(&app, &store).describe(&connection).await?;
+    if connection == "shared" {
+        mcp_skills::annotate(&app, &mut result).await?;
+    }
+    Ok(Json(result))
 }
 
 async fn describe_plugin(

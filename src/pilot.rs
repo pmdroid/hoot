@@ -17,6 +17,7 @@ mod checkpoints;
 mod idle;
 mod plans;
 mod projects;
+mod reviews;
 mod scenario;
 mod signals;
 struct Pilot {
@@ -949,6 +950,42 @@ fn batch(calls: &[(&str, Value)]) -> Value {
     json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":calls}})
 }
 impl Pilot {
+    async fn confirm_private_proposal(
+        &self,
+        target: uuid::Uuid,
+        actor: &str,
+        dm: &str,
+    ) -> Result<()> {
+        let (proposal, ts): (Value, String) =
+            sqlx::query_as("SELECT proposal,reply_ts FROM queue_runs WHERE id=$1 AND actor=$2")
+                .bind(target)
+                .bind(actor)
+                .fetch_one(&self.app.db)
+                .await?;
+        assert_eq!(proposal["approval_dm"], dm);
+        crate::slack::commit(&self.app, &json!({
+            "type":"interactive","envelope_id":"picker-write-confirmation","payload":{
+                "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":actor},
+                "container":{"type":"message","channel_id":dm,"is_ephemeral":false,"message_ts":ts},
+                "actions":[{"type":"button","action_id":"hoot_confirm","block_id":format!("proposal:{target}"),"value":target}]
+            }
+        })).await?;
+        let dispatched = self.take(Stage::Read).await?;
+        assert_eq!(
+            dispatched.ts,
+            format!("button:{target}"),
+            "DM confirmation must dispatch only this proposal"
+        );
+        worker::process(&self.app, &dispatched).await?;
+        let update = self.take(Stage::Send).await?;
+        assert_eq!(
+            update.id, dispatched.id,
+            "the same decision owns its delivery"
+        );
+        assert_eq!(update.edit_of, Some(target));
+        worker::process(&self.app, &update).await
+    }
+
     async fn connected(&self) -> Result<()> {
         self.configure(json!({"provider":"linear","key":"fixture-secret-linear:writer"}))
             .await?;
@@ -2762,7 +2799,14 @@ async fn progress_clears_when_synthesis_times_out(db: PgPool) -> Result<()> {
     let mut job = p.take(Stage::Read).await?;
     job.deadline = chrono::Utc::now() + chrono::Duration::seconds(6);
     worker::process(&p.app, &job).await?;
-    assert_eq!(*p.slack.labels.lock().unwrap(), ["is working…", ""]);
+    let labels = p.slack.labels.lock().unwrap();
+    assert_eq!(labels.first().map(String::as_str), Some("is working…"));
+    assert_eq!(labels.last().map(String::as_str), Some(""));
+    assert!(
+        labels[1..labels.len() - 1]
+            .iter()
+            .all(|label| label == "is reviewing the question and evidence…")
+    );
     assert_eq!(p.slack.acknowledgements.lock().unwrap().len(), 1);
     Ok(())
 }

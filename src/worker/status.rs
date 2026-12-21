@@ -67,32 +67,51 @@ pub(crate) async fn set(app: &App, job: &Job, state: &str) {
     set_with(app, job, state, None).await;
 }
 
-/// Update the persisted last-written state after the legacy/current label path
-/// already delivered the native status. No extra Slack call.
-pub(crate) async fn note(app: &App, job: &Job, state: &str) {
-    let _ = sqlx::query(
-        "INSERT INTO slack_thread_status(team_id,generation,channel,root,status,updated_at)
-         VALUES($1,$2,$3,$4,$5,clock_timestamp())
-         ON CONFLICT(team_id,generation,channel,root) DO UPDATE
-           SET status=excluded.status,claim=NULL,claim_until=NULL,updated_at=clock_timestamp()",
+/// Content-free stages use the same lease as lifecycle writes.
+pub(super) async fn phase(app: &App, job: &Job, label: &str) -> bool {
+    let state = if label.is_empty() {
+        "active"
+    } else {
+        "processing"
+    };
+    matches!(
+        write_once(app, job, state, Some(label)).await,
+        Write::Confirmed | Write::Unchanged
     )
-    .bind(&job.team_id)
-    .bind(job.generation)
-    .bind(&job.channel)
-    .bind(&job.root)
-    .bind(state)
-    .execute(&app.db)
-    .await;
+}
+
+enum Write {
+    Confirmed,
+    Unchanged,
+    Busy,
+    Unconfirmed,
 }
 
 async fn set_with(app: &App, job: &Job, state: &str, exclude: Option<Uuid>) {
+    let attempt = write_once(app, job, state, None).await;
+    if matches!(attempt, Write::Unconfirmed | Write::Busy) {
+        // A timeout is ambiguous. Keep its claim as a short cooldown so a
+        // duplicate caller cannot hammer Slack or treat the state as confirmed.
+        // Try only once, and retry the *current* desired state, not the old one.
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        let next = desired(app, job, exclude).await;
+        let _ = write_once(app, job, next, None).await;
+    } else if matches!(attempt, Write::Confirmed) {
+        let next = desired(app, job, exclude).await;
+        if next != state {
+            let _ = write_once(app, job, next, None).await;
+        }
+    }
+}
+
+async fn write_once(app: &App, job: &Job, state: &str, label: Option<&str>) -> Write {
     if !matches!(state, "active" | "processing" | "suspended") {
-        return;
+        return Write::Busy;
     }
     let token = Uuid::new_v4();
     let mut tx = match app.db.begin().await {
         Ok(tx) => tx,
-        Err(_) => return,
+        Err(_) => return Write::Busy,
     };
     let existing: Option<(String, Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>)> =
         sqlx::query_as(
@@ -110,11 +129,11 @@ async fn set_with(app: &App, job: &Job, state: &str, exclude: Option<Uuid>) {
     if let Some((old, claim, until)) = existing {
         if claim.is_some() && until.is_some_and(|u| u > chrono::Utc::now()) {
             let _ = tx.commit().await;
-            return;
+            return Write::Busy;
         }
-        if old == state && claim.is_none() {
+        if old == state && claim.is_none() && label.is_none() {
             let _ = tx.commit().await;
-            return;
+            return Write::Unchanged;
         }
         let updated = sqlx::query(
             "UPDATE slack_thread_status SET status=$5,claim=$6,
@@ -133,7 +152,7 @@ async fn set_with(app: &App, job: &Job, state: &str, exclude: Option<Uuid>) {
         .await;
         if !matches!(updated, Ok(r) if r.rows_affected() == 1) {
             let _ = tx.commit().await;
-            return;
+            return Write::Busy;
         }
     } else if sqlx::query(
         "INSERT INTO slack_thread_status(team_id,generation,channel,root,status,claim,claim_until)
@@ -150,13 +169,20 @@ async fn set_with(app: &App, job: &Job, state: &str, exclude: Option<Uuid>) {
     .is_err()
     {
         let _ = tx.commit().await;
-        return;
+        return Write::Busy;
     }
     if tx.commit().await.is_err() {
-        return;
+        return Write::Busy;
     }
-    let result = timeout(Duration::from_secs(1), app.slack.agent_status(job, state)).await;
-    if !matches!(result, Ok(Ok(()))) {
+    let result = timeout(Duration::from_secs(1), async {
+        match label {
+            Some(label) => app.slack.working(job, label).await,
+            None => app.slack.agent_status(job, state).await,
+        }
+    })
+    .await;
+    let confirmed = matches!(result, Ok(Ok(())));
+    if !confirmed {
         tracing::debug!(
             event = "slack.session_status",
             outcome = "unavailable",
@@ -165,8 +191,13 @@ async fn set_with(app: &App, job: &Job, state: &str, exclude: Option<Uuid>) {
             "session status unavailable"
         );
     }
+    // A non-null claim never represents a confirmed state, even when its
+    // cooldown has expired. Fence all completions by the exact claim.
     let _ = sqlx::query(
-        "UPDATE slack_thread_status SET claim=NULL,claim_until=NULL,updated_at=clock_timestamp()
+        "UPDATE slack_thread_status
+         SET claim=CASE WHEN $6 THEN NULL ELSE claim END,
+             claim_until=CASE WHEN $6 THEN NULL ELSE clock_timestamp()+interval '500 milliseconds' END,
+             updated_at=clock_timestamp()
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND claim=$5",
     )
     .bind(&job.team_id)
@@ -174,10 +205,12 @@ async fn set_with(app: &App, job: &Job, state: &str, exclude: Option<Uuid>) {
     .bind(&job.channel)
     .bind(&job.root)
     .bind(token)
+    .bind(confirmed)
     .execute(&app.db)
     .await;
-    let next = desired(app, job, exclude).await;
-    if next != state {
-        Box::pin(set_with(app, job, next, exclude)).await;
+    if confirmed {
+        Write::Confirmed
+    } else {
+        Write::Unconfirmed
     }
 }
