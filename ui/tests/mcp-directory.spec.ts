@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { mcpDirectory, starterById } from "../src/mcp-directory";
+import { mcpDirectory, starterById, validateMcpDirectory } from "../src/mcp-directory";
 
 test("the MCP directory has only reviewed starter entries and inert presentation data", () => {
   expect(mcpDirectory.map(({ id }) => id)).toEqual([
@@ -68,4 +68,27 @@ test("MCP presets keep credential headers and regional destinations explicit", (
   expect(headers("github")).toEqual([["Authorization", "Bearer "]]);
   expect(headers("sentry")).toEqual([["Authorization", "Sentry-Bearer "]]);
   expect(headers("exa")).toEqual([["x-api-key", ""]]);
+});
+
+test("future MCP directory seeds reject unsafe URLs, markup, auth and duplicate IDs", () => {
+  const starter = starterById("linear");
+  expect(starter).toBeDefined();
+  if (!starter) return;
+  const unsafe = [
+    { ...starter, docsUrl: "javascript:alert(1)" },
+    { ...starter, endpoints: [{ label: "Untrusted", url: "https://token@example.test/mcp" }] },
+    {
+      ...starter,
+      endpoints: [{ label: "Untrusted", url: "https://example.test/mcp?token=unsafe" }],
+    },
+    { ...starter, icon: { path: "<svg onload=alert(1)>", color: "#123456" } },
+    {
+      ...starter,
+      auth: [
+        { kind: "headers", id: "bad", label: "API", fields: [{ name: "X-Bad\n", label: "Key" }] },
+      ],
+    },
+  ];
+  expect(validateMcpDirectory(unsafe)).toEqual([]);
+  expect(validateMcpDirectory([starter, starter, ...unsafe])).toEqual([starter]);
 });
