@@ -746,12 +746,12 @@ answers or delivery receipts.
 
 ### Native MCP channel writes
 
-Migration 0089 adds a write switch to each channel's native MCP grant. It is
+Migration 0090 adds a write switch to each channel's native MCP grant. It is
 off for every existing grant, so nothing new runs until an administrator turns
 it on. Approved writes run as the connection's shared account and go through
 the channel write policy and the existing confirmation card; receipts use the
 existing `plugin_write_receipts` table. The runtime role needs only the new
 `hoot_native_mcp_live_write` function privilege in the grant block above.
-Stop newer replicas before `migrations/rollback/0089_native_mcp_channel_writes.sql`;
+Stop newer replicas before `migrations/rollback/0090_native_mcp_channel_writes.sql`;
 the rollback removes the switch and the function, and pending native write
 confirmations then abort without contacting the server.
