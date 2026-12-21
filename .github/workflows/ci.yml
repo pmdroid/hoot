@@ -149,6 +149,11 @@ jobs:
         run: cargo test --locked --all-features --lib -- --ignored requester_choice_continues_same_run_but_does_not_approve_the_write plugin_choice_fallback_stays_private linear_preview_keeps_project_choice_while_waiting_for_team
       - name: Check channel network restrictions against PostgreSQL
         run: cargo test --locked --all-features --lib -- --ignored network_restrictions
+      - name: Check isolated Linear member authorization
+        run: |
+          bun test plugins/linear
+          cargo test --locked --all-features --lib settings::personal_oauth::tests
+          cargo test --locked --all-features --lib -- --ignored personal_grants_are_encrypted_bound_and_single_use personal_write_spends_receipt_once_and_binds_exact_operation member_start_is_distinct_from_shared_admin_and_callback_is_private staged_linear_handoff_uses_personal_actor_and_records_verified_origin
       - name: Check admin MCP skill discovery and preview
         run: |
           cargo test --locked --test mcp_skill_review

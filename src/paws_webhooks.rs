@@ -18,6 +18,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod handoff_origin;
+mod record_linear_origin;
+pub(crate) use record_linear_origin::{
+    LinearOrigin, LinearOriginBinding, record_linear_origin, require_origin_binding,
+};
 pub(crate) mod setup;
 
 const SUB: &str = "paws-webhook-subscription";
@@ -777,4 +781,14 @@ mod tests {
         assert_eq!(out.status(), StatusCode::OK);
         assert_eq!(out.headers()[CHALLENGE], "probe-1234");
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn paired_origin_fixture_for_linear(app: &App) -> (Uuid, String, Uuid) {
+    let s = Settings {
+        project: None,
+        ..tests::settings()
+    };
+    let id = setup::paired_origin_fixture(app, &s).await;
+    (id, s.workspace, Uuid::from_u128(106))
 }

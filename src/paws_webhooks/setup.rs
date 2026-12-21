@@ -437,6 +437,51 @@ pub(super) async fn cleanup(app: &App) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct CurrentOriginBinding {
+    pub settings: Settings,
+    pub revision: i64,
+}
+
+pub(super) async fn current_binding(app: &App, id: Uuid) -> Result<CurrentOriginBinding> {
+    anyhow::ensure!(
+        app.paws_notifications.is_none(),
+        "use a paired notification binding"
+    );
+    let binding = load(app, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("notification binding is unavailable"))?;
+    anyhow::ensure!(
+        binding.callback == callback(app, id).map_err(|_| anyhow::anyhow!("callback changed"))?,
+        "notification callback changed"
+    );
+    let settings = binding
+        .active(app)?
+        .ok_or_else(|| anyhow::anyhow!("notification binding is unverified"))?;
+    let revision = binding
+        .subscription_revision
+        .ok_or_else(|| anyhow::anyhow!("missing subscription revision"))?;
+    Ok(CurrentOriginBinding { settings, revision })
+}
+
+#[cfg(test)]
+pub(super) async fn paired_origin_fixture(app: &App, s: &Settings) -> Uuid {
+    let id = Uuid::new_v4();
+    let hook = callback(app, id).unwrap();
+    let key = visuals::seal(&app.config, id, &purpose(&s.origin, 1), s.key.as_bytes()).unwrap();
+    sqlx::raw_sql("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
+        VALUES('T1','paws',encode(sha256('paws-fixture'::bytea),'hex'),'paws-fixture','fixture','return-fixture','embedded',true,'{}');
+        INSERT INTO plugin_installations(team_id,plugin_id,digest,revision,epoch,state)
+        VALUES('T1','paws',encode(sha256('paws-fixture'::bytea),'hex'),1,1,'enabled');")
+        .execute(&app.db).await.unwrap();
+    sqlx::query("INSERT INTO paws_webhook_bindings
+        (team_id,generation,id,plugin_revision,origin,callback,setup_digest,key_id,sealed_signer,plugin_id,subscription,workspace_id,project_id,subscription_revision)
+        VALUES($1,$2,$3,1,$4,$5,repeat('a',64),$6,$7,'paws',$8,$9,$10,9)")
+        .bind(&app.config.team_id).bind(app.config.generation).bind(id)
+        .bind(&s.origin).bind(&hook).bind(&app.config.key_id).bind(key)
+        .bind(&s.subscription).bind(&s.workspace).bind(&s.project)
+        .execute(&app.db).await.unwrap();
+    id
+}
 pub(super) async fn still_active(app: &App, id: Uuid, scope: &str) -> Result<bool> {
     if app.paws_notifications.is_some() {
         return Ok(false);

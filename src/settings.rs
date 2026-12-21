@@ -34,9 +34,12 @@ mod native_mcp;
 mod native_mcp_approvals;
 mod native_mcp_oauth;
 mod oauth;
+mod personal_grants;
+pub(crate) mod personal_oauth;
 #[cfg(test)]
 pub(crate) use oauth::expire_fixture as expire_oauth_fixture;
 pub(crate) use oauth::{AuthorizationFailure as OAuthAuthorizationFailure, RefreshRejected};
+pub(crate) use personal_oauth::PersonalOAuthConfig;
 pub mod setup;
 mod vault;
 // The legacy schema has one site-scoped key pair. Keep the slot bound
@@ -61,6 +64,14 @@ pub fn routes() -> Router<App> {
             .route(&format!("/auth/{id}/callback"), get(oauth::callback));
     }
     routes
+        .route(
+            "/api/me/plugins/{provider}/authorize",
+            post(personal_oauth::start),
+        )
+        .route(
+            "/auth/me/plugins/{provider}/callback",
+            get(personal_oauth::callback),
+        )
         .route("/api/github/authorize", post(oauth::github_start))
         .route("/auth/github/callback", get(oauth::github_callback))
         .route("/api/plugins/{plugin}/authorize", post(grants::start))

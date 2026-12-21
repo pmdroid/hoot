@@ -28,6 +28,8 @@ pub(crate) mod manifest;
 pub(crate) mod mcp;
 pub(crate) mod oauth;
 pub(crate) mod paws;
+#[allow(dead_code, reason = "personal OAuth is not routed yet")]
+pub(crate) mod personal_oauth;
 pub(crate) mod policy;
 pub(crate) mod principal;
 pub(crate) mod scoped;

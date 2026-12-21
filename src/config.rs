@@ -136,6 +136,7 @@ pub struct Config {
     pub bot_token: String,
     pub client_id: String,
     pub linear_client: Option<(String, String)>,
+    pub(crate) personal_oauth: Option<crate::settings::PersonalOAuthConfig>,
     pub github_app: Option<GithubApp>,
     pub github_client: Option<(String, String)>,
     pub client_secret: String,
@@ -211,6 +212,7 @@ impl Config {
                     required("LINEAR_CLIENT_SECRET")?,
                 )),
             },
+            personal_oauth: crate::settings::PersonalOAuthConfig::from_env()?,
             github_app: GithubApp::from_env()?,
             mcp_reads: crate::broker::mcp::reads::policy(
                 &env::var("HOOT_MCP_READS").unwrap_or_else(|_| "{}".into()),
