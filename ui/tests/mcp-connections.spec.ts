@@ -127,6 +127,29 @@ async function dashboard(
       return route.fulfill({ json: { version: 1, connection: "shared", plugins: [] } });
     if (pathname === "/api/apps/mcp-starters" && request.method() === "GET")
       return route.fulfill({ json: { starters } });
+    if (pathname === oauthPath + "/discover" && request.method() === "POST") {
+      expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      const body = request.postDataJSON();
+      if (body.resource === "https://example.test/mcp") {
+        return route.fulfill({
+          json: {
+            resource: body.resource,
+            issuer: "https://oauth.example.test/",
+            authorization_endpoint: "https://oauth.example.test/authorize",
+            token_endpoint: "https://oauth.example.test/token",
+            resource_metadata_url: "https://example.test/metadata",
+            scopes_supported: ["read:docs", "read:search"],
+          },
+        });
+      }
+      return route.fulfill({
+        status: 400,
+        json: {
+          error:
+            "Allow https://oauth.example.test in Network restrictions, then retry OAuth discovery.",
+        },
+      });
+    }
     if (pathname === oauthPath) {
       if (!withOAuth) return route.fulfill({ status: 404, json: { error: "Unavailable" } });
       const template = "https://hoot.local/auth/mcp/{id}/callback";
@@ -457,6 +480,52 @@ test("regional Datadog and its two header presets stay distinct", async ({ page 
     { path: path + "/" + id + "/discover", body: { revision: 1 } },
   ]);
   expect(log.errors).toEqual([]);
+});
+
+test("discovers OAuth metadata before choosing scopes or registering a public client", async ({
+  page,
+}) => {
+  const log = await dashboard(page, true, true);
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await dialog.getByLabel("Connection name").fill("Example OAuth");
+  await dialog.getByLabel("Server URL").fill("https://example.test/mcp");
+  await dialog.getByLabel("Authentication").selectOption("oauth");
+  await dialog.getByRole("button", { name: "Set up OAuth app" }).click();
+  await dialog.getByRole("button", { name: "Discover OAuth settings" }).click();
+  await expect(dialog.getByLabel("Authorization endpoint")).toHaveValue(
+    "https://oauth.example.test/authorize",
+  );
+  await expect(dialog.getByLabel("Scopes", { exact: true })).toHaveValue("");
+  await expect(dialog.getByRole("checkbox", { name: "read:docs" })).not.toBeChecked();
+  expect(log.writes).toHaveLength(0);
+  await dialog.getByRole("checkbox", { name: "read:docs" }).check();
+  await dialog.getByLabel("Public client ID").fill("example-public-client");
+  await dialog.getByLabel("OAuth app name").fill("Example public client");
+  if (process.env.HOOT_DISCOVER_MCP_OAUTH_SHOT)
+    await page.screenshot({ path: process.env.HOOT_DISCOVER_MCP_OAUTH_SHOT });
+  await dialog.getByRole("button", { name: "Save OAuth app" }).click();
+  await expect(dialog.getByLabel("Registered OAuth app")).toBeVisible();
+  expect(log.writes[0]?.body).toMatchObject({
+    application: {
+      scopes: ["read:docs"],
+      resource_metadata_url: "https://example.test/metadata",
+    },
+  });
+});
+
+test("keeps manual setup usable when OAuth discovery is blocked", async ({ page }) => {
+  await dashboard(page, true, true);
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await dialog.getByLabel("Server URL").fill("https://other.example.test/mcp");
+  await dialog.getByLabel("Authentication").selectOption("oauth");
+  await dialog.getByRole("button", { name: "Set up OAuth app" }).click();
+  await dialog.getByRole("button", { name: "Discover OAuth settings" }).click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Allow https://oauth.example.test in Network restrictions",
+  );
+  await expect(dialog.getByLabel("Issuer URL")).toBeEditable();
 });
 
 test("sets up a manual OAuth client without leaving Add MCP server", async ({ page }) => {

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { ApiError } from "./api";
 import { StatusPill } from "./controls";
 import { useDashboard } from "./shared";
 
@@ -74,6 +75,37 @@ function callbackUrl(template: unknown, id: string) {
   return httpsOAuthUrl(template.replace("{id}", id));
 }
 
+type DiscoveredOAuth = {
+  resource: string;
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  resource_metadata_url?: string;
+  scopes_supported: string[];
+};
+
+function discoveredOAuth(value: unknown, resource: string): DiscoveredOAuth {
+  if (!value || typeof value !== "object") throw new Error("Invalid OAuth metadata");
+  const row = value as Partial<DiscoveredOAuth>;
+  if (
+    row.resource !== resource ||
+    !httpsOAuthUrl(row.issuer) ||
+    !httpsOAuthUrl(row.authorization_endpoint) ||
+    !httpsOAuthUrl(row.token_endpoint) ||
+    (row.resource_metadata_url != null && !httpsOAuthUrl(row.resource_metadata_url)) ||
+    !Array.isArray(row.scopes_supported) ||
+    row.scopes_supported.length > 48 ||
+    !row.scopes_supported.every(
+      (scope) =>
+        typeof scope === "string" &&
+        /^[!#-\x5B\x5D-~]{1,128}$/.test(scope) &&
+        scope !== "offline_access",
+    )
+  )
+    throw new Error("Invalid OAuth metadata");
+  return row as DiscoveredOAuth;
+}
+
 type OAuthMeta = { redirect_uri_template: string; applications: OAuthApp[] };
 
 export function useNativeMcpOAuth(enabled: boolean) {
@@ -128,10 +160,51 @@ export function McpOAuthApps({
   const [draft, setDraft] = useState<string>(() => (inline ? crypto.randomUUID() : ""));
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [discovered, setDiscovered] = useState<DiscoveredOAuth>();
+  const [issuerValue, setIssuer] = useState("");
+  const [authorizeValue, setAuthorize] = useState("");
+  const [tokenValue, setToken] = useState("");
+  const [scopeValue, setScopes] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus(), [draft]);
   const config = model.data;
   const redirect = config && draft ? callbackUrl(config.redirect_uri_template, draft) : undefined;
+
+  function resetDiscovery() {
+    setDiscovered(undefined);
+    setIssuer("");
+    setAuthorize("");
+    setToken("");
+    setScopes("");
+  }
+
+  function discover(form: HTMLFormElement | null) {
+    if (!form || busy) return;
+    const url = httpsOAuthUrl(String(new FormData(form).get("resource") ?? "").trim());
+    if (!url) {
+      setError("Enter the exact HTTPS server URL before looking for OAuth settings.");
+      return;
+    }
+    const resource = new URL(url).href;
+    setError("");
+    void write(async () => {
+      const preview = discoveredOAuth(
+        await request<unknown>(api + "/discover", { resource }),
+        resource,
+      );
+      setDiscovered(preview);
+      setIssuer(preview.issuer);
+      setAuthorize(preview.authorization_endpoint);
+      setToken(preview.token_endpoint);
+      setScopes("");
+    }).catch((failure: unknown) => {
+      setError(
+        failure instanceof ApiError && failure.status === 400
+          ? failure.message
+          : "OAuth discovery was unavailable. You can enter the settings manually.",
+      );
+    });
+  }
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -168,7 +241,16 @@ export function McpOAuthApps({
         id: draft,
         display_name,
         resource,
-        application: { issuer, authorization_endpoint, token_endpoint, client_id, scopes },
+        application: {
+          issuer,
+          authorization_endpoint,
+          token_endpoint,
+          client_id,
+          scopes,
+          ...(discovered?.resource === resource && discovered?.resource_metadata_url
+            ? { resource_metadata_url: discovered.resource_metadata_url }
+            : {}),
+        },
       });
       const app = appRecord(output);
       if (
@@ -236,6 +318,7 @@ export function McpOAuthApps({
             type="button"
             disabled={busy}
             onClick={() => {
+              resetDiscovery();
               setDraft(crypto.randomUUID());
               setMessage("");
             }}
@@ -266,27 +349,93 @@ export function McpOAuthApps({
                 maxLength={fieldLimit}
                 defaultValue={inline?.resource}
                 readOnly={!!inline}
+                onChange={resetDiscovery}
                 placeholder="https://mcp.example.com/mcp"
               />
             </label>
+            <div className="tight">
+              <button
+                className="button"
+                type="button"
+                onClick={(event) => discover(event.currentTarget.form)}
+              >
+                Discover OAuth settings
+              </button>
+              {discovered && (
+                <p role="status">Review the advertised endpoints below. No scopes were selected.</p>
+              )}
+              <small>You can also enter the provider’s public client settings manually.</small>
+            </div>
             <label>
-              Issuer URL <input type="url" name="issuer" required maxLength={fieldLimit} />
+              Issuer URL{" "}
+              <input
+                type="url"
+                name="issuer"
+                required
+                maxLength={fieldLimit}
+                value={issuerValue}
+                onChange={(event) => setIssuer(event.target.value)}
+              />
             </label>
             <label>
               Authorization endpoint{" "}
-              <input type="url" name="authorization_endpoint" required maxLength={fieldLimit} />
+              <input
+                type="url"
+                name="authorization_endpoint"
+                required
+                maxLength={fieldLimit}
+                value={authorizeValue}
+                onChange={(event) => setAuthorize(event.target.value)}
+              />
             </label>
             <label>
               Token endpoint{" "}
-              <input type="url" name="token_endpoint" required maxLength={fieldLimit} />
+              <input
+                type="url"
+                name="token_endpoint"
+                required
+                maxLength={fieldLimit}
+                value={tokenValue}
+                onChange={(event) => setToken(event.target.value)}
+              />
             </label>
             <label>
               Public client ID{" "}
               <input name="client_id" required autoComplete="off" maxLength={256} />
             </label>
             <label>
-              Scopes <input name="scopes" maxLength={1024} placeholder="read:docs read:search" />
+              Scopes{" "}
+              <input
+                name="scopes"
+                maxLength={1024}
+                placeholder="read:docs read:search"
+                value={scopeValue}
+                onChange={(event) => setScopes(event.target.value)}
+              />
             </label>
+            {discovered && discovered.scopes_supported.length > 0 && (
+              <fieldset className="stack">
+                <legend>Advertised scopes</legend>
+                {discovered.scopes_supported.map((scope) => (
+                  <label key={scope}>
+                    <input
+                      type="checkbox"
+                      checked={scopeValue.split(/\s+/).includes(scope)}
+                      onChange={(event) => {
+                        const selected = scopeValue
+                          .split(/\s+/)
+                          .filter(Boolean)
+                          .filter((item) => item !== scope);
+                        setScopes(
+                          (event.target.checked ? [...selected, scope] : selected).join(" "),
+                        );
+                      }}
+                    />
+                    {scope}
+                  </label>
+                ))}
+              </fieldset>
+            )}
             <p className="muted">
               Enter only the scopes the server needs. This connection has no refresh token and
               expires within one hour.

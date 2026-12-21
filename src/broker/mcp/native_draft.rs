@@ -264,6 +264,24 @@ impl PinnedTarget {
         Ok(StreamableHttpClientTransport::with_client(client, config))
     }
 
+    /// Credentials-free probe of the reviewed resource; never read its body.
+    pub(crate) async fn oauth_challenge(&self) -> Result<Option<String>> {
+        let client = self.build_client(HeaderMap::new(), Duration::from_secs(3))?;
+        let response = client
+            .get(self.endpoint().clone())
+            .header(
+                mcp_http::header::ACCEPT,
+                "application/json, text/event-stream",
+            )
+            .send()
+            .await
+            .context("OAuth challenge unavailable")?;
+        if response.status() != mcp_http::StatusCode::UNAUTHORIZED {
+            return Ok(None);
+        }
+        super::native_oauth::advertised_resource_metadata(response.headers())
+    }
+
     pub(crate) async fn oauth_json(
         &self,
         form: Option<&str>,
