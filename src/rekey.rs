@@ -448,13 +448,6 @@ impl std::fmt::Display for Report {
                 list(&expiring)
             )?;
         }
-        if self.unreadable() > 0 {
-            writeln!(
-                f,
-                "{} rows cannot be opened with any configured key.",
-                self.unreadable()
-            )?;
-        }
         Ok(())
     }
 }
