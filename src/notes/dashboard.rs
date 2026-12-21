@@ -1,4 +1,6 @@
-use super::{Change, Document, Error, Scope, lock_channel, lock_workspace};
+use super::{
+    Author, Change, Document, Error, HISTORY, Scope, Source, lock_channel, lock_workspace,
+};
 use crate::{ApiError, App, auth};
 use axum::{
     Json, Router,
@@ -15,6 +17,7 @@ pub(crate) fn routes() -> Router<App> {
             "/api/channels/{channel}/memory-document",
             get(read).put(write),
         )
+        .route("/api/channels/{channel}/memory-changes", get(changes))
 }
 
 #[derive(Serialize)]
@@ -35,6 +38,27 @@ struct View {
     can_edit: bool,
     #[serde(flatten)]
     document: Document,
+}
+
+/// One saved change. It carries no document text.
+#[derive(Serialize, sqlx::FromRow)]
+struct Entry {
+    revision: i64,
+    at: chrono::DateTime<chrono::Utc>,
+    /// The Slack user who saved it in the dashboard or approved Hoot's draft.
+    actor: String,
+    /// `dashboard` or `approved_draft`.
+    source: String,
+    /// `replace`, `append` or `edit`.
+    kind: String,
+    bytes_before: i32,
+    bytes_after: i32,
+}
+
+#[derive(Serialize)]
+struct History {
+    channel: String,
+    changes: Vec<Entry>,
 }
 
 #[derive(Deserialize)]
@@ -144,15 +168,48 @@ async fn write(
     lock_channel(&app, &mut tx, &id, channel_revision)
         .await
         .map_err(problem)?;
+    let author = Author {
+        actor: &actor,
+        source: Source::Dashboard,
+        kind: "replace",
+    };
+    let change = Change::Replace(&input.markdown);
     let document = scope
-        .change(
-            &app,
-            &mut tx,
-            input.revision,
-            Change::Replace(&input.markdown),
-        )
+        .change_by(&app, &mut tx, input.revision, change, Some(author))
         .await
         .map_err(problem)?;
     tx.commit().await?;
     Ok(view(id, name, document))
+}
+
+/// Recent changes to this channel's document, newest first, for anyone who
+/// can read the document.
+async fn changes(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<History>, ApiError> {
+    let actor = auth::member_actor(&app, &headers, false).await?;
+    let (scope, _, channel_revision) = channel(&app, &actor, &id).await?;
+    let mut tx = app.db.begin().await?;
+    lock_workspace(&app, &mut tx).await.map_err(problem)?;
+    lock_channel(&app, &mut tx, &id, channel_revision)
+        .await
+        .map_err(problem)?;
+    let changes = sqlx::query_as(
+        "SELECT revision,created_at AS at,actor,source,kind,bytes_before,bytes_after
+         FROM memory_changes WHERE team_id=$1 AND generation=$2 AND scope_key=$3
+         ORDER BY revision DESC LIMIT $4",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(&scope.key)
+    .bind(HISTORY)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(History {
+        channel: id,
+        changes,
+    }))
 }

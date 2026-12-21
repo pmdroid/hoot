@@ -47,7 +47,7 @@ Hoot uses one shared OpenRouter key and one selected model for the Slack channel
 
 ## Memory and model context
 
-Hoot can include the current channel’s bounded `MEMORY.md` as untrusted context in the normal chat request. It does not make a separate extraction, consolidation, embedding or vector-search call. Memory cannot change permissions or approvals. Keep aggregate model spend capped with the workspace key limit. See the [installation guide](installation.md) for storage and rollout.
+Hoot can include the current channel’s bounded `MEMORY.md` in the normal chat request as quoted notes, marked as data and never as instructions, approval or proof. It does not make a separate extraction, consolidation, embedding or vector-search call. Memory cannot change permissions or approvals. Keep aggregate model spend capped with the workspace key limit. See the [installation guide](installation.md) for storage and rollout.
 
 ## Investigation limits
 

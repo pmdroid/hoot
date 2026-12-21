@@ -270,6 +270,9 @@ pub(crate) async fn stage_run(
             .as_str()
             .context("plugin proposal summary")?
             .to_owned(),
+        // The exact lines the approval would change, opened from the sealed draft.
+        Action::Memory(_) => crate::notes::draft::card_text(app, j, &target)
+            .map_err(|_| anyhow::anyhow!("invalid memory draft"))?,
         _ => anyhow::bail!("invalid proposal"),
     };
     let always = if let Action::Plugin(call) = &a {
@@ -534,6 +537,8 @@ pub(crate) enum Outcome {
         at: chrono::DateTime<chrono::Utc>,
     },
     Configured,
+    /// An approved change to the channel's MEMORY.md was saved.
+    Remembered,
     BehaviorConfigured {
         summary: String,
     },
@@ -704,6 +709,15 @@ async fn apply_inner(
                 Outcome::Changed
             },
         );
+    }
+    // Saved only for the requester's own confirmation and only while the
+    // document is still at the revision the card was made from.
+    if let Action::Memory(_) = &a {
+        return Ok(match crate::notes::draft::confirm(app, j, target).await {
+            Ok(_) => Outcome::Remembered,
+            Err(crate::notes::Error::Storage) => Outcome::Failed,
+            Err(_) => Outcome::Changed,
+        });
     }
     let Action::Plugin(call) = &a else {
         let summary = configure(app, j, &a, target).await?;

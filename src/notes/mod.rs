@@ -1,11 +1,12 @@
 //! A host-scoped Markdown document, not a collection of entries.
 pub(crate) mod dashboard;
+pub(crate) mod draft;
 pub(crate) mod links;
 mod personal;
 
 pub(crate) use personal::direct_message;
 
-use crate::{App, Job, Operation};
+use crate::{App, Job};
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
@@ -56,6 +57,37 @@ pub(crate) enum Change<'a> {
     Edit { old: &'a str, new: &'a str },
 }
 
+impl Change<'_> {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Replace(_) => "replace",
+            Self::Append(_) => "append",
+            Self::Edit { .. } => "edit",
+        }
+    }
+}
+
+/// How many changes the dashboard keeps for each document.
+const HISTORY: i64 = 50;
+
+/// The path a recorded change to a channel document took.
+#[derive(Clone, Copy)]
+pub(crate) enum Source {
+    /// A member saved the document in the dashboard.
+    Dashboard,
+    /// Hoot drafted the change and the requester approved its card in Slack.
+    ApprovedDraft,
+}
+
+/// Who a change to a channel document is recorded for.
+pub(crate) struct Author<'a> {
+    /// The Slack user who saved or approved it.
+    pub(crate) actor: &'a str,
+    pub(crate) source: Source,
+    /// The change as the person saw it: replace, append or edit.
+    pub(crate) kind: &'a str,
+}
+
 fn tagged(app: &App, value: impl Serialize) -> Result<Vec<u8>> {
     let mut mac =
         <Hmac<sha2::Sha256> as Mac>::new_from_slice(&app.config.key).map_err(|_| Error::Storage)?;
@@ -93,30 +125,34 @@ impl Scope {
     }
 
     fn seal(&self, app: &App, revision: i64, markdown: &str) -> Result<Vec<u8>> {
-        let aad = tagged(app, ("document", &app.config.key_id, &self.key, revision))?;
+        self.seal_as(app, "document", revision, markdown.as_bytes())
+    }
+
+    /// `label` keeps a stored document and a pending draft from standing in
+    /// for each other.
+    fn seal_as(&self, app: &App, label: &str, revision: i64, msg: &[u8]) -> Result<Vec<u8>> {
+        let aad = tagged(app, (label, &app.config.key_id, &self.key, revision))?;
         let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
         let mut sealed = nonce.to_vec();
         sealed.extend(
             XChaCha20Poly1305::new((&app.config.key).into())
-                .encrypt(
-                    &nonce,
-                    Payload {
-                        msg: markdown.as_bytes(),
-                        aad: &aad,
-                    },
-                )
+                .encrypt(&nonce, Payload { msg, aad: &aad })
                 .map_err(|_| Error::Storage)?,
         );
         Ok(sealed)
     }
 
     fn open(&self, app: &App, revision: i64, sealed: &[u8]) -> Result<String> {
-        let aad = tagged(app, ("document", &app.config.key_id, &self.key, revision))?;
-        let (nonce, msg) = sealed.split_at_checked(24).ok_or(Error::Storage)?;
-        let bytes = XChaCha20Poly1305::new((&app.config.key).into())
-            .decrypt(XNonce::from_slice(nonce), Payload { msg, aad: &aad })
-            .map_err(|_| Error::Storage)?;
+        let bytes = self.open_as(app, "document", revision, sealed)?;
         String::from_utf8(bytes).map_err(|_| Error::Storage)
+    }
+
+    fn open_as(&self, app: &App, label: &str, revision: i64, sealed: &[u8]) -> Result<Vec<u8>> {
+        let aad = tagged(app, (label, &app.config.key_id, &self.key, revision))?;
+        let (nonce, msg) = sealed.split_at_checked(24).ok_or(Error::Storage)?;
+        XChaCha20Poly1305::new((&app.config.key).into())
+            .decrypt(XNonce::from_slice(nonce), Payload { msg, aad: &aad })
+            .map_err(|_| Error::Storage)
     }
 
     pub(crate) async fn read(&self, app: &App, db: &mut PgConnection) -> Result<Document> {
@@ -144,6 +180,18 @@ impl Scope {
         tx: &mut Transaction<'_, Postgres>,
         expected: i64,
         change: Change<'_>,
+    ) -> Result<Document> {
+        self.change_by(app, tx, expected, change, None).await
+    }
+
+    /// Save a change and record who made it in the same transaction.
+    pub(crate) async fn change_by(
+        &self,
+        app: &App,
+        tx: &mut Transaction<'_, Postgres>,
+        expected: i64,
+        change: Change<'_>,
+        author: Option<Author<'_>>,
     ) -> Result<Document> {
         let revision = expected
             .checked_add(1)
@@ -176,6 +224,37 @@ impl Scope {
         };
         if wrote.rows_affected() != 1 {
             return Err(Error::Conflict);
+        }
+        if let Some(author) = author {
+            let source = match author.source {
+                Source::Dashboard => "dashboard",
+                Source::ApprovedDraft => "approved_draft",
+            };
+            sqlx::query(
+                "INSERT INTO memory_changes(team_id,generation,scope_key,revision,actor,source,kind,
+                    bytes_before,bytes_after) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+            )
+            .bind(&app.config.team_id)
+            .bind(app.config.generation)
+            .bind(&self.key)
+            .bind(revision)
+            .bind(author.actor)
+            .bind(source)
+            .bind(author.kind)
+            .bind(current.markdown.len() as i32)
+            .bind(markdown.len() as i32)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query(
+                "DELETE FROM memory_changes
+                 WHERE team_id=$1 AND generation=$2 AND scope_key=$3 AND revision<=$4",
+            )
+            .bind(&app.config.team_id)
+            .bind(app.config.generation)
+            .bind(&self.key)
+            .bind(revision - HISTORY)
+            .execute(&mut **tx)
+            .await?;
         }
         Ok(Document { markdown, revision })
     }
@@ -356,45 +435,6 @@ pub(crate) async fn job_document(app: &App, job: &Job) -> Result<(Scope, Documen
     let doc = scope.read(app, &mut tx).await?;
     tx.commit().await?;
     Ok((scope, doc))
-}
-
-pub(crate) async fn job_change(
-    app: &App,
-    job: &Job,
-    revision: i64,
-    change: Change<'_>,
-) -> Result<(Scope, Document)> {
-    if !can_write_job(job)
-        || job.team_id != app.config.team_id
-        || job.generation != app.config.generation
-    {
-        return Err(Error::Denied);
-    }
-    let scope = Scope::channel(app, &job.channel)?;
-    crate::policy::verify_audience(app, job)
-        .await
-        .map_err(|_| Error::Denied)?;
-    let live = crate::queue::live_workspace(app, job)
-        .await
-        .map_err(|_| Error::Denied)?;
-    let request = crate::policy::Request::job(job, Operation::Configure);
-    if !crate::policy::allow(app, &live, &request, &app.db)
-        .await
-        .map_err(|_| Error::Denied)?
-    {
-        return Err(Error::Denied);
-    }
-    let mut tx = app.db.begin().await?;
-    lock_workspace(app, &mut tx).await?;
-    lock_channel(app, &mut tx, &job.channel, job.scope_revision).await?;
-    sqlx::query("SELECT 1 FROM queue_runs WHERE id=$1 AND token=$2 AND stage='read' AND admitted
-        AND NOT project_reply AND lease_until>clock_timestamp() AND expires_at>clock_timestamp() AND actor=$3 AND channel=$4
-        AND team_id=$5 AND generation=$6 AND scope_revision=$7 FOR SHARE")
-        .bind(job.id).bind(job.token).bind(&job.actor).bind(&job.channel).bind(&job.team_id)
-        .bind(job.generation).bind(job.scope_revision).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
-    let document = scope.change(app, &mut tx, revision, change).await?;
-    tx.commit().await?;
-    Ok((scope, document))
 }
 
 pub(crate) async fn cleanup(app: &App) -> anyhow::Result<()> {
