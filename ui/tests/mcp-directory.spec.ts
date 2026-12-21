@@ -88,6 +88,28 @@ test("future MCP directory seeds reject unsafe URLs, markup, auth and duplicate 
         { kind: "headers", id: "bad", label: "API", fields: [{ name: "X-Bad\n", label: "Key" }] },
       ],
     },
+    ...["Bearer\r\n", "Bearer \n", "Bearer  "].map((prefix) => ({
+      ...starter,
+      auth: [
+        {
+          kind: "headers",
+          id: "bad",
+          label: "API",
+          fields: [{ name: "Authorization", label: "Key", prefix }],
+        },
+      ],
+    })),
+    {
+      ...starter,
+      auth: [
+        {
+          kind: "headers",
+          id: "bad",
+          label: "API",
+          fields: [{ name: "x-api-key", label: "Key", prefix: "Bearer " }],
+        },
+      ],
+    },
   ];
   expect(validateMcpDirectory(unsafe)).toEqual([]);
   expect(validateMcpDirectory([starter, starter, ...unsafe])).toEqual([starter]);
