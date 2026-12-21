@@ -530,7 +530,11 @@ where
             builder = memory::register(builder, scope.clone(), memory_only);
             if !memory_only {
                 let review = (!resuming
-                    && crate::review::model_for(&scope.0, &scope.1.model).is_some())
+                    && crate::review::model_for(&scope.0, &scope.1.model)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some())
                 .then(|| budget.clone());
                 let ctx = extra::Context {
                     scope,
