@@ -93,6 +93,12 @@ export type Settings = {
   linear?: string | null;
   datadog?: string | null;
   sentry: Source | null;
+  independent_review?: {
+    mode: "inherit" | "off" | "selected";
+    model: string | null;
+    effective_model: string | null;
+    default_model: string | null;
+  };
   openrouter: { model: string; tools: boolean; review_model?: string | null } | null;
 };
 export type Model = { id: string; name: string; tools: boolean; chat: boolean };
