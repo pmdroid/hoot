@@ -37,10 +37,12 @@ pub(crate) struct Notes {
     pub draft: Option<(crate::tools::Action, Value)>,
     pub unavailable: Vec<&'static str>,
     pub evidence: Vec<Evidence>,
-    /// The model's latest fragment, before rendering.
-    pub html: Option<String>,
-    /// The one rendered version this run posts.
+    /// The model's latest page, before rendering.
+    pub page: Option<crate::visuals::Staged>,
+    /// The rendered version this run posts: the last of up to two renders.
     pub visual: Option<crate::visuals::Visual>,
+    /// Renders this run has used, whether or not they produced a picture.
+    pub renders: u8,
     pub render_failed: bool,
     /// The render was refused because the channel has no Mockups permission.
     pub mockups_off: bool,
@@ -203,7 +205,8 @@ pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
         return problem;
     }
     if name == "artifact_create_html"
-        && let Some(problem) = value["html"].as_str().and_then(crate::artifacts::problem)
+        && let Ok(page) = serde_json::from_value::<crate::tools::Html>(value)
+        && let Some(problem) = page.problem()
     {
         return problem;
     }
