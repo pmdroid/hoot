@@ -135,12 +135,17 @@ impl AgentHook for Pause {
         if matches!(run.next_step(), Ok(AgentRunStep::CallModel { .. })) {
             *self.run.lock().unwrap() = Some(run);
         }
-        let query = event.prompt.rag_text().or_else(|| {
-            event
-                .history
-                .iter()
-                .rev()
-                .find_map(|message| message.rag_text())
+        let query = self.select.as_ref().and_then(|(server, _)| {
+            if server.retrieval_keys().is_empty() {
+                return None;
+            }
+            event.prompt.rag_text().or_else(|| {
+                event
+                    .history
+                    .iter()
+                    .rev()
+                    .find_map(|message| message.rag_text())
+            })
         });
         match self.active_tools(query).await {
             None => CompletionCallAction::Continue,
