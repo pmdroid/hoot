@@ -36,7 +36,9 @@ their implementation.
 1. Bind reviewed tool schemas, channel shares, approved endpoint, and the
    current connection revision. Resolve personal OAuth server-side from the
    Slack requester's current verified identity; no shared credential fallback.
-   Verify scope and revocation before dispatch and before delivery. Changing a
+   Keep personal results, sources and retained evidence private to that requester
+   unless a separate policy verifies the entire intended audience. Verify scope
+   and revocation before dispatch and before delivery. Changing a
    server, scope, or auth mode requires renewed review, not inherited grants.
 2. Route writes through the existing channel policy and durable approval path.
    Treat unknown tools as unavailable, not read-only. Approval must bind the
