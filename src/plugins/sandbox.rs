@@ -138,6 +138,163 @@ fn lock_memory() -> io::Result<bool> {
     unsupported(&[libc::EINVAL])
 }
 
+/// Keep the two process flags the host relies on, and check them: the kernel
+/// kills the worker when the thread that started it goes away, and nothing
+/// outside can read the worker's memory. A change of credentials may clear
+/// both, so this runs again after the namespaces and capabilities change.
+fn guard(parent: u32) -> io::Result<()> {
+    let mut signal: libc::c_int = 0;
+    // SAFETY: these calls set and read flags of the calling process.
+    // `signal` is a valid place for the one value the kernel writes.
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+            || libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0
+            || libc::prctl(libc::PR_GET_PDEATHSIG, &mut signal, 0, 0, 0) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // Checked after the signal is armed, so a host that is already gone
+        // cannot be missed.
+        if signal != libc::SIGKILL
+            || libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) != 0
+            || parent == 0
+            || libc::getppid() as u32 != parent
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
+}
+
+/// Threads in this process, as procfs counts them.
+fn threads() -> io::Result<usize> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let count = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"));
+    count
+        .and_then(|n| n.trim().parse().ok())
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+/// Leave one of the host's namespaces for a new, empty one. `entry` is the
+/// namespace's procfs name, which a kernel built without it does not have.
+/// Hosts and container profiles that keep namespaces from unprivileged
+/// processes answer EPERM or EACCES, and a reached namespace limit ENOSPC.
+fn unshare(entry: &std::ffi::CStr, flag: libc::c_int) -> io::Result<bool> {
+    // SAFETY: `entry` is a valid path. The link itself is checked, not
+    // followed. unshare only moves the calling process.
+    unsafe {
+        if libc::faccessat(
+            libc::AT_FDCWD,
+            entry.as_ptr(),
+            libc::F_OK,
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) != 0
+        {
+            return unsupported(&[libc::ENOENT]);
+        }
+        if libc::unshare(flag) == 0 {
+            return Ok(true);
+        }
+    }
+    unsupported(&[libc::ENOSYS, libc::EPERM, libc::EACCES, libc::ENOSPC])
+}
+
+/// Give the worker its own user, network, IPC and UTS namespaces where the
+/// host allows. Nothing is mapped into the user namespace, so the worker is
+/// nobody there, and the network namespace has only a loopback interface
+/// that is down. An unprivileged service can only create the other three
+/// from inside its own user namespace, so that one comes first.
+fn namespaces(layers: &mut Isolation) -> io::Result<()> {
+    // The kernel refuses a new user namespace to a process with more than
+    // one thread, and Landlock and the filter bind only the calling thread.
+    if threads()? != 1 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    layers.user_namespace = unshare(c"/proc/self/ns/user", libc::CLONE_NEWUSER)?;
+    layers.network_namespace = unshare(c"/proc/self/ns/net", libc::CLONE_NEWNET)?;
+    layers.ipc_namespace = unshare(c"/proc/self/ns/ipc", libc::CLONE_NEWIPC)?;
+    layers.uts_namespace = unshare(c"/proc/self/ns/uts", libc::CLONE_NEWUTS)?;
+    Ok(())
+}
+
+// Capability values from linux/capability.h. libc 0.2 exports the syscall
+// numbers and prctl options but not these.
+const CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+/// `struct __user_cap_header_struct`.
+#[repr(C)]
+struct CapabilityHeader {
+    version: u32,
+    pid: libc::c_int,
+}
+
+/// `struct __user_cap_data_struct`. Version 3 passes two, for 64 bits a set.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct CapabilitySets {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+/// Give up every capability. A new user namespace hands its first process
+/// the full set inside that namespace, and a service that runs as root
+/// starts with the host's. The worker needs none of them. This is not
+/// optional: a worker that cannot drop them does not run.
+fn drop_capabilities() -> io::Result<()> {
+    let failed = || Err(io::Error::last_os_error());
+    let none = [CapabilitySets {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    let mut held = [CapabilitySets {
+        effective: !0,
+        permitted: !0,
+        inheritable: !0,
+    }; 2];
+    let mut header = CapabilityHeader {
+        version: CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    // SAFETY: the header and both arrays match the kernel's version 3
+    // layout and outlive the calls. Everything acts on this process only.
+    unsafe {
+        // The bounding set, up to the first number this kernel does not
+        // know. Only a process that already lacks CAP_SETPCAP is refused.
+        // What it leaves behind matters only across an exec, which the
+        // worker cannot do.
+        let mut capability: libc::c_ulong = 0;
+        while libc::prctl(libc::PR_CAPBSET_READ, capability, 0, 0, 0) >= 0 {
+            if libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0) != 0 {
+                if io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                    return failed();
+                }
+                break;
+            }
+            capability += 1;
+        }
+        if libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+            0,
+            0,
+            0,
+        ) != 0
+            || libc::syscall(libc::SYS_capset, &header, none.as_ptr()) != 0
+            || libc::syscall(libc::SYS_capget, &mut header, held.as_mut_ptr()) != 0
+        {
+            return failed();
+        }
+    }
+    if held != none {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 // Landlock values from linux/landlock.h. libc 0.2 exports the three syscall
 // numbers but none of these.
 const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
@@ -236,26 +393,24 @@ fn landlock() -> io::Result<u8> {
 
 /// Every layer except the syscall filter, in the order the kernel needs.
 fn confine(parent: u32) -> io::Result<Isolation> {
-    let failed = || Err(io::Error::last_os_error());
-    // SAFETY: single-threaded, before reading stdin. Every call changes only
+    guard(parent)?;
+    // SAFETY: single-threaded, before reading stdin. Both calls change only
     // this process. Both pipes are private and stderr goes to /dev/null.
     unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
-            || parent == 0
-            || libc::getppid() as u32 != parent
-            || libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0
-            || libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0
+        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0
             || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
         {
-            return failed();
+            return Err(io::Error::last_os_error());
         }
     }
-    // Landlock comes before the descriptor limit because setting it up
-    // briefly holds one descriptor.
-    let layers = Isolation {
-        exec_lock: lock_memory()?,
-        landlock: landlock()?,
-    };
+    let mut layers = Isolation::default();
+    namespaces(&mut layers)?;
+    drop_capabilities()?;
+    guard(parent)?;
+    // Landlock needs no_new_privs, and comes before the descriptor limit
+    // because setting it up briefly holds one descriptor.
+    layers.landlock = landlock()?;
+    layers.exec_lock = lock_memory()?;
     for (resource, n) in [
         (libc::RLIMIT_CORE, 0),
         (libc::RLIMIT_AS, 256 << 20),
@@ -269,7 +424,7 @@ fn confine(parent: u32) -> io::Result<Isolation> {
         };
         // SAFETY: `limit` is a valid rlimit for the duration of the call.
         if unsafe { libc::setrlimit(resource, &limit) } != 0 {
-            return failed();
+            return Err(io::Error::last_os_error());
         }
     }
     Ok(layers)

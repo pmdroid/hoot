@@ -69,15 +69,36 @@ pub fn worker(parent: u32) -> ! {
     std::process::exit(if serve(parent).is_some() { 0 } else { 1 })
 }
 
+// In the test binary the worker is the binary itself, and it has to start
+// before the test harness: the harness runs every test on a second thread,
+// and the jail refuses a process that is not single-threaded. The loader
+// calls this before `main`, as it does in the service binary's own `main`.
+#[cfg(test)]
+#[used]
+// SAFETY: an `.init_array` entry is a plain function pointer that the loader
+// calls once with the process fully mapped. `start` is one.
+#[unsafe(link_section = ".init_array")]
+static START: extern "C" fn() = {
+    extern "C" fn start() {
+        if let Some(pid) = std::env::var("TEST_PARENT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            worker(pid)
+        }
+    }
+    start
+};
+
+/// The test a worker run names in its arguments. The worker never gets
+/// here. If it did, it would run this one test and fail.
 #[cfg(test)]
 #[test]
 fn child() {
-    if let Some(pid) = std::env::var("TEST_PARENT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-    {
-        worker(pid)
-    }
+    assert!(
+        std::env::var_os("TEST_PARENT").is_none(),
+        "the worker did not start before the test harness"
+    );
 }
 
 struct Reap(Child);
@@ -176,10 +197,6 @@ impl Deadline<'_> {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
-        }
-        #[cfg(test)]
-        if let Some(i) = reply.iter().position(|&b| b == VERSION) {
-            reply.drain(..i);
         }
         Ok(reply)
     }

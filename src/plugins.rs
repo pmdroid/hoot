@@ -121,14 +121,26 @@ fn validate(source: &str, input: Option<&[u8]>) -> Option<String> {
 pub struct Isolation {
     /// The Landlock ABI enforced with every access denied, or 0 without it.
     pub landlock: u8,
+    /// A user namespace of its own, in which the worker is nobody.
+    pub user_namespace: bool,
+    /// A network namespace of its own, with no interface that is up.
+    pub network_namespace: bool,
+    /// An IPC namespace of its own.
+    pub ipc_namespace: bool,
+    /// A UTS namespace of its own.
+    pub uts_namespace: bool,
     /// The kernel itself refuses executable memory, besides the filter.
     pub exec_lock: bool,
 }
 
 impl Isolation {
-    fn layers(&self) -> [(&'static str, bool); 2] {
+    fn layers(&self) -> [(&'static str, bool); 6] {
         [
             ("landlock", self.landlock > 0),
+            ("user_namespace", self.user_namespace),
+            ("network_namespace", self.network_namespace),
+            ("ipc_namespace", self.ipc_namespace),
+            ("uts_namespace", self.uts_namespace),
             ("exec_lock", self.exec_lock),
         ]
     }
