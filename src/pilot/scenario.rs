@@ -199,7 +199,7 @@ async fn network_restrictions_show_configured_mcp_origin_without_auto_allowing_i
     let response = web::router(app.clone()).oneshot(request).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let policy: Value = serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await?)?;
-    let available = policy["available_origins"].as_array().context("available origins")?;
+    let available = policy["available_origins"].as_array().expect("available origins");
     assert!(available.contains(&json!(origin)));
     assert!(!policy.to_string().contains("private-path"));
     assert!(!crate::channels::network_allowed(app, team, generation, "C1", origin).await?);
