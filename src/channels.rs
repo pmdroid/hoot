@@ -1589,6 +1589,9 @@ pub(crate) async fn slack_plan(
     if job.scheduled || job.watch_parent.is_some() {
         return Err("Scheduled or watched requests cannot change channel behavior.".into());
     }
+    if !crate::actions::is_admin(app, job).await.unwrap_or(false) {
+        return Err("Only a Hoot admin can change settings from Slack.".into());
+    }
     let row = load_channel(app, &job.channel)
         .await
         .map_err(|_| "Channel behavior is unavailable.".to_owned())?
@@ -1665,26 +1668,88 @@ pub(crate) async fn slack_plan(
         target["sealed_instructions"] = json!(URL_SAFE_NO_PAD.encode(sealed));
     }
     target["clear_instructions"] = json!(instructions_changed && new_chars == 0);
-    let mut preview = String::new();
-    if mode_changed {
-        preview.push_str(&format!(
-            "Participation: {} → {}. {}",
-            row.reply_mode,
-            target["mode"].as_str().unwrap_or_default(),
-            mode_scope_text(target["mode"].as_str().unwrap_or_default())
-        ));
-    }
-    if instructions_changed {
-        if !preview.is_empty() {
-            preview.push(' ');
-        }
-        preview.push_str(&format!(
-            "Channel instructions: {} → {} characters. Before: {} chars. After: {} chars.",
-            old_chars, new_chars, old_chars, new_chars
-        ));
-    }
-    target["preview_text"] = json!(preview);
+    target["preview_text"] = json!(behavior_summary(
+        &row.reply_mode,
+        target["mode"].as_str().unwrap_or_default(),
+        instructions_changed.then_some((old_chars, new_chars)),
+        row.sleep_after_seconds,
+        false,
+    ));
     Ok(target)
+}
+
+fn mode_label(mode: &str) -> &'static str {
+    match mode {
+        "mentions" => "Mentions only",
+        "smart" => "Smart",
+        "smart_sleeping" => "Smart with sleep",
+        "every_conversation" => "Every conversation",
+        "threads" => "Active threads",
+        "all" => "Every message",
+        _ => "Unknown mode",
+    }
+}
+
+fn behavior_summary(
+    current: &str,
+    next: &str,
+    instructions: Option<(usize, usize)>,
+    sleep_seconds: i64,
+    applied: bool,
+) -> String {
+    let mut changes = Vec::new();
+    if current != next {
+        let mut change = format!(
+            "Reply mode: {} → {}. {}",
+            mode_label(current),
+            mode_label(next),
+            mode_scope_text(next)
+        );
+        if next == "smart_sleeping" {
+            change.push_str(&format!(
+                " Sleep starts after {} of inactivity.",
+                sleep_duration(sleep_seconds)
+            ));
+        }
+        changes.push(change);
+    }
+    if let Some((old, new)) = instructions {
+        let operation = match (old, new, applied) {
+            (_, 0, false) => "Remove",
+            (_, 0, true) => "Removed",
+            (0, _, false) => "Add",
+            (0, _, true) => "Added",
+            (_, _, false) => "Replace",
+            (_, _, true) => "Replaced",
+        };
+        changes.push(format!(
+            "{operation} channel instructions ({old} → {new} characters)."
+        ));
+    }
+    format!("This channel only. {}", changes.join(" "))
+}
+
+fn sleep_duration(seconds: i64) -> String {
+    let (amount, unit) = [(86400, "day"), (3600, "hour"), (60, "minute")]
+        .into_iter()
+        .find(|(scale, _)| seconds >= *scale && seconds % *scale == 0)
+        .map_or((seconds, "second"), |(scale, unit)| (seconds / scale, unit));
+    let plural = if amount == 1 { "" } else { "s" };
+    format!("{amount} {unit}{plural}")
+}
+
+#[cfg(test)]
+#[test]
+fn channel_behavior_text_shows_prior_mode_without_showing_instructions() {
+    let preview = behavior_summary("mentions", "smart_sleeping", Some((12, 12)), 900, false);
+    assert!(preview.starts_with("This channel only."));
+    assert!(preview.contains("Mentions only → Smart with sleep"));
+    assert!(preview.contains("15 minutes of inactivity"));
+    assert!(preview.contains("Replace channel instructions (12 → 12 characters)"));
+    let applied = behavior_summary("all", "mentions", Some((20, 0)), 900, true);
+    assert!(applied.contains("Every message → Mentions only"));
+    assert!(applied.contains("Removed channel instructions (20 → 0 characters)"));
+    assert!(!applied.contains("inactivity"));
 }
 
 fn mode_scope_text(mode: &str) -> &'static str {
@@ -1774,6 +1839,9 @@ pub(crate) async fn slack_commit(
         .begin()
         .await
         .map_err(|_| "Channel behavior is unavailable.".to_owned())?;
+    crate::actions::lock_admin(&mut tx, job)
+        .await
+        .map_err(|_| "Only a Hoot admin can change settings from Slack.".to_owned())?;
     let row: Option<ChannelRow> = sqlx::query_as(&format!(
         "SELECT {CHANNEL_COLUMNS} FROM channel_settings
          WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR UPDATE"
@@ -1921,8 +1989,17 @@ pub(crate) async fn slack_commit(
     tx.commit()
         .await
         .map_err(|_| "Channel behavior is unavailable.".to_owned())?;
-    Ok(format!(
-        "Channel behavior committed at revision {revision}. Effective mode: {next_mode}."
+    Ok(behavior_summary(
+        &row.reply_mode,
+        &next_mode,
+        instructions_changed.then(|| {
+            (
+                current_text.as_ref().map_or(0, |s| s.chars().count()),
+                pending_text.as_ref().map_or(0, |s| s.chars().count()),
+            )
+        }),
+        row.sleep_after_seconds,
+        true,
     ))
 }
 
@@ -1932,6 +2009,9 @@ pub(crate) async fn slack_stop_reading(app: &App, job: &Job) -> Result<String, S
         .begin()
         .await
         .map_err(|_| "Channel behavior is unavailable.".to_owned())?;
+    crate::actions::lock_admin(&mut tx, job)
+        .await
+        .map_err(|_| "Only a Hoot admin can change settings from Slack.".to_owned())?;
     let row: Option<ChannelRow> = sqlx::query_as(&format!(
         "SELECT {CHANNEL_COLUMNS} FROM channel_settings
          WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR UPDATE"

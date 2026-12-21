@@ -362,7 +362,8 @@ pub(crate) fn proposal_update(
             "✅ Scheduled in this thread for {}",
             at.format("%Y-%m-%d %H:%M:%S UTC")
         ),
-        Some(Configured) => "✅ Settings updated".into(),
+        Some(BehaviorConfigured { summary }) if authorized => format!("✅ {summary}"),
+        Some(Configured | BehaviorConfigured { .. }) => "✅ Settings updated".into(),
         Some(Started) => "✅ Started".into(),
         Some(Succeeded { .. }) if !authorized => "✅ Change applied".into(),
         Some(Succeeded {

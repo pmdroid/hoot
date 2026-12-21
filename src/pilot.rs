@@ -1395,7 +1395,6 @@ async fn admin_response_mode_requires_confirmation(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     let mode = batch(&[("slack_set_response_mode", json!({"mode":"all"}))]);
     p.providers.choices.lock().unwrap().extend([
-        mode.clone(),
         json!({"finish_reason":"stop","message":{"role":"assistant","content":"Admin required"}}),
         mode,
         json!({"finish_reason":"stop","message":{"role":"assistant","content":"Draft only"}}),
@@ -1410,12 +1409,12 @@ async fn admin_response_mode_requires_confirmation(db: PgPool) -> Result<()> {
     let id = p.ask(3, "U1", "Answer all").await?;
     p.ask(4, "U1", &format!("confirm {id}")).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "all");
-    p.ask(5, "U2", "be quiet").await?;
+    p.ask(5, "U1", "be quiet").await?;
     let quiet = question(6, "U1", "silence");
     if queue::admit(&p.app, &quiet).await? {
         assert!(queue::claim(&p.app).await?.is_none())
     }
-    p.ask(7, "U2", "resume").await?;
+    p.ask(7, "U1", "resume").await?;
     Ok(())
 }
 
@@ -2101,7 +2100,7 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
     sqlx::query("UPDATE channel_settings SET reply_mode='smart'")
         .execute(&p.app.db)
         .await?;
-    assert!(queue::admit(&p.app, &question(2, "U2", "stop reading this channel")).await?);
+    assert!(queue::admit(&p.app, &question(2, "U1", "stop reading this channel")).await?);
     p.providers.choices.lock().unwrap().extend([
         batch(&[("slack_set_response_mode", json!({"mode":"mentions"}))]),
         smart_reply("Draft"),
@@ -2117,7 +2116,6 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
     assert_eq!(p.providers.prompts.lock().unwrap().len(), 2);
     let restore = batch(&[("slack_set_response_mode", json!({"mode":"smart"}))]);
     p.providers.choices.lock().unwrap().extend([
-        restore.clone(),
         smart_reply("Admin required"),
         restore,
         smart_reply("Draft"),
@@ -2139,9 +2137,9 @@ async fn participant_stops_channel_and_admin_restores_smart_by_tool(db: PgPool) 
         .lock()
         .unwrap()
         .extend([mode, smart_reply("Draft")]);
-    let id = p.ask(9, "U2", "please only answer when tagged").await?;
+    let id = p.ask(9, "U1", "please only answer when tagged").await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "smart");
-    p.ask(10, "U2", &format!("confirm {id}")).await?;
+    p.ask(10, "U1", &format!("confirm {id}")).await?;
     assert_eq!(workspace(&p.app).await?.reply_mode, "mentions");
     Ok(())
 }

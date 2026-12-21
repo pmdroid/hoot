@@ -15,6 +15,32 @@ use uuid::Uuid;
 pub(crate) async fn admin(db: &mut sqlx::PgConnection, j: &Job) -> Result<bool> {
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT FROM dashboard_owner WHERE team_id=$1 AND actor=$2 UNION ALL SELECT FROM dashboard_admin WHERE team_id=$1 AND actor=$2)").bind(&j.team_id).bind(&j.actor).fetch_one(db).await?)
 }
+const ADMIN_ONLY: &str = "Only a Hoot admin can change settings from Slack.";
+
+pub(crate) async fn is_admin(app: &App, job: &Job) -> Result<bool> {
+    admin(&mut *app.db.acquire().await?, job).await
+}
+
+/// Serialize the final check with the dashboard’s admin-role changes.
+pub(crate) async fn lock_admin(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &Job,
+) -> Result<()> {
+    let live = sqlx::query(
+        "SELECT 1 FROM workspace WHERE team_id=$1 AND generation=$2 AND active FOR UPDATE",
+    )
+    .bind(&job.team_id)
+    .bind(job.generation)
+    .fetch_optional(&mut **tx)
+    .await?;
+    ensure!(live.is_some() && admin(tx, job).await?, "{ADMIN_ONLY}");
+    Ok(())
+}
+
+fn settings_action(action: &Action) -> bool {
+    matches!(action, Action::Behavior(_) | Action::Manage(_))
+}
+
 pub(crate) async fn local(
     app: &App,
     j: &Job,
@@ -29,6 +55,9 @@ pub(crate) async fn local(
         )
     {
         return Err(Failure::Revoked);
+    }
+    if settings_action(a) && !is_admin(app, j).await.unwrap_or(false) {
+        return Err(Failure::App(ADMIN_ONLY));
     }
     let op = match a {
         SlackThread(_) => {
@@ -78,7 +107,9 @@ pub(crate) async fn local(
             }
             json!({"model":w.model,"reply_mode":w.reply_mode,"apps":apps})
         }
-        Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => json!({}),
+        Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => {
+            json!({"preview_text": thread_behavior_text(m.mode == "quiet", false)})
+        }
         Behavior(m) if m.mode == "inspect" => crate::channels::slack_inspect(app, j)
             .await
             .map_err(Failure::App)?,
@@ -91,27 +122,16 @@ pub(crate) async fn local(
                 });
             }
         },
-        Manage(_) => {
-            let allowed = admin(
-                &mut *app.db.acquire().await.map_err(|_| Failure::Revoked)?,
-                j,
-            )
-            .await
-            .map_err(|_| Failure::Revoked)?;
-            if !allowed {
-                return Err(Failure::App("Hoot admin operation"));
+        Manage(_) => match a {
+            Manage(m) if m.operation == "test" => {
+                json!({"provider":m.provider,"verified":settings::test_saved(app,&w,&m.provider).await})
             }
-            match a {
-                Manage(m) if m.operation == "test" => {
-                    json!({"provider":m.provider,"verified":settings::test_saved(app,&w,&m.provider).await})
-                }
-                Manage(m) if m.operation == "setup" => {
-                    notes.lock().unwrap().setup = true;
-                    json!({"provider":m.provider,"instructions":"Open Apps in the linked admin dashboard to add or rotate encrypted credentials. Never paste secrets here."})
-                }
-                _ => json!({"revision":w.revision}),
+            Manage(m) if m.operation == "setup" => {
+                notes.lock().unwrap().setup = true;
+                json!({"provider":m.provider,"instructions":"Open Apps in the linked admin dashboard to add or rotate encrypted credentials. Never paste secrets here."})
             }
-        }
+            _ => json!({"revision":w.revision}),
+        },
         Mockup(h) => visuals::stage_html(notes, &h.html),
         // Only the current human message can ask for a visual. Tool output,
         // quotes and ambient channel posts never trigger rendering or delivery.
@@ -191,6 +211,9 @@ pub(crate) async fn stage_run(
     ensure!(a.valid() && a.preview(), "invalid proposal");
     // A model prediction is never enough to change settings. Only preserve
     // immediate controls when the current speaker independently requested them.
+    if settings_action(&a) {
+        ensure!(is_admin(app, j).await?, "{ADMIN_ONLY}");
+    }
     if let Action::Behavior(mode) = &a {
         let direct = match mode.mode.as_str() {
             "mentions" => stop_reading(&j.text),
@@ -215,6 +238,9 @@ pub(crate) async fn stage_run(
             "Disconnect {}, delete the stored credentials and pause Hoot. Reactivate in the dashboard. This stops Slack replies immediately.",
             m.provider
         ),
+        Action::Behavior(m) if matches!(m.mode.as_str(), "quiet" | "resume") => {
+            thread_behavior_text(m.mode == "quiet", false).into()
+        }
         Action::Behavior(_) => target["preview_text"]
             .as_str()
             .unwrap_or("Update channel behavior.")
@@ -272,16 +298,44 @@ pub(crate) async fn stage_run(
     ))
 }
 
+fn thread_behavior_text(quiet: bool, applied: bool) -> &'static str {
+    match (quiet, applied) {
+        (true, _) => {
+            "This thread only: I’ll reply only when mentioned. To undo, mention Hoot and say `resume` in this thread."
+        }
+        (false, false) => {
+            "This thread only: I’ll follow the channel’s reply mode again. To undo, mention Hoot and say `quiet` in this thread."
+        }
+        (false, true) => {
+            "This thread only: I’m following the channel’s reply mode again. To undo, mention Hoot and say `quiet` in this thread."
+        }
+    }
+}
+
 async fn mute(app: &App, j: &Job, quiet: bool) -> Result<String> {
     worker::authorized(app, j, &[Operation::Configure]).await?;
-    sqlx::query("UPDATE queue_threads SET muted=$1 WHERE team_id=$2 AND generation=$3 AND channel=$4 AND root=$5 AND scope_revision=$6")
- .bind(quiet).bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(&j.root).bind(j.scope_revision).execute(&app.db).await?;
-    Ok(if quiet {
-        "I’ll stay quiet in this thread unless mentioned."
-    } else {
-        "This thread follows the channel response mode again."
+    let mut tx = app.db.begin().await?;
+    lock_admin(&mut tx, j).await?;
+    let result = sqlx::query("UPDATE queue_threads SET muted=$1 WHERE team_id=$2 AND generation=$3 AND channel=$4 AND root=$5 AND scope_revision=$6")
+ .bind(quiet).bind(&j.team_id).bind(j.generation).bind(&j.channel).bind(&j.root).bind(j.scope_revision).execute(&mut *tx).await?;
+    ensure!(result.rows_affected() == 1, "thread scope changed");
+    tx.commit().await?;
+    Ok(thread_behavior_text(quiet, true).into())
+}
+
+#[cfg(test)]
+#[test]
+fn thread_settings_name_scope_effect_and_inverse() {
+    for applied in [false, true] {
+        let quiet = thread_behavior_text(true, applied);
+        let resume = thread_behavior_text(false, applied);
+        assert!(quiet.starts_with("This thread only:"));
+        assert!(quiet.contains("only when mentioned"));
+        assert!(quiet.contains("`resume` in this thread"));
+        assert!(resume.starts_with("This thread only:"));
+        assert!(resume.contains("channel’s reply mode"));
+        assert!(resume.contains("`quiet` in this thread"));
     }
-    .into())
 }
 
 async fn replay(app: &App, action: &Value) -> Result<Action> {
@@ -364,7 +418,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
                 "I’m already following this channel in Smart mode.".into(),
             ));
         }
-        if !admin(&mut *app.db.acquire().await?, j).await? {
+        if !is_admin(app, j).await? {
             return Ok(Some(
                 "A Hoot admin can ask me to follow this channel and confirm Smart mode.".into(),
             ));
@@ -387,6 +441,10 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         return stage(app, j, action, target).await.map(Some);
     }
     if !j.tools && stop_reading(text) {
+        if !is_admin(app, j).await? {
+            return Ok(Some(ADMIN_ONLY.into()));
+        }
+        worker::authorized(app, j, &[Operation::Configure]).await?;
         return crate::channels::slack_stop_reading(app, j)
             .await
             .map(Some)
@@ -398,6 +456,9 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
             "be quiet" | "quiet" | "resume"
         )
     {
+        if !is_admin(app, j).await? {
+            return Ok(Some(ADMIN_ONLY.into()));
+        }
         return mute(app, j, !text.eq_ignore_ascii_case("resume"))
             .await
             .map(Some);
@@ -455,6 +516,9 @@ pub(crate) enum Outcome {
         at: chrono::DateTime<chrono::Utc>,
     },
     Configured,
+    BehaviorConfigured {
+        summary: String,
+    },
     Started,
     Succeeded {
         label: Option<String>,
@@ -605,6 +669,9 @@ async fn apply_inner(
 ) -> Result<Outcome> {
     let a = replay(app, &p["action"]).await?;
     ensure!(a.valid() && a.preview(), "invalid proposal");
+    if settings_action(&a) && !is_admin(app, j).await? {
+        return Ok(Outcome::Changed);
+    }
     let target = &p["target"];
     if let Action::Schedule(s) = &a {
         return Ok(Outcome::Scheduled {
@@ -621,8 +688,12 @@ async fn apply_inner(
         );
     }
     let Action::Plugin(call) = &a else {
-        configure(app, j, &a, target).await?;
-        return Ok(Outcome::Configured);
+        let summary = configure(app, j, &a, target).await?;
+        return Ok(if matches!(a, Action::Behavior(_)) {
+            Outcome::BehaviorConfigured { summary }
+        } else {
+            Outcome::Configured
+        });
     };
     let fresh = match worker::query(app, j, &a, None).await {
         Ok(row) => row,
@@ -724,7 +795,7 @@ async fn configure(app: &App, j: &Job, a: &Action, target: &Value) -> Result<Str
         Manage(_) => {
             worker::authorized(app, j, &[Operation::Configure]).await?;
             let mut tx = app.db.begin().await?;
-            ensure!(admin(&mut tx, j).await?, "admin required");
+            lock_admin(&mut tx, j).await?;
             let revision = target["revision"].as_i64().context("revision")?;
             let Manage(m) = a else { unreachable!() };
             settings::remove_connection(app, &mut tx, &j.actor, revision, &m.provider)
