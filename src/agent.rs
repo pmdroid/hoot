@@ -499,6 +499,7 @@ where
         })
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
+    budget.visual = Some(notes.clone());
     budget.artifact_requested = tools
         && !memory_only
         && !resuming

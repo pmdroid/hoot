@@ -226,6 +226,10 @@ pub struct Job {
     pub(crate) choice_resume: Option<std::sync::Arc<crate::worker::resume::ResumeState>>,
     #[sqlx(skip)]
     pub paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Smart mode decided this thread follow-up is addressed to Hoot. Set by
+    /// the worker after triage, never from tool or model data.
+    #[sqlx(skip)]
+    pub(crate) engaged: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub part_id: Option<uuid::Uuid>,
     pub slack_parts: Option<sqlx::types::Json<Vec<Vec<String>>>>,
     #[sqlx(json)]

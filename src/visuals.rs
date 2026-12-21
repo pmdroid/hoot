@@ -159,10 +159,16 @@ pub(crate) fn requested(text: &str) -> bool {
 }
 
 /// A visual is only made for someone talking to Hoot. Ambient posts in Smart
-/// or All mode, follow-up polls and other people's quotes never qualify.
+/// or All mode, follow-up polls and other people's quotes never qualify. A
+/// thread reply in Smart mode qualifies once the worker decided it is
+/// addressed to Hoot.
 pub(crate) fn directed(job: &Job, reply_mode: &str) -> bool {
+    let reply = job.root != job.ts;
+    let engaged = reply
+        && matches!(reply_mode, "smart" | "smart_sleeping")
+        && job.engaged.load(std::sync::atomic::Ordering::Relaxed);
     job.watch_parent.is_none()
-        && (job.mention || (reply_mode == "threads" && job.root != job.ts))
+        && (job.mention || (reply_mode == "threads" && reply) || engaged)
         && requested(&job.text)
 }
 

@@ -46,6 +46,7 @@ fn run(w: &Workspace) -> Job {
         mcp_ticket: None,
         choice_resume: None,
         paused: Default::default(),
+        engaged: Default::default(),
         claim_ms: 0,
         delay_ms: 0,
         claimed: None,
