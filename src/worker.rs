@@ -1046,7 +1046,8 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                     match &outcome {
                         crate::actions::Outcome::Succeeded { .. }
                         | crate::actions::Outcome::Started
-                        | crate::actions::Outcome::Configured => {
+                        | crate::actions::Outcome::Configured
+                        | crate::actions::Outcome::BehaviorConfigured { .. } => {
                             let _ = crate::plan::done(app, job).await;
                         }
                         crate::actions::Outcome::Cancelled | crate::actions::Outcome::Expired => {
