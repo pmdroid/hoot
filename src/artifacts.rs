@@ -470,9 +470,6 @@ mod tests {
         let facts = shot.facts.unwrap();
         assert_eq!(dimensions(&shot.png), Some((1440, 900)));
         assert!(!facts.overflows() && !facts.cut_off());
-        if let Some(path) = std::env::var_os("HOOT_TEST_RENDER_CAPTURE") {
-            std::fs::write(path, &shot.png).unwrap();
-        }
 
         // A desktop page longer than three screens is cut off, and says so.
         let long = Page {
