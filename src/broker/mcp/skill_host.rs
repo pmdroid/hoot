@@ -1,4 +1,4 @@
-//! Admin-only HTTP client for the four fixed MCP skill inspection methods.
+//! Admin-only HTTP client for fixed MCP review methods.
 //! This client does not use or modify the model-facing MCP dispatcher.
 use super::skill_review::{ApprovedTransport, MAX_RESPONSE, Request};
 use crate::broker::{Access, Broker, Registry, credential, manifest};
@@ -78,6 +78,10 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    pub(crate) fn endpoint(&self) -> &str {
+        self.target.url.as_str()
+    }
+
     pub(crate) async fn new(broker: Broker, plugin: String) -> Result<Self> {
         let target = target(&broker.registry, &plugin)?;
         let headers = credential::headers_for(
@@ -147,7 +151,7 @@ impl ApprovedTransport for Client {
             let chunk = chunk?;
             ensure!(
                 body.len() + chunk.len() <= self.target.limit,
-                "MCP skill response exceeds budget"
+                "MCP review response exceeds budget"
             );
             body.extend_from_slice(&chunk);
         }

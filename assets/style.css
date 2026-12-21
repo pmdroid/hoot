@@ -1090,6 +1090,15 @@ body:has(.app-shell) { padding: 0 }
 }
 .channel-network-edit .preview-scope > .button { justify-self: start; }
 
+.mcp-tool-catalog pre {
+  max-height: 15rem;
+  margin: 8px 0 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mcp-tool-catalog p { overflow-wrap: anywhere; }
+
 /* The workspace shell stays in place; deliberately remove the directory
    heading and other unrelated controls while an exact package is in review. */
 main:has(.plugin-install-review) > .dashboard-page-heading { display: none }

@@ -30,6 +30,21 @@ export default defineTools({
       example: { project: "p1", id: "a1" },
     }),
     tool({
+      name: "choose_team",
+      operation: "chooseTeam",
+      access: "read",
+      capabilities: ["items"],
+      description: "Ask which verified Queue team to use.",
+      input: z.strictObject({ project }),
+      output: z.strictObject({
+        clarification: z.string().min(1).max(200),
+        choices: z
+          .array(z.strictObject({ label: z.string().min(1).max(75), value: project }))
+          .max(25),
+      }),
+      example: { project: "p1" },
+    }),
+    tool({
       name: "create",
       operation: "create",
       access: "write",

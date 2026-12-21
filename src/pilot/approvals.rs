@@ -872,3 +872,105 @@ async fn mixed_batch_approval_keeps_read_and_resumes_once(db: PgPool) -> Result<
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn linear_preview_keeps_project_choice_while_waiting_for_team(db: PgPool) -> Result<()> {
+    const PROJECT: &str = "47ebcb71-012d-415c-8c28-46158ce51c39";
+    let p = Pilot::new(db.clone()).await?;
+    p.connected().await?;
+    p.slack.supports_choices.store(true, Ordering::Relaxed);
+    p.slack.durable_approvals.store(true, Ordering::Relaxed);
+    let prepare = |args: Value, result: Value| {
+        p.providers
+            .choices
+            .lock()
+            .unwrap()
+            .push_back(batch(&[("linear_create_issue", args)]));
+        *p.providers.next_result.lock().unwrap() = Some(result);
+    };
+    let selection = |block: Value| {
+        json!({"type":"interactive","envelope_id":"picker",
+        "payload":{"type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U2"},
+        "container":{"type":"message","is_ephemeral":false,"channel_id":"DU2","message_ts":"123.000999"},
+        "actions":[{"type":"static_select","action_id":"hoot_choose","block_id":block,"selected_option":{"value":"0"}}]}})
+    };
+    prepare(
+        json!({"project":"Launch","title":"Refine the release"}),
+        json!({"clarification":"Which Launch project?","choices":[
+            {"label":"Launch Platform","value":PROJECT},
+            {"label":"Launch Desktop","value":"b13262a5-3e40-4721-bad3-28f21bc3898e"}
+        ]}),
+    );
+    assert!(queue::admit(&p.app, &question(1, "U2", "Create an issue for Launch")).await?);
+    let first = p.take(Stage::Read).await?;
+    worker::process(&p.app, &first).await?;
+    let first_block = p.slack.choice_cards.lock().unwrap()[0].3[1]["block_id"].clone();
+    assert_eq!(writes(&p), 0);
+    crate::slack::commit(&p.app, &selection(first_block.clone())).await?;
+
+    prepare(
+        json!({"project":PROJECT,"title":"Refine the release"}),
+        json!({"clarification":"Which team owns this project issue?","choices":[
+            {"label":"Engineering","value":"ENG"}, {"label":"Operations","value":"OPS"}
+        ]}),
+    );
+    let second = p.take(Stage::Read).await?;
+    assert_eq!(second.id, first.id);
+    worker::process(&p.app, &second).await?;
+    let second_block = p.slack.choice_cards.lock().unwrap()[1].3[1]["block_id"].clone();
+    assert_ne!(second_block, first_block);
+    crate::slack::commit(&p.app, &selection(first_block)).await?;
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT stage='read' AND token IS NULL AND ready_at>now() AND mcp_selected IS NULL
+                AND mcp_choice IS NULL AND mcp_delivery_channel='DU2'
+         FROM queue_runs WHERE id=$1",
+    )
+    .bind(first.id)
+    .fetch_one(&db)
+    .await?;
+    assert!(
+        waiting,
+        "stale first-card click must leave the same run parked for its second choice"
+    );
+    crate::slack::commit(&p.app, &selection(second_block)).await?;
+
+    let verified_target = json!({"project":PROJECT,"project_name":"Launch Platform",
+        "team":"ENG","team_id":"88be0f32-94bf-4c30-bf6f-31b9e7030a0c"});
+    prepare(
+        json!({"project":PROJECT,"team":"ENG","title":"Refine the release"}),
+        verified_target.clone(),
+    );
+    let resumed = p.take(Stage::Read).await?;
+    assert_eq!(resumed.id, first.id);
+    worker::process(&p.app, &resumed).await?;
+    assert!(p.providers.prompts.lock().unwrap().iter().any(|prompt| {
+        prompt["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["content"].as_str().is_some_and(|text| {
+                    text.contains("Verified choice made by the requester")
+                        && text.contains(&format!("\"value\":\"{PROJECT}\""))
+                        && text.contains("\"value\":\"ENG\"")
+                })
+            })
+    }));
+    assert_eq!(writes(&p), 0);
+    p.step(Stage::Send).await?;
+    let stored_target: Value =
+        sqlx::query_scalar("SELECT proposal->'target' FROM queue_runs WHERE id=$1")
+            .bind(first.id)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(stored_target, verified_target);
+    // Confirmation first reads the destination again. Return the same
+    // project/team from the fixture; its default project is unrelated.
+    *p.providers.next_result.lock().unwrap() = Some(verified_target);
+    p.confirm_private_proposal(first.id, "U2", "DU2").await?;
+    assert_eq!(writes(&p), 1);
+    let calls = p.providers.calls.lock().unwrap();
+    assert!(calls.ends_with(&[("linear".into(), false), ("linear".into(), true)]));
+    Ok(())
+}

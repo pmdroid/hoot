@@ -17,7 +17,11 @@ pub(super) async fn check(
     let (log, _guard) = telemetry::capture::Capture::start();
     let span = telemetry::run_span(&job);
     if reason == "deadline" {
-        let worker::Read::Answer { text, eligible } = worker::investigate(
+        let worker::Read::Answer {
+            text,
+            eligible,
+            incomplete: true,
+        } = worker::investigate(
             &p.app,
             &job,
             tokio::time::Instant::now(),

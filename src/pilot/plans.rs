@@ -228,3 +228,226 @@ async fn approval_pause_uses_generic_plan_and_resumes_same_message(db: PgPool) -
     );
     Ok(())
 }
+
+async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    if terminal == "waiting" {
+        p.connected().await?;
+    }
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *p.providers.issue_detail_gate.lock().unwrap() = Some(gate.clone());
+    let last = if terminal == "waiting" {
+        batch(&[(
+            "linear_create_issue",
+            json!({"title":"Check timeout","description":"A bounded fix"}),
+        )])
+    } else {
+        smart_reply("The synthetic incident is understood.")
+    };
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("load_skill", json!({"id":"sentry/sentry"}))]),
+        batch(&[("sentry_list_issues", json!({"minutes":30}))]),
+        batch(&[("sentry_get_issue", json!({"issue_id":"17"}))]),
+        last,
+        smart_reply("The work is ready for the requester."),
+    ]);
+    assert!(
+        queue::admit(
+            &p.app,
+            &question(1, "U2", "Investigate the private checkout incident")
+        )
+        .await?
+    );
+    let release = async {
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if p.slack
+                    .labels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|label| label == "is checking sources…")
+                {
+                    break;
+                }
+                p.slack.label_changed.notified().await;
+            }
+        })
+        .await;
+        if terminal == "failed" {
+            p.providers.deny_chat.store(true, Ordering::Relaxed);
+        }
+        gate.notify_one();
+        seen
+    };
+    let (worked, witnessed) = tokio::join!(p.step(Stage::Read), release);
+    worked?;
+    witnessed?;
+    let sent = p.slack.plan_posts.lock().unwrap()[0].clone();
+    assert_eq!(sent["blocks"][0]["title"], "Work progress");
+    assert_eq!(
+        sent["blocks"][0]["tasks"][1]["title"],
+        "Check available sources"
+    );
+    assert_eq!(sent["blocks"][0]["tasks"][1]["status"], "in_progress");
+    assert!(!sent.to_string().contains("private checkout"));
+    let state: String = sqlx::query_scalar("SELECT state FROM queue_plans")
+        .fetch_one(&p.app.db)
+        .await?;
+    assert_eq!(state, terminal);
+    if terminal == "waiting" {
+        let canceled: bool = sqlx::query_scalar(
+            "SELECT r.stage='cancelled' AND r.mcp_ticket IS NULL
+             FROM queue_plans p JOIN queue_runs r ON r.id=p.origin_run_id",
+        )
+        .fetch_one(&p.app.db)
+        .await?;
+        assert!(
+            canceled,
+            "the private text fallback needs fresh input, not a running job"
+        );
+        assert!(
+            p.slack
+                .ephemerals
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(channel, actor, text)| {
+                    channel == "C1"
+                        && actor == "U2"
+                        && text.contains("Which team key should own the issue?")
+                })
+        );
+        assert!(p.slack.sent.lock().unwrap().is_empty());
+    }
+    if terminal == "failed" {
+        // The user still receives observed facts, but the checklist must not say
+        // the investigation completed when the model could not reach a conclusion.
+        p.step(Stage::Send).await?;
+        assert!(p.slack.sent.lock().unwrap().iter().any(|(_, _, _, reply)| {
+            reply.contains("Partial answer.")
+                && reply.contains("couldn't verify a conclusion")
+                && !reply.contains("PLANTED-ERROR")
+        }));
+        assert!(p.slack.updates.lock().unwrap().iter().any(|body| {
+            body["blocks"][0]["title"] == "Could not finish"
+                && body["blocks"][0]["tasks"]
+                    .as_array()
+                    .is_some_and(|tasks| tasks.iter().any(|task| task["status"] == "error"))
+        }));
+    }
+    let labels = p.slack.labels.lock().unwrap();
+    assert_eq!(labels.first().map(String::as_str), Some("is working…"));
+    assert_eq!(labels.last().map(String::as_str), Some(""));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn progress_checklist_records_success_without_model_plan(db: PgPool) -> Result<()> {
+    host_plan_during_real_reads(db, "done").await
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn progress_checklist_records_error_without_model_plan(db: PgPool) -> Result<()> {
+    host_plan_during_real_reads(db, "failed").await
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn progress_checklist_stops_running_while_waiting_for_clarification(
+    db: PgPool,
+) -> Result<()> {
+    host_plan_during_real_reads(db, "waiting").await
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn progress_never_overwrites_the_model_owned_checklist(db: PgPool) -> Result<()> {
+    use crate::plan::PlanAck;
+    let p = Pilot::new(db).await?;
+    assert!(queue::admit(&p.app, &question(1, "U2", "Investigate the build")).await?);
+    let job = p.take(Stage::Read).await?;
+    let host: PlanSnapshot = serde_json::from_value(json!({"title":"Work progress","tasks":[
+        {"id":"hoot_host_request","title":"Review the request","status":"complete"},
+        {"id":"hoot_host_response","title":"Prepare the response","status":"in_progress"}
+    ]}))?;
+    let explicit: PlanSnapshot = serde_json::from_value(plan("Inspect the build"))?;
+    assert_eq!(
+        crate::plan::record_host(&p.app, &job, &host).await,
+        PlanAck::Accepted { revision: 1 }
+    );
+    assert_eq!(
+        crate::plan::record(&p.app, &job, &explicit).await,
+        PlanAck::Accepted { revision: 2 }
+    );
+    assert_eq!(
+        crate::plan::record_host(&p.app, &job, &host).await,
+        PlanAck::Unchanged { revision: 2 }
+    );
+    assert_eq!(
+        crate::plan::record(&p.app, &job, &host).await,
+        PlanAck::Rejected("reserved_task_id")
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn progress_native_timeout_retries_once_and_only_caches_confirmation(
+    db: PgPool,
+) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    assert!(queue::admit(&p.app, &question(1, "U2", "Pending work")).await?);
+    let job = p.take(Stage::Read).await?;
+    p.slack.status_timeout_once.store(true, Ordering::Relaxed);
+    worker::session_status(&p.app, &job, "processing").await;
+    worker::session_status(&p.app, &job, "processing").await;
+    {
+        let calls = p.slack.native_statuses.lock().unwrap();
+        let states: Vec<_> = calls.iter().map(|(_, _, state)| state.as_str()).collect();
+        assert_eq!(states, ["processing", "processing"]);
+    }
+    let confirmed: bool = sqlx::query_scalar("SELECT claim IS NULL FROM slack_thread_status")
+        .fetch_one(&p.app.db)
+        .await?;
+    assert!(confirmed);
+    p.slack.reject_status.store(true, Ordering::Relaxed);
+    worker::reconcile_session_status(&p.app, &job).await;
+    assert_eq!(p.slack.native_statuses.lock().unwrap().len(), 4);
+    let confirmed: bool = sqlx::query_scalar("SELECT claim IS NULL FROM slack_thread_status")
+        .fetch_one(&p.app.db)
+        .await?;
+    assert!(!confirmed);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn progress_native_retry_checks_for_a_new_terminal_state(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    assert!(queue::admit(&p.app, &question(1, "U2", "Pending work")).await?);
+    let job = p.take(Stage::Read).await?;
+    p.slack.status_timeout_once.store(true, Ordering::Relaxed);
+    let cancel = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            p.slack.native_status_changed.notified(),
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE queue_runs SET stage='cancelled', token=NULL, lease_until=NULL WHERE id=$1",
+        )
+        .bind(job.id)
+        .execute(&p.app.db)
+        .await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let (_, cancelled) = tokio::join!(worker::session_status(&p.app, &job, "processing"), cancel);
+    cancelled?;
+    let calls = p.slack.native_statuses.lock().unwrap();
+    let states: Vec<_> = calls.iter().map(|(_, _, state)| state.as_str()).collect();
+    assert_eq!(states, ["processing", "active"]);
+    Ok(())
+}

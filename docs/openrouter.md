@@ -110,3 +110,23 @@ The caller supplies a freshly authorized thread revision, the matching checkpoin
 Include authorized channel memory, Slack context, system instructions, tool definitions and the current question in the base request. Supply the final OpenRouter serializer for byte measurement and a metered, tool-free completion on the approved route. The builder reserves the answer first, keeps at most 64 recent turns and sends at most one summary request covering up to 64 older turns per invocation. Both requests must fit the model and configured limits, serialized byte ceiling and remaining token and cost allowances. Token estimates are approximate. Keep the transport’s final size and usage checks in place.
 
 A timeout, incomplete response, missing usage or insufficient budget leaves the last checkpoint intact. Keep the full reservation for unmetered attempts. An inclusive gap identifies omitted sequences, including a checkpoint that could not fit. Treat those turns as unknown and reverify historical claims before acting. If the current request alone is too large, use the existing clipping safeguards and refuse an oversized request without dropping the question.
+
+
+## Independent review
+
+Independent review is off by default. An operator can set `HOOT_REVIEW_MODEL`
+to a different text-chat model ID available to the existing OpenRouter key.
+Set the same value on all replicas. A model matching the primary model is
+not offered for review. The Intelligence page shows the configured reviewer,
+not live route health.
+
+The review tool performs an independent first pass using the objective and
+permitted citation metadata (such as title, identifier and state), then
+compares selected claims. It reports per-claim assessments and open questions.
+This is advisory: citation metadata does not verify substantive research claims,
+which remain unverified. It has no tools,
+shell, history, or connector access. Review uses the same request allowance as
+the rest of the turn and may be unavailable if the route or allowance is
+insufficient. It never falls back to the primary model, authorizes an action,
+or proves that a check ran in an external system. Disable by removing the
+environment variable and restarting Hoot.
