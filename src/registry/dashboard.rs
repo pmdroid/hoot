@@ -270,6 +270,13 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
             (v.publisher, v.payload, Some(revision), evidence)
         }
     };
+    // Name the retired Paws release before the generic checks, which refuse
+    // it too but without saying why.
+    if archive::decode(&payload).is_ok()
+        && serde_json::from_slice::<Value>(&payload).is_ok_and(|data| retired_paws(&data))
+    {
+        return Err(ApiError::bad(RETIRED_PAWS));
+    }
     let v = candidate(source, payload).map_err(|_| invalid())?;
     let id = &v.plugin_id;
     let validated = v.validate().map_err(|_| invalid())?;

@@ -1659,468 +1659,66 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
-async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -> Result<()> {
-    use crate::paws_webhooks::{self, ISSUE, issue_event, send_fixture_event};
+async fn retired_paws_archive_is_refused_and_upgrades_to_notifications(db: PgPool) -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let mut p = Pilot::new(db.clone()).await?;
-    let notification_config = Arc::new(paws_webhooks::fixture_settings());
-    p.app.paws_notifications = Some(notification_config.clone());
-    let bytes = include_bytes!("../../tests/fixtures/paws-actions-1.7.0.hoot").to_vec();
+    const RETIRED: &str =
+        "Paws archives before 1.8.0 are no longer supported. Install the Paws 1.8.0 archive.";
+    let p = Pilot::new(db).await?;
     let local = |bytes: &[u8]| json!({"kind":"local","bytes":STANDARD.encode(bytes)});
-    let staged = p.post("/api/apps/stage", local(&bytes)).await?;
-    let review = p.post("/api/apps/review", staged).await?;
-    let approve = |review: &Value| json!({"action":"approve","id":review["id"],"digest":review["digest"],"approve_capabilities":true});
-    let bind = |review: &Value, origin: &str| json!({"id":review["id"],"destination":{"origin":origin,"digest":review["digest"]}});
-    assert_eq!(review["destinationField"]["label"], "Paws server URL");
-    for (path, request) in [
-        ("/api/apps/installs", approve(&review)),
-        (
-            "/api/apps/review",
-            bind(&review, "https://paws.example.test/wrong"),
-        ),
-    ] {
-        dashboard(
-            &p.app,
-            &p.headers,
-            path,
-            Some(request),
-            StatusCode::BAD_REQUEST,
-        )
-        .await?;
-    }
-    let unresolved = review;
-    let review = p
-        .post(
-            "/api/apps/review",
-            bind(&unresolved, "https://paws.example.test"),
-        )
-        .await?;
-    assert!(review["destinationField"].is_null());
-    assert_eq!(review["evidence"]["templateDigest"], digest(&bytes));
-    assert_ne!(review["digest"], unresolved["digest"]);
-    dashboard(
+    let old = include_bytes!("../../tests/fixtures/paws-actions-1.7.0.hoot");
+    let refused = dashboard(
         &p.app,
         &p.headers,
-        "/api/apps/installs",
-        Some(approve(&unresolved)),
-        StatusCode::CONFLICT,
+        "/api/apps/stage",
+        Some(local(old)),
+        StatusCode::BAD_REQUEST,
     )
     .await?;
-    let installed_digest = review["digest"].as_str().unwrap().to_owned();
-    let origin = &review["candidate"]["access"]["origins"][0];
-    assert_eq!(origin, "https://paws.example.test");
-    assert_eq!(
-        review["candidate"]["access"]["operations"]["create"]["access"],
-        "write"
-    );
+    assert_eq!(refused, json!({"error":RETIRED}));
     assert!(!load(&p.app, None).await?.installed.contains_key("paws"));
-    let not_installed = dashboard(
-        &p.app,
-        &p.headers,
-        "/api/apps/setup/paws",
-        None,
-        StatusCode::NOT_FOUND,
-    )
-    .await?;
-    assert!(!not_installed.to_string().contains("credential"));
-    p.post("/api/apps/installs", approve(&review)).await?;
-    let view = load(&p.app, None).await?;
-    let schema = &view.setup.entry("paws").unwrap().revision;
-    // The generic origin also feeds the merged notification setup declaration;
-    // resolving it must not depend on an integration key or an env subscription.
-    {
-        let mut setup_app = p.app.clone();
-        setup_app.paws_notifications = None;
-        let notification = dashboard(
-            &setup_app,
-            &p.headers,
-            "/api/apps/paws/notifications",
-            None,
-            StatusCode::OK,
-        )
-        .await?;
-        assert_eq!(notification, json!({"state":"available"}));
-    }
-    let starts = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-    let writes = starts.clone();
-    let consent = Arc::new(std::sync::Mutex::new(Value::Null));
-    let starts_consent = consent.clone();
-    let exchanges_consent = consent.clone();
-    let user_grant = "G".repeat(43);
-    let creates_grant = user_grant.clone();
-    let revokes_grant = user_grant.clone();
-    let revokes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let revoke_calls = revokes.clone();
-    let live_link = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let check_link = live_link.clone();
-    let check_grant = user_grant.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    let router = axum::Router::new()
-        .route("/api/integrations/hoot/v1/connection", axum::routing::get(|headers: HeaderMap| async move {
-            assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-            axum::Json(json!({"ok":true}))
-        }))
-        .route("/api/integrations/hoot/v1/links/start", axum::routing::post(
-            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
-                let state = starts_consent.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-                    assert_eq!(body.as_object().unwrap().len(), 2);
-                    assert!(body.get("actor").is_none());
-                    *state.lock().unwrap() = body;
-                    axum::Json(json!({"authorization_url": format!("https://paws.example.test/api/integrations/hoot/v1/links/authorize/{}", "A".repeat(43))}))
-                }
-            }
-        ))
-        .route("/api/integrations/hoot/v1/links/exchange", axum::routing::post(
-            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
-                let state = exchanges_consent.clone();
-                async move {
-                    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-                    assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-                    assert_eq!(body.as_object().unwrap().len(), 2);
-                    assert_eq!(body["code"], "C".repeat(43));
-                    let verifier = body["code_verifier"].as_str().unwrap();
-                    assert_eq!(state.lock().unwrap()["code_challenge"], URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())));
-                    axum::Json(json!({
-                        "user_grant": "G".repeat(43),
-                        "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp_millis()
-                    }))
-                }
-            }
-        ))
-        .route("/api/integrations/hoot/v1/links/current", axum::routing::get(
-            move |headers: HeaderMap| {
-                let valid = check_link.load(Ordering::SeqCst);
-                let grant = check_grant.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-                    assert_eq!(headers["x-paws-user-grant"], grant);
-                    if valid { (StatusCode::OK, axum::Json(json!({"valid":true}))) }
-                    else { (StatusCode::UNAUTHORIZED, axum::Json(json!({}))) }
-                }
-            }
-        ))
-        .route("/api/integrations/hoot/v1/links/revoke", axum::routing::post(
-            move |headers: HeaderMap| {
-                let grant = revokes_grant.clone();
-                let calls = revoke_calls.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-                    assert_eq!(headers["x-paws-user-grant"], grant);
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    axum::Json(json!({"revoked":true}))
-                }
-            }
-        ))
-        .route("/api/integrations/hoot/v1/issues", axum::routing::post(
-            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
-                let writes = writes.clone();
-                let grant = creates_grant.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-                    assert_eq!(headers["x-paws-user-grant"], grant);
-                    let mut writes = writes.lock().unwrap();
-                    writes.push(body);
-                    let issue_id = if writes.len() == 1 { ISSUE } else { "6f66e684-fd29-4b17-89b2-e6be5fb24ff2" };
-                    axum::Json(json!({
-                        "issue_id":issue_id,
-                        "identifier":"DEMO-41","status":"delegated","url":"https://linear.app/demo/issue/DEMO-41"
-                    }))
-                }
-            }
-        ))
-        .route("/api/integrations/hoot/v1/issues/DEMO-41", axum::routing::get(|headers: HeaderMap| async move {
-            assert_eq!(headers["authorization"], "Bearer fixture-secret-paws");
-            axum::Json(json!({"identifier":"DEMO-41","status":"verifying","url":"https://linear.app/demo/issue/DEMO-41"}))
-        }));
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    p.app.http = crate::broker::tests::client();
-    Arc::get_mut(&mut p.app.setup).unwrap().endpoint = Some(url);
-    let tested = p.post("/api/apps/setup/paws/test",json!({"schema_revision":schema,"auth":"paws","fields":{"api_key":"fixture-secret-paws"}})).await?;
-    p.post("/api/apps/setup/paws/save",json!({"revision":0,"schema_revision":schema,"auth":"paws","candidate":tested["candidate"]})).await?;
-    let paused = p.post("/api/settings/pause", json!({})).await?;
-    let plugin = &paused["plugins"][0];
-    assert_eq!(plugin["plugin"], "paws");
-    p.post("/api/settings/activate",json!({"revision":paused["revision"],"channel":"C1","sources":[],"plugins":[{"id":"paws","revision":plugin["revision"],"connection":plugin["connection"],"access":"write"}]})).await?;
-    let policy = p
-        .post("/api/channel/actions", json!({"channel":"C1"}))
-        .await?;
-    assert!(policy["available"].to_string().contains("paws_start_work"));
 
-    let brief = json!({"title":"Improve empty states","description":"Add a UI regression test."});
-    let broker = view.installed["paws"]
-        .broker(&p.app, "paws", None)
-        .scoped(&json!({}));
-    let plan = broker.plan("paws", "create", brief.clone()).await?;
-    assert_eq!(plan.preview()["body"], brief);
-    assert!(!serde_json::to_string(&review["candidate"]["tools"])?.contains("request_id"));
-    assert!(starts.lock().unwrap().is_empty());
-
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("paws_start_work", brief.clone())]),
-        smart_reply("I sent you a private sign-in link."),
-    ]);
-    p.ask(
-        1,
-        "U2",
-        "Ask Paws to improve empty states and add a regression test.",
-    )
-    .await?;
-    assert!(starts.lock().unwrap().is_empty());
-    let invite = {
-        let notices = p.slack.ephemerals.lock().unwrap();
-        let entry = notices
-            .iter()
-            .find(|(_, actor, text)| actor == "U2" && text.contains("Connect your Paws account"))
-            .unwrap();
-        entry
-            .2
-            .split_once('<')
-            .unwrap()
-            .1
-            .split_once('|')
-            .unwrap()
-            .0
-            .to_owned()
+    // An older Hoot may have left the archive enabled. The new host refuses to
+    // start rather than offer issue actions it can no longer authorize.
+    crate::registry::install_retired_paws_fixture(&p.app, "https://paws.example.test").await?;
+    let startup = crate::initialize(&p.app).await.unwrap_err();
+    assert!(format!("{startup:#}").contains(RETIRED), "{startup:#}");
+    assert!(load(&p.app, None).await.is_err());
+    let change = |action: &str, expected: i64| {
+        json!({"action":action,"plugin":"paws","actor":"operator","expected":expected}).to_string()
     };
-    assert!(
-        !p.slack
-            .sent
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, _, _, text)| text.contains(&invite))
-    );
-    let invite_url = url::Url::parse(&invite)?;
-    let invite = format!("{}?{}", invite_url.path(), invite_url.query().unwrap());
-    async fn browser(
-        app: &App,
-        path: &str,
-        cookie: Option<&str>,
-    ) -> Result<axum::response::Response> {
-        let mut req = Request::get(path);
-        if let Some(cookie) = cookie {
-            req = req.header(header::COOKIE, cookie);
-        }
-        Ok(web::router(app.clone())
-            .oneshot(req.body(Body::empty())?)
-            .await?)
-    }
-    assert!(
-        browser(&p.app, &invite, None).await?.headers()[header::LOCATION]
-            .to_str()?
-            .starts_with("/auth/slack?paws_ticket=")
-    );
-    let foreign = p.headers[header::COOKIE].to_str()?;
-    assert_eq!(
-        browser(&p.app, &invite, Some(foreign)).await?.status(),
-        StatusCode::FORBIDDEN
-    );
-    let (member, csrf) = auth::fixture_session(&p.app, "U2").await?;
-    let connected = browser(&p.app, &invite, Some(&member)).await?;
-    assert_eq!(connected.status(), StatusCode::SEE_OTHER);
-    assert!(
-        connected.headers()[header::LOCATION]
-            .to_str()?
-            .starts_with("https://paws.example.test/")
-    );
-    let state = consent.lock().unwrap()["state"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let callback = format!("/auth/paws/callback?state={state}&code={}", "C".repeat(43));
-    let (other_session, _) = auth::fixture_session(&p.app, "U2").await?;
-    assert_eq!(
-        browser(&p.app, &callback, Some(&other_session))
-            .await?
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        browser(&p.app, &callback, Some(&member)).await?.status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        browser(&p.app, &callback, Some(&member)).await?.status(),
-        StatusCode::FORBIDDEN
-    );
-    assert!(starts.lock().unwrap().is_empty());
-    let sealed: Vec<u8> =
-        sqlx::query_scalar("SELECT sealed_grant FROM paws_member_grants WHERE actor='U2'")
-            .fetch_one(&db)
-            .await?;
-    assert!(
-        !sealed
-            .windows(user_grant.len())
-            .any(|bytes| bytes == user_grant.as_bytes())
-    );
+    apply(&p.app, &change("disable", 1)).await?;
+    crate::initialize(&p.app).await?;
+    let enable = apply(&p.app, &change("enable", 2)).await.unwrap_err();
+    assert!(format!("{enable:#}").contains(RETIRED), "{enable:#}");
 
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .push_back(batch(&[("paws_start_work", brief.clone())]));
-    let id = p
-        .ask(
-            2,
-            "U2",
-            "Ask Paws to improve empty states and add a regression test.",
-        )
-        .await?;
-    assert!(starts.lock().unwrap().is_empty());
-    assert!(
-        p.slack
-            .sent
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .3
-            .contains("Improve empty states")
-    );
-    p.providers
-        .choices
-        .lock()
-        .unwrap()
-        .push_back(smart_reply("Delegated DEMO-41."));
-    p.ask(3, "U2", &format!("confirm {id}")).await?;
-    let receipt: String = sqlx::query_scalar("SELECT receipt_id FROM plugin_write_receipts WHERE plugin_id='paws' AND status='succeeded'")
-        .fetch_one(&db).await?;
-    let mut expected = brief;
-    let request_id = crate::broker::state_digest(&format!("hoot/paws-create/v1:{receipt}"));
-    expected["request_id"] = json!(request_id);
-    assert_eq!(*starts.lock().unwrap(), vec![expected]);
-    let event = issue_event();
-    for _ in 0..2 {
-        assert_eq!(
-            send_fixture_event(&p.app, &event).await,
-            StatusCode::ACCEPTED
-        );
-    }
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    assert_eq!(*p.slack.paws_notices.lock().unwrap(), vec![(
-        "U2".into(),
-        "Your Paws pull request is ready for review: https://github.com/demo/public-repo/pull/2".into(),
-    )]);
-    let mut question = event.clone();
-    question["id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAC");
-    question["type"] = json!("question.opened");
-    question["data"] = json!({
-        "issue_id":ISSUE,"issue_key":"DEMO-2","url":"https://linear.app/issue/DEMO-2",
-        "question_id":"question_1"
-    });
-    for _ in 0..2 {
-        assert_eq!(
-            send_fixture_event(&p.app, &question).await,
-            StatusCode::ACCEPTED
-        );
-    }
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    {
-        let notices = p.slack.paws_notices.lock().unwrap();
-        assert_eq!(notices.len(), 2);
-        assert_eq!(notices[1].0, "U2");
-        assert!(notices[1].1.contains("https://linear.app/issue/DEMO-2"));
-        assert!(!notices[1].1.contains("question_1"));
-    }
-    let mut remotely_revoked = event.clone();
-    remotely_revoked["id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAA");
-    live_link.store(false, Ordering::SeqCst);
-    assert_eq!(
-        send_fixture_event(&p.app, &remotely_revoked).await,
-        StatusCode::ACCEPTED
-    );
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    assert_eq!(p.slack.paws_notices.lock().unwrap().len(), 2);
-    live_link.store(true, Ordering::SeqCst);
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("paws_issue_status", json!({"identifier":"DEMO-41"}))]),
-        smart_reply("DEMO-41 is verifying."),
-    ]);
-    p.ask(4, "U2", "Check the Paws status of DEMO-41").await?;
-    let prompts = serde_json::to_string(&*p.providers.prompts.lock().unwrap())?;
-    assert!(
-        prompts.contains("verifying") && prompts.contains("https://linear.app/demo/issue/DEMO-41")
-    );
-    assert!(!prompts.contains("fixture-secret-paws") && !prompts.contains(request_id.as_str()));
-    assert!(
-        !prompts.contains(&user_grant) && !prompts.contains(&invite) && !prompts.contains(ISSUE)
-    );
-    let policy = p
-        .post("/api/channel/actions", json!({"channel":"C1"}))
-        .await?;
-    p.post(
-        "/api/channel/actions",
-        json!({"channel":"C1","version":policy["version"],"tools":["paws/paws_start_work"]}),
-    )
-    .await?;
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[(
-            "paws_start_work",
-            json!({"title":"Improve search hints","description":"Add a regression test."}),
-        )]),
-        smart_reply("Paws accepted the new issue."),
-    ]);
-    p.ask(5, "U2", "Ask Paws to improve search hints.").await?;
-    assert_eq!(starts.lock().unwrap().len(), 2);
-    assert_ne!(starts.lock().unwrap()[1]["request_id"], request_id);
-    let unlinked = web::router(p.app.clone())
-        .oneshot(
-            Request::post("/auth/paws/unlink")
-                .header(header::COOKIE, &member)
-                .header(header::ORIGIN, &p.app.config.public_url)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("csrf={csrf}")))?,
-        )
-        .await?;
-    assert_eq!(unlinked.status(), StatusCode::OK);
-    assert_eq!(revokes.load(Ordering::SeqCst), 1);
-    let mut locally_revoked = event;
-    locally_revoked["id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAB");
-    assert_eq!(
-        send_fixture_event(&p.app, &locally_revoked).await,
-        StatusCode::ACCEPTED
-    );
-    paws_webhooks::drain(&p.app, &notification_config).await?;
-    assert_eq!(p.slack.paws_notices.lock().unwrap().len(), 2);
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[(
-            "paws_start_work",
-            json!({"title":"Fix placeholder","description":"Update the docs."}),
-        )]),
-        smart_reply("You need to link your Paws account again."),
-    ]);
-    p.ask(6, "U2", "Ask Paws to fix placeholder documentation.")
-        .await?;
-    assert_eq!(starts.lock().unwrap().len(), 2);
-
-    // Reviewing a moved destination is not authorization to send it the old
-    // instance's token. Disconnect the Paws app before approving that update.
+    // The documented path: install 1.8.0 as an update, then enable it.
+    let bytes = std::fs::read("extensions/paws/paws.hoot")?;
     let staged = p.post("/api/apps/stage", local(&bytes)).await?;
     let unbound = p.post("/api/apps/review", staged).await?;
-    let review = p
+    let reviewed = p
         .post(
             "/api/apps/review",
-            bind(&unbound, "https://other-paws.example.test"),
+            json!({"id":unbound["id"],
+                "destination":{"origin":"https://paws.example.test","digest":unbound["digest"]}}),
         )
         .await?;
-    dashboard(
-        &p.app,
-        &p.headers,
+    let updated = p.post("/api/apps/installs", json!({
+        "action":"approve","id":reviewed["id"],"digest":reviewed["digest"],"approve_capabilities":true
+    })).await?;
+    p.post(
         "/api/apps/installs",
-        Some(approve(&review)),
-        StatusCode::CONFLICT,
+        json!({"action":"enable","plugin":"paws","revision":updated["revision"]}),
     )
     .await?;
-    assert_eq!(
-        load(&p.app, None).await?.installed["paws"].digest,
-        installed_digest
+    crate::initialize(&p.app).await?;
+    let view = load(&p.app, None).await?;
+    assert!(
+        view.installed["paws"]
+            .access
+            .get("paws")?
+            .operations
+            .is_empty()
     );
-    server.abort();
     Ok(())
 }
 

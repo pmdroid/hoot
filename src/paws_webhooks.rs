@@ -575,7 +575,7 @@ pub(crate) async fn paired_origin_fixture_for_linear(app: &App) -> (Uuid, String
 }
 
 #[cfg(test)]
-pub(crate) use tests::{ISSUE, issue_event, send_fixture_event, settings as fixture_settings};
+pub(crate) use tests::issue_event;
 
 #[cfg(test)]
 mod tests {
@@ -637,24 +637,6 @@ mod tests {
             headers.insert(key, HeaderValue::from_str(&value).unwrap());
         }
         headers
-    }
-    pub(crate) async fn send_fixture_event(app: &App, event: &serde_json::Value) -> StatusCode {
-        let body = serde_json::to_vec(event).unwrap();
-        let s = app.paws_notifications.as_ref().unwrap();
-        let mut req = Request::post("/api/integrations/paws/v1/webhooks")
-            .body(Body::from(body.clone()))
-            .unwrap();
-        *req.headers_mut() = signed(
-            s,
-            event["id"].as_str().unwrap(),
-            &body,
-            chrono::Utc::now().timestamp(),
-        );
-        crate::web::router(app.clone())
-            .oneshot(req)
-            .await
-            .unwrap()
-            .status()
     }
     pub(crate) fn issue_event() -> serde_json::Value {
         json!({"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","version":1,"type":"pull_request.ready",

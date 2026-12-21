@@ -28,6 +28,7 @@ pub(super) fn check(v: &Version, data: &Value) -> Result<Option<Arc<broker::Regi
     if v.source == "embedded" {
         return Ok(None);
     }
+    ensure!(!retired_paws(data), RETIRED_PAWS);
     let approvals = broker::policy::parse(&v.approval.to_string())?;
     let manifest = broker::manifest::parse(&data["manifest.json"]["access"].to_string())?;
     let access = broker::Registry::new(manifest, &approvals);
