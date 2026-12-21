@@ -12,10 +12,11 @@ use std::sync::atomic::Ordering;
 use tower::ServiceExt;
 
 mod approvals;
+mod building_tools;
 mod channel_behavior;
 mod checkpoints;
-mod idle;
 mod hosted_mcp;
+mod idle;
 mod plans;
 mod projects;
 mod reviews;

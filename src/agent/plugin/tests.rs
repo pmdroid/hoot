@@ -1115,3 +1115,127 @@ fn memory_reads_use_the_local_budget() {
             .is_none()
     );
 }
+
+#[test]
+fn quick_checks_and_waits_have_hard_per_run_caps_and_strict_arguments() {
+    let offer = Offer::default();
+    let check = json!({"script":"return input.a + 1","input":"{\"a\":1}"}).to_string();
+    assert!(offer.validate("check_run", &check) == Some(Effect::BoundedLocal(3)));
+    assert!(
+        offer.validate("check_run", r#"{"script":"return 1"}"#) == Some(Effect::BoundedLocal(3))
+    );
+    let long = json!({"script":"x".repeat(crate::plugins::CHECK_SCRIPT + 1)}).to_string();
+    let big = json!({"script":"return 1","input":json!({"a":"x".repeat(crate::plugins::CHECK_INPUT)}).to_string()})
+        .to_string();
+    for bad in [
+        r#"{}"#,
+        r#"{"script":" "}"#,
+        r#"{"script":"return 1","input":{"a":1}}"#,
+        r#"{"script":"return 1","input":"[1]"}"#,
+        r#"{"script":"return 1","input":"text"}"#,
+        r#"{"script":"return 1","language":"python"}"#,
+        long.as_str(),
+        big.as_str(),
+    ] {
+        assert!(offer.validate("check_run", bad).is_none(), "{bad:.60}");
+    }
+    assert!(offer.validate("wait", r#"{"seconds":60}"#) == Some(Effect::BoundedLocal(5)));
+    for bad in [
+        r#"{}"#,
+        r#"{"seconds":0}"#,
+        r#"{"seconds":61}"#,
+        r#"{"seconds":-1}"#,
+        r#"{"seconds":1.5}"#,
+        r#"{"seconds":"5"}"#,
+        r#"{"seconds":5,"until":"done"}"#,
+    ] {
+        assert!(offer.validate("wait", bad).is_none(), "{bad}");
+    }
+    // The advertised schema accepts and rejects the same shapes.
+    let mut schema = rig::schemars::schema_for!(crate::tools::Check).to_value();
+    for key in ["$schema", "title"] {
+        schema.as_object_mut().unwrap().remove(key);
+    }
+    let schema = schema::Object::compile(&schema).unwrap();
+    assert!(schema.check(&serde_json::from_str(&check).unwrap()));
+    assert!(!schema.check(&json!({"script":"return 1","input":{"a":1}})));
+    assert!(!schema.check(&json!({"script":"return 1","language":"python"})));
+}
+
+/// One offline run for `job`, returning the tools the model was offered.
+async fn offered_to(
+    job: impl FnOnce(&mut Job),
+    replies: Vec<Value>,
+) -> (Vec<String>, Result<Answer, Failure>) {
+    let live = workspace();
+    let tools = mixed();
+    let mut scope = Arc::unwrap_or_clone(scope(tools.clone(), &live));
+    job(&mut scope.1);
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let input = Input {
+        limits: crate::limits::Policy::default().resolve("quick"),
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(90),
+        model: "google/flash",
+        tools: true,
+        question: "Investigate timeouts",
+        history: None,
+        explicit: None,
+    };
+    let result = crate::agent::execute(
+        input,
+        Some(Arc::new(scope)),
+        Some((live.clone(), prepared(&tools, &live, &[]).await)),
+        move |request| {
+            let mut seen = seen.lock().unwrap();
+            let data = replies[seen.len()].clone();
+            seen.push(request);
+            async move { Ok(data) }
+        },
+        |_| async { Err(Failure::Model) },
+    )
+    .await;
+    let first = offered(&requests.lock().unwrap()[0]);
+    (first, result)
+}
+
+#[tokio::test]
+async fn the_quick_check_needs_the_channel_permission_and_timed_runs_get_neither_tool() {
+    // The permission cannot be read here, which must read as off.
+    let (names, result) = offered_to(|_| (), vec![text()]).await;
+    assert!(result.is_ok());
+    assert!(names.iter().any(|n| n == "wait"));
+    assert!(!names.iter().any(|n| n == "check_run"));
+
+    let (names, _) = offered_to(|job| job.scheduled = true, vec![text()]).await;
+    assert!(names.iter().any(|n| n == "slack_read_thread"));
+    assert!(!names.iter().any(|n| n == "wait" || n == "check_run"));
+    let (names, _) = offered_to(
+        |job| job.watch_parent = Some(uuid::Uuid::new_v4()),
+        vec![text()],
+    )
+    .await;
+    assert!(!names.iter().any(|n| n == "wait" || n == "check_run"));
+}
+
+#[tokio::test]
+async fn a_wait_rechecks_live_scope_before_its_timer_and_an_unoffered_check_never_runs() {
+    let started = std::time::Instant::now();
+    let (_, result) = offered_to(
+        |_| (),
+        vec![batch(&[("wait", json!({"seconds":60}))]), text()],
+    )
+    .await;
+    // The pool is down, so the requester cannot be verified: no pause happens.
+    assert_eq!(result.err(), Some(Failure::Revoked));
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    let (_, result) = offered_to(
+        |_| (),
+        vec![
+            batch(&[("check_run", json!({"script":"return 1"}))]),
+            text(),
+        ],
+    )
+    .await;
+    assert!(result.is_err());
+}

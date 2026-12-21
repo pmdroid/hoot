@@ -5,6 +5,7 @@ import type { FormEvent, ReactNode } from "react";
 import { ApiError, client } from "./api";
 import { Memory } from "./Memory";
 import { NativeMcpChannelAccess } from "./NativeMcpChannelAccess";
+import { QuickChecks, type QuickChecksState } from "./QuickChecks";
 import { Heading, PluginMark } from "./shared";
 import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
 import { SaveBar, useDraft } from "./controls";
@@ -1500,6 +1501,7 @@ function AccessTab({
     destinations?: AccessDestination[];
     links?: Array<{ host?: string; port?: number; name?: string; label?: string }>;
     policy?: NetworkPolicyData;
+    quick_checks?: QuickChecksState;
     admin?: boolean;
     unknown?: boolean;
   }>(csrf, path, null, onDenied);
@@ -1507,6 +1509,7 @@ function AccessTab({
   const [settingsAttempt, setSettingsAttempt] = useState(0);
   const [grantNotice, setGrantNotice] = useState<string>();
   const [networkNotice, setNetworkNotice] = useState<string>();
+  const [checksNotice, setChecksNotice] = useState<string>();
   const admin = !!data?.admin;
   useEffect(() => {
     if (!admin) return;
@@ -1576,6 +1579,21 @@ function AccessTab({
           onDenied={onDenied}
         />
       )}
+      {data?.quick_checks && !data.unknown && (
+        <QuickChecks
+          key={channel + ":" + data.quick_checks.revision}
+          csrf={csrf}
+          channel={channel}
+          state={data.quick_checks}
+          admin={admin}
+          onChanged={(notice) => {
+            setChecksNotice(notice);
+            retry();
+          }}
+          onEditing={() => setChecksNotice(undefined)}
+        />
+      )}
+      {checksNotice && <p role="status">{checksNotice}</p>}
       <AppAccess entries={entries}>
         {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
           <div className="stack channel-app-manage">

@@ -10,6 +10,7 @@ pub(crate) use gap::Gap;
 pub(crate) use plugin::LOAD_IMPORTED_SKILL;
 pub(crate) mod plugin;
 mod trace;
+pub(crate) mod wait;
 /// SDK fixture declarations bound to host operations, for database tests.
 #[cfg(test)]
 pub(crate) use plugin::tests::manifest as fixture_manifest;
@@ -537,12 +538,23 @@ where
                         .flatten()
                         .is_some())
                 .then(|| budget.clone());
+                // Scheduled and watch runs are never offered either tool, and a
+                // resumed run keeps host-owned tools closed. The jail is probed
+                // only where the channel permission is on.
+                let interactive = !resuming && !scope.1.scheduled && scope.1.watch_parent.is_none();
+                let checks = interactive
+                    && crate::channels::quick_checks::offered(&scope.0, &scope.1).await
+                    && crate::plugins::check_ready().await;
+                let waits = interactive
+                    .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
                 let ctx = extra::Context {
                     scope,
                     notes: notes.clone(),
                     failure: failure.clone(),
                     plan: None,
                     review,
+                    checks,
+                    waits,
                 };
                 let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
                     .await

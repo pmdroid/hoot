@@ -162,6 +162,15 @@ jobs:
         run: |
           cargo test --locked --all-features --lib review::tests
           cargo test --locked --all-features --lib -- independent_review_through_worker independent_review_workspace_ui_writes_require_admin_and_exact_revision
+      - name: Check quick checks, waiting and the channel permission
+        run: |
+          cargo test --locked --all-features --lib -- quick_check agent::wait a_wait_ the_quick_check_needs_the_channel_permission
+          cargo test --locked --all-features --lib -- --ignored quick_checks_are_off_until_an_admin_change quick_check_and_wait_through_worker
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_quick_checks'
+          db="${DATABASE_URL%/*}/hoot_quick_checks"
+          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0086_quick_checks.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0086_quick_checks.sql
       - name: Verify integration reliability fixes
         run: |
           cargo test --locked --all-features --lib -- app_installation_uses_jwt_and_read_only_tokens approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post expansion_follows_time_pages_before_sampling_the_tail explicit_expansion_keeps_scoped_replies_when_the_old_root_is_unavailable repeated_memory_schema_errors_still_answer_the_question one_truncated_planning_reply_is_retried_without_partial_arguments answer_output_limits near_65k_answers_keep_the_profile_output_within_every_limit unaffordable_requests_never_reach_the_provider_and_restores_keep_spend only_final_requests_can_spend_the_deep_output_allowance
