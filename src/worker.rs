@@ -382,10 +382,11 @@ async fn investigate_with_context(
     authorized(app, job, &[Operation::ModelInput])
         .await
         .context("job authorization lost")?;
-    match app.providers.model_limits(&key, &job.model).await {
-        Ok((window, output)) => {
-            limits.context = limits.context.min(window.unwrap_or(usize::MAX));
-            limits.model_output = output.unwrap_or(u64::MAX);
+    match app.providers.model_budget(&key, &job.model).await {
+        Ok(model) => {
+            limits.context = limits.context.min(model.context.unwrap_or(usize::MAX));
+            limits.model_output = model.output.unwrap_or(u64::MAX);
+            limits.price_nanos = model.price_nanos;
         }
         Err(_) => {
             return Ok(Read::incomplete(failure_reply(

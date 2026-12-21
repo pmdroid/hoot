@@ -35,6 +35,8 @@ pub(crate) struct Limits {
     pub attempts: usize,
     pub final_tokens: u64,
     pub model_output: u64,
+    #[serde(skip)]
+    pub price_nanos: Option<[u64; 2]>,
 }
 
 impl Default for Policy {
@@ -168,6 +170,7 @@ impl Policy {
             final_tokens: final_tokens as u64,
             per_request: self.per_request as u64,
             model_output: u64::MAX,
+            price_nanos: None,
         }
     }
 }

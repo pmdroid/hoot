@@ -122,7 +122,7 @@ test("annotations sort failures first, enforce row and page caps, and report emp
 });
 
 test("GitHub access has no log route and only the API and hosted MCP origins", () => {
-  expect(access.origins).toEqual(["https://api.github.com", "https://api.githubcopilot.com"]);
+  expect(access.origins).toEqual(["https://api.github.com"]);
   for (const operation of Object.values(access.operations!)) {
     expect(operation.route.toLowerCase()).not.toContain("/logs");
   }

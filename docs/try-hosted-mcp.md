@@ -25,5 +25,8 @@ harmless read first. OAuth can connect and preview; this rollout does not
 execute with personal OAuth or enable writes. It does not replace the existing
 Linear, GitHub, Sentry, or Datadog integrations.
 
+For current bundles, see the [native MCP cutover checklist](native-mcp-cutover.md)
+before moving an existing workspace or removing a bundle.
+
 Synthetic CI verifies Hoot’s transport, not your provider account, DNS, or
 deployment.

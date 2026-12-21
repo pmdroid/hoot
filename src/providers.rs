@@ -65,6 +65,10 @@ impl Providers for Client {
         anyhow::bail!("unsupported provider")
     }
     async fn model_limits(&self, key: &str, model: &str) -> Result<(Option<usize>, Option<u64>)> {
+        let model = self.window(key, model).await?;
+        Ok((model.context, model.output))
+    }
+    async fn model_budget(&self, key: &str, model: &str) -> Result<crate::ModelBudget> {
         self.window(key, model).await
     }
     async fn models(&self, key: &str) -> Result<Vec<Model>> {
