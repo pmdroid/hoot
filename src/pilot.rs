@@ -18,6 +18,7 @@ mod checkpoints;
 mod hosted_mcp;
 mod idle;
 mod plans;
+mod privileges;
 mod projects;
 mod reviews;
 mod scenario;

@@ -79,13 +79,36 @@ GRANT UPDATE (scope_revision) ON channel_workspace TO hoot_app;
 GRANT EXECUTE ON FUNCTION mcp_skill_snapshots_current(), mcp_tool_catalog_approvals_current(),
     hoot_native_mcp_live_read(uuid, uuid, text, uuid, boolean),
     hoot_native_mcp_record_read(uuid, uuid, uuid),
-    hoot_native_mcp_delivery_read(uuid, uuid) TO hoot_app;
+    hoot_native_mcp_delivery_read(uuid, uuid),
+    hoot_configured_mcp_origins(text, bigint) TO hoot_app;
 -- Optional: keep one previously used, still-authorized tool in discovery.
 GRANT EXECUTE ON FUNCTION hoot_native_mcp_record_tool(uuid, uuid, uuid, text),
     hoot_native_mcp_recent_tools(uuid, uuid, uuid) TO hoot_app;
 ```
 
 Keep the runtime role separate from the schema owner. Do not give `hoot_app` direct access to `native_mcp_run_reads` or `native_mcp_delivery_reads`: host functions enforce the current run and lease before reading or recording those receipts.
+
+### Upgrading to named function privileges
+
+Migration 0090 changes who may call four functions that run with the schema owner's rights: `hoot_native_mcp_live_read`, `hoot_native_mcp_record_read`, `hoot_native_mcp_delivery_read` and `hoot_configured_mcp_origins`. Until now every database role could call them. After the migration only the schema owner and the roles named in the grant block above can. The migration changes no table and no data.
+
+The grant block now names `hoot_configured_mcp_origins`, which the service role used to reach through the default for every role. Apply the grants before you migrate, so that the service role never loses a function it calls:
+
+1. Connect as the schema owner and run this statement. On a database that is already at migration 0089 you can reapply the whole grant block instead.
+
+   ```sql
+   GRANT EXECUTE ON FUNCTION hoot_native_mcp_live_read(uuid, uuid, text, uuid, boolean),
+       hoot_native_mcp_record_read(uuid, uuid, uuid),
+       hoot_native_mcp_delivery_read(uuid, uuid),
+       hoot_configured_mcp_origins(text, bigint) TO hoot_app;
+   ```
+
+2. Run `hoot migrate`.
+3. Reapply the complete grant block as after any upgrade.
+
+If you migrate first, hosted MCP reads and the channel page's list of MCP destinations fail with a permission error until you apply the grants. No data is lost, and applying the grants fixes it without a restart. A database below migration 0079 does not have all four functions yet. There, stop the service, migrate, apply the grant block and start the service, as for a first installation.
+
+If another role of yours calls these functions, grant it `EXECUTE` by name in the same way. To roll back, run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0090_definer_function_privileges.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role. It returns the four functions to the PostgreSQL default and needs no replica to stop.
 
 ### Upgrading to the runtime registry
 

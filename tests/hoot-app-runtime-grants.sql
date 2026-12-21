@@ -12,6 +12,8 @@ SELECT count(*) FROM native_mcp_catalog_current_connections;
 SELECT count(*) FROM native_mcp_catalog_current_approvals;
 SELECT count(*) FROM mcp_skill_snapshots_current();
 SELECT count(*) FROM mcp_tool_catalog_approvals_current();
+-- The channel page lists configured MCP destinations through this projection.
+SELECT count(*) FROM hoot_configured_mcp_origins('DCR_RUNTIME_TEST',1);
 
 -- These are the exact columns changed when rebinding a staged plugin review.
 UPDATE plugin_reviews SET id=id, payload=payload, digest=digest, evidence=evidence WHERE false;
@@ -64,6 +66,29 @@ BEGIN
             RAISE EXCEPTION 'runtime role has direct access to %',relation;
         END IF;
     END LOOP;
+
+    -- Functions that run with the schema owner's rights are granted by name:
+    -- none is left callable by every role, and the documented block gives the
+    -- runtime role each one it calls. Trigger functions need no grant.
+    SELECT string_agg(p.oid::regprocedure::text, ', ' ORDER BY p.oid::regprocedure::text)
+      INTO missing
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'public' AND p.prosecdef
+       AND has_function_privilege('public', p.oid, 'EXECUTE');
+    IF missing IS NOT NULL THEN
+        RAISE EXCEPTION 'owner-rights functions callable by every role: %', missing;
+    END IF;
+    SELECT string_agg(p.oid::regprocedure::text, ', ' ORDER BY p.oid::regprocedure::text)
+      INTO missing
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'public' AND p.prosecdef
+       AND p.prorettype <> 'pg_catalog.trigger'::regtype
+       AND NOT has_function_privilege(current_user, p.oid, 'EXECUTE');
+    IF missing IS NOT NULL THEN
+        RAISE EXCEPTION 'owner-rights functions missing from the runtime grants: %', missing;
+    END IF;
 
     IF has_table_privilege(current_user, 'native_mcp_dcr_attempts',
             'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
