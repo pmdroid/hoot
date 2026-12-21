@@ -50,7 +50,7 @@ fn output_guidance(limits: Limits, cap: u64, answer_retry: bool) -> String {
     // A rough English estimate, not a promise for code or other languages.
     let words = |n: u64| n.saturating_mul(3) / 4;
     let mut notice = format!(
-        "Run output ceilings: planning {planning} tokens (~{} words); final answer {answer} tokens (~{} words). This response: at most {cap} tokens (~{} words), including any reasoning. Be concise.",
+        "Run output ceilings: planning {planning} tokens (~{} words); final answer {answer} tokens (~{} words). This response: at most {cap} tokens (~{} words), including any reasoning. Keep planning text short. Use an offered progress tool for public updates.",
         words(planning),
         words(answer),
         words(cap)
@@ -90,20 +90,31 @@ impl Limits {
         self.bytes
             .min(self.context.saturating_sub(MAX_OUTPUT as usize + FRAMING))
     }
-    /// The byte ceiling for a phase. An answer must afford the output floor
-    /// at maximum prices, so its input shrinks instead of overspending.
+    fn rates(self) -> [u64; 2] {
+        self.price_nanos.unwrap_or([
+            PROMPT_USD_PER_MILLION * 1000,
+            OUTPUT_USD_PER_MILLION * 1000,
+        ])
+    }
+
+    /// Answer and bounded-price planning requests must afford the output floor.
     pub(super) fn phase_cap(self, answer: bool, synthesis: bool) -> usize {
         let floor = MAX_OUTPUT.min(self.model_output);
-        let affordable = self
+        let [prompt, output] = self.rates();
+        let available = self
             .per_request
-            .saturating_sub(floor.saturating_mul(OUTPUT_USD_PER_MILLION))
-            / PROMPT_USD_PER_MILLION;
+            .saturating_mul(1000)
+            .saturating_sub(floor.saturating_mul(output));
+        let affordable = available.checked_div(prompt).unwrap_or(u64::MAX);
         let mut cap = self.cap();
-        if answer {
+        if answer || self.price_nanos.is_some() {
             cap = cap.min(usize::try_from(affordable).unwrap_or(usize::MAX));
         }
         if synthesis {
-            cap = cap.min(FINAL_BYTES);
+            // Do not reserve the entire token ledger for synthesis, even if
+            // the model can accept it on a larger or inexpensive route.
+            let held_output = self.final_tokens.max(MAX_OUTPUT).min(self.model_output) as usize;
+            cap = cap.min((self.tokens / 2).saturating_sub(held_output));
         }
         cap
     }
@@ -121,8 +132,18 @@ impl Limits {
     /// The smallest run allowance Policy::load accepts: one planning turn
     /// as large as synthesis input, plus the held-back synthesis.
     pub(crate) fn minimum_run_tokens(self) -> usize {
-        self.debit(self.phase_cap(true, true), MAX_OUTPUT)
-            .saturating_add(self.synthesis_debit())
+        // Preserve the minimum startup allowance for a compact answer. A
+        // larger request-dollar cap can increase runtime input headroom, but
+        // should not make an existing smaller run-token setting invalid.
+        let baseline = Self {
+            per_request: self.per_request.min(PER_REQUEST),
+            price_nanos: None,
+            ..self
+        };
+        let bytes = baseline.phase_cap(true, false);
+        self.debit(bytes, MAX_OUTPUT).saturating_add(
+            self.debit(bytes, self.final_tokens.max(MAX_OUTPUT).min(self.model_output)),
+        )
     }
     /// Remaining input after `used` run tokens, framing, schemas, output
     /// and, for planning turns, the held-back synthesis.
@@ -149,7 +170,7 @@ impl Limits {
         Allowance { bytes, tokens }
     }
     /// Choose the output for a request whose input estimate is `input`.
-    /// Planning turns are not priced here; their reported cost is checked.
+    /// Unknown-price planning keeps its existing reported-cost validation.
     fn output(
         self,
         input: usize,
@@ -158,16 +179,16 @@ impl Limits {
         priced: bool,
     ) -> Result<(u64, &'static str), &'static str> {
         let room = |n: usize| n.checked_sub(input).map_or(0, |n| n as u64);
-        let cost = self
-            .per_request
-            .saturating_sub((input as u64).saturating_mul(PROMPT_USD_PER_MILLION))
-            / OUTPUT_USD_PER_MILLION;
+        let [prompt, output] = self.rates();
+        let remaining = self.per_request.saturating_mul(1000)
+            .checked_sub((input as u64).saturating_mul(prompt));
+        let cost = remaining.map_or(0, |n| n.checked_div(output).unwrap_or(u64::MAX));
         let terms = [
             target,
             ("model_output", self.model_output),
             ("context", room(self.context)),
             ("run_tokens", room(tokens)),
-            ("cost", if priced { cost } else { u64::MAX }),
+            ("cost", if priced || self.price_nanos.is_some() { cost } else { u64::MAX }),
         ];
         let (binding, output) = terms.into_iter().min_by_key(|t| t.1).unwrap();
         // Never round up past a binding constraint to reach the floor.
@@ -208,11 +229,6 @@ const FINAL_TIME: Duration = Duration::from_secs(13);
 const TRUNCATED_PLANNING_OUTPUT: u64 = 4000;
 
 pub(super) const PER_REQUEST: u64 = 720_000;
-
-// Budget one input token per serialized byte for the compact final request.
-// Escaping is measured on the wire, including for non-ASCII tool results.
-const FINAL_BYTES: usize =
-    ((PER_REQUEST - MAX_OUTPUT * OUTPUT_USD_PER_MILLION) / PROMPT_USD_PER_MILLION) as usize;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct State {
@@ -609,6 +625,14 @@ impl Budget {
             .limits
             .phase_cap(answer, final_round)
             .saturating_sub(FRAMING);
+        if let Some(rates) = self.limits.price_nanos {
+            // Bind the cached quote to exactly the model the budget resolved.
+            // Do not discount a provider/model fallback.
+            if body["model"].as_str() != Some(model.as_ref()) || !body["models"].is_null() {
+                return Err(Failure::Model);
+            }
+            route_prices(&mut body, rates);
+        }
         let attached_memory = if !final_round && let Some(scope) = &self.recall {
             if body.to_string().len() > cap
                 && let Some(tools) = body["tools"].as_array_mut()
@@ -753,7 +777,12 @@ impl Budget {
                     );
                     Failure::Temporary(retry::Temporary(std::time::Duration::ZERO))
                 }
-                Ok(mut data) => match validate_capped(&data, &request, self.limits.per_request)
+                Ok(mut data) => match validate_priced(
+                    &data,
+                    &request,
+                    self.limits.per_request,
+                    self.limits.rates(),
+                )
                     .and_then(|cost| {
                         let mut state = self.state.lock().unwrap();
                         let used = self.limits.check_usage(&data, grant.debit, grant.output)?;
@@ -1766,4 +1795,51 @@ fn answer_output_limits_report_the_live_cost_cap_without_modifying_tool_evidence
         grant.input as u64 * PROMPT_USD_PER_MILLION + grant.output * OUTPUT_USD_PER_MILLION
             <= limits.per_request
     );
+}
+
+#[tokio::test]
+async fn exact_catalog_price_allows_large_context_with_bounded_router_and_missing_cost() {
+    let mut limits = crate::limits::Policy::default().resolve("deep dive");
+    limits.final_tokens = 8000;
+    limits.price_nanos = Some([100, 400]);
+    let body = json!({
+        "model":"provider/test",
+        "provider": routing()["provider"].clone(),
+        "messages":[
+            {"role":"system","content":"test"},
+            {"role":"user","content":"x".repeat(178_000)}
+        ]
+    });
+    let budget = |l: Limits| Budget::new(l, Instant::now() + l.duration, false, Arc::default());
+    let usage = json!({"prompt_tokens":176_000,"completion_tokens":4000,"cost":null});
+    let (sent, result) = wire(&budget(limits), body.clone(), true, usage.clone(), "stop").await;
+    let sent = sent.expect("discounted exact-model route must reach the provider");
+    assert!(result.is_ok());
+    assert_eq!(sent["max_tokens"], 8000);
+    assert_eq!(sent["provider"]["max_price"], json!({
+        "prompt":"0.100","completion":"0.400","request":"0"
+    }));
+    assert_eq!(sent["provider"]["allow_fallbacks"], false);
+    assert_eq!(sent["messages"][1], body["messages"][1]);
+
+    let unknown = Limits { price_nanos: None, ..limits };
+    let (sent, result) = wire(&budget(unknown), body.clone(), true, usage.clone(), "stop").await;
+    assert!(sent.is_none() && result.is_err());
+
+    let mut mismatched = body;
+    mismatched["model"] = json!("provider/other");
+    let (sent, result) = wire(&budget(limits), mismatched, true, usage, "stop").await;
+    assert!(sent.is_none() && result.is_err());
+}
+
+#[test]
+fn synthesis_bound_scales_with_request_budget_and_token_reserve() {
+    let mut limits = crate::limits::Policy::default().resolve("deep dive");
+    let default = limits.phase_cap(true, true);
+    limits.per_request = 3_600_000;
+    assert!(limits.phase_cap(true, true) > default * 5);
+    limits.tokens = 100_000;
+    assert!(limits.minimum_run_tokens() <= limits.tokens);
+    limits.price_nanos = Some([100, 400]);
+    assert!(limits.synthesis_debit() <= limits.tokens / 2);
 }
