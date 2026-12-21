@@ -1895,7 +1895,7 @@ test("admin previews the MCP tool catalog without granting access", async ({ pag
   await expect(catalog).toHaveCount(0);
   api.set({ ...app, mcp_tool_preview: true });
   await page.reload();
-  await expect(catalog.getByText("Review only", { exact: true })).toBeVisible();
+  await expect(catalog.getByText("Read review", { exact: true })).toBeVisible();
   const remoteImage = "https://not-fetched.example.test/tool.png";
   let remoteRequests = 0;
   await page.route(remoteImage, (route) => {
@@ -1920,6 +1920,10 @@ test("admin previews the MCP tool catalog without granting access", async ({ pag
         },
       ],
       fingerprint: "a".repeat(64),
+      read_list: [
+        { name: "list_incidents", hint: "read_only", read: false },
+        { name: "search_deployments", hint: "none", read: true, source: "operator" },
+      ],
     },
   });
   await catalog.getByRole("button", { name: "Discover tools" }).click();
@@ -1927,11 +1931,18 @@ test("admin previews the MCP tool catalog without granting access", async ({ pag
   await expect(catalog.getByRole("heading", { name: "list_incidents" })).toBeVisible();
   await expect(catalog.getByLabel("Tool input schema")).toContainText('"project"');
   await expect(catalog.getByText("Server annotations (unverified)")).toBeVisible();
+  // A hint alone never makes a read: the tool asks first until it is marked.
+  await expect(catalog.getByRole("note", { name: "Read status" })).toHaveText(
+    "Asks first. Server hint (unverified): read-only.",
+  );
   await expect(catalog.getByRole("button", { name: "Approve tool catalog" })).toBeDisabled();
   await catalog.screenshot({ path: "test-results/screenshots/mcp-tool-catalog-desktop.png" });
   await catalog.getByLabel("Inspect a tool").selectOption("search_deployments");
   await expect(catalog.getByRole("heading", { name: "search_deployments" })).toBeVisible();
   await expect(catalog.getByText(`<img src="${remoteImage}">`, { exact: true })).toBeVisible();
+  await expect(catalog.getByRole("note", { name: "Read status" })).toHaveText(
+    "Runs without asking (operator read list). Server hint (unverified): none.",
+  );
   expect(remoteRequests).toBe(0);
 });
 
@@ -1965,7 +1976,12 @@ test("MCP tool approval records an exact subset or all tools with explicit reads
             name: "schedule_job",
             description: "Schedule a job.",
             input_schema: { type: "object" },
+            untrusted_annotations: { readOnlyHint: false },
           },
+        ],
+        read_list: [
+          { name: "find_job", hint: "read_only", read: false },
+          { name: "schedule_job", hint: "not_read_only", read: false },
         ],
       },
     });
@@ -1977,7 +1993,16 @@ test("MCP tool approval records an exact subset or all tools with explicit reads
   await discover();
   await catalog.getByLabel("Include find_job in this approval").check();
   await expect(catalog.getByLabel("Mark find_job read-only")).not.toBeChecked();
+  const status = catalog.getByRole("note", { name: "Read status" });
+  await expect(status).toContainText("Asks first.");
   await catalog.getByLabel("Mark find_job read-only").check();
+  await expect(status).toContainText("Runs without asking.");
+  // The server says this tool changes data, so it cannot be marked as a read.
+  await catalog.getByLabel("Inspect a tool").selectOption("schedule_job");
+  await catalog.getByLabel("Include schedule_job in this approval").check();
+  await expect(catalog.getByLabel("Mark schedule_job read-only")).toBeDisabled();
+  await expect(status).toContainText("Asks first, because the server reports it can change data.");
+  await catalog.getByLabel("Include schedule_job in this approval").uncheck();
   await confirm.check();
   await catalog.screenshot({ path: "test-results/screenshots/mcp-tool-approval-desktop.png" });
   api.expect({
@@ -1988,10 +2013,22 @@ test("MCP tool approval records an exact subset or all tools with explicit reads
       selection: { mode: "subset", names: ["find_job"] },
       read_only: ["find_job"],
     },
-    response: { approval: { id, fingerprint, tool_count: 1, read_count: 1 } },
+    response: {
+      approval: {
+        id,
+        fingerprint,
+        tool_count: 1,
+        read_count: 1,
+        read_list: [{ name: "find_job", hint: "read_only", read: true, source: "approval" }],
+      },
+    },
   });
   await approve.click();
   await expect(catalog.getByText("1 approved · 1 marked read-only")).toBeVisible();
+  await catalog.getByText("Reviewed read list").click();
+  await expect(catalog.getByRole("list", { name: "Reviewed read list" })).toHaveText(
+    "find_job: Runs without asking. Server hint: read-only.",
+  );
   api.expect({
     path: "apps/setup/sample_agent/mcp-tools/revoke",
     body: { id },
