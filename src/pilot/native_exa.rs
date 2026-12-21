@@ -21,6 +21,26 @@ fn alias(connection: Uuid, name: &str) -> String {
     format!("mcp_native_{name}_{}", &digest[..12])
 }
 
+async fn channel_grant(
+    p: &Pilot,
+    route: &str,
+    request: Option<Value>,
+) -> Result<(StatusCode, Value)> {
+    let mut builder = Request::builder().uri(route);
+    if request.is_some() {
+        builder = builder
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, "application/json");
+    }
+    let mut req =
+        builder.body(request.map_or_else(Body::empty, |body| Body::from(body.to_string())))?;
+    req.headers_mut().extend(p.headers.clone());
+    let response = web::router(p.app.clone()).oneshot(req).await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 8192).await?;
+    Ok((status, serde_json::from_slice(&bytes)?))
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn native_exa_discovers_reviews_and_calls_only_channel_approved_reads(
@@ -157,10 +177,16 @@ async fn native_exa_discovers_reviews_and_calls_only_channel_approved_reads(
         .await?;
     let no_grant_tool = p.providers.prompts.lock().unwrap().last().unwrap()["tools"].to_string();
     assert!(!no_grant_tool.contains("mcp_native_"));
+    let (status, before_grant) = channel_grant(&p, grant_route, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(before_grant["grant"].is_null());
     let grant = p
         .post(
             grant_route,
-            json!({"expected_grant":null,"approval":approval["approval"]["id"]}),
+            json!({
+                "expected_scope_revision":before_grant["scope_revision"],
+                "expected_grant":null,"approval":approval["approval"]["id"]
+            }),
         )
         .await?;
     assert_eq!(grant["grant"]["connection"], json!(connection));
@@ -228,7 +254,10 @@ async fn native_exa_discovers_reviews_and_calls_only_channel_approved_reads(
 
     p.post(
         grant_route,
-        json!({"expected_grant":grant["grant"]["id"],"approval":null}),
+        json!({
+            "expected_scope_revision":grant["scope_revision"],
+            "expected_grant":grant["grant"]["id"],"approval":null
+        }),
     )
     .await?;
     p.providers
@@ -267,6 +296,36 @@ async fn native_exa_discovers_reviews_and_calls_only_channel_approved_reads(
             .fetch_one(&db)
             .await?;
     assert!(!installed, "native catalog works without an archive");
+    // Model a channel deactivation/reactivation with no grant on either
+    // side. The old dashboard preview must not authorize the newer scope.
+    let (status, empty) = channel_grant(&p, grant_route, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(empty["grant"].is_null());
+    let reviewed = empty["scope_revision"]
+        .as_i64()
+        .expect("active channel scope");
+    sqlx::query("UPDATE channel_settings SET active=false WHERE team_id=$1 AND generation=$2 AND channel='C1'")
+        .bind(&p.app.config.team_id).bind(p.app.config.generation).execute(&db).await?;
+    let (status, paused) = channel_grant(&p, grant_route, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(paused["scope_revision"].is_null());
+    assert!(paused["grant"].is_null());
+    sqlx::query("UPDATE channel_settings SET active=true,scope_revision=$3 WHERE team_id=$1 AND generation=$2 AND channel='C1'")
+        .bind(&p.app.config.team_id).bind(p.app.config.generation).bind(reviewed+1000).execute(&db).await?;
+    let (status, _) = channel_grant(
+        &p,
+        grant_route,
+        Some(json!({
+            "expected_scope_revision":reviewed,
+            "expected_grant":null,"approval":approval["approval"]["id"]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, now) = channel_grant(&p, grant_route, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(now["scope_revision"], reviewed + 1000);
+    assert!(now["grant"].is_null());
     task.abort();
     Ok(())
 }

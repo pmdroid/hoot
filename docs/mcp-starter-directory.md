@@ -60,3 +60,7 @@ Registration is not authorization, and authorization is not catalog approval. An
 Use **Discover tools** to preview the current list. **Review catalog** lets a workspace administrator review up to the full discovered catalog or choose a subset. Mark a tool read-only only after independently verifying that it cannot change state. Discovery results and provider hints do not classify tools or grant access. Confirm the review to save it against the displayed catalog fingerprint.
 
 Catalog review is not a channel grant and does not make tools callable. To remove an approval, open **Review catalog** and confirm revocation. You can revoke without contacting the provider. If the catalog or connection changed, discover the tools again before approving.
+
+## Enable reviewed reads in a channel
+
+An administrator can open the channel’s **Tools & access → Native MCP reads**, choose one reviewed shared-header or keyless connection, and explicitly enable reads. Personal OAuth connections and catalogs without verified read-only tools are not eligible. Existing workspace and channel network restrictions still apply. To change the server, disable the existing grant first. Disabling does not delete the connection or its separate catalog approval.

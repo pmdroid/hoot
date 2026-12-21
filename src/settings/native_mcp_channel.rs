@@ -44,6 +44,7 @@ fn private(value: Value) -> Private {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Change {
+    expected_scope_revision: i64,
     expected_grant: Option<Uuid>,
     // Null means disable. It cannot create a scope.
     approval: Option<Uuid>,
@@ -63,22 +64,37 @@ async fn active(
 ) -> Private {
     let actor = auth::require(&app, &headers, false).await?;
     channel_member(&app, &actor.actor, &channel).await?;
-    let grant: Option<Grant> = sqlx::query_as(
-        "SELECT g.id,g.approval_id AS approval,a.connection_id AS connection
-         FROM native_mcp_channel_reads g
-         JOIN native_mcp_catalog_current_approvals a ON a.id=g.approval_id
-           AND (a.team_id,a.generation)=(g.team_id,g.generation)
-         JOIN channel_settings cs ON (cs.team_id,cs.generation,cs.channel,cs.scope_revision)
-           =(g.team_id,g.generation,g.channel,g.scope_revision) AND cs.active
-         JOIN workspace w ON (w.team_id,w.generation)=(g.team_id,g.generation) AND w.active
-         WHERE g.team_id=$1 AND g.generation=$2 AND g.channel=$3 AND a.oauth_actor IS NULL",
-    )
-    .bind(&app.config.team_id)
-    .bind(app.config.generation)
-    .bind(channel)
-    .fetch_optional(&app.db)
-    .await?;
-    private(json!({"grant":grant}))
+    let candidate: Option<(Option<i64>, Option<Uuid>, Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as(
+            "SELECT CASE WHEN cs.active AND w.active THEN cs.scope_revision END,
+                    x.id,x.approval,x.connection
+             FROM channel_settings cs JOIN workspace w USING(team_id,generation)
+             LEFT JOIN LATERAL (
+               SELECT g.id,g.approval_id AS approval,a.connection_id AS connection
+               FROM native_mcp_channel_reads g
+               JOIN native_mcp_catalog_current_approvals a ON a.id=g.approval_id
+                  AND (a.team_id,a.generation)=(g.team_id,g.generation)
+               WHERE (g.team_id,g.generation,g.channel,g.scope_revision)
+                     =(cs.team_id,cs.generation,cs.channel,cs.scope_revision)
+                 AND a.oauth_actor IS NULL
+             ) x ON cs.active AND w.active
+             WHERE cs.team_id=$1 AND cs.generation=$2 AND cs.channel=$3",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(channel)
+        .fetch_optional(&app.db)
+        .await?;
+    let (scope_revision, id, approval, connection) = candidate.unwrap_or_default();
+    let grant = match (id, approval, connection) {
+        (Some(id), Some(approval), Some(connection)) => Some(Grant {
+            id,
+            approval,
+            connection,
+        }),
+        _ => None,
+    };
+    private(json!({"scope_revision":scope_revision,"grant":grant}))
 }
 
 async fn channel_member(app: &App, actor: &str, channel: &str) -> Result<(), ApiError> {
@@ -105,6 +121,22 @@ async fn set(
     auth::check_write(&mut tx, &actor).await?;
     // Channel changes and all native grant changes lock the workspace before
     // editing a scope; no competing enable can silently replace an intent.
+    let scope_revision: Option<i64> = sqlx::query_scalar(
+        "SELECT cs.scope_revision FROM channel_settings cs JOIN workspace w USING(team_id,generation)
+         WHERE cs.team_id=$1 AND cs.generation=$2 AND cs.channel=$3 AND cs.active AND w.active
+         FOR UPDATE OF cs",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(&channel)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if scope_revision != Some(input.expected_scope_revision) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Native MCP channel scope changed. Refresh and try again.",
+        ));
+    }
     let observed: Option<Uuid> = sqlx::query_scalar(
         "SELECT g.id FROM native_mcp_channel_reads g
          JOIN native_mcp_catalog_current_approvals a ON a.id=g.approval_id
@@ -169,7 +201,7 @@ async fn set(
     };
     audit(&mut tx, &app.config.team_id, &actor.actor, action).await?;
     tx.commit().await?;
-    private(json!({"grant":grant}))
+    private(json!({"scope_revision":scope_revision,"grant":grant}))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

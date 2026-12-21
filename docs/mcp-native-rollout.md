@@ -39,3 +39,14 @@ parity cases in the table.
    its scope and effects. Keep a working rollback until the replacement is
    verified. Leave any mixed integration in place for its remaining curated
    functionality.
+
+
+### Channel grant API
+
+`GET /api/channels/{channel}/native-mcp` returns `{scope_revision, grant}`.
+An inactive scope has a null revision and no grant. An admin saves through the
+same path with `POST {expected_scope_revision, expected_grant, approval}`.
+Use the exact reviewed scope and grant ID (null if empty); pass a null approval
+only to disable. The server rejects stale scope or grant with HTTP 409, even
+when an old and newly activated scope both have no grant. The response has the
+same shape as GET. OAuth grants are not available for shared channel reads.
