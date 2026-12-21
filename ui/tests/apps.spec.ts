@@ -5,6 +5,7 @@
 // plugin used here is registered anywhere in ui/src: every card and control
 // comes from metadata.
 import { bundled } from "./bundled";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, test as base, type Page } from "@playwright/test";
@@ -982,8 +983,11 @@ for (const kind of ["npm", "local"]) {
       api.expect({ path: "apps/review", body: { id }, response });
       await button(page, "Review package").click();
       await expect(page.getByText(/Publisher identity unverified/)).toBeVisible();
-      await expect(page.getByText(/overview · Default/)).toBeVisible();
-      await expect(page.getByText(/triage · Optional/)).toBeVisible();
+      const capabilities = page.getByRole("region", { name: "What the plugin can do" });
+      await expect(capabilities.getByText("overview", { exact: true })).toBeVisible();
+      await expect(capabilities.getByText("Default", { exact: true })).toBeVisible();
+      await expect(capabilities.getByText("triage", { exact: true })).toBeVisible();
+      await expect(capabilities.getByText("Optional", { exact: true }).first()).toBeVisible();
       await expect(button(page, "Approve install")).toBeDisabled();
       await page.getByLabel(/I approve these capabilities/).check();
       api.expect({
@@ -997,6 +1001,110 @@ for (const kind of ["npm", "local"]) {
     },
   );
 }
+
+test("focused install review shows one destination and requires keyboard approval", async ({
+  page,
+  api,
+  context,
+}) => {
+  // When available, exercise the actual Exa 1.1.0 ZIP-free release bundle; CI
+  // runs identical generic UI coverage with an existing tracked archive.
+  const archive = process.env.INSTALL_REVIEW_ARCHIVE;
+  const bytes = readFileSync(archive ?? resolve(process.cwd(), "../src/registry/queue.hoot"));
+  const data = JSON.parse(bytes.toString());
+  const m = data["manifest.json"];
+  const plugin = m.setup.plugins[0];
+  const name = plugin.display_name;
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  const id = "focused-review";
+  const access = m.access.plugins[0];
+  const candidate = {
+    name,
+    icon: plugin.icon ?? data["icon.rgba"],
+    version: m.version,
+    access,
+    tools: m.tools.providers[0].tools,
+    skills: m.skills.skills,
+    bodies: m.skills.bodies,
+    auth: plugin.auth,
+    sections: plugin.sections,
+  };
+  await page.setViewportSize({ width: 1440, height: 1080 });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  await button(page, "Add connection").click();
+  await button(page, "Manage plugins").click();
+  await page.getByLabel("Package source").selectOption("local");
+  await page.getByLabel("Local .hoot file").setInputFiles({
+    name: plugin.id + ".hoot",
+    mimeType: "application/octet-stream",
+    buffer: bytes,
+  });
+  api.expect({
+    path: "apps/stage",
+    body: { kind: "local", bytes: bytes.toString("base64") },
+    response: { id },
+  });
+  api.expect({
+    path: "apps/review",
+    body: { id },
+    response: {
+      id,
+      source: "Local archive",
+      plugin: plugin.id,
+      digest,
+      action: "install",
+      candidate,
+      prior: null,
+    },
+  });
+  await button(page, "Review package").click();
+  const heading = page.getByRole("heading", { level: 1, name: name + " " + m.version });
+  await expect(heading).toBeFocused();
+  await expect(page.getByRole("heading", { name: "Installed plugins" })).toHaveCount(0);
+  await expect(button(page, "Pause Hoot")).not.toBeVisible();
+  const destinations = page.getByRole("region", { name: "Destinations and credentials" });
+  for (const origin of new Set(access.origins)) {
+    await expect(destinations.getByText(String(origin), { exact: true })).toHaveCount(1);
+  }
+  if (archive) {
+    await expect(destinations.getByText("Exa API key", { exact: true })).toBeVisible();
+    await expect(destinations.getByText("https://mcp.exa.ai", { exact: true })).toBeVisible();
+    await expect(destinations.getByText("Connection and Search · Reads data")).toBeVisible();
+    await expect(destinations.getByText("POST /mcp · MCP web_search_exa")).toHaveCount(1);
+    await expect(page.getByText("Read only", { exact: true })).toBeVisible();
+  }
+  await expect(page.getByText("No channel access on install", { exact: true })).toBeVisible();
+  await expect(button(page, "Approve install")).toBeDisabled();
+  if (process.env.INSTALL_REVIEW_SCREENSHOT) {
+    await page.screenshot({
+      path: process.env.INSTALL_REVIEW_SCREENSHOT,
+      fullPage: true,
+      animations: "disabled",
+    });
+  }
+  await page.keyboard.press("Tab");
+  await expect(page.locator(":focus")).toBeVisible();
+  await button(page, "Copy fingerprint").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("status").getByText("Fingerprint copied.")).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(digest);
+  const consent = page.getByRole("checkbox", { name: /I approve these capabilities/ });
+  await consent.focus();
+  await page.keyboard.press("Space");
+  await expect(consent).toBeChecked();
+  await expect(button(page, "Approve install")).toBeEnabled();
+  await page.keyboard.press("Tab");
+  await expect(button(page, "Approve install")).toBeFocused();
+  api.expect({
+    path: "apps/installs",
+    body: { action: "approve", id, digest, approve_capabilities: true },
+    response: { revision: 1 },
+  });
+  await page.keyboard.press("Enter");
+  await expect(button(page, "Approve install")).toHaveCount(0);
+});
 
 test("a rejected package and stale review leave Apps intact", async ({ page, api }) => {
   await page.goto("/");
@@ -1581,7 +1689,7 @@ test("configure and review the exact Paws server before installing a reusable ar
     id: "raw",
     source: "Local archive",
     plugin: "paws",
-    digest: "template-digest",
+    digest: createHash("sha256").update(bytes).digest("hex"),
     action: "install",
     pawsDestinationRequired: true,
     candidate: {
@@ -1597,15 +1705,30 @@ test("configure and review the exact Paws server before installing a reusable ar
     },
     prior: null,
   };
+  const writeTool = {
+    name: "paws_create_issue",
+    description: "File a new issue in the approved project.",
+    access: "write",
+    capabilities: ["issues"],
+    operation: "create_issue",
+  };
   const bound = {
     ...template,
     id: "bound",
-    digest: "bound-digest",
+    digest: createHash("sha256").update(bytes).update(origin).digest("hex"),
     pawsDestinationRequired: false,
     evidence: { pawsTemplateDigest: template.digest },
     candidate: {
       ...template.candidate,
-      access: { ...template.candidate.access, origins: [origin] },
+      access: {
+        ...template.candidate.access,
+        origins: [origin],
+        credential: { kind: "api_key", fields: [{ name: "secret", label: "Service key" }] },
+        operations: {
+          create_issue: { access: "write", method: "POST", route: "/issue", origin },
+        },
+      },
+      tools: [writeTool],
     },
   };
   await page.goto("/");
@@ -1635,7 +1758,26 @@ test("configure and review the exact Paws server before installing a reusable ar
     response: bound,
   });
   await button(page, "Review destination").click();
-  await expect(page.getByText(origin, { exact: false }).first()).toBeVisible();
+  const destinations = page.getByRole("region", { name: "Destinations and credentials" });
+  await expect(destinations.getByText(origin, { exact: true })).toHaveCount(1);
+  await expect(destinations.getByText("Service key", { exact: true })).toBeVisible();
+  await expect(destinations.getByText("Create Issue · Can make changes")).toBeVisible();
+  await expect(
+    page
+      .getByRole("region", { name: "What the plugin can do" })
+      .getByText("Can make changes")
+      .first(),
+  ).toBeVisible();
+  await expect(page.getByText("Original archive SHA-256", { exact: true })).toBeVisible();
+  if (process.env.INSTALL_REVIEW_WRITE_SCREENSHOT) {
+    await page.setViewportSize({ width: 1440, height: 1080 });
+    await page.screenshot({
+      path: process.env.INSTALL_REVIEW_WRITE_SCREENSHOT,
+      fullPage: true,
+      animations: "disabled",
+    });
+  }
+
   await expect(button(page, "Approve install")).toBeDisabled();
   await page.getByLabel(/I approve these capabilities/).check();
   api.expect({
