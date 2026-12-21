@@ -17,6 +17,7 @@ mod checkpoints;
 mod idle;
 mod plans;
 mod projects;
+mod reviews;
 mod scenario;
 mod signals;
 struct Pilot {

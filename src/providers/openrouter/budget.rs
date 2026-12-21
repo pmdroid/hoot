@@ -412,6 +412,106 @@ impl Budget {
         })
     }
 
+    /// A review uses the parent generation ledger and has no path through
+    /// history attachment, Rig tool dispatch, repairs, retries, or fallback.
+    pub(crate) async fn review_exchange<F, M>(
+        &self,
+        mut body: Value,
+        window: (Option<usize>, Option<u64>),
+        send: &F,
+    ) -> Result<String, Failure>
+    where
+        F: Fn(Value) -> M,
+        M: Future<Output = Result<Value, Failure>>,
+    {
+        const OUTPUT: u64 = 900;
+        const INPUT_BYTES: usize = 12 * 1024;
+        let model = body["model"]
+            .as_str()
+            .filter(|m| valid_model(m))
+            .ok_or(Failure::Model)?
+            .to_owned();
+        let output = OUTPUT.min(window.1.unwrap_or(OUTPUT));
+        body["max_tokens"] = json!(output);
+        let size = body.to_string().len();
+        let input = size.saturating_add(FRAMING);
+        let context = window
+            .0
+            .unwrap_or(self.limits.context)
+            .min(self.limits.context);
+        let debit = input.saturating_add(output as usize);
+        let (end, cause) = self.attempt_deadline(false);
+        if size > self.limits.bytes.min(INPUT_BYTES)
+            || output < 200
+            || debit > context
+            || end <= Instant::now()
+            || !body["tools"].is_null()
+            || !body["tool_choice"].is_null()
+            || !body["models"].is_null()
+        {
+            return Err(Failure::Model);
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.requests.saturating_add(2) > self.limits.attempts
+                || state
+                    .tokens
+                    .saturating_add(debit)
+                    .saturating_add(self.limits.synthesis_debit())
+                    > self.limits.tokens
+                || state
+                    .spent_micros
+                    .saturating_add(self.limits.per_request.saturating_mul(2))
+                    > self.limits.micros
+                || (input as u64)
+                    .saturating_mul(PROMPT_USD_PER_MILLION)
+                    .saturating_add(output.saturating_mul(OUTPUT_USD_PER_MILLION))
+                    > self.limits.per_request
+            {
+                return Err(Failure::Model);
+            }
+            state.requests += 1;
+            state.tokens += debit;
+            state.spent_micros += self.limits.per_request;
+        }
+        self.stats.request();
+        let reply = timeout_at(end, send(body.clone()))
+            .await
+            .unwrap_or(Err(Failure::Stopped(cause)))?;
+        let usage = &reply["usage"];
+        let total = reported_tokens(usage) as usize;
+        let cost = (usage["cost"].as_f64().unwrap_or_default() * 1_000_000.0).ceil() as u64;
+        let mut state = self.state.lock().unwrap();
+        // Malformed replies may still carry real usage. Keep their entire
+        // up-front reservation and account for any provider overage.
+        state.tokens = state.tokens.saturating_add(total.saturating_sub(debit));
+        state.spent_micros = state
+            .spent_micros
+            .saturating_add(cost.saturating_sub(self.limits.per_request));
+        let actual =
+            validate_capped(&reply, &body, self.limits.per_request).map_err(|_| Failure::Model)?;
+        let used = self
+            .limits
+            .check_usage(&reply, debit, output)
+            .map_err(|_| Failure::Model)?;
+        let msg = &reply["choices"][0]["message"];
+        if reply["model"] != model
+            || !msg["tool_calls"].is_null()
+            || !msg["function_call"].is_null()
+        {
+            return Err(Failure::Model);
+        }
+        let text = msg["content"]
+            .as_str()
+            .filter(|s| s.len() <= 6_000)
+            .ok_or(Failure::Model)?;
+        state.tokens = state.tokens.saturating_sub(debit.saturating_sub(used));
+        state.spent_micros = state
+            .spent_micros
+            .saturating_sub(self.limits.per_request.saturating_sub(actual));
+        Ok(text.to_owned())
+    }
+
     pub(super) async fn exchange<F, M>(
         &self,
         mut body: Value,
@@ -1366,4 +1466,83 @@ async fn resumed_runs_cannot_replay_writes_and_revoked_evidence_is_never_summari
         .await;
     assert!(matches!(answer, Err(Failure::Revoked)));
     assert_eq!(*sent.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn independent_review_debits_parent_ledger_and_reserves_final_generation() {
+    let mut limits = crate::limits::Policy::default().resolve("quick");
+    limits.attempts = 2;
+    let budget = Budget::new(
+        limits,
+        Instant::now() + Duration::from_secs(60),
+        true,
+        Arc::default(),
+    );
+    let sent = Mutex::new(0);
+    let send = |request: Value| {
+        *sent.lock().unwrap() += 1;
+        assert!(request.get("tools").is_none());
+        assert_eq!(request["model"], "example/reviewer");
+        std::future::ready(Ok(json!({
+            "model":"example/reviewer",
+            "usage":{"prompt_tokens":80,"completion_tokens":5,"cost":0.001},
+            "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"review"}}]
+        })))
+    };
+    let request =
+        json!({"model":"example/reviewer","messages":[{"role":"user","content":"objective"}]});
+    assert_eq!(
+        budget
+            .review_exchange(request.clone(), (None, None), &send)
+            .await
+            .unwrap(),
+        "review"
+    );
+    assert_eq!(
+        budget.review_exchange(request, (None, None), &send).await,
+        Err(Failure::Model)
+    );
+    assert_eq!(*sent.lock().unwrap(), 1);
+    let (final_request, result) = wire(
+        &budget,
+        json!({"messages":[{"role":"system","content":"answer"},{"role":"user","content":"q"}]}),
+        true,
+        json!({"prompt_tokens":10,"completion_tokens":10,"cost":0.001}),
+        "stop",
+    )
+    .await;
+    assert!(final_request.is_some() && result.is_ok());
+}
+
+#[tokio::test]
+async fn independent_review_rejects_tool_responses_and_model_substitution() {
+    let limits = crate::limits::Policy::default().resolve("quick");
+    let budget = Budget::new(
+        limits,
+        Instant::now() + Duration::from_secs(60),
+        true,
+        Arc::default(),
+    );
+    let request =
+        json!({"model":"example/reviewer","messages":[{"role":"user","content":"objective"}]});
+    for (model, tool) in [
+        ("example/wrong", None),
+        (
+            "example/reviewer",
+            Some(json!([{"type":"function","function":{"name":"example_write"}}])),
+        ),
+    ] {
+        let reply = json!({"model":model,
+            "usage":{"prompt_tokens":80,"completion_tokens":5,"cost":0.001},
+            "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"review","tool_calls":tool}}]
+        });
+        assert_eq!(
+            budget
+                .review_exchange(request.clone(), (None, None), &|_| std::future::ready(Ok(
+                    reply.clone()
+                )))
+                .await,
+            Err(Failure::Model)
+        );
+    }
 }

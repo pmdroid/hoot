@@ -219,7 +219,7 @@ pub(crate) fn valid_model(id: &str) -> bool {
     (1..=256).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
-fn routing() -> Value {
+pub(crate) fn routing() -> Value {
     json!({
         "provider":{
             "allow_fallbacks":false,
