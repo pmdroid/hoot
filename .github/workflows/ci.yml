@@ -184,6 +184,13 @@ jobs:
           db="${DATABASE_URL%/*}/hoot_quick_checks"
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0087_mockups_permission.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0087_mockups_permission.sql
+      - name: Check image generation, its channel permission and its spend caps
+        run: |
+          cargo test --locked --all-features --lib -- openrouter::images::tests images::tests a_generated_image_posts_with_regenerate_alone the_image_tool_takes_a_prompt_alone_and_needs_a_picked_model
+          cargo test --locked --all-features --lib -- --ignored image_generation_follows_the_channel_permission_and_every_decision_is_audited image_generation_follows_the_model_the_permission_and_the_caps an_admin_picks_an_image_model_that_passes_the_free_price_check
+          db="${DATABASE_URL%/*}/hoot_quick_checks"
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0089_image_generation.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0089_image_generation.sql
       - name: Check queue wake-ups, the due timer and rollback
         run: |
           cargo test --locked --all-features --lib -- --ignored pilot::idle
