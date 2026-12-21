@@ -1,6 +1,6 @@
-# Apps setup parity: Linear, GitHub, Datadog and Sentry
+# Apps setup parity: Linear, Datadog and Sentry
 
-The shared renderer reads the four bundled declarations from `GET /api/apps/setup`. Each needs a bundled planner and approved broker access. An inactive entry has no setup action. Slack and OpenRouter stay in the host.
+The shared renderer reads the three bundled declarations from `GET /api/apps/setup`. Each needs a bundled planner and approved broker access. An inactive entry has no setup action. Slack and OpenRouter stay in the host. GitHub has no bundled declaration any more; it is a native MCP connection ([GitHub setup](../../docs/github.md)).
 
 ## Matrix
 
@@ -10,10 +10,6 @@ The shared renderer reads the four bundled declarations from `GET /api/apps/setu
 | Linear | Read API key plus optional write key | `linear_api_key` API key choice; `writeKey` secret shown for API keys | Covered |
 | Linear | Team and project discovery | `setup_teams` test operation; projects and teams are discovered per investigation by the tools | Covered |
 | Linear | Existing encrypted keys and grants survive the upgrade | Auth form ids and providers are unchanged (`linear`, `linear_api_key`), so stored rows match | Covered |
-| GitHub | GitHub App credentials with PEM upload | `auth.ts` installation form reused (App ID, slug, owner, PEM file field) | Covered |
-| GitHub | Installation and repository access | `connect` action "Install on GitHub"; `setup_repositories` test lists repositories | Covered |
-| GitHub | Optional user OAuth | `auth.ts` user OAuth form reused; `owner` text field shown for OAuth | Covered |
-| GitHub | Encrypted installation binding kept | Installation form id unchanged | Covered |
 | Datadog | Site selection | `site` select with the six regional sites, default US1 | Covered |
 | Datadog | API key and application key, no monitor ID | `datadog_api_key` API key choice and `applicationKey` secret; no other required field | Covered |
 | Datadog | Test connection against `validate_keys` | `setup_validate` test operation | Covered |

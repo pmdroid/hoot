@@ -1,7 +1,7 @@
 # Native MCP connection policy
 
 A connection policy lets an administrator express, on a native MCP
-connection, the argument and result checks that the bundled GitHub, Linear,
+connection, the argument and result checks that the bundled Linear,
 Sentry and Datadog plugins enforce in code. Argument rules apply to every
 approved tool, reads and writes. Result rules apply to reads; a write's
 result is always released through a fixed text window (see

@@ -124,9 +124,9 @@ revision and preserves channel grants, saved credentials and installation
 state. Work pinned to the previous Sentry revision loses access to that
 plugin. Submit a fresh request after the upgrade if needed.
 
-The GitHub upgrade preserves installation state, saved credentials and channel
-approvals. Jobs pinned to the previous release lose access and need a new
-request.
+The bundled GitHub plugin has been removed in favour of a
+[native MCP connection](github.md). Saved GitHub credentials and channel
+approvals stay in the database but are no longer used.
 
 Use **hoot plugins** on a trusted administration host with the service
 configuration. It reads one JSON change from standard input and prints the
@@ -236,8 +236,6 @@ The repository's `.env.example` lists every variable. Inject values into the Hoo
 
 | Runtime variable | What to set |
 | --- | --- |
-| `GITHUB_APP_SLUG`, `GITHUB_APP_ID`, `GITHUB_APP_OWNER`, `GITHUB_APP_PRIVATE_KEY_FILE` | Optional fallback for [GitHub App installation](github.md). Supply all four together. |
-| `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` | Optional pair for [GitHub App OAuth](github.md). Register `/auth/github/callback` on the public origin. |
 | `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` | Optional pair for the [Linear OAuth app](linear.md). Register `/auth/linear/callback` on the public Hoot origin. |
 | `DATABASE_URL` | Runtime PostgreSQL connection, for example `postgresql://hoot_app@localhost/hoot` with credentials supplied securely. |
 | `HOOT_PUBLIC_URL` | HTTPS origin only, such as `https://hoot.example.com`. Include the port if nonstandard. |
@@ -257,7 +255,7 @@ If a reverse proxy terminates HTTPS, forward requests to the loopback address, p
 1. Follow [Set up Slack](slack.md) for the app, scopes, redirect URL and all eight `SLACK_` variables. The bot token, app-level token and sign-in client secret serve different purposes.
 2. Run `hoot check`. It checks database migrations, the Slack bot and saved credentials. A fresh Socket Mode installation also checks the Socket Mode handshake. A passed check still requires a browser login to verify the redirect and sign-in credentials.
 3. Start one instance with `hoot serve`. Open `HOOT_PUBLIC_URL`. Choose **Sign in with Slack** as an active Slack workspace owner or admin and confirm **Claim ownership**. Hoot starts paused.
-4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one data source. Choose an installed plugin or a bundled app such as [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
+4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one data source. Choose an installed plugin, a bundled app such as [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md), or a native MCP connection such as [GitHub](github.md). Allow outbound HTTPS to the connected services, including `api.githubcopilot.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
 5. Invite Hoot to each channel. Open the setup link or **Activation → Add channel**, verify the channel and select its sources. Select **Activate Hoot**. OpenRouter can charge for setup probes and answers.
 
 Under **Share with this channel**, installed plugins start at **Not shared**.

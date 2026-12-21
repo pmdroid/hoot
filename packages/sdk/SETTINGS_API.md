@@ -44,7 +44,7 @@ For installed public OAuth plugins with a reviewed `auth.oauth.registration`, ec
 }
 ```
 
-OAuth and GitHub App credentials keep their existing flows (`/api/settings/credentials`, `/api/linear/authorize`, `/api/github/authorize`), which preserve live grants, refresh tokens and installation bindings. Their state appears in `GET /api/settings` as before.
+OAuth credentials keep their existing flows (`/api/settings/credentials`, `/api/linear/authorize`), which preserve live grants and refresh tokens. Their state appears in `GET /api/settings` as before.
 
 ## Option discovery
 
