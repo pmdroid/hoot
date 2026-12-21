@@ -13,6 +13,7 @@ use std::{
 pub(crate) mod dashboard;
 pub(crate) mod npm;
 mod release;
+pub(crate) mod retired;
 pub(crate) mod updates;
 pub use updates::scheduler;
 mod destination;
@@ -60,6 +61,7 @@ fn reserved(id: &str) -> bool {
     });
     matches!(id, "slack" | "openrouter" | "hoot")
         || DEFAULTS.contains_key(id)
+        || retired::listed(id)
         || AUTH.iter().any(|form| form["id"] == id)
         || DEFAULTS.values().any(|bytes| {
             let data: Value = serde_json::from_slice(bytes).unwrap();
@@ -115,6 +117,7 @@ pub(crate) async fn seed(app: &App, tx: &mut Tx<'_>) -> Result<()> {
     // Both hashes cover the plugin identity, planner, tools, setup and skills.
     // Never auto-upgrade an archive or an unreviewed pair of builds.
     let upgrades = upgrades::reviewed()?;
+    retired::reconcile(tx, team).await?;
     for (id, payload) in DEFAULTS.iter() {
         let installed: Option<(String, i64, String, bool)> = sqlx::query_as(
             "SELECT i.digest,i.revision,i.state,v.source='embedded' AND v.reviewed AND v.publisher='embedded'

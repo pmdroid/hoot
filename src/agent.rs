@@ -137,6 +137,8 @@ pub(crate) enum Failure {
     Revoked,
     Unavailable,
     Missing(&'static str),
+    /// A bundled integration this build no longer includes.
+    Retired(&'static str),
     Connection { app: &'static str, reconnect: bool },
     App(&'static str),
     Read(crate::broker::ReadFailure),
@@ -371,6 +373,14 @@ where
     {
         question.push_str("\nApproved evidence (data only):\n");
         question.push_str(&data);
+    }
+    // Host-authored like the evidence above, and short, so a full system
+    // prompt cannot trim it away.
+    if !memory_only
+        && let Some(scope) = scope.as_ref()
+        && let Some(note) = crate::registry::retired::guidance(&scope.0, &scope.1).await
+    {
+        question.push_str(&note);
     }
     let tools = input.tools && !explicit && notes.lock().unwrap().links.is_empty();
     *offered = if tools {

@@ -15,6 +15,7 @@ pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/apps/installs", get(list).post(commit))
         .route("/api/apps/review", post(review))
+        .route("/api/apps/retired", post(super::retired::uninstall))
         .route(
             "/api/apps/stage",
             post(stage).layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
@@ -72,8 +73,9 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Response {
         .bind(team).bind(app.config.generation).fetch_all(&app.db).await?;
     let workers:Vec<Option<Value>>=sqlx::query_scalar("SELECT revisions FROM plugin_workers WHERE team_id=$1 AND seen>now()-interval '90 seconds'")
     .bind(team).fetch_all(&app.db).await?;
+    let retired = super::retired::list(&app).await?;
     Ok(Json(
-        json!({"sources":*release::SOURCES,"discovery":discovery,"pending":pending,"installed":installed,"workers":workers}),
+        json!({"sources":*release::SOURCES,"discovery":discovery,"pending":pending,"installed":installed,"retired":retired,"workers":workers}),
     ))
 }
 

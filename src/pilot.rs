@@ -2809,6 +2809,7 @@ async fn second_speaker_cannot_recover_restricted_turns(db: PgPool) -> Result<()
     Ok(())
 }
 mod registry;
+mod retired;
 
 pub(crate) async fn handoff_app(pool: PgPool) -> Result<(App, Arc<FakeSlack>, Arc<FakeProviders>)> {
     let p = Pilot::new(pool).await?;

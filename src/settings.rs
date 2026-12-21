@@ -571,6 +571,11 @@ pub async fn check(app: &App) -> anyhow::Result<()> {
         ("github", !w.github_owner.is_empty()),
         (regional_id(), !w.datadog_site.is_empty()),
     ] {
+        // A retired bundle's stored key is the admin's to uninstall, and an
+        // uninstall leaves its legacy workspace columns behind.
+        if crate::registry::retired::retired(provider).is_some() {
+            continue;
+        }
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM connection_credentials WHERE team_id=$1 AND provider=$2)",
         )
