@@ -1,7 +1,7 @@
 //! Read-only paginated catalog preview. A preview is not an approved grant.
 use super::skill_review::{ApprovedTransport, MAX_RESPONSE, Request, complete};
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +19,60 @@ pub(crate) struct Tool {
     output_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     untrusted_annotations: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Selection {
+    All,
+    Subset { names: Vec<String> },
+}
+
+#[derive(Serialize)]
+pub(crate) struct Reviewed<'a> {
+    tool: &'a Tool,
+    access: &'static str,
+}
+
+pub(crate) fn select<'a>(
+    catalog: &'a [Tool],
+    selection: Selection,
+    read_only: Vec<String>,
+) -> Result<(Vec<Reviewed<'a>>, usize)> {
+    fn unique(names: Vec<String>) -> Result<BTreeSet<String>> {
+        ensure!(names.len() <= TOOLS, "too many selected tools");
+        let size = names.len();
+        let set: BTreeSet<_> = names.into_iter().collect();
+        ensure!(
+            set.len() == size && set.iter().all(|n| super::tool_name(n)),
+            "invalid or duplicate tool name"
+        );
+        Ok(set)
+    }
+    let selected = match selection {
+        Selection::All => catalog.iter().map(|t| t.name.clone()).collect(),
+        Selection::Subset { names } => unique(names)?,
+    };
+    ensure!(!selected.is_empty(), "choose at least one tool");
+    let read_only = unique(read_only)?;
+    ensure!(
+        read_only.is_subset(&selected),
+        "read-only tool must be selected"
+    );
+    let reviewed: Vec<_> = catalog
+        .iter()
+        .filter(|t| selected.contains(&t.name))
+        .map(|t| Reviewed {
+            tool: t,
+            access: if read_only.contains(&t.name) {
+                "read"
+            } else {
+                "write"
+            },
+        })
+        .collect();
+    ensure!(reviewed.len() == selected.len(), "unknown tool name");
+    Ok((reviewed, read_only.len()))
 }
 
 pub(crate) async fn list(mut transport: impl ApprovedTransport) -> Result<Vec<Tool>> {
@@ -194,6 +248,59 @@ mod tests {
                 "supportedVersions":[super::super::SDK_VERSION]}),
             )])))
             .await
+            .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn approval_selects_exact_tools_and_requires_explicit_reads() {
+        let mut first = tool("alpha".into());
+        first["annotations"] = json!({"readOnlyHint":true});
+        let catalog = list(mock(vec![(
+            None,
+            json!({"tools":[first, tool("beta".into())]}),
+        )]))
+        .await
+        .unwrap();
+        let (items, reads) = select(&catalog, Selection::All, vec!["beta".into()]).unwrap();
+        assert_eq!(reads, 1);
+        assert_eq!((items[0].access, items[1].access), ("write", "read"));
+        let (subset, _) = select(
+            &catalog,
+            Selection::Subset {
+                names: vec!["alpha".into()],
+            },
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(subset.len(), 1);
+        assert!(
+            select(
+                &catalog,
+                Selection::Subset {
+                    names: vec!["alpha".into()]
+                },
+                vec!["beta".into()]
+            )
+            .is_err()
+        );
+        assert!(
+            select(
+                &catalog,
+                Selection::Subset {
+                    names: vec!["unknown".into()]
+                },
+                vec![]
+            )
+            .is_err()
+        );
+        assert!(
+            select(
+                &catalog,
+                Selection::Subset {
+                    names: vec!["alpha".into(), "alpha".into()]
+                },
+                vec![]
+            )
             .is_err()
         );
     }
