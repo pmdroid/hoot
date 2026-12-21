@@ -23,7 +23,7 @@ type Key = Vec<(String, String, i64)>;
 #[derive(Default)]
 pub(crate) struct Cache(tokio::sync::Mutex<Option<Arc<Snapshot>>>);
 
-pub(super) fn check(v: &Version, data: &Value) -> Result<Option<Arc<broker::Registry>>> {
+pub(super) async fn check(v: &Version, data: &Value) -> Result<Option<Arc<broker::Registry>>> {
     ensure!(v.reviewed, "unreviewed plugin");
     if v.source == "embedded" {
         return Ok(None);
@@ -40,7 +40,7 @@ pub(super) fn check(v: &Version, data: &Value) -> Result<Option<Arc<broker::Regi
             ),
         "host credentials require an embedded release"
     );
-    plugins::check_registration(data["plugin.js"].as_str().context("missing planner")?)?;
+    plugins::check_registration(data["plugin.js"].as_str().context("missing planner")?).await?;
     Ok(Some(Arc::new(access)))
 }
 
@@ -94,7 +94,7 @@ async fn build(db: &mut PgConnection, team: &str, key: Key) -> Result<Snapshot> 
         }
         ensure!(m["skills"]["plugin"] == *id, "missing plugin skills");
         skills.insert(id.clone(), m["skills"].clone());
-        if let Some(access) = check(&v, &data)? {
+        if let Some(access) = check(&v, &data).await? {
             let planner = plugins::Planner::new(id, data["plugin.js"].as_str().unwrap());
             installed.insert(
                 id.clone(),

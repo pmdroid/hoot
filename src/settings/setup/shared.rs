@@ -354,6 +354,7 @@ pub(super) async fn connect(
         return Err(settings::stale());
     }
     let checked = values::validate(entry, &saved, Some(&req.auth), req.values, BTreeMap::new())
+        .await
         .map_err(|_| ApiError::bad("Check the account settings."))?;
     if app.setup.registry.revisions.contains_key(&plugin) {
         if choice.kind != manifest::AuthKind::Oauth2 {

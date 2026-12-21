@@ -454,7 +454,7 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
                 !destination::unresolved(&data),
                 "configure the plugin destination first"
             );
-            snapshot::check(&version, &data)?;
+            snapshot::check(&version, &data).await?;
         }
     }
     ensure!(next != "enabled" || version.reviewed, "untrusted release");

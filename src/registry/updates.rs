@@ -41,7 +41,7 @@ async fn check(app: &App, c: &Claim) -> Result<Option<(Version, Value)>> {
     if hash(&bytes) == c.digest {
         return Ok(None);
     }
-    let v = dashboard::candidate(c.publisher.clone(), bytes)?;
+    let v = dashboard::candidate(c.publisher.clone(), bytes).await?;
     ensure!(
         v.plugin_id == c.plugin_id && v.release != c.release,
         "changed release"

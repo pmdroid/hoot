@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use rquickjs::{Context, Function, Runtime};
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 // `BUNDLES` lists every reviewed `plugins/<id>` bundle and, in test builds,
 // `FIXTURE_BUNDLES` the SDK fixtures. `build.rs` discovers and writes both.
@@ -49,6 +49,8 @@ const MAX_INPUT: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT: usize = 256 * 1024;
 const LIMIT: Duration = Duration::from_secs(1);
 static SLOTS: Semaphore = Semaphore::const_new(4);
+/// Longest a validation waits for one of the slots before it counts as failed.
+const WAIT: Duration = Duration::from_secs(3);
 
 // No JavaScript exception, input or source text may enter host diagnostics.
 fn execute(source: &str, input: Vec<u8>) -> rquickjs::Result<Option<String>> {
@@ -89,24 +91,112 @@ pub(crate) fn citation(url: &str, grants: &[crate::Grant]) -> Option<String> {
     None
 }
 
-pub(crate) fn check_registration(source: &str) -> Result<()> {
+pub(crate) async fn check_registration(source: &str) -> Result<()> {
     ensure!(
-        validate(source, None).as_deref() == Some("true"),
+        validate(source.into(), None).await.as_deref() == Some("true"),
         "invalid plugin entry point"
     );
     Ok(())
 }
 
-fn validate(source: &str, input: Option<&[u8]>) -> Option<String> {
-    let start = Instant::now();
-    loop {
-        if let Ok(_permit) = SLOTS.try_acquire() {
-            return process::invoke(source, input, &AtomicBool::new(false)).ok();
+/// One validation in a jailed worker. `None` when no slot frees up in time or
+/// the worker fails for any reason.
+async fn validate(source: Arc<str>, input: Option<Vec<u8>>) -> Option<String> {
+    validate_in(&SLOTS, WAIT, source, input).await
+}
+
+/// The wait for a slot is awaited, so a full set of slots never holds a
+/// runtime thread. The worker exchange itself blocks, so it runs on the
+/// blocking pool and keeps its slot until the process has really ended. A
+/// caller that goes away cancels the exchange instead of leaking the slot.
+async fn validate_in(
+    slots: &'static Semaphore,
+    wait: Duration,
+    source: Arc<str>,
+    input: Option<Vec<u8>>,
+) -> Option<String> {
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
         }
-        if start.elapsed() >= Duration::from_secs(3) {
+    }
+    let slot = tokio::time::timeout(wait, slots.acquire())
+        .await
+        .ok()?
+        .ok()?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _guard = Cancel(cancelled.clone());
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        process::invoke(&source, input.as_deref(), &cancelled).ok()
+    })
+    .await
+    .ok()?
+}
+
+/// The same validation for call chains that are synchronous all the way up
+/// to their request handler: schema checks inside iterator closures, grant
+/// matching and Slack rendering. It still must not hold a runtime thread.
+fn validate_blocking(source: &str, input: Option<&[u8]>) -> Option<String> {
+    validate_blocking_in(&SLOTS, WAIT, source, input)
+}
+
+fn validate_blocking_in(
+    slots: &'static Semaphore,
+    wait: Duration,
+    source: &str,
+    input: Option<&[u8]>,
+) -> Option<String> {
+    off_runtime(|| {
+        let _slot = wait_slot(slots, wait)?;
+        process::invoke(source, input, &AtomicBool::new(false)).ok()
+    })
+}
+
+/// Run blocking work without stalling the async runtime. On the
+/// multi-threaded runtime the server uses, the worker thread first hands its
+/// other tasks to another thread. `block_in_place` panics on a
+/// current-thread runtime, and off a runtime there is nothing to hand over,
+/// so offline commands and tests block the calling thread directly. It also
+/// panics inside a `LocalSet`, which nothing that reaches a validation uses.
+fn off_runtime<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
+/// Take a slot from a thread that is allowed to block. The thread parks
+/// until the semaphore wakes it or the limit passes; it never polls on a
+/// timer. Waiters share one fair queue with the awaited paths.
+fn wait_slot(slots: &'static Semaphore, limit: Duration) -> Option<SemaphorePermit<'static>> {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Wake, Waker},
+    };
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let deadline = Instant::now() + limit;
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    // Without a task budget: a caller inside a task that has used up its
+    // budget would otherwise be woken at once, every time, with no permit.
+    let mut acquire = std::pin::pin!(tokio::task::coop::unconstrained(slots.acquire()));
+    loop {
+        if let Poll::Ready(slot) = acquire.as_mut().poll(&mut cx) {
+            return slot.ok();
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::park_timeout(left);
     }
 }
 
@@ -134,6 +224,7 @@ const PATTERNS: &str = r#"globalThis.hootRun = (checks) =>
 /// from Zod, so patterns use ECMAScript syntax and run in a fresh, bounded
 /// QuickJS heap. A `None` value only checks that the pattern compiles.
 /// Invalid patterns, exceptions and timeouts all count as a mismatch.
+/// Schema checks are synchronous throughout, so this is the blocking kind.
 pub(crate) fn patterns(checks: &[(&str, Option<&str>)]) -> bool {
     // Catalog reconstruction repeats identical compile-only checks across
     // replicas and jobs. Never cache arguments, matches or execution state.
@@ -150,7 +241,7 @@ pub(crate) fn patterns(checks: &[(&str, Option<&str>)]) -> bool {
         || serde_json::to_vec(checks)
             .ok()
             .filter(|input| input.len() <= MAX_INPUT)
-            .and_then(|input| validate(PATTERNS, Some(&input)))
+            .and_then(|input| validate_blocking(PATTERNS, Some(&input)))
             .is_some_and(|out| out == "true");
     if valid && let Some(pattern) = compile {
         let mut cache = COMPILED.lock().unwrap();
@@ -167,14 +258,28 @@ const WHOLE: &str = r#"globalThis.hootRun = ([p, values]) => {
 /// Which values a setup `pattern` or `value_pattern` matches in full. The SDK
 /// compiles these as `^(?:p)$` with the `u` flag; this uses the same engine.
 /// `None` if the pattern fails to compile or the check times out.
-pub(crate) fn whole_matches(pattern: &str, values: &[&str]) -> Option<Vec<bool>> {
-    let input = serde_json::to_vec(&(pattern, values)).ok()?;
-    if input.len() > MAX_INPUT {
-        return None;
-    }
-    let out: Value = serde_json::from_str(&validate(WHOLE, Some(&input))?).ok()?;
+pub(crate) async fn whole_matches(pattern: &str, values: &[&str]) -> Option<Vec<bool>> {
+    let input = whole_input(pattern, values)?;
+    whole_output(&validate(WHOLE.into(), Some(input)).await?, values.len())
+}
+
+/// [`whole_matches`] for grant and citation matching, which is synchronous
+/// up to its callers.
+pub(crate) fn whole_matches_blocking(pattern: &str, values: &[&str]) -> Option<Vec<bool>> {
+    let input = whole_input(pattern, values)?;
+    whole_output(&validate_blocking(WHOLE, Some(&input))?, values.len())
+}
+
+fn whole_input(pattern: &str, values: &[&str]) -> Option<Vec<u8>> {
+    serde_json::to_vec(&(pattern, values))
+        .ok()
+        .filter(|input| input.len() <= MAX_INPUT)
+}
+
+fn whole_output(out: &str, values: usize) -> Option<Vec<bool>> {
+    let out: Value = serde_json::from_str(out).ok()?;
     let matches: Vec<bool> = serde_json::from_value(out.get("matches")?.clone()).ok()?;
-    (matches.len() == values.len()).then_some(matches)
+    (matches.len() == values).then_some(matches)
 }
 
 /// A reviewed plugin bundle embedded in the binary. `id` is the trusted
@@ -502,6 +607,7 @@ impl From<Bundle> for Planner {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
 
     fn bundle(source: &'static str) -> &'static Bundle {
         Box::leak(Box::new(Bundle { id: "test", source }))
@@ -673,5 +779,126 @@ mod tests {
     async fn interrupts_runaway_scripts() {
         let source = "globalThis.hootRun = () => { while (true) {} }";
         assert!(run(bundle(source), Value::Null).await.is_err());
+    }
+
+    // An empty list of pattern checks: the smallest validation that passes.
+    const NONE: &[u8] = b"[]";
+
+    /// Counts in the background, so a test can see whether other tasks ran.
+    fn ticker(every: Duration) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let count = ticks.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        (ticks, task)
+    }
+
+    // Each test below takes its own slots. Holding the shared ones would make
+    // unrelated tests in this process time out.
+    #[tokio::test(start_paused = true)]
+    async fn validation_awaits_a_slot_and_gives_up_at_the_bound() {
+        static BUSY: Semaphore = Semaphore::const_new(4);
+        let held = BUSY.acquire_many(4).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let (ticks, ticker) = ticker(Duration::from_millis(10));
+        let waiting: Vec<_> = (0..8)
+            .map(|_| tokio::spawn(validate_in(&BUSY, WAIT, PATTERNS.into(), Some(NONE.into()))))
+            .collect();
+        for waiter in waiting {
+            assert_eq!(waiter.await.unwrap(), None);
+        }
+        // The paused clock moves only while every task is waiting on it. A
+        // waiter that held this one runtime thread would stop both the clock
+        // and the ticker, and one that polled would not end on the bound.
+        let waited = start.elapsed();
+        assert!(waited >= WAIT && waited < WAIT + Duration::from_millis(50));
+        assert!(ticks.load(Ordering::Relaxed) >= 290);
+        ticker.abort();
+        // A freed slot serves the next validation and comes back afterwards.
+        drop(held);
+        let out = validate_in(&BUSY, WAIT, PATTERNS.into(), Some(NONE.into())).await;
+        assert_eq!(out.as_deref(), Some("true"));
+        assert_eq!(BUSY.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn abandoned_validation_stops_its_worker_and_frees_the_slot() {
+        static ONE: Semaphore = Semaphore::const_new(1);
+        // The test worker's "hang" source never answers. Only the three
+        // second wall limit or its caller going away ends it.
+        let hung = tokio::spawn(validate_in(
+            &ONE,
+            WAIT,
+            "hang".into(),
+            Some(b"null".to_vec()),
+        ));
+        while ONE.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let start = Instant::now();
+        hung.abort();
+        let freed = tokio::time::timeout(Duration::from_secs(2), ONE.acquire()).await;
+        assert!(freed.is_ok(), "the slot outlived its caller");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn blocking_validation_parks_for_a_slot_and_gives_up_at_the_bound() {
+        static BUSY: Semaphore = Semaphore::const_new(1);
+        let held = BUSY.try_acquire().unwrap();
+        let limit = Duration::from_millis(200);
+        let start = Instant::now();
+        assert_eq!(
+            validate_blocking_in(&BUSY, limit, PATTERNS, Some(NONE)),
+            None
+        );
+        assert!(start.elapsed() >= limit);
+        // A parked waiter is woken by the release itself.
+        let waiter = std::thread::spawn(|| {
+            validate_blocking_in(&BUSY, Duration::from_secs(60), PATTERNS, Some(NONE))
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        assert_eq!(waiter.join().unwrap().as_deref(), Some("true"));
+        assert_eq!(BUSY.available_permits(), 1);
+    }
+
+    // Most tests run on a current-thread runtime, where the blocking kind
+    // must not panic. A task that has used up its cooperative budget must
+    // also still see a free slot.
+    #[tokio::test]
+    async fn blocking_validation_runs_inside_a_task_without_its_budget() {
+        static FREE: Semaphore = Semaphore::const_new(1);
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        let out = validate_blocking_in(&FREE, Duration::from_millis(200), PATTERNS, Some(NONE));
+        assert_eq!(out.as_deref(), Some("true"));
+        assert!(patterns(&[("^a+$", Some("aa"))]));
+    }
+
+    // The server's runtime is multi-threaded and schema checks reach the
+    // blocking kind from its worker threads. With one worker and every slot
+    // busy, the other task only runs if that thread hands its work on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn blocking_validation_leaves_the_runtime_thread_to_other_tasks() {
+        static BUSY: Semaphore = Semaphore::const_new(1);
+        let held = BUSY.acquire().await.unwrap();
+        let (ticks, ticker) = ticker(Duration::from_millis(5));
+        let waiter = tokio::spawn(async move {
+            let before = ticks.load(Ordering::Relaxed);
+            let limit = Duration::from_millis(400);
+            let out = validate_blocking_in(&BUSY, limit, PATTERNS, Some(NONE));
+            (out, ticks.load(Ordering::Relaxed) - before)
+        });
+        let (out, ticked) = waiter.await.unwrap();
+        ticker.abort();
+        assert_eq!(out, None);
+        assert!(ticked >= 5, "only {ticked} ticks while a check waited");
+        drop(held);
     }
 }

@@ -255,8 +255,8 @@ async fn kernel_denials_and_worker_failure_leave_host_available() {
         );
         log.assert_safe(&["private-input", "private-source"]);
     }
-    assert!(check_registration("while(true){}").is_err());
-    assert!(check_registration("globalThis.hootRun=x=>x").is_ok());
+    assert!(check_registration("while(true){}").await.is_err());
+    assert!(check_registration("globalThis.hootRun=x=>x").await.is_ok());
     assert_eq!(
         Planner::new("fixture", "probe")
             .run(Value::Null)
@@ -266,8 +266,8 @@ async fn kernel_denials_and_worker_failure_leave_host_available() {
     );
 }
 
-#[test]
-fn wall_deadline_kills_and_reaps_even_without_a_js_interrupt() {
+#[tokio::test]
+async fn wall_deadline_kills_and_reaps_even_without_a_js_interrupt() {
     let timer = Deadline {
         end: Instant::now() + Duration::from_millis(150),
         cancelled: &AtomicBool::new(false),
@@ -276,5 +276,5 @@ fn wall_deadline_kills_and_reaps_even_without_a_js_interrupt() {
         timer.exchange("hang", Some(b"null")).unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
-    assert!(check_registration("globalThis.hootRun=x=>x").is_ok());
+    assert!(check_registration("globalThis.hootRun=x=>x").await.is_ok());
 }
