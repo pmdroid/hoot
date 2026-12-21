@@ -153,6 +153,10 @@ jobs:
         run: |
           cargo test --locked --test mcp_skill_review
           cargo test --locked --all-features --lib admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change
+      - name: Verify native MCP settings and discovery
+        run: |
+          cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_
+          cargo test --locked --all-features --lib -- --ignored native_mcp_settings_save_redact_and_disconnect
       - name: Verify reviewed MCP catalog approval and revocation
         run: |
           cargo test --locked --all-features --lib broker::mcp::catalog_review::tests
