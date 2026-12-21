@@ -7,6 +7,7 @@ mod gap;
 mod memory;
 pub(crate) mod pause;
 pub(crate) use gap::Gap;
+pub(crate) use plugin::LOAD_IMPORTED_SKILL;
 pub(crate) mod plugin;
 mod trace;
 /// SDK fixture declarations bound to host operations, for database tests.
@@ -225,7 +226,7 @@ impl AgentHook for StopOnToolFailure {
                         notes.memory_failed = true;
                     }
                 }
-            } else if name != LOAD_SKILL {
+            } else if name != LOAD_SKILL && name != plugin::LOAD_IMPORTED_SKILL {
                 self.0.record(name, result.output().render());
             }
         }
@@ -379,7 +380,7 @@ where
     };
     // Without a scope this is the OpenRouter model check. It offers only the
     // connection probe, answered with synthetic evidence.
-    let offer = if memory_only {
+    let mut offer = if memory_only {
         Arc::new(plugin::Offer::default())
     } else {
         prepared.unwrap_or_else(|| {
@@ -400,6 +401,18 @@ where
             })
         })
     };
+    if !resuming
+        && let (Some(owner), Some(w), Some(offer)) =
+            (scope.as_ref(), live.as_ref(), Arc::get_mut(&mut offer))
+        && !owner.1.scheduled
+        && offer.add_imports(&owner.0, w).await.is_err()
+    {
+        tracing::warn!(
+            event = "mcp_skill.offer",
+            reason = "unavailable",
+            "approved references unavailable"
+        );
+    }
     if let Some(w) = &live {
         // Which capabilities the approved grants hold explains a missing
         // tool. Plugin and capability names are host identifiers; anything
@@ -425,6 +438,11 @@ where
         let host = scope.clone();
         Arc::new(move |name: &str, raw: &str| {
             let effect = offer.validate(name, raw)?;
+            if offer.imported_used()
+                && matches!(effect, Effect::Draft | Effect::Stage | Effect::Render)
+            {
+                return None;
+            }
             if resuming
                 && (extra::host_owned(name)
                     || (effect == Effect::Draft
@@ -505,7 +523,7 @@ where
     let remote = plugin::remote::Refresh::new(
         agent.tool_server_handle().clone(),
         offer.clone(),
-        remote_dispatch,
+        remote_dispatch.clone(),
         notes.lock().unwrap().reads.clone(),
         input
             .history
@@ -518,11 +536,10 @@ where
         None => agent.prompt(question.clone()),
     }
     .add_hook(remote)
-    .add_hook(pause::Pause::new(
-        notes.clone(),
-        input.limits.attempts,
-        select,
-    ))
+    .add_hook(
+        pause::Pause::new(notes.clone(), input.limits.attempts, select)
+            .guard_imports(offer.clone(), remote_dispatch.clone()),
+    )
     .add_hook(trace::Trace {
         stats: stats.clone(),
         failure: failure.clone(),
@@ -537,8 +554,11 @@ where
     // Drop the entire Rig future at the cutoff, including any slow tool.
     // Synthesis uses the same authorized callback and cannot dispatch tools.
     let response = tokio::time::timeout_at(budget.cutoff(), async { prompt.await }).await;
+    if let Some(dispatch) = &remote_dispatch {
+        offer.check_imports(dispatch).await?;
+    }
     let paused = notes.lock().unwrap().pending.is_some();
-    if let Some(error @ Failure::Connection { .. }) = failure.get() {
+    if let Some(error @ (Failure::Connection { .. } | Failure::Revoked)) = failure.get() {
         return Err(*error);
     }
     let text = match response {

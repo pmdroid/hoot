@@ -307,7 +307,11 @@ impl Offer {
                 .is_some_and(|grant| self.skills.pinned.get(&tool.name) == Some(grant))
     }
 
-    async fn authorize(&self, dispatch: &Dispatch, names: &[&str]) -> Result<(), Failure> {
+    pub(super) async fn authorize(
+        &self,
+        dispatch: &Dispatch,
+        names: &[&str],
+    ) -> Result<(), Failure> {
         if dispatch.failure().get().is_some() {
             return Err(Failure::Model);
         }

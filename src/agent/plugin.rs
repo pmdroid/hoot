@@ -10,8 +10,10 @@
 //! through approved channel grants. Read and write access, capabilities and
 //! confirmation are enforced by the host, never the plugin, and are checked
 //! again at every call, replay and confirmation.
+mod imports;
 pub(super) mod remote;
 pub(crate) mod skills;
+pub(crate) use imports::NAME as LOAD_IMPORTED_SKILL;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -646,6 +648,26 @@ impl Catalog {
         })
     }
 
+    pub(crate) fn mcp_skill_tools(&self, plugin: &str) -> Vec<crate::mcp_skill_store::Tool> {
+        self.providers
+            .iter()
+            .filter(|provider| provider.id == plugin)
+            .flat_map(|provider| provider.tools.iter())
+            .filter(|tool| !tool.writes)
+            .filter(|tool| {
+                self.registry.get(plugin).is_ok_and(|decl| {
+                    decl.operations.get(&tool.operation).is_some_and(|op| {
+                        op.access == crate::broker::manifest::Access::Read && op.mcp.is_some()
+                    })
+                })
+            })
+            .map(|tool| crate::mcp_skill_store::Tool {
+                name: tool.name.clone(),
+                revision: tool.revision.clone(),
+            })
+            .collect()
+    }
+
     /// A digest of the manifest text, identical on every replica of a build.
     pub(crate) fn revision(&self) -> &str {
         &self.revision
@@ -798,6 +820,7 @@ impl Catalog {
         };
         Offer {
             skills: Default::default(),
+            imports: Default::default(),
             remote: Default::default(),
             #[cfg(test)]
             catalog: Some(self.clone()),
@@ -838,6 +861,7 @@ fn validate_tool(
     );
     ensure!(
         name != skills::NAME
+            && name != imports::NAME
             && name != "discover_tools"
             && !super::extra::host_owned(&name)
             && !name.starts_with("memory_"),
@@ -1092,6 +1116,7 @@ fn declare(
 /// The plugin tools offered in one run, and the guidance that goes with them.
 #[derive(Default)]
 pub(crate) struct Offer {
+    imports: imports::Run,
     skills: skills::Run,
     remote: Mutex<HashMap<String, Arc<remote::Route>>>,
     #[cfg(test)]
@@ -1120,6 +1145,9 @@ impl Offer {
         }
     }
     pub(super) fn validate(&self, name: &str, raw: &str) -> Option<Effect> {
+        if name == imports::NAME {
+            return self.import_effect(raw);
+        }
         if name == skills::NAME {
             return self
                 .skills
@@ -1201,6 +1229,7 @@ impl Offer {
                 )
             })
             .chain(loader)
+            .chain(self.import_loader(dispatch.clone()))
             .collect()
     }
 
@@ -1219,7 +1248,11 @@ impl Offer {
         if dispatch.failure().get().is_some() {
             return Err(Failure::Model);
         }
+        self.check_imports(dispatch).await.map_err(fail)?;
         let tool = self.get(name).ok_or_else(|| fail(Failure::Model))?;
+        if self.imported_used() && tool.writes {
+            return Err(fail(Failure::Revoked));
+        }
         let denied = |reason: &'static str| {
             tracing::warn!(
                 event = "tool.denied",
@@ -1266,6 +1299,10 @@ pub(super) enum Dispatch {
 }
 
 impl Dispatch {
+    pub(super) fn mark_failure(&self, error: Failure) {
+        let _ = self.failure().set(error);
+    }
+
     fn failure(&self) -> &OnceLock<Failure> {
         match self {
             Self::Host(ctx) => &ctx.failure,

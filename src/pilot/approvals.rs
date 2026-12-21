@@ -935,10 +935,11 @@ async fn linear_preview_keeps_project_choice_while_waiting_for_team(db: PgPool) 
     );
     crate::slack::commit(&p.app, &selection(second_block)).await?;
 
+    let verified_target = json!({"project":PROJECT,"project_name":"Launch Platform",
+        "team":"ENG","team_id":"88be0f32-94bf-4c30-bf6f-31b9e7030a0c"});
     prepare(
         json!({"project":PROJECT,"team":"ENG","title":"Refine the release"}),
-        json!({"project":PROJECT,"project_name":"Launch Platform",
-            "team":"ENG","team_id":"88be0f32-94bf-4c30-bf6f-31b9e7030a0c"}),
+        verified_target.clone(),
     );
     let resumed = p.take(Stage::Read).await?;
     assert_eq!(resumed.id, first.id);
@@ -958,7 +959,18 @@ async fn linear_preview_keeps_project_choice_while_waiting_for_team(db: PgPool) 
     }));
     assert_eq!(writes(&p), 0);
     p.step(Stage::Send).await?;
+    let stored_target: Value =
+        sqlx::query_scalar("SELECT proposal->'target' FROM queue_runs WHERE id=$1")
+            .bind(first.id)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(stored_target, verified_target);
+    // Confirmation first reads the destination again. Return the same
+    // project/team from the fixture; its default project is unrelated.
+    *p.providers.next_result.lock().unwrap() = Some(verified_target);
     p.confirm_private_proposal(first.id, "U2", "DU2").await?;
     assert_eq!(writes(&p), 1);
+    let calls = p.providers.calls.lock().unwrap();
+    assert!(calls.ends_with(&[("linear".into(), false), ("linear".into(), true)]));
     Ok(())
 }
