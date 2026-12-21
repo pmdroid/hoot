@@ -21,7 +21,7 @@ do not copy production credentials or data.
 
    Start that Hoot build with its [installation configuration](installation.md), its own
    staging database and migrations through the workspace webhook migration, and `HOOT_PUBLIC_URL` set to the public HTTPS origin that
-   Paws can reach on port 443. Leave the legacy `HOOT_PAWS_WEBHOOK_*` variables unset.
+   Paws can reach on port 443.
    Paws normally rejects private or loopback callback destinations; use a staging hostname, not
    localhost or a private VPN hostname. No production action is needed.
 3. In Hoot, install `extensions/paws/paws.hoot` as a local app. In the archive review,
