@@ -916,7 +916,12 @@ async fn access(
     let workspace_network_revision = network.workspace_revision;
     let channel_network_revision = network.channel_revision;
     let channel_mode = network.mode();
-    let available_network = effective_network(workspace_origins, &approved_network_origins(&app));
+    let declared = if admin {
+        approved_network_origins(&app).await?
+    } else {
+        declared_network_origins(&app)
+    };
+    let available_network = effective_network(workspace_origins, &declared);
     let mut network_policy = json!({
         "ownership": if channel_mode != NetworkMode::Inherit { "channel+workspace" } else if !workspace_origins.is_empty() { "workspace" } else { "approved_plugins" },
         "workspace": {
@@ -2008,7 +2013,7 @@ pub(crate) fn canonical_network_origin(raw: &str) -> Option<String> {
     origin.starts_with("https://").then_some(origin)
 }
 
-fn approved_network_origins(app: &App) -> BTreeSet<String> {
+fn declared_network_origins(app: &App) -> BTreeSet<String> {
     let mut origins = BTreeSet::new();
     for declaration in app.tools.registry.declarations() {
         for operation in declaration.operations.values() {
@@ -2023,6 +2028,21 @@ fn approved_network_origins(app: &App) -> BTreeSet<String> {
         }
     }
     origins
+}
+
+// Saved hosted connections are options for an explicit admin policy edit,
+// not egress grants. The projection has no credential or tool access.
+async fn approved_network_origins(app: &App) -> Result<BTreeSet<String>, sqlx::Error> {
+    let mut origins = declared_network_origins(app);
+    let configured: Vec<String> = sqlx::query_scalar(
+        "SELECT * FROM public.hoot_configured_mcp_origins($1,$2)",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_all(&app.db)
+    .await?;
+    origins.extend(configured.iter().filter_map(|origin| canonical_network_origin(origin)));
+    Ok(origins)
 }
 
 pub(crate) async fn network_allowed(
@@ -2302,7 +2322,7 @@ fn parse_network_origins(
         };
         if !available.contains(&origin) {
             return Err(ApiError::bad(
-                "That origin is not approved for any plugin operation.",
+                "That origin does not match a configured connection or plugin operation.",
             ));
         }
         origins.insert(origin);
@@ -2322,7 +2342,7 @@ struct NetworkChange {
 }
 
 pub(crate) async fn workspace_network_json(app: &App) -> Result<Value, ApiError> {
-    let available = approved_network_origins(app);
+    let available = approved_network_origins(app).await?;
     let origins: BTreeSet<String> = workspace_network_origins(app).await?;
     let revision = workspace_network_revision(app).await?;
     Ok(json!({
@@ -2395,7 +2415,7 @@ async fn workspace_network_change(
         .origins
         .or(change.allowed_origins)
         .ok_or_else(|| ApiError::bad("Provide the allowed origins list."))?;
-    let available = approved_network_origins(app);
+    let available = approved_network_origins(app).await?;
     let proposed = parse_network_origins(&raw, &available)?;
     let current_revision = workspace_network_revision(app).await?;
     if change.revision != current_revision {
@@ -2482,7 +2502,7 @@ async fn get_channel_network(
     load_channel(&app, &id).await?.ok_or_else(forbidden)?;
     let network = channel_network_snapshot(&app, &id).await?;
     let mode = network.mode();
-    let available = effective_network(&network.workspace_origins, &approved_network_origins(&app));
+    let available = effective_network(&network.workspace_origins, &approved_network_origins(&app).await?);
     let effective = mode.effective(&network.channel_origins, &available);
     Ok(Json(json!({
         "ownership": "channel",
@@ -2557,7 +2577,7 @@ async fn channel_network_change(
     {
         return Err(conflict());
     }
-    let declared = approved_network_origins(app);
+    let declared = approved_network_origins(app).await?;
     let available = effective_network(&network.workspace_origins, &declared);
     let proposed = parse_network_origins(&raw, &declared)?;
     if !proposed.is_subset(&available) {

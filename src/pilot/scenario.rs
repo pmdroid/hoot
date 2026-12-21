@@ -182,6 +182,33 @@ async fn fixture_fails_on_unexpected_outbound_request() {
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 #[rustfmt::skip]
+async fn network_restrictions_show_configured_mcp_origin_without_auto_allowing_it(db: PgPool) -> Result<()> {
+    let scenario = Scenario::new(db.clone()).await?;
+    let app = &scenario.pilot.app;
+    let team = &app.config.team_id;
+    let generation = app.config.generation;
+    let origin = "https://mcp.fixture.example";
+    sqlx::query("INSERT INTO native_mcp_connections(team_id,generation,id,revision,display_name,endpoint,auth)
+                 VALUES($1,$2,$3,1,'Fixture','https://mcp.fixture.example/private-path','{\"kind\":\"none\"}')")
+        .bind(team).bind(generation).bind(uuid::Uuid::new_v4()).execute(&db).await?;
+    sqlx::query("INSERT INTO workspace_network_rules(team_id,generation,origin)
+                 VALUES ($1,$2,'https://other.fixture.example')")
+        .bind(team).bind(generation).execute(&db).await?;
+    let mut request = Request::get("/api/workspace/network").body(Body::empty())?;
+    request.headers_mut().extend(scenario.pilot.headers.clone());
+    let response = web::router(app.clone()).oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let policy: Value = serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await?)?;
+    let available = policy["available_origins"].as_array().context("available origins")?;
+    assert!(available.contains(&json!(origin)));
+    assert!(!policy.to_string().contains("private-path"));
+    assert!(!crate::channels::network_allowed(app, team, generation, "C1", origin).await?);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+#[rustfmt::skip]
 async fn threads_workers_clock_plugin_and_duplicate_delivery(db: PgPool) -> Result<()> {
     let s = Scenario::new(db).await?;
     let channels: Vec<String> = sqlx::query_scalar("SELECT channel FROM channel_settings WHERE channel LIKE 'C%' ORDER BY channel")

@@ -486,6 +486,12 @@ and the channel tabs `scheduled`, `triggers` and `artifacts` all resolve to thei
 view. The sidebar remembers recently visited channels per team and signed-in actor, and clears
 them on sign-out.
 
+## Connect a hosted MCP server
+
+Use **Connections → Add connection → MCP server** for standard hosted MCP.
+Do not use an archive for an MCP-only server. See the [staging smoke test](try-hosted-mcp.md)
+for review, channel access, and supported authentication.
+
 ## Install a plugin from Apps
 
 Apply migrations through 0031 and the service grants above on the shared database.
