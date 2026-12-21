@@ -295,6 +295,31 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
         .fetch_one(&p.app.db)
         .await?;
     assert_eq!(state, terminal);
+    if terminal == "waiting" {
+        let canceled: bool = sqlx::query_scalar(
+            "SELECT r.stage='cancelled' AND r.mcp_ticket IS NULL
+             FROM queue_plans p JOIN queue_runs r ON r.id=p.origin_run_id",
+        )
+        .fetch_one(&p.app.db)
+        .await?;
+        assert!(
+            canceled,
+            "the private text fallback needs fresh input, not a running job"
+        );
+        assert!(
+            p.slack
+                .ephemerals
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(channel, actor, text)| {
+                    channel == "C1"
+                        && actor == "U2"
+                        && text.contains("Which team key should own the issue?")
+                })
+        );
+        assert!(p.slack.sent.lock().unwrap().is_empty());
+    }
     if terminal == "failed" {
         // The user still receives observed facts, but the checklist must not say
         // the investigation completed when the model could not reach a conclusion.
