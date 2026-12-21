@@ -470,17 +470,6 @@ pub(crate) async fn fixture_fields(app: &App, plugin: &str, revision: i64) -> an
     Ok(())
 }
 
-pub(crate) async fn paws_service_fields(
-    app: &App,
-    revision: i64,
-) -> anyhow::Result<crate::broker::store::Fields> {
-    let record = super::vault::load(app, crate::broker::paws::PLUGIN, crate::broker::SHARED)
-        .await?
-        .filter(|r| r.revision == revision)
-        .context("Paws connection changed")?;
-    Ok(record.fields)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -528,14 +528,6 @@ impl Portable {
 }
 
 impl Dispatch {
-    pub(crate) async fn paws_credential(
-        &self,
-        revision: i64,
-    ) -> Result<crate::broker::store::Fields> {
-        ensure!(self.id == crate::broker::paws::PLUGIN, "wrong integration");
-        crate::settings::grants::paws_service_fields(&self.app, revision).await
-    }
-
     pub(crate) fn public_url(&self) -> &str {
         &self.app.config.public_url
     }
