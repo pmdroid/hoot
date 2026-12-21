@@ -450,13 +450,20 @@ where
             "channel tool gates"
         );
     }
+    if tools
+        && !memory_only
+        && !resuming
+        && let Some(run) = scope.as_ref()
+    {
+        offer.load_native(run.clone()).await;
+    }
     let check = {
         let offer = offer.clone();
         let notes = notes.clone();
         let host = scope.clone();
         Arc::new(move |name: &str, raw: &str| {
             let effect = offer.validate(name, raw)?;
-            if offer.imported_used()
+            if (offer.imported_used() || offer.native_used())
                 && matches!(effect, Effect::Draft | Effect::Stage | Effect::Render)
             {
                 return None;

@@ -11,6 +11,7 @@
 //! confirmation are enforced by the host, never the plugin, and are checked
 //! again at every call, replay and confirmation.
 mod imports;
+mod native;
 pub(super) mod remote;
 pub(crate) mod skills;
 pub(crate) use imports::NAME as LOAD_IMPORTED_SKILL;
@@ -823,6 +824,8 @@ impl Catalog {
             imports: Default::default(),
             remote: Default::default(),
             remote_selected: Default::default(),
+            native: Default::default(),
+            native_used: Default::default(),
             #[cfg(test)]
             catalog: Some(self.clone()),
             tools,
@@ -1122,6 +1125,8 @@ pub(crate) struct Offer {
     skills: skills::Run,
     remote: Mutex<HashMap<String, Arc<remote::Route>>>,
     remote_selected: Mutex<HashSet<String>>,
+    native: Mutex<HashMap<String, Arc<native::Native>>>,
+    native_used: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     catalog: Option<Arc<Catalog>>,
     tools: Vec<Declared>,
@@ -1148,6 +1153,9 @@ impl Offer {
         }
     }
     pub(super) fn validate(&self, name: &str, raw: &str) -> Option<Effect> {
+        if let Some(effect) = self.native_effect(name, raw) {
+            return Some(effect);
+        }
         if name == remote::SEARCH && self.remote_active(name) {
             return remote::search_effect(raw);
         }
@@ -1200,15 +1208,13 @@ impl Offer {
         builder: rig::AgentBuilder,
         dispatch: Dispatch,
     ) -> rig::AgentBuilder {
+        let native = self.native_definitions(&dispatch);
+        let has_native = self.native.lock().is_ok_and(|routes| !routes.is_empty());
         let builder = builder.dynamic_tools(self.definitions(dispatch));
-        if self.skills.dispatchers.is_empty() {
+        if self.skills.dispatchers.is_empty() && !has_native {
             builder
         } else {
-            builder.retrieved_tools(
-                remote::ACTIVE_LIMIT,
-                remote::Index(self.clone()),
-                Default::default(),
-            )
+            builder.retrieved_tools(remote::ACTIVE_LIMIT, remote::Index(self.clone()), native)
         }
     }
 
@@ -1394,6 +1400,37 @@ impl Dispatch {
 
 /// The JSON Schema subset Zod emits for strict tool inputs. Anything else is
 /// rejected when the manifest loads, so the host enforces every keyword.
+fn native_tool_schema(raw: &Value) -> Option<Value> {
+    let mut fields = raw.as_object()?.clone();
+    // Remove only a recognized root dialect annotation. The reviewed
+    // fingerprint remains bound to original, unmodified server metadata.
+    if let Some(spec) = fields.remove("$schema")
+        && !matches!(
+            spec.as_str(),
+            Some(
+                "http://json-schema.org/draft-07/schema#"
+                    | "https://json-schema.org/draft-07/schema#"
+                    | "https://json-schema.org/draft/2020-12/schema"
+                    | "https://json-schema.org/draft/2019-09/schema"
+            )
+        )
+    {
+        return None;
+    }
+    // Omitting additionalProperties does not make undeclared arguments
+    // necessary. Restrict the root to only names explicitly reviewed.
+    fields
+        .entry("additionalProperties")
+        .or_insert(Value::Bool(false));
+    Some(Value::Object(fields))
+}
+
+pub(crate) fn valid_native_tool_args(schema: &Value, args: &Value) -> bool {
+    native_tool_schema(schema)
+        .and_then(|schema| crate::agent::plugin::schema::Shape::compile(&schema).ok())
+        .is_some_and(|shape| shape.check(args))
+}
+
 mod schema {
     use anyhow::{Context as _, Result, bail, ensure};
     use serde_json::{Map, Value};

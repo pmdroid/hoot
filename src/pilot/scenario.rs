@@ -187,6 +187,14 @@ async fn threads_workers_clock_plugin_and_duplicate_delivery(db: PgPool) -> Resu
     let channels: Vec<String> = sqlx::query_scalar("SELECT channel FROM channel_settings WHERE channel LIKE 'C%' ORDER BY channel")
         .fetch_all(&s.pilot.app.db).await?;
     assert_eq!(channels, ["C1", "C3"]);
+    // Shared settings/access routes must not read native credential tables
+    // under the restricted installation role.
+    for path in ["/api/workspace/network", "/api/channels/C1/access"] {
+        let mut request = Request::get(path).body(Body::empty())?;
+        request.headers_mut().extend(s.pilot.headers.clone());
+        let response = web::router(s.pilot.app.clone()).oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
     // Scripted Rig reply with one fake-plugin invocation, captured for U1.
     s.script_calls(&[("memo_fixture_count_words", json!({"text":"alpha beta"}))]);
     s.script_reply("The repository count is two words.");
