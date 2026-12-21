@@ -130,7 +130,6 @@ async fn asset(Path(name): Path<String>) -> Response {
         "forest.png" => serve!("image/png", "forest.png"),
         "slack.png" => serve!("image/png", "slack.png"),
         "openrouter.png" => serve!("image/png", "openrouter.png"),
-        "sentry.png" => serve!("image/png", "sentry.png"),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }

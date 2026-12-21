@@ -132,7 +132,7 @@ printf 'Authorization: Bearer %s\n' "$SLACK_BOT_TOKEN" |
 1. Run `hoot check` with the runtime environment. Both modes verify the bot, workspace and app identity. Only fresh Socket Mode installations open a probe connection. Verify HTTP reachability and the secret with Slack’s challenge.
 2. If Hoot is not already running, start one instance with `hoot serve`. Hoot starts paused on first setup.
 3. Open your HTTPS dashboard, select **Sign in with Slack** in the installed workspace and choose **Claim ownership**. The first eligible person to confirm becomes Hoot owner. Signing in alone leaves the claim open.
-4. Under **Apps**, test and save [OpenRouter](openrouter.md) and at least one of [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Choose data appropriate for the entire channel.
+4. Under **Apps**, test and save [OpenRouter](openrouter.md) and at least one of [GitHub](github.md), [Linear](linear.md) or [Datadog](datadog.md). Choose data appropriate for the entire channel.
 5. Invite Hoot to a public internal channel. Hoot posts a setup link addressed to Hoot admins. The link preselects the channel after Slack sign-in. It grants no permissions. If the message is missing, open **Activation** and use **Add channel** or enter the channel ID. Hoot verifies Slack membership again.
 6. Review the audience, select sources and choose **Activate Hoot**. Repeat for additional channels. Each channel starts in Mentions mode and gets its own thread context, proposals and source approvals. The model and service accounts are workspace-wide. New connections await approval in each active channel.
 

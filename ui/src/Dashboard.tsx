@@ -101,7 +101,6 @@ export function Dashboard({
     page === "plugins" ||
     page === "github" ||
     page === "openrouter" ||
-    page === "sentry" ||
     page === "linear" ||
     page === "datadog" ||
     appId(page)
@@ -126,7 +125,6 @@ export function Dashboard({
     github: ["GitHub", session.team + " · Repository access"],
     linear: ["Linear", session.team + " · Issue status"],
     datadog: ["Datadog", session.team + " · Service telemetry"],
-    sentry: ["Sentry", session.team + " · Issue summaries"],
   };
   const [heading, subtitle] = appId(page)
     ? ["App setup", session.team + " · Shared workspace connection"]

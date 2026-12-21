@@ -42,7 +42,6 @@ impl Reads for Pg {
             d.connection.is_some()
                 || plugin == providers::connection::id()
                 || plugin == settings::regional_id()
-                || plugin == "sentry"
         })
     }
 
@@ -72,8 +71,8 @@ impl Reads for Pg {
         let app = &self.0;
         let broker = setup_broker(app, plugin).await?;
         let mut fields = Fields::new();
-        let mut params = json!({});
-        let mut query = json!({});
+        let params = json!({});
+        let query = json!({});
         let body = Value::Null;
         let op = operation.to_owned();
         let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(50);
@@ -122,37 +121,13 @@ impl Reads for Pg {
                     fields.insert(name.clone(), bytes(field(keys, name)?));
                 }
             }
-            ("sentry", "setup_organizations" | "setup_projects" | "setup_environments") => {
-                fields.insert(
-                    "api_key".into(),
-                    bytes(field(credentials.context("missing token")?, "api_key")?),
-                );
-                for name in ["org", "project"] {
-                    if let Some(value) = options.get(name) {
-                        params[name] = value.clone();
-                    }
-                }
-                query = json!({"per_page":limit});
-                if let Some(cursor) = options.get("cursor") {
-                    query["cursor"] = cursor.clone();
-                }
-            }
             _ => bail!("unsupported setup operation"),
         }
         let call = json!({"operation":op,"params":params,"query":query,"body":body});
-        let (data, links) = broker
+        let (data, _) = broker
             .bundled_setup_read(plugin, &op, call, &fields)
             .await?;
-        match plugin {
-            "sentry" => {
-                ensure!(
-                    data.as_array().context("invalid list")?.len() <= limit as usize,
-                    "truncated list"
-                );
-                Ok(json!({"rows":data,"links":links}))
-            }
-            _ => Ok(data),
-        }
+        Ok(data)
     }
 }
 

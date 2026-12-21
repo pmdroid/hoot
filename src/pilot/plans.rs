@@ -245,9 +245,8 @@ async fn host_plan_during_real_reads(db: PgPool, terminal: &str) -> Result<()> {
         smart_reply("The synthetic incident is understood.")
     };
     p.providers.choices.lock().unwrap().extend([
-        batch(&[("load_skill", json!({"id":"sentry/sentry"}))]),
-        batch(&[("sentry_list_issues", json!({"minutes":30}))]),
-        batch(&[("sentry_get_issue", json!({"issue_id":"17"}))]),
+        batch(&[("linear_list_open_issues", json!({}))]),
+        batch(&[("linear_get_issue", json!({"identifier":"ENG-42"}))]),
         last,
         smart_reply("The work is ready for the requester."),
     ]);

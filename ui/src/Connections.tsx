@@ -212,7 +212,7 @@ function useInstalls() {
   return { ...state, retry: () => setAttempt((value) => value + 1) };
 }
 
-const guides = new Set(["slack", "openrouter", "sentry", "linear", "github", "datadog"]);
+const guides = new Set(["slack", "openrouter", "linear", "github", "datadog"]);
 
 /**
  * The Connections destination. PAS-4151 replaces the Manage navigation with a
@@ -538,9 +538,7 @@ export function Connections() {
                     </button>
                   )}
                   {guides.has(row.plugin) && (
-                    <Guide
-                      provider={row.plugin as "slack" | "sentry" | "linear" | "github" | "datadog"}
-                    />
+                    <Guide provider={row.plugin as "slack" | "linear" | "github" | "datadog"} />
                   )}
                 </div>
               </section>

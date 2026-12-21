@@ -42,7 +42,6 @@ export function Overview() {
       github,
       linear,
       datadog,
-      sentry,
       plugins,
       workspace_guidance,
       workspace_network,
@@ -60,17 +59,11 @@ export function Overview() {
       id: "apps",
       label: "Data sources",
       detail:
-        [
-          github && "GitHub",
-          sentry && "Sentry",
-          linear && "Linear",
-          datadog && "Datadog",
-          ...connected,
-        ]
+        [github && "GitHub", linear && "Linear", datadog && "Datadog", ...connected]
           .filter(Boolean)
-          .join(" · ") || "Connect GitHub, Sentry, Linear or Datadog.",
+          .join(" · ") || "Connect GitHub, Linear, Datadog or a native MCP server.",
       page: "apps" as const,
-      done: !!(github || linear || sentry || datadog || connected.length),
+      done: !!(github || linear || datadog || connected.length),
     },
     {
       id: "owl",

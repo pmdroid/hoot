@@ -5,12 +5,12 @@ const ROOT: &str = "1731234710.123456";
 const TS: &str = "1731234720.654321";
 
 fn source() -> Vec<crate::Grant> {
-    crate::fixtures::citation_grants("northstar", "checkout", "42", "production")
+    Vec::new()
 }
 
 fn human() -> Value {
     json!({"type":"event_callback","team_id":"T1","api_app_id":"A1","event_id":"Ev01",
-        "event":{"type":"app_mention","channel":"C1","user":"U2","team":"T1","text":"<@UHOOT> sentry 30m","ts":ROOT}})
+        "event":{"type":"app_mention","channel":"C1","user":"U2","team":"T1","text":"<@UHOOT> checkout status","ts":ROOT}})
 }
 
 fn incoming(payload: &Value) -> Option<Incoming> {
@@ -51,7 +51,7 @@ fn mention_and_message_topics_use_the_same_message_identity() {
             panic!()
         };
         assert!(e.mention);
-        assert_eq!(e.text, "sentry 30m");
+        assert_eq!(e.text, "checkout status");
         assert_eq!(e.ts, ROOT);
         assert_eq!(e.root, ROOT);
         assert_eq!(e.actor, "U2");
@@ -224,35 +224,6 @@ fn setup_and_confirmed_action_links_remain_clickable() {
 }
 
 #[test]
-fn only_canonical_scoped_sentry_citations_become_links() {
-    let url = "https://northstar.sentry.io/issues/17/?project=42&environment=production";
-    let answer = format!("Timeouts in <{url}>.");
-    let body = reply(
-        Uuid::new_v4(),
-        "U2",
-        "C1",
-        ROOT,
-        &answer,
-        &source(),
-        "https://hoot.example",
-    )
-    .unwrap();
-    assert_eq!(body["blocks"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        body["blocks"][0]["text"]["text"],
-        "Timeouts in <https://northstar.sentry.io/issues/17/?project=42&amp;environment=production|Sentry #17>."
-    );
-    for bad in [
-        url.replace("42", "84"),
-        url.replace("production", "staging"),
-        url.replace("northstar", "somewhere"),
-        format!("{url}|fake>"),
-    ] {
-        assert!(citation(&bad, &source()).is_none());
-    }
-}
-
-#[test]
 fn ambiguous_responses_never_permit_a_second_post() {
     let ok = json!({"ok":true,"channel":"C1","ts":TS});
     assert!(matches!(delivery(StatusCode::OK,&ok,"C1"),Delivery::Sent(ts) if ts==TS));
@@ -394,8 +365,9 @@ async fn socket_ack_follows_commit_and_replayed_edit_creates_no_work(
         tungstenite::{Message, protocol::Role},
     };
     let app = fixtures::app(db).await;
-    sqlx::query("UPDATE workspace SET active=true,channel='C1',org='tester',project='api',project_id='42',environment='prod',model='test/model'")
+    sqlx::query("UPDATE workspace SET active=true,channel='C1',linear_scope='workspace',linear_key_revision=1,model='test/model'")
         .execute(&app.db).await?;
+    crate::settings::fixture_connection(&app, "linear").await?;
     fixtures::activate_channel(&app).await;
     let (client, server) = tokio::io::duplex(16384);
     let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
@@ -425,7 +397,7 @@ async fn socket_ack_follows_commit_and_replayed_edit_creates_no_work(
     }
     emit(&mut server, human()).await?;
     let read = queue::claim(&app).await?.unwrap();
-    assert_eq!(read.text, "sentry 30m");
+    assert_eq!(read.text, "checkout status");
     emit(&mut server, human()).await?;
     let mut overlap = human();
     overlap["event_id"] = json!("Ev03");
@@ -1501,8 +1473,9 @@ async fn signed_events_commit_once_before_ack(db: sqlx::PgPool) -> Result<()> {
         .slow_chat
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let app = http_app(&fixtures::app_with_providers(db, providers.clone()).await);
-    sqlx::query("UPDATE workspace SET active=true,channel='C1',org='tester',project='api',project_id='42',environment='prod',model='test/model'")
+    sqlx::query("UPDATE workspace SET active=true,channel='C1',linear_scope='workspace',linear_key_revision=1,model='test/model'")
         .execute(&app.db).await?;
+    crate::settings::fixture_connection(&app, "linear").await?;
     fixtures::activate_channel(&app).await;
     let event = human();
     for offset in [-301, 600] {

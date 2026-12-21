@@ -207,7 +207,7 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
     let mut invalid = batch(&[
         read.clone(),
         draft.clone(),
-        ("sentry_list_issues", json!({"minutes":0})),
+        ("linear_get_issue", json!({"identifier":0})),
     ]);
     for (i, call) in invalid["message"]["tool_calls"]
         .as_array_mut()
@@ -225,7 +225,7 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
     p.ask(1, "U1", "Check and comment").await?;
     assert!(p.providers.reads.lock().unwrap().is_empty());
     let prompts = p.providers.prompts.lock().unwrap();
-    // The first request loads the three guides the batch needs.
+    // The first request loads the guides the batch needs.
     let replay = prompts[2]["messages"].to_string();
     assert!(replay.contains("batch_skipped"));
     assert!(!replay.contains("Please review"));
@@ -248,14 +248,14 @@ async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
         // Classification now uses one request. Batch two reads so all
         // 50 still fit alongside classification and the reserved answer.
         let mut first = batch(&[
-            ("sentry_list_issues", json!({"minutes":1})),
-            ("sentry_list_issues", json!({"minutes":2})),
+            ("linear_list_open_issues", json!({"team":"T1"})),
+            ("linear_list_open_issues", json!({"team":"T2"})),
         ]);
         first["message"]["tool_calls"][1]["id"] = json!("lookup-2");
         choices.push_back(first);
-        // The Sentry guide load spends one of the 50 calls.
+        // The Linear guide load spends one of the 50 calls.
         for n in 3..=49 {
-            let mut read = batch(&[("sentry_list_issues", json!({"minutes":n}))]);
+            let mut read = batch(&[("linear_list_open_issues", json!({"team":format!("T{n}")}))]);
             read["message"]["tool_calls"][0]["id"] = json!(format!("lookup-{n}"));
             choices.push_back(read);
         }
@@ -263,7 +263,11 @@ async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
     }
     p.ask(1, "U1", "Deep dive into timeouts").await?;
     assert_eq!(p.providers.reads.lock().unwrap().len(), 49);
-    assert!(p.providers.calls.lock().unwrap().is_empty());
+    // Every call was a Linear read; the refused extra call reached no provider.
+    assert!(
+        (p.providers.calls.lock().unwrap().iter())
+            .all(|(provider, write)| provider == "linear" && !write)
+    );
     let prompts = p.providers.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 50);
     assert!(offered(&prompts[49]).is_empty());
@@ -271,8 +275,7 @@ async fn fifty_calls_and_a_refused_extra_call_produce_one_slack_answer(db: PgPoo
     let posts = p.slack.sent.lock().unwrap();
     assert_eq!(posts.len(), 1);
     let answer = &posts[0].3;
-    assert!(answer.contains("Partial answer") && answer.contains("sentry_list_issues"));
-    assert!(!answer.contains("Sentry #17"));
+    assert!(answer.contains("Partial answer") && answer.contains("linear_list_open_issues"));
     assert!(!answer.contains("OpenRouter") && !answer.contains("admin"));
     Ok(())
 }

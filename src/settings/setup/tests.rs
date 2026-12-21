@@ -1206,12 +1206,6 @@ mod pg {
                 json!({"applicationKey":{"action":"replace","value":"app"}}),
             ),
             ("linear", "linear_api_key", json!({}), json!({})),
-            (
-                "sentry",
-                "sentry_token",
-                json!({"scope":"one","organization":"northstar","project":"checkout","environment":"production"}),
-                json!({}),
-            ),
             ("github", "github_app", json!({}), json!({})),
         ] {
             let path = format!("/api/apps/setup/{plugin}");

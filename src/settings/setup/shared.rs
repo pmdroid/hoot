@@ -8,7 +8,6 @@ use super::{
     *,
 };
 use crate::{
-    Source,
     providers::connection as paired,
     settings::{self, Selection, Target, credentials, oauth},
     workspace,
@@ -29,9 +28,7 @@ pub(super) fn regional_secret(entry: &Entry) -> Option<&str> {
 }
 
 pub(super) fn bundled(entry: &Entry) -> bool {
-    entry.id == paired::id()
-        || entry.id == settings::regional_id()
-        || matches!(entry.id.as_str(), "github" | "sentry")
+    entry.id == paired::id() || entry.id == settings::regional_id() || entry.id == "github"
 }
 
 pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<Saved> {
@@ -55,10 +52,6 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
             if w.linear_oauth { "OAuth" } else { "API key" }
         ),
         p if p == settings::regional_id() => w.datadog_site.clone(),
-        "sentry" if w.project_id == Source::ALL => "All accessible projects".into(),
-        "sentry" if !w.project_id.is_empty() => {
-            format!("{}/{} · {}", w.org, w.project, w.environment)
-        }
         _ => String::new(),
     };
     saved
@@ -129,20 +122,6 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
                 .ok_or_else(|| anyhow::anyhow!("missing API key form"))?
                 .id
                 .as_str()
-        }
-        "sentry" => {
-            fields.insert("api_key".into(), bytes(&raw));
-            if w.project_id == Source::ALL {
-                saved.values.insert("scope".into(), json!("all"));
-            } else {
-                saved.values.insert("scope".into(), json!("one"));
-                saved.values.insert("organization".into(), json!(w.org));
-                saved.values.insert("project".into(), json!(w.project));
-                saved
-                    .values
-                    .insert("environment".into(), json!(w.environment));
-            }
-            "sentry_token"
         }
         _ => anyhow::bail!("unknown plugin"),
     };
@@ -277,24 +256,6 @@ pub(super) async fn commit(
             } else {
                 Selection::Regional(value("site")?)
             }
-        }
-        "sentry" => {
-            let mut source = if value("scope")? == "all" {
-                Source::all_projects()
-            } else {
-                Source {
-                    org: value("organization")?,
-                    project: value("project")?,
-                    environment: value("environment")?,
-                    project_id: String::new(),
-                }
-            };
-            if source.project_id.is_empty() {
-                source.project_id = settings::verify_source(app, &key, &source)
-                    .await
-                    .map_err(refused)?;
-            }
-            Selection::Source(source)
         }
         _ => return Err(Refused::Invalid),
     };

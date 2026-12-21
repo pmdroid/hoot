@@ -668,9 +668,9 @@ async fn host_and_sdk_runs_offer_each_name_once() {
             .contains("datadog_list_monitors")
     );
     assert!(
-        !unique.iter().any(|n| n.starts_with("github_")
-            || n.starts_with("sentry_")
-            || n.starts_with("linear_"))
+        !unique
+            .iter()
+            .any(|n| n.starts_with("github_") || n.starts_with("linear_"))
     );
     // Guidance follows the core instructions in the system message, once.
     let system = &requests[0]["messages"][0];
@@ -799,7 +799,6 @@ async fn repeated_memory_schema_errors_still_answer_the_question() {
 }
 
 mod parity;
-mod sentry;
 
 // The bundled Datadog declarations from plugins/datadog/tools.ts, as the
 // production catalog compiles them into the binary.

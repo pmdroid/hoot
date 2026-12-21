@@ -83,7 +83,6 @@ const test = base.extend<{ api: Api }>({
           channel: "C3",
           channels: [{ id: "C3", name: "restricted", active: true }],
           openrouter: null,
-          sentry: null,
         });
       if (path === "/api/memory/channels" && req.method() === "GET")
         return json({

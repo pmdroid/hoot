@@ -1716,5 +1716,3 @@ pub(crate) fn state_digest(state: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests;
 
-#[cfg(test)]
-mod sentry_tests;

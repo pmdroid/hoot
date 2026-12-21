@@ -243,9 +243,9 @@ fn legacy_columns_are_visible_only_with_an_approved_grant() {
     let mut w = channel("C1", 1);
     w.linear_writes = true;
     w.github_owner = "acme".into();
-    w.pending_sources = vec!["github".into(), "sentry".into()];
+    w.pending_sources = vec!["github".into()];
     let w = granted(w).for_channel();
-    assert!(w.github_owner.is_empty() && w.project_id.is_empty() && w.org.is_empty());
+    assert!(w.github_owner.is_empty());
     assert_eq!(w.linear_scope, "workspace");
     assert!(w.linear_writes && !w.datadog_site.is_empty());
 }

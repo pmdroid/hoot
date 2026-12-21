@@ -29,7 +29,6 @@ const guides = {
   installation: "Installation",
   slack: "Slack",
   openrouter: "OpenRouter",
-  sentry: "Sentry",
   linear: "Linear",
   github: "GitHub",
   datadog: "Datadog",

@@ -100,14 +100,14 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     check(&p, 5, question, "cost_limit", "cost").await?;
     replies(vec![
         batch(&vec![
-            ("sentry_list_issues", json!({"minutes":5}));
+            ("linear_list_open_issues", json!({}));
             p.app.config.limits.resolve(question).calls + 1
         ]),
         cut.clone(),
     ]);
     check(&p, 6, question, "call_limit", "call limit").await?;
     for n in 1..=3 {
-        let mut bad = batch(&[("sentry_list_issues", json!({"minutes":"PLANTED-ARG"}))]);
+        let mut bad = batch(&[("linear_get_issue", json!({"identifier":["PLANTED-ARG"]}))]);
         bad["message"]["tool_calls"][0]["id"] = json!(format!("invalid-{n}"));
         replies(vec![bad]);
     }

@@ -92,7 +92,7 @@ async fn database_oauth_clients_authorize_without_environment(db: PgPool) -> Res
             url.query_pairs()
                 .any(|(k, v)| k == "client_id" && v == "test-client")
         );
-        p.share(provider).await?;
+        p.approve(provider).await?;
         let approved = workspace(&p.app).await?;
         let other = json!({"client_id":"different-client","client_secret":"fixture-secret-new"});
         reject(&p, approved.revision, id, other).await?;
@@ -195,7 +195,7 @@ async fn adopting_existing_clients_keeps_encrypted_grants_and_channel_approval(
         ("github", json!({"owner":"acme"})),
     ] {
         connect(&p, provider, args, "code=good").await?;
-        p.share(provider).await?;
+        p.approve(provider).await?;
     }
     let scope = workspace(&p.app).await?.scope_revision;
     let grants = || {

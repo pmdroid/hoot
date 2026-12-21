@@ -72,7 +72,6 @@ export const RESERVED_TOOLS: readonly string[] = Object.freeze([]);
  */
 export const STANDALONE_TOOLS: Readonly<Record<string, string>> = Object.freeze({
   linear_get_issue: "linear/issue",
-  sentry_list_issues: "sentry/issues",
 });
 
 /** A host-approved planner. REST plugins list operations automatically. */

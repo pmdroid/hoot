@@ -89,12 +89,6 @@ impl Workspace {
     /// provider cutovers.
     pub(crate) fn for_channel(mut self) -> Self {
         let read = |w: &Self, plugin: &str| w.grant(plugin, Access::Read).is_some();
-        if !read(&self, "sentry") {
-            self.org.clear();
-            self.project.clear();
-            self.project_id.clear();
-            self.environment.clear();
-        }
         if !read(&self, "github") {
             self.github_owner.clear();
         }
@@ -286,26 +280,6 @@ pub struct Model {
     pub name: String,
     pub tools: bool,
     pub chat: bool,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Source {
-    pub org: String,
-    pub project: String,
-    pub environment: String,
-    pub project_id: String,
-}
-// Numeric project IDs can never collide with this explicit admin-selected scope.
-// Never pass the scope marker to a Sentry API endpoint.
-impl Source {
-    pub const ALL: &'static str = "*";
-    pub fn all_projects() -> Self {
-        Self {
-            org: Self::ALL.into(),
-            project: Self::ALL.into(),
-            project_id: Self::ALL.into(),
-            environment: Self::ALL.into(),
-        }
-    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Issue {

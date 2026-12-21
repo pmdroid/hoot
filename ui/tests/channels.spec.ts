@@ -151,7 +151,6 @@ const test = base.extend<{
               },
             ],
             openrouter: { model: "test/model", tools: true },
-            sentry: null,
           },
         });
       }
@@ -787,7 +786,7 @@ test("an authenticated workspace root does not reopen a consumed channel address
 test("a new workspace is guided to connect a model before activation", async ({ page }) => {
   await page.route("**/api/settings", (route) =>
     route.fulfill({
-      json: { revision: 3, active: false, channels: [], openrouter: null, sentry: null },
+      json: { revision: 3, active: false, channels: [], openrouter: null },
     }),
   );
   await page.goto("/?channels&test-mode=admin");

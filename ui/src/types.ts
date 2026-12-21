@@ -1,4 +1,4 @@
-export type Provider = "openrouter" | "sentry" | "github" | "linear" | "datadog";
+export type Provider = "openrouter" | "github" | "linear" | "datadog";
 // `app:<id>` is the generated setup screen of a plugin from the Apps manifest.
 export type AppPage = `app:${string}`;
 export type Page =
@@ -26,7 +26,6 @@ export type Session = Member & {
   slack_role: string;
 };
 export type LoginSession = Session | { role: "anonymous"; team_id: string };
-export type Source = { org: string; project: string; environment: string };
 export type CredentialForm = {
   id: string;
   provider: string;
@@ -92,7 +91,6 @@ export type Settings = {
   network_policy?: Settings["workspace_network"];
   linear?: string | null;
   datadog?: string | null;
-  sentry: Source | null;
   independent_review?: {
     mode: "inherit" | "off" | "selected";
     model: string | null;

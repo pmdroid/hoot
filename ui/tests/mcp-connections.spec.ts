@@ -100,7 +100,6 @@ async function dashboard(
           revision: 1,
           active: true,
           openrouter: null,
-          sentry: null,
           channel: "C123",
         },
       });

@@ -177,7 +177,7 @@ const test = base.extend<{ api: Api }>({
         });
       if (path === "/api/settings")
         return route.fulfill({
-          json: { revision: 1, active: true, openrouter: null, sentry: null, channel: "C123" },
+          json: { revision: 1, active: true, openrouter: null, channel: "C123" },
         });
       if (path === "/api/apps/mcp-oauth-apps")
         return route.fulfill({ status: 404, json: { error: "Unavailable" } });
@@ -741,8 +741,7 @@ for (const setup of bundled) {
       const choice = setup.auth.find((a) => a.kind === "apiKey") ?? setup.auth[0];
       const auth = choice.id;
       const schema_revision = setup.revision;
-      const values: Record<string, string> =
-        id === "datadog" ? { site: "datadoghq.eu" } : id === "sentry" ? { scope: "all" } : {};
+      const values: Record<string, string> = id === "datadog" ? { site: "datadoghq.eu" } : {};
       const path = "apps/setup/" + id + "/";
       const fresh = { ...state(setup, { revision: 3 }), connected: false };
       const current = {
@@ -888,16 +887,16 @@ for (const setup of bundled) {
   );
 }
 
-test("only a complete unfiltered first page selects a single project", async ({ page, api }) => {
-  const setup = bundled.find((p) => p.id === "sentry")!;
+test("only a complete unfiltered first page selects a single repository", async ({ page, api }) => {
+  const setup = sample;
   api.apps.plugins = [
     {
-      ...state(setup, { revision: 1, auth: "sentry_token", values: { scope: "one" } }),
+      ...state(setup, { revision: 1, auth: "sample_agent_key", values: {} }),
       connected: true,
     },
   ];
-  await page.goto("/?app=sentry");
-  const path = "apps/setup/sentry/options";
+  await page.goto("/?app=sample_agent");
+  const path = "apps/setup/sample_agent/options";
   const body = { schema_revision: setup.revision, field: "organization" };
   const options = [{ value: "acme", label: "Acme" }];
   api.expect({ path, body, response: { options, cursor: "next" } });
@@ -909,11 +908,11 @@ test("only a complete unfiltered first page selects a single project", async ({ 
   await page.getByRole("option", { name: "Acme" }).click();
   api.expect({
     path,
-    body: { ...body, field: "project", inputs: { organization: "acme" } },
-    response: { options: [{ value: "api", label: "API" }] },
+    body: { ...body, field: "repository", inputs: { organization: "acme" } },
+    response: { options: [{ value: "acme/api", label: "acme/api" }] },
   });
-  await picker(page, "Project").click();
-  await expect(picker(page, "Project")).toContainText("API");
+  await picker(page, "Repository").click();
+  await expect(picker(page, "Repository")).toContainText("acme/api");
 });
 
 for (const id of ["linear", "github"]) {
@@ -1578,7 +1577,6 @@ test("customer app views prioritize branding, usage and named channel access", a
         revision: 1,
         active: true,
         openrouter: null,
-        sentry: null,
         channel: "C2",
         channels,
         plugins: [sampleGrant],

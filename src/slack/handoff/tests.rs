@@ -171,9 +171,9 @@ async fn admitted(db: PgPool, text: String) -> (App, Job, Arc<fixtures::FakeSlac
     let mut app = fixtures::app(db).await;
     let slack = Arc::new(fixtures::FakeSlack::default());
     app.slack = slack.clone();
-    sqlx::query("UPDATE workspace SET active=true,reply_mode='threads',channel='C1',org='northstar',project='checkout',project_id='42',sentry_key_revision=1,environment='production',model='google/flash',tools=true")
+    sqlx::query("UPDATE workspace SET active=true,reply_mode='threads',channel='C1',linear_scope='workspace',linear_key_revision=1,model='google/flash',tools=true")
         .execute(&app.db).await.unwrap();
-    crate::settings::fixture_connection(&app, "sentry")
+    crate::settings::fixture_connection(&app, "linear")
         .await
         .unwrap();
     fixtures::activate_channel(&app).await;
@@ -341,7 +341,7 @@ async fn transfer(db: PgPool, cross: bool) -> anyhow::Result<()> {
     };
     if cross {
         sqlx::query("INSERT INTO channel_grants(team_id,generation,channel,scope_revision,plugin_id,connection_id,operation,resource,approved,connection_revision)
-            SELECT team_id,generation,channel,scope_revision,'sentry','extra','read','{}',true,1 FROM channel_settings WHERE channel='C3'")
+            SELECT team_id,generation,channel,scope_revision,'datadog','extra','read','{}',true,1 FROM channel_settings WHERE channel='C3'")
             .execute(&app.db).await?;
     }
     let prior = Event {

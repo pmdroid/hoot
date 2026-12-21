@@ -118,11 +118,11 @@ test. For new plugins, start with an empty `from` list. Changes requiring
 broader grants need a separate authorization migration before approval.
 CI verifies the built digests, previous upgrade paths and PostgreSQL fixtures.
 
-For the Sentry migration from the initial registry release, drain all workers
-before starting the new binary. The first replica records the new embedded
-revision and preserves channel grants, saved credentials and installation
-state. Work pinned to the previous Sentry revision loses access to that
-plugin. Submit a fresh request after the upgrade if needed.
+Sentry is no longer a bundled plugin. Connect it as a native MCP connection
+instead, as described in the [Sentry guide](https://github.com/pmdroid/hoot/blob/main/docs/sentry.md). An upgraded
+installation keeps the old Sentry token, scope and channel grants in the
+database, but no tool uses them. Disconnecting the old connection deletes the
+stored token.
 
 The GitHub upgrade preserves installation state, saved credentials and channel
 approvals. Jobs pinned to the previous release lose access and need a new
@@ -184,7 +184,7 @@ will use its bundled defaults again, including previously disabled ones.
 
 ### Upgrading to channel grants
 
-Migration 0016 adds the channel_grants table. Each row grants one channel read or write access to one plugin connection, limited to a resource such as a Sentry project or Datadog site. Access checks, tool offers, credential loads and audit entries use these rows. Hoot no longer checks provider columns or pending-source lists.
+Migration 0016 adds the channel_grants table. Each row grants one channel read or write access to one plugin connection, limited to a resource such as a Linear workspace or Datadog site. Access checks, tool offers, credential loads and audit entries use these rows. Hoot no longer checks provider columns or pending-source lists.
 
 - The migration backfills grants from the existing provider settings of every channel. Approved sources stay approved, pending sources stay pending, and no channel gains access. OAuth grants, refresh tokens, GitHub installations, environment fallbacks and active channels are unchanged. Nobody needs to reconnect.
 - Settings still save to the existing columns. Database triggers rebuild the matching grants in the same transaction, so a replica on the previous build and one on the new build always see the same access.
@@ -195,7 +195,7 @@ Reapply the database grants above, which now include channel_grants, before serv
 
 ### Upgrading to the Sentry fixed-channel capability
 
-Migration 0019 adds the `sentry_fixed` capability to the Sentry grant of every channel fixed to one project and environment. All-project grants keep `sentry_all`. The two capabilities choose between the fixed-channel and the explicit-project issue lookup, and no channel gains access. Queued runs get the same capability, so they continue after the upgrade. To roll back, stop every replica of the newer build and roll back 0020 first if it is installed. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0019_sentry_fixed_capability.sql) with `psql -1` as the migration role, before the 0016 script if you roll back that far.
+Migration 0019 adds the `sentry_fixed` capability to the Sentry grant of every channel fixed to one project and environment. All-project grants keep `sentry_all`. The two capabilities choose between the fixed-channel and the explicit-project issue lookup, and no channel gains access. Queued runs get the same capability, so they continue after the upgrade. To roll back, stop every replica of the newer build and roll back 0020 first if it is installed. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0019_sentry_fixed_capability.sql) with `psql -1` as the migration role, before the 0016 script if you roll back that far. Current builds no longer read these grants, because Sentry is now a native MCP connection.
 
 ### Upgrading to inline visuals
 
@@ -257,7 +257,7 @@ If a reverse proxy terminates HTTPS, forward requests to the loopback address, p
 1. Follow [Set up Slack](slack.md) for the app, scopes, redirect URL and all eight `SLACK_` variables. The bot token, app-level token and sign-in client secret serve different purposes.
 2. Run `hoot check`. It checks database migrations, the Slack bot and saved credentials. A fresh Socket Mode installation also checks the Socket Mode handshake. A passed check still requires a browser login to verify the redirect and sign-in credentials.
 3. Start one instance with `hoot serve`. Open `HOOT_PUBLIC_URL`. Choose **Sign in with Slack** as an active Slack workspace owner or admin and confirm **Claim ownership**. Hoot starts paused.
-4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one data source. Choose an installed plugin or a bundled app such as [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
+4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one data source. Choose an installed plugin, a bundled app such as [GitHub](github.md), [Linear](linear.md) or [Datadog](datadog.md), or a native MCP connection such as [Sentry](https://github.com/pmdroid/hoot/blob/main/docs/sentry.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
 5. Invite Hoot to each channel. Open the setup link or **Activation → Add channel**, verify the channel and select its sources. Select **Activate Hoot**. OpenRouter can charge for setup probes and answers.
 
 Under **Share with this channel**, installed plugins start at **Not shared**.
@@ -269,7 +269,7 @@ and proposals in that channel.
 
 ## 5. Verify and operate
 
-Use `@Hoot sentry 30m`, `@Hoot linear ENG-42` with a real issue key, or `@Hoot datadog` for a connected source in the selected channel. Check for an addressed reply under that message. Have a teammate ask a follow-up in the same thread. Each thread has its own context. Shared replies are visible to everyone who can read channel history. Avoid posting credentials or private data.
+Ask `@Hoot which issues are open?`, `@Hoot linear ENG-42` with a real issue key, or `@Hoot datadog` for a connected source in the selected channel. Check for an addressed reply under that message. Have a teammate ask a follow-up in the same thread. Each thread has its own context. Shared replies are visible to everyone who can read channel history. Avoid posting credentials or private data.
 
 **Pause Hoot** stops questions and blocks pending answers everywhere. **Pause this channel** affects one channel. Setup links can still be sent on invitation. It cannot recall posts already sent to Slack. A model change applies to new questions. Replacing a credential or changing the source requires another activation. Changing startup environment variables requires restarting the process.
 
@@ -278,7 +278,7 @@ Use `@Hoot sentry 30m`, `@Hoot linear ENG-42` with a real issue key, or `@Hoot d
 | Migration or permission error | Compare the database names in both URLs. Run migrations with the migration role, apply grants in the correct database and verify the binary matches the schema. |
 | Service refuses to start | Check missing variables, both TLS paths or a loopback bind, key length and key ID. Ensure the migration URL is absent. |
 | Login fails or the channel is missing | Check [Slack setup](slack.md), the callback origin, app invitation and bot scopes. |
-| Provider test fails | Follow the troubleshooting steps for [OpenRouter](openrouter.md) or [Sentry](sentry.md). Failed replacements keep the previous configuration. |
+| Provider test fails | Follow the troubleshooting steps for [OpenRouter](openrouter.md) or the guide of the connected app. Failed replacements keep the previous configuration. |
 
 ## 6. Read the logs
 

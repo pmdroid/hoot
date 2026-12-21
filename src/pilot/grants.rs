@@ -208,26 +208,26 @@ async fn replicas_on_either_build_share_grants_and_revocation(db: PgPool) -> Res
 async fn channels_and_new_plugins_are_isolated_without_migrations(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
-    // A second channel approved for Sentry only, written like the old build.
+    // A second channel approved for Datadog only, written like the old build.
     sqlx::query(
         "INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
-         SELECT team_id,generation,'C3','two',true,scope_revision+100,'mentions','{linear,datadog}' FROM workspace",
+         SELECT team_id,generation,'C3','two',true,scope_revision+100,'mentions','{linear}' FROM workspace",
     )
     .execute(&p.app.db)
     .await?;
     let c3 = channel_grants(&p.app.db, "C3").await?;
     assert_eq!(
         c3.approved().map(|g| g.plugin.as_str()).collect::<Vec<_>>(),
-        ["sentry"]
+        ["datadog"]
     );
-    let mut ask = question(9, "U2", "Datadog alerts?");
+    let mut ask = question(9, "U2", "Linear issues?");
     ask.channel = "C3".into();
     ask.mention = true;
     assert!(queue::admit(&p.app, &ask).await?);
     let job = queue::claim(&p.app).await?.expect("C3 run");
     assert_eq!(job.channel, "C3");
-    assert!(!allowed(&p.app, &job, "datadog", Access::Read).await?);
-    assert!(allowed(&p.app, &job, "sentry", Access::Read).await?);
+    assert!(!allowed(&p.app, &job, "linear", Access::Read).await?);
+    assert!(allowed(&p.app, &job, "datadog", Access::Read).await?);
 
     // A plugin with no migration, enum or provider switch. It starts
     // unapproved, survives legacy resyncs and works once approved.

@@ -46,7 +46,7 @@ export const MAX_TIMEOUT_MS = 30_000;
 export type Access = "read" | "write";
 
 /** Fixed authorization scheme prefixes a reviewed credential placement may use. */
-export const CREDENTIAL_PREFIXES = ["", "Bearer ", "Token ", "Basic ", "Sentry-Bearer "] as const;
+export const CREDENTIAL_PREFIXES = ["", "Bearer ", "Token ", "Basic "] as const;
 export type CredentialPrefix = (typeof CREDENTIAL_PREFIXES)[number];
 
 function validPrefix(value: unknown): value is Exclude<CredentialPrefix, ""> {

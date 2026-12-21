@@ -441,7 +441,9 @@ pub struct FakeProviders {
     pub calls: Mutex<Vec<(String, bool)>>,
     pub next_result: Mutex<Option<Value>>,
     pub completed: AtomicBool,
-    pub reads: Mutex<Vec<Source>>,
+    /// Reads of the default source's open issues (Linear `OpenIssues`),
+    /// the read the scripted model makes when nothing else is queued.
+    pub reads: Mutex<Vec<String>>,
     pub prompts: Mutex<Vec<Value>>,
     pub fail_issues: AtomicBool,
     pub issue_detail_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -479,6 +481,19 @@ impl Providers for FakeProviders {
                 data,
                 link: String::new(),
             });
+        }
+        if op == "OpenIssues" {
+            self.reads.lock().unwrap().push(provider.into());
+            ensure!(
+                !self.fail_issues.load(Ordering::Relaxed),
+                "issue list unavailable"
+            );
+        }
+        if op == "issue" {
+            let gate = self.issue_detail_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
         }
         use crate::tools::Action;
         let issue = json!({"source":"linear","project":null,"identifier":"ENG-42","title":"Timeout","state":"Todo"});
@@ -688,7 +703,7 @@ impl Providers for FakeProviders {
             let (name, args) = match envelope["current"].as_str().unwrap_or(content) {
                 "Linear status" => ("linear_get_issue", r#"{"identifier":"ENG-42"}"#),
                 "Datadog status" => ("datadog_list_alerting_monitors", "{}"),
-                _ => ("sentry_list_issues", r#"{"minutes":30}"#),
+                _ => ("linear_list_open_issues", "{}"),
             };
             json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
                 "id":"call","type":"function","function":{"name":name,"arguments":args}
@@ -830,7 +845,7 @@ pub fn granted(mut w: Workspace) -> Workspace {
     };
     let mut grants = Vec::new();
     if !w.project_id.is_empty() {
-        let caps: &[&str] = if w.project_id == Source::ALL {
+        let caps: &[&str] = if w.project_id == "*" {
             &["sentry", "sentry_all"]
         } else {
             &["sentry", "sentry_fixed"]
@@ -869,98 +884,11 @@ pub fn granted(mut w: Workspace) -> Workspace {
 }
 
 async fn mock_reads(app: &mut App, providers: Arc<FakeProviders>) {
-    use axum::{
-        Json, Router,
-        http::{HeaderMap, StatusCode, Uri},
-        response::IntoResponse,
-    };
-    async fn serve(
-        axum::extract::State(p): axum::extract::State<Arc<FakeProviders>>,
-        uri: Uri,
-        headers: HeaderMap,
-        body: axum::body::Bytes,
-    ) -> axum::response::Response {
-        let auth = headers["authorization"].to_str().unwrap();
-        if uri.path() == "/mcp" {
-            let key = auth.strip_prefix("Sentry-Bearer ").unwrap();
-            if key == "bad" {
-                return StatusCode::FORBIDDEN.into_response();
-            }
-            let req: Value = serde_json::from_slice(&body).unwrap();
-            if req["method"] == "server/discover" {
-                return Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{
-                    "resultType":"complete","capabilities":{"tools":{}},"ttlMs":60000,
-                    "cacheScope":"public","acceptedVersion":"2026-07-28",
-                    "supportedVersions":["2026-07-28","2025-11-25"]}}))
-                .into_response();
-            }
-            assert_eq!(req["method"], "tools/call");
-            let name = req["params"]["name"].as_str().unwrap();
-            let payload = match name {
-                "find_organizations" if key == "empty" => {
-                    json!({"organizations":[],"hasMore":false,"nextCursor":null})
-                }
-                "find_organizations" => {
-                    json!({"organizations":[{"slug":"northstar"}],"hasMore":false,"nextCursor":null})
-                }
-                "find_projects" if key == "multiple" => {
-                    json!({"projects":[{"slug":"checkout"},{"slug":"billing"}],"hasMore":false,"nextCursor":null})
-                }
-                "find_projects" => {
-                    json!({"projects":[{"slug":"checkout"}],"hasMore":false,"nextCursor":null})
-                }
-                _ => panic!("unexpected MCP tool {name}"),
-            };
-            return Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{
-                "content":[{"type":"text","text":payload.to_string()}]}}))
-            .into_response();
-        }
-        let key = auth.strip_prefix("Bearer ").unwrap();
-        if key == "bad" {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        let issue = json!({"id":"17","project":{"id":"42","slug":"checkout"},"count":42,"title":"TimeoutError: private"});
-        let data = match uri.path() {
-            "/api/0/organizations/" if key == "empty" => json!([]),
-            "/api/0/organizations/" => json!([{"slug":"northstar"}]),
-            "/api/0/organizations/northstar/projects/" if key == "multiple" => {
-                json!([{"slug":"checkout"},{"slug":"billing"}])
-            }
-            "/api/0/organizations/northstar/projects/" => json!([{"slug":"checkout"}]),
-            "/api/0/projects/northstar/checkout/" => {
-                json!({"id":"42","slug":"checkout","organization":{"slug":"northstar"}})
-            }
-            "/api/0/projects/northstar/checkout/environments/" => json!([{"name":"production"}]),
-            "/api/0/projects/northstar/checkout/environments/production/" => {
-                json!({"name":"production"})
-            }
-            "/api/0/organizations/northstar/issues/17/" => {
-                p.calls.lock().unwrap().push(("sentry".into(), false));
-                let gate = p.issue_detail_gate.lock().unwrap().clone();
-                if let Some(gate) = gate {
-                    gate.notified().await;
-                }
-                issue
-            }
-            "/api/0/organizations/northstar/issues/" => {
-                let q = uri.query().unwrap();
-                assert!(q.contains("environment=production") && q.contains("project=42"));
-                if q.contains("limit=5") {
-                    p.reads.lock().unwrap().push(Source {
-                        org: "northstar".into(),
-                        project: "checkout".into(),
-                        project_id: "42".into(),
-                        environment: "production".into(),
-                    });
-                    if p.fail_issues.load(Ordering::Relaxed) {
-                        return StatusCode::FORBIDDEN.into_response();
-                    }
-                }
-                json!([issue])
-            }
-            _ => return StatusCode::FORBIDDEN.into_response(),
-        };
-        Json(data).into_response()
+    use axum::{Router, http::StatusCode, response::IntoResponse};
+    // Reads that bypass `Providers` reach this endpoint. No fixture serves
+    // one, so any such request is refused rather than answered.
+    async fn serve() -> axum::response::Response {
+        StatusCode::FORBIDDEN.into_response()
     }
     let router = Router::new()
         .fallback(axum::routing::get(serve).post(serve))
@@ -970,21 +898,4 @@ async fn mock_reads(app: &mut App, providers: Arc<FakeProviders>) {
     Arc::get_mut(&mut app.tools).unwrap().endpoint =
         Some(format!("http://{}", listener.local_addr().unwrap()));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-}
-
-pub fn citation_grants(
-    org: &str,
-    project: &str,
-    project_id: &str,
-    environment: &str,
-) -> Vec<Grant> {
-    vec![Grant {
-        plugin: "sentry".into(),
-        connection: "shared".into(),
-        approved: true,
-        operation: Access::Read,
-        revision: 1,
-        capabilities: vec!["sentry".into(), "sentry_fixed".into()],
-        resource: json!({"org":org,"project":project,"project_id":project_id,"environment":environment}),
-    }]
 }

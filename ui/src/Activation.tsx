@@ -1,16 +1,6 @@
 import { ChannelActions } from "./ChannelActions";
 import { useEffect, useState, type FormEvent } from "react";
-import {
-  names,
-  Badge,
-  Guide,
-  Mark,
-  PluginMark,
-  Notice,
-  Preview,
-  sourceName,
-  useDashboard,
-} from "./shared";
+import { names, Badge, Guide, Mark, PluginMark, Notice, Preview, useDashboard } from "./shared";
 import type { Channel, ChannelPlugin, Provider, Settings } from "./types";
 
 type Access = "disabled" | "read" | "write";
@@ -86,11 +76,11 @@ export function Activation() {
 
 function ChannelEditor({ channel }: { channel: string }) {
   const { settings, request, signal, write, navigate, pause, busy } = useDashboard();
-  const { revision, sentry, openrouter } = settings;
+  const { revision, openrouter } = settings;
   const [verified, setVerified] = useState<Channel | null>(null);
   const selected = settings.channels?.find((c) => c.id === (verified?.id ?? channel));
   const active = selected?.active ?? (settings.active && channel === settings.channel);
-  const sources = (["sentry", "linear", "github", "datadog"] as const).filter((p) => settings[p]);
+  const sources = (["linear", "github", "datadog"] as const).filter((p) => settings[p]);
   const plugins = settings.plugins ?? [];
   const [changes, setChanges] = useState<Record<string, Access>>({});
   const accessFor = (item: ChannelPlugin): Access =>
@@ -428,9 +418,6 @@ function ChannelEditor({ channel }: { channel: string }) {
         {active && verified && (
           <ChannelActions key={verified.id + ":" + revision} channel={verified} />
         )}
-        {sentry && !pending.includes("sentry") && (
-          <ConnectionSummary provider="sentry" value={sourceName(sentry)} />
-        )}
         {!hasSource && !plugins.length && (
           <button type="button" className="button" onClick={() => navigate("apps")}>
             Choose a data source
@@ -458,13 +445,11 @@ function ChannelEditor({ channel }: { channel: string }) {
           <div key={provider} className="stack selection">
             <strong>{names[provider]} · Not shared</strong>
             <small>
-              {provider === "sentry" && sentry
-                ? sourceName(sentry)
-                : provider === "github"
-                  ? settings.github
-                  : provider === "linear"
-                    ? settings.linear
-                    : settings.datadog}
+              {provider === "github"
+                ? settings.github
+                : provider === "linear"
+                  ? settings.linear
+                  : settings.datadog}
             </small>
             {provider === "linear" && settings.linear_writes && (
               <strong>Participants can confirm Linear changes.</strong>
