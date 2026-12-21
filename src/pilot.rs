@@ -21,7 +21,6 @@ mod plans;
 mod projects;
 mod reviews;
 mod scenario;
-mod signals;
 struct Pilot {
     app: App,
     slack: Arc<FakeSlack>,
@@ -56,7 +55,10 @@ impl Pilot {
         let renderer = Arc::new(FakeRenderer::default());
         let mut app = fixtures::app_with_providers(pool, providers.clone()).await;
         app.slack = slack.clone();
-        signals::serve(&mut app, providers.clone()).await?;
+        app.http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         app.renderer = renderer.clone();
         let (cookie, csrf) = auth::fixture_session(&app, "U1").await?;
         let mut headers = HeaderMap::new();
@@ -802,7 +804,7 @@ async fn guides_are_embedded_and_available_before_sign_in(db: PgPool) -> Result<
         ("slack", "SLACK_INSTALLATION_GENERATION"),
         ("sentry", "event:read"),
         ("linear", "linear_list_projects"),
-        ("datadog", "monitors_read"),
+        ("datadog", "native-mcp-policy"),
         ("openrouter", "Load models"),
     ] {
         let res = router
@@ -912,30 +914,15 @@ async fn an_ineligible_mention_cannot_open_a_thread_for_someone_else(db: PgPool)
 #[ignore = "requires disposable PostgreSQL"]
 async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> Result<()> {
     let mut p = Pilot::new(db).await?;
-    let apps = [
-        (
-            "linear",
-            "workspace",
-            "Linear status",
-            Operation::PluginRead,
-        ),
-        (
-            "datadog",
-            "datadoghq.eu",
-            "Datadog status",
-            Operation::PluginRead,
-        ),
-    ];
-    for (provider, target, _, _) in apps {
-        let key = if provider == "linear" {
-            "fixture-secret-linear"
-        } else {
-            "fixture-secret-api:fixture-secret-app"
-        };
-        p.configure(
-            json!({"provider":provider,"target":(provider=="datadog").then_some(target),"key":key}),
-        )
-        .await?;
+    let apps = [(
+        "linear",
+        "workspace",
+        "Linear status",
+        Operation::PluginRead,
+    )];
+    for (provider, _, _, _) in apps {
+        let key = "fixture-secret-linear";
+        p.configure(json!({"provider":provider,"key":key})).await?;
         let w = workspace(&p.app).await?;
         assert!(w.active);
         assert!(
@@ -972,42 +959,13 @@ async fn optional_apps_use_scoped_credentials_and_recheck_policy(db: PgPool) -> 
             }
             let calls = p.providers.external.lock().unwrap();
             assert_eq!(calls.len(), i + 1);
-            if i == 0 {
-                assert_eq!(calls[i], target);
-            } else {
-                assert!(calls[i].starts_with("/api/v1/monitor/search?"));
-            }
+            assert_eq!(calls[i], target);
         }
     }
-    assert_eq!(p.slack.sent.lock().unwrap().len(), 2);
+    assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     let prompts = p.providers.prompts.lock().unwrap();
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
-    assert_eq!(prompts.len(), 6);
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn removing_datadog_invalidates_pending_work_and_erases_both_keys(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.configure(json!({"provider":"datadog","target":"datadoghq.com","key":"fixture-secret-api:fixture-secret-app"})).await?;
-    p.share("datadog").await?;
-    assert!(queue::admit(&p.app, &question(1, "U2", "Datadog status")).await?);
-    let job = p.take(Stage::Read).await?;
-    let w = workspace(&p.app).await?;
-    let result = p
-        .post(
-            "/api/settings/disconnect",
-            json!({"provider":"datadog","revision":w.revision}),
-        )
-        .await?;
-    assert_eq!(result["active"], false);
-    assert!(result["datadog"].is_null());
-    assert!(settings::secret(&p.app, "datadog").await.is_err());
-    p.activate().await?;
-    worker::process(&p.app, &job).await?;
-    assert!(p.providers.prompts.lock().unwrap().is_empty());
-    assert!(p.slack.sent.lock().unwrap().is_empty());
+    assert_eq!(prompts.len(), 3);
     Ok(())
 }
 
@@ -1023,24 +981,17 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
             "linear eng-42",
             "linear_get_issue",
         ),
-        (
-            "datadog",
-            "datadoghq.eu",
-            "Datadog status",
-            "datadog",
-            "datadog_list_alerting_monitors",
-        ),
     ]
     .into_iter()
     .enumerate()
     {
-        let previous = if i == 0 { "sentry" } else { "linear" };
         p.post(
             "/api/settings/disconnect",
-            json!({"provider":previous,"revision":workspace(&p.app).await?.revision}),
+            json!({"provider":"sentry","revision":workspace(&p.app).await?.revision}),
         )
         .await?;
-        p.configure(json!({"provider":provider,"target":(provider=="datadog").then_some(target),"key":"fixture-secret-api:fixture-secret-app"})).await?;
+        p.configure(json!({"provider":provider,"key":"fixture-secret-api:fixture-secret-app"}))
+            .await?;
         p.configure(json!({"provider":"openrouter","model":"google/flash"}))
             .await?;
         p.activate().await?;
@@ -1081,12 +1032,7 @@ async fn standalone_sources_support_native_and_text_only_followups(db: PgPool) -
         );
         assert!(prompts[3]["messages"].to_string().contains(command));
         let external = p.providers.external.lock().unwrap();
-        if i == 0 {
-            assert_eq!(external.as_slice(), [target, target]);
-        } else {
-            assert_eq!(external.len(), 2);
-            assert!(external.iter().all(|s| s.contains("status%3Aalert")));
-        }
+        assert_eq!(external.as_slice(), [target, target]);
         assert!(p.providers.reads.lock().unwrap().is_empty());
         let posts = p.slack.sent.lock().unwrap();
         assert!(
@@ -1143,12 +1089,7 @@ impl Pilot {
     async fn connected(&self) -> Result<()> {
         self.configure(json!({"provider":"linear","key":"fixture-secret-linear:writer"}))
             .await?;
-        self.configure(
-            json!({"provider":"datadog","key":"fixture-secret-api:app","target":"datadoghq.eu"}),
-        )
-        .await?;
-        self.share("linear").await?;
-        self.share("datadog").await
+        self.share("linear").await
     }
     async fn ask(&self, n: u32, actor: &str, text: &str) -> Result<uuid::Uuid> {
         let mut event = question(n, actor, text);
@@ -1201,13 +1142,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
         json!({"issues":[{"identifier":"ENG-42","project":null,"source":"linear","title":injection,"state":"Todo"}],"more":false}),
     );
     p.providers.choices.lock().unwrap().extend([
-        batch(&[
-            ("linear_search_issue_titles", json!({"query":"timeout"})),
-            (
-                "datadog_search_logs",
-                json!({"query":"timeout","minutes":30}),
-            ),
-        ]),
+        batch(&[("linear_search_issue_titles", json!({"query":"timeout"}))]),
         batch(&[
             ("sentry_get_issue", json!({"issue_id":"17"})),
             ("slack_read_channel", json!({})),
@@ -1216,8 +1151,8 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
     ]);
     p.ask(1, "U1", "Investigate timeouts").await?;
     let prompts = p.providers.prompts.lock().unwrap();
-    // Linear and Datadog guides, the first batch, the Sentry guide, the
-    // second batch, then the answer.
+    // The Linear guide, the first batch, the Sentry guide, the second batch,
+    // then the answer.
     assert_eq!(prompts.len(), 5);
     assert_eq!(
         prompts[4]["messages"]
@@ -1226,7 +1161,7 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
             .iter()
             .filter(|m| m["role"] == "tool")
             .count(),
-        8
+        6
     );
     for prompt in &prompts[2..] {
         let messages = prompt["messages"].as_array().unwrap();
@@ -1243,7 +1178,6 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
         (prompts[i]["tools"].as_array().unwrap().iter()).any(|t| t["function"]["name"] == op)
     };
     for (op, from) in [
-        ("datadog_search_logs", 1),
         ("linear_search_issue_titles", 1),
         ("sentry_get_issue", 3),
     ] {
@@ -1267,47 +1201,12 @@ async fn rig_combines_a_batch_and_followup_across_sources(db: PgPool) -> Result<
     let calls = p.providers.calls.lock().unwrap();
     assert_eq!(
         calls.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
-        ["linear", "datadog", "sentry"]
+        ["linear", "sentry"]
     );
     assert!(!p.slack.sent.lock().unwrap()[0].3.contains("https://"));
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     Ok(())
 }
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn a_failed_logs_read_preserves_the_monitor_finding_and_relevant_gap(
-    db: PgPool,
-) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
-    p.providers.fail_logs.store(true, Ordering::Relaxed);
-    let narrative =
-        "The monitor fired in the last 30 minutes. I couldn't verify the cause in logs.";
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("datadog_list_monitors", json!({}))]),
-        batch(&[(
-            "datadog_search_logs",
-            json!({"query":"timeout","minutes":30}),
-        )]),
-        smart_reply(narrative),
-    ]);
-    failures::check(
-        &p,
-        1,
-        "Why did the monitor fire?",
-        "provider_failed",
-        narrative,
-    )
-    .await?;
-    assert_eq!(p.providers.calls.lock().unwrap().len(), 2);
-    let prompts = p.providers.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3);
-    let final_input = prompts[2]["messages"].to_string();
-    assert!(final_input.contains("Checkout") && final_input.contains("denied"));
-    assert!(!final_input.contains("synthetic read failure"));
-    Ok(())
-}
-
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn proposal_is_bound_to_actor_thread_and_single_use(db: PgPool) -> Result<()> {
@@ -1661,38 +1560,26 @@ async fn adding_sources_preserves_live_channel_until_individual_approval(db: PgP
     let job = p.take(Stage::Read).await?;
     p.configure(json!({"provider":"linear","key":"fixture-secret-linear:writer"}))
         .await?;
-    p.configure(
-        json!({"provider":"datadog","key":"fixture-secret-api:app","target":"datadoghq.eu"}),
-    )
-    .await?;
     let w = queue::live_workspace(&p.app, &job).await?;
     assert_eq!(w.scope_revision, before.scope_revision);
-    assert!(w.active && w.linear_scope.is_empty() && !w.linear_writes && w.datadog_site.is_empty());
+    assert!(w.active && w.linear_scope.is_empty() && !w.linear_writes);
     worker::process(&p.app, &job).await?;
     p.step(Stage::Send).await?;
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     let tools = p.providers.prompts.lock().unwrap()[0]["tools"].to_string();
-    assert!(
-        !tools.contains("linear_list_projects")
-            && !tools.contains("datadog_list_alerting_monitors")
-    );
-    p.share("linear").await?;
+    assert!(!tools.contains("linear_list_projects"));
     let w = workspace(&p.app).await?;
-    assert_eq!(w.pending_sources, ["datadog"]);
+    assert_eq!(w.pending_sources, ["linear"]);
     assert!(
         settings::run_secret(&p.app, "linear", w.scope_revision)
             .await
-            .is_ok()
-    );
-    assert!(
-        settings::run_secret(&p.app, "datadog", w.scope_revision)
-            .await
             .is_err()
     );
+    // Removing a source that was never approved keeps the channel live.
     let updated = p
         .post(
             "/api/settings/disconnect",
-            json!({"provider":"datadog","revision":w.revision}),
+            json!({"provider":"linear","revision":w.revision}),
         )
         .await?;
     assert_eq!(updated["active"], true);
@@ -2450,11 +2337,12 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert!(!queue::admit(app, &second).await?);
     assert!(queue::admit(app, &question(1, "U1", "engineering")).await?);
     let first = p.take(Stage::Read).await?;
-    p.configure(json!({"provider":"datadog","target":"datadoghq.com","key":"fixture-secret-api:fixture-secret-app"})).await?;
+    p.configure(json!({"provider":"linear","key":"fixture-secret-linear"}))
+        .await?;
     let activate = || async {
         p.post(
             "/api/settings/activate",
-            json!({"channel":"C3","revision":workspace(app).await?.revision,"sources":["datadog"]}),
+            json!({"channel":"C3","revision":workspace(app).await?.revision,"sources":["linear"]}),
         )
         .await
     };
@@ -2467,7 +2355,7 @@ async fn independent_channel_scopes_and_invitation_lifecycle(db: PgPool) -> Resu
     assert_eq!(a.reply_mode, "threads");
     assert_eq!(b.reply_mode, "mentions");
     assert_ne!(first.scope_revision, ops.scope_revision);
-    for (job, allowed, blocked) in [(&first, "sentry", "datadog"), (&ops, "datadog", "sentry")] {
+    for (job, allowed, blocked) in [(&first, "sentry", "linear"), (&ops, "linear", "sentry")] {
         assert!(
             settings::run_secret(app, allowed, job.scope_revision)
                 .await

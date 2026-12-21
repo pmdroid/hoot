@@ -300,37 +300,6 @@ impl Store for PgStore {
     }
 }
 
-pub(super) async fn test_keys(
-    app: &App,
-    plugin: &str,
-    key: &str,
-    site: &str,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !crate::registry::disabled(app, plugin).await?,
-        "inactive plugin"
-    );
-    let broker = Broker::new(
-        broker::Registry::bundled(),
-        std::sync::Arc::new(PgStore(app.clone())),
-        app.http.clone(),
-    )
-    .scoped(&json!({"site":site}))
-    .paired(plugin, key)?;
-    #[cfg(test)]
-    let broker = match &app.broker_endpoint {
-        Some(url) => broker.with_rewrite(url),
-        None => broker,
-    };
-    let operation = app
-        .setup
-        .registry
-        .entry(plugin)
-        .and_then(|entry| entry.test_operation())
-        .ok_or_else(|| anyhow::anyhow!("missing setup test"))?;
-    broker.validate_keys(plugin, operation).await
-}
-
 async fn broker(app: &App, plugin: &str) -> Result<Broker, ApiError> {
     let snapshot = crate::registry::load(app, None).await?;
     let release = snapshot.installed.get(plugin).ok_or_else(stale)?;

@@ -614,14 +614,15 @@ fn markdown_investigation_and_verified_inline_pull_request() {
     assert_eq!(body["unfurl_links"], false);
     assert_eq!(body["unfurl_media"], false);
     assert!(markdown::citation("https://github.com/org/repo|fake>").is_none());
+    let registry = crate::broker::tests::registry(crate::broker::tests::FIXTURE_APPROVAL);
     assert!(
-        crate::broker::Registry::bundled()
-            .citation("https://app.datadoghq.com/logs")
+        registry
+            .citation("https://api.fixture.example/v1/projects/p1/items")
             .is_some()
     );
     assert!(
-        crate::broker::Registry::bundled()
-            .citation("https://app.datadoghq.com.example.org/logs")
+        registry
+            .citation("https://api.fixture.example.example.org/v1/projects/p1/items")
             .is_none()
     );
     assert!(markdown::citation("https://linear.app/acme/issue/PAS-2535").is_some());

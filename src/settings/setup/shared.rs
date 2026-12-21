@@ -19,19 +19,8 @@ use serde_json::{Map, json};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
-pub(super) fn regional_secret(entry: &Entry) -> Option<&str> {
-    if entry.id != settings::regional_id() {
-        return None;
-    }
-    let mut secrets = entry.fields.iter().filter(|field| field.private());
-    let first = secrets.next()?;
-    secrets.next().is_none().then_some(first.id.as_str())
-}
-
 pub(super) fn bundled(entry: &Entry) -> bool {
-    entry.id == paired::id()
-        || entry.id == settings::regional_id()
-        || matches!(entry.id.as_str(), "github" | "sentry")
+    entry.id == paired::id() || matches!(entry.id.as_str(), "github" | "sentry")
 }
 
 pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<Saved> {
@@ -54,7 +43,6 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
             w.linear_scope,
             if w.linear_oauth { "OAuth" } else { "API key" }
         ),
-        p if p == settings::regional_id() => w.datadog_site.clone(),
         "sentry" if w.project_id == Source::ALL => "All accessible projects".into(),
         "sentry" if !w.project_id.is_empty() => {
             format!("{}/{} · {}", w.org, w.project, w.environment)
@@ -99,28 +87,11 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
             saved.values.insert("writes".into(), json!(w.linear_writes));
             plugin
         }
-        p if p == paired::id() || p == settings::regional_id() => {
-            let (key, extra) = if plugin == paired::id() {
-                paired::credentials(&raw)?
-            } else {
-                raw.split_once(':')
-                    .map_or((raw.as_str(), None), |(k, x)| (k, Some(x)))
-            };
+        p if p == paired::id() => {
+            let (key, extra) = paired::credentials(&raw)?;
             fields.insert("api_key".into(), bytes(key));
             if let Some(extra) = extra {
-                saved.private.insert(
-                    if plugin == paired::id() {
-                        "writeKey"
-                    } else {
-                        regional_secret(entry)
-                            .ok_or_else(|| anyhow::anyhow!("missing regional secret"))?
-                    }
-                    .into(),
-                    bytes(extra),
-                );
-            }
-            if plugin == settings::regional_id() {
-                saved.values.insert("site".into(), json!(w.datadog_site));
+                saved.private.insert("writeKey".into(), bytes(extra));
             }
             entry
                 .auth
@@ -259,24 +230,15 @@ pub(super) async fn commit(
             .ok_or(Refused::Invalid)
     };
     let selection = match plugin {
-        p if p == paired::id() || p == settings::regional_id() => {
-            if plugin == paired::id() && key.as_str() == "oauth" {
+        p if p == paired::id() => {
+            if key.as_str() == "oauth" {
                 return Err(Refused::Invalid);
             }
-            let extra = if plugin == paired::id() {
-                "writeKey"
-            } else {
-                regional_secret(entry).ok_or(Refused::Invalid)?
-            };
-            if private.contains_key(extra) {
+            if private.contains_key("writeKey") {
                 key.push(':');
-                key.push_str(field(&private, extra).map_err(|_| Refused::Invalid)?);
+                key.push_str(field(&private, "writeKey").map_err(|_| Refused::Invalid)?);
             }
-            if plugin == paired::id() {
-                Selection::App(Target::Shared(paired::scope()?))
-            } else {
-                Selection::Regional(value("site")?)
-            }
+            Selection::App(Target::Shared(paired::scope()?))
         }
         "sentry" => {
             let mut source = if value("scope")? == "all" {

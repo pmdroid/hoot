@@ -366,7 +366,6 @@ pub(crate) trait Guard: Send + Sync {
 
 pub(crate) struct Broker {
     resource: Value,
-    legacy: Option<(String, store::Fields)>,
     guard: Option<Box<dyn Guard>>,
     registry: Arc<Registry>,
     store: Option<Arc<dyn Store>>,
@@ -423,7 +422,6 @@ impl Broker {
     pub(crate) fn stateless(http: reqwest::Client) -> Self {
         Self {
             resource: Value::Null,
-            legacy: None,
             guard: None,
             registry: Registry::bundled(),
             store: None,
@@ -440,29 +438,6 @@ impl Broker {
         self.resource = resource.clone();
         self
     }
-    pub fn paired(mut self, plugin: &str, key: &str) -> Result<Self> {
-        let approval = approvals()
-            .get(plugin)
-            .context("unapproved legacy connection")?;
-        let parts: Vec<_> = key.split(':').collect();
-        ensure!(
-            !approval.legacy_fields.is_empty() && parts.len() == approval.legacy_fields.len(),
-            "invalid key count"
-        );
-        let fields = approval
-            .legacy_fields
-            .iter()
-            .cloned()
-            .zip(
-                parts
-                    .into_iter()
-                    .map(|s| Zeroizing::new(s.as_bytes().to_vec())),
-            )
-            .collect();
-        self.legacy = Some((plugin.to_owned(), fields));
-        Ok(self)
-    }
-
     pub fn guarded(mut self, guard: impl Guard + 'static) -> Self {
         self.guard = Some(Box::new(guard));
         self
@@ -905,15 +880,6 @@ impl Broker {
         let step = plan.source.run(input).await?;
         self.accept_step().await?;
         finished(step)
-    }
-
-    pub async fn validate_keys(&self, plugin: &str, operation: &str) -> Result<()> {
-        ensure!(self.legacy.is_some(), "missing candidate keys");
-        let result = self
-            .setup_read(plugin, SHARED, operation, json!({}), None)
-            .await?;
-        ensure!(result["valid"] == true, "invalid credentials");
-        Ok(())
     }
 
     /// Convenience for reads: plan and execute.

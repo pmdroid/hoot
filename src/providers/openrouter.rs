@@ -2088,10 +2088,6 @@ mod tests {
                 "hoot_manage_connection",
                 json!({"provider":"linear","operation":"setup","key":"secret"}),
             ),
-            (
-                "datadog_query_metrics",
-                json!({"minutes":30,"metric":"cpu{*}","aggregation":"avg"}),
-            ),
             ("slack_read_channel", json!({"channel":"C2"})),
             (
                 "linear_update_status",

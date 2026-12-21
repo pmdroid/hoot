@@ -23,7 +23,8 @@ Other starters use the same steps when their hosted read tools accept a shared
 API key/header or keyless access. Use a staging credential and review one
 harmless read first. OAuth can connect and preview; this rollout does not
 execute with personal OAuth or enable writes. It does not replace the existing
-Linear, GitHub, Sentry, or Datadog integrations.
+Linear, GitHub or Sentry integrations. Datadog is native MCP only; see
+[Datadog](datadog.md).
 
 For current bundles, see the [native MCP cutover checklist](native-mcp-cutover.md)
 before moving an existing workspace or removing a bundle.

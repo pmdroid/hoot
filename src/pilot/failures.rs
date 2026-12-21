@@ -134,18 +134,8 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     )
     .await?;
     assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
-    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
-        .await?;
-    check(
-        &p,
-        9,
-        "datadog",
-        "connection_missing",
-        "connection is missing",
-    )
-    .await?;
-    p.configure(json!({"provider":"openrouter","model":"google/flash"}))
-        .await?;
+    // connection_missing is covered by
+    // standalone_sources_support_native_and_text_only_followups.
     p.connected().await?;
     *p.providers.next_result.lock().unwrap() = Some(json!({"projects":[],"next_cursor":null}));
     replies(vec![
@@ -170,58 +160,5 @@ async fn classified_investigations(db: PgPool) -> Result<()> {
     .await?;
     replies(vec![smart_reply("")]);
     check(&p, 12, question, "incomplete_reply", "incomplete answer").await?;
-    Ok(())
-}
-
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn failed_logs_are_a_gap_even_when_synthesis_fails(db: PgPool) -> Result<()> {
-    let p = Pilot::new(db).await?;
-    p.connected().await?;
-    p.providers.fail_logs.store(true, Ordering::Relaxed);
-    let cut =
-        json!({"finish_reason":"length","message":{"role":"assistant","content":"PLANTED-CUT"}});
-    p.providers.choices.lock().unwrap().extend([
-        batch(&[("load_skill", json!({"id":"datadog/datadog"}))]),
-        batch(&[("datadog_list_monitors", json!({}))]),
-        batch(&[(
-            "datadog_search_logs",
-            json!({"query":"PLANTED-QUERY","minutes":30}),
-        )]),
-        cut.clone(),
-        cut.clone(),
-        cut,
-    ]);
-    check(
-        &p,
-        1,
-        "Investigate Checkout",
-        "provider_failed",
-        "datadog_list_monitors (2 returned)",
-    )
-    .await?;
-    let prompts = p.providers.prompts.lock().unwrap();
-    assert!((5..=6).contains(&prompts.len()));
-    let final_prompt = prompts.last().unwrap();
-    assert!(final_prompt.get("tools").is_none());
-    let wire = final_prompt["messages"].to_string();
-    assert!(wire.contains("Checkout") && wire.contains("datadog_search_logs"));
-    assert!(
-        !wire.contains(
-            include_str!("../../plugins/datadog/SKILL.md")
-                .lines()
-                .next()
-                .unwrap()
-        )
-    );
-    assert!(!wire.contains("PLANTED") && !wire.contains("operation_failed"));
-    assert_eq!(p.providers.calls.lock().unwrap().len(), 2);
-    let posts = p.slack.sent.lock().unwrap();
-    assert!(
-        posts[0]
-            .3
-            .contains("couldn't verify results from datadog_search_logs")
-    );
-    assert!(!posts[0].3.contains("datadog_search_logs ("));
     Ok(())
 }

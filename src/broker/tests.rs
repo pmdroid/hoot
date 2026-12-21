@@ -1654,114 +1654,46 @@ async fn the_principal_alone_selects_the_credential() {
     server.abort();
 }
 
-#[tokio::test]
-async fn regional_reads_are_bound_to_one_exact_granted_site() -> Result<()> {
-    let registry = Registry::bundled();
-    let make = |resource: Value| {
-        Broker::new(Registry::bundled(), Arc::new(Memory::default()), client()).scoped(&resource)
-    };
-    for site in [
-        "datadoghq.com",
-        "datadoghq.eu",
-        "us3.datadoghq.com",
-        "us5.datadoghq.com",
-        "ap1.datadoghq.com",
-        "ap2.datadoghq.com",
-    ] {
-        let resource = json!({"site":site});
-        let b = make(resource.clone());
-        for (operation, path) in [
-            ("logs", "/api/v2/logs/events/search"),
-            ("traces", "/api/v2/spans/events/search"),
-        ] {
-            let plan = b
-                .plan(
-                    "datadog",
-                    operation,
-                    json!({"minutes":1440,"query":"timeout","service":"api","environment":"prod"}),
-                )
-                .await?;
-            assert_eq!(plan.url.as_str(), format!("https://api.{site}{path}"));
-            assert_eq!(plan.method, Method::POST);
-            assert_eq!(plan.access, Access::Read);
-            assert_eq!(plan.max_bytes, 256 * 1024);
-            assert_eq!(
-                plan.body.as_ref().unwrap()["filter"],
-                json!({"query":"service:api env:prod \"timeout\"","from":"now-1440m","to":"now"})
-            );
-            assert!(plan.covers(&resource));
-            assert!(registry.citation(&plan.source_link()).is_some());
-        }
-        let history=b.plan("datadog","history",json!({
-           "start":"2025-12-10T05:00:00-05:00","end":"2025-12-10T10:15:00Z","monitor_id":"81","service":"checkout","environment":"prod"
-        })).await?;
-        assert_eq!(
-            history.url.as_str(),
-            format!("https://api.{site}/api/v2/events/search")
-        );
-        assert_eq!(history.access, Access::Read);
-        assert!(history.covers(&resource));
-        assert!(registry.citation(&history.source_link()).is_some());
-        let filter = &history.body.as_ref().unwrap()["filter"];
-        assert_eq!(filter["from"], "1765360800000");
-        assert_eq!(filter["to"], "1765361699999");
-        let plan = b
-            .plan(
-                "datadog",
-                "metrics",
-                json!({"minutes":30,"metric":"system.cpu.user","aggregation":"avg","now":0}),
-            )
-            .await?;
-        let query: BTreeMap<_, _> = plan.url.query_pairs().collect();
-        assert_eq!(query["query"], "avg:system.cpu.user{*}");
-        assert_eq!(
-            query["to"].parse::<i64>()? - query["from"].parse::<i64>()?,
-            1800
-        );
-        assert_ne!(query["to"], "0");
-    }
-    for invalid in [
-        json!({}),
-        json!({"site":"datadoghq.com.evil"}),
-        json!({"site":"datadoghq.com","service":"api"}),
-    ] {
-        assert!(
-            make(invalid)
-                .plan("datadog", "alerts", json!({}))
-                .await
-                .is_err()
-        );
-    }
-    for key in ["missing", "a:b:c", ":app", "api:", "api:app\n"] {
-        let b = make(json!({"site":"datadoghq.eu"}));
-        if let Ok(b) = b.paired("datadog", key) {
-            assert!(
-                credential::headers(
-                    &b,
-                    registry.get("datadog")?,
-                    SHARED,
-                    Access::Read,
-                    &Url::parse("https://api.fixture.example/").unwrap()
-                )
-                .await
-                .is_err()
-            );
-        }
-    }
-    Ok(())
-}
-
 #[test]
 fn approval_rejects_retargeting_a_read_only_post() {
-    let mut manifest =
-        manifest::parse(include_str!(concat!(env!("OUT_DIR"), "/access.json"))).unwrap();
-    let plugin = manifest
-        .plugins
-        .iter_mut()
-        .find(|p| p.plugin == "datadog")
+    // An approval that pins routes binds each operation to its reviewed
+    // method and path.
+    let declared: Value = serde_json::from_str(MANIFEST).unwrap();
+    let plugin = declared["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["plugin"] == "http_fixture")
         .unwrap();
-    plugin.operations.get_mut("logs").unwrap().route = "/api/v2/logs/delete".into();
-    assert!(Registry::new(manifest, approvals()).get("datadog").is_err());
+    let routes: serde_json::Map<String, Value> = plugin["operations"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, op)| {
+            let route = format!(
+                "{} {}",
+                op["method"].as_str().unwrap(),
+                op["route"].as_str().unwrap()
+            );
+            (name.clone(), json!(route))
+        })
+        .collect();
+    assert_eq!(routes["search"], "POST /v1/search");
+    let mut approval: Value = serde_json::from_str(FIXTURE_APPROVAL).unwrap();
+    approval["plugins"]["http_fixture"]["routes"] = Value::Object(routes);
+    let approvals = policy::parse(&approval.to_string()).unwrap();
+    let approved = Registry::new(manifest::parse(MANIFEST).unwrap(), &approvals);
+    assert!(approved.get("http_fixture").is_ok());
+    let mut changed = declared.clone();
+    let index = changed["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["plugin"] == "http_fixture")
+        .unwrap();
+    changed["plugins"][index]["operations"]["search"]["route"] = json!("/v1/delete");
+    let retargeted = Registry::new(manifest::parse(&changed.to_string()).unwrap(), &approvals);
+    assert!(retargeted.get("http_fixture").is_err());
 }
 
 mod stateless;

@@ -23,7 +23,6 @@ pub struct Workspace {
     #[sqlx(default)]
     pub new_channel_mode_locked: bool,
     pub github_owner: String,
-    pub datadog_site: String,
     pub pending_sources: Vec<String>,
     /// Every grant of this channel scope, approved or not. Read from the
     /// `channel_workspace` view. Empty when loaded from `workspace` alone.
@@ -105,9 +104,6 @@ impl Workspace {
         }
         if self.grant(paired, Access::Write).is_none() {
             self.linear_writes = false;
-        }
-        if !read(&self, crate::settings::regional_id()) {
-            self.datadog_site.clear();
         }
         self
     }

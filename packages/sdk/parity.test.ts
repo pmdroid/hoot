@@ -88,23 +88,6 @@ test("every bundled example and alias agrees with the public catalog", async () 
 
 const conversations = [
   {
-    plugin: "datadog",
-    grants: ["datadog"],
-    turns: [
-      ["Which checkout monitors exist?", "datadog", ["datadog_list_monitors", "any state"]],
-      [
-        "Which are firing now?",
-        "investigate_alert",
-        ["datadog_list_alerting_monitors", "recovered", "datadog_search_logs"],
-      ],
-      [
-        "Was checkout slower than usual?",
-        "analyze_latency",
-        ["datadog_query_metrics", "baseline", "datadog_search_traces"],
-      ],
-    ],
-  },
-  {
     plugin: "sentry",
     grants: ["sentry", "sentry_fixed"],
     turns: [
@@ -204,11 +187,6 @@ for (const { plugin, grants, turns } of conversations) {
         offset = position + step.length;
       }
       transcript.push(body);
-    }
-    if (plugin === "datadog") {
-      const rootBody = bundle.bodies["datadog/datadog"];
-      expect(transcript.join("\n").split(rootBody)).toHaveLength(2);
-      expect(transcript.slice(2).join("\n")).not.toContain(rootBody.split("\n")[0]);
     }
   });
 }

@@ -1,8 +1,31 @@
 //! Offline checks of the grant rules. `src/pilot/grants.rs` covers the same
 //! rules against PostgreSQL, the migration and two replicas.
 use super::*;
-use crate::{Stage, fixtures::granted};
+use crate::{Stage, fixtures};
 use serde_json::json;
+
+/// [`fixtures::granted`] plus a read grant for `signals`, a source that no
+/// legacy column describes. It is approved unless pending.
+fn granted(w: Workspace) -> Workspace {
+    let mut w = fixtures::granted(w);
+    let approved = !w.pending_sources.iter().any(|p| p == "signals");
+    w.grants.0.push(Grant {
+        plugin: "signals".into(),
+        connection: "shared".into(),
+        operation: Access::Read,
+        resource: json!({"site": "eu"}),
+        capabilities: vec!["signals".into()],
+        revision: 1,
+        approved,
+    });
+    w
+}
+
+/// The same channel with `signals` disconnected.
+fn without_signals(mut w: Workspace) -> Workspace {
+    w.grants.0.retain(|g| g.plugin != "signals");
+    w
+}
 
 fn channel(channel: &str, scope_revision: i64) -> Workspace {
     granted(Workspace {
@@ -26,7 +49,6 @@ fn channel(channel: &str, scope_revision: i64) -> Workspace {
         new_channel_mode: "mentions".into(),
         new_channel_mode_locked: false,
         github_owner: String::new(),
-        datadog_site: "datadoghq.eu".into(),
         pending_sources: vec![],
         grants: Default::default(),
     })
@@ -89,7 +111,7 @@ fn read(w: &Workspace, job: &Job, plugin: &str) -> &'static str {
 fn approved_grants_allow_their_plugin_and_operation_only() {
     let w = channel("C1", 1);
     let job = run(&w);
-    for plugin in ["sentry", "linear", "datadog"] {
+    for plugin in ["sentry", "linear", "signals"] {
         assert_eq!(read(&w, &job, plugin), "shared_channel", "{plugin}");
     }
     // Not connected, an unnamed plugin, or a write without a write grant.
@@ -118,7 +140,7 @@ fn a_new_plugin_works_from_its_grant_alone() {
     });
     let job = run(&w);
     assert_eq!(read(&w, &job, "fixture"), "shared_channel");
-    assert!(w.capable("fixture", "fixture") && !w.capable("datadog", "fixture"));
+    assert!(w.capable("fixture", "fixture") && !w.capable("signals", "fixture"));
 
     // Saved but not approved: neither allowed nor offered.
     let mut pending = w.clone();
@@ -131,17 +153,15 @@ fn a_new_plugin_works_from_its_grant_alone() {
 #[test]
 fn channels_never_share_grants_or_runs() {
     let c1 = channel("C1", 1);
-    let mut c2 = channel("C2", 2);
-    c2.datadog_site.clear();
-    let c2 = granted(c2);
+    let c2 = without_signals(channel("C2", 2));
     // A C1 run checked against C2's live grants is outside its audience and scope.
     let job = run(&c1);
-    assert_eq!(read(&c2, &job, "datadog"), "stale_scope");
+    assert_eq!(read(&c2, &job, "signals"), "stale_scope");
     let mut moved = run(&c1);
     moved.scope_revision = 2;
-    assert_eq!(read(&c2, &moved, "datadog"), "audience");
-    // C2's own run cannot use Datadog, which only C1 approved.
-    assert_eq!(read(&c2, &run(&c2), "datadog"), "target");
+    assert_eq!(read(&c2, &moved, "signals"), "audience");
+    // C2's own run cannot use Signals, which only C1 approved.
+    assert_eq!(read(&c2, &run(&c2), "signals"), "target");
 }
 
 #[test]
@@ -149,11 +169,9 @@ fn revocation_and_changed_grants_stop_admitted_runs() {
     let w = channel("C1", 1);
     let job = run(&w);
 
-    let mut revoked = w.clone();
-    revoked.datadog_site.clear();
-    let revoked = granted(revoked);
-    // Every operation of the run is denied, not just Datadog reads.
-    assert_eq!(read(&revoked, &job, "datadog"), "target");
+    let revoked = without_signals(w.clone());
+    // Every operation of the run is denied, not just Signals reads.
+    assert_eq!(read(&revoked, &job, "signals"), "target");
     assert_eq!(read(&revoked, &job, "sentry"), "target");
     assert_eq!(
         reason(&revoked, &Request::job(&job, Operation::Deliver)),
@@ -161,8 +179,8 @@ fn revocation_and_changed_grants_stop_admitted_runs() {
     );
 
     let mut unshared = w.clone();
-    unshared.pending_sources = vec!["datadog".into()];
-    assert_eq!(read(&granted(unshared), &job, "datadog"), "target");
+    unshared.pending_sources = vec!["signals".into()];
+    assert_eq!(read(&granted(unshared), &job, "signals"), "target");
 
     // Another project, or a rotated credential, is a different grant.
     let mut moved = w.clone();
@@ -247,5 +265,5 @@ fn legacy_columns_are_visible_only_with_an_approved_grant() {
     let w = granted(w).for_channel();
     assert!(w.github_owner.is_empty() && w.project_id.is_empty() && w.org.is_empty());
     assert_eq!(w.linear_scope, "workspace");
-    assert!(w.linear_writes && !w.datadog_site.is_empty());
+    assert!(w.linear_writes);
 }

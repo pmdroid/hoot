@@ -74,7 +74,7 @@ async fn linear_projects_offered_but_not_called() {
     has(&offered, &["outcome=offered", "linear_list_projects"]);
     let gates = one(&log, "agent.scope");
     assert!(
-        gates.contains("linear") && gates.contains("datadog"),
+        gates.contains("linear") && gates.contains("signals"),
         "{gates}"
     );
     has(

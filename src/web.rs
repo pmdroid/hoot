@@ -142,6 +142,8 @@ async fn guide(Path(name): Path<String>) -> Response {
         "installation" => include_str!(concat!(env!("OUT_DIR"), "/installation.html")),
         "slack" => include_str!(concat!(env!("OUT_DIR"), "/slack.html")),
         "openrouter" => include_str!(concat!(env!("OUT_DIR"), "/openrouter.html")),
+        // Datadog connects as a native MCP server, not a bundled plugin.
+        "datadog" => include_str!(concat!(env!("OUT_DIR"), "/datadog.html")),
         _ => {
             const GUIDES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/guides.rs"));
             let Some((_, page)) = GUIDES.iter().find(|(id, _)| *id == name) else {

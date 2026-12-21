@@ -687,7 +687,6 @@ impl Providers for FakeProviders {
         {
             let (name, args) = match envelope["current"].as_str().unwrap_or(content) {
                 "Linear status" => ("linear_get_issue", r#"{"identifier":"ENG-42"}"#),
-                "Datadog status" => ("datadog_list_alerting_monitors", "{}"),
                 _ => ("sentry_list_issues", r#"{"minutes":30}"#),
             };
             json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
@@ -817,7 +816,9 @@ pub fn job(root: &str) -> Job {
 /// The grants the `legacy_v1` migration mapping derives from a workspace's
 /// provider columns and pending sources, for offline tests that describe a
 /// channel with those columns. `src/pilot/grants.rs` checks this against
-/// the SQL mapping.
+/// the SQL mapping. The mapping still derives a `datadog` row from the
+/// retired `datadog_site` column of old installations; Hoot no longer reads
+/// that column or bundles the plugin, so this fixture leaves it out.
 pub fn granted(mut w: Workspace) -> Workspace {
     let grant = |plugin: &str, operation, resource: Value, caps: &[&str], revision| Grant {
         plugin: plugin.into(),
@@ -859,10 +860,6 @@ pub fn granted(mut w: Workspace) -> Workspace {
     if !w.github_owner.is_empty() {
         let owner = json!({ "owner": w.github_owner });
         grants.push(grant("github", Access::Read, owner, &["github"], 1));
-    }
-    if !w.datadog_site.is_empty() {
-        let site = json!({ "site": w.datadog_site });
-        grants.push(grant("datadog", Access::Read, site, &["datadog"], 1));
     }
     w.grants = sqlx::types::Json(grants);
     w

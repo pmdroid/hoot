@@ -31,11 +31,36 @@ async fn sdk_tools_keep_host_policy_confirmation_and_revocation_across_instances
     let mut p = Pilot::new(db).await?;
     p.app.tools = Arc::new(Catalog::parse(&text)?);
     p.connected().await?;
+    // The test-only `signals` source has no setup: install its planner and
+    // grant it to C1 directly, as an admin's approval would.
+    let payload = crate::broker::bundled_source("signals")
+        .unwrap()
+        .source
+        .as_bytes();
+    sqlx::query(
+        "WITH fixture AS (
+            INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
+            VALUES ('T1','signals',encode(sha256($1),'hex'),$1,'fixture','1','embedded',true,'{}')
+            RETURNING team_id,plugin_id,digest)
+         INSERT INTO plugin_installations SELECT team_id,plugin_id,digest,1,1,'enabled' FROM fixture",
+    )
+    .bind(payload)
+    .execute(&p.app.db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO channel_grants (team_id, generation, channel, scope_revision, plugin_id,
+             connection_id, operation, resource, capabilities, connection_revision, approved)
+         SELECT team_id, generation, channel, scope_revision, 'signals', 'shared', 'read',
+             '{}', '{signals}', 1, true
+         FROM channel_settings WHERE channel = 'C1'",
+    )
+    .execute(&p.app.db)
+    .await?;
 
     // Reads run through worker::query with the stored credentials and policy.
     p.providers.choices.lock().unwrap().push_back(batch(&[
         (
-            "datadog_recent_errors",
+            "signals_recent_errors",
             json!({"query":"timeout","minutes":30}),
         ),
         ("linear_find_issues", json!({"query":"timeout"})),
@@ -45,7 +70,7 @@ async fn sdk_tools_keep_host_policy_confirmation_and_revocation_across_instances
         let prompts = p.providers.prompts.lock().unwrap();
         let names = offered(&prompts[0]);
         assert!(!names.contains(&"discover_tools".to_owned()));
-        for name in ["datadog_recent_errors", "linear_find_issues"] {
+        for name in ["signals_recent_errors", "linear_find_issues"] {
             assert!(names.iter().any(|n| n == name), "{name}");
         }
         for legacy in ["linear_search_issue_titles", "linear_get_issue"] {
@@ -55,7 +80,7 @@ async fn sdk_tools_keep_host_policy_confirmation_and_revocation_across_instances
         assert_eq!(
             names
                 .iter()
-                .filter(|n| *n == "datadog_list_alerting_monitors")
+                .filter(|n| *n == "signals_list_alerting_monitors")
                 .count(),
             1
         );
@@ -65,9 +90,10 @@ async fn sdk_tools_keep_host_policy_confirmation_and_revocation_across_instances
         assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret"));
     }
     let calls = |p: &Pilot| p.providers.calls.lock().unwrap().clone();
+    // The signals fixture runs locally; only Linear reaches a provider.
     assert_eq!(
         calls(&p).iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
-        ["datadog", "linear"]
+        ["linear"]
     );
 
     // A declared write is still a draft until the requester confirms it.
@@ -187,7 +213,7 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
             .iter()
             .any(|n| n.starts_with("linear_"))
     );
-    assert!(instructions(2).contains("- datadog/datadog: "));
+    assert!(instructions(2).contains("- sentry/sentry: "));
     Ok(())
 }
 
@@ -196,10 +222,7 @@ async fn bundled_catalog_follows_the_channel_across_replicas(db: PgPool) -> Resu
 async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Result<()> {
     let p = Pilot::new(db).await?;
     p.connected().await?;
-    let read = (
-        "datadog_search_logs",
-        json!({"query":"timeout","minutes":30}),
-    );
+    let read = ("sentry_list_issues", json!({"minutes":30}));
     let draft = (
         "linear_add_comment",
         json!({"identifier":"ENG-42","body":"Please review"}),
@@ -223,18 +246,15 @@ async fn malformed_batch_cannot_stage_a_write_or_replay_a_read(db: PgPool) -> Re
         .unwrap()
         .extend([invalid, batch(&[read, draft])]);
     p.ask(1, "U1", "Check and comment").await?;
-    assert!(p.providers.reads.lock().unwrap().is_empty());
+    assert_eq!(p.providers.reads.lock().unwrap().len(), 1);
     let prompts = p.providers.prompts.lock().unwrap();
-    // The first request loads the three guides the batch needs.
+    // The first request loads the guides the batch needs.
     let replay = prompts[2]["messages"].to_string();
     assert!(replay.contains("batch_skipped"));
     assert!(!replay.contains("Please review"));
     assert_eq!(p.slack.sent.lock().unwrap().len(), 1);
     let calls = p.providers.calls.lock().unwrap();
-    assert_eq!(
-        *calls,
-        [("datadog".into(), false), ("linear".into(), false)]
-    );
+    assert_eq!(*calls, [("linear".into(), false)]);
     Ok(())
 }
 

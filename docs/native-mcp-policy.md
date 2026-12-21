@@ -2,7 +2,7 @@
 
 A connection policy lets an administrator express, on a native MCP
 connection, the argument and result checks that the bundled GitHub, Linear,
-Sentry and Datadog plugins enforce in code. Argument rules apply to every
+Sentry and (now retired) Datadog plugins enforce in code. Argument rules apply to every
 approved tool, reads and writes. Result rules apply to reads; a write's
 result is always released through a fixed text window (see
 [Writes](#writes)). A policy cannot mark a tool read-only, turn on writes or
@@ -221,12 +221,13 @@ environment:
 ```
 
 **Dropping log bodies (Datadog).** Release log metadata without the message
-bodies or attributes:
+bodies or attributes. The pointers depend on the result shape the server
+returns, so check a real result in staging before relying on them:
 
 ```json
 {
   "tools": {
-    "search_logs": {
+    "search_datadog_logs": {
       "result": { "drop": ["/logs/*/message", "/logs/*/attributes"] }
     }
   }

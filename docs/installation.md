@@ -184,7 +184,7 @@ will use its bundled defaults again, including previously disabled ones.
 
 ### Upgrading to channel grants
 
-Migration 0016 adds the channel_grants table. Each row grants one channel read or write access to one plugin connection, limited to a resource such as a Sentry project or Datadog site. Access checks, tool offers, credential loads and audit entries use these rows. Hoot no longer checks provider columns or pending-source lists.
+Migration 0016 adds the channel_grants table. Each row grants one channel read or write access to one plugin connection, limited to a resource such as a Sentry project or GitHub owner. Access checks, tool offers, credential loads and audit entries use these rows. Hoot no longer checks provider columns or pending-source lists.
 
 - The migration backfills grants from the existing provider settings of every channel. Approved sources stay approved, pending sources stay pending, and no channel gains access. OAuth grants, refresh tokens, GitHub installations, environment fallbacks and active channels are unchanged. Nobody needs to reconnect.
 - Settings still save to the existing columns. Database triggers rebuild the matching grants in the same transaction, so a replica on the previous build and one on the new build always see the same access.
@@ -257,7 +257,7 @@ If a reverse proxy terminates HTTPS, forward requests to the loopback address, p
 1. Follow [Set up Slack](slack.md) for the app, scopes, redirect URL and all eight `SLACK_` variables. The bot token, app-level token and sign-in client secret serve different purposes.
 2. Run `hoot check`. It checks database migrations, the Slack bot and saved credentials. A fresh Socket Mode installation also checks the Socket Mode handshake. A passed check still requires a browser login to verify the redirect and sign-in credentials.
 3. Start one instance with `hoot serve`. Open `HOOT_PUBLIC_URL`. Choose **Sign in with Slack** as an active Slack workspace owner or admin and confirm **Claim ownership**. Hoot starts paused.
-4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one data source. Choose an installed plugin or a bundled app such as [GitHub](github.md), [Sentry](sentry.md), [Linear](linear.md) or [Datadog](datadog.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected regional API site for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
+4. In **Apps**, [set up OpenRouter](openrouter.md) and at least one data source. Choose an installed plugin or a bundled app such as [GitHub](github.md), [Sentry](sentry.md) or [Linear](linear.md), or a native MCP server such as [Datadog](datadog.md). Allow outbound HTTPS to the connected services, including `github.com` and `api.github.com` for GitHub, `api.linear.app` for Linear and the selected `mcp.<site>` endpoint for Datadog. Tests expire after five minutes or a restart. Saving a key does not activate replies.
 5. Invite Hoot to each channel. Open the setup link or **Activation → Add channel**, verify the channel and select its sources. Select **Activate Hoot**. OpenRouter can charge for setup probes and answers.
 
 Under **Share with this channel**, installed plugins start at **Not shared**.
@@ -269,7 +269,7 @@ and proposals in that channel.
 
 ## 5. Verify and operate
 
-Use `@Hoot sentry 30m`, `@Hoot linear ENG-42` with a real issue key, or `@Hoot datadog` for a connected source in the selected channel. Check for an addressed reply under that message. Have a teammate ask a follow-up in the same thread. Each thread has its own context. Shared replies are visible to everyone who can read channel history. Avoid posting credentials or private data.
+Use `@Hoot sentry 30m` or `@Hoot linear ENG-42` with a real issue key for a connected source in the selected channel. Check for an addressed reply under that message. Have a teammate ask a follow-up in the same thread. Each thread has its own context. Shared replies are visible to everyone who can read channel history. Avoid posting credentials or private data.
 
 **Pause Hoot** stops questions and blocks pending answers everywhere. **Pause this channel** affects one channel. Setup links can still be sent on invitation. It cannot recall posts already sent to Slack. A model change applies to new questions. Replacing a credential or changing the source requires another activation. Changing startup environment variables requires restarting the process.
 
@@ -413,7 +413,7 @@ Inside a run, the agent, the bundled plugins and the provider clients log the st
 
 | Event | What it shows |
 | --- | --- |
-| `agent.scope` | Capabilities of the channel's approved grants, such as `datadog:datadog,linear:linear,linear:writer`. A missing capability explains a missing tool. |
+| `agent.scope` | Capabilities of the channel's approved grants, such as `linear:linear,linear:writer,sentry:sentry`. A missing capability explains a missing tool. |
 | `agent.tools` | Tools offered to the model, or `outcome="none"` with `text_only_route`, `explicit_lookup` or `evidence_preloaded`. |
 | `model.call` | Each model attempt: `turn`, `attempt`, `phase`, actual token `output_cap`, `tool_calls`, `finish`, and the budgets left after it: `requests_left` model requests and `calls_left` tool calls. A rejected attempt adds a reason. A local limit is `tool_budget` (too many tool calls), `call_budget` (too many model requests), `token_budget` or `cost_budget`. A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object`, `schema`, or for HTML mockups `unsupported_tag`, `oversize`, `unbalanced`, `unsupported_attribute`, `unsafe_style`, `unsafe_stylesheet`, `oversize_stylesheet`, `screen`, `alt_text`, `too_deep`, `empty` or `no_markup`. Errors use `model_error` or `model_temporary`. |
 | `agent.budget` | A local limit was reached: `limit` (`tool_calls`, `model_requests`, `input_tokens`, `output_tokens` or `cost` in hundredths of a cent), `used`, `max`, the `requests` and `tool_calls` so far, and `outcome="synthesizing"` or `outcome="stopped"`. |
@@ -463,14 +463,14 @@ Hoot uses existing evidence for identical reads and checks current access before
 
 If instead `agent.run` shows `reason="model_chose_no_tools"`, the model answered without calling the tool. `model.call outcome="rejected" reason="invalid_arguments" tool="linear_list_projects"` means Hoot refused the arguments before anything ran. `reason="graphql_errors"` or `reason="unauthorized" status=401` on `provider.request` means Linear refused the request.
 
-**Example: a Datadog search timed out.**
+**Example: an installed plugin's search timed out.**
 
 ```text
-INFO …:agent: retrying temporary provider failure event="provider.retry" provider="datadog" operation="request" attempt=1 decision="retry" reason="timeout" delay_ms=298
-INFO …:agent: retrying temporary provider failure event="provider.retry" provider="datadog" operation="request" attempt=2 decision="retry" reason="timeout" delay_ms=442
-WARN …:agent: giving up on temporary provider failure event="provider.retry" provider="datadog" operation="request" attempt=3 decision="give_up" reason="timeout" limit="attempts"
-WARN …:agent: provider request event="provider.request" provider="datadog" operation="logs" outcome="error" reason="timeout" replayable=true elapsed_ms=37011 hint="provider slow or unavailable, retry later"
-WARN …:agent: tool call event="tool.call" tool="datadog_search_logs" turn=1 outcome="unavailable" reason="provider_failed" elapsed_ms=37020
+INFO …:agent: retrying temporary provider failure event="provider.retry" provider="acme" operation="request" attempt=1 decision="retry" reason="timeout" delay_ms=298
+INFO …:agent: retrying temporary provider failure event="provider.retry" provider="acme" operation="request" attempt=2 decision="retry" reason="timeout" delay_ms=442
+WARN …:agent: giving up on temporary provider failure event="provider.retry" provider="acme" operation="request" attempt=3 decision="give_up" reason="timeout" limit="attempts"
+WARN …:agent: provider request event="provider.request" provider="acme" operation="logs" outcome="error" reason="timeout" replayable=true elapsed_ms=37011 hint="provider slow or unavailable, retry later"
+WARN …:agent: tool call event="tool.call" tool="acme_search_logs" turn=1 outcome="unavailable" reason="provider_failed" elapsed_ms=37020
 ```
 
 **Example: the model failed.** Temporary failures are retried, then the run ends:

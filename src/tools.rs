@@ -123,7 +123,6 @@ pub struct Mode {
 fn connections() -> Vec<&'static str> {
     [
         "sentry",
-        crate::settings::regional_id(),
         crate::providers::connection::id(),
         "github",
     ]
