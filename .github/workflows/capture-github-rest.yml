@@ -18,10 +18,12 @@ jobs:
       - run: npm ci && npm ci --prefix packages/sdk
       - name: Print formatted patch and recoverable test evidence
         run: |
-          npx oxfmt plugins/github src/broker/approved.json
+          npx oxfmt $(git diff --name-only --diff-filter=AM HEAD^1 HEAD -- 'plugins/github/*.ts')
           git diff -- plugins/github src/broker/approved.json
-          bun test plugins/host-boundary.test.ts plugins/github
+          set -o pipefail
+          bun test plugins/host-boundary.test.ts plugins/github 2>&1 | tee "$RUNNER_TEMP/github-rest-tests.txt"
       - name: Compute reviewed embedded bundle digest
+        if: success() || failure()
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/bundle"

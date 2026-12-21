@@ -371,7 +371,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
         requireValue(fullSha(sha));
         if (typeof ref === "string" && revision(ref)) requireValue(sha.startsWith(ref.toLowerCase()));
       }
-      if (!steps.length) return call("contents_rest", { ...base, path: args.path }, { ref: sha });
+      if (!steps.length) return call("contents", { ...base, path: args.path }, { ref: sha });
       requireValue(steps.length === 1);
       return project(op, excerpt(steps[0], args), { ...args, owner, start: args.start_line ?? 1 });
     }
@@ -481,7 +481,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           return call(op, { ...base, range: args.base + "..." + args.head });
         case "search":
           return call(
-            "search_rest",
+            "search",
             {},
             { q: args.query + " repo:" + full, per_page: 10 },
           );
@@ -540,7 +540,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           );
         case "comments":
           return call(
-            "comments_rest",
+            "comments",
             { ...base, number },
             { per_page: 20, page: commentsPage },
           );
@@ -550,7 +550,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           return call(op, base, { state: milestonesState, per_page: 30 });
         case "reviews":
           return call(
-            "reviews_rest",
+            "reviews",
             { ...base, number },
             { per_page: 30, page: reviewsPage },
           );
@@ -563,7 +563,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
         case "releases":
           return call(op, base, { per_page: 30, page: releasesPage });
         case "release_tag":
-          return call("release_tag_rest", { ...base, tag: args.tag });
+          return call("release_tag", { ...base, tag: args.tag });
         case "tag_commit":
           return call(op, { ...base, ref: "tags/" + args.tag });
         case "environments":
@@ -582,16 +582,16 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           );
         case "pulls":
         case "issues":
-          return call(`${op}_rest`, base, {
+          return call(op, base, {
             state: args.state ?? "open",
             sort: "updated",
             per_page: 20,
           });
         case "files":
-          return call("files_rest", { ...base, number }, { per_page: 20 });
+          return call("files", { ...base, number }, { per_page: 20 });
         case "issue":
         case "pull":
-          return call(`${op}_rest`, { ...base, number });
+          return call(op, { ...base, number });
         default:
           throw new Error("Unknown read");
       }

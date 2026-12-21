@@ -144,7 +144,7 @@ test("issue search validates windows, rejects unknown repositories, and comments
   const commentsCall = run("comments", { number: 17, page: 2 }, []);
   if (!("call" in commentsCall)) throw new Error("expected comments call");
   expect(commentsCall.call).toMatchObject({
-    operation: "comments_rest",
+    operation: "comments",
     params: { owner: "acme", repo, number: 17 },
     query: { page: 2, per_page: 20 },
     body: null,

@@ -132,7 +132,7 @@ test("reviews preserve distinct states and redact excerpts", () => {
   const call = run("reviews", { number: 42, page: 2 });
   if (!("call" in call)) throw new Error("expected reviews call");
   expect(call.call).toMatchObject({
-    operation: "reviews_rest",
+    operation: "reviews",
     params: { owner: "acme", repo, number: 42 },
     query: { page: 2, per_page: 30 },
     body: null,

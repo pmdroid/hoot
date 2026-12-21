@@ -112,7 +112,7 @@ test("App file reads use REST at the resolved commit and reject unsafe responses
   });
   expect(run("contents", args, [membership, { sha }])).toMatchObject({
     call: {
-      operation: "contents_rest",
+      operation: "contents",
       params: { owner: "acme", repo: "hoot", path: args.path },
       query: { ref: sha },
       body: null,
@@ -167,7 +167,7 @@ test("a frame resolves at the deployed revision after main moves", () => {
   const step = run("contents", args, [listing]);
   if (!("call" in step)) throw new Error("expected file request");
   expect(step.call).toMatchObject({
-    operation: "contents_rest",
+    operation: "contents",
     params: { owner: "acme", repo, path: frame.path },
     query: { ref: deployed },
   });
@@ -658,7 +658,7 @@ test("all former hosted reads use REST after the App membership check", () => {
   ] as const) {
     expect(run(op, args, [])).toMatchObject({ call: { operation: "repositories" } });
     expect(run(op, args, [membership])).toMatchObject({
-      call: { operation: op + "_rest", body: null },
+      call: { operation: op, body: null },
     });
     expect(() => run(op, args, [{ repositories: [{ owner: { login: "acme" }, name: "other" }] }])).toThrow();
   }
@@ -675,7 +675,7 @@ test("OAuth retains its REST reads and membership check", () => {
   const userRepos = { repositories: [{ owner: { login: "acme" }, name: "hoot" }] };
   const step = run("pull", { repo, number: 42 }, [installations, userRepos], "oauth") as any;
   expect(step.call).toMatchObject({
-    operation: "pull_rest",
+    operation: "pull",
     params: { owner: "acme", repo, number: 42 },
     query: {},
   });
