@@ -1094,6 +1094,37 @@ test("operator-configured independent reviewer is visible without changing the p
   await expect(page.getByText("Currently saved: " + flash.id, { exact: true })).toBeVisible();
 });
 
+test("an admin picks the image model and sees the spend limits", async ({ page, api }) => {
+  api.role = "admin";
+  const off = {
+    ...live,
+    image_generation: { model: null, price_cap_micro_usd: 100_000, per_channel_per_day: 20 },
+  };
+  const picked = {
+    ...off,
+    revision: 5,
+    image_generation: { ...off.image_generation, model: "maker/painter" },
+  };
+  api.settings = off;
+  api.expectPost("models", {}, { models });
+  api.expectPost("image-models", {}, { models: [{ id: "maker/painter", name: "Painter" }] });
+  api.expectPost("settings/image-model", { revision: 4, model: "maker/painter" }, picked);
+  api.expectPost("models", {}, { models }); // Primary picker after saving.
+
+  await page.setViewportSize(desktopViewport);
+  await page.goto("/?settings=intelligence");
+  const images = page.getByRole("region", { name: "Image generation" });
+  await expect(images.getByText("Currently off. No image model is picked.")).toBeVisible();
+  await expect(images.getByText(/up to \$0\.10 for one picture, and 20 pictures/)).toBeVisible();
+  await images.getByRole("button", { name: "Choose an image model" }).click();
+  const model = images.getByRole("combobox", { name: "Image model" });
+  await expect(model).toHaveValue("");
+  await expect(images.getByRole("button", { name: "Save image model" })).toBeDisabled();
+  await model.selectOption("maker/painter");
+  await images.getByRole("button", { name: "Save image model" }).click();
+  await expect(images.getByText(/Currently using/)).toContainText("maker/painter");
+});
+
 test("independent reviewer is off by default", async ({ page, api }) => {
   api.settings = {
     ...live,

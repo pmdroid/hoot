@@ -44,7 +44,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     channel_settings, channel_invitations, channel_grants, channel_action_policy,
     channel_action_runs, workspace_network_rules, channel_network_rules,
     plugin_credentials, plugin_settings, plugin_setup_candidates, plugin_setup_reads,
-    visual_artifacts, plugin_oauth_state, plugin_oauth_clients, plugin_grants,
+    visual_artifacts, image_generations, plugin_oauth_state, plugin_oauth_clients, plugin_grants,
     plugin_write_receipts, plugin_workers, memory_documents, memory_dm_receipts,
     mcp_context, mcp_skill_snapshots TO hoot_app;
 
@@ -202,6 +202,19 @@ Migration 0020 adds the visual_artifacts table. Each row is one version of a req
 
 Reapply the database grants above, which now include visual_artifacts, before serving traffic. Reinstall the Slack app with the optional `files:write` and `im:write` scopes described in the [Slack guide](slack.md) to post images and send **Download HTML** files. Without them, Hoot explains that the scope is missing. To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0020_visuals.sql) with `psql -1` as the migration role before you start the older binary. Images already posted in Slack stay, but their buttons stop working.
 
+### Upgrading to image generation
+
+Migration 0089 adds an Image generation permission to channel_settings, off for every channel, an image model to workspace, empty until an admin picks one, a kind column to visual_artifacts, and the image_generations table. That table holds one row per paid image request with the channel, the model, the listed price, the reported cost and the outcome. It never holds the prompt, and rows are deleted after 30 days. The migration changes no existing row, and queued runs are unaffected.
+
+Reapply the database grants above, which now include image_generations, before serving traffic. Nothing changes in Slack until an admin picks an image model and turns the permission on for a channel, as the [Slack guide](slack.md) describes under Generated images. Two optional settings tune the spend caps, and invalid values prevent startup.
+
+| Variable | Default | Allowed |
+| --- | ---: | --- |
+| `HOOT_IMAGE_MICRO_USD` | 100000 | 1000–1000000 |
+| `HOOT_IMAGES_PER_CHANNEL_DAY` | 20 | 1–1000 |
+
+To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0089_image_generation.sql) with `psql -1` as the migration role before you start the older binary. The script deletes stored generated images and the image request rows. Images already posted in Slack stay, but their buttons stop working.
+
 ### Upgrading to the plugin access broker
 
 Migration 0021 adds three tables for plugins that declare their network access and credentials in `access.ts`: single-use OAuth state (`plugin_oauth_state`, stored only as a SHA-256 digest), encrypted OAuth grants (`plugin_grants`) and write receipts (`plugin_write_receipts`). It changes no existing table. Linear and GitHub OAuth callbacks, refresh tokens, GitHub App installations, channel grants and environment fallbacks keep working, and nobody needs to reconnect.
@@ -321,6 +334,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `run.confirm` | `confirmed`, `cancelled` or `ignored` for a proposal button or command. |
 | `check.run` | A quick check finished `ok` or was `refused` with a fixed `reason` such as `timeout`, `exception`, `busy` or `result_too_large`, and `elapsed_ms`. `unavailable` (`jail_unavailable`) means this host cannot isolate scripts, so the tool is not offered. The script and its result are never logged. |
 | `render.sandbox` | The mockup browser's sandbox test: `ready=true`, or `ready=false` with a fixed `reason` (`browser_missing`, `jail_unavailable`, `sandbox_missing`, `browser_failed`, `browser_timeout`, `unsupported_host`). Mockups fall back to a text flow until a later test passes. `render.failed` names the same reasons for one render, and `render.limit` reports a browser stopped at the memory limit. The page is never logged. |
+| `image.generate` | One image request: `made` with `bytes`, the listed price as `estimated` and the reported `cost` in micro-USD, `denied` with a fixed `reason` (`images_off`, `no_image_model`, `busy`, `price_unlisted`, `over_price_cap`, `over_daily_cap`, `too_close_to_time_limit`), `unpriced`, `refused`, `failed` or `unknown` with a fixed `cause`, or `over_price_cap` when OpenRouter reported a higher cost than the cap for a picture that was already made. The prompt and the picture are never logged. |
 | `agent.wait` | A pause inside a run finished `ok` with `elapsed_ms`, or was `refused` (`too_close_to_time_limit`, `wait_limit_reached`, `waiting_budget_spent`, `too_many_runs_waiting`, `invalid_seconds`). |
 | `slack.reply` | `sent`, `retry` (`rate_limited`), `rejected` (`slack_error` with Slack's `code`, `reply_too_long`, `stale_installation`) or `uncertain`. A truncated reply has `reason="truncated"`. |
 | `slack.receipt` | The reply was `confirmed` by the API `response` or the Slack `echo`. |
