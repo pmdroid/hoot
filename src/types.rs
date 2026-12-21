@@ -226,6 +226,11 @@ pub struct Job {
     pub(crate) choice_resume: Option<std::sync::Arc<crate::worker::resume::ResumeState>>,
     #[sqlx(skip)]
     pub paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set once this attempt has dispatched a tool or plugin call. The queue
+    /// never repeats such an attempt on its own, because a second run could
+    /// repeat a write, a prompt or a saved note.
+    #[sqlx(skip)]
+    pub(crate) acted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub part_id: Option<uuid::Uuid>,
     pub slack_parts: Option<sqlx::types::Json<Vec<Vec<String>>>>,
     #[sqlx(json)]

@@ -42,6 +42,7 @@ pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
         mcp_ticket: None,
         choice_resume: None,
         paused: Default::default(),
+        acted: Default::default(),
         claim_ms: 0,
         delay_ms: 0,
         claimed: None,
