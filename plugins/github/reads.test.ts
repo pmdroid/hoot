@@ -101,7 +101,13 @@ test("membership stops after ten complete pages, with no fallback to public sear
   expect(() => run("pull", { repo: "hoot", number: 3 }, [membership, { number: 4 }])).toThrow();
 });
 function restFile(path: string, sha: string, text: string) {
-  return { path, sha, type: "file", encoding: "base64", content: Buffer.from(text).toString("base64") };
+  return {
+    path,
+    sha,
+    type: "file",
+    encoding: "base64",
+    content: Buffer.from(text).toString("base64"),
+  };
 }
 
 test("App file reads use REST at the resolved commit and reject unsafe responses", () => {
@@ -120,7 +126,9 @@ test("App file reads use REST at the resolved commit and reject unsafe responses
   });
   const file = restFile(args.path, "c".repeat(40), "plain text");
   expect(run("contents", args, [membership, { sha }, file]).done?.data).toMatchObject({
-    path: args.path, text: "plain text\n", sha: "c".repeat(40),
+    path: args.path,
+    text: "plain text\n",
+    sha: "c".repeat(40),
   });
   for (const bad of [
     { path: "different" },
@@ -131,12 +139,20 @@ test("App file reads use REST at the resolved commit and reject unsafe responses
     { content: "??==" },
     restFile(args.path, file.sha, "ok\n-----BEGIN PRIVATE KEY-----"),
     restFile(args.path, file.sha, "bin\0ary"),
-  ]) expect(() => run("contents", args, [membership, { sha }, { ...file, ...bad }])).toThrow();
+  ])
+    expect(() => run("contents", args, [membership, { sha }, { ...file, ...bad }])).toThrow();
   expect(() => run("contents", { ...args, git_ref: "aaaaaaa" }, [membership, { sha }])).toThrow();
   for (const path of [
-    "../out", "src/.env.local", "secrets.PEM", "src/.git/config", "id_ed25519",
-    "/root", "credentials", "x\\y",
-  ]) expect(() => run("contents", { ...args, path }, [])).toThrow();
+    "../out",
+    "src/.env.local",
+    "secrets.PEM",
+    "src/.git/config",
+    "id_ed25519",
+    "/root",
+    "credentials",
+    "x\\y",
+  ])
+    expect(() => run("contents", { ...args, path }, [])).toThrow();
 });
 
 test("the SDK rejects writes or credential headers in a shared read sequence", () => {
@@ -660,13 +676,18 @@ test("all former hosted reads use REST after the App membership check", () => {
     expect(run(op, args, [membership])).toMatchObject({
       call: { operation: op, body: null },
     });
-    expect(() => run(op, args, [{ repositories: [{ owner: { login: "acme" }, name: "other" }] }])).toThrow();
+    expect(() =>
+      run(op, args, [{ repositories: [{ owner: { login: "acme" }, name: "other" }] }]),
+    ).toThrow();
   }
   const search = run("search", { repo, query: "rate limiter" }, [membership]);
   expect(search).toMatchObject({ call: { query: { q: "rate limiter repo:acme/hoot" } } });
   expect(access.origins).toEqual(["https://api.github.com"]);
   expect(access.credential).toMatchObject({
-    exchange: { origin: "https://api.github.com", route: "/app/installations/{installation}/access_tokens" },
+    exchange: {
+      origin: "https://api.github.com",
+      route: "/app/installations/{installation}/access_tokens",
+    },
   });
 });
 

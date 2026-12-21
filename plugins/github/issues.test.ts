@@ -159,8 +159,8 @@ test("issue search validates windows, rejects unknown repositories, and comments
   });
   const page = done("comments", "list_issue_comments", { number: 17, page: 2 }, [
     Array.from({ length: 20 }, (_, i) =>
-        comment(i + 1, i === 0 ? "\u0000\u0001" : `word `.repeat(130)),
-      ),
+      comment(i + 1, i === 0 ? "\u0000\u0001" : `word `.repeat(130)),
+    ),
   ]);
   expect(page.comments).toHaveLength(20);
   expect(page.comments[0].excerpt).toBe("");

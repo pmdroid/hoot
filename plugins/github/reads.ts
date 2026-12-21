@@ -369,7 +369,8 @@ export function read({ operation: op, args, results, connection }: Invocation): 
         if (!steps.length) return call("commit", { ...base, sha: target });
         sha = steps.shift()?.sha;
         requireValue(fullSha(sha));
-        if (typeof ref === "string" && revision(ref)) requireValue(sha.startsWith(ref.toLowerCase()));
+        if (typeof ref === "string" && revision(ref))
+          requireValue(sha.startsWith(ref.toLowerCase()));
       }
       if (!steps.length) return call("contents", { ...base, path: args.path }, { ref: sha });
       requireValue(steps.length === 1);
@@ -412,8 +413,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
       const pages = results.slice(i);
       requireValue(pages.length <= 4 && results.length <= 12);
       const params = { ...base, run_id: args.run_id, attempt: attNum };
-      if (!pages.length)
-        return call(op, params, { per_page: 50, page: jobsPage });
+      if (!pages.length) return call(op, params, { per_page: 50, page: jobsPage });
       let rawCount = 0;
       for (const p of pages) {
         requireValue(Array.isArray(p?.jobs));
@@ -480,11 +480,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
         case "compare":
           return call(op, { ...base, range: args.base + "..." + args.head });
         case "search":
-          return call(
-            "search",
-            {},
-            { q: args.query + " repo:" + full, per_page: 10 },
-          );
+          return call("search", {}, { q: args.query + " repo:" + full, per_page: 10 });
         case "checks":
           return call(
             op,
@@ -502,11 +498,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
         case "commit_pulls":
           return call(op, { ...base, sha: args.sha });
         case "statuses":
-          return call(
-            op,
-            { ...base, sha: args.sha },
-            { per_page: 100, page: statusesPage },
-          );
+          return call(op, { ...base, sha: args.sha }, { per_page: 100, page: statusesPage });
         case "annotations":
           return call(
             op,
@@ -539,27 +531,15 @@ export function read({ operation: op, args, results, connection }: Invocation): 
             },
           );
         case "comments":
-          return call(
-            "comments",
-            { ...base, number },
-            { per_page: 20, page: commentsPage },
-          );
+          return call("comments", { ...base, number }, { per_page: 20, page: commentsPage });
         case "labels":
           return call(op, base, { per_page: 100, page: labelsPage });
         case "milestones":
           return call(op, base, { state: milestonesState, per_page: 30 });
         case "reviews":
-          return call(
-            "reviews",
-            { ...base, number },
-            { per_page: 30, page: reviewsPage },
-          );
+          return call("reviews", { ...base, number }, { per_page: 30, page: reviewsPage });
         case "review_comments":
-          return call(
-            op,
-            { ...base, number },
-            { per_page: 100, page: threadsPage },
-          );
+          return call(op, { ...base, number }, { per_page: 100, page: threadsPage });
         case "releases":
           return call(op, base, { per_page: 30, page: releasesPage });
         case "release_tag":
@@ -575,11 +555,7 @@ export function read({ operation: op, args, results, connection }: Invocation): 
           return call(op, base, query);
         }
         case "deployment_statuses":
-          return call(
-            op,
-            { ...base, deployment_id: args.deployment_id },
-            { per_page: 100 },
-          );
+          return call(op, { ...base, deployment_id: args.deployment_id }, { per_page: 100 });
         case "pulls":
         case "issues":
           return call(op, base, {

@@ -265,7 +265,13 @@ test("line history recordings compare a range at each commit and first parent", 
     const lines = Array.from({ length: 12 }, (_, i) =>
       i + 1 === 10 ? value : `line ${i + 1}`,
     ).join("\n");
-    return { path: "src/main.rs", sha: "f".repeat(40), type: "file", encoding: "base64", content: Buffer.from(lines).toString("base64") };
+    return {
+      path: "src/main.rs",
+      sha: "f".repeat(40),
+      type: "file",
+      encoding: "base64",
+      content: Buffer.from(lines).toString("base64"),
+    };
   };
   const read = (sha: string, value: string) =>
     done("contents", "read_file", { repo, path: "src/main.rs", start_line: 10, git_ref: sha }, [
