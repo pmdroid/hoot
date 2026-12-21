@@ -147,6 +147,8 @@ jobs:
           cargo test --locked --all-features --lib -- --ignored durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt revoked_before_dispatch
       - name: Requester-only plugin choices
         run: cargo test --locked --all-features --lib -- --ignored requester_choice_continues_same_run_but_does_not_approve_the_write plugin_choice_fallback_stays_private linear_preview_keeps_project_choice_while_waiting_for_team
+      - name: Check Slack settings authorization and stale approvals
+        run: cargo test --locked --all-features --lib -- --ignored admin_response_mode_requires_confirmation participant_stops_channel_and_admin_restores_smart_by_tool slack_unlocked_member_guidance_requires_same_person
       - name: Check channel network restrictions against PostgreSQL
         run: cargo test --locked --all-features --lib -- --ignored network_restrictions
       - name: Check isolated Linear member authorization
