@@ -76,6 +76,7 @@ pub(super) struct Pause {
     attempts: usize,
     /// The live registrations and the run's offer that select each round's tools.
     select: Option<(ToolServerHandle, Arc<Offer>)>,
+    imports: Option<(Arc<Offer>, plugin::Dispatch)>,
 }
 impl Pause {
     pub(super) fn new(
@@ -88,14 +89,27 @@ impl Pause {
             notes,
             attempts,
             select,
+            imports: None,
         }
+    }
+
+    pub(super) fn guard_imports(
+        mut self,
+        offer: Arc<Offer>,
+        dispatch: Option<plugin::Dispatch>,
+    ) -> Self {
+        self.imports = dispatch.map(|dispatch| (offer, dispatch));
+        self
     }
 
     /// Rig intersects this allow-list with any other hook's, then advertises
     /// and executes only the result. Names come from the actual registrations.
-    async fn active_tools(&self) -> Option<Result<Vec<String>, ()>> {
+    async fn active_tools(&self, query: Option<String>) -> Option<Result<Vec<String>, ()>> {
         let (server, offer) = self.select.as_ref()?;
-        Some(server.tool_defs(None).await.map_err(|_| ()).map(|defs| {
+        // Rig validates every explicitly allowed name against the tools
+        // retrieved for this turn. Use the same query as its runner, then
+        // intersect eligibility without ever enabling an unretrieved alias.
+        Some(server.tool_defs(query).await.map_err(|_| ()).map(|defs| {
             defs.iter()
                 .map(|d| d.name.to_string())
                 .filter(|name| offer.active(name))
@@ -109,13 +123,31 @@ impl AgentHook for Pause {
         _: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
+        if let Some((offer, dispatch)) = &self.imports
+            && let Err(error) = offer.check_imports(dispatch).await
+        {
+            dispatch.mark_failure(error);
+            return CompletionCallAction::stop("Imported MCP reference is no longer approved");
+        }
         let mut run = AgentRun::new(event.prompt.clone())
             .with_history(event.history.iter().cloned())
             .max_turns(self.attempts);
         if matches!(run.next_step(), Ok(AgentRunStep::CallModel { .. })) {
             *self.run.lock().unwrap() = Some(run);
         }
-        match self.active_tools().await {
+        let query = self.select.as_ref().and_then(|(server, _)| {
+            if server.retrieval_keys().is_empty() {
+                return None;
+            }
+            event.prompt.rag_text().or_else(|| {
+                event
+                    .history
+                    .iter()
+                    .rev()
+                    .find_map(|message| message.rag_text())
+            })
+        });
+        match self.active_tools(query).await {
             None => CompletionCallAction::Continue,
             Some(Ok(names)) => CompletionCallAction::patch(RequestPatch::new().active_tools(names)),
             Some(Err(())) => CompletionCallAction::stop("Tool selection unavailable"),
@@ -214,6 +246,10 @@ pub(super) fn seal(
     budget: &openrouter::Budget,
     offer: &Offer,
 ) -> Option<String> {
+    if offer.imported_used() {
+        // A paused write cannot carry externally imported text into a resumed turn.
+        return None;
+    }
     let mut limits = input.limits;
     limits.duration = input.deadline.saturating_duration_since(Instant::now());
     let (run, binding) = notes.pending.take()?;

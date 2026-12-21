@@ -11,6 +11,7 @@ pub fn config() -> Config {
     Config {
         threads: Default::default(),
         limits: Default::default(),
+        review_model: None,
         team_id: "T1".into(),
         app_id: "A1".into(),
         bot_user_id: "UHOOT".into(),
@@ -71,6 +72,8 @@ pub struct FakeSlack {
     pub labels: Mutex<Vec<String>>,
     pub statuses: Mutex<Vec<(String, String, bool)>>,
     pub native_statuses: Mutex<Vec<(String, String, String)>>,
+    pub native_status_changed: tokio::sync::Notify,
+    pub status_timeout_once: AtomicBool,
     pub plan_posts: Mutex<Vec<Value>>,
     pub reject_plan: AtomicBool,
     pub reject_status: AtomicBool,
@@ -82,6 +85,9 @@ pub struct FakeSlack {
     pub direct: Mutex<Vec<(String, String, Vec<u8>)>>,
     /// Ephemeral notices: channel, user and text.
     pub ephemerals: Mutex<Vec<(String, String, String)>>,
+    pub choice_cards: Mutex<Vec<(String, String, String, Value)>>,
+    pub supports_choices: AtomicBool,
+
     /// Slack answers missing_scope for files:write.
     pub missing_files_scope: AtomicBool,
     pub external: AtomicBool,
@@ -174,6 +180,18 @@ impl Slack for FakeSlack {
     }
     async fn personal_reply(&self, channel: &str, text: &str) -> Result<()> {
         self.ephemeral(channel, "", None, text).await
+    }
+    async fn choice_prompt(&self, job: &Job, dm: &str, blocks: &Value) -> Delivery {
+        if !self.supports_choices.load(Ordering::Relaxed) {
+            return Delivery::Rejected;
+        }
+        self.choice_cards.lock().unwrap().push((
+            dm.to_owned(),
+            job.actor.clone(),
+            job.root.clone(),
+            blocks.clone(),
+        ));
+        Delivery::Sent("123.000999".into())
     }
     async fn ephemeral(
         &self,
@@ -285,6 +303,10 @@ impl Slack for FakeSlack {
             j.root.clone(),
             status.into(),
         ));
+        self.native_status_changed.notify_one();
+        if self.status_timeout_once.swap(false, Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
         ensure!(!self.reject_status.load(Ordering::Relaxed), "unsupported");
         Ok(())
     }
@@ -409,6 +431,7 @@ pub struct FakeProviders {
     pub reads: Mutex<Vec<Source>>,
     pub prompts: Mutex<Vec<Value>>,
     pub fail_issues: AtomicBool,
+    pub issue_detail_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub fail_unexpected: AtomicBool,
     pub fail_logs: AtomicBool,
     pub external: Mutex<Vec<String>>,
@@ -747,6 +770,7 @@ pub fn job(root: &str) -> Job {
         slack_parts: None,
         scheduled: false,
         mcp_ticket: None,
+        choice_resume: None,
         paused: Default::default(),
         claim_ms: 0,
         delay_ms: 0,
@@ -899,6 +923,10 @@ async fn mock_reads(app: &mut App, providers: Arc<FakeProviders>) {
             }
             "/api/0/organizations/northstar/issues/17/" => {
                 p.calls.lock().unwrap().push(("sentry".into(), false));
+                let gate = p.issue_detail_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
                 issue
             }
             "/api/0/organizations/northstar/issues/" => {

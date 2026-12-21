@@ -105,6 +105,17 @@ impl Notes {
         call: &Invocation,
         summary: crate::providers::apps::Summary,
     ) -> String {
+        self.summary_plugin_projection(app, job, call, summary, false)
+    }
+
+    pub(super) fn summary_plugin_projection(
+        &mut self,
+        app: &App,
+        job: &Job,
+        call: &Invocation,
+        summary: crate::providers::apps::Summary,
+        reviewable: bool,
+    ) -> String {
         if let Some(origin) = origin(app, call)
             && let Some(connection) = job.pinned_grants().iter().find(|grant| {
                 grant.plugin == call.plugin
@@ -133,7 +144,7 @@ impl Notes {
                 }
             }
         }
-        self.summary(summary)
+        self.summary_projection(summary, reviewable)
     }
 
     pub(crate) async fn live_public_citations(

@@ -44,6 +44,11 @@ async fn fixture(db: PgPool) -> Result<(Pilot, App, Requests)> {
                 "/v1/projects/p1/items?limit=5&state=closed" => {
                     axum::Json(json!({"items":[{"id":"a1"}]})).into_response()
                 }
+                "/v1/projects/p1/teams" => axum::Json(json!({
+                    "clarification":"Which Queue team should handle this?",
+                    "choices":[{"label":"Desktop","value":"p2"}, {"label":"Platform","value":"p1"}]
+                }))
+                .into_response(),
                 "/v1/projects/p1/detail?id=a1" => {
                     axum::Json(json!({"title":"First item"})).into_response()
                 }
@@ -490,5 +495,193 @@ async fn network_restrictions_gate_broker_transport_and_channel_deny_wins(
             .fetch_one(&p.app.db)
             .await?;
     assert!(denied >= 3);
+    Ok(())
+}
+
+async fn assert_dm_choice_waiting(db: &PgPool, id: uuid::Uuid) -> Result<()> {
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT stage='read' AND token IS NULL AND ready_at>now()
+            AND mcp_ticket IS NOT NULL AND mcp_choice IS NULL AND mcp_selected IS NULL
+            AND mcp_delivery_channel='DU1' AND mcp_message_ts='123.000999'
+         FROM queue_runs WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    assert!(
+        waiting,
+        "the original ready time, requester and DM receipt must remain pinned"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn requester_choice_continues_same_run_but_does_not_approve_the_write(
+    db: PgPool,
+) -> Result<()> {
+    let (p, _, log) = fixture(db.clone()).await?;
+    p.slack.supports_choices.store(true, Ordering::Relaxed);
+    p.slack.durable_approvals.store(true, Ordering::Relaxed);
+    choose(&p, "http_fixture_choose_team", json!({"project":"p1"}));
+    let mut event = question(1, "U1", "Create a Queue item for a team");
+    event.mention = true;
+    assert!(queue::admit(&p.app, &event).await?);
+    let first = p.take(Stage::Read).await?;
+    worker::process(&p.app, &first).await?;
+    assert_dm_choice_waiting(&db, first.id).await?;
+    let (channel, actor, root, blocks) = p.slack.choice_cards.lock().unwrap()[0].clone();
+    assert_eq!(
+        (&channel, &actor, &root),
+        (&format!("D{}", first.actor), &first.actor, &first.root)
+    );
+    assert_eq!(blocks[1]["elements"][0]["options"][1]["value"], "1");
+    assert!(!blocks.to_string().contains("\"p1\""));
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    let mut click = json!({
+        "type":"block_actions","team":{"id":"T1"},"api_app_id":"A1","user":{"id":"U2"},
+        "container":{"type":"message","is_ephemeral":false,"channel_id":"DU1","message_ts":"123.000999"},
+        "actions":[{"type":"static_select","action_id":"hoot_choose","block_id":blocks[1]["block_id"],"selected_option":{"value":"1"}}]
+    });
+    crate::slack::commit(
+        &p.app,
+        &json!({"type":"interactive","envelope_id":"choice","payload":click}),
+    )
+    .await?;
+    assert_dm_choice_waiting(&db, first.id).await?;
+    click["user"]["id"] = json!("U1");
+    click["container"]["channel_id"] = json!("C1");
+    crate::slack::commit(
+        &p.app,
+        &json!({"type":"interactive","envelope_id":"channel-click","payload":click}),
+    )
+    .await?;
+    assert_dm_choice_waiting(&db, first.id).await?;
+    assert_eq!(
+        sqlx::query_as::<_, (String, String)>("SELECT mcp_delivery_channel,mcp_message_ts FROM queue_runs WHERE id=$1 AND token IS NULL")
+            .bind(first.id).fetch_one(&db).await?,
+        ("DU1".into(),"123.000999".into())
+    );
+    // There is no dependency on an open Slack window or in-memory card state.
+    p.slack.choice_cards.lock().unwrap().clear();
+    click["container"]["channel_id"] = json!("DU1");
+    click["container"]["message_ts"] = json!("123.000998");
+    crate::slack::commit(
+        &p.app,
+        &json!({"type":"interactive","envelope_id":"choice","payload":click}),
+    )
+    .await?;
+    assert_dm_choice_waiting(&db, first.id).await?;
+    click["container"]["message_ts"] = json!("123.000999");
+    click["actions"][0]["selected_option"]["value"] = json!("p1");
+    crate::slack::commit(
+        &p.app,
+        &json!({"type":"interactive","envelope_id":"choice","payload":click}),
+    )
+    .await?;
+    assert_dm_choice_waiting(&db, first.id).await?;
+    click["actions"][0]["selected_option"]["value"] = json!("1");
+    sqlx::query(
+        "UPDATE queue_runs SET mcp_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(first.id)
+    .execute(&db)
+    .await?;
+    crate::slack::commit(
+        &p.app,
+        &json!({"type":"interactive","envelope_id":"expired-choice","payload":click}),
+    )
+    .await?;
+    assert!(
+        sqlx::query_scalar::<_, Option<i16>>("SELECT mcp_selected FROM queue_runs WHERE id=$1")
+            .bind(first.id)
+            .fetch_one(&db)
+            .await?
+            .is_none()
+    );
+    sqlx::query(
+        "UPDATE queue_runs SET mcp_until=clock_timestamp()+interval '5 minutes' WHERE id=$1",
+    )
+    .bind(first.id)
+    .execute(&db)
+    .await?;
+    crate::slack::commit(
+        &p.app,
+        &json!({"type":"interactive","envelope_id":"choice","payload":click}),
+    )
+    .await?;
+    click["actions"][0]["selected_option"]["value"] = json!("0");
+    crate::slack::commit(
+        &p.app,
+        &json!({"type":"interactive","envelope_id":"choice","payload":click}),
+    )
+    .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i16>("SELECT mcp_selected FROM queue_runs WHERE id=$1")
+            .bind(first.id)
+            .fetch_one(&db)
+            .await?,
+        1
+    );
+    choose(
+        &p,
+        "http_fixture_create",
+        json!({"project":"p1","title":"draft-canary"}),
+    );
+    let resumed = p.take(Stage::Read).await?;
+    assert_eq!(resumed.id, first.id);
+    worker::process(&p.app, &resumed).await?;
+    assert!(p.providers.prompts.lock().unwrap().iter().any(|prompt| {
+        prompt
+            .to_string()
+            .contains("Verified choice made by the requester")
+            && prompt["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("\"value\":\"p1\""))
+                })
+    }));
+    assert_eq!(*log.lock().unwrap(), ["/v1/projects/p1/teams"]);
+    // A fresh confirmation, not the option click, authorizes the write.
+    p.step(Stage::Send).await?;
+    p.confirm_private_proposal(first.id, "U1", "DU1").await?;
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["/v1/projects/p1/teams", "/v1/projects/p1/items"]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn plugin_choice_fallback_stays_private(db: PgPool) -> Result<()> {
+    let (p, _, log) = fixture(db.clone()).await?;
+    choose(&p, "http_fixture_choose_team", json!({"project":"p1"}));
+    assert!(queue::admit(&p.app, &question(1, "U1", "Create a Queue item for a team")).await?);
+    let read = p.take(Stage::Read).await?;
+    worker::process(&p.app, &read).await?;
+    let canceled: bool = sqlx::query_scalar(
+        "SELECT stage='cancelled' AND mcp_ticket IS NULL AND mcp_selected IS NULL
+         FROM queue_runs WHERE id=$1",
+    )
+    .bind(read.id)
+    .fetch_one(&db)
+    .await?;
+    assert!(
+        canceled,
+        "fallback must end this run without leaving a resumable choice"
+    );
+    assert!(p.slack.sent.lock().unwrap().is_empty());
+    let notes = p.slack.ephemerals.lock().unwrap();
+    assert!(notes.iter().any(|(c, u, text)| c == "C1"
+        && u == "U1"
+        && text.contains("Desktop")
+        && text.contains("Platform")
+        && !text.contains("p1")));
+    assert_eq!(*log.lock().unwrap(), ["/v1/projects/p1/teams"]);
     Ok(())
 }

@@ -127,6 +127,7 @@ pub struct Config {
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
     pub threads: Threads,
     pub limits: crate::limits::Policy,
+    pub(crate) review_model: Option<String>,
     pub team_id: String,
     pub app_id: String,
     pub bot_user_id: String,
@@ -184,6 +185,7 @@ impl Config {
         Ok(Self {
             threads: Threads::parse(|name| env::var_os(name))?,
             limits: crate::limits::Policy::from_env()?,
+            review_model: crate::review::parse_model(env::var_os("HOOT_REVIEW_MODEL"))?,
             database_url,
             generation,
             key,

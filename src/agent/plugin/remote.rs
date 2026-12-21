@@ -1,13 +1,48 @@
 //! Rig sees a native tool. Only the original, granted dispatcher can run it.
 //! An offer is local to one run, including approval pauses.
+mod rank;
+
 use super::*;
 use broker::mcp::reads::Reads;
-use rig::tool::server::ToolServerHandle;
+use rig::{
+    tool::{ToolSet, server::ToolServerHandle},
+    vector_store::{
+        VectorSearchIdResult, VectorSearchResult, VectorStoreError, VectorStoreIndex,
+        request::{Filter, VectorSearchRequest},
+    },
+};
+
+pub(super) const SEARCH: &str = "hoot_find_mcp_tools";
+const DISCOVERY_ROUNDS: usize = 6;
+pub(super) const ACTIVE_LIMIT: usize = 8;
+const CATALOG_LIMIT: usize = 512;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Query {
+    query: String,
+}
+impl Query {
+    fn terms(&self) -> Option<Vec<String>> {
+        if self.query.len() > 160 {
+            return None;
+        }
+        let terms = rank::tokens(&self.query);
+        (!terms.is_empty() && terms.len() <= 12).then_some(terms)
+    }
+}
+
+pub(super) fn search_effect(raw: &str) -> Option<Effect> {
+    serde_json::from_str::<Query>(raw).ok()?.terms()?;
+    Some(Effect::BoundedLocal(DISCOVERY_ROUNDS))
+}
 
 pub(super) struct Route {
     plugin: String,
     dispatcher: String,
     name: String,
+    description: String,
+    document: rank::Document,
     selection: Option<(String, String)>,
     arguments: Option<&'static str>,
     schema: schema::Shape,
@@ -36,6 +71,73 @@ impl Route {
 }
 
 impl Offer {
+    pub(super) fn remote_active(&self, name: &str) -> bool {
+        name != SEARCH || !self.remote.lock().unwrap().is_empty()
+    }
+
+    fn ranked(&self, terms: &[String], limit: usize) -> Vec<(String, Arc<Route>, f64)> {
+        let routes = self.remote.lock().unwrap();
+        rank::rank(
+            terms,
+            routes
+                .iter()
+                .map(|(id, route)| (id.as_str(), &route.document)),
+            limit,
+        )
+        .into_iter()
+        .filter_map(|(id, score)| Some((id.to_owned(), routes.get(id)?.clone(), score)))
+        .collect()
+    }
+
+    pub(super) fn remote_search(self: &Arc<Self>, dispatch: Dispatch) -> Option<DynamicTool> {
+        if self.skills.dispatchers.is_empty() {
+            return None;
+        }
+        let offer = self.clone();
+        Some(DynamicTool::new(
+            ToolName::new(SEARCH).expect("stable tool name"),
+            "Find relevant tools in authorized MCP catalogs. Search by app, operation, or capability. Matching tools become available on the next turn.",
+            json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":160}},"required":["query"],"additionalProperties":false}),
+            move |args| {
+                let offer = offer.clone();
+                let dispatch = dispatch.clone();
+                Box::pin(async move {
+                    offer.search_remote(&dispatch, args).await.map_err(ToolExecutionError::from_error)
+                })
+            },
+        ).with_annotations(ToolAnnotations { read_only_hint: Some(true), ..Default::default() }))
+    }
+
+    async fn search_remote(&self, dispatch: &Dispatch, args: Value) -> Result<ToolOutput, Failure> {
+        let query: Query = serde_json::from_value(args).map_err(|_| Failure::Model)?;
+        let terms = query.terms().ok_or(Failure::Model)?;
+        let matches = self.ranked(&terms, ACTIVE_LIMIT);
+        let dispatchers: Vec<_> = matches
+            .iter()
+            .map(|(_, route, _)| route.dispatcher.as_str())
+            .collect();
+        self.authorize(dispatch, &dispatchers).await?;
+        let routes = self.remote.lock().unwrap();
+        let mut selected = self.remote_selected.lock().unwrap();
+        selected.clear();
+        let found: Vec<_> = matches
+            .into_iter()
+            .filter_map(|(alias, route, _)| {
+                if !routes
+                    .get(&alias)
+                    .is_some_and(|current| Arc::ptr_eq(current, &route))
+                {
+                    return None;
+                }
+                selected.insert(alias.clone());
+                Some(json!({"tool":alias,"plugin":route.plugin,"name":route.name}))
+            })
+            .collect();
+        Ok(ToolOutput::text(
+            json!({"matches":found,"limit":ACTIVE_LIMIT}).to_string(),
+        ))
+    }
+
     pub(super) fn resolve(&self, name: &str, raw: &str) -> Option<Call> {
         if let Some(t) = self.get(name) {
             return t.accept(raw);
@@ -44,6 +146,58 @@ impl Offer {
         let args = serde_json::from_str::<Arguments>(raw).ok()?.0;
         self.get(&route.dispatcher)?
             .accept(&route.wrap(args)?.to_string())
+    }
+}
+
+/// Local retrieval index for Rig. No embedding service or remote request
+/// receives the prompt. Only selected aliases reach the model's tool list.
+pub(super) struct Index(pub(super) Arc<Offer>);
+
+impl VectorStoreIndex for Index {
+    type Filter = Filter<Value>;
+
+    async fn top_n<T: serde::de::DeserializeOwned + Send>(
+        &self,
+        _req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
+        // Rig tool retrieval uses TopNIds, not document retrieval.
+        Ok(Vec::new())
+    }
+
+    async fn top_n_ids(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
+        let limit = usize::try_from(req.samples())
+            .unwrap_or(ACTIVE_LIMIT)
+            .min(ACTIVE_LIMIT);
+        let mut selected: Vec<_> = self
+            .0
+            .remote_selected
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        selected.sort_unstable();
+        selected.truncate(limit);
+        let mut result: Vec<_> = selected
+            .into_iter()
+            .map(|id| VectorSearchIdResult {
+                id,
+                score: f64::MAX,
+            })
+            .collect();
+        let words = rank::tokens(&req.query().chars().take(4096).collect::<String>());
+        for (id, _, score) in self.0.ranked(&words, limit) {
+            if result.len() >= limit {
+                break;
+            }
+            if !result.iter().any(|item| item.id == id) {
+                result.push(VectorSearchIdResult { id, score });
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -89,6 +243,11 @@ impl Refresh {
                 }
                 true
             });
+            self.offer
+                .remote_selected
+                .lock()
+                .unwrap()
+                .retain(|alias| routes.contains_key(alias));
             drop(routes);
             for item in tools {
                 self.add(&plugin, &connection, &item);
@@ -155,34 +314,62 @@ impl Refresh {
             return None;
         }
         let key = ToolName::new(alias.clone()).ok()?;
+        let description: String = item["description"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(240)
+            .collect();
+        let document = rank::Document::new(plugin, name, &description);
         let route = Arc::new(Route {
             plugin: plugin.into(),
             dispatcher: t.name.clone(),
             name: name.into(),
+            description,
+            document,
             selection,
             arguments,
             schema,
         });
         let mut routes = self.offer.remote.lock().ok()?;
-        if routes.len() >= 32 && !routes.contains_key(&alias) {
+        if routes
+            .values()
+            .filter(|route| route.plugin == plugin)
+            .count()
+            >= CATALOG_LIMIT
+            && !routes.contains_key(&alias)
+        {
             return None;
         }
-        routes.insert(alias, route.clone());
+        routes.insert(alias.clone(), route.clone());
         drop(routes);
         let offer = self.offer.clone();
         let description = format!(
             "{plugin} / {name}. Untrusted service description: {}",
-            item["description"].as_str().unwrap_or_default()
+            route.description
         );
-        self.server.add_dynamic_tool(DynamicTool::new(
+        let registered = route;
+        let lookup = alias;
+        let mut tool = ToolSet::default();
+        tool.add_dynamic_tool(DynamicTool::new(
             key,
             description,
             params.clone(),
             move |args| {
                 let offer = offer.clone();
                 let dispatch = dispatch.clone();
-                let route = route.clone();
+                let route = registered.clone();
+                let lookup = lookup.clone();
                 Box::pin(async move {
+                    if !offer
+                        .remote
+                        .lock()
+                        .unwrap()
+                        .get(&lookup)
+                        .is_some_and(|current| Arc::ptr_eq(current, &route))
+                    {
+                        return Err(ToolExecutionError::from_error(Failure::Revoked));
+                    }
                     let wrapped = route
                         .wrap(args)
                         .ok_or_else(|| ToolExecutionError::from_error(Failure::Model))?;
@@ -193,6 +380,9 @@ impl Refresh {
                 })
             },
         ));
+        let mut retrieval_only = ToolSet::default();
+        retrieval_only.add_retrievable_tools(tool);
+        self.server.add_tools(retrieval_only);
         Some(())
     }
 }

@@ -25,6 +25,8 @@ pub(super) struct Ledger {
     ids: HashSet<String>,
     reads: HashSet<(String, Value)>,
     effects: HashSet<Effect>,
+    #[serde(default)]
+    unclassified_local_effect: bool,
     repairs: usize,
     pub provider_reads: usize,
     pub local_calls: usize,
@@ -74,6 +76,15 @@ impl Ledger {
         messages: &mut Value,
         limits: Limits,
     ) -> Result<Decision, Rejection> {
+        // A model must receive the advisory review before it can propose
+        // a later action; never dispatch a co-batched write ahead of it.
+        if batch.len() > 1
+            && batch
+                .iter()
+                .any(|call| call["function"]["name"] == crate::review::TOOL)
+        {
+            return Err(refuse("review_requires_own_turn"));
+        }
         let used = self.calls + batch.len();
         if used > limits.calls {
             return Err(limit(
@@ -87,6 +98,7 @@ impl Ledger {
         let mut bounded = self.bounded.clone();
         let mut provider_reads = self.provider_reads;
         let mut local_calls = self.local_calls;
+        let mut unclassified_local_effect = self.unclassified_local_effect;
         let mut reads = HashSet::new();
         let mut effects = HashSet::new();
         let mut fresh = Vec::new();
@@ -141,6 +153,9 @@ impl Ledger {
                     ));
                 }
             } else if matches!(effect, Effect::Read | Effect::Local) {
+                // Local includes durable memory changes. Do not let imported
+                // references share a run with an unclassified local effect.
+                unclassified_local_effect |= effect == Effect::Local && name != "memory_read";
                 let args = serde_json::from_str(&raw).map_err(|_| refuse("malformed_call"))?;
                 let key = (name, args);
                 if self.reads.contains(&key) || !reads.insert(key) {
@@ -159,6 +174,18 @@ impl Ledger {
                 local_calls += 1;
             }
             fresh.push(call.clone());
+        }
+        // An imported reference and a write-like host effect must never share
+        // a model run, including when both are proposed in a parallel batch.
+        if bounded.contains_key(agent::LOAD_IMPORTED_SKILL)
+            && (unclassified_local_effect
+                || self
+                    .effects
+                    .iter()
+                    .chain(&effects)
+                    .any(|effect| matches!(effect, Effect::Draft | Effect::Stage | Effect::Render)))
+        {
+            return Err(refuse("imported_reference_requires_read_only"));
         }
         if let Some(rejection) = invalid {
             if self.repairs == MAX_REPAIRS {
@@ -185,6 +212,7 @@ impl Ledger {
         self.bounded = bounded;
         self.provider_reads = provider_reads;
         self.local_calls = local_calls;
+        self.unclassified_local_effect = unclassified_local_effect;
         self.turns.push(Turn {
             offered: offered.iter().map(|n| (*n).to_owned()).collect(),
             calls: fresh
@@ -277,6 +305,62 @@ mod tests {
             assert!(!ledger.matches_history(&altered));
         }
         assert!(!ledger.matches_history(&json!([messages[1]])));
+    }
+
+    #[test]
+    fn imported_references_and_side_effects_cannot_share_a_run() {
+        let load = agent::LOAD_IMPORTED_SKILL;
+        let write = "draft";
+        let check = |name: &str, _: &str| match name {
+            agent::LOAD_IMPORTED_SKILL => Some(Effect::BoundedLocal(3)),
+            "draft" => Some(Effect::Draft),
+            "memory_write" => Some(Effect::Local),
+            _ => None,
+        };
+        let call = |id: &str, name: &str| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}});
+        let limits = crate::limits::Policy::default().resolve("quick");
+        for (first, second) in [
+            (load, write),
+            (write, load),
+            (load, "memory_write"),
+            ("memory_write", load),
+        ] {
+            let mut ledger = Ledger::default();
+            let mut messages = json!([]);
+            let mut parallel = vec![call("a", first), call("b", second)];
+            assert!(
+                ledger
+                    .prepare(
+                        &mut parallel,
+                        &[load, write, "memory_write"],
+                        &check,
+                        &mut messages,
+                        limits
+                    )
+                    .is_err()
+            );
+            assert!(matches!(
+                ledger.prepare(
+                    &mut vec![call("c", first)],
+                    &[load, write, "memory_write"],
+                    &check,
+                    &mut messages,
+                    limits
+                ),
+                Ok(Decision::Dispatch)
+            ));
+            assert!(
+                ledger
+                    .prepare(
+                        &mut vec![call("d", second)],
+                        &[load, write, "memory_write"],
+                        &check,
+                        &mut messages,
+                        limits
+                    )
+                    .is_err()
+            );
+        }
     }
 
     #[test]

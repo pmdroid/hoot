@@ -29,8 +29,52 @@ pub(crate) fn policy(raw: &str) -> anyhow::Result<Policy> {
     }
     Ok(entries)
 }
+pub(super) const MAX_PAGES: usize = 16;
+const MAX_CATALOG_TOOLS: usize = 512;
+const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_CURSOR_BYTES: usize = 2048;
+
+#[derive(Default)]
+struct Pages {
+    tools: Vec<Value>,
+    cursors: BTreeSet<String>,
+    next: Option<String>,
+    bytes: usize,
+}
+
+impl Pages {
+    // Pagination state is in-memory only. Never expose a partial catalog as
+    // complete or use it as authority for a dynamic call.
+    fn append(&mut self, result: &Value) -> Option<bool> {
+        let tools = result["tools"].as_array()?;
+        let bytes = serde_json::to_vec(tools).ok()?.len();
+        self.bytes = self.bytes.checked_add(bytes)?;
+        if self.bytes > MAX_CATALOG_BYTES || self.tools.len() + tools.len() > MAX_CATALOG_TOOLS {
+            return None;
+        }
+        self.next = match result.get("nextCursor") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let cursor = value.as_str()?;
+                if cursor.is_empty()
+                    || cursor.len() > MAX_CURSOR_BYTES
+                    || self.cursors.len() + 1 >= MAX_PAGES
+                    || !self.cursors.insert(cursor.to_owned())
+                {
+                    return None;
+                }
+                Some(cursor.to_owned())
+            }
+        };
+        self.tools.extend(tools.iter().cloned());
+        Some(self.next.is_none())
+    }
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Listing {
+    #[serde(skip)]
+    pages: Option<Pages>,
     #[serde(skip)]
     metadata: Option<Value>,
     #[serde(skip)]
@@ -147,8 +191,12 @@ fn parameters(spec: &Value, depth: usize) -> Option<Value> {
 fn metadata(items: &Value) -> Value {
     use serde_json::json;
     let mut tools = vec![];
-    let mut room = 24000usize;
-    for item in items.as_array().into_iter().flatten().take(128) {
+    for item in items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_CATALOG_TOOLS)
+    {
         let Some(name) = item["name"]
             .as_str()
             .or_else(|| item["tool_name"].as_str())
@@ -194,11 +242,7 @@ fn metadata(items: &Value) -> Value {
                 tool["annotations"][key] = json!(flag);
             }
         }
-        let size = tool.to_string().len() + 1;
-        if size <= room {
-            room -= size;
-            tools.push(tool);
-        }
+        tools.push(tool);
     }
     Value::Array(tools)
 }
@@ -218,11 +262,22 @@ impl Reads {
                 tool.as_object_mut()?.remove("parameters");
             }
             entry.offers.retain(|old| old["name"] != offer["name"]);
-            if entry.offers.len() < 128 && offer["parameters"].is_object() {
+            if entry.offers.len() < MAX_CATALOG_TOOLS && offer["parameters"].is_object() {
                 entry.offers.push(offer);
             }
         }
         entry.changed = true;
+        // The cross-run cache stays small. The current run has the full set
+        // of compatible schemas and can search it without prompting for all.
+        let mut room = 24000usize;
+        data.as_array_mut()?.retain(|item| {
+            let size = item.to_string().len() + 1;
+            if size > room {
+                return false;
+            }
+            room -= size;
+            true
+        });
         Some(data)
     }
 
@@ -275,12 +330,64 @@ impl Reads {
         }
         let mut entries = self.0.lock().unwrap();
         if request["method"] == "tools/list" {
+            let cursor = request["params"].get("cursor");
+            let entry = match cursor {
+                None | Some(Value::Null) => {
+                    entries.insert(
+                        plugin.into(),
+                        Listing {
+                            pages: Some(Pages::default()),
+                            changed: true,
+                            endpoint: url.into(),
+                            connection: connection.into(),
+                            ..Default::default()
+                        },
+                    );
+                    entries.get_mut(plugin).expect("listing just inserted")
+                }
+                Some(value) => {
+                    let Some(entry) = entries
+                        .get_mut(plugin)
+                        .filter(|entry| entry.endpoint == url && entry.connection == connection)
+                    else {
+                        return;
+                    };
+                    let expected = entry.pages.as_ref().and_then(|page| page.next.as_deref());
+                    if expected.is_none() || expected != value.as_str() {
+                        return;
+                    }
+                    entry
+                }
+            };
+            let Some(mut pages) = entry.pages.take() else {
+                return;
+            };
+            match pages.append(result) {
+                Some(false) => {
+                    entry.pages = Some(pages);
+                    return;
+                }
+                Some(true) => {}
+                None => return,
+            }
+            let tools = Value::Array(pages.tools);
             // Bind a recommendation to a unique dispatcher only when the
             // server advertises both routing fields in its input schema.
-            let selectors = result["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let catalog = tools.as_array().expect("array created above");
+            let mut names = BTreeSet::new();
+            let duplicates: BTreeSet<_> = catalog
+                .iter()
+                .filter_map(|item| item["name"].as_str())
+                .filter(|name| !names.insert(*name))
+                .collect();
+            let unique = |item: &&Value| {
+                item["name"]
+                    .as_str()
+                    .is_some_and(|name| tool_name(name) && !duplicates.contains(name))
+            };
+            entry.selectors = catalog
+                .iter()
+                .filter(unique)
                 .filter_map(|item| {
                     let fields = &item["outputSchema"]["properties"];
                     let name = item["name"].as_str()?;
@@ -288,31 +395,20 @@ impl Reads {
                         .then(|| name.to_owned())
                 })
                 .collect();
-            let dispatchers = result["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            entry.dispatchers = catalog
+                .iter()
+                .filter(unique)
                 .filter_map(|item| {
                     let fields = &item["inputSchema"]["properties"];
                     let name = item["name"].as_str()?;
-                    (tool_name(name)
-                        && fields["tool_name"]["type"] == "string"
+                    (fields["tool_name"]["type"] == "string"
                         && fields["query_id"]["type"] == "string")
                         .then(|| name.to_owned())
                 })
                 .collect();
-            entries.insert(
-                plugin.into(),
-                Listing {
-                    metadata: Some(metadata(&result["tools"])),
-                    endpoint: url.into(),
-                    connection: connection.into(),
-                    dispatchers,
-                    selectors,
-                    direct: hints(&result["tools"], false),
-                    ..Default::default()
-                },
-            );
+            let names = Value::Array(catalog.iter().filter(unique).cloned().collect());
+            entry.metadata = Some(metadata(&names));
+            entry.direct = hints(&names, false);
         } else if request["method"] == "tools/call"
             && let Some(entry) = entries.get_mut(plugin)
             && entry.endpoint == url
@@ -520,6 +616,161 @@ mod tests {
         observe(list, json!({"tools":[]}));
         assert!(!allowed("Use", &args));
     }
+    fn page(reads: &Reads, endpoint: &str, connection: &str, cursor: Option<&str>, result: Value) {
+        let mut request = json!({"method":"tools/list","params":{}});
+        if let Some(cursor) = cursor {
+            request["params"]["cursor"] = json!(cursor);
+        }
+        reads.observe(
+            &Policy::new(),
+            "demo",
+            endpoint,
+            connection,
+            &request,
+            &json!({"result":result}),
+        );
+    }
+
+    const URL: &str = "https://example.org/mcp";
+
+    fn listed(name: &str) -> Value {
+        json!({"name":name,"annotations":{"readOnlyHint":true},"inputSchema":{"type":"object"}})
+    }
+
+    #[test]
+    fn catalog_publishes_both_pages_only_when_complete() {
+        let reads = Reads::default();
+        page(
+            &reads,
+            URL,
+            "shared",
+            None,
+            json!({"tools":[listed("Legacy")]}),
+        );
+        reads.take_metadata("demo").unwrap();
+        reads.updates(false);
+        page(
+            &reads,
+            URL,
+            "shared",
+            None,
+            json!({
+                "tools":[listed("Search")], "nextCursor":"next"
+            }),
+        );
+        assert!(reads.take_metadata("demo").is_none());
+        assert!(reads.updates(false)[0].2.is_empty());
+        assert!(!reads.allowed(None, "demo", "Legacy", &Value::Null, None));
+        assert!(!reads.allowed(None, "demo", "Search", &Value::Null, None));
+        page(
+            &reads,
+            URL,
+            "other",
+            Some("next"),
+            json!({"tools":[listed("WrongConnection")]}),
+        );
+        page(
+            &reads,
+            "https://other.example/mcp",
+            "shared",
+            Some("next"),
+            json!({"tools":[listed("WrongEndpoint")]}),
+        );
+        page(
+            &reads,
+            URL,
+            "shared",
+            Some("wrong"),
+            json!({"tools":[listed("WrongCursor")]}),
+        );
+        assert!(reads.take_metadata("demo").is_none());
+        page(
+            &reads,
+            URL,
+            "shared",
+            Some("next"),
+            json!({"tools":[listed("Fetch")]}),
+        );
+        let list = reads.take_metadata("demo").unwrap();
+        assert_eq!(list[0]["name"], "Search");
+        assert_eq!(list[1]["name"], "Fetch");
+        let updates = reads.updates(false);
+        assert_eq!(updates[0].2.len(), 2);
+        assert!(reads.allowed(None, "demo", "Search", &Value::Null, None));
+        assert!(reads.allowed(None, "demo", "Fetch", &Value::Null, None));
+    }
+
+    #[test]
+    fn catalog_refuses_repeated_cursors_and_ambiguous_names() {
+        let reads = Reads::default();
+        page(
+            &reads,
+            URL,
+            "shared",
+            None,
+            json!({"tools":[listed("Search")],"nextCursor":"next"}),
+        );
+        page(
+            &reads,
+            URL,
+            "shared",
+            Some("next"),
+            json!({"tools":[],"nextCursor":"next"}),
+        );
+        page(
+            &reads,
+            URL,
+            "shared",
+            Some("next"),
+            json!({"tools":[listed("Fetch")]}),
+        );
+        assert!(reads.take_metadata("demo").is_none());
+        assert!(!reads.allowed(None, "demo", "Search", &Value::Null, None));
+        page(
+            &reads,
+            URL,
+            "shared",
+            None,
+            json!({"tools":[listed("Search")],"nextCursor":"next"}),
+        );
+        page(
+            &reads,
+            URL,
+            "shared",
+            Some("next"),
+            json!({"tools":[listed("Fetch"),listed("Search")]}),
+        );
+        let list = reads.take_metadata("demo").unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["name"], "Fetch");
+        assert!(!reads.allowed(None, "demo", "Search", &Value::Null, None));
+    }
+
+    #[test]
+    fn incomplete_catalog_does_not_survive_a_durable_resume() {
+        let reads = Reads::default();
+        page(
+            &reads,
+            URL,
+            "shared",
+            None,
+            json!({"tools":[listed("Search")],"nextCursor":"private"}),
+        );
+        let snapshot = reads.snapshot(&Policy::new()).unwrap();
+        assert!(!snapshot.to_string().contains("private"));
+        let restored = Reads::default();
+        restored.restore(&Policy::new(), snapshot);
+        page(
+            &restored,
+            URL,
+            "shared",
+            Some("private"),
+            json!({"tools":[listed("Fetch")]}),
+        );
+        assert!(restored.take_metadata("demo").is_none());
+        assert!(!restored.allowed(None, "demo", "Search", &Value::Null, None));
+    }
+
     #[test]
     fn hints_require_one_trusted_listing_and_exact_selection() {
         let policy = policy(

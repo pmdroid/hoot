@@ -16,7 +16,7 @@ pub(crate) const FIXTURE_APPROVAL: &str = r#"{
   "plugins": {
     "http_fixture": {
       "origins": ["https://api.fixture.example"],
-      "operations": {"items": "read", "detail": "read", "log": "read", "search": "read", "graph": "read", "create": "write"},
+      "operations": {"items": "read", "detail": "read", "chooseTeam": "read", "log": "read", "search": "read", "graph": "read", "create": "write"},
       "text": {"log": {"redirect_hosts": ["logs.fixture.example", "*.cdn.fixture.example"], "tail_bytes": 1024}},
       "credential": {"kind": "oauth2",
         "authorization_url": "https://auth.fixture.example/oauth/authorize",
