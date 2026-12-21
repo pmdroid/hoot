@@ -283,6 +283,11 @@ export function allFields(entry: PluginEntry): SetupField[] {
 export function source(entry: PluginEntry, id: string) {
   return entry.sources.find((s) => s.id === id);
 }
+/** This connection receives workspace events and does not grant channel tools. */
+export function notificationOnly(entry?: PluginEntry): boolean {
+  return !!entry?.notification_setup && entry.notification_setup.origin_operation === undefined;
+}
+
 export function action(entry: PluginEntry, id: ActionId) {
   return entry.actions.find((a) => a.id === id);
 }

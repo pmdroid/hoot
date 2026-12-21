@@ -17,6 +17,7 @@ import {
   dependents,
   encode,
   initialValues,
+  notificationOnly,
   safeLocation,
   serialize,
   source,
@@ -853,21 +854,24 @@ function SetupForm({
             ))}
           </ol>
         </section>
-        <section className="panel pad stack" aria-labelledby="app-channels">
-          <h2 id="app-channels">Channel access</h2>
-          <p>
-            Saving never shares {entry.display_name} with a channel. Everyone in an approved channel
-            can ask about what this connection can read, so approve each channel in Activation.
-          </p>
-          <button
-            type="button"
-            className="button"
-            disabled={busy}
-            onClick={() => navigate("activation")}
-          >
-            {settings.active ? "Review channel access" : "Review activation"}
-          </button>
-        </section>
+        {!notificationOnly(entry) && (
+          <section className="panel pad stack" aria-labelledby="app-channels">
+            <h2 id="app-channels">Channel access</h2>
+            <p>
+              Saving never shares {entry.display_name} with a channel. Everyone in an approved
+              channel can ask about what this connection can read, so approve each channel in
+              Activation.
+            </p>
+            <button
+              type="button"
+              className="button"
+              disabled={busy}
+              onClick={() => navigate("activation")}
+            >
+              {settings.active ? "Review channel access" : "Review activation"}
+            </button>
+          </section>
+        )}
       </aside>
     </div>
   );
