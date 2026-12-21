@@ -19,8 +19,8 @@ const starter = (id: string) => {
 const transports = (declaration: Declaration) =>
   new Set(Object.values(declaration.operations).map((op) => (op.mcp ? "mcp" : "http")));
 
-test("MCP presets coexist with four mixed-transport bundled integrations", () => {
-  for (const declaration of [datadog, github, linear, sentry])
+test("MCP presets are separate from the scoped bundled integrations", () => {
+  for (const declaration of [datadog, linear, sentry])
     expect(transports(declaration)).toEqual(new Set(["mcp", "http"]));
 
   expect(starter("linear").endpoints[0]?.url).toBe("https://mcp.linear.app/mcp");
@@ -29,14 +29,17 @@ test("MCP presets coexist with four mixed-transport bundled integrations", () =>
   expect(linear.operations.issueCreate).toMatchObject({ route: "/graphql", access: "write" });
 
   expect(starter("github").endpoints[0]?.url).toBe("https://api.githubcopilot.com/mcp/");
+  expect(transports(github)).toEqual(new Set(["http"]));
+  expect(github.origins).toEqual(["https://api.github.com"]);
   expect(github.credential.kind).toBe("private_key");
   expect(github.connection).toMatchObject({
     resource: "owner",
     exchange_body: { permissions: { contents: "read", issues: "read", pull_requests: "read" } },
   });
   expect(github.operations.pull).toMatchObject({
-    route: "/mcp/readonly",
-    mcp_tool: "pull_request_read",
+    origin: "https://api.github.com",
+    route: "/repos/{owner}/{repo}/pulls/{number}",
+    method: "GET",
   });
   expect(github.operations.jobs.route).toContain("/actions/runs/");
 

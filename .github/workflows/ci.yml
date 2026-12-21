@@ -228,8 +228,12 @@ jobs:
           print("EXPLAIN (COSTS OFF) " + invocation)
           print(invocation)
           print("ROLLBACK;")
+          test = Path("tests/hoot-app-runtime-grants.sql").read_text()
+          marker = "-- Include production DCR claim here (expanded by the CI driver)."
+          assert test.count(marker) == 1, "missing runtime DCR claim marker"
+          claim = Path("src/settings/native_mcp_oauth/dcr_claim.sql").read_text()
+          print(test.replace(marker, "PREPARE hoot_claim_dcr AS " + claim + ";"))
           PY
-          psql "$db" -v ON_ERROR_STOP=1 -f tests/hoot-app-runtime-grants.sql
       - name: Verify native MCP settings and discovery
         run: |
           cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_

@@ -1,7 +1,10 @@
--- Run after applying the grant block copied from docs/installation.md.
+-- Run through the documented runtime-grants CI step.
 -- The CI connection owns the test database; the statements below do not.
 BEGIN;
+INSERT INTO workspace(team_id,generation,active) VALUES ('DCR_RUNTIME_TEST',1,true);
 SET LOCAL ROLE hoot_app;
+
+-- Include production DCR claim here (expanded by the CI driver).
 
 -- security_invoker views and functions also need access to their base tables.
 SELECT count(*) FROM channel_workspace;
@@ -21,18 +24,73 @@ INSERT INTO linear_paws_notification_origins(issue_id)
 DO $check$
 DECLARE
     relation text;
+    missing text;
+    first_claim uuid;
+    duplicate_claim uuid;
 BEGIN
     IF current_user <> 'hoot_app'
         OR EXISTS (SELECT FROM pg_roles WHERE rolname=current_user AND rolsuper) THEN
         RAISE EXCEPTION 'runtime grants must be tested as the restricted role';
     END IF;
 
-    FOREACH relation IN ARRAY ARRAY['native_mcp_run_reads','native_mcp_delivery_reads'] LOOP
+    -- Inventory the resulting schema, not a hard-coded migration range.
+    -- Deliberately inaccessible tables are classified here and checked below.
+    SELECT string_agg(c.relname::text, ', ' ORDER BY c.relname)
+      INTO missing
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+       AND c.relname::text NOT IN (
+           'note_scopes', 'note_files', 'note_operations', 'note_revisions',
+           'note_deletions', 'note_maintenance', 'native_mcp_run_reads',
+           'native_mcp_delivery_reads', 'plugin_release_sources'
+       )
+       AND NOT has_table_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,DELETE')
+       AND NOT has_any_column_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES');
+    IF missing IS NOT NULL THEN
+        RAISE EXCEPTION 'unclassified public tables after migrations: %', missing;
+    END IF;
+
+    -- Legacy notes data and the security-definer-owned ledger tables should
+    -- remain inaccessible directly to the runtime role.
+    FOREACH relation IN ARRAY ARRAY[
+        'note_scopes', 'note_files', 'note_operations', 'note_revisions',
+        'note_deletions', 'note_maintenance', 'native_mcp_run_reads',
+        'native_mcp_delivery_reads', 'plugin_release_sources'
+    ] LOOP
         IF has_table_privilege(current_user,relation,
-            'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') THEN
+            'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+            OR has_any_column_privilege(current_user,relation,'SELECT,INSERT,UPDATE,REFERENCES') THEN
             RAISE EXCEPTION 'runtime role has direct access to %',relation;
         END IF;
     END LOOP;
+
+    IF has_table_privilege(current_user, 'native_mcp_dcr_attempts',
+            'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        OR has_any_column_privilege(current_user, 'native_mcp_dcr_attempts', 'UPDATE,REFERENCES') THEN
+        RAISE EXCEPTION 'runtime role can mutate an existing DCR claim';
+    END IF;
+
+    EXECUTE 'EXECUTE hoot_claim_dcr(''DCR_RUNTIME_TEST'',1,''https://mcp.example.test/tools'',''00000000-0000-4000-8000-000000000001'',''https://issuer.example.test/register'',32)'
+        INTO first_claim;
+    EXECUTE 'EXECUTE hoot_claim_dcr(''DCR_RUNTIME_TEST'',1,''https://mcp.example.test/tools'',''00000000-0000-4000-8000-000000000002'',''https://issuer.example.test/register'',32)'
+        INTO duplicate_claim;
+    IF first_claim IS DISTINCT FROM '00000000-0000-4000-8000-000000000001'::uuid
+        OR duplicate_claim IS NOT NULL THEN
+        RAISE EXCEPTION 'only the first DCR attempt may claim the resource';
+    END IF;
+
+    IF hoot_native_mcp_record_tool(
+        '00000000-0000-4000-8000-000000000001',
+        '00000000-0000-4000-8000-000000000002',
+        '00000000-0000-4000-8000-000000000003', repeat('f', 64)
+    ) IS DISTINCT FROM false OR cardinality(hoot_native_mcp_recent_tools(
+        '00000000-0000-4000-8000-000000000001',
+        '00000000-0000-4000-8000-000000000002',
+        '00000000-0000-4000-8000-000000000003'
+    )) IS DISTINCT FROM 0 THEN
+        RAISE EXCEPTION 'a missing lease cannot record or retrieve prior tools';
+    END IF;
 
     IF NOT has_column_privilege(current_user,'channel_workspace','scope_revision','UPDATE')
         OR has_column_privilege(current_user,'channel_workspace','channel','UPDATE') THEN
