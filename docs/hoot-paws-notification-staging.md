@@ -30,19 +30,22 @@ do not copy production credentials or data.
 
 ## Pair and verify
 
-1. In Paws, open **Workspace → Webhooks**. Create a one-time setup code for the synthetic
-   project. Select **Blocking question opened**, **Blocking question answered**, and
+1. In Paws, open **Workspace → Webhooks**. Create a one-time setup code for **All projects**.
+   Previously issued project-specific codes remain supported. Select **Blocking question opened**, **Blocking question answered**, and
    **Pull request ready** to exercise Hoot's notification types. An admin may also select other
    Paws events; pairing still works, and Hoot acknowledges but ignores unhandled event types.
 2. In Hoot, open **Connections → Paws → Paws notifications**. Paste the code and select
    **Connect notifications**. Paws sends a signed test challenge before enabling the standard
-   project webhook. Verify **Connected** appears, reload the page, and check that the code is
-   gone while the status remains. In Paws confirm exactly one enabled, verified subscription
-   exists for that project and the callback is on the configured Hoot origin.
+   webhook. Verify **Connected** and the all-project scope appear, reload the page, and
+   check that both persist without displaying the code. In Paws confirm exactly one enabled,
+   verified subscription exists for the expected scope, and the callback is on the configured
+   Hoot origin.
 3. In the synthetic project, start a harmless run that raises a blocking question, or produces
    a pull request eligible for review. Check the subscription's delivery history for a successful
-   event. A valid event without a verified local Hoot origin **must not send a Slack message**.
-   This change does not implement the production Linear handoff that writes such a receipt.
+   event. Repeat from a second project. A projectless event or one without a matching
+   verified local origin (same project and issue UUID) **must not send a Slack message**.
+   This change does not implement the production Linear handoff that writes that receipt;
+   the existing project-scoped environment receiver and direct Paws integration are unchanged.
    For the positive recipient path, the seeded PostgreSQL test exercises a signed event and
    a fake Slack adapter:
    ```sh

@@ -98,11 +98,14 @@ pub(super) async fn drain(app: &App, s: &Settings, binding: Option<uuid::Uuid>) 
             EXISTS(SELECT 1 FROM paws_notification_events a
               WHERE a.team_id=e.team_id AND a.generation=e.generation AND a.subscription=e.subscription
                 AND a.scope_tag=e.scope_tag AND a.issue_id=e.issue_id AND a.question_id=e.question_id
+                AND COALESCE(a.project_id,$6)=o.project_id
                 AND a.kind='question.answered') AS answered
          FROM paws_notification_events e
          JOIN linear_paws_notification_origins o USING(team_id,generation,subscription,issue_id,scope_tag)
          WHERE e.team_id=$1 AND e.generation=$2 AND e.subscription=$3 AND e.scope_tag=$4
-           AND o.workspace_id=$5 AND o.project_id=$6 AND o.expires_at>clock_timestamp()
+           AND o.workspace_id=$5 AND ($6::text IS NULL OR o.project_id=$6)
+           AND o.project_id=COALESCE(e.project_id,$6)
+           AND o.expires_at>clock_timestamp()
            AND e.state='pending' AND e.expires_at>clock_timestamp() AND e.retry_at<=clock_timestamp()
            AND e.kind IN ('pull_request.ready','question.opened')
            AND NOT EXISTS(SELECT 1 FROM paws_notification_origins p
@@ -176,7 +179,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::sync::Arc;
 
-    async fn seed(app: &App, workspace: &str) {
+    async fn seed(app: &App, workspace: &str, project: &str) {
         let s = app.paws_notifications.as_ref().unwrap();
         sqlx::query(
             "INSERT INTO linear_paws_notification_origins
@@ -188,7 +191,7 @@ mod tests {
         )
         .bind(&s.subscription)
         .bind(workspace)
-        .bind(&s.project)
+        .bind(project)
         .bind(uuid::Uuid::parse_str(ISSUE).unwrap())
         .bind(s.scope_tag())
         .execute(&app.db)
@@ -206,15 +209,7 @@ mod tests {
         event
     }
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn linear_notification_receipt_requires_exact_scope_and_notifies_only_once(
-        db: sqlx::PgPool,
-    ) {
-        let mut app = crate::fixtures::app(db).await;
-        let slack = Arc::new(crate::fixtures::FakeSlack::default());
-        app.slack = slack.clone();
-        app.paws_notifications = Some(Arc::new(settings()));
-        let s = app.paws_notifications.as_ref().unwrap();
+    async fn grant_channel(app: &App) {
         sqlx::raw_sql("UPDATE workspace SET active=true,channel='C1';
             INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode)
             SELECT team_id,generation,channel,'Engineering',true,scope_revision,'mentions' FROM workspace
@@ -234,6 +229,62 @@ mod tests {
             ON CONFLICT(team_id,generation,channel,plugin_id,connection_id,operation)
             DO UPDATE SET approved=true,resource='{}',connection_revision=1;")
             .execute(&app.db).await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn workspace_events_require_same_project_and_current_origin(db: sqlx::PgPool) {
+        const PROJECT: &str = "1fac05ef-ab3a-4809-a7e4-63e278b61a8f";
+        const OTHER: &str = "261c683e-fadd-498c-a563-a1cd15fae702";
+        let mut app = crate::fixtures::app(db).await;
+        let slack = Arc::new(crate::fixtures::FakeSlack::default());
+        app.slack = slack.clone();
+        let mut setting = settings();
+        let old_scope = setting.scope_tag();
+        setting.project = None;
+        assert_ne!(setting.scope_tag(), old_scope);
+        app.paws_notifications = Some(Arc::new(setting));
+        let s = app.paws_notifications.as_ref().unwrap();
+        grant_channel(&app).await;
+        seed(&app, &s.workspace, PROJECT).await;
+
+        let mut wrong_project = question_event("question.opened", "wrong_project");
+        wrong_project["project_id"] = json!(OTHER);
+        assert_eq!(
+            send_fixture_event(&app, &wrong_project).await,
+            StatusCode::ACCEPTED
+        );
+        drain(&app, s, None).await.unwrap();
+        assert!(slack.paws_notices.lock().unwrap().is_empty());
+
+        let mut different_answer = question_event("question.answered", "q_first");
+        different_answer["project_id"] = json!(OTHER);
+        assert_eq!(
+            send_fixture_event(&app, &different_answer).await,
+            StatusCode::ACCEPTED
+        );
+        let mut matched = question_event("question.opened", "q_first");
+        matched["project_id"] = json!(PROJECT);
+        assert_eq!(
+            send_fixture_event(&app, &matched).await,
+            StatusCode::ACCEPTED
+        );
+        drain(&app, s, None).await.unwrap();
+        let notices = slack.paws_notices.lock().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].0, "U1");
+        assert!(notices[0].1.contains("Original Slack thread"));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn linear_notification_receipt_requires_exact_scope_and_notifies_only_once(
+        db: sqlx::PgPool,
+    ) {
+        let mut app = crate::fixtures::app(db).await;
+        let slack = Arc::new(crate::fixtures::FakeSlack::default());
+        app.slack = slack.clone();
+        app.paws_notifications = Some(Arc::new(settings()));
+        let s = app.paws_notifications.as_ref().unwrap();
+        grant_channel(&app).await;
         let mut ignored = issue_event();
         ignored["type"] = json!("pull_request.opened");
         ignored["data"]["future_attribute"] = json!(true);
@@ -248,13 +299,13 @@ mod tests {
         );
 
         let event = issue_event();
-        seed(&app, "wrong_workspace").await;
+        seed(&app, "wrong_workspace", s.project.as_deref().unwrap()).await;
         for _ in 0..2 {
             assert_eq!(send_fixture_event(&app, &event).await, StatusCode::ACCEPTED);
         }
         drain(&app, s, None).await.unwrap();
         assert!(slack.paws_notices.lock().unwrap().is_empty());
-        seed(&app, &s.workspace).await;
+        seed(&app, &s.workspace, s.project.as_deref().unwrap()).await;
 
         let (first, concurrent) = tokio::join!(drain(&app, s, None), drain(&app, s, None));
         first.unwrap();

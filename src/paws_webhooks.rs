@@ -30,7 +30,7 @@ const LIMIT: usize = 8192;
 pub(crate) struct Settings {
     subscription: String,
     workspace: String,
-    project: String,
+    project: Option<String>,
     origin: String,
     key: Zeroizing<String>,
 }
@@ -41,7 +41,7 @@ impl Settings {
         for part in [
             self.subscription.as_str(),
             self.workspace.as_str(),
-            self.project.as_str(),
+            self.project.as_deref().unwrap_or(""),
             self.origin.as_str(),
             self.key.as_str(),
         ] {
@@ -83,7 +83,7 @@ impl Settings {
         Ok(Some(Self {
             subscription,
             workspace,
-            project,
+            project: Some(project),
             origin,
             key: Zeroizing::new(key.to_owned()),
         }))
@@ -194,7 +194,13 @@ fn validate_scope(s: &Settings, event: &Envelope) -> Result<()> {
     ensure!(
         event.occurred_at.is_some()
             && event.workspace_id.as_deref() == Some(&s.workspace)
-            && event.project_id.as_deref() == Some(&s.project),
+            && match &s.project {
+                Some(project) => event.project_id.as_ref() == Some(project),
+                None => event
+                    .project_id
+                    .as_ref()
+                    .is_none_or(|project| Uuid::parse_str(project).is_ok_and(|id| !id.is_nil())),
+            },
         "wrong webhook project"
     );
     Ok(())
@@ -308,11 +314,16 @@ async fn receive_for(
     ) {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
+    // A workspace subscription can emit projectless operational events, but
+    // there can be no verified per-project issue origin to receive them.
+    if event.project_id.is_none() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let d = validate(s, &event).map_err(|_| invalid())?;
-    sqlx::query("INSERT INTO paws_notification_events (team_id,generation,subscription,event_id,issue_id,kind,link,scope_tag,question_id)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING")
+    sqlx::query("INSERT INTO paws_notification_events (team_id,generation,subscription,event_id,issue_id,kind,link,scope_tag,question_id,project_id)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING")
         .bind(&app.config.team_id).bind(app.config.generation).bind(&s.subscription).bind(id)
-        .bind(d.issue_id).bind(event.kind).bind(d.url).bind(s.scope_tag()).bind(d.question_id)
+        .bind(d.issue_id).bind(event.kind).bind(d.url).bind(s.scope_tag()).bind(d.question_id).bind(event.project_id)
         .execute(&app.db).await.map_err(|_| ApiError::internal())?;
     Ok(StatusCode::ACCEPTED.into_response())
 }
@@ -587,7 +598,7 @@ mod tests {
         Settings {
             subscription: "subscription_1".into(),
             workspace: "workspace_1".into(),
-            project: "project_1".into(),
+            project: Some("project_1".into()),
             origin: "https://paws.example.test".into(),
             key: Zeroizing::new("a".repeat(64)),
         }
@@ -709,7 +720,7 @@ mod tests {
         let event: Envelope = serde_json::from_str(body).unwrap();
         let mut s = settings();
         s.workspace = event.workspace_id.clone().unwrap();
-        s.project = event.project_id.clone().unwrap();
+        s.project = event.project_id.clone();
         let mut headers = HeaderMap::new();
         for key in [SUB, ID, WHEN, SIGNATURE] {
             headers.insert(
