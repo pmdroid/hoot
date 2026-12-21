@@ -49,24 +49,35 @@ async fn target(app: &App, id: &str) -> Result<Target, ApiError> {
         .and_then(|entry| entry.notification_setup.as_ref())
         .ok_or_else(unknown)?;
     let reviewed = plugin.access.get(id)?;
-    let operation = reviewed
-        .operations
-        .get(&declaration.origin_operation)
-        .ok_or_else(unknown)?;
-    let origin = url::Url::parse(&operation.origin).map_err(|_| unknown())?;
-    if origin.scheme() != "https"
-        || origin.origin().ascii_serialization() != operation.origin
-        || operation.method != "GET"
-        || operation.access != crate::broker::manifest::Access::Read
-        || operation.mcp.is_some()
-        || operation.graphql.is_some()
-        || !operation.regions.is_empty()
-    {
+    let reviewed_origin = match declaration.origin_operation.as_deref() {
+        Some(name) => {
+            let operation = reviewed.operations.get(name).ok_or_else(unknown)?;
+            if operation.method != "GET"
+                || operation.access != crate::broker::manifest::Access::Read
+                || operation.mcp.is_some()
+                || operation.graphql.is_some()
+                || !operation.regions.is_empty()
+            {
+                return Err(unknown());
+            }
+            operation.origin.as_str()
+        }
+        None if matches!(
+            reviewed.credential,
+            crate::broker::manifest::Credential::OriginOnly { .. }
+        ) =>
+        {
+            reviewed.origins.first().ok_or_else(unknown)?.as_str()
+        }
+        None => return Err(unknown()),
+    };
+    let origin = url::Url::parse(reviewed_origin).map_err(|_| unknown())?;
+    if origin.scheme() != "https" || origin.origin().ascii_serialization() != reviewed_origin {
         return Err(unknown());
     }
     Ok(Target {
         id: id.to_owned(),
-        origin: operation.origin.clone(),
+        origin: reviewed_origin.to_owned(),
         revision: plugin.revision,
         protocol: declaration.protocol,
     })

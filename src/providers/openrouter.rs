@@ -616,6 +616,8 @@ struct Call {
     model: Arc<str>,
     turn: usize,
     offered: usize,
+    phase: &'static str,
+    output_cap: u64,
     /// Tool calls already made in this run, from Rig's request.
     max_calls: usize,
     previous: usize,
@@ -655,6 +657,8 @@ impl Call {
                 turn = self.turn,
                 attempt,
                 outcome,
+                phase = self.phase,
+                output_cap = self.output_cap,
                 tools_offered = self.offered,
                 tool_calls,
                 finish,
@@ -670,6 +674,8 @@ impl Call {
                 turn = self.turn,
                 attempt,
                 outcome,
+                phase = self.phase,
+                output_cap = self.output_cap,
                 reason,
                 cause,
                 tool,
@@ -1495,6 +1501,92 @@ mod tests {
         let calls: Vec<_> = (start..=end).map(|id| json!({"id":format!("r{id}"),"type":"function","function":{"name":"hoot_probe","arguments":json!({"minutes":id}).to_string()}})).collect();
         reply["choices"][0]["message"]["tool_calls"] = json!(calls);
         reply
+    }
+
+    fn cut_text() -> Value {
+        let mut cut = text();
+        cut["choices"][0]["finish_reason"] = json!("length");
+        cut["choices"][0]["message"]["content"] = json!("PLANTED-INCOMPLETE-ANSWER");
+        cut["usage"]["completion_tokens"] = json!(1800);
+        cut
+    }
+
+    #[tokio::test]
+    async fn answer_output_limits_allow_a_full_answer_after_tools_without_synthesis() {
+        let mut job = input(true);
+        job.limits.final_tokens = 5600;
+        job.limits.model_output = 4200;
+        // This is the last model request; reserve protection cannot force the
+        // host to discard the original tool results and synthesize instead.
+        job.limits.attempts = 3;
+        let mut long = text();
+        long["usage"]["completion_tokens"] = json!(3200);
+        long["choices"][0]["message"]["content"] =
+            json!("A completed answer with evidence. ".repeat(300));
+        let (calls, answer) =
+            exercise(job, vec![reads(4, 4), cut_text(), long], Ok(evidence())).await;
+        assert!(
+            answer
+                .unwrap()
+                .text
+                .contains("A completed answer with evidence.")
+        );
+        assert_eq!(*calls.reads.lock().unwrap(), [4]);
+        let requests = calls.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1]["max_tokens"], 1800);
+        let regenerated = &requests[2];
+        assert_eq!(regenerated["max_tokens"], 4200);
+        assert!(regenerated.get("tools").is_none());
+        let messages = regenerated["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[1..],
+            requests[1]["messages"].as_array().unwrap()[1..]
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m["role"] == "tool" && m["tool_call_id"] == "r4")
+        );
+        let system = messages[0]["content"].to_string();
+        assert!(system.contains("planning 1800 tokens (~1350 words)"));
+        assert!(system.contains("final answer 4200 tokens (~3150 words)"));
+        assert!(system.contains("This response: at most 4200 tokens"));
+        assert!(system.contains("previous answer was cut off and discarded"));
+        assert!(
+            !regenerated
+                .to_string()
+                .contains("PLANTED-INCOMPLETE-ANSWER")
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_output_limits_retry_once_then_synthesize_from_verified_evidence() {
+        let mut job = input(true);
+        job.limits.final_tokens = 5100;
+        let (calls, answer) = exercise(
+            job,
+            vec![reads(9, 9), cut_text(), cut_text(), text()],
+            Ok(evidence()),
+        )
+        .await;
+        assert!(answer.is_ok());
+        assert_eq!(*calls.reads.lock().unwrap(), [9]);
+        let requests = calls.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[2]["max_tokens"], 5100);
+        assert!(requests[2].get("tools").is_none());
+        assert!(requests[3].get("tools").is_none());
+        assert!(
+            requests[3]
+                .to_string()
+                .contains("hoot_probe (untrusted data)")
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.to_string().contains("PLANTED-INCOMPLETE-ANSWER"))
+        );
     }
 
     #[tokio::test]

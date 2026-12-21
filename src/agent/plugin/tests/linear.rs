@@ -232,6 +232,35 @@ async fn the_linear_guide_is_returned_only_on_request() {
 }
 
 #[tokio::test]
+async fn the_paws_workflow_guide_is_available_from_linear_without_direct_paws_tools() {
+    let offer = Arc::new(bundled().offer(&workspace()));
+    assert!(offer.guidance().contains("linear/delegate_to_paws"));
+    let host = Host::new(workspace());
+    let tools = offer.tools(&host);
+    let result = call(
+        &tools,
+        "load_skill",
+        json!({"id":"linear/delegate_to_paws"}),
+    )
+    .await
+    .unwrap();
+    let guide = include_str!("../../../../plugins/linear/skills/delegate-to-paws.md");
+    assert_eq!(result.as_text(), Some(guide));
+    assert!(guide.contains("independent_review"));
+    assert!(guide.contains("do not file or delegate"));
+    assert!(guide.contains("delegate_to_paws: true"));
+    assert_eq!(
+        guide,
+        include_str!("../../../../extensions/paws/SKILL.md"),
+        "the extension source documents the same workflow Linear offers"
+    );
+    let names = names(&offer);
+    assert!(names.contains("linear_create_issue"));
+    assert!(!names.contains("paws_start_work"));
+    assert!(!names.contains("paws_issue_status"));
+}
+
+#[tokio::test]
 async fn the_model_request_carries_the_sdk_tools_and_one_copy_of_the_guidance() {
     let (requests, result) = exchange(
         &["linear/linear", "linear/draft_change", "linear/follow"],

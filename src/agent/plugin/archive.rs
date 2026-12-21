@@ -89,6 +89,13 @@ impl Skills {
                 && self.revision == hash(serde_json::to_vec(self)?),
             "skill revision"
         );
+        if tools.is_empty() {
+            ensure!(
+                self.skills.is_empty() && self.bodies.is_empty(),
+                "origin-only archives cannot declare skills"
+            );
+            return Ok(());
+        }
         ensure!(
             (1..=16).contains(&self.skills.len())
                 && self.bodies.len() == self.skills.len()
@@ -169,6 +176,26 @@ impl Manifest {
         let registry = Registry::load(&self.setup.to_string(), &[])?;
         ensure!(registry.entries().len() == 1, "expected one setup");
         let setup = registry.entry(&self.id).context("setup identity")?;
+        let origin_only = matches!(network.credential, manifest::Credential::OriginOnly { .. });
+        if origin_only {
+            ensure!(
+                setup.auth.is_empty()
+                    && setup.fields.is_empty()
+                    && setup.sources.is_empty()
+                    && setup.actions.is_empty()
+                    && setup
+                        .notification_setup
+                        .as_ref()
+                        .is_some_and(|n| n.origin_operation.is_none())
+                    && setup.raw["notification_setup"]["action_credentials_label"].is_null(),
+                "origin-only archives require notification setup without actions or credentials"
+            );
+        } else if let Some(notification) = &setup.notification_setup {
+            ensure!(
+                notification.origin_operation.is_some(),
+                "missing notification origin operation"
+            );
+        }
         for name in &network.route_fields {
             use crate::settings::setup::manifest::Kind;
             ensure!(
@@ -223,7 +250,11 @@ impl Manifest {
         let p = &raw.providers[0];
         ensure!(
             p.id == self.id
-                && !p.tools.is_empty()
+                && (if origin_only {
+                    p.tools.is_empty() && p.instructions.is_none() && p.write_instructions.is_none()
+                } else {
+                    !p.tools.is_empty()
+                })
                 && p.operations.iter().eq(network.operations.keys())
                 && prose(&p.display_name, 80)
                 && !p.display_name.contains('\n')
