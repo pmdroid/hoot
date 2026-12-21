@@ -19,6 +19,7 @@ mod hosted_mcp;
 mod idle;
 mod plans;
 mod projects;
+mod queue_budgets;
 mod reviews;
 mod scenario;
 mod signals;
