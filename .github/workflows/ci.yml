@@ -208,7 +208,7 @@ jobs:
           psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-catalog-approvals.sql
       - name: Verify hosted MCP tools through channel dispatch
         run: |
-          cargo test --locked --all-features --lib -- native_read_projects_only_bounded_plain_text native_schema_accepts_only_known_dialect_and_reviewed_arguments
+          cargo test --locked --all-features --lib -- native_evidence native_schema_accepts_only_known_dialect_and_reviewed_arguments
           cargo test --locked --all-features --lib -- --ignored hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_runtime'
           db="${DATABASE_URL%/*}/hoot_native_channel_runtime"
