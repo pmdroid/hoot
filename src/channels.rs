@@ -1584,6 +1584,9 @@ pub(crate) async fn slack_plan(
     if job.scheduled || job.watch_parent.is_some() {
         return Err("Scheduled or watched requests cannot change channel behavior.".into());
     }
+    if !crate::actions::is_admin(app, job).await.unwrap_or(false) {
+        return Err("Only a Hoot admin can change settings from Slack.".into());
+    }
     let row = load_channel(app, &job.channel)
         .await
         .map_err(|_| "Channel behavior is unavailable.".to_owned())?
@@ -1769,6 +1772,9 @@ pub(crate) async fn slack_commit(
         .begin()
         .await
         .map_err(|_| "Channel behavior is unavailable.".to_owned())?;
+    crate::actions::lock_admin(&mut tx, job)
+        .await
+        .map_err(|_| "Only a Hoot admin can change settings from Slack.".to_owned())?;
     let row: Option<ChannelRow> = sqlx::query_as(&format!(
         "SELECT {CHANNEL_COLUMNS} FROM channel_settings
          WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR UPDATE"
@@ -1927,6 +1933,9 @@ pub(crate) async fn slack_stop_reading(app: &App, job: &Job) -> Result<String, S
         .begin()
         .await
         .map_err(|_| "Channel behavior is unavailable.".to_owned())?;
+    crate::actions::lock_admin(&mut tx, job)
+        .await
+        .map_err(|_| "Only a Hoot admin can change settings from Slack.".to_owned())?;
     let row: Option<ChannelRow> = sqlx::query_as(&format!(
         "SELECT {CHANNEL_COLUMNS} FROM channel_settings
          WHERE team_id=$1 AND generation=$2 AND channel=$3 FOR UPDATE"
