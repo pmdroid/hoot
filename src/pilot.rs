@@ -626,6 +626,158 @@ async fn embedded_dashboard_starts_at_slack_sign_in(db: PgPool) -> Result<()> {
     Ok(())
 }
 
+/// Every route path registered anywhere in the crate, read from the source so
+/// that a route added later is swept without anyone remembering this test.
+fn registered_routes() -> Vec<String> {
+    fn visit(dir: &std::path::Path, found: &mut Vec<String>) {
+        // Assembled so that this file does not match its own search.
+        let call = [".", "route("].concat();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, found);
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for registration in source.split(call.as_str()).skip(1) {
+                if registration.starts_with(')') {
+                    // A getter that happens to share the name, not a router call.
+                    continue;
+                }
+                let first = registration.split(',').next().unwrap_or_default().trim();
+                let route = match (first.split('"').nth(1), first) {
+                    (Some(literal), _) => literal,
+                    (None, "CONNECT") => "/auth/paws/connect",
+                    (None, "ACCOUNT") => "/auth/paws/account",
+                    (None, other) => panic!(
+                        "{}: write the route path {other:?} as a string literal so the login sweep can read it",
+                        path.display()
+                    ),
+                };
+                found.push(route.to_owned());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    visit(
+        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+        &mut found,
+    );
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// A concrete path for a route template: every `{parameter}` becomes `x`.
+fn concrete(route: &str) -> String {
+    let mut path = String::new();
+    let mut parameter = false;
+    for character in route.chars() {
+        match character {
+            '{' => {
+                parameter = true;
+                path.push('x');
+            }
+            '}' => parameter = false,
+            _ if parameter => {}
+            other => path.push(other),
+        }
+    }
+    path
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn nothing_but_the_sign_in_surface_answers_without_a_login(db: PgPool) -> Result<()> {
+    let app = fixtures::app(db).await;
+    let router = web::router(app);
+    let routes = registered_routes();
+    let refusal = json!({"error":"You do not have permission for this action."});
+    let unknown_session = format!("__Host-hoot-session={}", "A".repeat(43));
+    let mut refused = std::collections::BTreeSet::new();
+    for route in routes.iter().filter(|route| !auth::public_route(route)) {
+        let path = concrete(route);
+        for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+            for cookie in [None, Some(&unknown_session)] {
+                // A malformed body: the refusal must come before any parsing.
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header(header::CONTENT_TYPE, "application/json");
+                if let Some(cookie) = cookie {
+                    request = request.header(header::COOKIE, cookie);
+                }
+                let response = router
+                    .clone()
+                    .oneshot(request.body(Body::from("{"))?)
+                    .await?;
+                let status = response.status();
+                let body = to_bytes(response.into_body(), 64 * 1024).await?;
+                if status == StatusCode::NOT_FOUND {
+                    // Not on this router: a test fixture's route or an optional connection.
+                    assert!(body.is_empty(), "{method} {path}");
+                    continue;
+                }
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body)?,
+                    refusal,
+                    "{method} {path}"
+                );
+                refused.insert(route.as_str());
+            }
+        }
+    }
+    // The sweep really reached the dashboard, including routes whose own
+    // handler parses a body or names its path through a constant.
+    for route in [
+        "/api/settings",
+        "/api/admins",
+        "/api/channels/{id}",
+        "/api/channels/{channel}/memory-document",
+        "/api/apps/installs",
+        "/auth/paws/account",
+        "/auth/paws/unlink",
+    ] {
+        assert!(refused.contains(route), "{route} was not swept");
+    }
+
+    // What stays open is deliberate. A caller who is not signed in learns only
+    // which Slack workspace to sign in to.
+    let response = router
+        .clone()
+        .oneshot(Request::get("/api/session").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session: Value = serde_json::from_slice(&to_bytes(response.into_body(), 2048).await?)?;
+    assert_eq!(session, json!({"role":"anonymous","team_id":"T1"}));
+    // Sign-in and OAuth return pages only send such a caller back or refuse.
+    for route in routes
+        .iter()
+        .filter(|route| route.starts_with("/auth/") && route.ends_with("/callback"))
+    {
+        let path = concrete(route);
+        let response = router
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty())?)
+            .await?;
+        let status = response.status();
+        if status.is_redirection() {
+            let location = response.headers()[header::LOCATION].to_str()?;
+            assert!(location.starts_with("/?"), "{path} -> {location}");
+        } else {
+            assert!(status.is_client_error(), "{path} -> {status}");
+        }
+        for cookie in response.headers().get_all(header::SET_COOKIE) {
+            assert!(!cookie.to_str()?.contains("hoot-session"), "{path}");
+        }
+    }
+    Ok(())
+}
+
 struct DenyActivation;
 impl AccessPolicy for DenyActivation {
     fn decide(&self, w: &Workspace, req: &AccessRequest<'_>) -> Decision {

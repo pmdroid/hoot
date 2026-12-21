@@ -142,6 +142,7 @@ pub fn router(app: App) -> Router {
         .merge(settings::setup::routes())
         .merge(crate::registry::dashboard::routes())
         .layer(DefaultBodyLimit::max(32 * 1024))
+        .layer(middleware::from_fn_with_state(app.clone(), auth::gate))
         .layer(middleware::from_fn(secure))
         .with_state(app)
 }

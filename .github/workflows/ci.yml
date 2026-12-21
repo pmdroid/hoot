@@ -211,3 +211,5 @@ jobs:
           cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status
           cargo test --locked --all-features --lib paws_webhooks::tests
           cargo test --locked --all-features --lib paws_webhooks::setup::tests
+      - name: Check that only the sign-in surface answers without a login
+        run: cargo test --locked --all-features --lib -- --ignored nothing_but_the_sign_in_surface_answers_without_a_login embedded_dashboard_starts_at_slack_sign_in
