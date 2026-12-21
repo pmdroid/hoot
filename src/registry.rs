@@ -13,6 +13,7 @@ use std::{
 pub(crate) mod dashboard;
 pub(crate) mod npm;
 mod release;
+pub(crate) mod signature;
 pub(crate) mod updates;
 pub use updates::scheduler;
 mod destination;
@@ -102,6 +103,19 @@ impl Version {
             "plugin identity mismatch"
         );
         Ok(v)
+    }
+    /// The signature the host verified when it admitted this version. The
+    /// record is kept beside the access approval of the immutable version.
+    fn signature(&self) -> Option<signature::Record> {
+        signature::Record::from_value(self.approval.get(signature::KEY)?)
+    }
+    /// The reviewed access approval without the signature record.
+    fn access_approval(&self) -> Value {
+        let mut approval = self.approval.clone();
+        if let Some(fields) = approval.as_object_mut() {
+            fields.remove(signature::KEY);
+        }
+        approval
     }
     async fn save(&self, tx: &mut Tx<'_>, team: &str) -> Result<()> {
         sqlx::query("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
@@ -255,6 +269,8 @@ struct Request {
     action: String,
     actor: String,
     file: Option<std::path::PathBuf>,
+    /// Detached `plugin.hoot.sig` for `file`.
+    signature: Option<std::path::PathBuf>,
     publisher: Option<String>,
     target: Option<String>,
     reviewed_digest: Option<String>,
@@ -287,11 +303,44 @@ pub async fn apply(app: &App, input: &str) -> Result<i64> {
         .bind(app.config.generation)
         .fetch_one(&mut *tx)
         .await?;
-    let revision = change(&app.config.team_id, tx, r, None).await?;
-    Ok(revision)
+    let done = change(app, tx, r, None).await?;
+    Ok(done.revision)
 }
 
-async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>) -> Result<i64> {
+/// An archive that already passed dashboard staging.
+struct Upload {
+    payload: Vec<u8>,
+    /// The signature staging verified for the uploaded bytes, if any.
+    signature: Option<signature::Record>,
+}
+
+/// The result of a committed change.
+struct Committed {
+    revision: i64,
+    /// The verified signature of the version that is now current.
+    signature: Option<signature::Record>,
+}
+
+/// Once any release of a plugin was admitted with a verified signature, a
+/// later archive for the same plugin must be signed as well.
+async fn signed_before(db: &mut sqlx::PgConnection, team: &str, plugin: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2
+         AND jsonb_typeof(approval->'signature')='object')",
+    )
+    .bind(team)
+    .bind(plugin)
+    .fetch_one(db)
+    .await?)
+}
+
+async fn change(
+    app: &App,
+    mut tx: Tx<'_>,
+    r: Request,
+    upload: Option<Upload>,
+) -> Result<Committed> {
+    let team = app.config.team_id.as_str();
     let id = &r.plugin;
     let old:Option<(i64,i64,String,String)>=sqlx::query_as("SELECT revision,epoch,state,digest FROM plugin_installations WHERE team_id=$1 AND plugin_id=$2")
     .bind(team).bind(id).fetch_optional(&mut *tx).await?;
@@ -311,12 +360,19 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
                 installing == (rev == 0 || state == "removed"),
                 "invalid installation state"
             );
-            let payload = match upload {
-                Some(bytes) => bytes,
-                None => archive::read(
-                    r.file.as_deref().context("missing archive")?,
-                    archive::LIMIT,
-                )?,
+            let (payload, staged, detached) = match upload {
+                Some(upload) => (upload.payload, upload.signature, None),
+                None => (
+                    archive::read(
+                        r.file.as_deref().context("missing archive")?,
+                        archive::LIMIT,
+                    )?,
+                    None,
+                    r.signature
+                        .as_deref()
+                        .map(|path| archive::read(path, archive::SIGNATURE_LEN))
+                        .transpose()?,
+                ),
             };
             let digest = hash(&payload);
             let reviewed = r.reviewed_digest.as_ref() == Some(&digest);
@@ -331,6 +387,29 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
                 !publisher.trim().is_empty() && publisher != "embedded" && !reserved(id),
                 "reserved identity"
             );
+            // Accept or refuse the archive by its signature before it is
+            // stored. Only the host writes the record into the approval.
+            let proof = match (&staged, &detached) {
+                (Some(record), _) => Some(signature::Proof::Staged(record)),
+                (None, Some(bytes)) => Some(signature::Proof::Detached(bytes)),
+                (None, None) => None,
+            };
+            let signed_before = signed_before(&mut tx, team, id).await?;
+            let record =
+                app.config
+                    .plugin_signatures
+                    .admit(&publisher, &payload, proof, signed_before)?;
+            let mut approval = r.approval;
+            ensure!(
+                approval.get(signature::KEY).is_none(),
+                "the approval cannot carry a signature"
+            );
+            if let Some(record) = &record {
+                if !approval.is_object() {
+                    approval = json!({});
+                }
+                approval[signature::KEY] = record.to_value();
+            }
             let v = Version {
                 plugin_id: id.clone(),
                 digest,
@@ -339,7 +418,7 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
                 release: value["manifest.json"]["version"].as_str().unwrap().into(),
                 source: "archive".into(),
                 reviewed,
-                approval: r.approval,
+                approval,
             };
             v.validate()?;
             v.save(&mut tx, team).await?;
@@ -483,7 +562,36 @@ async fn change(team: &str, mut tx: Tx<'_>, r: Request, upload: Option<Vec<u8>>)
     .await?;
     snapshot::validate(&mut tx, team).await?;
     tx.commit().await?;
-    Ok(rev + 1)
+    let signature = version.signature();
+    if matches!(r.action.as_str(), "install" | "update") {
+        // An unsigned archive is allowed only without configured keys. Say so
+        // plainly wherever the result is recorded.
+        match &signature {
+            Some(record) => tracing::info!(
+                event = "plugins.signature",
+                outcome = "verified",
+                plugin = %id,
+                publisher = %version.publisher,
+                action = %r.action,
+                revision = rev + 1,
+                key = %record.key,
+                "Installed a plugin archive with a verified signature"
+            ),
+            None => tracing::warn!(
+                event = "plugins.signature",
+                outcome = "unsigned",
+                plugin = %id,
+                publisher = %version.publisher,
+                action = %r.action,
+                revision = rev + 1,
+                "Installed an unsigned plugin archive"
+            ),
+        }
+    }
+    Ok(Committed {
+        revision: rev + 1,
+        signature,
+    })
 }
 
 pub(crate) struct Dispatch {

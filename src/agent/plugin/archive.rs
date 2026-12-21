@@ -385,3 +385,73 @@ pub fn check(path: &Path, trust: Trust<'_>) -> Result<String> {
     crate::plugins::check_registration(&archive.source)?;
     Ok(digest)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::signature::tests::Signer;
+
+    const ARCHIVE: &[u8] = include_bytes!("../../registry/queue.hoot");
+
+    #[test]
+    fn detached_signature_covers_the_exact_bytes() {
+        let (signer, other) = (Signer::new(), Signer::new());
+        let signature = signer.sign(ARCHIVE);
+        assert!(verify(&signer.der(), ARCHIVE, &signature).is_ok());
+        assert!(verify(&other.der(), ARCHIVE, &signature).is_err());
+        let mut changed = ARCHIVE.to_vec();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(verify(&signer.der(), &changed, &signature).is_err());
+        assert!(verify(&signer.der(), ARCHIVE, &signer.sign(&changed)).is_err());
+        for bad in [&[][..], &signature[..63], &[&signature[..], &[0]].concat()] {
+            assert!(verify(&signer.der(), ARCHIVE, bad).is_err());
+        }
+        // Only a DER SubjectPublicKeyInfo of an Ed25519 key is a key.
+        let der = signer.der();
+        let mut other_algorithm = der.clone();
+        other_algorithm[8] = 0x71;
+        for bad in [
+            &[][..],
+            &der[ED25519_SPKI.len()..],
+            &der[..PUBLIC_KEY_LEN - 1],
+            &[&der[..], &[0]].concat(),
+            &other_algorithm,
+        ] {
+            assert!(public_key(bad).is_err());
+            assert!(verify(bad, ARCHIVE, &signature).is_err());
+        }
+    }
+
+    #[test]
+    fn offline_check_accepts_only_the_signed_archive() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("hoot-bundle-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        let signer = Signer::new();
+        let write = |name: &str, bytes: &[u8]| -> Result<std::path::PathBuf> {
+            let path = dir.join(name);
+            fs::write(&path, bytes)?;
+            Ok(path)
+        };
+        let file = write("plugin.hoot", ARCHIVE)?;
+        let key = write("public.der", &signer.der())?;
+        let signature = write("plugin.hoot.sig", &signer.sign(ARCHIVE))?;
+        let wrong_key = write("other.der", &Signer::new().der())?;
+        let wrong_signature = write("other.sig", &signer.sign(b"another archive"))?;
+        let ed25519 = |public_key, signature| Trust::Ed25519 {
+            public_key,
+            signature,
+        };
+        let outcome = (
+            check(&file, ed25519(&key, &signature)),
+            check(&file, ed25519(&wrong_key, &signature)),
+            check(&file, ed25519(&key, &wrong_signature)),
+            check(&file, ed25519(&signature, &key)),
+            check(&file, Trust::Digest(&hash(ARCHIVE))),
+        );
+        fs::remove_dir_all(&dir)?;
+        assert_eq!(outcome.0?, hash(ARCHIVE));
+        assert!(outcome.1.is_err() && outcome.2.is_err() && outcome.3.is_err());
+        assert_eq!(outcome.4?, hash(ARCHIVE));
+        Ok(())
+    }
+}
