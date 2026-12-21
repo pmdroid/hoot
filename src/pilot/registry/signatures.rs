@@ -264,7 +264,7 @@ async fn dashboard_uploads_carry_their_signature_through_review(db: PgPool) -> R
     // Without keys the upload installs, and every result says it is unsigned.
     let unsigned = json!({"state":"unsigned"});
     let staged = p.post(STAGE, local(FIRST, None)).await?;
-    assert_eq!(staged["signature"], unsigned);
+    assert_eq!(staged.as_object().map(|o| o.len()), Some(1));
     let review = p.post(REVIEW, json!({"id":staged["id"]})).await?;
     assert_eq!(review["signature"], unsigned);
     let done = p.post(INSTALLS, approve(&review)).await?;
@@ -317,7 +317,6 @@ async fn dashboard_uploads_carry_their_signature_through_review(db: PgPool) -> R
     let staged = p
         .post(STAGE, local(SECOND, Some(&key.sign(SECOND))))
         .await?;
-    assert_eq!(staged["signature"], verified);
     let review = p.post(REVIEW, json!({"id":staged["id"]})).await?;
     assert_eq!(review["signature"], verified);
     assert_eq!(review["action"], "update");
@@ -388,9 +387,9 @@ async fn dashboard_uploads_carry_their_signature_through_review(db: PgPool) -> R
             json!({"kind":"rollback","plugin":"queue","revision":3,"digest":digest(FIRST)}),
         )
         .await?;
-    assert_eq!(rollback["signature"], unsigned);
     let review = p.post(REVIEW, json!({"id":rollback["id"]})).await?;
     assert_eq!(review["action"], "rollback");
+    assert_eq!(review["signature"], unsigned);
     let done = p.post(INSTALLS, approve(&review)).await?;
     assert_eq!(done, json!({"revision":4,"signature":unsigned}));
     Ok(())
@@ -532,7 +531,6 @@ async fn package_installs_and_scheduled_updates_check_the_shipped_signature(
     }
     publish("1.0.0", FIRST, Some(key.sign(FIRST)))?;
     let staged = p.post(STAGE, npm.clone()).await?;
-    assert_eq!(staged["signature"], verified);
     let review = p.post(REVIEW, json!({"id":staged["id"]})).await?;
     assert_eq!(review["signature"], verified);
     assert_eq!(review["evidence"]["account"], "fixture");
@@ -576,9 +574,9 @@ async fn package_installs_and_scheduled_updates_check_the_shipped_signature(
     refused(&p, update.clone(), Rejected::Untrusted).await?;
     p.app.config = trusting(false, &[(publisher.as_str(), &[&key])]);
     let staged = p.post(STAGE, update).await?;
-    assert_eq!(staged["signature"], verified);
     let review = p.post(REVIEW, json!({"id":staged["id"]})).await?;
     assert_eq!(review["action"], "update");
+    assert_eq!(review["signature"], verified);
     let done = p.post(INSTALLS, approve(&review)).await?;
     assert_eq!(done, json!({"revision":2,"signature":verified}));
     assert_eq!(

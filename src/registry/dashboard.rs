@@ -382,9 +382,8 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(
-        json!({"id":attempt,"signature":signature::describe(record.as_ref())}),
-    ))
+    // The review that follows reports the signature state.
+    Ok(Json(json!({"id":attempt})))
 }
 
 #[derive(sqlx::FromRow)]
