@@ -459,6 +459,38 @@ test("regional Datadog and its two header presets stay distinct", async ({ page 
   expect(log.errors).toEqual([]);
 });
 
+test("sets up a manual OAuth client without leaving Add MCP server", async ({ page }) => {
+  const log = await dashboard(page, true, true);
+  const dialog = await directory(page);
+  await dialog.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await dialog.getByLabel("Connection name").fill("Example OAuth");
+  await dialog.getByLabel("Server URL").fill("https://example.test/mcp");
+  await dialog.getByLabel("Authentication").selectOption("oauth");
+  await expect(dialog.getByRole("button", { name: "Save server settings" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Set up OAuth app" }).click();
+  const redirect = await dialog.getByLabel("Redirect URI").inputValue();
+  await expect(dialog.getByLabel("MCP resource URL")).not.toBeEditable();
+  await expect(dialog.getByLabel("MCP resource URL")).toHaveValue("https://example.test/mcp");
+  await dialog.getByLabel("OAuth app name").fill("Example public client");
+  await dialog.getByLabel("Issuer URL").fill("https://oauth.example.test");
+  await dialog.getByLabel("Authorization endpoint").fill("https://oauth.example.test/authorize");
+  await dialog.getByLabel("Token endpoint").fill("https://oauth.example.test/token");
+  await dialog.getByLabel("Public client ID").fill("example-public-client");
+  await dialog.getByLabel("Scopes", { exact: true }).fill("read:docs");
+  if (process.env.HOOT_INLINE_MCP_OAUTH_SHOT)
+    await page.screenshot({ path: process.env.HOOT_INLINE_MCP_OAUTH_SHOT });
+  await dialog.getByRole("button", { name: "Save OAuth app" }).click();
+  await expect(dialog.getByLabel("Connection name")).toHaveValue("Example OAuth");
+  await expect(dialog.getByLabel("Server URL")).toHaveValue("https://example.test/mcp");
+  await expect(dialog.getByLabel("Registered OAuth app")).toHaveValue(redirect.split("/").at(-2)!);
+  await expect(dialog.locator('input[type="password"]')).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Save server settings" }).click();
+  await expect(
+    page.getByRole("article", { name: "Example OAuth" }).getByText("Needs authorization"),
+  ).toBeVisible();
+  expect(log.writes).toHaveLength(2);
+});
+
 test("registers a public OAuth app, then authorizes only the matching native connection", async ({
   page,
 }) => {
@@ -487,9 +519,9 @@ test("registers a public OAuth app, then authorizes only the matching native con
   await configure.getByRole("button", { name: "Add a custom MCP server" }).click();
   await configure.getByLabel("Connection name").fill("Example OAuth");
   await configure.getByLabel("Server URL").fill("https://other.example.test/mcp");
-  await expect(
-    configure.getByRole("option", { name: "OAuth (registration needed)" }),
-  ).toBeDisabled();
+  await configure.getByLabel("Authentication").selectOption("oauth");
+  await expect(configure.getByRole("button", { name: "Set up OAuth app" })).toBeEnabled();
+  await expect(configure.getByRole("button", { name: "Save server settings" })).toBeDisabled();
   await configure.getByLabel("Server URL").fill("https://example.test/mcp");
   await configure.getByLabel("Authentication").selectOption("oauth");
   await expect(configure.getByLabel("Registered OAuth app")).toHaveValue(appId);
@@ -506,7 +538,7 @@ test("registers a public OAuth app, then authorizes only the matching native con
       display_name: "Example public client",
       resource: "https://example.test/mcp",
       application: {
-        issuer: "https://oauth.example.test",
+        issuer: "https://oauth.example.test/",
         authorization_endpoint: "https://oauth.example.test/authorize",
         token_endpoint: "https://oauth.example.test/token",
         client_id: "example-public-client",

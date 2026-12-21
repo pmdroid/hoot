@@ -3,7 +3,7 @@ import { ApiError } from "./api";
 import { catalogFingerprint, McpCatalogReview } from "./McpCatalogReview";
 import { SearchField, StatusPill } from "./controls";
 import { type McpStarter, validateMcpDirectory } from "./mcp-directory";
-import { httpsOAuthUrl, nativeId, type OAuthApp } from "./McpOAuthApps";
+import { McpOAuthApps, httpsOAuthUrl, nativeId, type useNativeMcpOAuth } from "./McpOAuthApps";
 import { Mark, PluginMark, useDashboard } from "./shared";
 
 const api = "apps/mcp-connections";
@@ -417,17 +417,20 @@ const customAuth: ReadonlyArray<{
 function ConfigureServer({
   starter,
   available,
-  oauthApps,
+  oauth,
   onBack,
   onSave,
 }: {
   starter: DraftSelection;
   available: boolean;
-  oauthApps?: OAuthApp[];
+  oauth: ReturnType<typeof useNativeMcpOAuth>;
   onBack: () => void;
   onSave: (row: Saved) => void;
 }) {
   const { request, write, busy } = useDashboard();
+  const oauthApps = oauth.data?.applications;
+  const [inlineRegistration, setInlineRegistration] = useState(false);
+  const [connectionName, setConnectionName] = useState(starter === "custom" ? "" : starter.name);
   const [endpoint, setEndpoint] = useState(
     starter === "custom" ? "" : (starter.endpoints[0]?.url ?? ""),
   );
@@ -448,7 +451,9 @@ function ConfigureServer({
   const [message, setMessage] = useState("");
   const nextHeader = useRef(1);
   const heading = useRef<HTMLHeadingElement>(null);
-  useEffect(() => heading.current?.focus(), []);
+  useEffect(() => {
+    if (!inlineRegistration) heading.current?.focus();
+  }, [inlineRegistration]);
   const preset = starter === "custom" ? undefined : starter.auth.find((item) => item.id === authId);
   const fields: readonly Header[] =
     starter === "custom"
@@ -513,6 +518,22 @@ function ConfigureServer({
     );
   }
 
+  if (inlineRegistration && reviewed) {
+    return (
+      <McpOAuthApps
+        model={oauth}
+        onBack={() => setInlineRegistration(false)}
+        inline={{
+          resource: reviewed,
+          onRegistered: (app) => {
+            setOAuthSelection(app.id);
+            setInlineRegistration(false);
+          },
+        }}
+      />
+    );
+  }
+
   return (
     <form
       className="stack mcp-setup-form"
@@ -545,7 +566,8 @@ function ConfigureServer({
             required
             maxLength={100}
             placeholder="Example: Team search"
-            defaultValue={starter === "custom" ? "" : starter.name}
+            value={connectionName}
+            onChange={(event) => setConnectionName(event.target.value)}
           />
         </label>
         {starter !== "custom" && starter.endpoints.length > 1 && (
@@ -579,14 +601,10 @@ function ConfigureServer({
               <option
                 key={item.id}
                 value={item.id}
-                disabled={item.kind === "oauth" && !oauthCandidates.length}
+                disabled={item.kind === "oauth" && oauthApps === undefined}
               >
                 {item.label}
-                {item.kind === "oauth" && !oauthCandidates.length
-                  ? oauthApps === undefined
-                    ? " (not available yet)"
-                    : " (registration needed)"
-                  : ""}
+                {item.kind === "oauth" && oauthApps === undefined ? " (not available yet)" : ""}
               </option>
             ))}
           </select>
@@ -594,8 +612,20 @@ function ConfigureServer({
         {acceptsOAuth && oauthApps === undefined && (
           <small>OAuth sign-in for MCP servers is not available on this Hoot server.</small>
         )}
-        {acceptsOAuth && oauthApps !== undefined && !oauthCandidates.length && (
-          <small>Register an OAuth app for this exact server URL before choosing OAuth.</small>
+        {auth === "oauth" && oauthApps !== undefined && (
+          <div className="tight">
+            {!oauthCandidates.length && (
+              <small>Add a public OAuth client for this exact server URL.</small>
+            )}
+            <button
+              className="button"
+              type="button"
+              disabled={!reviewed}
+              onClick={() => setInlineRegistration(true)}
+            >
+              Set up OAuth app
+            </button>
+          </div>
         )}
         {auth === "oauth" && oauthCandidates.length > 0 && (
           <label>
@@ -694,13 +724,13 @@ function ConfigureServer({
 
 export function McpDirectory({
   available,
-  oauthApps,
+  oauth,
   onManageOAuth,
   onBack,
   onSave,
 }: {
   available: boolean;
-  oauthApps?: OAuthApp[];
+  oauth: ReturnType<typeof useNativeMcpOAuth>;
   onManageOAuth: () => void;
   onBack: () => void;
   onSave: (row: Saved) => void;
@@ -733,7 +763,7 @@ export function McpDirectory({
       <ConfigureServer
         starter={selection}
         available={available}
-        oauthApps={oauthApps}
+        oauth={oauth}
         onBack={() => setSelection(undefined)}
         onSave={onSave}
       />
@@ -815,7 +845,7 @@ export function McpDirectory({
         <span>Add a custom MCP server</span>
         <span aria-hidden="true">›</span>
       </button>
-      {oauthApps !== undefined && (
+      {oauth.data !== undefined && (
         <button className="link mcp-back" type="button" onClick={onManageOAuth}>
           Manage MCP OAuth apps
         </button>
