@@ -14,6 +14,8 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::oauth_flow::{Client, Consent, NATIVE_MCP, Pkce, Redeem};
+
 const MAX_METADATA: usize = 32 * 1024;
 const PENDING_TTL: i64 = 600;
 
@@ -328,25 +330,23 @@ impl Verified {
         let mut redirect = url(public_hoot)?;
         ensure!(redirect.path() == "/", "expected Hoot's public origin");
         redirect.set_path(&format!("/auth/mcp/{}/callback", scope.application));
-        let state = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        let verifier = Zeroizing::new(URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()));
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let state = NATIVE_MCP.state.mint();
+        let Pkce {
+            verifier,
+            challenge,
+        } = Pkce::new();
         let state_digest = digest_state(&state)?;
-        let mut consent = self.authorization.clone();
-        consent
-            .query_pairs_mut()
-            .append_pair("client_id", &self.client_id)
-            .append_pair("redirect_uri", redirect.as_str())
-            .append_pair("response_type", "code")
-            .append_pair("state", &state)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("resource", self.resource.as_str());
-        if !self.scopes.is_empty() {
-            consent
-                .query_pairs_mut()
-                .append_pair("scope", &self.scopes.join(" "));
-        }
+        let requested = (!self.scopes.is_empty()).then(|| self.scopes.join(" "));
+        let consent = NATIVE_MCP.authorization_url(Consent {
+            endpoint: self.authorization.clone(),
+            client_id: &self.client_id,
+            redirect_uri: redirect.as_str(),
+            state: &state,
+            scope: requested.as_deref(),
+            resource: Some(self.resource.as_str()),
+            challenge: Some(&challenge),
+            extra: &[],
+        });
         let pending = Pending {
             scope,
             state_digest,
@@ -366,13 +366,7 @@ impl Verified {
 }
 
 pub(crate) fn digest_state(state: &str) -> Result<String> {
-    ensure!(
-        state.len() == 43
-            && state
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-        "invalid OAuth state"
-    );
+    ensure!(NATIVE_MCP.state.accepts(state), "invalid OAuth state");
     Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(state.as_bytes())))
 }
 
@@ -410,17 +404,22 @@ impl Pending {
         ensure!(
             (!self.require_issuer || issuer.is_some())
                 && issuer.is_none_or(|iss| iss == self.issuer)
-                && (1..=4096).contains(&code.len())
-                && code.bytes().all(|b| b.is_ascii_graphic()),
+                && NATIVE_MCP.accepts_code(code),
             "invalid native OAuth issuer or authorization code"
         );
         let form = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("grant_type", "authorization_code")
-            .append_pair("code", code)
-            .append_pair("client_id", &self.client_id)
-            .append_pair("redirect_uri", &self.redirect)
-            .append_pair("code_verifier", &self.verifier)
-            .append_pair("resource", &self.resource)
+            .extend_pairs(NATIVE_MCP.token_form(
+                &Client {
+                    id: &self.client_id,
+                    secret: None,
+                    resource: Some(&self.resource),
+                },
+                &Redeem::Code {
+                    code,
+                    redirect_uri: &self.redirect,
+                    verifier: Some(&self.verifier),
+                },
+            ))
             .finish();
         Ok(Exchange {
             endpoint: current.token.clone(),

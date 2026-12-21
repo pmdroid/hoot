@@ -9,6 +9,7 @@ use crate::{
             digest_state,
         },
     },
+    oauth_flow::{NATIVE_MCP, Presented},
 };
 use anyhow::{Context, ensure};
 use axum::{
@@ -641,13 +642,19 @@ impl Token {
     fn parse(bytes: &[u8], app: &Application) -> anyhow::Result<Self> {
         let t: Self = serde_json::from_slice(bytes)?;
         ensure!(
-            t.token_type.eq_ignore_ascii_case("bearer")
-                && t.expires_in > 0
-                && valid_bearer(&t.access_token)
-                && t.scope.as_deref().is_none_or(|scope| scope.len() <= 2048
-                    && scope
-                        .split_ascii_whitespace()
-                        .all(|value| app.scopes.iter().any(|allowed| allowed == value))),
+            NATIVE_MCP
+                .token
+                .admits(&Presented {
+                    token_type: Some(&t.token_type),
+                    access: &t.access_token,
+                    refresh: None,
+                    expires_in: Some(t.expires_in),
+                    scope: t.scope.as_deref(),
+                })
+                .is_ok()
+                && t.scope.as_deref().is_none_or(|scope| scope
+                    .split_ascii_whitespace()
+                    .all(|value| app.scopes.iter().any(|allowed| allowed == value))),
             "unsupported OAuth access token, scope or lifetime"
         );
         Ok(t)
@@ -655,12 +662,7 @@ impl Token {
 }
 
 fn valid_bearer(token: &str) -> bool {
-    (1..=8000).contains(&token.len())
-        && token
-            .trim_end_matches('=')
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
-        && !token.starts_with('=')
+    NATIVE_MCP.token.text.accepts(token)
 }
 
 async fn finish(

@@ -14,11 +14,6 @@
 //! sealed native MCP rows. Checks that only one kind has (destination
 //! binding, issuer and resource metadata, client registration, the granted
 //! scope set, the remote account) stay next to that storage.
-#![allow(
-    dead_code,
-    reason = "the four flows move onto this module one at a time"
-)]
-
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
