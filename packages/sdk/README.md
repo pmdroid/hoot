@@ -46,7 +46,7 @@ The Rust host in [rest.rs](https://github.com/pmdroid/hoot/blob/main/src/provide
 
 `build.rs` bundles every directory with a `plugins/<id>/index.ts` as `$OUT_DIR/<id>.js` and registers it in the generated `$OUT_DIR/bundles.rs`. The directory name is the plugin id. No list in Rust needs editing. Test-only bundles are discovered the same way from `packages/sdk/fixtures/<dir>/index.ts`, registered as `<dir>_fixture` in test builds only.
 
-A plugin whose tools use `defineToolPlugin` (see [Tools without provider Rust](#tools-without-provider-rust)) needs nothing else. Providers that predate the generic path still load their bundle in their Rust module and declare a `rest::Spec` list until their migrations remove it. [Sentry](https://github.com/pmdroid/hoot/blob/main/src/providers/sentry.rs) is the reference REST provider. Add Bun tests beside the plugin and Rust tests that run the built bundle.
+A plugin whose tools use `defineToolPlugin` (see [Tools without provider Rust](#tools-without-provider-rust)) needs nothing else. Providers that predate the generic path still load their bundle in their Rust module and declare a `rest::Spec` list until their migrations remove it. Add Bun tests beside the plugin and Rust tests that run the built bundle.
 
 ## Declaring tools and skills
 
@@ -105,7 +105,7 @@ Write plain UTF-8 Markdown beside `tools.ts`. Only the declared files are read, 
 
 ### Migration and revision handling
 
-Keep short `instructions` and `writeInstructions` while supporting older hosts. Move general procedures to the default guide and separate write procedures into a specialist referencing the relevant write tool. Remove inline guidance when all hosts support on-demand loading. Every bundled tool provider now needs a default. Eligibility requires authorization for **every** tool declared by the skill. Keep mutually exclusive reads in separate skills (Sentry fixed and all-project lists) and isolate writes from common reads (Linear). Each Datadog specialist can load directly by ID without fetching the default. Recheck the offer on each selection.
+Keep short `instructions` and `writeInstructions` while supporting older hosts. Move general procedures to the default guide and separate write procedures into a specialist referencing the relevant write tool. Remove inline guidance when all hosts support on-demand loading. Every bundled tool provider now needs a default. Eligibility requires authorization for **every** tool declared by the skill. Keep mutually exclusive reads, such as two lists that need different grants, in separate skills and isolate writes from common reads (Linear). Each Datadog specialist can load directly by ID without fetching the default. Recheck the offer on each selection.
 
 Cargo watches the plugin and SDK directories and generates `skills.json` alongside `tools.json`. For standalone builds call `buildSkills(provider, pluginDirectory)` from `@pmdroid/hoot/skill-build`. Keep that Node/Bun module out of QuickJS. Version 1 separates metadata from bodies keyed by `plugin/name`. The outer `tools_sha256` matches the host catalog. Each plugin revision hashes the version, plugin ID, single-provider tool manifest digest and sorted skill metadata including SHA-256 body digests. Pin this revision in the reviewed bundle and install, replace or roll back both manifests and the planner together. Never take the expected revision from an unverified download.
 

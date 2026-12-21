@@ -18,7 +18,7 @@ credential scope until its replacement has passed the checks below.
 | --- | --- |
 | GitHub | List scoped repositories, search code, read bounded text at a pinned commit, inspect PRs and reviews, and follow commits/compare/checks. Confirm the hosted endpoint accepts the configured installation token, or use separately authorized user OAuth with the same repository scope. Test secret and binary file rejection. |
 | Linear | Resolve visible teams and projects, create/update issues as the connection's shared account (or, for assign-to-agent, as the actual requester through the plugin), and preserve the private clarification picker where choices are ambiguous. In a test project, delegate to the installed Paws agent without changing human ownership; confirm the webhook matches the same Linear issue and reaches only the original requester. Issue creation alone does not prove delegation. |
-| Sentry | Query bounded issue/event ranges for the allowed project and environment, inspect a matched stack trace, and verify releases. Check that a tool request cannot widen project scope or return unsupported raw fields. |
+| Sentry | Retired: Sentry is native MCP only. Check that the connection policy pins the allowed project and environment on every approved tool that takes them; see [Sentry](sentry.md). |
 | Datadog | Discover tools in the configured region and exercise monitors, logs, traces, metrics, and the required incident history. Check limits and redaction against synthetic telemetry. Do not enable a general code-execution tool as a substitute for a missing telemetry query. |
 
 Express the provider safety checks that a bundle enforces in code, such as

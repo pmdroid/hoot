@@ -1,6 +1,6 @@
-# Apps setup parity: Linear, GitHub, Datadog and Sentry
+# Apps setup parity: Linear, GitHub and Datadog
 
-The shared renderer reads the four bundled declarations from `GET /api/apps/setup`. Each needs a bundled planner and approved broker access. An inactive entry has no setup action. Slack and OpenRouter stay in the host.
+The shared renderer reads the three bundled declarations from `GET /api/apps/setup`. Each needs a bundled planner and approved broker access. An inactive entry has no setup action. Slack and OpenRouter stay in the host.
 
 ## Matrix
 
@@ -17,10 +17,6 @@ The shared renderer reads the four bundled declarations from `GET /api/apps/setu
 | Datadog | Site selection | `site` select with the six regional sites, default US1 | Covered |
 | Datadog | API key and application key, no monitor ID | `datadog_api_key` API key choice and `applicationKey` secret; no other required field | Covered |
 | Datadog | Test connection against `validate_keys` | `setup_validate` test operation | Covered |
-| Sentry | Token test | `sentry_token` API key choice; `setup_organizations` test | Covered |
-| Sentry | All accessible projects with no manual ID | `scope` select defaults to `all`; organization is optional | Covered |
-| Sentry | One project and environment from discovery | `organizations`, `projects` (searchable) and `environments` sources feed dynamic selects | Covered |
-| Sentry | Automatically pick a single match | Single unfiltered first page without truncation or a next cursor | Covered |
 | All | Save leaves Hoot active, new sources stay private until reviewed in Activation | Generated save never grants a channel; notice points at Activation | Covered |
 | All | Rotate with confirmation | `actions.rotate.confirm` | Covered |
 | All | Disconnect with confirmation | `actions.disconnect.confirm`; `POST …/disconnect` | Covered |
@@ -28,6 +24,7 @@ The shared renderer reads the four bundled declarations from `GET /api/apps/setu
 | All | Card and screen list channels using the connection, approved or pending | Shared connection state | Covered |
 | Slack | Workspace onboarding | Not a plugin; built-in Slack card unchanged | Unchanged |
 | OpenRouter | Model routing and catalog | Not a plugin; built-in OpenRouter card and model picker unchanged | Unchanged |
+| Sentry | Removed bundled setup | Sentry is a native MCP connection; see `docs/sentry.md` | Retired |
 
 
 ## Regression coverage

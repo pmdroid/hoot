@@ -45,7 +45,6 @@ currently advertised, or a subset, without a custom wrapper per tool.
 
    | Plugin | What remains protected during migration |
    | --- | --- |
-   | Sentry | Project/environment-scoped credential and result restrictions. The existing reads use different ID formats than hosted MCP. |
    | Datadog | Exact regional endpoint, service-account read scopes and bounded telemetry projections. |
    | GitHub | Installation/repository boundaries and runtime schema headers on the same MCP connection. |
    | Linear | Team/project scope, verified requester, and any custom create previews and ambiguity selection. |
