@@ -47,3 +47,14 @@ Hoot will not start or merge work because of an event. Existing work without a l
 receipt cannot notify through this path. If a write result is lost, Hoot does not guess its
 recipient. Disable the subscription before replacing its scope or rotating the secret, update
 Hoot and retest before enabling again.
+
+
+## Research and review before delegation
+
+The Paws plugin archive 1.6.0 requires an enabled, distinct Hoot independent-review model before
+filing new work. Configure the reviewer on the Hoot host before installing
+this archive. Existing status lookup and callback notification setup do not
+require a reviewer. Hoot checks the repository first where read access exists;
+public web search is optional and must never receive private project text.
+A reviewer is advisory and cannot file work, approve a write, or verify a
+claim without adequate source evidence.
