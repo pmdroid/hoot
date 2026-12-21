@@ -28,11 +28,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LATEST: ProtocolVersion = ProtocolVersion::V_2026_07_28;
-const PREVIOUS: ProtocolVersion = ProtocolVersion::V_2025_11_25;
+pub(super) const LATEST: ProtocolVersion = ProtocolVersion::V_2026_07_28;
+pub(super) const PREVIOUS: ProtocolVersion = ProtocolVersion::V_2025_11_25;
 // Limit both discovery and initialize. The SDK default also accepts older
 // revisions. The server cannot initiate agent calls or approve its own input.
-struct HootClient(ClientConfig);
+pub(super) struct HootClient(pub(super) ClientConfig);
 impl rmcp::Service<RoleClient> for HootClient {
     fn get_info(&self) -> ClientConfig {
         self.0.clone()

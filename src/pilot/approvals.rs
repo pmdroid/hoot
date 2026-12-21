@@ -974,3 +974,127 @@ async fn linear_preview_keeps_project_choice_while_waiting_for_team(db: PgPool) 
     assert!(calls.ends_with(&[("linear".into(), false), ("linear".into(), true)]));
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
+    db: PgPool,
+) -> Result<()> {
+    use anyhow::Context;
+    use axum::{Json, Router, http::HeaderMap, response::IntoResponse, routing::post};
+    use std::sync::{Arc, Mutex, atomic::AtomicUsize};
+
+    let mut p = Pilot::new(db.clone()).await?;
+    p.connected().await?;
+    let (binding, workspace, project) =
+        crate::paws_webhooks::paired_origin_fixture_for_linear(&p.app).await;
+    crate::settings::personal_oauth::handoff::fixture(&mut p.app, binding, workspace, project)
+        .await?;
+    let issue_state = Arc::new(Mutex::new(None::<Value>));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let observed = issue_state.clone();
+    let requests = writes.clone();
+    let human = Uuid::from_u128(105);
+    let delegate = Uuid::from_u128(104);
+    let org = Uuid::from_u128(101);
+    let team = Uuid::from_u128(102);
+    let linear_project = Uuid::from_u128(103);
+
+    let server = Router::new().route("/graphql", post(move |headers:HeaderMap,Json(body):Json<Value>| {
+        let observed=observed.clone();
+        let requests=requests.clone();
+        async move{
+            assert_eq!(headers["authorization"],"Bearer linear-personal-token-fixture");
+            let op=body["query"].as_str().unwrap();
+            let data=if op.contains("HootLinearDelegationDestination"){
+                assert_eq!(body["variables"]["filter"]["id"]["eq"],json!(linear_project));
+                assert_eq!(body["variables"]["filter"]["accessibleTeams"]["some"]["id"]["eq"],json!(team));
+                assert_eq!(body["variables"]["delegate"]["id"]["eq"],json!(delegate));
+                json!({"viewer":{"id":human,"app":false,"active":true,"guest":false,"organization":{"id":org}},
+                    "projects":{"nodes":[{"id":linear_project,"name":"Staging project"}]},
+                    "users":{"nodes":[{"id":delegate,"app":true,"active":true}]}})
+            } else if op.contains("HootLinearDelegationCreate") {
+                let input=&body["variables"]["input"];
+                assert_eq!(input["title"],"Synthetic Linear handoff");
+                assert_eq!(input["description"],"Test only");
+                assert_eq!(input["assigneeId"],json!(human));
+                assert_eq!(input["delegateId"],json!(delegate));
+                assert_eq!(input["teamId"],json!(team));
+                assert_eq!(input["projectId"],json!(linear_project));
+                assert_eq!(input.as_object().unwrap().len(),7,"no Slack identity or metadata");
+                assert_eq!(requests.fetch_add(1,Ordering::SeqCst),0,"no second mutation");
+                let issue=json!({"id":input["id"],"identifier":"ENG-42","url":"https://linear.app/fixture/issue/ENG-42",
+                    "title":input["title"],"state":{"name":"Todo"},"creator":{"id":human},"assignee":{"id":human},
+                    "delegate":{"id":delegate,"app":true},"team":{"id":team,"key":"ENG"},
+                    "project":{"id":linear_project,"name":"Staging project"}});
+                *observed.lock().unwrap()=Some(issue);
+                // Commit happened, but the transport lost the successful
+                // response. Host must read the claimed UUID, never resubmit.
+                return StatusCode::SERVICE_UNAVAILABLE.into_response()
+            } else if op.contains("HootLinearDelegationLookup") {
+                let issue=observed.lock().unwrap().clone().unwrap();
+                assert_eq!(body["variables"]["ids"],json!([issue["id"]]));
+                json!({"issues":{"nodes":[issue]}})
+            } else {panic!("unexpected Linear operation")};
+            Json(json!({"data":data})).into_response()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    Arc::get_mut(&mut p.app.setup)
+        .context("fixture setup has other owners")?
+        .endpoint = Some(url);
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_create_issue",
+        json!({
+            "team":"ENG","project":linear_project,"title":"Synthetic Linear handoff",
+            "description":"Test only","delegate_to_paws":true,
+        }),
+    )]));
+    let original = p
+        .ask(1, "U2", "File and delegate the synthetic issue to Paws")
+        .await?;
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "no premature mutation");
+
+    p.ask(2, "U3", &format!("confirm {original}")).await?;
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        0,
+        "no mismatched actor mutation"
+    );
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Linear delegated ENG-42."));
+    p.ask(3, "U2", &format!("confirm {original}")).await?;
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+    let persisted: (String,String,Uuid,Uuid,Uuid,i64) = sqlx::query_as(
+        "SELECT actor,channel,issue_id,linear_user_id,linear_organization_id,personal_connection_revision
+         FROM linear_paws_notification_origins WHERE binding_id=$1"
+    ).bind(binding).fetch_one(&db).await?;
+    assert_eq!(persisted.0, "U2");
+    assert_eq!(persisted.1, "C1");
+    assert_eq!(
+        persisted.2,
+        serde_json::from_value::<Uuid>(
+            issue_state.lock().unwrap().as_ref().unwrap()["id"].clone()
+        )?
+    );
+    assert_eq!(persisted.3, human);
+    assert_eq!(persisted.4, org);
+    assert_eq!(
+        persisted.5, 17,
+        "personal settings revision differs from channel credentials"
+    );
+    p.ask(4, "U2", &format!("confirm {original}")).await?;
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        1,
+        "replay cannot mutate again"
+    );
+    task.abort();
+    Ok(())
+}

@@ -1098,3 +1098,20 @@ body:has(.app-shell) { padding: 0 }
   overflow-wrap: anywhere;
 }
 .mcp-tool-catalog p { overflow-wrap: anywhere; }
+
+/* Native MCP connections use the existing Apps drawer and controls. */
+.mcp-intro { gap: 4px }
+.mcp-back { justify-self: start }
+.mcp-directory-list { gap: 6px }
+.mcp-starter { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: center; gap: 10px; text-align: left }
+.mcp-starter strong { font-size: 14px }
+.mcp-starter small, .mcp-saved-row small { overflow-wrap: anywhere }
+.connections-page .drawer .mcp-setup-form h3 { margin: 0 }
+.mcp-setup-form fieldset { width: 100%; min-width: 0 }
+.mcp-credential { padding: 12px; border: 1px solid #e6e3ed; border-radius: 10px }
+.mcp-saved-row { gap: 10px }
+.mcp-preview { border-color: #e6e3ed; box-shadow: none }
+.mcp-preview pre { max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere }
+.mcp-review h3 { margin: 0 }
+.mcp-review-tools strong { overflow-wrap: anywhere }
+.mcp-review-tools label { white-space: nowrap }

@@ -154,7 +154,7 @@ fn choice_source(app: &App, call: &crate::tools::Invocation) -> bool {
         || (app.tools.registry.get(&call.plugin).is_ok() && app.tools.workflow(call).is_some())
 }
 
-async fn plugin_scope(
+pub(crate) async fn plugin_scope(
     app: &App,
     job: &Job,
     call: &crate::tools::Invocation,

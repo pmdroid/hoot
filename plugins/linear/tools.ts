@@ -168,16 +168,23 @@ const tools = defineTools({
         project_name: value.optional(),
         team: value,
         team_id: value,
+        handoff_fingerprint: value.optional(),
       }),
       access: "write",
       capabilities: WRITE,
       description:
-        "Draft a new Linear issue for confirmation, only on explicit request. For a new issue a team key alone is enough. Draft a short title, including for a test issue. Include a project only when requested. The description is optional. Omit unknown fields and ask about ambiguous choices. Nothing is created until the requester confirms.",
+        "Draft a new Linear issue for confirmation, only on explicit request. Set delegate_to_paws only if the user explicitly requests Paws and you have the exact approved project ID. For a new issue a team key alone is enough. Draft a short title, including for a test issue. Include a project only when requested. The description is optional. Omit unknown fields and ask about ambiguous choices. Nothing is created until the requester confirms.",
       input: z.strictObject({
         team: team(
           "Team that owns the issue. When omitted, Hoot resolves a sole visible team or asks for a choice.",
         ).optional(),
         project: project("Optional project, only when requested.").optional(),
+        delegate_to_paws: z
+          .boolean()
+          .optional()
+          .describe(
+            "Explicit request to delegate through the user's personal Linear account; requires approved project ID.",
+          ),
         title: text(180, "Short issue title."),
         description: text(1500, "Optional issue description in Markdown.").optional(),
       }),

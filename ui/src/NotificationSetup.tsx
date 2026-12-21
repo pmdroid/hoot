@@ -2,7 +2,10 @@ import { useEffect, useState } from "react";
 import { Badge, Notice, useDashboard } from "./shared";
 import type { NotificationSetup as Declaration } from "./setup";
 
-type Status = { state: "available" | "pending" | "connected" | "server_managed" };
+type Status = {
+  state: "available" | "pending" | "connected" | "server_managed";
+  projectId?: string | null;
+};
 
 /** Host-owned integration setup, separate from plugin sign-in and channel access. */
 export function NotificationSetup({
@@ -69,7 +72,11 @@ export function NotificationSetup({
       </div>
       <p>{declaration.description}</p>
       {status?.state === "connected" ? (
-        <p>Hoot is ready to receive updates from the connection linked by your setup code.</p>
+        <p>
+          {status.projectId === null
+            ? "Hoot can receive updates from all projects. It only notifies requesters for linked work they can still access."
+            : "Hoot is ready to receive updates from the connection linked by your setup code."}
+        </p>
       ) : status?.state === "server_managed" ? (
         <p>This receiver is managed by your Hoot server. No setup code is needed.</p>
       ) : status ? (
@@ -81,10 +88,12 @@ export function NotificationSetup({
             if (!token.trim() || connecting || busy) return;
             setError(undefined);
             setConnecting(true);
-            void write(() => request(resource, { setupToken: token.trim() }))
-              .then(() => {
+            void write(() =>
+              request<{ projectId?: string | null }>(resource, { setupToken: token.trim() }),
+            )
+              .then((result) => {
                 setToken("");
-                setStatus({ state: "connected" });
+                setStatus({ state: "connected", projectId: result?.projectId });
               })
               .catch(setError)
               .finally(() => setConnecting(false));

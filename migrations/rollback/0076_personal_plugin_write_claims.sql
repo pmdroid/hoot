@@ -9,5 +9,5 @@ BEGIN
   END IF;
 END $$;
 DROP TABLE personal_plugin_write_claims;
-DELETE FROM _sqlx_migrations WHERE version = 65;
+DELETE FROM _sqlx_migrations WHERE version = 76;
 COMMIT;

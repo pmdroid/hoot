@@ -151,13 +151,32 @@ jobs:
         run: cargo test --locked --all-features --lib -- --ignored network_restrictions
       - name: Check isolated Linear member authorization
         run: |
-          bun test plugins/linear/delegation.test.ts
+          bun test plugins/linear
           cargo test --locked --all-features --lib settings::personal_oauth::tests
-          cargo test --locked --all-features --lib -- --ignored personal_grants_are_encrypted_bound_and_single_use personal_write_spends_receipt_once_and_binds_exact_operation member_start_is_distinct_from_shared_admin_and_callback_is_private
+          cargo test --locked --all-features --lib -- --ignored personal_grants_are_encrypted_bound_and_single_use personal_write_spends_receipt_once_and_binds_exact_operation member_start_is_distinct_from_shared_admin_and_callback_is_private staged_linear_handoff_uses_personal_actor_and_records_verified_origin
       - name: Check admin MCP skill discovery and preview
         run: |
           cargo test --locked --test mcp_skill_review
           cargo test --locked --all-features --lib admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change
+      - name: Verify native MCP settings and discovery
+        run: |
+          cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_
+          cargo test --locked --all-features --lib -- --ignored native_mcp_settings_save_redact_and_disconnect
+          cargo test --locked --all-features --lib native_oauth
+          cargo test --locked --all-features --lib -- --ignored native_oauth_apps_route_denies_unchosen_egress_and_stale_callback
+      - name: Verify native MCP catalog review and revocation
+        run: |
+          cargo test --locked --all-features --lib -- --ignored native_mcp_catalog_admin_can_review_and_revoke_exact_receipt
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_catalog'
+          db="${DATABASE_URL%/*}/hoot_native_catalog"
+          for migration in migrations/*.sql; do
+            psql "$db" -v ON_ERROR_STOP=1 -f "$migration"
+            if [ "$migration" = migrations/0072_native_mcp_catalog_approvals.sql ]; then break; fi
+          done
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-catalog-approvals.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0072_native_mcp_catalog_approvals.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0072_native_mcp_catalog_approvals.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-catalog-approvals.sql
       - name: Verify reviewed MCP catalog approval and revocation
         run: |
           cargo test --locked --all-features --lib broker::mcp::catalog_review::tests
@@ -182,4 +201,4 @@ jobs:
           git diff --exit-code -- extensions/paws/paws.hoot
           cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status
           cargo test --locked --all-features --lib paws_webhooks::tests
-          cargo test --locked --all-features --lib paws_webhooks::setup::tests
+          cargo test --locked --all-features --lib -- paws_webhooks::setup::tests paws_webhooks::handoff_origin::tests paws_webhooks::handoff_origin::tests

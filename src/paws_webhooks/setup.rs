@@ -1,4 +1,4 @@
-//! Admin-only provisioning of a generic Paws project webhook. No planner,
+//! Admin-only provisioning of a generic Paws webhook. No planner,
 //! channel tool, or regular Paws integration credential participates.
 use super::{LIMIT, Settings, handoff_origin, opaque, receive_for};
 use crate::{ApiError, App, auth, notification_setup::Target, visuals};
@@ -29,11 +29,20 @@ const FIELDS: &str =
 struct Subscription {
     id: String,
     url: String,
-    project_id: String,
+    #[serde(deserialize_with = "explicit_project_scope")]
+    project_id: Option<String>,
     events: Vec<String>,
     enabled: bool,
     verified: bool,
     revision: i64,
+}
+
+// The verified provider must positively declare null for all projects;
+// an older or incomplete response cannot silently grant workspace scope.
+fn explicit_project_scope<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -48,7 +57,10 @@ impl Redeemed {
         let sub = &self.subscription;
         self.workspace_id == workspace
             && opaque(&sub.id)
-            && Uuid::parse_str(&sub.project_id).is_ok_and(|id| !id.is_nil())
+            && sub
+                .project_id
+                .as_ref()
+                .is_none_or(|project| Uuid::parse_str(project).is_ok_and(|id| !id.is_nil()))
             && sub.url == callback
             && sub.enabled
             && sub.verified
@@ -104,10 +116,7 @@ impl Binding {
                 .workspace_id
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("missing workspace"))?,
-            project: self
-                .project_id
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("missing project"))?,
+            project: self.project_id.clone(),
             origin: self.origin.clone(),
             key: self.signer(app)?,
         }))
@@ -169,8 +178,9 @@ pub(crate) async fn status(
     if app.paws_notifications.is_some() {
         return Ok(Json(json!({"state":"server_managed"})));
     }
-    let state: Option<String> = sqlx::query_scalar(
-        "SELECT CASE WHEN b.subscription IS NULL THEN 'pending' ELSE 'connected' END
+    let state: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT CASE WHEN b.subscription IS NULL THEN 'pending' ELSE 'connected' END,
+                b.project_id
          FROM paws_webhook_bindings b
          JOIN plugin_installations i ON i.team_id=b.team_id AND i.plugin_id=b.plugin_id
              AND i.state='enabled' AND i.revision=b.plugin_revision
@@ -184,9 +194,13 @@ pub(crate) async fn status(
     .bind(&target.id)
     .fetch_optional(&app.db)
     .await?;
-    Ok(Json(
-        json!({"state":state.as_deref().unwrap_or("available")}),
-    ))
+    Ok(Json(match state {
+        Some((state, project)) if state == "connected" => {
+            json!({"state":state,"projectId":project})
+        }
+        Some((state, _)) => json!({"state":state}),
+        None => json!({"state":"available"}),
+    }))
 }
 
 async fn live_install(
@@ -325,7 +339,7 @@ pub(crate) async fn redeem(
             subscription=$1,workspace_id=$2,project_id=$3,subscription_revision=$4,expires_at=NULL
             WHERE team_id=$5 AND generation=$6 AND id=$7 AND plugin_revision=$8 AND setup_digest=$9
                 AND plugin_id=$10 AND (expires_at>clock_timestamp() OR
-                  (subscription=$1 AND workspace_id=$2 AND project_id=$3 AND subscription_revision=$4))")
+                  (subscription=$1 AND workspace_id=$2 AND project_id IS NOT DISTINCT FROM $3 AND subscription_revision=$4))")
         .bind(&sub.id).bind(&completed.workspace_id).bind(&sub.project_id).bind(sub.revision)
         .bind(team).bind(generation).bind(id).bind(target.revision).bind(digest).bind(&target.id)
         .execute(&mut *tx).await?.rows_affected();
@@ -404,7 +418,7 @@ async fn receiver(
     let staged = Settings {
         subscription: subscription.to_owned(),
         workspace: String::new(),
-        project: String::new(),
+        project: None,
         origin: binding.origin.clone(),
         key: binding.signer(&app)?,
     };
@@ -423,6 +437,51 @@ pub(super) async fn cleanup(app: &App) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct CurrentOriginBinding {
+    pub settings: Settings,
+    pub revision: i64,
+}
+
+pub(super) async fn current_binding(app: &App, id: Uuid) -> Result<CurrentOriginBinding> {
+    anyhow::ensure!(
+        app.paws_notifications.is_none(),
+        "use a paired notification binding"
+    );
+    let binding = load(app, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("notification binding is unavailable"))?;
+    anyhow::ensure!(
+        binding.callback == callback(app, id).map_err(|_| anyhow::anyhow!("callback changed"))?,
+        "notification callback changed"
+    );
+    let settings = binding
+        .active(app)?
+        .ok_or_else(|| anyhow::anyhow!("notification binding is unverified"))?;
+    let revision = binding
+        .subscription_revision
+        .ok_or_else(|| anyhow::anyhow!("missing subscription revision"))?;
+    Ok(CurrentOriginBinding { settings, revision })
+}
+
+#[cfg(test)]
+pub(super) async fn paired_origin_fixture(app: &App, s: &Settings) -> Uuid {
+    let id = Uuid::new_v4();
+    let hook = callback(app, id).unwrap();
+    let key = visuals::seal(&app.config, id, &purpose(&s.origin, 1), s.key.as_bytes()).unwrap();
+    sqlx::raw_sql("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
+        VALUES('T1','paws',encode(sha256('paws-fixture'::bytea),'hex'),'paws-fixture','fixture','return-fixture','embedded',true,'{}');
+        INSERT INTO plugin_installations(team_id,plugin_id,digest,revision,epoch,state)
+        VALUES('T1','paws',encode(sha256('paws-fixture'::bytea),'hex'),1,1,'enabled');")
+        .execute(&app.db).await.unwrap();
+    sqlx::query("INSERT INTO paws_webhook_bindings
+        (team_id,generation,id,plugin_revision,origin,callback,setup_digest,key_id,sealed_signer,plugin_id,subscription,workspace_id,project_id,subscription_revision)
+        VALUES($1,$2,$3,1,$4,$5,repeat('a',64),$6,$7,'paws',$8,$9,$10,9)")
+        .bind(&app.config.team_id).bind(app.config.generation).bind(id)
+        .bind(&s.origin).bind(&hook).bind(&app.config.key_id).bind(key)
+        .bind(&s.subscription).bind(&s.workspace).bind(&s.project)
+        .execute(&app.db).await.unwrap();
+    id
+}
 pub(super) async fn still_active(app: &App, id: Uuid, scope: &str) -> Result<bool> {
     if app.paws_notifications.is_some() {
         return Ok(false);
@@ -477,7 +536,7 @@ mod tests {
             subscription: Subscription {
                 id: "subscription_1".into(),
                 url: callback.into(),
-                project_id: "9bc4329c-a68b-4dec-8a64-77deaf28873d".into(),
+                project_id: Some("9bc4329c-a68b-4dec-8a64-77deaf28873d".into()),
                 events: vec!["pull_request.ready".into()],
                 enabled: true,
                 verified: true,
@@ -487,6 +546,22 @@ mod tests {
         assert!(payload.valid(callback, WORKSPACE));
         assert!(!payload.valid(callback, "other_workspace"));
         assert!(!payload.valid("https://wrong.example/callback", WORKSPACE));
+        let mut workspace = serde_json::to_value(&payload).unwrap();
+        workspace["subscription"]["projectId"] = serde_json::Value::Null;
+        let decoded: Redeemed = serde_json::from_value(workspace.clone()).unwrap();
+        assert!(decoded.valid(callback, WORKSPACE));
+        assert_eq!(decoded.subscription.project_id, None);
+        workspace["subscription"]
+            .as_object_mut()
+            .unwrap()
+            .remove("projectId");
+        assert!(serde_json::from_value::<Redeemed>(workspace.clone()).is_err());
+        workspace["subscription"]["projectId"] = json!("not-a-project");
+        assert!(
+            !serde_json::from_value::<Redeemed>(workspace)
+                .unwrap()
+                .valid(callback, WORKSPACE)
+        );
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -571,6 +646,60 @@ mod tests {
         assert_eq!(
             router.clone().oneshot(make_event()).await.unwrap().status(),
             StatusCode::ACCEPTED
+        );
+        sqlx::query("UPDATE paws_webhook_bindings SET project_id=NULL WHERE id=$1")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        for (suffix, project, expected) in [
+            (
+                "other_workspace",
+                json!("1fac05ef-ab3a-4809-a7e4-63e278b61a8f"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "project_a",
+                json!("1fac05ef-ab3a-4809-a7e4-63e278b61a8f"),
+                StatusCode::ACCEPTED,
+            ),
+            (
+                "project_b",
+                json!("261c683e-fadd-498c-a563-a1cd15fae702"),
+                StatusCode::ACCEPTED,
+            ),
+            (
+                "no_project",
+                serde_json::Value::Null,
+                StatusCode::NO_CONTENT,
+            ),
+        ] {
+            let mut event = event.clone();
+            event["id"] = json!(suffix);
+            event["project_id"] = project;
+            if suffix == "other_workspace" {
+                event["workspace_id"] = json!("wrong_workspace");
+            }
+            let bytes = serde_json::to_vec(&event).unwrap();
+            let signature = signed(&s, suffix, &bytes, now);
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(request(bytes, signature))
+                    .await
+                    .unwrap()
+                    .status(),
+                expected
+            );
+        }
+        let recorded: Vec<String> = sqlx::query_scalar("SELECT project_id FROM paws_notification_events WHERE event_id IN ('other_workspace','project_a','project_b','no_project') ORDER BY event_id")
+            .fetch_all(&app.db).await.unwrap();
+        assert_eq!(
+            recorded,
+            [
+                "1fac05ef-ab3a-4809-a7e4-63e278b61a8f",
+                "261c683e-fadd-498c-a563-a1cd15fae702"
+            ]
         );
         sqlx::query("UPDATE plugin_installations SET state='disabled' WHERE plugin_id='paws'")
             .execute(&app.db)

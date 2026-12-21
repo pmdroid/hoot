@@ -16,18 +16,26 @@ const GRAPHQL: &str = "https://api.linear.app/graphql";
 const SCOPE: &str = "read,issues:create";
 const MAX_RESPONSE: usize = 32 * 1024;
 
+pub(crate) mod handoff;
+
 #[derive(Clone)]
 pub(crate) struct PersonalOAuthConfig {
     client_id: String,
     organization_id: Uuid,
+    handoff: Option<handoff::Destination>,
 }
 
 impl PersonalOAuthConfig {
     pub(crate) fn from_env() -> anyhow::Result<Option<Self>> {
+        let handoff = handoff::Destination::from_env()?;
         let client = std::env::var("HOOT_PERSONAL_LINEAR_CLIENT_ID");
         let organization = std::env::var("HOOT_PERSONAL_LINEAR_ORGANIZATION_ID");
         match (client, organization) {
-            (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => Ok(None),
+            (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent))
+                if handoff.is_none() =>
+            {
+                Ok(None)
+            }
             (Ok(client_id), Ok(organization)) => {
                 ensure!(valid_token(&client_id), "invalid personal OAuth client ID");
                 let organization_id = Uuid::parse_str(&organization)
@@ -39,6 +47,7 @@ impl PersonalOAuthConfig {
                 Ok(Some(Self {
                     client_id,
                     organization_id,
+                    handoff,
                 }))
             }
             _ => anyhow::bail!("configure both personal OAuth client and organization IDs"),
@@ -171,7 +180,7 @@ struct TokenResponse {
     token_type: String,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct VerifiedGrant {
     access_token: Zeroizing<String>,
     refresh_token: Zeroizing<String>,
@@ -324,6 +333,7 @@ mod tests {
         PersonalOAuthConfig {
             client_id: "personal-fixture".into(),
             organization_id: Uuid::from_u128(1),
+            handoff: None,
         }
     }
 
