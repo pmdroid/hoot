@@ -2061,7 +2061,7 @@ fn visual_artifact_retry_never_bypasses_an_offered_revision_step() {
     let pending = budget.artifact_next(&body).unwrap();
     assert_eq!(pending, ArtifactStep::ReviseOrCreate);
     assert!(pending.accepts(ARTIFACT_CREATE) && pending.accepts(ARTIFACT_REVISE));
-    assert!(!pending.accepts("linear_create_issue") && !pending.accepts(ARTIFACT_RENDER));
+    assert!(!pending.accepts("unrelated_write") && !pending.accepts(ARTIFACT_RENDER));
     body["tool_choice"] = json!({"type":"function","function":{"name":ARTIFACT_REVISE}});
     assert_eq!(budget.artifact_next(&body), Some(ArtifactStep::Revise));
     body["tool_choice"] = json!("auto");
