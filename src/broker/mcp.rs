@@ -1,6 +1,9 @@
 //! Hoot enforces operation and login policy. Rig and rmcp own the MCP client.
 pub(crate) mod catalog_review;
 mod hosted;
+pub(crate) mod native_discovery;
+pub(crate) mod native_draft;
+pub(crate) mod native_oauth;
 pub(crate) mod skill_host;
 pub(crate) mod skill_review;
 pub(super) use hosted::{CatalogObservation, hosted, hosted_catalog};

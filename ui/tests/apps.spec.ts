@@ -177,6 +177,7 @@ const test = base.extend<{ api: Api }>({
         return route.fulfill({
           json: { revision: 1, active: true, openrouter: null, sentry: null, channel: "C123" },
         });
+      if (path === "/api/apps/mcp-connections") return route.fulfill({ json: { connections: [] } });
       if (path === "/api/apps/installs")
         return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
       if (path === "/api/apps/setup") return route.fulfill({ json: api.apps });

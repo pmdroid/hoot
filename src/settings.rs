@@ -30,6 +30,7 @@ mod apps;
 pub(crate) mod credentials;
 pub(crate) mod grants;
 mod installed;
+mod native_mcp;
 mod oauth;
 #[cfg(test)]
 pub(crate) use oauth::expire_fixture as expire_oauth_fixture;
@@ -63,8 +64,12 @@ pub fn routes() -> Router<App> {
         .route("/api/plugins/{plugin}/authorize", post(grants::start))
         .route("/auth/plugins/{plugin}/callback", get(grants::callback))
         .route("/api/settings", get(settings))
-        .route("/api/settings/channel-defaults", post(save_channel_defaults))
+        .route(
+            "/api/settings/channel-defaults",
+            post(save_channel_defaults),
+        )
         .route("/api/apps", get(apps::list))
+        .merge(native_mcp::routes())
         .route("/api/channel", post(preview))
         .route("/api/channel/actions", post(approvals::configure))
         .route("/api/models", post(models))
@@ -109,7 +114,10 @@ async fn save_channel_defaults(
 ) -> Response {
     let admin = auth::require(&app, &headers, true).await?;
     let req = parse(body)?;
-    if !matches!(req.mode.as_str(), "mentions" | "smart_sleeping" | "smart" | "every_conversation") {
+    if !matches!(
+        req.mode.as_str(),
+        "mentions" | "smart_sleeping" | "smart" | "every_conversation"
+    ) {
         return Err(ApiError::bad("Invalid default participation mode."));
     }
     let w = workspace(&app).await?;
@@ -127,7 +135,13 @@ async fn save_channel_defaults(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(stale)?;
-    audit(&mut tx, &w.team_id, &admin.actor, "settings.channel_defaults").await?;
+    audit(
+        &mut tx,
+        &w.team_id,
+        &admin.actor,
+        "settings.channel_defaults",
+    )
+    .await?;
     tx.commit().await?;
     response(&app, &saved).await
 }

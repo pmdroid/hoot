@@ -1,0 +1,49 @@
+# Maintaining the MCP starter directory
+
+The Apps directory in `ui/src/mcp-directory.ts` provides reviewed form
+presets, not installed plugins. The five starters use the same connection
+form as a custom server. Selecting an entry never opens a connection,
+registers an OAuth app, grants channel access, or approves a tool.
+
+## Add or revise an entry
+
+1. Verify the Streamable HTTP endpoint and auth methods in current
+   first-party documentation. Add a stable ID, display name, short plain-text
+   description, docs link, and exact HTTPS endpoint options. Use an explicit
+   regional list where applicable; do not construct provider hosts from an
+   arbitrary region string.
+2. Describe authentication as a choice of no auth, headers, or OAuth.
+   Specify each header's display label, HTTP name, and optional fixed prefix.
+   The first listed method should be one the current host can actually set
+   up. Do not store tokens, header values, client secrets, callback URLs,
+   preselected scopes, or automatic registration instructions in the
+   directory. OAuth requires an administrator-configured application
+   supported by that provider; provider support isn't proof that Hoot's
+   callback and client are registered.
+3. Prefer the generic MCP icon. If using a provider mark, review its brand
+   guidelines and check in a bounded static path and hex color like the
+   existing app icons. No raw SVG documents, external icon URLs, CSS,
+   vendor scripts, or redirects. Render the path only as an SVG path
+   attribute. Treat imported names and descriptions as plain text.
+4. Update the explicit ID and destination tests in
+   `ui/tests/mcp-directory.spec.ts`. Run the dashboard type check and
+   Playwright directory tests. Independently verify any newly supported
+   authentication flow with an authorized test connection if feasible.
+
+Treat any larger imported provider listing as untrusted suggestions until
+validated and reviewed. A trusted starter does not grant network authority.
+Persist a tested connection's actual endpoint and encrypted credentials
+separately; changing endpoint or credentials invalidates prior review.
+Tool schemas and names come from the connected server, not the directory.
+The Datadog starter uses the site endpoint without toolset query parameters
+or non-auth headers. Hoot discovers the default catalog returned for that
+connection, not every optional Datadog toolset.
+Existing catalog approval and channel access checks still apply.
+
+## Starter sources
+
+- Linear: [MCP documentation](https://linear.app/docs/mcp) and [brand guide](https://linear.app/brand).
+- Datadog: [MCP site URLs and authentication](https://docs.datadoghq.com/mcp_server/setup/) and [press kit](https://www.datadoghq.com/about/resources/). Its docs direct agent platform vendors adding directory entries to Technology Partner Signup; verify distribution requirements before publishing outside internal testing.
+- Sentry: [Hosted MCP token authentication](https://github.com/getsentry/toolkit#remote-with-an-explicit-sentry-token) and [brand assets](https://sentry.io/branding/).
+- GitHub: [Remote server configuration](https://github.com/github/github-mcp-server/blob/main/docs/server-configuration.md), [PAT and OAuth setup](https://docs.github.com/en/copilot/how-tos/copilot-in-your-ide/customize-copilot/extend-copilot-with-tools-and-context/set-up-the-github-mcp-server), and [logo guidelines](https://brand.github.com/foundations/logo).
+- Exa: [MCP setup](https://exa.ai/mcp) and [brand guide](https://exa.ai/brand).

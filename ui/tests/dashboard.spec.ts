@@ -150,6 +150,7 @@ const test = base.extend<{ api: Api }>({
             effective_timeout_secs: 12,
           },
         });
+      if (path === "/api/apps/mcp-connections") return route.fulfill({ json: { connections: [] } });
       if (path === "/api/apps/installs")
         return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
       if (path === "/api/apps/setup")
