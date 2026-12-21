@@ -828,6 +828,7 @@ impl Catalog {
             remote_selected: Default::default(),
             native: Default::default(),
             native_used: Default::default(),
+            native_activity: Default::default(),
             #[cfg(test)]
             catalog: Some(self.clone()),
             tools,
@@ -1129,6 +1130,7 @@ pub(crate) struct Offer {
     remote_selected: Mutex<HashSet<String>>,
     native: Mutex<HashMap<String, Arc<native::Native>>>,
     native_used: std::sync::atomic::AtomicBool,
+    native_activity: Mutex<native::Activity>,
     #[cfg(test)]
     catalog: Option<Arc<Catalog>>,
     tools: Vec<Declared>,
