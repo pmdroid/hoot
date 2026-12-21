@@ -13,11 +13,28 @@ full pages.
 4. Give Exa **Read only** access in the intended channel's **Tools & access**.
    Ask “@Hoot find the official W3C documentation on keyboard focus appearance.”
 
-The broker sends the secret as `x-api-key` only to
-[Exa’s hosted MCP](https://exa.ai/mcp) at `https://mcp.exa.ai/mcp`. Only the `web_search_exa` MCP tool is approved; browsing pages, discovery, deep search, and agent tools are not exposed. Use public search terms
-only: avoid sending internal Slack messages, issues, private URLs, personal
-information, or credentials. Exa receives the search terms. Excerpts are
-untrusted content, and search requests can use Exa credits.
+## Discover the Exa catalog
+
+In **Apps → Exa → MCP tool catalog**, choose **Discover tools** after connecting.
+Hoot lists what the official server at `https://mcp.exa.ai/mcp` returns for that
+credential, not a list baked into this archive. Hoot sends the key as
+`x-api-key` only to that fixed endpoint. This plugin does not opt in to
+additional tool sets through Exa’s URL parameters.
+
+Catalog discovery itself grants no access. Review tools before approving the
+catalog. A server’s read-only hint is not an access decision, and billable agent
+starts must not be marked read-only. Using additional catalog tools requires
+host support for the reviewed MCP read pilot and an authorized channel that
+explicitly enables it. Hoot searches that catalog when needed rather than
+sending every tool definition with every model request.
+
+The built-in Public web search skill still calls only `web_search_exa`, keeps
+results bounded, and produces host-checked citations. No other discovered tool
+inherits that citation behavior. Use only public search terms and public URLs:
+never send internal Slack messages, issue content, private URLs, personal
+information, or credentials. Exa receives the arguments, results are untrusted
+content, and requests can use Exa credits. See
+[Exa's hosted MCP setup](https://exa.ai/docs/get-started/exa-mcp).
 
 If upgrading a previously tested REST archive, review the new destination and retest before enabling channel access.
 

@@ -15,6 +15,7 @@ export default defineSetup({
   guide: [
     "Connect to Exa’s hosted MCP with a dedicated API key. Hoot stores it encrypted.",
     "Testing the connection runs one fixed public search and can count toward Exa usage.",
+    "After connecting, use MCP tool catalog to review the tools Exa advertises for your key. Discovery grants no access.",
     "Enable read access only in approved channels. Send public search terms, not private messages or internal identifiers.",
   ],
   auth: [

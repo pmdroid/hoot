@@ -1666,6 +1666,7 @@ test("the portable Exa archive renders a private API-key setup and fixed-search 
   await expect(
     page.getByText(/Connect to Exa’s hosted MCP with a dedicated API key/),
   ).toBeVisible();
+  await expect(page.getByText(/Discovery grants no access/)).toBeVisible();
   await expect(page.locator('path[fill="#1018EB"]')).toHaveAttribute("d", /M13\.7604/);
   const key = page.getByLabel("Exa API key", { exact: true });
   await expect(key).toHaveAttribute("type", "password");

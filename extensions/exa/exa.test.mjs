@@ -18,7 +18,7 @@ function run(operation, args, results = []) {
   );
 }
 
-test("the portable archive binds setup and search to only one remote MCP tool with host-held credentials", () => {
+test("the portable archive gives the host a fixed discovery transport and fences both curated MCP operations", () => {
   expect(access.origins).toEqual(["https://mcp.exa.ai"]);
   expect(Object.keys(access.operations)).toEqual(["connection", "search"]);
   for (const entry of Object.values(access.operations)) {
@@ -30,12 +30,20 @@ test("the portable archive binds setup and search to only one remote MCP tool wi
       mcp: "auto",
       mcp_tool: "web_search_exa",
       body: true,
+      query: [],
     });
   }
   expect(access.operations.search.public_citations).toBe(true);
   expect(access.operations.connection).not.toHaveProperty("public_citations");
   expect(access.credential.headers).toEqual([{ name: "x-api-key", field: "api_key", prefix: "" }]);
-  expect(manifest.setup.plugins[0].actions).toContainEqual({
+  const setup = manifest.setup.plugins[0];
+  expect(setup.auth).toContainEqual(
+    expect.objectContaining({ id: "exa", kind: "apiKey" }),
+  );
+  expect(setup.guide).toContain(
+    "After connecting, use MCP tool catalog to review the tools Exa advertises for your key. Discovery grants no access.",
+  );
+  expect(setup.actions).toContainEqual({
     id: "test",
     label: "Test connection",
     operation: "connection",

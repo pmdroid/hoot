@@ -1,6 +1,8 @@
 import { credential, defineAccess, http } from "@pmdroid/hoot/access";
 
 const origin = "https://mcp.exa.ai";
+// Hoot discovers the catalog directly with the saved key. This name fences only
+// the built-in connection test and the bounded public-citation helper.
 const mcpTool = "web_search_exa";
 
 export default defineAccess({
