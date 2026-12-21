@@ -70,7 +70,7 @@ GRANT SELECT, INSERT, DELETE ON mcp_tool_catalog_approvals,
     native_mcp_catalog_approvals, native_mcp_channel_reads TO hoot_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON native_mcp_connections,
     native_mcp_oauth_pending, native_mcp_oauth_grants TO hoot_app;
-GRANT SELECT, INSERT ON native_mcp_oauth_apps TO hoot_app;
+GRANT SELECT, INSERT ON native_mcp_oauth_apps, native_mcp_dcr_attempts TO hoot_app;
 GRANT SELECT, INSERT, UPDATE ON native_mcp_discovery_status TO hoot_app;
 GRANT SELECT ON channel_workspace, native_mcp_catalog_current_connections,
     native_mcp_catalog_current_approvals TO hoot_app;
