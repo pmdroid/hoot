@@ -1,5 +1,9 @@
 import { expect, test } from "@playwright/test";
-import { mcpDirectory, starterById, validateMcpDirectory } from "../src/mcp-directory";
+import starters from "../../src/settings/mcp-starters.json" with { type: "json" };
+import { validateMcpDirectory } from "../src/mcp-directory";
+
+const mcpDirectory = validateMcpDirectory(starters);
+const starterById = (id: string) => mcpDirectory.find((entry) => entry.id === id);
 
 test("the MCP directory has only reviewed starter entries and inert presentation data", () => {
   expect(mcpDirectory.map(({ id }) => id)).toEqual([
