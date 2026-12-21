@@ -10,6 +10,7 @@ use rmcp::transport::{
     streamable_http_client::{StreamableHttpClient, StreamableHttpClientTransportConfig},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -291,6 +292,11 @@ impl PinnedTarget {
         oauth_json_response(&client, self.endpoint(), form).await
     }
 
+    pub(crate) async fn oauth_register(&self, payload: &Value) -> Result<Zeroizing<Vec<u8>>> {
+        let client = self.build_client(HeaderMap::new(), Duration::from_secs(8))?;
+        oauth_register_response(&client, self.endpoint(), payload).await
+    }
+
     fn build_client(&self, credentials: HeaderMap, timeout: Duration) -> Result<mcp_http::Client> {
         ensure!(!timeout.is_zero(), "MCP transport timeout is invalid");
         ensure!(
@@ -328,8 +334,7 @@ async fn oauth_json_response(
     endpoint: &Url,
     form: Option<&str>,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let limit = 32 * 1024;
-    let mut response = match form {
+    let response = match form {
         None => client.get(endpoint.clone()),
         Some(form) => client
             .post(endpoint.clone())
@@ -343,8 +348,31 @@ async fn oauth_json_response(
     .send()
     .await
     .map_err(|_| anyhow::anyhow!("OAuth transport failed"))?;
+    bounded_oauth_response(response, mcp_http::StatusCode::OK).await
+}
+
+async fn oauth_register_response(
+    client: &mcp_http::Client,
+    endpoint: &Url,
+    payload: &Value,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let response = client
+        .post(endpoint.clone())
+        .header(mcp_http::header::ACCEPT, "application/json")
+        .json(payload)
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("OAuth registration transport failed"))?;
+    bounded_oauth_response(response, mcp_http::StatusCode::CREATED).await
+}
+
+async fn bounded_oauth_response(
+    mut response: mcp_http::Response,
+    expected: mcp_http::StatusCode,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let limit = 32 * 1024;
     ensure!(
-        response.status() == mcp_http::StatusCode::OK
+        response.status() == expected
             && response
                 .content_length()
                 .is_none_or(|size| size <= limit as u64)
@@ -621,6 +649,32 @@ async fn native_oauth_wire_is_bounded_and_does_not_follow_redirects() {
             }),
         )
         .route(
+            "/register",
+            any(|req: Request| async move {
+                assert_eq!(req.method(), axum::http::Method::POST);
+                assert!(
+                    !req.headers()
+                        .contains_key(axum::http::header::AUTHORIZATION)
+                );
+                assert_eq!(
+                    req.headers()[axum::http::header::CONTENT_TYPE],
+                    "application/json"
+                );
+                let data = axum::body::to_bytes(req.into_body(), 1024).await.unwrap();
+                let value: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(
+                    value["redirect_uris"],
+                    serde_json::json!(["https://fixtures.example.org/callback"])
+                );
+                assert_eq!(value["token_endpoint_auth_method"], "none");
+                (
+                    axum::http::StatusCode::CREATED,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"client_id":"public"}"#,
+                )
+            }),
+        )
+        .route(
             "/oversize",
             any(|| async {
                 (
@@ -668,6 +722,10 @@ async fn native_oauth_wire_is_bounded_and_does_not_follow_redirects() {
             .await
             .is_err()
     );
+    let receipt = oauth_register_response(&client,&base.join("register").unwrap(), &serde_json::json!({
+        "redirect_uris":["https://fixtures.example.org/callback"], "token_endpoint_auth_method":"none",
+    })).await.unwrap();
+    assert_eq!(&receipt[..], br#"{"client_id":"public"}"#);
     assert_eq!(seen.load(Ordering::Relaxed), 0);
     task.abort();
 }
