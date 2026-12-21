@@ -577,6 +577,37 @@ async fn dashboard_install(db: PgPool) -> Result<()> {
         load(&other, None).await?.installed["queue"].digest,
         digest(FIRST)
     );
+    let connected = dashboard(
+        &other,
+        &p.headers,
+        installs,
+        Some(update.clone()),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert!(
+        connected["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Disconnect the app first"),
+        "{connected}"
+    );
+    let setup = dashboard(
+        &other,
+        &p.headers,
+        "/api/apps/setup/queue",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    dashboard(
+        &other,
+        &p.headers,
+        "/api/apps/setup/queue/disconnect",
+        Some(json!({"revision":setup["settings"]["revision"]})),
+        StatusCode::OK,
+    )
+    .await?;
     let race = |app: App| {
         let mut req = Request::post(installs)
             .header(header::CONTENT_TYPE, "application/json")

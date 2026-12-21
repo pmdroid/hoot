@@ -20,7 +20,9 @@ fn env(name: &str, default: usize) -> usize {
 
 impl Targets {
     pub(crate) fn for_model(context: usize, reserved: usize) -> Self {
-        let system = env("HOOT_CONTEXT_SYSTEM_TOKENS", 2048);
+        // The built-in instructions take about 2,000 tokens, so the default
+        // leaves room for provider notes and workspace and channel guidance.
+        let system = env("HOOT_CONTEXT_SYSTEM_TOKENS", 4096);
         let memory = env("HOOT_CONTEXT_MEMORY_TOKENS", 4096);
         let history = env("HOOT_CONTEXT_HISTORY_TOKENS", 8192);
         let total = system + memory + history;

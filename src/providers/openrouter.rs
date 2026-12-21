@@ -973,6 +973,17 @@ mod tests {
     use tokio::time::{Duration, Instant, sleep};
 
     #[test]
+    fn default_system_target_keeps_provider_notes_and_guidance() {
+        let max =
+            crate::recall::Targets::bytes(crate::recall::Targets::for_model(200_000, 0).system);
+        let behavior = format!("channel-guidance-marker {}", "g".repeat(4_000));
+        let prompt = preamble_within(Some("provider-notes-marker"), Some(&behavior), true, max);
+        assert!(prompt.contains("provider-notes-marker"));
+        assert!(prompt.contains(&behavior));
+        assert!(prompt.len() <= max);
+    }
+
+    #[test]
     fn default_system_target_keeps_the_reviewed_skill_index() {
         // Appending host guidance is possible only if the entire built-in
         // preamble still fits the stock 2,048-token (8,192-byte) system target.
