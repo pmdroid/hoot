@@ -617,7 +617,7 @@ async fn hosted_catalog_follows_empty_middle_page_without_changing_plugin_reply(
         }),
     )
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("synthetic MCP list transport failed"));
     assert_eq!(first["result"]["nextCursor"], "middle");
     assert_eq!(first["result"]["tools"][0]["name"], "First");
     let catalog = reads.take_metadata(plugin).unwrap();
