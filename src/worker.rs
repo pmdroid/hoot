@@ -1316,23 +1316,31 @@ pub(crate) async fn poll(app: &App) -> Result<Option<Job>> {
 }
 
 pub async fn run(app: App, drain: tokio::sync::watch::Receiver<()>) {
-    run_with(app, drain, || sleep(Duration::from_millis(400))).await
+    run_with(app, drain, sleep).await
 }
 
+/// `fallback` is the idle timer. It gets the time until work next becomes due
+/// by time, capped by the poll interval: slow while this process listens for
+/// queue notifications, fast while it cannot.
 pub(crate) async fn run_with<F: Future<Output = ()>>(
     app: App,
     mut drain: tokio::sync::watch::Receiver<()>,
-    fallback: impl Fn() -> F,
+    fallback: impl Fn(Duration) -> F,
 ) {
     let mut claim_source = "startup";
     loop {
-        let claim = tokio::select! {
+        // Read the next due time before polling. Work due earlier is the
+        // poll's to find and later work sets the idle timer, with no gap.
+        let (due, claim) = tokio::select! {
             biased;
             _ = drain.changed() => return,
-            result = poll(&app) => result,
+            result = async { (queue::events::due(&app).await, poll(&app).await) } => result,
         };
         match claim {
             Ok(Some(job)) => {
+                // One notification can stand for several runs, and it woke
+                // only this worker. Pass it on before the work starts.
+                app.work_ready.notify_one();
                 let span = telemetry::run_span(&job);
                 async {
                     let first = job.stage == Stage::Read && job.attempts == 1;
@@ -1362,10 +1370,11 @@ pub(crate) async fn run_with<F: Future<Output = ()>>(
                 telemetry::NOISE.reset("queue.claim");
             }
             Ok(None) => {
-                let Some(source) = idle(&app, &mut drain, fallback()).await else {
+                let (wait, timer) = queue::events::wait(&app, due);
+                let Some(source) = idle(&app, &mut drain, fallback(wait)).await else {
                     return;
                 };
-                claim_source = source;
+                claim_source = if source == "poll" { timer } else { source };
             }
             Err(e) => {
                 if let Some(suppressed) = telemetry::NOISE.allow("queue.claim") {

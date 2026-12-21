@@ -54,7 +54,7 @@ pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
 pub struct App {
     pub(crate) registry: Arc<registry::Cache>,
     pub(crate) paws_notifications: Option<Arc<paws_webhooks::Settings>>,
-    pub(crate) work_ready: Arc<tokio::sync::Notify>,
+    pub(crate) work_ready: Arc<queue::events::Wake>,
     pub db: PgPool,
     pub config: Arc<Config>,
     pub http: reqwest::Client,

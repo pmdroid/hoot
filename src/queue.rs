@@ -1,6 +1,7 @@
 //! The PostgreSQL inbox, worker leases and Slack outbox share one timeline.
 //! None of these functions holds a database lock across a provider call.
 pub(crate) mod edits;
+pub mod events;
 pub mod history;
 mod lease;
 pub(crate) mod wakes;
