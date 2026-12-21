@@ -12,6 +12,7 @@ export function permissions(input, setup) {
   const access = defineAccess(rest);
   const c = access.credential;
   const properties = {
+    origin_only: [],
     api_key: ["headers"],
     oauth2: [
       "authorization_url",
@@ -30,6 +31,21 @@ export function permissions(input, setup) {
   assert(Object.hasOwn(properties, c.kind), "Unknown credential");
   keys(c, ["kind", "fields", ...properties[c.kind]]);
   for (const field of c.fields) keys(field, ["name", "label", "kind", "max_bytes", "accept"]);
+  const notification = setup.notification_setup;
+  if (c.kind === "origin_only") {
+    assert(
+      notification &&
+        notification.origin_operation === undefined &&
+        notification.action_credentials_label === undefined &&
+        !setup.auth.length &&
+        !setup.sources.length &&
+        !setup.sections.length &&
+        !setup.actions.length,
+      "Origin-only archives require notification setup without actions or credentials",
+    );
+  } else if (notification) {
+    assert(notification.origin_operation, "Missing notification origin operation");
+  }
   for (const name of access.routeFields ?? []) {
     const field = setup.sections.flatMap((section) => section.fields).find((f) => f.id === name);
     assert(

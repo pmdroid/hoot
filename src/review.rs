@@ -24,11 +24,34 @@ pub(crate) fn parse_model(raw: Option<OsString>) -> anyhow::Result<Option<String
     .transpose()
 }
 
-pub(crate) fn model_for<'a>(app: &'a App, primary: &str) -> Option<&'a str> {
-    app.config
-        .review_model
-        .as_deref()
-        .filter(|id| *id != primary)
+pub(crate) async fn model_override(app: &App) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT review_model_override FROM workspace WHERE team_id=$1 AND generation=$2",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .fetch_one(&app.db)
+    .await?)
+}
+
+pub(crate) fn selected_model<'a>(
+    override_model: Option<&'a str>,
+    operator_model: Option<&'a str>,
+    primary: &str,
+) -> Option<&'a str> {
+    override_model
+        .or(operator_model)
+        .filter(|id| !primary.is_empty() && openrouter::valid_model(id) && *id != primary)
+}
+
+pub(crate) async fn model_for(app: &App, primary: &str) -> anyhow::Result<Option<String>> {
+    let model = model_override(app).await?;
+    Ok(selected_model(
+        model.as_deref(),
+        app.config.review_model.as_deref(),
+        primary,
+    )
+    .map(str::to_owned))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
@@ -217,7 +240,7 @@ pub(crate) async fn run(
     request: Request,
     sources: BTreeMap<String, Value>,
 ) -> Result<String, Failure> {
-    let Some(model) = model_for(app, &job.model) else {
+    let Ok(Some(model)) = model_for(app, &job.model).await else {
         return Ok(unavailable("disabled"));
     };
     auth(app, job).await?;
@@ -225,14 +248,19 @@ pub(crate) async fn run(
         return Ok(unavailable("route_unavailable"));
     };
     let key = Zeroizing::new(key);
-    let Ok(Ok(window)) = timeout_at(budget.cutoff(), app.providers.model_limits(&key, model)).await
+    let Ok(Ok(window)) =
+        timeout_at(budget.cutoff(), app.providers.model_limits(&key, &model)).await
     else {
         return Ok(unavailable("route_unavailable"));
     };
     let send = |body| {
         let key = &key;
+        let model = &model;
         async move {
             auth(app, job).await?;
+            if model_for(app, &job.model).await.ok().flatten().as_ref() != Some(model) {
+                return Err(Failure::Revoked);
+            }
             crate::worker::progress(crate::worker::ProgressPhase::IndependentReview);
             app.providers
                 .chat(key, &body)
@@ -240,11 +268,14 @@ pub(crate) async fn run(
                 .map_err(Failure::model_error)
         }
     };
-    let result = review(model, request, sources, |body| {
+    let result = review(&model, request, sources, |body| {
         budget.review_exchange(body, window, &send)
     })
     .await;
     auth(app, job).await?;
+    if model_for(app, &job.model).await.ok().flatten().as_ref() != Some(&model) {
+        return Ok(unavailable("settings_changed"));
+    }
     result
 }
 
@@ -297,6 +328,23 @@ fn body(model: &str, instruction: &str, input: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn independent_review_workspace_selection() {
+        use super::selected_model;
+        let default = Some("provider/default");
+        assert_eq!(selected_model(None, default, "provider/main"), default);
+        assert_eq!(selected_model(Some(""), default, "provider/main"), None);
+        assert_eq!(
+            selected_model(Some("provider/reviewer"), default, "provider/main"),
+            Some("provider/reviewer")
+        );
+        assert_eq!(
+            selected_model(Some("provider/main"), default, "provider/main"),
+            None
+        );
+        assert_eq!(selected_model(None, default, "provider/default"), None);
+    }
+
     use super::*;
     use std::{future::ready, sync::Mutex};
 

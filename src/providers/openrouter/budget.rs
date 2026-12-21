@@ -23,6 +23,58 @@ pub(super) struct Grant {
     pub binding: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LengthRetry {
+    Planning(u64),
+    Answer(u64),
+}
+
+impl LengthRetry {
+    fn phase(self) -> &'static str {
+        match self {
+            Self::Planning(_) => "planning_retry",
+            Self::Answer(_) => "answer_retry",
+        }
+    }
+
+    fn previous(self) -> u64 {
+        match self {
+            Self::Planning(cap) | Self::Answer(cap) => cap,
+        }
+    }
+}
+
+fn output_guidance(limits: Limits, cap: u64, answer_retry: bool) -> String {
+    let planning = MAX_OUTPUT.min(limits.model_output);
+    let answer = limits.final_tokens.max(MAX_OUTPUT).min(limits.model_output);
+    // A rough English estimate, not a promise for code or other languages.
+    let words = |n: u64| n.saturating_mul(3) / 4;
+    let mut notice = format!(
+        "Run output ceilings: planning {planning} tokens (~{} words); final answer {answer} tokens (~{} words). This response: at most {cap} tokens (~{} words), including any reasoning. Be concise.",
+        words(planning),
+        words(answer),
+        words(cap)
+    );
+    if answer_retry {
+        notice.push_str(
+            " The previous answer was cut off and discarded. Write a new, complete answer within this cap. Use the supplied conversation and tool results; do not call tools or repeat actions.",
+        );
+    }
+    notice
+}
+
+fn append_system(prompt: &mut Value, report: &str) -> Result<(), &'static str> {
+    match prompt {
+        Value::Array(parts) => parts.push(json!({"type":"text","text":report})),
+        Value::String(text) => {
+            text.push('\n');
+            text.push_str(report);
+        }
+        _ => return Err("invalid_prompt"),
+    }
+    Ok(())
+}
+
 /// Remaining input for one planning request after its output, framing,
 /// tool schemas and the synthesis reserve, in each unit separately.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -173,6 +225,8 @@ struct State {
     failed_reads: Vec<String>,
     #[serde(default)]
     planning_retry_used: bool,
+    #[serde(default)]
+    answer_retry_used: bool,
     empty: bool,
     #[serde(skip)]
     gap: Option<&'static str>,
@@ -279,18 +333,26 @@ impl Budget {
         &self,
         body: &mut Value,
         final_round: bool,
-        retry_larger_than: Option<u64>,
+        length_retry: Option<LengthRetry>,
     ) -> Result<Grant, &'static str> {
         let mut state = self.state.lock().unwrap();
         let left = self.limits.attempts - state.requests;
         let calls = self.limits.calls - state.ledger.calls;
         let micros = self.limits.micros.saturating_sub(state.spent_micros);
-        let reserve = usize::from(self.tools && !final_round);
+        let answer_retry = matches!(length_retry, Some(LengthRetry::Answer(_)));
+        // Keep a synthesis request behind speculative work. If only one
+        // request remains after a clipped answer, prefer a bounded regeneration
+        // with the original evidence; any fallback after it must be local.
+        let reserve = usize::from(self.tools && !final_round && (!answer_retry || left > 1));
         let time = self.deadline.saturating_duration_since(Instant::now());
-        if self.attempt_deadline(final_round).0 <= Instant::now() {
+        if self
+            .attempt_deadline(final_round || (answer_retry && reserve == 0))
+            .0
+            <= Instant::now()
+        {
             return Err("deadline");
         }
-        if reserve > 0 && calls == 0 {
+        if reserve > 0 && !answer_retry && calls == 0 {
             self.stats.exhausted(
                 "tool_calls",
                 state.ledger.calls as u64,
@@ -320,12 +382,30 @@ impl Budget {
             0
         };
         let available = tokens.checked_sub(held).ok_or("token_limit")?;
-        let answer = final_round || !self.tools;
-        let price_output = answer || retry_larger_than.is_some();
+        let answer = final_round || !self.tools || answer_retry;
+        let price_output = answer || length_retry.is_some();
+        let target = match (answer, time >= FINAL_TIME) {
+            (true, true) => ("final_tokens", self.limits.final_tokens.max(MAX_OUTPUT)),
+            (true, false) => ("time", MAX_OUTPUT),
+            (false, _) if length_retry.is_some() => (
+                "planning_retry",
+                self.limits.final_tokens.max(TRUNCATED_PLANNING_OUTPUT),
+            ),
+            (false, _) => ("planning", MAX_OUTPUT),
+        };
+        // Reserve the serialized overhead of the largest possible note for this
+        // request before compaction. The actual cap is filled in after pricing.
+        let max_output = target.1.min(self.limits.model_output);
+        body["max_tokens"] = json!(max_output);
         let cap = self.limits.phase_cap(price_output, final_round);
-        let target = cap.saturating_sub(FRAMING);
-        // Schemas are part of the serialized body, so none are added here.
-        // The output floor is the least output() would accept.
+        let prompt = &body["messages"][0]["content"];
+        let mut padded = prompt.clone();
+        append_system(
+            &mut padded,
+            &output_guidance(self.limits, max_output, answer_retry),
+        )?;
+        let note = padded.to_string().len() - prompt.to_string().len();
+        let wire_target = cap.saturating_sub(FRAMING + note);
         let room = self.limits.allowance(
             state.tokens,
             0,
@@ -333,63 +413,52 @@ impl Budget {
             reserve > 0,
         );
         let limit = compact::Limit {
-            bytes: target.min(room.bytes),
-            tokens: room.tokens,
+            bytes: wire_target.min(room.bytes.saturating_sub(note)),
+            tokens: room.tokens.saturating_sub(note),
         };
-        crate::recall::fit(body, limit.bytes.min(limit.tokens));
-        compact::request(body, limit);
-        // Trusted instructions yield only to the byte ceiling. Token pressure
-        // that compaction cannot relieve ends in synthesis via output().
-        if body.to_string().len() > target {
-            trim_system(body, target);
+        if !answer_retry {
+            crate::recall::fit(body, limit.bytes.min(limit.tokens));
+            compact::request(body, limit);
+            if body.to_string().len() > wire_target {
+                trim_system(body, wire_target);
+            }
         }
-        let size = body.to_string().len();
-        if size + FRAMING > cap {
+        // A regeneration uses the whole original conversation and every tool
+        // result, not compacted fragments. If it doesn't fit, synthesize from
+        // the evidence ledger rather than dispatch a weakened retry.
+        if body.to_string().len() > wire_target {
             return Err("context_limit");
         }
-        // Only planning turns need counters. A tools-disabled final turn
-        // says nothing about the number of unused tool calls.
-        if reserve > 0 {
-            let prompt = &mut body["messages"][0]["content"];
+        if reserve > 0 && !answer_retry {
             let reads = calls.min(self.limits.reads - state.ledger.provider_reads);
             let local = calls.min(self.limits.local - state.ledger.local_calls);
             let report = format!(
                 "Remaining budget: {calls} tool calls ({reads} reads, {local} local), {left} model requests including this one, {} s, {tokens} tokens, {micros} micro-USD. Never repeat identical calls.",
                 time.as_secs(),
             );
-            match prompt {
-                Value::Array(parts) => parts.push(json!({"type":"text","text":report})),
-                Value::String(text) => {
-                    text.push('\n');
-                    text.push_str(&report);
-                }
-                _ => return Err("invalid_prompt"),
-            }
-            // Recheck both bounds now that counters are part of the body.
+            append_system(&mut body["messages"][0]["content"], &report)?;
             compact::request(body, limit);
-            if body.to_string().len() + FRAMING > cap {
-                trim_system(body, cap.saturating_sub(FRAMING));
-                if body.to_string().len() + FRAMING > cap {
+            if body.to_string().len() > wire_target {
+                trim_system(body, wire_target);
+                if body.to_string().len() > wire_target {
                     return Err("context_limit");
                 }
             }
         }
-        // Preflight bytes, not measured tokens. Provider usage is checked
-        // against this estimate after the reply.
-        let input = body.to_string().len().saturating_add(FRAMING);
-        let target = match (answer, time >= FINAL_TIME) {
-            (true, true) => ("final_tokens", self.limits.final_tokens.max(MAX_OUTPUT)),
-            (true, false) => ("time", MAX_OUTPUT),
-            (false, _) if retry_larger_than.is_some() => (
-                "planning_retry",
-                self.limits.final_tokens.max(TRUNCATED_PLANNING_OUTPUT),
-            ),
-            (false, _) => ("planning", MAX_OUTPUT),
-        };
-        let (output, binding) = self.limits.output(input, available, target, price_output)?;
-        if retry_larger_than.is_some_and(|previous| output <= previous) {
-            return Err("truncated_reply");
+        let estimated = body.to_string().len().saturating_add(FRAMING + note);
+        let (output, binding) = self
+            .limits
+            .output(estimated, available, target, price_output)?;
+        if matches!(length_retry, Some(LengthRetry::Planning(previous)) if output <= previous) {
+            return Err("no_larger_output_cap");
         }
+        body["max_tokens"] = json!(output);
+        append_system(
+            &mut body["messages"][0]["content"],
+            &output_guidance(self.limits, output, answer_retry),
+        )?;
+        let input = body.to_string().len().saturating_add(FRAMING);
+        debug_assert!(input <= estimated);
         let debit = self.limits.debit(input, output);
         // `bytes` is the serialized estimate with framing, never a token count.
         tracing::info!(
@@ -586,32 +655,63 @@ impl Budget {
         let mut turn = None;
         let mut attempt = 1;
         let mut retrying_timeout = false;
-        let mut retry_larger_than = None;
+        let mut length_retry: Option<LengthRetry> = None;
         loop {
             let mut request = body.clone();
+            let answer_retry = matches!(length_retry, Some(LengthRetry::Answer(_)));
+            if answer_retry && let Some(record) = request.as_object_mut() {
+                record.remove("tools");
+                record.remove("tool_choice");
+                record.remove("parallel_tool_calls");
+            }
+            let phase = length_retry
+                .map(LengthRetry::phase)
+                .unwrap_or(if final_round {
+                    "synthesis"
+                } else if self.tools {
+                    "planning"
+                } else {
+                    "answer"
+                });
             let grant = self
-                .reserve(&mut request, final_round, retry_larger_than.take())
+                .reserve(&mut request, final_round, length_retry)
                 .map_err(|reason| {
+                    if let Some(retry) = length_retry {
+                        tracing::warn!(
+                            event = "model.output_retry",
+                            phase,
+                            outcome = "skipped",
+                            reason,
+                            previous_output_cap = retry.previous(),
+                            "length retry could not reserve a request"
+                        );
+                    }
                     if retrying_timeout && reason != "deadline" {
                         return Failure::Stopped(Gap::ProviderTimeout);
                     }
                     if !final_round {
-                        self.stop(reason);
+                        self.stop(if reason == "no_larger_output_cap" {
+                            "truncated_reply"
+                        } else {
+                            reason
+                        });
                     }
                     Failure::Model
                 })?;
             let call = Call {
                 model: model.clone(),
                 turn: *turn.get_or_insert_with(|| stats.round(&offered)),
-                offered: offered.len(),
+                offered: if answer_retry { 0 } else { offered.len() },
+                phase,
+                output_cap: grant.output,
                 max_calls: self.limits.calls,
                 previous: self.state.lock().unwrap().ledger.calls,
                 requests_left: grant.left,
             };
             let start = std::time::Instant::now();
             stats.request();
-            body["max_tokens"] = json!(grant.output);
-            let (end, cause) = self.attempt_deadline(final_round);
+            let (end, cause) =
+                self.attempt_deadline(final_round || (answer_retry && grant.left == 0));
             if end <= Instant::now() {
                 return Err(Failure::Stopped(Gap::Deadline));
             }
@@ -619,12 +719,12 @@ impl Budget {
                 attached.pin(&scope.1, &request);
             }
             use crate::worker::ProgressPhase;
-            crate::worker::progress(if final_round || !self.tools {
+            crate::worker::progress(if final_round || !self.tools || answer_retry {
                 ProgressPhase::Writing
             } else {
                 ProgressPhase::Reviewing
             });
-            let reply = timeout_at(end, send(request))
+            let reply = timeout_at(end, send(request.clone()))
                 .await
                 .unwrap_or(Err(Failure::Stopped(cause)));
             retrying_timeout = false;
@@ -653,7 +753,7 @@ impl Budget {
                     );
                     Failure::Temporary(retry::Temporary(std::time::Duration::ZERO))
                 }
-                Ok(mut data) => match validate_capped(&data, &body, self.limits.per_request)
+                Ok(mut data) => match validate_capped(&data, &request, self.limits.per_request)
                     .and_then(|cost| {
                         let mut state = self.state.lock().unwrap();
                         let used = self.limits.check_usage(&data, grant.debit, grant.output)?;
@@ -695,6 +795,7 @@ impl Budget {
                         );
                         turn = None;
                         attempt = 1;
+                        length_retry = None;
                         continue;
                     }
                     Ok(repair::Decision::Retry(r)) => {
@@ -709,6 +810,7 @@ impl Budget {
                         stats.invalid();
                         turn = None;
                         attempt = 1;
+                        length_retry = None;
                         continue;
                     }
                     Err(r) => {
@@ -739,18 +841,48 @@ impl Budget {
                                 },
                             );
                         }
-                        if r.reason == "truncated_reply"
-                            && !final_round
-                            && self.tools
-                            && grant.left > 1
-                            && self.limits.model_output > grant.output
-                        {
+                        if r.reason == "truncated_reply" {
+                            let calls = &data["choices"][0]["message"]["tool_calls"];
+                            let text_answer =
+                                calls.is_null() || calls.as_array().is_some_and(Vec::is_empty);
+                            let kind = if text_answer {
+                                LengthRetry::Answer(grant.output)
+                            } else {
+                                LengthRetry::Planning(grant.output)
+                            };
                             let mut state = self.state.lock().unwrap();
-                            if !state.planning_retry_used {
-                                // Discard the entire response, including any partial call.
-                                // The original request and current limits govern the retry.
-                                state.planning_retry_used = true;
-                                retry_larger_than = Some(grant.output);
+                            let used = if text_answer {
+                                &mut state.answer_retry_used
+                            } else {
+                                &mut state.planning_retry_used
+                            };
+                            let guard = if final_round {
+                                Some("synthesis")
+                            } else if *used || answer_retry {
+                                Some("already_retried")
+                            } else if !text_answer && !self.tools {
+                                Some("tools_disabled")
+                            } else if grant.left <= usize::from(self.tools && !text_answer) {
+                                Some("request_reserve")
+                            } else if !text_answer && self.limits.model_output <= grant.output {
+                                Some("model_output_cap")
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = guard {
+                                tracing::info!(
+                                    event = "model.output_retry",
+                                    phase = kind.phase(),
+                                    outcome = "skipped",
+                                    reason,
+                                    previous_output_cap = grant.output,
+                                    "length retry was not eligible"
+                                );
+                            } else {
+                                // The rejected reply itself is never fed back. A
+                                // regenerated answer cannot advance the tool ledger.
+                                *used = true;
+                                length_retry = Some(kind);
                                 attempt += 1;
                                 continue;
                             }
@@ -809,7 +941,7 @@ impl Budget {
                 }
                 _ => return Err(err),
             };
-            if final_round || grant.left <= usize::from(self.tools) {
+            if final_round || answer_retry || grant.left <= usize::from(self.tools) {
                 if !final_round && self.tools && !retrying_timeout {
                     self.stop("request_limit");
                 }
@@ -1597,4 +1729,38 @@ async fn native_evidence_survives_synthesis_and_unavailable_is_not_a_finding() {
     assert!(!visible.contains("This is not provider evidence."));
     assert!(answer.contains("Completed checks (1)"));
     assert!(!answer.contains("couldn't verify any new results"));
+}
+
+#[test]
+fn answer_output_limits_report_the_live_cost_cap_without_modifying_tool_evidence() {
+    let mut limits = crate::limits::Policy::default().resolve("deep dive");
+    limits.model_output = 3900;
+    limits.per_request = 320_000;
+    let mut request = json!({"messages":[
+        {"role":"system","content":"test"},
+        {"role":"user","content":"q"},
+        {"role":"assistant","tool_calls":[{"id":"r1"}]},
+        {"role":"tool","tool_call_id":"r1","content":"x".repeat(5000)}
+    ]});
+    let original = request["messages"].as_array().unwrap()[1..].to_owned();
+    let budget = Budget::new(
+        limits,
+        Instant::now() + limits.duration,
+        true,
+        Arc::default(),
+    );
+    let grant = budget
+        .reserve(&mut request, false, Some(LengthRetry::Answer(1800)))
+        .unwrap();
+    assert_eq!(grant.binding, "cost");
+    assert!((1800..3900).contains(&grant.output));
+    assert_eq!(request["max_tokens"], grant.output);
+    assert_eq!(request["messages"].as_array().unwrap()[1..], original);
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("final answer 3900 tokens"));
+    assert!(system.contains(&format!("This response: at most {} tokens", grant.output)));
+    assert!(
+        grant.input as u64 * PROMPT_USD_PER_MILLION + grant.output * OUTPUT_USD_PER_MILLION
+            <= limits.per_request
+    );
 }

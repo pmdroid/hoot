@@ -191,6 +191,13 @@ impl VectorStoreIndex for Index {
         let words = rank::tokens(&req.query().chars().take(4096).collect::<String>());
         let routes = self.0.remote.lock().unwrap();
         let native = self.0.native.lock().unwrap();
+        // At most one already-approved native read gets a continuity slot.
+        // This is not an invocation or grant and cannot displace an explicit
+        // selection. The rest of the cap is still filled only by BM25 hits.
+        let recent = native
+            .iter()
+            .filter_map(|(id, route)| route.recent_priority.map(|rank| (id.as_str(), rank)));
+        add_recent_native(&mut result, limit, recent);
         let documents = routes
             .iter()
             .map(|(id, route)| (id.as_str(), &route.document))
@@ -212,6 +219,38 @@ impl VectorStoreIndex for Index {
         }
         Ok(result)
     }
+}
+
+fn add_recent_native<'a>(
+    result: &mut Vec<VectorSearchIdResult>,
+    limit: usize,
+    offered: impl Iterator<Item = (&'a str, usize)>,
+) {
+    if result.len() >= limit {
+        return;
+    }
+    let candidate = offered
+        .filter(|(id, _)| !result.iter().any(|item| item.id == *id))
+        .min_by(|(left, a), (right, b)| a.cmp(b).then(left.cmp(right)));
+    if let Some((id, _)) = candidate {
+        result.push(VectorSearchIdResult {
+            id: id.to_owned(),
+            score: f64::MAX / 2.0,
+        });
+    }
+}
+
+#[test]
+fn native_followup_hint_respects_current_offer_and_limit() {
+    let mut result = Vec::new();
+    // A revoked or cross-thread hint cannot produce an entry because this
+    // input contains only the current live offer with matched DB hints.
+    add_recent_native(&mut result, 2, [("visible", 1), ("second", 2)].into_iter());
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].id, "visible");
+    add_recent_native(&mut result, 1, [("would_exceed_cap", 0)].into_iter());
+    add_recent_native(&mut result, 2, std::iter::empty());
+    assert_eq!(result.len(), 1);
 }
 
 // Keep the live server handle in the hook, never inside a registered
