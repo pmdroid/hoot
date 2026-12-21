@@ -25,6 +25,8 @@ VALUES ('55555555-5555-4555-8555-555555555555','NativeRunFixture',1,'C1',1,
 
 CREATE ROLE fixture_native_queue;
 GRANT INSERT ON queue_runs TO fixture_native_queue;
+-- The existing queue admission trigger reads this view in the runtime role.
+GRANT SELECT ON channel_workspace TO fixture_native_queue;
 SET LOCAL ROLE fixture_native_queue;
 INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,actor,ts,text,cutoff,model_revision,model,tools,org,project,project_id,environment,token,lease_until)
 VALUES
