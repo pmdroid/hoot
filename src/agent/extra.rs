@@ -59,6 +59,9 @@ impl Context {
         if let Action::Wait(wait) = action {
             return self.wait(wait).await;
         }
+        if let Action::Native(call) = action {
+            return Ok(self.native_write(call).await);
+        }
         let mut direct = false;
         let result = if let Action::Plugin(call) = &action {
             let reads = {
@@ -181,6 +184,98 @@ impl Context {
 }
 
 impl Context {
+    /// An approved native MCP write, run as the connection's shared account.
+    /// The channel write policy decides, as for a plugin write, whether it
+    /// runs now or waits for the requester's confirmation on the exact
+    /// preview. Every refusal is data for the model, never a retry.
+    async fn native_write(&self, call: NativeWrite) -> ToolOutput {
+        use crate::settings::native_mcp_channel::{self as native, WriteRefusal, Written};
+        let text = |status: &str, note: &str| {
+            ToolOutput::text(json!({"status":status,"note":note}).to_string())
+        };
+        let (app, job) = &*self.scope;
+        if job.scheduled || job.watch_parent.is_some() {
+            return text("unavailable", "Writes never run from scheduled work.");
+        }
+        let target = match native::preview_write(app, job, &call).await {
+            Ok(target) => target,
+            Err(refusal) => {
+                native::log_write(&call, "denied", "none");
+                return text(
+                    "not_run",
+                    match refusal {
+                        WriteRefusal::Denied => {
+                            "The connection policy or the reviewed schema does not allow these arguments. Nothing was sent."
+                        }
+                        _ => "This write is no longer approved for this channel. Nothing was sent.",
+                    },
+                );
+            }
+        };
+        match crate::settings::approvals::reserve_native(app, job, &call, &target).await {
+            Ok(Some(receipt)) => {
+                native::log_write(&call, "approved", "channel");
+                return match native::execute_write(self.scope.clone(), &call, &target, receipt)
+                    .await
+                {
+                    Written::Succeeded(result) => {
+                        let evidence = match result {
+                            Some(result) if native::record_write(&self.scope, &call).await => {
+                                super::plugin::native_evidence(Some(result))
+                            }
+                            _ => ToolOutput::json(json!({"note":"The result is withheld."})),
+                        };
+                        ToolOutput::text(
+                            json!({"status":"executed","approval":"channel","result":evidence.as_json()})
+                                .to_string(),
+                        )
+                    }
+                    Written::Failed => text(
+                        "failed",
+                        "The write did not run or the server rejected it. Tell the person; do not retry.",
+                    ),
+                    Written::Changed => text(
+                        "not_run",
+                        "Access or the approved catalog changed. Nothing was sent.",
+                    ),
+                    Written::Uncertain => text(
+                        "uncertain",
+                        "The write may or may not have happened. Do not retry. Ask the person to check before trying again.",
+                    ),
+                };
+            }
+            Err(_) => {
+                return ToolOutput::text(
+                    "Write not retried. Check the previous action before trying again.",
+                );
+            }
+            Ok(None) => {}
+        }
+        if !native::previewable(&target) {
+            native::log_write(&call, "denied", "requester");
+            return text(
+                "not_run",
+                "These arguments are too long to show for approval. Nothing was sent.",
+            );
+        }
+        let mut notes = self.notes.lock().unwrap();
+        if notes.visual.is_some() {
+            return ToolOutput::text(
+                "This message already posts a visual. Ask the person to request this change in a new message.",
+            );
+        }
+        if notes.draft.is_some() {
+            return ToolOutput::text(
+                "Deferred. Another change is awaiting confirmation. This action did not run.",
+            );
+        }
+        native::log_write(&call, "requested", "requester");
+        notes.draft = Some((Action::Native(call), target));
+        ToolOutput::text(
+            "Draft only. Hoot will show the exact preview. No change has been applied.",
+        )
+    }
+
     /// Scheduled and watch runs never run a script or pause, and a revoked
     /// requester or channel ends the run before either starts.
     async fn interactive(&self) -> Result<(), Failure> {

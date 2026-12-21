@@ -40,6 +40,11 @@ impl Reviewed<'_> {
     pub(crate) fn read_name(&self) -> Option<&str> {
         (self.access == "read").then_some(self.tool.name.as_str())
     }
+
+    /// A selected tool not marked read-only, for policy validation.
+    pub(crate) fn write_name(&self) -> Option<&str> {
+        (self.access == "write").then_some(self.tool.name.as_str())
+    }
 }
 
 pub(crate) fn select<'a>(

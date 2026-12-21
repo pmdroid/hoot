@@ -17,15 +17,34 @@ credential scope until its replacement has passed the checks below.
 | Provider | Prove before retiring the bundle |
 | --- | --- |
 | GitHub | List scoped repositories, search code, read bounded text at a pinned commit, inspect PRs and reviews, and follow commits/compare/checks. Confirm the hosted endpoint accepts the configured installation token, or use separately authorized user OAuth with the same repository scope. Test secret and binary file rejection. |
-| Linear | Resolve visible teams and projects, create/update issues as the actual requester, and preserve the private clarification picker where choices are ambiguous. In a test project, delegate to the installed Paws agent without changing human ownership; confirm the webhook matches the same Linear issue and reaches only the original requester. Issue creation alone does not prove delegation. |
+| Linear | Resolve visible teams and projects, create/update issues as the connection's shared account (or, for assign-to-agent, as the actual requester through the plugin), and preserve the private clarification picker where choices are ambiguous. In a test project, delegate to the installed Paws agent without changing human ownership; confirm the webhook matches the same Linear issue and reaches only the original requester. Issue creation alone does not prove delegation. |
 | Sentry | Query bounded issue/event ranges for the allowed project and environment, inspect a matched stack trace, and verify releases. Check that a tool request cannot widen project scope or return unsupported raw fields. |
 | Datadog | Discover tools in the configured region and exercise monitors, logs, traces, metrics, and the required incident history. Check limits and redaction against synthetic telemetry. Do not enable a general code-execution tool as a substitute for a missing telemetry query. |
 
 Express the provider safety checks that a bundle enforces in code, such as
 repository pinning, secret-path and binary rejection, project/environment
 pinning and log redaction, as a [native MCP connection policy](native-mcp-policy.md)
-on the approval, then test each denial. The policy covers reads only; native
-connections still don't run writes.
+on the approval, then test each denial. Argument rules cover reads and writes.
+
+## Identity: system accounts by default
+
+A native connection acts as its own shared account: the header credential
+an administrator saved, or no credential for a keyless server. Reads and
+writes both run as that account, so create and update operations appear as
+the connection's bot or service user, not as the person who asked. Channel
+grants, and so native writes, cover only shared header or keyless
+connections; a write never uses a personal sign-in and never falls back
+between a person and the shared account. Scope the shared credential to what
+the channel may change.
+
+Approved writes run only where the channel's native grant has writes turned
+on, and only through the channel write policy and the same confirmation card
+plugin writes use (see [Writes](native-mcp-policy.md#writes)).
+
+The exception is acting as the requester. Today that is the Linear plugin's
+path where a person assigns or delegates an issue to an agent, which must
+happen as that person. Keep that path on the Linear plugin; don't move it to
+a native connection.
 
 Use the provider's documented catalog as a starting point, not proof a
 particular account or credential exposes a tool:
@@ -46,10 +65,11 @@ their implementation.
    unless a separate policy verifies the entire intended audience. Verify scope
    and revocation before dispatch and before delivery. Changing a
    server, scope, or auth mode requires renewed review, not inherited grants.
-2. Route writes through the existing channel policy and durable approval path.
-   Treat unknown tools as unavailable, not read-only. Approval must bind the
+2. Writes go through the existing channel policy and durable approval path.
+   Unknown tools are unavailable, not read-only. Approval binds the
    operation, exact arguments, requester, connection and scope. An uncertain
-   write is not success; verify it before retrying.
+   write is not success; verify it before retrying. Turn on a channel's
+   writes only after the staged write and denial tests pass.
 3. Move workflows such as Paws issue preparation and GitHub PR review to
    reviewed skills bound to the native connection's actual approved tools.
    Keep the Paws webhook plugin notifications-only. Test the full round trip

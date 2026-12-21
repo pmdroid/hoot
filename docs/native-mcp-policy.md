@@ -2,9 +2,11 @@
 
 A connection policy lets an administrator express, on a native MCP
 connection, the argument and result checks that the bundled GitHub, Linear,
-Sentry and Datadog plugins enforce in code. It applies to **reads only**.
-Native connections still cannot run writes, and a policy cannot mark a tool
-read-only or widen what an approval allows.
+Sentry and Datadog plugins enforce in code. Argument rules apply to every
+approved tool, reads and writes. Result rules apply to reads; a write's
+result is always released through a fixed text window (see
+[Writes](#writes)). A policy cannot mark a tool read-only, turn on writes or
+widen what an approval allows.
 
 The policy is part of the catalog approval. Hoot seals it with the exact
 tool selection, so changing it means revoking the approval, discovering the
@@ -39,13 +41,15 @@ the saved `policy` next to the approval receipt.
 }
 ```
 
-- `tools` maps `"*"` (every approved read) or the name of a selected tool
-  marked read-only to a tool policy. Both the `"*"` entry and the tool's own
-  entry apply to a call.
+- `tools` maps `"*"` (every approved tool) or the name of a selected tool to
+  a tool policy. Both the `"*"` entry and the tool's own entry apply to a
+  call.
 - A tool policy has `arguments` (a list of argument rules) and an optional
   `result` rule.
 - An argument rule has `pointer`, `required`, `one_of` and `deny`.
-- A result rule has `drop`, `max_text_bytes` and `reject_binary`.
+- A result rule has `drop`, `max_text_bytes` and `reject_binary`. An entry
+  for a write tool cannot have one. A `result` rule on `"*"` applies to reads
+  only.
 
 Every field is optional. Unknown fields are rejected.
 
@@ -98,6 +102,44 @@ the server or the model.
 When `"*"` and a tool entry both have a result rule, Hoot uses the stricter
 combination: both `drop` lists, `reject_binary` if either sets it, and the
 smaller `max_text_bytes`.
+
+## Writes
+
+A selected tool that is not marked read-only is an approved write. Writes
+run as the connection's shared account (its header credential, or none for
+a keyless server), never as the person who asked.
+
+- A write is offered only where the channel's native grant has **Allow
+  approved writes** turned on. Existing grants have it off.
+- It runs only for a person's request, not a scheduled or watch run, and not
+  in a turn that has already read native MCP data.
+- The channel's write policy (**Channel actions**) decides whether it needs
+  the requester's confirmation, exactly as for plugin writes. When the policy
+  allows all writes, which is the default for a channel that has never saved
+  one, the write runs without a confirmation card. Otherwise it needs
+  confirmation unless its key, `native-mcp/{approval id}/{tool}`, is listed
+  as an exception. The key names the approval, so a new approval never
+  inherits an exception listed for an earlier one. Before turning on writes,
+  save a write policy for the channel if each write should be confirmed.
+
+Before Hoot shows the confirmation or runs the write, it checks the reviewed
+input schema and the policy's argument rules. A denied write is never shown or sent. The
+confirmation shows the exact arguments, and Hoot binds it to the channel,
+requester, grant, approval, connection revision, catalog fingerprint, tool
+and an exact hash of the arguments. If any of these changed when the person
+confirms, Hoot aborts without contacting the server.
+
+On confirmation, Hoot checks the grant, network rules and catalog
+fingerprint again on a fresh connection, then sends the call exactly once.
+If the server answers with a tool error, the write is recorded as failed.
+If the connection breaks, times out or the answer is incomplete after the
+call was sent, Hoot records the outcome as uncertain, tells the person it
+may or may not have happened, and never retries it.
+
+A write's result is released as text only, through a fixed 8 KiB window,
+with non-text content removed. A reflected credential, or a grant revoked
+while the call ran, withholds the result but does not change the recorded
+outcome.
 
 ## Limits
 
@@ -200,7 +242,11 @@ failing on a large read:
 
 ## What a policy does not do
 
-- It does not enable writes or approval-gated actions on a native connection.
+- It does not enable writes. The channel's write switch and write policy
+  decide whether a write runs and whether it needs the person's
+  confirmation.
+- It does not make a write act as the person. Native writes always use the
+  connection's shared account.
 - It does not replace channel grants, workspace egress rules or credential
   scope. Keep the provider credential as narrow as the policy.
 - It does not change an existing approval. Revoke and approve again to add or

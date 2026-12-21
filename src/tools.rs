@@ -270,6 +270,40 @@ impl Invocation {
     }
 }
 
+/// Version of [`NativeWrite`].
+pub const NATIVE_WRITE_VERSION: u32 = 1;
+
+/// One call to a write tool of an approved native MCP catalog. It runs as
+/// the connection's shared account and is bound to the exact channel grant,
+/// catalog approval, connection revision, catalog fingerprint, tool and
+/// arguments. The host checks every field again against the live grant
+/// before it previews, confirms or runs the write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeWrite {
+    pub version: u32,
+    pub grant: uuid::Uuid,
+    pub approval: uuid::Uuid,
+    pub connection: uuid::Uuid,
+    pub revision: i64,
+    pub fingerprint: String,
+    pub tool: String,
+    pub args: serde_json::Value,
+}
+
+impl NativeWrite {
+    /// Shape only. The live grant and sealed approval decide the rest.
+    pub fn valid(&self) -> bool {
+        self.version == NATIVE_WRITE_VERSION
+            && self.revision > 0
+            && crate::broker::mcp::tool_name(&self.tool)
+            && self.fingerprint.len() == 64
+            && self.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.args.is_object()
+            && serde_json::to_vec(&self.args).is_ok_and(|bytes| bytes.len() <= 16 * 1024)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Action {
     SlackSearch(Search),
@@ -292,6 +326,8 @@ pub enum Action {
     Wait(Wait),
     /// A manifest tool dispatched without a provider binding.
     Plugin(Invocation),
+    /// An approved native MCP write. Never offered to scheduled runs.
+    Native(NativeWrite),
 }
 impl Action {
     pub fn provider(&self) -> &'static str {
@@ -312,10 +348,12 @@ impl Action {
             | Self::Check(_)
             | Self::Wait(_) => "local",
             Self::Plugin(_) => "plugin",
+            Self::Native(_) => "native_mcp",
         }
     }
     pub fn preview(&self) -> bool {
         matches!(self, Self::Plugin(i) if i.writes)
+            || matches!(self, Self::Native(_))
             || matches!(self,Self::Manage(m) if m.operation=="disconnect")
             || matches!(self, Self::Project(p) if p.change!=Change::Inspect)
             || matches!(self, Self::Schedule(_))
@@ -354,6 +392,7 @@ impl Action {
             }
             Self::SlackSearch(a) => text(&a.query, 100),
             Self::Plugin(i) => i.valid(),
+            Self::Native(w) => w.valid(),
         }
     }
 }

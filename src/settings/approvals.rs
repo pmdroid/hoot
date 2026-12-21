@@ -109,6 +109,12 @@ pub(super) async fn configure(
     let w:Workspace=sqlx::query_as("SELECT * FROM channel_workspace WHERE team_id=$1 AND generation=$2 AND channel=$3 AND active")
       .bind(&app.config.team_id).bind(app.config.generation).bind(channel).fetch_one(&mut *tx).await?;
     let mut available = catalog.tools.write_names(&w);
+    // Approved native MCP writes of a grant whose write switch is on.
+    for key in super::native_mcp_channel::write_keys(&app, channel).await {
+        if !available.contains(&key) {
+            available.push(key);
+        }
+    }
     // Individual remote targets come from operator-approved Slack previews,
     // never from a browser-supplied tool name.
     for tool in &cur.tools {
@@ -168,12 +174,21 @@ pub(crate) async fn button(app: &App, j: &Job, call: &Invocation, target: &Value
     if app.tools.watch(call) {
         return None;
     }
+    button_for(app, j, key(call, target)).await
+}
+
+/// The "always" button of a native MCP write, under the same rules.
+pub(crate) async fn native_button(app: &App, j: &Job, target: &Value) -> Option<Value> {
+    button_for(app, j, target["key"].as_str()?.to_owned()).await
+}
+
+async fn button_for(app: &App, j: &Job, key: String) -> Option<Value> {
     let mut db = app.db.acquire().await.ok()?;
     if !crate::actions::admin(&mut db, j).await.ok()? {
         return None;
     }
     let cur = current(&mut db, app, &j.channel).await.ok()?;
-    (!cur.allow_all).then(|| json!({"version":cur.tag(),"tool":key(call,target)}))
+    (!cur.allow_all).then(|| json!({"version":cur.tag(),"tool":key}))
 }
 
 pub(crate) async fn remember(
@@ -183,18 +198,35 @@ pub(crate) async fn remember(
     button: &Value,
     target: &Value,
 ) -> Result<(), ApiError> {
+    if app.tools.watch(call) {
+        return Err(stale());
+    }
+    remember_key(app, j, button, key(call, target)).await
+}
+
+/// Save a native write's "always" press as a channel exception.
+pub(crate) async fn remember_native(
+    app: &App,
+    j: &Job,
+    button: &Value,
+    target: &Value,
+) -> Result<(), ApiError> {
+    let key = target["key"].as_str().ok_or_else(stale)?;
+    remember_key(app, j, button, key.to_owned()).await
+}
+
+async fn remember_key(app: &App, j: &Job, button: &Value, key: String) -> Result<(), ApiError> {
     let mut tx = app.db.begin().await?;
     lock_channel(&mut tx, app, &j.channel, true).await?;
     let mut cur = current(&mut tx, app, &j.channel).await?;
     if !crate::actions::admin(&mut tx, j).await?
         || cur.allow_all
         || button["version"] != cur.tag()
-        || button["tool"] != key(call, target)
-        || app.tools.watch(call)
+        || button["tool"] != key
     {
         return Err(stale());
     }
-    cur.tools.push(key(call, target));
+    cur.tools.push(key);
     cur.tools.sort();
     cur.tools.dedup();
     save(&mut tx, app, &j.channel, &j.actor, &cur, false, &cur.tools).await?;
@@ -247,6 +279,58 @@ pub(crate) async fn reserve(
     .bind(j.scope_revision)
     .bind(cur.version)
     .bind(&call.plugin)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if live.is_none() {
+        return Ok(None);
+    }
+    let receipt = Uuid::new_v4();
+    let rows=sqlx::query("INSERT INTO channel_action_runs(run_id,fingerprint,receipt) VALUES($1,sha256($2),$3) ON CONFLICT DO NOTHING")
+        .bind(j.id).bind(serde_json::to_vec(call)?).bind(receipt).execute(&mut *tx).await?;
+    ensure!(rows.rows_affected() == 1, "already attempted");
+    tx.commit().await?;
+    Ok(Some(receipt))
+}
+
+/// The native MCP counterpart of [`reserve`]: the same channel write policy
+/// decides whether an approved native write may run without the requester's
+/// confirmation, and the run's reservation makes it at most one attempt.
+pub(crate) async fn reserve_native(
+    app: &App,
+    j: &Job,
+    call: &crate::tools::NativeWrite,
+    target: &Value,
+) -> anyhow::Result<Option<Uuid>> {
+    if j.scheduled || j.watch_parent.is_some() || j.edit_of.is_some() || j.ts.starts_with("button:")
+    {
+        return Ok(None);
+    }
+    let key = target["key"].as_str().context("native write key")?;
+    let mut tx = app.db.begin().await?;
+    lock_channel(&mut tx, app, &j.channel, false)
+        .await
+        .map_err(|_| anyhow!("channel unavailable"))?;
+    let cur = current(&mut tx, app, &j.channel)
+        .await
+        .map_err(|_| anyhow!("channel unavailable"))?;
+    if !cur.allow_all && !cur.tools.iter().any(|tool| tool == key) {
+        return Ok(None);
+    }
+    let live = sqlx::query(
+        "SELECT 1 FROM queue_runs r
+        JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
+        LEFT JOIN channel_action_policy p USING(team_id,generation,channel)
+        WHERE r.id=$1 AND r.token=$2 AND r.stage='read' AND r.scope_revision=$3 AND w.active
+        AND p.version IS NOT DISTINCT FROM $4
+        AND (p.updated_at IS NULL OR r.received_at>=p.updated_at) AND r.lease_until>clock_timestamp()
+        AND EXISTS(SELECT FROM public.hoot_native_mcp_live_write($1,$2,$5,false))
+        FOR SHARE OF r",
+    )
+    .bind(j.id)
+    .bind(j.token)
+    .bind(j.scope_revision)
+    .bind(cur.version)
+    .bind(call.grant)
     .fetch_optional(&mut *tx)
     .await?;
     if live.is_none() {

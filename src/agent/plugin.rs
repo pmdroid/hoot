@@ -12,7 +12,6 @@
 //! again at every call, replay and confirmation.
 mod imports;
 mod native;
-#[cfg(test)]
 pub(crate) use native::native_evidence;
 pub(super) mod remote;
 pub(crate) mod skills;
