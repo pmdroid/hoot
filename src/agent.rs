@@ -629,10 +629,13 @@ where
                 Ok(text) => text,
                 Err(Failure::Revoked) => return Err(Failure::Revoked),
                 Err(err) => {
-                    // Host clarification and a validated text outline remain usable
-                    // even if the caption request failed.
+                    // A validated image, a text outline, or a host clarification
+                    // remain usable even if the final caption request failed.
                     let notes = notes.lock().unwrap();
-                    if !notes.render_failed && notes.clarification.is_none() {
+                    if notes.visual.is_none()
+                        && !notes.render_failed
+                        && notes.clarification.is_none()
+                    {
                         return Err(err);
                     }
                     String::new()
