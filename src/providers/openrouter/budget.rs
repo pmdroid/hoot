@@ -511,11 +511,6 @@ impl Budget {
             let start = std::time::Instant::now();
             stats.request();
             body["max_tokens"] = json!(grant.output);
-            crate::worker::progress(if final_round || !self.tools {
-                "is writing the answer…"
-            } else {
-                "is reviewing the question and evidence…"
-            });
             let (end, cause) = self.attempt_deadline(final_round);
             if end <= Instant::now() {
                 return Err(Failure::Stopped(Gap::Deadline));
@@ -523,6 +518,12 @@ impl Budget {
             if let (Some(attached), Some(scope)) = (&attached_memory, &self.recall) {
                 attached.pin(&scope.1, &request);
             }
+            use crate::worker::ProgressPhase;
+            crate::worker::progress(if final_round || !self.tools {
+                ProgressPhase::Writing
+            } else {
+                ProgressPhase::Reviewing
+            });
             let reply = timeout_at(end, send(request))
                 .await
                 .unwrap_or(Err(Failure::Stopped(cause)));

@@ -1,6 +1,9 @@
 //! A claimed job is a snapshot, never an authorization grant. Recheck the live
 //! audience and scope at provider and delivery boundaries without holding locks.
 mod discovery;
+mod progress;
+use progress::Progress;
+pub(crate) use progress::ProgressPhase;
 mod http;
 pub(crate) mod resume;
 use anyhow::{Context as _, Result, ensure};
@@ -90,6 +93,7 @@ pub(crate) async fn query(
     let key = settings::run_secret(app, provider, job.scope_revision)
         .await
         .map_err(|error| connection_failure(provider, &error))?;
+    progress(ProgressPhase::Researching);
     app.providers
         .query(&key, &w, action, commit)
         .await
@@ -117,6 +121,11 @@ pub(crate) async fn observed_plugin(
     reads: Option<&crate::broker::mcp::reads::Reads>,
 ) -> Result<crate::providers::apps::Summary, Failure> {
     let live = plugin_scope(app, job, call).await?;
+    progress(if call.writes {
+        ProgressPhase::Preparing
+    } else {
+        ProgressPhase::Researching
+    });
     let result = if app.tools.registry.get(&call.plugin).is_ok() {
         Box::pin(http::run(app, job, &live, call, commit, reads)).await
     } else {
@@ -305,7 +314,7 @@ const NO_DATA: &str =
 fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
     let (reason, message) = gap.description();
     let Some(text) = answer else {
-        return Read::notice(failure_reply(job, reason, message.into()));
+        return Read::incomplete(failure_reply(job, reason, message.into()));
     };
     tracing::info!(
         event = "run.investigate",
@@ -313,10 +322,12 @@ fn explain(job: &Job, gap: Gap, answer: Option<String>) -> Read {
         reason,
         "investigation result"
     );
-    Read::notice(format!(
-        "{text}\nReference: {}",
-        telemetry::reference(job.id)
-    ))
+    let text = format!("{text}\nReference: {}", telemetry::reference(job.id));
+    if gap == Gap::Context {
+        Read::notice(text) // A deliberate question can leave the plan waiting for the requester.
+    } else {
+        Read::incomplete(text)
+    }
 }
 
 fn follow_up(job: &Job) -> bool {
@@ -371,7 +382,7 @@ async fn investigate_with_context(
             limits.model_output = output.unwrap_or(u64::MAX);
         }
         Err(_) => {
-            return Ok(Read::notice(failure_reply(
+            return Ok(Read::incomplete(failure_reply(
                 job,
                 "model_temporary",
                 "I couldn't verify the model's context window. Please try again in a moment."
@@ -411,7 +422,7 @@ async fn investigate_with_context(
         |_| async { Err(Failure::Model) },
     ))
     .await;
-    let failed = |reason, text| Ok(Read::notice(failure_reply(job, reason, text)));
+    let failed = |reason, text| Ok(Read::incomplete(failure_reply(job, reason, text)));
     match result {
         Ok(answer) => {
             let notes = answer.notes;
@@ -427,6 +438,7 @@ async fn investigate_with_context(
                 ));
             }
             if let Some(question) = notes.clarification {
+                let _ = crate::plan::waiting(app, job).await;
                 return Ok(explain(job, Gap::Context, Some(question)));
             }
             if let Some((action, target)) = notes.draft {
@@ -480,12 +492,14 @@ async fn investigate_with_context(
                     Read::Answer {
                         text,
                         eligible: !notes.setup,
+                        incomplete: false,
                     }
                 }
                 Some(gap) => explain(job, gap, Some(text)),
                 None => Read::Answer {
                     text,
                     eligible: !notes.setup,
+                    incomplete: false,
                 },
             })
         }
@@ -520,7 +534,11 @@ async fn investigate_with_context(
 
 pub(crate) enum Read {
     Edit(crate::actions::Outcome),
-    Answer { text: String, eligible: bool },
+    Answer {
+        text: String,
+        eligible: bool,
+        incomplete: bool,
+    },
     Silent(&'static str),
 }
 
@@ -529,6 +547,15 @@ impl Read {
         Self::Answer {
             text,
             eligible: false,
+            incomplete: false,
+        }
+    }
+
+    fn incomplete(text: String) -> Self {
+        Self::Answer {
+            text,
+            eligible: false,
+            incomplete: true,
         }
     }
 }
@@ -758,7 +785,7 @@ async fn read_with_limits(
     // The thread status delay must not include time spent waiting for reactions.add.
     let acknowledge = acknowledge_message(app, job);
     if job.watch_parent.is_none() {
-        progress("is working…");
+        progress(ProgressPhase::Starting);
     }
     let investigate = async {
         if job.watch_parent.is_none() && !job.ts.starts_with("button:") {
@@ -785,15 +812,20 @@ async fn read_with_limits(
 }
 
 tokio::task_local! {
-    static PROGRESS: tokio::sync::watch::Sender<&'static str>;
+    static PROGRESS: tokio::sync::watch::Sender<Option<Progress>>;
 }
 
-pub(crate) fn progress(label: &'static str) {
-    let _ = PROGRESS.try_with(|tx| tx.send_replace(label));
+pub(crate) fn progress(phase: ProgressPhase) {
+    let _ = PROGRESS.try_with(|tx| {
+        tx.send_if_modified(|work| {
+            let first = work.is_none();
+            work.get_or_insert_default().observe(phase) || first
+        })
+    });
 }
 
 async fn guarded_read(app: &App, job: &Job) -> Result<Result<Read>> {
-    let (tx, mut rx) = tokio::sync::watch::channel("");
+    let (tx, mut rx) = tokio::sync::watch::channel(None);
     let work = PROGRESS.scope(tx, queue::guard(app, job, Box::pin(read_turn(app, job))));
     tokio::pin!(work);
     if job.watch_parent.is_some() {
@@ -831,28 +863,38 @@ async fn guarded_read(app: &App, job: &Job) -> Result<Result<Read>> {
         answer
     };
     let updates = async {
-        let mut last = "is working…";
-        if !cosmetic_status(app, job, last).await {
-            return false;
-        }
+        // Keep the existing acknowledgement indicator; start observing stages
+        // immediately, then coalesce bursts before another Slack edit.
+        let mut last = ProgressPhase::Starting;
+        let mut status_available = cosmetic_status(app, job, last.label()).await;
+        let mut observed = Progress::default();
         loop {
             tokio::select! {
-                _ = &mut stop => return true,
-                _ = sleep(Duration::from_secs(5)) => ()
+                _ = &mut stop => return status_available,
+                _ = sleep(Duration::from_secs(2)) => ()
             }
-            let label = *rx.borrow();
-            if label != last {
-                let access = tokio::select! {
-                    _ = &mut stop => return true,
-                    access = authorized(app, job, &[Operation::Deliver]) => access
-                };
-                if access.is_err() {
-                    return true;
-                }
-                last = *rx.borrow();
-                if !cosmetic_status(app, job, last).await {
-                    return false;
-                }
+            let change = *rx.borrow_and_update();
+            let Some(change) = change.filter(|change| *change != observed) else {
+                continue;
+            };
+            let access = tokio::select! {
+                _ = &mut stop => return status_available,
+                access = authorized(app, job, &[Operation::Deliver]) => access
+            };
+            if access.is_err() {
+                return status_available;
+            }
+            observed = change;
+            if let Some(snapshot) = change.checklist() {
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    crate::plan::record_host(app, job, &snapshot),
+                )
+                .await;
+            }
+            if change.phase != last && status_available {
+                last = change.phase;
+                status_available = cosmetic_status(app, job, last.label()).await;
             }
         }
     };
@@ -864,7 +906,20 @@ async fn guarded_read(app: &App, job: &Job) -> Result<Result<Read>> {
             "thread status unavailable"
         );
     }
+    if job.paused.load(std::sync::atomic::Ordering::Acquire) {
+        // A durable picker or login parks the run and owns its suspended
+        // status. A text-only clarification also short-circuits model
+        // processing, but cancels the run instead of parking it. Clear its
+        // busy label after the progress updater has stopped, without touching
+        // another run's indicator in the same thread.
+        if status::cancelled_without_continuation(app, job).await && !other_active(app, job).await {
+            let _ = cosmetic_status(app, job, "").await;
+            let _ = status::reconcile(app, job).await;
+        }
+        return answer;
+    }
     if status::current_waiting(app, job).await {
+        let _ = crate::plan::waiting(app, job).await;
         status::set(app, job, "suspended").await;
     } else if !other_active(app, job).await {
         let _ = cosmetic_status(app, job, "").await;
@@ -876,21 +931,7 @@ async fn guarded_read(app: &App, job: &Job) -> Result<Result<Read>> {
 }
 
 async fn cosmetic_status(app: &App, job: &Job, label: &str) -> bool {
-    let shown = timeout(Duration::from_secs(1), app.slack.working(job, label)).await;
-    let ok = matches!(shown, Ok(Ok(())));
-    if ok {
-        status::note(
-            app,
-            job,
-            if label.is_empty() {
-                "active"
-            } else {
-                "processing"
-            },
-        )
-        .await;
-    }
-    ok
+    status::phase(app, job, label).await
 }
 
 async fn other_active(app: &App, job: &Job) -> bool {
@@ -1024,18 +1065,28 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                 Ok(Read::Answer {
                     text: answer,
                     eligible,
+                    incomplete,
                 }) => {
                     // Host setup links and partial-answer references are appended
                     // after model validation. Keep them inside the persisted envelope.
-                    let (answer, eligible) = if answer.len() > crate::limits::ANSWER_BYTES {
+                    let (answer, eligible, incomplete) = if answer.len()
+                        > crate::limits::ANSWER_BYTES
+                    {
                         (
                             failure_reply(job, "context_limit", Gap::Size.description().1.into()),
                             false,
+                            true,
                         )
                     } else {
-                        (answer, eligible)
+                        (answer, eligible, incomplete)
                     };
-                    let _ = crate::plan::done(app, job).await;
+                    // A safe partial answer can still be delivered after the work failed.
+                    // Delivery of the notice must not turn the checklist into a success.
+                    if incomplete {
+                        let _ = crate::plan::failed(app, job).await;
+                    } else {
+                        let _ = crate::plan::done(app, job).await;
+                    }
                     queue::complete_turn(app, job, &answer, eligible).await?;
                     tracing::info!(
                         event = "run.read",
@@ -1277,6 +1328,7 @@ mod tests {
         let Read::Answer {
             text: reply,
             eligible: false,
+            incomplete: true,
         } = (async { explain(&job, Gap::Incomplete, None) })
             .instrument(telemetry::run_span(&job))
             .await
