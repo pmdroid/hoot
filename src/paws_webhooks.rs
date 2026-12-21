@@ -276,7 +276,33 @@ async fn receive_for(
     Ok(StatusCode::ACCEPTED.into_response())
 }
 
+/// Settings for the receiver that Hoot configured from the environment
+/// before Paws webhooks were paired from the dashboard. Hoot ignores them.
+const RETIRED_SETTINGS: [&str; 5] = [
+    "HOOT_PAWS_WEBHOOK_SUBSCRIPTION",
+    "HOOT_PAWS_WEBHOOK_WORKSPACE",
+    "HOOT_PAWS_WEBHOOK_PROJECT",
+    "HOOT_PAWS_WEBHOOK_ORIGIN",
+    "HOOT_PAWS_WEBHOOK_KEY_FILE",
+];
+
+fn retired_settings(set: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    RETIRED_SETTINGS
+        .into_iter()
+        .filter(|name| set(name))
+        .collect()
+}
+
 pub async fn run(app: App, mut stop: tokio::sync::watch::Receiver<()>) {
+    let retired = retired_settings(|name| std::env::var_os(name).is_some());
+    if !retired.is_empty() {
+        tracing::warn!(
+            event = "startup.paws_webhook",
+            outcome = "ignored",
+            settings = ?retired,
+            "Paws webhook environment settings are no longer read. Pair Paws notifications in Connections, Paws, Paws notifications"
+        );
+    }
     let tick = Duration::from_secs(3);
     let sweep = Duration::from_secs(600);
     let now = tokio::time::Instant::now();
@@ -343,6 +369,20 @@ mod tests {
             .expect("worker drains on shutdown")
             .expect("worker was not removed by the cancelled join")
             .expect("worker did not panic");
+    }
+
+    #[test]
+    fn names_only_the_retired_settings_that_are_set() {
+        assert!(retired_settings(|_| false).is_empty());
+        let set = [
+            "HOOT_PAWS_WEBHOOK_ORIGIN",
+            "HOOT_PAWS_WEBHOOK_KEY_FILE",
+            "HOOT_OTHER",
+        ];
+        assert_eq!(
+            retired_settings(|name| set.contains(&name)),
+            ["HOOT_PAWS_WEBHOOK_ORIGIN", "HOOT_PAWS_WEBHOOK_KEY_FILE"]
+        );
     }
 
     pub(crate) const ISSUE: &str = "ad7167f1-4eb1-4c73-8d1d-b6badc481a42";
