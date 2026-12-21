@@ -33,6 +33,11 @@ fn release(action: &str, expected: i64, new: bool) -> Value {
 
 async fn rebuild_registry(db: &PgPool) -> Result<()> {
     sqlx::raw_sql(include_str!(
+        "../../migrations/rollback/0083_archive_release_identity.sql"
+    ))
+    .execute(db)
+    .await?;
+    sqlx::raw_sql(include_str!(
         "../../migrations/rollback/0040_mcp_discovery.sql"
     ))
     .execute(db)
@@ -54,6 +59,9 @@ async fn rebuild_registry(db: &PgPool) -> Result<()> {
         .execute(db)
         .await?;
     sqlx::raw_sql(include_str!("../../migrations/0040_mcp_discovery.sql"))
+        .execute(db)
+        .await?;
+    sqlx::raw_sql(include_str!("../../migrations/0083_archive_release_identity.sql"))
         .execute(db)
         .await?;
     Ok(())
@@ -2087,7 +2095,26 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
 #[ignore = "requires disposable PostgreSQL"]
 async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool) -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let p = Pilot::new(db).await?;
+    let p = Pilot::new(db.clone()).await?;
+
+    async fn review_origin(p: &Pilot, archive: &[u8], origin: &str) -> Result<Value> {
+        let staged = p
+            .post(
+                "/api/apps/stage",
+                json!({"kind":"local","bytes":STANDARD.encode(archive)}),
+            )
+            .await?;
+        let preview = p.post("/api/apps/review", staged).await?;
+        p.post(
+            "/api/apps/review",
+            json!({"id":preview["id"],"destination":{"origin":origin,"digest":preview["digest"]}}),
+        )
+        .await
+    }
+
+    fn approve(review: &Value) -> Value {
+        json!({"action":"approve","id":review["id"],"digest":review["digest"],"approve_capabilities":true})
+    }
     let mut package: Value = serde_json::from_slice(include_bytes!("../registry/queue.hoot"))?;
     let access = &mut package["manifest.json"]["access"]["plugins"][0];
     let marker = crate::broker::manifest::DESTINATION_ORIGIN;
@@ -2121,5 +2148,130 @@ async fn generic_destination_installs_queue_with_its_reviewed_origin(db: PgPool)
     assert_eq!(access.operations["items"].origin, target);
     assert_eq!(access.operations["items"].route, "/items");
     assert_eq!(access.operations["alerts"].route, "/alerts");
+    let first_revision = snapshot.installed["queue"].revision;
+    // The tombstone may still retain a connection. No old authority may
+    // follow a newly reviewed destination, even if the archive is unchanged.
+    sqlx::query("INSERT INTO plugin_credentials(team_id,plugin_id,connection_id,field_name,revision,key_id,nonce,ciphertext)
+        VALUES ('T1','queue','shared','api_key',1,'fixture',decode(repeat('01',24),'hex'),decode(repeat('02',16),'hex')),
+               ('T1','queue:settings','shared','private_field',1,'fixture',decode(repeat('01',24),'hex'),decode(repeat('02',16),'hex'))")
+        .execute(&db).await?;
+    sqlx::query("INSERT INTO plugin_settings(team_id,plugin_id,connection_id,revision,schema_revision,auth_choice,settings,updated_by)
+        VALUES ('T1','queue','shared',1,repeat('a',64),'queue','{}','fixture')")
+        .execute(&db).await?;
+    sqlx::query("INSERT INTO plugin_grants(team_id,plugin_id,connection_id,revision,key_id,nonce,ciphertext)
+        VALUES ('T1','queue','shared',1,'fixture',decode(repeat('01',24),'hex'),decode(repeat('02',16),'hex'))")
+        .execute(&db).await?;
+    sqlx::query("INSERT INTO plugin_oauth_clients(team_id,generation,plugin_id,connection_id,binding)
+        SELECT team_id,generation,'queue','shared',repeat('a',64) FROM workspace WHERE team_id='T1'")
+        .execute(&db).await?;
+    p.post(
+        "/api/apps/installs",
+        json!({"action":"remove","plugin":"queue","revision":first_revision}),
+    )
+    .await?;
+    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+
+    // A different source can normalize to the exact same effective bytes.
+    // It must not inherit the existing approval just because its digest is known.
+    let mut alternative = package.clone();
+    alternative["manifest.json"]["access"]["plugins"][0]["destination"]["label"] =
+        json!("Alternate Queue service URL");
+    let altered = serde_json::to_vec(&alternative)?;
+    assert_ne!(digest(&bytes), digest(&altered));
+    let imposter = review_origin(&p, &altered, target).await?;
+    assert_eq!(imposter["digest"], bound["digest"]);
+    let conflict = dashboard(
+        &p.app,
+        &p.headers,
+        "/api/apps/installs",
+        Some(approve(&imposter)),
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert!(
+        conflict
+            .to_string()
+            .contains("different archive or publisher"),
+        "{conflict}"
+    );
+    assert!(load(&p.app, None).await?.installed.get("queue").is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM plugin_credentials WHERE plugin_id='queue' AND team_id='T1'"
+        )
+        .fetch_one(&db)
+        .await?,
+        1
+    );
+
+    let moved_origin = "https://new-tenant.queue.example";
+    let moved = review_origin(&p, &bytes, moved_origin).await?;
+    assert_ne!(moved["digest"], bound["digest"]);
+    assert_eq!(moved["candidate"]["version"], bound["candidate"]["version"]);
+    p.post("/api/apps/installs", approve(&moved)).await?;
+    let updated = load(&p.app, None).await?;
+    assert_eq!(
+        updated.installed["queue"].access.get("queue")?.operations["items"].origin,
+        moved_origin
+    );
+    assert_eq!(updated.installed["queue"].revision, first_revision + 2);
+    for query in [
+        "SELECT count(*) FROM plugin_credentials WHERE team_id='T1' AND plugin_id IN ('queue','queue:settings')",
+        "SELECT count(*) FROM plugin_settings WHERE team_id='T1' AND plugin_id='queue'",
+        "SELECT count(*) FROM plugin_grants WHERE team_id='T1' AND plugin_id='queue'",
+        "SELECT count(*) FROM plugin_oauth_clients WHERE team_id='T1' AND plugin_id='queue'",
+        "SELECT count(*) FROM channel_grants WHERE team_id='T1' AND plugin_id='queue' AND approved",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(query).fetch_one(&db).await?,
+            0,
+            "{query}"
+        );
+    }
+    let versions:Vec<(String,String)> = sqlx::query_as(
+        "SELECT digest,release_source_digest FROM plugin_versions WHERE team_id='T1' AND plugin_id='queue'",
+    ).fetch_all(&db).await?;
+    assert_eq!(versions.len(), 2);
+    assert!(versions.iter().all(|(_, source)| source == &digest(&bytes)));
+    assert!(
+        versions
+            .iter()
+            .any(|(effective, _)| bound["digest"].as_str() == Some(effective.as_str()))
+    );
+    assert!(
+        versions
+            .iter()
+            .any(|(effective, _)| moved["digest"].as_str() == Some(effective.as_str()))
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn generic_destination_installs_cannot_race_two_release_sources(db: PgPool) -> Result<()> {
+    let _p = Pilot::new(db.clone()).await?;
+    async fn publish(db: &PgPool, bytes: &[u8]) -> std::result::Result<(), sqlx::Error> {
+        sqlx::query("INSERT INTO plugin_versions(team_id,plugin_id,digest,payload,publisher,release,source,reviewed,approval)
+            VALUES ('T1','release_race',encode(sha256($1),'hex'),$1,'Local archive','1.0.0','archive',true,'{}')")
+            .bind(bytes).execute(db).await?;
+        Ok(())
+    }
+    let (left, right) = tokio::join!(
+        publish(&db, b"synthetic source one"),
+        publish(&db, b"synthetic source two")
+    );
+    let conflict = match (left, right) {
+        (Ok(()), Err(error)) | (Err(error), Ok(())) => error,
+        _ => anyhow::bail!("exactly one immutable source must win"),
+    };
+    assert_eq!(
+        conflict
+            .as_database_error()
+            .and_then(|error| error.constraint()),
+        Some("plugin_release_source_immutable")
+    );
+    let count: i64=sqlx::query_scalar("SELECT count(*) FROM plugin_versions WHERE team_id='T1' AND plugin_id='release_race' AND release='1.0.0'")
+        .fetch_one(&db).await?;
+    assert_eq!(count, 1);
     Ok(())
 }
