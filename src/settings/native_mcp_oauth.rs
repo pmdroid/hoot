@@ -4,7 +4,10 @@ use crate::{
     ApiError, App, audit, auth,
     broker::mcp::{
         native_draft::{AuthDraft, Draft, PinnedTarget},
-        native_oauth::{Application, Pending, Scope, Verified, digest_state},
+        native_oauth::{
+            self, Application, AuthorizationMetadata, Pending, ResourceMetadata, Scope, Verified,
+            digest_state,
+        },
     },
 };
 use anyhow::{Context, ensure};
@@ -31,6 +34,7 @@ type Private = Result<([(header::HeaderName, &'static str); 1], Json<Value>), Ap
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/api/apps/mcp-oauth-apps", get(list).post(register))
+        .route("/api/apps/mcp-oauth-apps/discover", post(discover))
         .route("/api/apps/mcp-connections/{id}/oauth", post(start))
         .route("/auth/mcp/{application}/callback", get(callback))
 }
@@ -113,6 +117,21 @@ async fn target(url: &Url) -> anyhow::Result<PinnedTarget> {
     draft.pin(&observed)
 }
 
+#[derive(Debug)]
+struct OAuthNetworkBlocked(String);
+
+impl std::fmt::Display for OAuthNetworkBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Allow {} in Network restrictions, then retry OAuth discovery.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for OAuthNetworkBlocked {}
+
 async fn check_egress(
     tx: &mut Transaction<'_, Postgres>,
     app: &App,
@@ -123,10 +142,13 @@ async fn check_egress(
        "SELECT EXISTS (SELECT FROM workspace WHERE team_id=$1 AND generation=$2 AND active)
           AND (NOT EXISTS (SELECT FROM workspace_network_rules WHERE team_id=$1 AND generation=$2)
            OR EXISTS (SELECT FROM workspace_network_rules WHERE team_id=$1 AND generation=$2 AND origin=$3))",
-    ).bind(&app.config.team_id).bind(app.config.generation).bind(origin)
+    ).bind(&app.config.team_id).bind(app.config.generation).bind(&origin)
      .fetch_one(&mut **tx).await?;
-    ensure!(allowed, "OAuth origin is outside the workspace policy");
-    Ok(())
+    if allowed {
+        Ok(())
+    } else {
+        Err(OAuthNetworkBlocked(origin).into())
+    }
 }
 
 async fn metadata_guard(
@@ -145,31 +167,144 @@ async fn metadata_guard(
     Ok(())
 }
 
+async fn metadata(
+    app: &App,
+    admin: &auth::Session,
+    resource: &Url,
+    candidates: Vec<Url>,
+) -> anyhow::Result<(Url, Zeroizing<Vec<u8>>)> {
+    for url in candidates {
+        metadata_guard(app, admin, resource, &url).await?;
+        let pinned = target(&url).await?;
+        metadata_guard(app, admin, resource, &url).await?;
+        let result = pinned.oauth_json(None).await;
+        metadata_guard(app, admin, resource, &url).await?;
+        if let Ok(body) = result {
+            return Ok((url, body));
+        }
+    }
+    anyhow::bail!("OAuth metadata is unavailable");
+}
+
 async fn verify(
     app: &App,
     admin: &auth::Session,
     spec: &Application,
     resource: &str,
 ) -> anyhow::Result<Verified> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let (resource_url, issuer_url) = spec.metadata_targets(resource)?;
-        metadata_guard(app, admin, &resource_url, &issuer_url).await?;
-        let (resource_target, issuer_target) =
-            tokio::try_join!(target(&resource_url), target(&issuer_url))?;
-        metadata_guard(app, admin, &resource_url, &issuer_url).await?;
-        let (resource_doc, issuer_doc) = tokio::try_join!(
-            resource_target.oauth_json(None),
-            issuer_target.oauth_json(None)
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let reviewed = native_oauth::url(resource)?;
+        let issuer = native_oauth::url(&spec.issuer)?;
+        let (resource_result, issuer_result) = tokio::try_join!(
+            metadata(
+                app,
+                admin,
+                &reviewed,
+                native_oauth::resource_metadata_targets(
+                    &reviewed,
+                    spec.resource_metadata_url.as_deref()
+                )?
+            ),
+            metadata(
+                app,
+                admin,
+                &reviewed,
+                native_oauth::issuer_metadata_targets(&issuer)
+            ),
         )?;
-        metadata_guard(app, admin, &resource_url, &issuer_url).await?;
         spec.verify(
             resource,
-            (&resource_url, &resource_doc),
-            (&issuer_url, &issuer_doc),
+            (&resource_result.0, &resource_result.1),
+            (&issuer_result.0, &issuer_result.1),
         )
     })
     .await
     .context("OAuth metadata request timed out")?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Discover {
+    resource: String,
+}
+
+async fn discover(State(app): State<App>, headers: HeaderMap, body: Body<Discover>) -> Private {
+    let admin = auth::require(&app, &headers, true).await?;
+    let resource = native_oauth::url(&parse(body)?.resource).map_err(|_| rejected())?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(18),
+        discover_metadata(&app, &admin, &resource),
+    )
+    .await;
+    match result {
+        Ok(Ok(data)) => private(data),
+        Ok(Err(err)) if err.is::<OAuthNetworkBlocked>() => Err(ApiError::bad(err.to_string())),
+        _ => Err(ApiError::bad(
+            "No compatible public OAuth metadata was found. Check the server URL or enter the OAuth details manually.",
+        )),
+    }
+}
+
+async fn discover_metadata(
+    app: &App,
+    admin: &auth::Session,
+    resource: &Url,
+) -> anyhow::Result<Value> {
+    metadata_guard(app, admin, resource, resource).await?;
+    let pinned = target(resource).await?;
+    metadata_guard(app, admin, resource, resource).await?;
+    let challenge = pinned.oauth_challenge().await.unwrap_or(None);
+    metadata_guard(app, admin, resource, resource).await?;
+    let (metadata_url, resource_bytes) = metadata(
+        app,
+        admin,
+        resource,
+        native_oauth::resource_metadata_targets(resource, challenge.as_deref())?,
+    )
+    .await?;
+    let resource_doc: ResourceMetadata = serde_json::from_slice(&resource_bytes)?;
+    ensure!(
+        resource_doc.resource == resource.as_str() && resource_doc.authorization_servers.len() == 1,
+        "MCP server must advertise one exact OAuth issuer; otherwise use manual setup"
+    );
+    let issuer = native_oauth::url(&resource_doc.authorization_servers[0])?;
+    let (issuer_url, issuer_bytes) = metadata(
+        app,
+        admin,
+        resource,
+        native_oauth::issuer_metadata_targets(&issuer),
+    )
+    .await?;
+    let doc: AuthorizationMetadata = serde_json::from_slice(&issuer_bytes)?;
+    let spec = Application {
+        issuer: issuer.to_string(),
+        authorization_endpoint: doc.authorization_endpoint.clone(),
+        token_endpoint: doc.token_endpoint.clone(),
+        client_id: "hoot-metadata-preview".into(),
+        scopes: Vec::new(),
+        resource_metadata_url: challenge,
+    };
+    spec.verify(
+        resource.as_str(),
+        (&metadata_url, &resource_bytes),
+        (&issuer_url, &issuer_bytes),
+    )?;
+    for endpoint in [&spec.authorization_endpoint, &spec.token_endpoint] {
+        metadata_guard(app, admin, resource, &native_oauth::url(endpoint)?).await?;
+    }
+    let scopes = resource_doc
+        .scopes_supported
+        .into_iter()
+        .chain(doc.scopes_supported)
+        .filter(|scope| scope != "offline_access" && native_oauth::valid_scope(scope))
+        .take(48)
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok(json!({
+        "resource":resource.as_str(),"issuer":spec.issuer,
+        "authorization_endpoint":spec.authorization_endpoint,"token_endpoint":spec.token_endpoint,
+        "resource_metadata_url":spec.resource_metadata_url,
+        "scopes_supported":scopes,
+    }))
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Private {
@@ -682,6 +817,7 @@ mod tests {
             token_endpoint: "https://issuer.example.org/token".into(),
             client_id: "fixture".into(),
             scopes: vec!["read".into()],
+            resource_metadata_url: None,
         };
         let result = json!({"token_type":"Bearer","access_token":"fixture-token._~+","expires_in":600,"scope":"read"});
         assert!(Token::parse(&serde_json::to_vec(&result).unwrap(), &metadata).is_ok());
@@ -754,6 +890,23 @@ mod tests {
         );
         let blocked = session(&app, post(path, &input), "U1", true).await?;
         assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
+        let discover_path = "/api/apps/mcp-oauth-apps/discover";
+        let discovered = json!({"resource":"https://unchosen.example.org/mcp"});
+        assert_eq!(
+            session(&app, post(discover_path, &discovered), "U2", true)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let discovery = session(&app, post(discover_path, &discovered), "U1", true).await?;
+        assert_eq!(discovery.status(), StatusCode::BAD_REQUEST);
+        let message: Value = serde_json::from_slice(&to_bytes(discovery.into_body(), 2048).await?)?;
+        assert!(
+            message["error"]
+                .as_str()
+                .unwrap()
+                .contains("Allow https://unchosen.example.org in Network restrictions")
+        );
         let empty: i64 = sqlx::query_scalar("SELECT count(*) FROM native_mcp_oauth_apps")
             .fetch_one(&db)
             .await?;
