@@ -117,6 +117,16 @@ jobs:
         run: |
           npm ci --prefix packages/sdk --ignore-scripts
           npm ci --prefix ui --ignore-scripts
+      - name: Check native MCP follow-up preference and SQL access fences
+        run: |
+          cargo test --locked --all-features --lib -- native_followup_hint_respects_current_offer_and_limit
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_recent'
+          db="${DATABASE_URL%/*}/hoot_native_recent"
+          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-recent-reads.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0082_native_mcp_recent_reads.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0082_native_mcp_recent_reads.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-recent-reads.sql
       - name: Check bounded MCP discovery and BM25 in Rig
         run: |
           cargo test --locked --all-features --lib -- rig_retrieves_bounded_matches_from_all_pages hosted_catalog_follows_empty_middle_page_without_changing_plugin_reply broker::mcp::reads::tests remote::rank::tests cached_schemas_require_the_same_connection_and_dispatcher_grant

@@ -374,6 +374,48 @@ async fn policy(app: &App, job: &Job, endpoint: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn tool_hint(name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(name.as_bytes()))
+}
+
+/// Optional UX hint. Authorizing a discovery/read never depends on history.
+pub(crate) async fn recent_tools(app: &App, job: &Job, scope: &Scope) -> Vec<String> {
+    if job.ts == job.root || job.scheduled || job.watch_parent.is_some() {
+        return Vec::new();
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_millis(350),
+        sqlx::query_scalar::<_, Vec<String>>(
+            "SELECT public.hoot_native_mcp_recent_tools($1,$2,$3)",
+        )
+        .bind(job.id)
+        .bind(job.token)
+        .bind(scope.grant)
+        .fetch_one(&app.db),
+    )
+    .await
+    .ok()
+    .and_then(|result| result.ok())
+    .unwrap_or_default()
+}
+
+pub(crate) async fn record_tool_hint(run: &(App, Job), scope: &Scope, name: &str) {
+    // Called only after the mandatory guarded delivery receipt succeeded.
+    // An installation missing this optional privilege does not lose the result.
+    let (app, job) = run;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        sqlx::query_scalar::<_, bool>("SELECT public.hoot_native_mcp_record_tool($1,$2,$3,$4)")
+            .bind(job.id)
+            .bind(job.token)
+            .bind(scope.grant)
+            .bind(tool_hint(name))
+            .fetch_one(&app.db),
+    )
+    .await;
+}
+
 pub(crate) async fn offer(app: &App, job: &Job) -> Result<Option<(Scope, String, Vec<Tool>)>> {
     let Some(live) = live(app, job, None, false).await? else {
         return Ok(None);

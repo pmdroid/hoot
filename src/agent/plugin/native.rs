@@ -8,6 +8,7 @@ use crate::{
 pub(super) struct Native {
     pub(super) display: String,
     pub(super) name: String,
+    pub(super) recent_priority: Option<usize>,
     pub(super) document: remote::rank::Document,
     shape: schema::Shape,
     parameters: Value,
@@ -76,6 +77,7 @@ impl Offer {
         else {
             return;
         };
+        let recent = native_mcp_channel::recent_tools(&run.0, &run.1, &scope).await;
         let Ok(mut native) = self.native.lock() else {
             return;
         };
@@ -100,11 +102,13 @@ impl Offer {
             if self.get(&key).is_some() || extra::host_owned(&key) || memory::owned(&key) {
                 continue;
             }
+            let hint = native_mcp_channel::tool_hint(&tool.name);
             let document = remote::rank::Document::new(&display, &tool.name, &tool.description);
             native.insert(
                 key,
                 Arc::new(Native {
                     display: display.clone(),
+                    recent_priority: recent.iter().position(|candidate| candidate == &hint),
                     name: tool.name,
                     document,
                     shape,
@@ -157,10 +161,18 @@ impl Offer {
                         offer
                             .native_used
                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                        let result =
-                            native_mcp_channel::invoke(run, route.scope.clone(), &route.name, args)
-                                .await
-                                .ok();
+                        let result = native_mcp_channel::invoke(
+                            run.clone(),
+                            route.scope.clone(),
+                            &route.name,
+                            args,
+                        )
+                        .await
+                        .ok();
+                        if result.is_some() {
+                            native_mcp_channel::record_tool_hint(&run, &route.scope, &route.name)
+                                .await;
+                        }
                         let evidence = native_evidence(result);
                         if let Ok(mut activity) = offer.native_activity.lock() {
                             activity.record(&route.name, &evidence);
