@@ -1408,6 +1408,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     Ok(())
 }
 mod registration;
+mod catalog_reads;
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]

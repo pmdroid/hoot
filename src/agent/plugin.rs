@@ -10,6 +10,7 @@
 //! through approved channel grants. Read and write access, capabilities and
 //! confirmation are enforced by the host, never the plugin, and are checked
 //! again at every call, replay and confirmation.
+mod catalog_reads;
 mod imports;
 pub(super) mod remote;
 pub(crate) mod skills;
@@ -823,6 +824,8 @@ impl Catalog {
             imports: Default::default(),
             remote: Default::default(),
             remote_selected: Default::default(),
+            catalog_reads: Default::default(),
+            catalog_used: Default::default(),
             #[cfg(test)]
             catalog: Some(self.clone()),
             tools,
@@ -1122,6 +1125,8 @@ pub(crate) struct Offer {
     skills: skills::Run,
     remote: Mutex<HashMap<String, Arc<remote::Route>>>,
     remote_selected: Mutex<HashSet<String>>,
+    catalog_reads: Mutex<HashMap<String, catalog_reads::Reviewed>>,
+    catalog_used: Mutex<Vec<broker::mcp::catalog_runtime::Scope>>,
     #[cfg(test)]
     catalog: Option<Arc<Catalog>>,
     tools: Vec<Declared>,
@@ -1167,6 +1172,10 @@ impl Offer {
                 Effect::Read
             });
         }
+        if let Some(reviewed) = self.catalog_reads.lock().ok()?.get(name) {
+            let arguments = serde_json::from_str::<Arguments>(raw).ok()?.0;
+            return reviewed.shape.check(&arguments).then_some(Effect::Read);
+        }
         if super::memory::valid(name, raw) {
             return Some(Effect::Local);
         }
@@ -1201,7 +1210,7 @@ impl Offer {
         dispatch: Dispatch,
     ) -> rig::AgentBuilder {
         let builder = builder.dynamic_tools(self.definitions(dispatch));
-        if self.skills.dispatchers.is_empty() {
+        if self.skills.dispatchers.is_empty() || !self.catalog_reads.lock().unwrap().is_empty() {
             builder
         } else {
             builder.retrieved_tools(
@@ -1394,7 +1403,7 @@ impl Dispatch {
 
 /// The JSON Schema subset Zod emits for strict tool inputs. Anything else is
 /// rejected when the manifest loads, so the host enforces every keyword.
-mod schema {
+pub(crate) mod schema {
     use anyhow::{Context as _, Result, bail, ensure};
     use serde_json::{Map, Value};
 
@@ -1663,7 +1672,7 @@ mod schema {
     /// Objects are strict and arrays bounded, so a plugin cannot pass extra
     /// or unbounded data to the model.
     #[derive(Clone)]
-    pub(super) struct Shape {
+    pub(crate) struct Shape {
         kind: Node,
         nullable: bool,
     }
@@ -1683,7 +1692,7 @@ mod schema {
     }
 
     impl Shape {
-        pub(super) fn compile(schema: &Value) -> Result<Self> {
+        pub(crate) fn compile(schema: &Value) -> Result<Self> {
             let shape = Self::node(schema, 0)?;
             ensure!(
                 matches!(shape.kind, Node::Object { .. }) && !shape.nullable,
@@ -1798,7 +1807,7 @@ mod schema {
             }
         }
 
-        pub(super) fn check(&self, value: &Value) -> bool {
+        pub(crate) fn check(&self, value: &Value) -> bool {
             if value.is_null() {
                 return self.nullable;
             }

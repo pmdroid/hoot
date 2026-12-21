@@ -37,12 +37,12 @@ pub(super) fn tokens(value: &str) -> Vec<String> {
     found
 }
 
-pub(super) struct Document {
+pub(in crate::agent::plugin) struct Document {
     counts: HashMap<String, u32>,
     len: u32,
 }
 impl Document {
-    pub(super) fn new(plugin: &str, name: &str, description: &str) -> Self {
+    pub(in crate::agent::plugin) fn new(plugin: &str, name: &str, description: &str) -> Self {
         let mut counts = HashMap::new();
         for term in tokens(plugin).into_iter().chain(tokens(name)) {
             *counts.entry(term).or_insert(0) += NAME_WEIGHT;

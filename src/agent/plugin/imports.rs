@@ -140,6 +140,7 @@ impl Offer {
     }
 
     pub(in crate::agent) async fn check_imports(&self, dispatch: &Dispatch) -> Result<(), Failure> {
+        self.check_catalog_results(dispatch).await?;
         let loaded: Vec<_> = self
             .imports
             .state

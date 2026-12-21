@@ -22,7 +22,6 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
   const [catalog, setCatalog] = useState<Catalog>();
   const [selected, setSelected] = useState("");
   const [approval, setApproval] = useState<Approval | null>();
-  const [mode, setMode] = useState<"subset" | "all">("subset");
   const [chosen, setChosen] = useState<string[]>([]);
   const [reads, setReads] = useState<string[]>([]);
   const [confirmed, setConfirmed] = useState(false);
@@ -56,7 +55,6 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
     active.current = current;
     setCatalog(undefined);
     setSelected("");
-    setMode("subset");
     clearSelection();
     setError(undefined);
     setBusy(true);
@@ -69,6 +67,7 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
       if (!current.signal.aborted) {
         setCatalog(result);
         setSelected(result.tools[0]?.name ?? "");
+        setChosen(result.tools.map((item) => item.name));
       }
     } catch (error) {
       if (!current.signal.aborted) setError(error);
@@ -77,7 +76,8 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
     }
   }
 
-  const count = mode === "all" ? (catalog?.tools.length ?? 0) : chosen.length;
+  const count = chosen.length;
+  const allSelected = !!catalog && count === catalog.tools.length;
 
   async function update(action: "approve" | "revoke") {
     if (
@@ -97,7 +97,7 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
           ? {
               schema_revision: revision,
               fingerprint: catalog?.fingerprint,
-              selection: mode === "all" ? { mode: "all" } : { mode: "subset", names: chosen },
+              selection: allSelected ? { mode: "all" } : { mode: "subset", names: chosen },
               read_only: reads,
             }
           : { id: approval?.id },
@@ -129,8 +129,7 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
         <span className="badge">Review only</span>
       </div>
       <p className="muted">
-        Review what this connection advertises. Approving a catalog does not grant channel access or
-        let Hoot run tools.
+        Review what this connection advertises. Approval does not grant channel access.
       </p>
       <div className="row">
         <button className="button" disabled={busy} onClick={() => void inspect()}>
@@ -161,26 +160,13 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
           </button>
         </div>
       )}
-      {approval === null &&
-        catalog &&
-        (catalog.tools.length > 0 ? (
-          <label className="stack">
-            Tools to approve
-            <select
-              value={mode}
-              disabled={busy}
-              onChange={(event) => {
-                setMode(event.currentTarget.value === "all" ? "all" : "subset");
-                clearSelection();
-              }}
-            >
-              <option value="subset">Choose individual tools</option>
-              <option value="all">All tools in this catalog</option>
-            </select>
-          </label>
-        ) : (
-          <p>No tools were listed.</p>
-        ))}
+      {approval === null && catalog && (
+        <p className="muted">
+          {catalog.tools.length
+            ? "All discovered tools are selected by default. Uncheck any tool you don’t want to approve."
+            : "No tools were listed."}
+        </p>
+      )}
       {tool && (
         <div className="stack">
           <label className="stack">
@@ -198,27 +184,25 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
             {tool.description && <p className="muted">{tool.description}</p>}
             {approval === null && (
               <div className="stack">
-                {mode === "subset" && (
-                  <label className="row">
-                    <input
-                      type="checkbox"
-                      checked={chosen.includes(tool.name)}
-                      disabled={busy}
-                      onChange={(event) => {
-                        const checked = event.currentTarget.checked;
-                        setChosen(toggle(chosen, tool.name, checked));
-                        if (!checked) setReads(toggle(reads, tool.name, false));
-                        setConfirmed(false);
-                      }}
-                    />
-                    Include {tool.name} in this approval
-                  </label>
-                )}
+                <label className="row">
+                  <input
+                    type="checkbox"
+                    checked={chosen.includes(tool.name)}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const checked = event.currentTarget.checked;
+                      setChosen(toggle(chosen, tool.name, checked));
+                      if (!checked) setReads(toggle(reads, tool.name, false));
+                      setConfirmed(false);
+                    }}
+                  />
+                  Include {tool.name} in this approval
+                </label>
                 <label className="row">
                   <input
                     type="checkbox"
                     checked={reads.includes(tool.name)}
-                    disabled={busy || (mode === "subset" && !chosen.includes(tool.name))}
+                    disabled={busy || !chosen.includes(tool.name)}
                     onChange={(event) => {
                       setReads(toggle(reads, tool.name, event.currentTarget.checked));
                       setConfirmed(false);

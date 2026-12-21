@@ -1,5 +1,7 @@
 //! Hoot enforces operation and login policy. Rig and rmcp own the MCP client.
+pub(crate) mod catalog_channel;
 pub(crate) mod catalog_review;
+pub(crate) mod catalog_runtime;
 mod hosted;
 pub(crate) mod skill_host;
 pub(crate) mod skill_review;

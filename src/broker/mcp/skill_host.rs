@@ -1,10 +1,12 @@
 //! Admin-only HTTP client for fixed MCP review methods.
 //! This client does not use or modify the model-facing MCP dispatcher.
+use super::catalog_runtime::ReadCall;
 use super::skill_review::{ApprovedTransport, MAX_RESPONSE, Request};
 use crate::broker::{Access, Broker, Registry, credential, manifest};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use serde_json::Value;
 use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
@@ -101,11 +103,19 @@ impl Client {
             headers,
         })
     }
-}
 
-#[async_trait]
-impl ApprovedTransport for Client {
-    async fn send(&mut self, request: Request<'_>, id: u32) -> Result<Vec<u8>> {
+    pub(super) async fn send_catalog_read(&mut self, call: &ReadCall, id: u32) -> Result<Vec<u8>> {
+        ensure!(self.broker.guard.is_some(), "missing live MCP broker guard");
+        let bytes = self.send_json("tools/call", call.body(id)).await?;
+        let response: Value = serde_json::from_slice(&bytes)?;
+        ensure!(
+            !contains_secret(&response, &self.headers),
+            "MCP provider echoed a credential"
+        );
+        Ok(bytes)
+    }
+
+    async fn send_json(&mut self, method: &str, body: Value) -> Result<Vec<u8>> {
         self.broker.accept_step().await?;
         self.broker.check_target(&self.target.url).await?;
         let live = credential::headers_for(
@@ -125,13 +135,19 @@ impl ApprovedTransport for Client {
             .timeout(self.target.timeout)
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", "2026-07-28")
-            .header("Mcp-Method", request.method());
+            .header("Mcp-Method", method);
+        if method == "tools/call" {
+            let name = body["params"]["name"]
+                .as_str()
+                .context("missing approved tool name")?;
+            send = send.header("Mcp-Name", name);
+        }
         for (name, value) in &self.headers {
             let mut value = reqwest::header::HeaderValue::from_str(value)?;
             value.set_sensitive(true);
             send = send.header(name.as_str(), value);
         }
-        let response = send.json(&request.body(id)).send().await?;
+        let response = send.json(&body).send().await?;
         ensure!(
             response.status().is_success()
                 && !response.headers().contains_key("Mcp-Session-Id")
@@ -157,5 +173,32 @@ impl ApprovedTransport for Client {
         }
         self.broker.accept_step().await?;
         Ok(body)
+    }
+}
+
+#[async_trait]
+impl ApprovedTransport for Client {
+    async fn send(&mut self, request: Request<'_>, id: u32) -> Result<Vec<u8>> {
+        self.send_json(request.method(), request.body(id)).await
+    }
+}
+
+fn contains_secret(data: &Value, credentials: &[(String, Zeroizing<String>)]) -> bool {
+    fn carries_secret(text: &str, credentials: &[(String, Zeroizing<String>)]) -> bool {
+        credentials.iter().any(|(_, credential)| {
+            let raw = credential.as_str();
+            (!raw.is_empty() && text.contains(raw))
+                || raw
+                    .split_once(' ')
+                    .is_some_and(|(_, secret)| !secret.is_empty() && text.contains(secret))
+        })
+    }
+    match data {
+        Value::String(text) => carries_secret(text, credentials),
+        Value::Array(items) => items.iter().any(|item| contains_secret(item, credentials)),
+        Value::Object(fields) => fields.iter().any(|(key, item)| {
+            carries_secret(key, credentials) || contains_secret(item, credentials)
+        }),
+        _ => false,
     }
 }

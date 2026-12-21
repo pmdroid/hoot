@@ -22,7 +22,10 @@ const MAX_GUIDANCE_BYTES: usize = 32 * 1024;
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/channels", get(list))
-        .route("/api/workspace/request-limits", get(request_limits::get_limits).post(request_limits::save_limits))
+        .route(
+            "/api/workspace/request-limits",
+            get(request_limits::get_limits).post(request_limits::save_limits),
+        )
         .route(
             "/api/channels/workspace-guidance",
             get(get_workspace_guidance).post(update_workspace_guidance),
@@ -41,6 +44,11 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/channels/{id}/participation", post(update_behavior))
         .route("/api/channels/{id}/locks", post(update_behavior))
         .route("/api/channels/{id}/access", get(access))
+        .route(
+            "/api/channels/{id}/mcp-catalog",
+            get(crate::broker::mcp::catalog_channel::list)
+                .post(crate::broker::mcp::catalog_channel::set),
+        )
         .route("/api/channels/{id}/activity", get(activity))
         .route("/api/channels/{id}/artifacts", get(artifacts))
         .route(
@@ -149,6 +157,14 @@ async fn load_channel(app: &App, channel: &str) -> Result<Option<ChannelRow>, Ap
     .bind(channel)
     .fetch_optional(&app.db)
     .await?)
+}
+
+pub(crate) async fn check_catalog_admin_channel(
+    app: &App,
+    actor: &str,
+    channel: &str,
+) -> Result<(), ApiError> {
+    authorized_row(app, actor, channel).await.map(|_| ())
 }
 
 async fn authorized_row(app: &App, actor: &str, channel: &str) -> Result<ChannelRow, ApiError> {
@@ -2701,11 +2717,15 @@ mod plugin_identity_tests {
         assert_eq!(icon["color"], "#181717");
         assert!(icon["path"].as_str().is_some());
 
-        let installed = json!({"name":"Reviewed Git App","icon":{"color":"#123456","path":"M0 0 Z"}});
+        let installed =
+            json!({"name":"Reviewed Git App","icon":{"color":"#123456","path":"M0 0 Z"}});
         assert_eq!(
             plugin_identity("github", Some(&installed), &setup),
             ("Reviewed Git App", installed["icon"].clone())
         );
-        assert_eq!(plugin_identity("unknown", None, &setup), ("unknown", Value::Null));
+        assert_eq!(
+            plugin_identity("unknown", None, &setup),
+            ("unknown", Value::Null)
+        );
     }
 }

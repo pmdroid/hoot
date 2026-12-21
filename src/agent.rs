@@ -456,7 +456,10 @@ where
         let host = scope.clone();
         Arc::new(move |name: &str, raw: &str| {
             let effect = offer.validate(name, raw)?;
-            if offer.imported_used()
+            if offer.catalog_used() && memory_write_tool(name) {
+                return None;
+            }
+            if (offer.imported_used() || offer.catalog_used())
                 && matches!(effect, Effect::Draft | Effect::Stage | Effect::Render)
             {
                 return None;
@@ -533,6 +536,11 @@ where
                     review,
                 };
                 builder = extra::register(builder, &ctx);
+                if !resuming {
+                    builder = offer
+                        .register_catalog_reads(builder, ctx.scope.clone())
+                        .await;
+                }
                 remote_dispatch = Some(plugin::Dispatch::Host(ctx.clone()));
                 builder = offer.register(builder, plugin::Dispatch::Host(ctx));
             }
@@ -580,6 +588,10 @@ where
         offer.check_imports(dispatch).await?;
     }
     let paused = notes.lock().unwrap().pending.is_some();
+    if paused && offer.catalog_used() {
+        // Do not persist catalog content in a resumable approval transcript.
+        return Err(Failure::Model);
+    }
     if let Some(error @ (Failure::Connection { .. } | Failure::Revoked)) = failure.get() {
         return Err(*error);
     }

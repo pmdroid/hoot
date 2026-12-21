@@ -232,6 +232,9 @@ pub(crate) async fn authorized(app: &App, job: &Job, ops: &[Operation]) -> Resul
             anyhow::bail!("access denied")
         }
     }
+    if ops.contains(&Operation::Deliver) {
+        crate::broker::mcp::catalog_channel::check_delivery(app, job).await?;
+    }
     crate::recall::recheck(app, job).await
 }
 

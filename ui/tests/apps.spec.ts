@@ -1784,7 +1784,6 @@ test("MCP tool approval records an exact subset or all tools with explicit reads
   api.set({ ...saved(), mcp_tool_preview: true });
   await page.goto("/?app=sample_agent");
   const catalog = page.getByRole("region", { name: "MCP tool catalog" });
-  const select = catalog.getByLabel("Tools to approve");
   const approve = catalog.getByRole("button", { name: "Approve tool catalog" });
   const confirm = catalog.getByLabel("I reviewed this exact tool selection.");
   const fingerprint = "e".repeat(64);
@@ -1812,11 +1811,18 @@ test("MCP tool approval records an exact subset or all tools with explicit reads
     });
     await catalog.getByRole("button", { name: "Discover tools" }).click();
     await expect(approve).toBeDisabled();
-    await expect(confirm).toBeDisabled();
+    await expect(confirm).toBeEnabled();
+    await expect(confirm).not.toBeChecked();
+    await expect(catalog.getByText("2 selected · 0 marked read-only")).toBeVisible();
   }
 
   await discover();
-  await catalog.getByLabel("Include find_job in this approval").check();
+  await catalog.screenshot({ path: "test-results/screenshots/mcp-tool-defaults-desktop.png" });
+  await expect(catalog.getByLabel("Include find_job in this approval")).toBeChecked();
+  await catalog.getByLabel("Inspect a tool").selectOption("schedule_job");
+  await catalog.getByLabel("Include schedule_job in this approval").uncheck();
+  await expect(catalog.getByLabel("Mark schedule_job read-only")).toBeDisabled();
+  await catalog.getByLabel("Inspect a tool").selectOption("find_job");
   await expect(catalog.getByLabel("Mark find_job read-only")).not.toBeChecked();
   await catalog.getByLabel("Mark find_job read-only").check();
   await confirm.check();
@@ -1842,7 +1848,6 @@ test("MCP tool approval records an exact subset or all tools with explicit reads
   await expect(catalog.getByText("Catalog approved")).not.toBeVisible();
 
   await discover();
-  await select.selectOption("all");
   await expect(catalog.getByText("2 selected · 0 marked read-only")).toBeVisible();
   await confirm.check();
   api.expect({

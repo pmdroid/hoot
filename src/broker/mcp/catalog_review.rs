@@ -10,11 +10,11 @@ const PAGES: u32 = 16;
 const TOOLS: usize = 512;
 const BYTES: usize = 2 * MAX_RESPONSE;
 
-#[derive(Serialize)]
+#[derive(Deserialize, PartialEq, Serialize)]
 pub(crate) struct Tool {
-    name: String,
-    description: String,
-    input_schema: Value,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) input_schema: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,7 +76,11 @@ pub(crate) fn select<'a>(
 }
 
 pub(crate) async fn list(mut transport: impl ApprovedTransport) -> Result<Vec<Tool>> {
-    let result = complete(&mut transport, Request::Discover, 1).await?;
+    list_on(&mut transport).await
+}
+
+pub(super) async fn list_on(transport: &mut impl ApprovedTransport) -> Result<Vec<Tool>> {
+    let result = complete(transport, Request::Discover, 1).await?;
     ensure!(
         result["capabilities"]["tools"].is_object()
             && result
@@ -92,7 +96,7 @@ pub(crate) async fn list(mut transport: impl ApprovedTransport) -> Result<Vec<To
     let mut cursor = None;
     let mut bytes = 0;
     for id in 2..=PAGES + 1 {
-        let result = complete(&mut transport, Request::ToolList(cursor.as_deref()), id).await?;
+        let result = complete(transport, Request::ToolList(cursor.as_deref()), id).await?;
         let page = result["tools"]
             .as_array()
             .context("invalid MCP tool list")?;

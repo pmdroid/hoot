@@ -1,6 +1,6 @@
 //! Rig sees a native tool. Only the original, granted dispatcher can run it.
 //! An offer is local to one run, including approval pauses.
-mod rank;
+pub(super) mod rank;
 
 use super::*;
 use broker::mcp::reads::Reads;
@@ -72,25 +72,33 @@ impl Route {
 
 impl Offer {
     pub(super) fn remote_active(&self, name: &str) -> bool {
-        name != SEARCH || !self.remote.lock().unwrap().is_empty()
+        name != SEARCH
+            || !self.remote.lock().unwrap().is_empty()
+            || !self.catalog_reads.lock().unwrap().is_empty()
     }
 
-    fn ranked(&self, terms: &[String], limit: usize) -> Vec<(String, Arc<Route>, f64)> {
+    fn ranked(&self, terms: &[String], limit: usize) -> Vec<(String, f64)> {
         let routes = self.remote.lock().unwrap();
+        let catalog = self.catalog_reads.lock().unwrap();
         rank::rank(
             terms,
             routes
                 .iter()
-                .map(|(id, route)| (id.as_str(), &route.document)),
+                .map(|(id, route)| (id.as_str(), &route.document))
+                .chain(
+                    catalog
+                        .iter()
+                        .map(|(id, tool)| (id.as_str(), &tool.document)),
+                ),
             limit,
         )
         .into_iter()
-        .filter_map(|(id, score)| Some((id.to_owned(), routes.get(id)?.clone(), score)))
+        .map(|(id, score)| (id.to_owned(), score))
         .collect()
     }
 
     pub(super) fn remote_search(self: &Arc<Self>, dispatch: Dispatch) -> Option<DynamicTool> {
-        if self.skills.dispatchers.is_empty() {
+        if self.skills.dispatchers.is_empty() && self.catalog_reads.lock().unwrap().is_empty() {
             return None;
         }
         let offer = self.clone();
@@ -112,27 +120,60 @@ impl Offer {
         let query: Query = serde_json::from_value(args).map_err(|_| Failure::Model)?;
         let terms = query.terms().ok_or(Failure::Model)?;
         let matches = self.ranked(&terms, ACTIVE_LIMIT);
-        let dispatchers: Vec<_> = matches
-            .iter()
-            .map(|(_, route, _)| route.dispatcher.as_str())
+        let remote_items = {
+            let routes = self.remote.lock().unwrap();
+            matches
+                .iter()
+                .filter_map(|(id, _)| Some((id.clone(), routes.get(id)?.clone())))
+                .collect::<HashMap<_, _>>()
+        };
+        let dispatchers: Vec<_> = remote_items
+            .values()
+            .map(|route| route.dispatcher.as_str())
             .collect();
         self.authorize(dispatch, &dispatchers).await?;
-        let routes = self.remote.lock().unwrap();
-        let mut selected = self.remote_selected.lock().unwrap();
-        selected.clear();
-        let found: Vec<_> = matches
-            .into_iter()
-            .filter_map(|(alias, route, _)| {
-                if !routes
+        let catalog_items = {
+            let catalog = self.catalog_reads.lock().unwrap();
+            matches
+                .iter()
+                .filter_map(|(id, _)| {
+                    let tool = catalog.get(id)?;
+                    Some((id.clone(), (tool.scope.clone(), tool.name.clone())))
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let mut found = Vec::new();
+        let mut selected = HashSet::new();
+        for (alias, _) in matches {
+            if let Some(route) = remote_items.get(&alias) {
+                if self
+                    .remote
+                    .lock()
+                    .unwrap()
                     .get(&alias)
-                    .is_some_and(|current| Arc::ptr_eq(current, &route))
+                    .is_some_and(|live| Arc::ptr_eq(live, route))
                 {
-                    return None;
+                    selected.insert(alias.clone());
+                    found.push(json!({"tool":alias,"plugin":route.plugin,"name":route.name}));
                 }
-                selected.insert(alias.clone());
-                Some(json!({"tool":alias,"plugin":route.plugin,"name":route.name}))
-            })
-            .collect();
+            } else if let (Some((scope, name)), Dispatch::Host(ctx)) =
+                (catalog_items.get(&alias), dispatch)
+            {
+                use broker::mcp::catalog_runtime::ChannelAccess;
+                let access = broker::mcp::catalog_channel::LiveRun(ctx.scope.clone());
+                if access
+                    .current(scope)
+                    .await
+                    .map_err(|_| Failure::Revoked)?
+                    .as_ref()
+                    == Some(scope)
+                {
+                    selected.insert(alias.clone());
+                    found.push(json!({"tool":alias,"plugin":scope.plugin,"name":name}));
+                }
+            }
+        }
+        *self.remote_selected.lock().unwrap() = selected;
         Ok(ToolOutput::text(
             json!({"matches":found,"limit":ACTIVE_LIMIT}).to_string(),
         ))
@@ -189,7 +230,7 @@ impl VectorStoreIndex for Index {
             })
             .collect();
         let words = rank::tokens(&req.query().chars().take(4096).collect::<String>());
-        for (id, _, score) in self.0.ranked(&words, limit) {
+        for (id, score) in self.0.ranked(&words, limit) {
             if result.len() >= limit {
                 break;
             }
@@ -243,11 +284,10 @@ impl Refresh {
                 }
                 true
             });
-            self.offer
-                .remote_selected
-                .lock()
-                .unwrap()
-                .retain(|alias| routes.contains_key(alias));
+            self.offer.remote_selected.lock().unwrap().retain(|alias| {
+                routes.contains_key(alias)
+                    || self.offer.catalog_reads.lock().unwrap().contains_key(alias)
+            });
             drop(routes);
             for item in tools {
                 self.add(&plugin, &connection, &item);

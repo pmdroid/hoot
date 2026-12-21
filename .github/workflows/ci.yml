@@ -171,6 +171,15 @@ jobs:
           for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
           psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-skill-approval.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0064_mcp_skill_snapshots.sql
+      - name: Check opted-in MCP catalog reads against PostgreSQL and loopback MCP
+        run: |
+          cargo test --locked --all-features --lib -- catalog_runtime::tests catalog_output_is_only_bounded_untrusted_text catalog_reads_use_shared_bm25_retrieval_budget
+          cargo test --locked --all-features --lib -- --ignored catalog_read_runs_only_for_the_same_live_opted_in_turn
+          db="${DATABASE_URL%/*}/hoot_mcp_approval"
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-tool-catalog-approval.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/mcp-tool-catalog-channel.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0068_mcp_catalog_channel_reads.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0066_mcp_tool_catalog_approvals.sql
       - name: Check the Paws plugin from install to confirmed write
         run: |
           extensions/paws/build.sh
