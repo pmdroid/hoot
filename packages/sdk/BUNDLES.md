@@ -106,7 +106,9 @@ Allow process creation by the service and budget four additional processes per
 instance. Test the deployment under the service account and container profile
 with the pinned check-bundle command above. Unsupported platforms or failed
 sandbox setup reject execution, including embedded planner and schema checks.
-This can prevent startup. There is no in-process fallback.
+This can prevent startup. There is no in-process fallback. The service process
+itself never evaluates JavaScript: the engine is compiled into the child's
+entry point only and runs after the sandbox is installed.
 
 The parent verifies archive bytes against the PostgreSQL pin and loads
 reviewed Markdown as data. Each registration, ECMAScript check and planner
