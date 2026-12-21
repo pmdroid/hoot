@@ -207,9 +207,6 @@ pub(super) async fn run(
     reads: Option<&broker::mcp::reads::Reads>,
 ) -> Result<Summary, Failure> {
     let grant = app.tools.verify_http(call, live, None)?;
-    if settings::personal_oauth::handoff::requested(call) {
-        return settings::personal_oauth::handoff::run(app, job, live, call, grant, commit).await;
-    }
     if app.tools.workflow(call).is_some() {
         use broker::{graphql, manifest::Access};
         let scope = Scope {

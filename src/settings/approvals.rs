@@ -115,6 +115,13 @@ pub(super) async fn configure(
             available.push(key);
         }
     }
+    // The host-owned personal Linear handoff, in its configured channel.
+    let handoff = super::personal_oauth::handoff::POLICY_KEY.to_owned();
+    if super::personal_oauth::handoff::configured_channel(&app, channel)
+        && !available.contains(&handoff)
+    {
+        available.push(handoff);
+    }
     // Individual remote targets come from operator-approved Slack previews,
     // never from a browser-supplied tool name.
     for tool in &cur.tools {
@@ -182,6 +189,16 @@ pub(crate) async fn native_button(app: &App, j: &Job, target: &Value) -> Option<
     button_for(app, j, target["key"].as_str()?.to_owned()).await
 }
 
+/// The "always" button of the personal Linear handoff, under the same rules.
+pub(crate) async fn handoff_button(app: &App, j: &Job) -> Option<Value> {
+    button_for(
+        app,
+        j,
+        super::personal_oauth::handoff::POLICY_KEY.to_owned(),
+    )
+    .await
+}
+
 async fn button_for(app: &App, j: &Job, key: String) -> Option<Value> {
     let mut db = app.db.acquire().await.ok()?;
     if !crate::actions::admin(&mut db, j).await.ok()? {
@@ -213,6 +230,17 @@ pub(crate) async fn remember_native(
 ) -> Result<(), ApiError> {
     let key = target["key"].as_str().ok_or_else(stale)?;
     remember_key(app, j, button, key.to_owned()).await
+}
+
+/// Save a personal Linear handoff's "always" press as a channel exception.
+pub(crate) async fn remember_handoff(app: &App, j: &Job, button: &Value) -> Result<(), ApiError> {
+    remember_key(
+        app,
+        j,
+        button,
+        super::personal_oauth::handoff::POLICY_KEY.to_owned(),
+    )
+    .await
 }
 
 async fn remember_key(app: &App, j: &Job, button: &Value, key: String) -> Result<(), ApiError> {
@@ -331,6 +359,60 @@ pub(crate) async fn reserve_native(
     .bind(j.scope_revision)
     .bind(cur.version)
     .bind(call.grant)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if live.is_none() {
+        return Ok(None);
+    }
+    let receipt = Uuid::new_v4();
+    let rows=sqlx::query("INSERT INTO channel_action_runs(run_id,fingerprint,receipt) VALUES($1,sha256($2),$3) ON CONFLICT DO NOTHING")
+        .bind(j.id).bind(serde_json::to_vec(call)?).bind(receipt).execute(&mut *tx).await?;
+    ensure!(rows.rows_affected() == 1, "already attempted");
+    tx.commit().await?;
+    Ok(Some(receipt))
+}
+
+/// The personal Linear handoff counterpart of [`reserve`]. The same channel
+/// write policy decides whether it may run without the requester's
+/// confirmation, and the run's reservation makes it at most one attempt.
+/// The write still runs only as the requester's own linked account.
+pub(crate) async fn reserve_handoff(
+    app: &App,
+    j: &Job,
+    call: &crate::tools::Handoff,
+) -> anyhow::Result<Option<Uuid>> {
+    if j.scheduled
+        || j.watch_parent.is_some()
+        || j.edit_of.is_some()
+        || j.ts.starts_with("button:")
+        || !super::personal_oauth::handoff::configured_channel(app, &j.channel)
+    {
+        return Ok(None);
+    }
+    let key = super::personal_oauth::handoff::POLICY_KEY;
+    let mut tx = app.db.begin().await?;
+    lock_channel(&mut tx, app, &j.channel, false)
+        .await
+        .map_err(|_| anyhow!("channel unavailable"))?;
+    let cur = current(&mut tx, app, &j.channel)
+        .await
+        .map_err(|_| anyhow!("channel unavailable"))?;
+    if !cur.allow_all && !cur.tools.iter().any(|tool| tool == key) {
+        return Ok(None);
+    }
+    let live = sqlx::query(
+        "SELECT 1 FROM queue_runs r
+        JOIN channel_workspace w USING(team_id,generation,channel,scope_revision)
+        LEFT JOIN channel_action_policy p USING(team_id,generation,channel)
+        WHERE r.id=$1 AND r.token=$2 AND r.stage='read' AND r.scope_revision=$3 AND w.active
+        AND p.version IS NOT DISTINCT FROM $4
+        AND (p.updated_at IS NULL OR r.received_at>=p.updated_at) AND r.lease_until>clock_timestamp()
+        FOR SHARE OF r",
+    )
+    .bind(j.id)
+    .bind(j.token)
+    .bind(j.scope_revision)
+    .bind(cur.version)
     .fetch_optional(&mut *tx)
     .await?;
     if live.is_none() {

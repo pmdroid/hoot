@@ -270,6 +270,10 @@ pub(crate) async fn stage_run(
             .as_str()
             .context("native write summary")?
             .to_owned(),
+        Action::Handoff(_) => target["summary"]
+            .as_str()
+            .context("handoff summary")?
+            .to_owned(),
         Action::Plugin(_) | Action::Schedule(_) | Action::Project(_) => target["summary"]
             .as_str()
             .context("plugin proposal summary")?
@@ -279,6 +283,7 @@ pub(crate) async fn stage_run(
     let always = match &a {
         Action::Plugin(call) => settings::approvals::button(app, j, call, &target).await,
         Action::Native(_) => settings::approvals::native_button(app, j, &target).await,
+        Action::Handoff(_) => settings::approvals::handoff_button(app, j).await,
         _ => None,
     };
     // Keep instruction text out of the plaintext proposal row. The target
@@ -712,6 +717,9 @@ async fn apply_inner(
     if let Action::Native(call) = &a {
         return Ok(native_apply(app, j, id, p, call, target).await);
     }
+    if let Action::Handoff(call) = &a {
+        return Ok(handoff_apply(app, j, id, p, call, target).await);
+    }
     let Action::Plugin(call) = &a else {
         let summary = configure(app, j, &a, target).await?;
         return Ok(if matches!(a, Action::Behavior(_)) {
@@ -825,6 +833,45 @@ async fn native_apply(
         Written::Changed => Outcome::Changed,
         Written::Failed => Outcome::Failed,
         Written::Uncertain => Outcome::Unknown,
+    }
+}
+
+/// A confirmed personal Linear handoff. The destination, linked account and
+/// Paws pairing are verified again and must match the preview exactly, then
+/// the issue is created once under the proposal's receipt as the requester.
+/// Nothing that changed since the preview runs, and an unconfirmed outcome is
+/// never reported as success or retried.
+async fn handoff_apply(
+    app: &App,
+    j: &Job,
+    id: Uuid,
+    p: &Value,
+    call: &crate::tools::Handoff,
+    target: &Value,
+) -> Outcome {
+    use crate::settings::personal_oauth::handoff;
+    match handoff::preview(app, j, call).await {
+        Ok(handoff::Preview::Ready(fresh)) if fresh == *target => {}
+        _ => return Outcome::Changed,
+    }
+    if j.ts == format!("button:{id}")
+        && j.text == format!("always {id}")
+        && settings::approvals::remember_handoff(app, j, &p["always"])
+            .await
+            .is_err()
+    {
+        return Outcome::Changed;
+    }
+    let Ok(row) = handoff::commit(app, j, call, target, id).await else {
+        return Outcome::Unknown;
+    };
+    let identifier = row.data["identifier"].as_str().map(str::to_owned);
+    Outcome::Succeeded {
+        // Linear recorded the delegate; that is not proof a runner started.
+        label: Some("Delegated to Paws".into()),
+        title: Some(call.title.clone()),
+        identifier,
+        link: Some(row.link).filter(|link| !link.is_empty()),
     }
 }
 

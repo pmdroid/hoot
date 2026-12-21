@@ -975,21 +975,21 @@ async fn linear_preview_keeps_project_choice_while_waiting_for_team(db: PgPool) 
     Ok(())
 }
 
-#[sqlx::test(migrations = "./migrations")]
-#[ignore = "requires disposable PostgreSQL"]
-async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
-    db: PgPool,
-) -> Result<()> {
+/// A fake Linear GraphQL endpoint for the personal handoff. It accepts only
+/// the requester's personal token and the reviewed documents, commits one
+/// issue and then loses the successful mutation response, so the host must
+/// read the claimed UUID and never resubmit. Returns the observed issue and
+/// the mutation count.
+async fn handoff_linear(
+    p: &mut Pilot,
+) -> Result<(
+    std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+)> {
     use anyhow::Context;
     use axum::{Json, Router, http::HeaderMap, response::IntoResponse, routing::post};
     use std::sync::{Arc, Mutex, atomic::AtomicUsize};
-
-    let mut p = Pilot::new(db.clone()).await?;
-    p.connected().await?;
-    let (binding, workspace, project) =
-        crate::paws_webhooks::paired_origin_fixture_for_linear(&p.app).await;
-    crate::settings::personal_oauth::handoff::fixture(&mut p.app, binding, workspace, project)
-        .await?;
     let issue_state = Arc::new(Mutex::new(None::<Value>));
     let writes = Arc::new(AtomicUsize::new(0));
     let observed = issue_state.clone();
@@ -1045,12 +1045,29 @@ async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
     Arc::get_mut(&mut p.app.setup)
         .context("fixture setup has other owners")?
         .endpoint = Some(url);
+    Ok((issue_state, writes, task))
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
+    db: PgPool,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    // No shared Linear connection, plugin or channel grant: the host-owned
+    // handoff runs only as the requester's own linked Linear account.
+    let mut p = Pilot::new(db.clone()).await?;
+    let (binding, workspace, project) =
+        crate::paws_webhooks::paired_origin_fixture_for_linear(&p.app).await;
+    crate::settings::personal_oauth::handoff::fixture(&mut p.app, binding, workspace, project)
+        .await?;
+    let (issue_state, writes, task) = handoff_linear(&mut p).await?;
+    let human = Uuid::from_u128(105);
+    let org = Uuid::from_u128(101);
     p.providers.choices.lock().unwrap().push_back(batch(&[(
-        "linear_create_issue",
-        json!({
-            "team":"ENG","project":linear_project,"title":"Synthetic Linear handoff",
-            "description":"Test only","delegate_to_paws":true,
-        }),
+        "linear_delegate_to_paws",
+        json!({"title":"Synthetic Linear handoff","description":"Test only"}),
     )]));
     let original = p
         .ask(1, "U2", "File and delegate the synthetic issue to Paws")
@@ -1086,15 +1103,110 @@ async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
     assert_eq!(persisted.3, human);
     assert_eq!(persisted.4, org);
     assert_eq!(
-        persisted.5, 17,
-        "personal settings revision differs from channel credentials"
+        persisted.5, 1,
+        "the personal connection is host-owned, not a shared plugin revision"
     );
+    let shared: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM connection_credentials WHERE provider='linear'")
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(shared, 0, "no shared Linear credential is needed or used");
     p.ask(4, "U2", &format!("confirm {original}")).await?;
     assert_eq!(
         writes.load(Ordering::SeqCst),
         1,
         "replay cannot mutate again"
     );
+    task.abort();
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn linear_handoff_follows_the_channel_write_policy_and_runs_once(db: PgPool) -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let mut p = Pilot::new(db.clone()).await?;
+    let unconfigured = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    let key = crate::settings::personal_oauth::handoff::POLICY_KEY;
+    assert!(
+        !unconfigured["available"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == key),
+        "the handoff exists only where an administrator configured it"
+    );
+    // Configure the destination first; the Paws pairing fixture below makes
+    // the dashboard catalog unavailable, so review the policy before it.
+    crate::settings::personal_oauth::handoff::fixture(
+        &mut p.app,
+        Uuid::from_u128(999),
+        "pending".into(),
+        Uuid::from_u128(998),
+    )
+    .await?;
+    let review = p
+        .post("/api/channel/actions", json!({"channel":"C1"}))
+        .await?;
+    assert!(
+        review["available"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == key)
+    );
+    p.post(
+        "/api/channel/actions",
+        json!({"channel":"C1","version":review["version"],"tools":[key]}),
+    )
+    .await?;
+    let (binding, workspace, project) =
+        crate::paws_webhooks::paired_origin_fixture_for_linear(&p.app).await;
+    crate::settings::personal_oauth::handoff::fixture(&mut p.app, binding, workspace, project)
+        .await?;
+    // The fake endpoint replaces every provider origin, so start it last.
+    let (_, writes, task) = handoff_linear(&mut p).await?;
+    p.providers.choices.lock().unwrap().push_back(batch(&[(
+        "linear_delegate_to_paws",
+        json!({"title":"Synthetic Linear handoff","description":"Test only"}),
+    )]));
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Linear delegated ENG-42."));
+    let id = p
+        .ask(1, "U2", "File and delegate the synthetic issue to Paws")
+        .await?;
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        1,
+        "allowed by channel policy"
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT proposal IS NULL FROM queue_runs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&db)
+            .await?
+    );
+    let offered = p.providers.prompts.lock().unwrap().iter().any(|prompt| {
+        prompt["tools"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|t| t["function"]["name"] == "linear_delegate_to_paws")
+        })
+    });
+    assert!(offered, "offered in the configured channel");
+    let origins: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM linear_paws_notification_origins WHERE binding_id=$1 AND actor='U2'",
+    )
+    .bind(binding)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(origins, 1);
     task.abort();
     Ok(())
 }

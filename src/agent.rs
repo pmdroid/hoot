@@ -561,6 +561,8 @@ where
                     && crate::plugins::check_ready().await;
                 let waits = interactive
                     .then(|| Arc::new(wait::Waits::new(budget.cutoff(), input.limits.duration)));
+                let handoff = interactive
+                    && crate::settings::personal_oauth::handoff::offered(&scope.0, &scope.1);
                 let ctx = extra::Context {
                     scope,
                     notes: notes.clone(),
@@ -569,6 +571,7 @@ where
                     review,
                     checks,
                     waits,
+                    handoff,
                 };
                 let admin = crate::actions::is_admin(&ctx.scope.0, &ctx.scope.1)
                     .await
