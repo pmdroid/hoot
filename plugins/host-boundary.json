@@ -5,6 +5,7 @@
   "src/diag.rs": 1,
   "src/notes/mod.rs": 1,
   "src/paws_webhooks.rs": 2,
+  "src/paws_webhooks/handoff_origin.rs": 5,
   "src/providers.rs": 4,
   "src/providers/apps.rs": 6,
   "src/settings.rs": 150,

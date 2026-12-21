@@ -13,7 +13,7 @@ export default defineAccess({
   credential: credential.hostAuthorization({ scope: "workspace" }, "access"),
   operations: {
     setup_teams: http.graphql(api, "/graphql", documents.setup_teams, {
-      steps: { setup_teams: [0] },
+      steps: { setup_teams: [0], Create: [0] },
     }),
     access: http.graphql(api, "/graphql", documents.access, { steps: { access: [0] } }),
     issue: http.mcp("read", mcpOrigin, mcpRoute, {

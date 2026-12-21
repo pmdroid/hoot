@@ -300,3 +300,19 @@ shows the concrete permissions and fingerprints before the administrator approve
 The runtime and planner cannot supply or replace the server URL. This version
 does not support mixed fixed destinations, OAuth, GraphQL, or MCP in the same
 declaration. Disconnect a configured instance before reviewing a different origin.
+
+### Request a human selection
+
+A read operation or a host-enforced read-only workflow preview may return `{ clarification: string, choices: [{ label, value }] }` when it
+cannot choose a target from the current request. Use a human-readable label and a stable
+opaque value, not a raw ID as both. The host shows up to 25 options privately to the
+requester. Values must be unique, 1–128 ASCII characters, start with a letter or digit,
+and contain only letters, digits, `.`, `_`, `:`, or `-`. Interactive labels are limited
+to 75 characters and the question to 512 UTF-8 bytes. For a larger or incomplete list,
+return a plain `clarification` with readable names and ask the requester to narrow it.
+
+A selection supplies the exact stored value to the resumed run. It does not grant access,
+confirm any write, or retry an earlier mutation. Normal connection and write policy still
+apply. An original request can collect three choices, keeping earlier selected values for the resumed model; beyond that, Hoot falls back to a private text clarification. The Slack message may disappear between sessions; its encrypted request expires
+within 15 minutes. If buttons cannot be delivered, Hoot can privately show the option names
+so the requester can reply with one.

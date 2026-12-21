@@ -1685,6 +1685,19 @@ async fn installed_paws_confirms_issue_creation_and_reports_status(db: PgPool) -
     p.post("/api/apps/installs", approve(&review)).await?;
     let view = load(&p.app, None).await?;
     let schema = &view.setup.entry("paws").unwrap().revision;
+    // The generic origin also feeds the merged notification setup declaration;
+    // resolving it must not depend on an integration key or an env subscription.
+    let mut setup_app = p.app.clone();
+    setup_app.paws_notifications = None;
+    let notification = dashboard(
+        &setup_app,
+        &p.headers,
+        "/api/apps/paws/notifications",
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(notification, json!({"state":"available"}));
     let starts = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let writes = starts.clone();
     let consent = Arc::new(std::sync::Mutex::new(Value::Null));

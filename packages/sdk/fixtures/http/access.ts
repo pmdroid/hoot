@@ -22,6 +22,7 @@ export const oauth = defineAccess({
       timeoutMs: 500,
       maxBytes: 1024,
     }),
+    chooseTeam: http.get(API, "/v1/projects/{project}/teams"),
     log: http.get(API, "/v1/projects/{project}/log", {
       text: {
         redirect_hosts: ["logs.fixture.example", "*.cdn.fixture.example"],

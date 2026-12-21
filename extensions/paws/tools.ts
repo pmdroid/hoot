@@ -28,7 +28,7 @@ const tools = defineTools({
   displayName: "Paws",
   description: "Delegate implementation to Paws and read its current issue status.",
   instructions:
-    "Start work only on explicit request. File one testable change with current and expected behavior and a concrete acceptance check. Propose slices before filing oversized work. Never include private thread history or secrets. Hoot uses the requester’s personal authorization and channel approval policy. Delegated is not running, completion is not merge, and only report an observed status. After an uncertain start, reconcile in Paws instead of retrying.",
+    "Start work only on explicit request. Research and independently review one bounded, testable change before filing; if review is unavailable, report the blocker without filing. Keep meaningful progress visible in the request thread. Include current and expected behavior and a concrete acceptance check. Propose slices before filing oversized work. Never include private thread history or secrets. Hoot uses the requester’s personal authorization and channel approval policy. Delegated is not running, completion is not merge, and only report an observed status. After an uncertain start, reconcile in Paws instead of retrying.",
   tools: [
     tool({
       name: "issue_status",

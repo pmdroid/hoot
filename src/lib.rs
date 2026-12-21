@@ -13,14 +13,17 @@ mod channels;
 pub mod config;
 pub(crate) mod diag;
 mod limits;
+mod mcp_skill_store;
 mod notes;
 mod plan;
 mod plugins;
 #[doc(hidden)]
 pub use plugins::plugin_worker;
 mod recall;
+mod review;
 pub mod registry;
 pub use agent::plugin::archive;
+mod notification_setup;
 mod paws_links;
 pub mod paws_webhooks;
 pub mod policy;
