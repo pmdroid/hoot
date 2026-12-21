@@ -456,3 +456,10 @@ pub(super) fn restrict(parent: u32) -> io::Result<Isolation> {
     }
     Ok(layers)
 }
+
+/// Every layer except the syscall filter, which masks the others. Only a
+/// test can start such a worker, to probe the layers behind the filter.
+#[cfg(test)]
+pub(super) fn restrict_without_filter(parent: u32) -> io::Result<Isolation> {
+    confine(parent)
+}

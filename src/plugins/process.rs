@@ -13,7 +13,15 @@ const STATUS: u8 = 3;
 const WALL: Duration = Duration::from_secs(3);
 
 fn serve(parent: u32) -> Option<()> {
+    #[cfg(not(test))]
     let layers = sandbox::restrict(parent).ok()?;
+    #[cfg(test)]
+    let layers = if std::env::var_os("TEST_UNFILTERED").is_some() {
+        sandbox::restrict_without_filter(parent)
+    } else {
+        sandbox::restrict(parent)
+    }
+    .ok()?;
     let mut pipe = io::stdin().lock();
     let mut header = [0; 10];
     pipe.read_exact(&mut header).ok()?;
@@ -32,16 +40,26 @@ fn serve(parent: u32) -> Option<()> {
     let source = std::str::from_utf8(&source).ok()?;
     #[cfg(test)]
     match source {
-        "probe" => {
-            if !probe() {
-                return None;
-            }
-            io::stdout().write_all(b"\x01\x00{}").ok()?;
-            return io::stdout().flush().ok();
+        "probe" | "layers" => {
+            // An empty object when every check held, or the ones that did not.
+            let report = match source {
+                "probe" => match tests::probe().as_slice() {
+                    [] => serde_json::json!({}),
+                    broken => serde_json::json!({ "broken": broken }),
+                },
+                _ => tests::layers(&layers),
+            };
+            let mut out = io::stdout().lock();
+            out.write_all(&[VERSION, 0]).ok()?;
+            out.write_all(report.to_string().as_bytes()).ok()?;
+            return out.flush().ok();
         }
         "crash" => std::process::abort(),
         "hang" => loop {
             std::hint::spin_loop()
+        },
+        "park" => loop {
+            std::thread::park()
         },
         _ => {}
     }
@@ -85,6 +103,15 @@ static START: extern "C" fn() = {
             .and_then(|v| v.parse().ok())
         {
             worker(pid)
+        }
+        // Plays a host for a test that kills it while its worker waits.
+        if std::env::var_os("TEST_HOST").is_some() {
+            let timer = Deadline {
+                end: Instant::now() + WALL,
+                cancelled: &AtomicBool::new(false),
+            };
+            let _ = timer.exchange(RUN, "park", b"null");
+            std::process::exit(0)
         }
     }
     start
@@ -156,6 +183,11 @@ impl Deadline<'_> {
             "--test-threads=1",
         ])
         .env("TEST_PARENT", std::process::id().to_string());
+        // Only the layer probe runs without the syscall filter.
+        #[cfg(test)]
+        if source == "layers" {
+            cmd.env("TEST_UNFILTERED", "1");
+        }
         self.check()?;
         let mut child = Reap(cmd.spawn()?);
         let mut tx = child.0.stdin.take().unwrap();
@@ -247,80 +279,7 @@ pub(super) fn status() -> Result<Isolation> {
 }
 
 #[cfg(test)]
-fn probe() -> bool {
-    let denied =
-        |result| result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    let closed = |fd| {
-        // SAFETY: a private one-page mapping request on a descriptor that is
-        // expected to be closed. Nothing is mapped when it fails.
-        let page = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                fd,
-                0,
-            )
-        };
-        page == libc::MAP_FAILED && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
-    };
-    // Exercise kernel restrictions independently of the JavaScript globals.
-    unsafe {
-        denied(libc::open(c"/etc/passwd".as_ptr(), libc::O_RDONLY))
-            && denied(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0))
-            && denied(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0))
-            && denied(libc::fork())
-            && (3..16).all(closed)
-            && denied(libc::read(3, std::ptr::null_mut(), 0) as libc::c_int)
-            && denied(libc::write(3, std::ptr::null(), 0) as libc::c_int)
-            && executable_memory_is_refused()
-            && std::env::vars_os().all(|(k, _)| k == "TEST_PARENT")
-    }
-}
-
-/// Whether the filter refuses every way to get an executable mapping while
-/// ordinary read-write memory keeps working.
-#[cfg(test)]
-fn executable_memory_is_refused() -> bool {
-    let refused = || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    let map = |protection| {
-        // SAFETY: a fresh private anonymous page that nothing else refers to.
-        unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                protection,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        }
-    };
-    for protection in [
-        libc::PROT_EXEC,
-        libc::PROT_READ | libc::PROT_EXEC,
-        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-    ] {
-        if map(protection) != libc::MAP_FAILED || !refused() {
-            return false;
-        }
-    }
-    let page = map(libc::PROT_READ | libc::PROT_WRITE);
-    if page == libc::MAP_FAILED {
-        return false;
-    }
-    // SAFETY: `page` is one mapped page owned by this function. It is written
-    // while writable and unmapped before returning.
-    unsafe {
-        page.cast::<u8>().write(1);
-        let made_executable = [libc::PROT_EXEC, libc::PROT_READ | libc::PROT_EXEC]
-            .into_iter()
-            .any(|protection| libc::mprotect(page, 4096, protection) == 0 || !refused());
-        let read_only = libc::mprotect(page, 4096, libc::PROT_READ) == 0;
-        !made_executable && read_only && libc::munmap(page, 4096) == 0
-    }
-}
+mod tests;
 
 #[tokio::test]
 async fn kernel_denials_and_worker_failure_leave_host_available() {
@@ -372,21 +331,4 @@ fn wall_deadline_kills_and_reaps_even_without_a_js_interrupt() {
         io::ErrorKind::TimedOut
     );
     assert!(check_registration("globalThis.hootRun=x=>x").is_ok());
-}
-
-#[test]
-fn a_fresh_worker_reports_its_layers_and_the_host_logs_them() {
-    let (log, _guard) = crate::telemetry::capture::Capture::start();
-    let layers = isolation().unwrap();
-    println!("plugin worker isolation on this kernel: {layers}");
-    report_isolation();
-    let events = log.named("plugin.isolation");
-    assert_eq!(events.len(), 1);
-    let outcome = if layers.missing().is_empty() {
-        "full"
-    } else {
-        "reduced"
-    };
-    assert_eq!(events[0]["outcome"], outcome);
-    log.assert_safe(&[]);
 }
