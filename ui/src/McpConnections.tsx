@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError } from "./api";
 import { catalogFingerprint, McpCatalogReview } from "./McpCatalogReview";
 import { SearchField, StatusPill } from "./controls";
-import { mcpDirectory, type McpStarter } from "./mcp-directory";
+import { type McpStarter, validateMcpDirectory } from "./mcp-directory";
 import { httpsOAuthUrl, nativeId, type OAuthApp } from "./McpOAuthApps";
 import { Mark, PluginMark, useDashboard } from "./shared";
 
@@ -201,12 +201,16 @@ function ToolPreviewResults({ tools }: { tools: ToolPreview[] }) {
   );
 }
 
-export function McpSavedConnections({
+export function McpConnectionDetails({
   model,
+  connectionId,
   hasOAuth,
+  onDisconnect,
 }: {
   model: ReturnType<typeof useMcpConnections>;
+  connectionId: string;
   hasOAuth: boolean;
+  onDisconnect: () => void;
 }) {
   const { request, write, busy, session } = useDashboard();
   const [disconnect, setDisconnect] = useState<string>();
@@ -240,39 +244,12 @@ export function McpSavedConnections({
       )
       .finally(() => setDiscovering(undefined));
   }
-  if (model.state === "error")
-    return (
-      <div className="between panel pad">
-        <span>MCP servers could not be loaded.</span>
-        <button className="button" onClick={model.refresh}>
-          Try again
-        </button>
-      </div>
-    );
-  if (!model.connections.length && !message) return null;
+  const row = model.connections.find((entry) => entry.id === connectionId);
+  if (!row) return null;
   return (
-    <section className="panel pad stack" aria-label="MCP servers">
-      <div className="between actions">
-        <div className="stack mcp-intro">
-          <h2>MCP servers</h2>
-          <p>Saved server settings do not grant tools or channel access.</p>
-        </div>
-        {model.connections.length > 0 && (
-          <button
-            className="button"
-            disabled={busy}
-            onClick={() => {
-              setReview(undefined);
-              setPreviews({});
-              model.refresh();
-            }}
-          >
-            Refresh MCP status
-          </button>
-        )}
-      </div>
+    <div className="stack">
       {message && <p role="status">{message}</p>}
-      {model.connections.map((row) => {
+      {(() => {
         const snapshot = previews[row.id];
         const preview =
           snapshot?.revision === row.revision &&
@@ -288,11 +265,7 @@ export function McpSavedConnections({
           <article className="stack divider" key={row.id} aria-label={row.display_name}>
             <div className="between actions mcp-saved-row">
               <div className="row">
-                <Mark name="apps" />
-                <div className="tight">
-                  <strong>{row.display_name}</strong>
-                  <small>{row.endpoint}</small>
-                </div>
+                <small>{row.endpoint}</small>
               </div>
               <div className="actions">
                 <StatusPill tone={row.status === "verified" ? "good" : "neutral"}>
@@ -388,7 +361,7 @@ export function McpSavedConnections({
                           setReview((current) => (current?.id === row.id ? undefined : current));
                           setPreviews(({ [row.id]: _, ...rest }) => rest);
                           setDisconnect(undefined);
-                          setMessage("MCP server disconnected.");
+                          onDisconnect();
                         }).catch(() =>
                           setMessage(
                             "Hoot could not confirm the disconnect. Reload before trying again.",
@@ -406,6 +379,7 @@ export function McpSavedConnections({
                 )}
               </div>
             </div>
+            <p>Saved server settings do not grant tools or channel access.</p>
             {preview && <ToolPreviewResults tools={preview.tools} />}
             {reviewing && disconnect !== row.id && (
               <McpCatalogReview
@@ -426,8 +400,8 @@ export function McpSavedConnections({
             )}
           </article>
         );
-      })}
-    </section>
+      })()}
+    </div>
   );
 }
 
@@ -737,10 +711,26 @@ export function McpDirectory({
   onBack: () => void;
   onSave: (row: Saved) => void;
 }) {
+  const { request } = useDashboard();
+  const [directory, setDirectory] = useState<readonly McpStarter[]>();
+  const [directoryError, setDirectoryError] = useState(false);
+  const [directoryAttempt, setDirectoryAttempt] = useState(0);
   const [selection, setSelection] = useState<DraftSelection>();
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(pageSize);
   const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    request<{ starters: unknown }>("apps/mcp-starters", undefined, controller.signal)
+      .then((body) => {
+        if (!Array.isArray(body?.starters)) throw new Error("Invalid MCP starter catalog");
+        if (!controller.signal.aborted) setDirectory(validateMcpDirectory(body.starters));
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setDirectoryError(true);
+      });
+    return () => controller.abort();
+  }, [request, directoryAttempt]);
   useEffect(() => {
     if (!selection) heading.current?.focus();
   }, [selection]);
@@ -755,7 +745,7 @@ export function McpDirectory({
       />
     );
   const needle = query.trim().toLowerCase();
-  const matches = mcpDirectory.filter((entry) =>
+  const matches = (directory ?? []).filter((entry) =>
     [entry.name, entry.summary, entry.id, entry.category].some((text) =>
       text?.toLowerCase().includes(needle),
     ),
@@ -797,7 +787,25 @@ export function McpDirectory({
             <span aria-hidden="true">›</span>
           </button>
         ))}
-        {!matches.length && <p>No starter server matches. You can still add a custom server.</p>}
+        {directoryError && (
+          <div className="row">
+            <p role="alert">Could not load starter servers. You can still add a custom server.</p>
+            <button
+              className="button"
+              type="button"
+              onClick={() => {
+                setDirectoryError(false);
+                setDirectoryAttempt((attempt) => attempt + 1);
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        )}
+        {!directory && !directoryError && <p role="status">Loading starter servers…</p>}
+        {directory && !matches.length && (
+          <p>No starter server matches. You can still add a custom server.</p>
+        )}
         {matches.length > limit && (
           <button className="button" type="button" onClick={() => setLimit(limit + pageSize)}>
             Show more servers

@@ -1,5 +1,3 @@
-import starters from "./mcp-starters.json" with { type: "json" };
-
 // Reviewed form presets, not installed integrations or network authority.
 // Endpoint, credentials, tool approval and channel grants are checked by the host.
 export type McpHeaderField = Readonly<{
@@ -150,11 +148,4 @@ export function validateMcpDirectory(value: unknown): readonly McpStarter[] {
     seen.add(entry.id);
   }
   return result;
-}
-
-export const mcpDirectory = validateMcpDirectory(starters);
-
-/** Look up a local preset. Unknown IDs do not create a trusted entry. */
-export function starterById(id: string): McpStarter | undefined {
-  return mcpDirectory.find((entry) => entry.id === id);
 }

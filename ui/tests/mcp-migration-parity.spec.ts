@@ -3,7 +3,7 @@ import datadog from "../../plugins/datadog/access";
 import github from "../../plugins/github/access";
 import linear from "../../plugins/linear/access";
 import sentry from "../../plugins/sentry/access";
-import starters from "../src/mcp-starters.json" with { type: "json" };
+import starters from "../../src/settings/mcp-starters.json" with { type: "json" };
 
 type Declaration = {
   origins: readonly string[];
