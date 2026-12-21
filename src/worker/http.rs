@@ -422,6 +422,14 @@ pub(super) async fn run(
         None
     };
     let direct = call.writes && reads.is_some();
+    // A reviewed read stops being one the moment its approval is revoked.
+    if direct
+        && let Some(reads) = reads
+        && let Some(id) = reads.reviewed_by(&call.plugin)
+        && !settings::setup::review_current(app, id).await
+    {
+        reads.withdraw(&call.plugin);
+    }
     let approval = if direct {
         if commit.is_some()
             || !reads.is_some_and(|r| r.matches(app, call, &plan, principal.connection()))

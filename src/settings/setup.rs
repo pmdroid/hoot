@@ -17,6 +17,7 @@ use crate::{ApiError, App, auth};
 mod host;
 pub(crate) mod manifest;
 mod mcp_skills;
+pub(crate) use mcp_skills::{review_current, reviewed_reads};
 mod reader;
 mod registration;
 mod shared;

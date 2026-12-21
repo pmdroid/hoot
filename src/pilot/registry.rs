@@ -1222,6 +1222,11 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
             test_url: Some(format!("{base}/v1/auth/status").parse()?),
             token: zeroize::Zeroizing::new("status-secret".into()),
         }),
+        // The gateway's read-only hints alone would ask first. The operator
+        // reviewed these two tools as reads.
+        mcp_reads: crate::broker::mcp::reads::policy(
+            r#"{"example":{"endpoint":"https://api.example.example/mcp/support","reads":["lookup","search"]}}"#,
+        )?,
         ..fixtures::config()
     });
     let mut ask = question(5, "U1", "which tools did the gateway return?");
@@ -1320,7 +1325,6 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
                 .any(|e| e["text"] == text && e["blocks"] == json!([]))
         );
     }
-    assert!(worker.config.mcp_reads.is_empty());
     let receipts = "SELECT count(*) FROM plugin_write_receipts";
     let before: i64 = sqlx::query_scalar(receipts).fetch_one(&db).await?;
     let mut event = question(50, "U1", "Check two remote lookups");
