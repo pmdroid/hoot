@@ -67,3 +67,18 @@ currently advertised, or a subset, without a custom wrapper per tool.
   the normal approval policy and restores only with the identical reviewed
   target. No provider aliases are assumed equivalent until their fixtures
   verify their authorization and output scope.
+
+## Scaffold a fixed API-key connection
+
+Run `bunx @pmdroid/hoot init <id> --mcp-catalog` with an SDK release that includes
+this template. Replace the placeholder HTTPS origin and route and set the
+provider's expected API-key header in `access.ts`. The generated manifest
+declares one read-only, unpinned MCP listing operation for the connection
+test. No remote tool gets its own TypeScript operation or agent registration
+in the bundle. The existing `--mcp` OAuth gateway template is unchanged.
+
+The Apps catalog is the place to review the complete listing; the starter's
+connection test intentionally reports a bounded sample. Catalog execution
+depends on Hoot's host support for the credential and endpoint type and
+requires a current approval and channel grant. Installing an updated bundle
+does not silently replace the curated wrapper tools or grant access.

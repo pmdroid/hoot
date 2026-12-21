@@ -204,6 +204,28 @@ reject cli init ../outside
   cli build
   if [[ -n "${HOOT_BIN:-}" ]]; then "$HOOT_BIN" check-bundle plugin.hoot "$(sha256sum plugin.hoot | cut -d' ' -f1)"; fi
 )
+(
+  cli init catalog --mcp-catalog
+  cd plugins/catalog
+  "$sdk/node_modules/.bin/tsc" --strict --skipLibCheck --target ES2022 --module NodeNext --noEmit ./*.ts
+  cli test
+  cli build
+  node --input-type=module <<'JS'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const m = JSON.parse(readFileSync("plugin.hoot"))["manifest.json"];
+const access = m.access.plugins[0];
+assert.equal(access.credential.kind, "api_key");
+assert.deepEqual(Object.keys(access.operations), ["list"]);
+assert.equal(access.operations.list.access, "read");
+assert.equal(access.operations.list.origin, "https://api.catalog.example");
+assert.equal(access.operations.list.route, "/mcp");
+assert.equal(access.operations.list.mcp, "auto");
+assert.equal(access.operations.list.mcp_tool, undefined);
+assert.equal(m.setup.plugins[0].auth[0].kind, "apiKey");
+JS
+  if [[ -n "${HOOT_BIN:-}" ]]; then "$HOOT_BIN" check-bundle plugin.hoot "$(sha256sum plugin.hoot | cut -d' ' -f1)"; fi
+)
 for dir in first different/depth; do
   mkdir -p "$dir"
   (
