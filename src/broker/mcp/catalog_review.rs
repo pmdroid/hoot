@@ -80,6 +80,11 @@ pub(crate) async fn list(mut transport: impl ApprovedTransport) -> Result<Vec<To
 }
 
 pub(super) async fn list_on(transport: &mut impl ApprovedTransport) -> Result<Vec<Tool>> {
+    handshake(transport).await?;
+    list_pages(&mut Stateless(transport)).await
+}
+
+pub(super) async fn handshake(transport: &mut impl ApprovedTransport) -> Result<()> {
     let result = complete(transport, Request::Discover, 1).await?;
     ensure!(
         result["capabilities"]["tools"].is_object()
@@ -91,12 +96,29 @@ pub(super) async fn list_on(transport: &mut impl ApprovedTransport) -> Result<Ve
                 .is_some_and(|v| { v.iter().any(|item| item == super::SDK_VERSION) }),
         "server has not negotiated MCP tools"
     );
+    Ok(())
+}
+
+#[async_trait::async_trait]
+pub(super) trait Pages: Send {
+    async fn next(&mut self, cursor: Option<&str>, id: u32) -> Result<Value>;
+}
+
+pub(super) struct Stateless<'a, T>(pub(super) &'a mut T);
+#[async_trait::async_trait]
+impl<T: ApprovedTransport> Pages for Stateless<'_, T> {
+    async fn next(&mut self, cursor: Option<&str>, id: u32) -> Result<Value> {
+        complete(self.0, Request::ToolList(cursor), id).await
+    }
+}
+
+pub(super) async fn list_pages(pages: &mut impl Pages) -> Result<Vec<Tool>> {
     let mut tools = BTreeMap::new();
     let mut cursors = BTreeSet::new();
     let mut cursor = None;
     let mut bytes = 0;
     for id in 2..=PAGES + 1 {
-        let result = complete(transport, Request::ToolList(cursor.as_deref()), id).await?;
+        let result = pages.next(cursor.as_deref(), id).await?;
         let page = result["tools"]
             .as_array()
             .context("invalid MCP tool list")?;

@@ -162,7 +162,7 @@ export function McpToolCatalog({ plugin, revision }: { plugin: string; revision:
         </div>
       )}
       {catalog?.approval_available === false && (
-        <p className="muted">This regional catalog is available for preview only.</p>
+        <p className="muted">This catalog is available for preview only.</p>
       )}
       {mayApprove && catalog && (
         <p className="muted">

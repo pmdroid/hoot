@@ -203,12 +203,17 @@ async fn fetch_catalog(
     actor: Arc<auth::Session>,
     plugin: &str,
     revision: &str,
+    preview: bool,
 ) -> Result<Catalog, ApiError> {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let (client, pin) = transport(app, actor.clone(), plugin, revision, true).await?;
+        let (mut client, pin) = transport(app, actor.clone(), plugin, revision, true).await?;
         let endpoint = client.endpoint().to_owned();
-        let approval_available = client.approval_available();
-        let items = catalog_review::list(client).await?;
+        let (items, approval_available) = if preview {
+            client.preview_catalog().await?
+        } else {
+            let available = client.approval_available();
+            (catalog_review::list(client).await?, available)
+        };
         let fingerprint = catalog_review::fingerprint(
             &items,
             &json!({
@@ -256,7 +261,7 @@ pub(super) async fn catalog(
 ) -> PrivateResponse {
     let actor = read_allowed(&app, &headers).await?;
     let request = parse(body)?;
-    let catalog = fetch_catalog(&app, actor, &plugin, &request.schema_revision).await?;
+    let catalog = fetch_catalog(&app, actor, &plugin, &request.schema_revision, true).await?;
     private(
         json!({"tools": catalog.items, "fingerprint": catalog.fingerprint,
                    "approval_available": catalog.approval_available}),
@@ -328,10 +333,17 @@ pub(super) async fn approve_tools(
         endpoint,
         pin,
         approval_available,
-    } = fetch_catalog(&app, actor.clone(), &plugin, &request.schema_revision).await?;
+    } = fetch_catalog(
+        &app,
+        actor.clone(),
+        &plugin,
+        &request.schema_revision,
+        false,
+    )
+    .await?;
     if !approval_available {
         return Err(ApiError::bad(
-            "Regional MCP catalogs are available for preview only.",
+            "This MCP catalog is available for preview only.",
         ));
     }
     if request.fingerprint != fingerprint {

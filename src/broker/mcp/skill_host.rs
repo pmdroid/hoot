@@ -1,6 +1,8 @@
 //! Admin-only HTTP client for fixed MCP review methods.
 //! This client does not use or modify the model-facing MCP dispatcher.
+use super::catalog_review::{self, Pages, Tool};
 use super::catalog_runtime::ReadCall;
+use super::hosted::LegacyCatalog;
 use super::skill_review::{ApprovedTransport, MAX_RESPONSE, Request};
 use crate::broker::{Access, Broker, Registry, credential, manifest};
 use anyhow::{Context, Result, ensure};
@@ -145,7 +147,7 @@ impl Client {
         Ok(bytes)
     }
 
-    async fn send_json(&mut self, method: &str, body: Value) -> Result<Vec<u8>> {
+    async fn check_live(&self) -> Result<()> {
         self.broker.accept_step().await?;
         self.broker.check_target(&self.target.url).await?;
         let live = credential::headers_for(
@@ -158,10 +160,57 @@ impl Client {
         )
         .await?;
         ensure!(live == self.headers, "MCP connection credential changed");
+        Ok(())
+    }
+
+    fn request(&self) -> Result<reqwest::RequestBuilder> {
+        let mut request = self.broker.http.post(self.broker.wire(&self.target.url));
+        for (name, value) in &self.headers {
+            let mut value = reqwest::header::HeaderValue::from_str(value)?;
+            value.set_sensitive(true);
+            request = request.header(name.as_str(), value);
+        }
+        Ok(request)
+    }
+
+    pub(crate) async fn preview_catalog(&mut self) -> Result<(Vec<Tool>, bool)> {
+        ensure!(self.broker.guard.is_some(), "missing MCP review guard");
+        self.check_live().await?;
+        if catalog_review::handshake(self).await.is_ok() {
+            return Ok((
+                catalog_review::list_pages(&mut catalog_review::Stateless(self)).await?,
+                self.approval_available(),
+            ));
+        }
+        // Fallback is allowed only at negotiation, not after a failed page.
+        // Older-protocol inventories cannot authorize execution.
+        self.check_live().await?;
+        let mut peer =
+            LegacyCatalog::open(self.request()?.build()?, self.target.timeout, MAX_RESPONSE)
+                .await?;
+        let result = catalog_review::list_pages(&mut LegacyPages {
+            client: self,
+            peer: &mut peer,
+        })
+        .await;
+        // Don't send session cleanup to a connection that just failed its live guard.
+        if self.check_live().await.is_ok() {
+            peer.close().await;
+        }
+        let tools = result?;
+        self.check_live().await?;
+        Ok((tools, false))
+    }
+
+    async fn send_json(&mut self, method: &str, body: Value) -> Result<Vec<u8>> {
+        self.check_live().await?;
+        let limit = if method == "tools/list" {
+            MAX_RESPONSE
+        } else {
+            self.target.limit
+        };
         let mut send = self
-            .broker
-            .http
-            .post(self.broker.wire(&self.target.url))
+            .request()?
             .timeout(self.target.timeout)
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", "2026-07-28")
@@ -171,11 +220,6 @@ impl Client {
                 .as_str()
                 .context("missing approved tool name")?;
             send = send.header("Mcp-Name", name);
-        }
-        for (name, value) in &self.headers {
-            let mut value = reqwest::header::HeaderValue::from_str(value)?;
-            value.set_sensitive(true);
-            send = send.header(name.as_str(), value);
         }
         let response = send.json(&body).send().await?;
         ensure!(
@@ -188,7 +232,7 @@ impl Client {
                     .is_some_and(|content| content.split(';').next() == Some("application/json"))
                 && response
                     .content_length()
-                    .is_none_or(|length| length <= self.target.limit as u64),
+                    .is_none_or(|length| length <= limit as u64),
             "requires bounded stateless JSON MCP response"
         );
         let mut body = vec![];
@@ -196,7 +240,7 @@ impl Client {
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk?;
             ensure!(
-                body.len() + chunk.len() <= self.target.limit,
+                body.len() + chunk.len() <= limit,
                 "MCP review response exceeds budget"
             );
             body.extend_from_slice(&chunk);
@@ -209,7 +253,41 @@ impl Client {
 #[async_trait]
 impl ApprovedTransport for Client {
     async fn send(&mut self, request: Request<'_>, id: u32) -> Result<Vec<u8>> {
-        self.send_json(request.method(), request.body(id)).await
+        let bytes = self.send_json(request.method(), request.body(id)).await?;
+        if matches!(request, Request::ToolList(_)) {
+            self.check_catalog_result(&serde_json::from_slice(&bytes)?)?;
+        }
+        Ok(bytes)
+    }
+}
+
+struct LegacyPages<'a> {
+    client: &'a Client,
+    peer: &'a mut LegacyCatalog,
+}
+
+#[async_trait]
+impl Pages for LegacyPages<'_> {
+    async fn next(&mut self, cursor: Option<&str>, _id: u32) -> Result<Value> {
+        self.client.check_live().await?;
+        let result = self.peer.list(cursor).await?;
+        self.client.check_live().await?;
+        self.client.check_catalog_result(&result)?;
+        Ok(result)
+    }
+}
+
+impl Client {
+    fn check_catalog_result(&self, result: &Value) -> Result<()> {
+        ensure!(
+            serde_json::to_vec(result)?.len() <= MAX_RESPONSE,
+            "MCP catalog page exceeds budget"
+        );
+        ensure!(
+            !contains_secret(result, &self.headers),
+            "MCP provider echoed a credential"
+        );
+        Ok(())
     }
 }
 

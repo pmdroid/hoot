@@ -156,6 +156,7 @@ jobs:
       - name: Verify reviewed MCP catalog approval and revocation
         run: |
           cargo test --locked --all-features --lib broker::mcp::catalog_review::tests
+          cargo test --locked --all-features --lib legacy_preview_lists_only_on_a_negotiated_session
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_mcp_tool_catalog'
           db="${DATABASE_URL%/*}/hoot_mcp_tool_catalog"
           for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
