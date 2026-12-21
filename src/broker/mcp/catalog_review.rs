@@ -10,11 +10,12 @@ const PAGES: u32 = 16;
 const TOOLS: usize = 512;
 const BYTES: usize = 2 * MAX_RESPONSE;
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Tool {
-    name: String,
-    description: String,
-    input_schema: Value,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) input_schema: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

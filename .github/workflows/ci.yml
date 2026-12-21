@@ -164,6 +164,8 @@ jobs:
           cargo test --locked --all-features --lib -- --ignored native_mcp_settings_save_redact_and_disconnect
           cargo test --locked --all-features --lib native_oauth
           cargo test --locked --all-features --lib -- --ignored native_oauth_apps_route_denies_unchosen_egress_and_stale_callback
+      - name: Check shared MCP read transport
+        run: cargo test --locked --all-features --lib -- runtime_frame_is_exactly_once native_reviewed_read_rechecks_catalog
       - name: Verify native MCP catalog review and revocation
         run: |
           cargo test --locked --all-features --lib -- --ignored native_mcp_catalog_admin_can_review_and_revoke_exact_receipt
