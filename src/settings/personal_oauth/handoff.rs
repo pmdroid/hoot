@@ -550,7 +550,7 @@ pub(crate) async fn fixture(
         .registration(&cfg.public_url)?;
     app.config = std::sync::Arc::new(cfg);
     sqlx::query("INSERT INTO plugin_settings(team_id,plugin_id,connection_id,revision,schema_revision,settings,updated_by)
-        VALUES ($1,'linear','shared',17,'fixture','{}','U1') ON CONFLICT DO NOTHING")
+        VALUES ($1,'linear','shared',17,repeat('a',64),'{}','U1') ON CONFLICT DO NOTHING")
         .bind(&app.config.team_id).execute(&app.db).await?;
     let binding = PersonalBinding {
         workspace: app.config.team_id.clone(),
