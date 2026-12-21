@@ -264,6 +264,8 @@ Store the encryption key and its ID in a secret manager, separately from databas
 
 If a reverse proxy terminates HTTPS, forward requests to the loopback address, preserve the browser's `Origin` and cookies, and pass through the Slack callback query. Disable logging of request bodies, callback queries and credentials. The service needs outbound TLS to Slack, OpenRouter and Sentry.
 
+Every dashboard response carries `Strict-Transport-Security: max-age=31536000`, so a browser that has reached the dashboard keeps using HTTPS for that host for a year. The header names neither `includeSubDomains` nor `preload`, because both affect your other hosts. To use them, set the header at your reverse proxy.
+
 ## 4. Connect the workspace
 
 1. Follow [Set up Slack](slack.md) for the app, scopes, redirect URL and all eight `SLACK_` variables. The bot token, app-level token and sign-in client secret serve different purposes.

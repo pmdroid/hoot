@@ -588,6 +588,10 @@ async fn embedded_dashboard_starts_at_slack_sign_in(db: PgPool) -> Result<()> {
                 .contains("frame-ancestors 'none'")
         );
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::STRICT_TRANSPORT_SECURITY],
+            "max-age=31536000"
+        );
         let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
         assert!(!bytes.is_empty());
         if path == "/" {
@@ -607,6 +611,20 @@ async fn embedded_dashboard_starts_at_slack_sign_in(db: PgPool) -> Result<()> {
         .oneshot(Request::post("/api/settings/pause").body(Body::empty())?)
         .await?;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // Refusals and unknown paths carry the same headers as pages.
+    assert_eq!(
+        res.headers()[header::STRICT_TRANSPORT_SECURITY],
+        "max-age=31536000"
+    );
+    let res = router
+        .clone()
+        .oneshot(Request::get("/no-such-page").body(Body::empty())?)
+        .await?;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        res.headers()[header::STRICT_TRANSPORT_SECURITY],
+        "max-age=31536000"
+    );
     let res = router
         .oneshot(Request::get("/auth/slack").body(Body::empty())?)
         .await?;
