@@ -1394,6 +1394,37 @@ impl Dispatch {
 
 /// The JSON Schema subset Zod emits for strict tool inputs. Anything else is
 /// rejected when the manifest loads, so the host enforces every keyword.
+fn native_tool_schema(raw: &Value) -> Option<Value> {
+    let mut fields = raw.as_object()?.clone();
+    // Remove only a recognized root dialect annotation. The reviewed
+    // fingerprint remains bound to original, unmodified server metadata.
+    if let Some(spec) = fields.remove("$schema")
+        && !matches!(
+            spec.as_str(),
+            Some(
+                "http://json-schema.org/draft-07/schema#"
+                    | "https://json-schema.org/draft-07/schema#"
+                    | "https://json-schema.org/draft/2020-12/schema"
+                    | "https://json-schema.org/draft/2019-09/schema"
+            )
+        )
+    {
+        return None;
+    }
+    // Omitting additionalProperties does not make undeclared arguments
+    // necessary. Restrict the root to only names explicitly reviewed.
+    fields
+        .entry("additionalProperties")
+        .or_insert(Value::Bool(false));
+    Some(Value::Object(fields))
+}
+
+pub(crate) fn valid_native_tool_args(schema: &Value, args: &Value) -> bool {
+    native_tool_schema(schema)
+        .and_then(|schema| crate::agent::plugin::schema::Shape::compile(&schema).ok())
+        .is_some_and(|shape| shape.check(args))
+}
+
 mod schema {
     use anyhow::{Context as _, Result, bail, ensure};
     use serde_json::{Map, Value};
