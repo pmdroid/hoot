@@ -58,8 +58,8 @@ GRANT INSERT ON audit_log, channel_behavior_audit TO hoot_app;
 GRANT SELECT, INSERT ON network_policy_audit TO hoot_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
 
-GRANT SELECT, INSERT, UPDATE, DELETE ON paws_link_attempts, paws_member_grants,
-    paws_notification_origins, paws_notification_events, paws_webhook_bindings TO hoot_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON paws_notification_events,
+    paws_webhook_bindings TO hoot_app;
 GRANT SELECT, INSERT, DELETE ON linear_paws_notification_origins TO hoot_app;
 GRANT UPDATE (issue_id) ON linear_paws_notification_origins TO hoot_app;
 GRANT SELECT, INSERT, UPDATE ON personal_plugin_grants TO hoot_app;
@@ -728,9 +728,9 @@ The broker checks the actual outbound origin before every send and allowed text 
 
 To roll back, stop newer replicas and run [the 0049 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0049_channel_network_policy.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary. Removing restrictions returns to the approved plugin ceiling; it never expands beyond reviewed grants and origins.
 
-Migration 0054 adds short-lived Paws login attempts and encrypted personal grants. Reapply the runtime grants in **Prepare PostgreSQL** after migrating. Stop newer Hoot replicas before running `migrations/rollback/0054_paws_member_links.sql`; rolling it back removes Hoot's local personal links. Revoke any remaining grants in Paws if retiring the integration.
+Migration 0054 adds short-lived Paws login attempts and encrypted personal grants. Reapply the runtime grants in **Prepare PostgreSQL** after migrating. Stop newer Hoot replicas before running `migrations/rollback/0054_paws_member_links.sql`; rolling it back removes Hoot's local personal links. Revoke any remaining grants in Paws if retiring the integration. Migration 0094 drops these tables again; see **Upgrading to notification-only Paws (0094)** below.
 
-Migration 0056 adds optional Paws notification receipts and local originating request bindings. Reapply the runtime grants in **Prepare PostgreSQL** after migrating. Configure the webhook by following `extensions/paws/README.md`. To roll back, disable the sender subscription and stop newer Hoot replicas before running `migrations/rollback/0056_paws_webhooks.sql`. Pending notices are discarded by rollback; no issues or personal links are deleted.
+Migration 0056 adds optional Paws notification receipts and local originating request bindings. Reapply the runtime grants in **Prepare PostgreSQL** after migrating. Configure the webhook by following `extensions/paws/README.md`. To roll back, disable the sender subscription and stop newer Hoot replicas before running `migrations/rollback/0056_paws_webhooks.sql`. Pending notices are discarded by rollback; no issues or personal links are deleted. Migration 0094 drops `paws_notification_origins` with the direct Paws path; `paws_notification_events` stays for paired notifications.
 
 Migration 0058 creates the local return path for verified Linear-first handoffs. Migration 0077 adds the binding and personal-grant pins used by the production origin writer. Reapply the runtime grants in **Prepare PostgreSQL** after migrating; recording a verified origin needs INSERT and the idempotent conflict update on `issue_id`. A signed event without a matching local origin does not contact Slack. A matched event can send a private status and a link back to the original Slack thread, but never issue or PR contents. Reordered events that say a question has already been answered suppress a later notification for that same question. Stop newer Hoot replicas before running `migrations/rollback/0058_linear_paws_notification_origins.sql`. The rollback discards local Linear-origin bindings and answer receipts, not Linear issues or Slack posts.
 
@@ -741,6 +741,14 @@ It needs no new runtime table grants. Interactive choices use the same Slack DM 
 Stop newer replicas before `migrations/rollback/0061_structured_plugin_choices.sql`; the
 rollback cancels pending choices and preserves ordinary URL sign-in continuations.
 
+
+### Upgrading to notification-only Paws (0094)
+
+Paws archive 1.8.0 only configures signed notifications, and work reaches Paws through the Linear app. This release removes the older direct Paws path: creating Paws issues with a member-linked Paws account from archive 1.7.0 and older, the Paws account link pages, and the notifications for issues created that way. Migration 0094 drops `paws_link_attempts`, `paws_member_grants`, `paws_notification_origins` and the `paws_ticket` column of `dashboard_login`. The stored personal Paws grants are deleted for good. Revoke Hoot's grants in Paws if you no longer need them.
+
+Before upgrading Hoot, upgrade the Paws app to the 1.8.0 archive as `extensions/paws/README.md` describes, and connect notifications with a new setup code. The new release refuses to install an older Paws archive, and it does not start while one is enabled. If startup reports that Paws archives before 1.8.0 are no longer supported, disable the app with **hoot plugins** (`{"action":"disable","plugin":"paws","actor":"operator","expected":<revision>}`), start Hoot, then install the 1.8.0 archive as an update in **Apps** and enable it.
+
+Stop older replicas before running `hoot migrate`; they still write the dropped column at sign-in. Reapply the runtime grants in **Prepare PostgreSQL**, which no longer name the dropped tables. To roll back, stop newer replicas and run `migrations/rollback/0094_drop_direct_paws_links.sql` with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary, then reapply that binary's runtime grants. The rollback recreates the tables empty; members link their Paws accounts again on the older build.
 
 ### Native MCP follow-up tool suggestions
 
