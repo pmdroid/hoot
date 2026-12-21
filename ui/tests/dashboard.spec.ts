@@ -365,6 +365,28 @@ test("Connections and Settings are addressable and survive refresh", async ({ pa
   await expect(page.getByRole("heading", { level: 1, name: "Connections" })).toBeVisible();
 });
 
+test("same-key browser Back restores the destination after the URL changes", async ({
+  page,
+  api,
+}) => {
+  api.settings = live;
+  await page.goto("/?settings=general");
+  await expect(page.getByRole("heading", { name: "Channel defaults" })).toBeVisible();
+  await page.evaluate(() => {
+    // Reproduce a coalesced React Router commit: its key hasn't changed,
+    // but the browser has actually moved to another history destination.
+    const state = window.history.state;
+    window.history.replaceState(state, "", "/?connections");
+    window.history.pushState({ ...state, idx: state.idx + 1 }, "", "/?settings=general");
+  });
+  await page.goBack();
+  await expect(page).toHaveURL(/\?connections/);
+  await expect(page.getByRole("heading", { level: 1, name: "Connections" })).toBeVisible();
+  await page.goForward();
+  await expect(page).toHaveURL(/settings=general/);
+  await expect(page.getByRole("heading", { name: "Channel defaults" })).toBeVisible();
+});
+
 test("failed Slack reauthentication hides a previous owner's dashboard", async ({ page, api }) => {
   api.role = "owner";
   await page.goto("/?auth=denied");
