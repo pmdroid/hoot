@@ -104,14 +104,18 @@ impl Pause {
 
     /// Rig intersects this allow-list with any other hook's, then advertises
     /// and executes only the result. Names come from the actual registrations.
-    async fn active_tools(&self) -> Option<Result<Vec<String>, ()>> {
+    fn active_tools(&self) -> Option<Vec<String>> {
         let (server, offer) = self.select.as_ref()?;
-        Some(server.tool_defs(None).await.map_err(|_| ()).map(|defs| {
-            defs.iter()
-                .map(|d| d.name.to_string())
+        // Inspect registrations, not advertised definitions: Rig selects the
+        // retrieval-only tools from the prompt after this policy hook.
+        Some(
+            server
+                .toolset()
+                .names()
                 .filter(|name| offer.active(name))
-                .collect()
-        }))
+                .map(str::to_owned)
+                .collect(),
+        )
     }
 }
 impl AgentHook for Pause {
@@ -132,10 +136,9 @@ impl AgentHook for Pause {
         if matches!(run.next_step(), Ok(AgentRunStep::CallModel { .. })) {
             *self.run.lock().unwrap() = Some(run);
         }
-        match self.active_tools().await {
+        match self.active_tools() {
             None => CompletionCallAction::Continue,
-            Some(Ok(names)) => CompletionCallAction::patch(RequestPatch::new().active_tools(names)),
-            Some(Err(())) => CompletionCallAction::stop("Tool selection unavailable"),
+            Some(names) => CompletionCallAction::patch(RequestPatch::new().active_tools(names)),
         }
     }
     async fn on_model_turn_finished(

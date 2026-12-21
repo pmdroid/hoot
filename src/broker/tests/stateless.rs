@@ -558,3 +558,74 @@ async fn admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_chan
     ));
     server.abort();
 }
+
+#[tokio::test]
+async fn hosted_catalog_follows_empty_middle_page_without_changing_plugin_reply() {
+    let (manifest, approval) = mcp_declarations();
+    let registry = Arc::new(mcp_registry(&manifest, &approval));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let router = Router::new().route(
+        "/mcp/my-gateway",
+        axum::routing::post(move |headers: HeaderMap, Json(request): Json<Value>| {
+            let log = log.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer synthetic-catalog");
+                assert_eq!(request["method"], "tools/list");
+                let cursor = request["params"]["cursor"].as_str();
+                log.lock().unwrap().push(cursor.map(str::to_owned));
+                let tool = |name| json!({"name":name,"inputSchema":{"type":"object"}});
+                let (tools, next) = match cursor {
+                    None => (vec![tool("First")], Some("middle")),
+                    Some("middle") => (vec![], Some("last")),
+                    Some("last") => (vec![tool("Last")], None),
+                    _ => panic!("invented cursor"),
+                };
+                let mut result = json!({"resultType":"complete","tools":tools});
+                if let Some(next) = next {
+                    result["nextCursor"] = json!(next);
+                }
+                Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wire = format!("http://{}/mcp/my-gateway", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let plugin = "http_fixture";
+    let broker = Broker::new(registry.clone(), Arc::new(Memory::default()), client())
+        .scoped(&json!({"gateway":"my-gateway"}));
+    let mut planned = broker
+        .plan(plugin, "mcpSearch", json!({"query":"test"}))
+        .await
+        .unwrap();
+    planned.body = Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}));
+    let reads = mcp::reads::Reads::default();
+    let policy = mcp::reads::Policy::default();
+    let mut auth = reqwest::header::HeaderValue::from_static("Bearer synthetic-catalog");
+    auth.set_sensitive(true);
+    let req = client().post(wire).header("authorization", auth);
+    let (first, _) = mcp::hosted_catalog(
+        registry.get(plugin).unwrap(),
+        None,
+        req,
+        &planned,
+        Some(mcp::CatalogObservation {
+            reads: &reads,
+            policy: &policy,
+            connection: SHARED,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["result"]["nextCursor"], "middle");
+    assert_eq!(first["result"]["tools"][0]["name"], "First");
+    let catalog = reads.take_metadata(plugin).unwrap();
+    assert_eq!(catalog[0]["name"], "First");
+    assert_eq!(catalog[1]["name"], "Last");
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [None, Some("middle".into()), Some("last".into())]
+    );
+    server.abort();
+}
