@@ -70,6 +70,14 @@ jobs:
         working-directory: ui
       - run: npm run typecheck && npm test
         working-directory: ui
+        env:
+          HOOT_MCP_DISCOVERY_SHOT: native-mcp-discovery-desktop.png
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: native-mcp-discovery-desktop
+          path: ui/native-mcp-discovery-desktop.png
+          if-no-files-found: error
 
   embedded-upgrades:
     runs-on: ubuntu-24.04
@@ -190,7 +198,7 @@ jobs:
       - name: Verify native MCP settings and discovery
         run: |
           cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_
-          cargo test --locked --all-features --lib -- --ignored native_mcp_settings_save_redact_and_disconnect
+          cargo test --locked --all-features --lib -- --ignored native_mcp_settings_save_redact_and_disconnect native_discovery_oauth_status_follows_the_current_actor_and_grant
           cargo test --locked --all-features --lib native_oauth
           cargo test --locked --all-features --lib -- --ignored native_oauth_apps_route_denies_unchosen_egress_and_stale_callback
       - name: Check shared MCP read transport
