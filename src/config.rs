@@ -81,6 +81,21 @@ impl Threads {
     }
 }
 
+/// Days an audit row is kept when `HOOT_AUDIT_RETENTION_DAYS` is not set.
+pub(crate) const AUDIT_DAYS: i32 = 180;
+
+/// Days an audit row is kept. Zero keeps every row.
+fn audit_days(raw: Option<std::ffi::OsString>) -> Result<i32> {
+    let Some(raw) = raw else {
+        return Ok(AUDIT_DAYS);
+    };
+    raw.to_str()
+        .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .filter(|days| *days == 0 || (30..=3650).contains(days))
+        .context("HOOT_AUDIT_RETENTION_DAYS must be 0 or an integer from 30 to 3650")
+}
+
 pub enum SlackTransport {
     Socket(String),
     Http(String),
@@ -126,6 +141,7 @@ pub struct Config {
     pub(crate) mcp_reads: crate::broker::mcp::reads::Policy,
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
     pub threads: Threads,
+    pub(crate) audit_days: i32,
     pub limits: crate::limits::Policy,
     pub(crate) review_model: Option<String>,
     pub team_id: String,
@@ -185,6 +201,7 @@ impl Config {
             .ok_or_else(|| anyhow!("HOOT_ENCRYPTION_KEY must be 32 bytes in standard Base64"))?;
         Ok(Self {
             threads: Threads::parse(|name| env::var_os(name))?,
+            audit_days: audit_days(env::var_os("HOOT_AUDIT_RETENTION_DAYS"))?,
             limits: crate::limits::Policy::from_env()?,
             review_model: crate::review::parse_model(env::var_os("HOOT_REVIEW_MODEL"))?,
             database_url,
@@ -268,6 +285,16 @@ mod tests {
         }
         assert!(parse("1", "0").is_err());
         assert!(parse("1", "51").is_err());
+    }
+    #[test]
+    fn audit_retention_defaults_to_180_days_and_zero_keeps_everything() {
+        assert_eq!(audit_days(None).unwrap(), 180);
+        for (raw, days) in [("0", 0), ("30", 30), ("365", 365), ("3650", 3650)] {
+            assert_eq!(audit_days(Some(raw.into())).unwrap(), days);
+        }
+        for bad in ["", " 90", "-1", "+90", "1", "29", "3651", "90.5", "forever"] {
+            assert!(audit_days(Some(bad.into())).is_err(), "{bad:?}");
+        }
     }
     #[test]
     fn accepts_https_origins_only() {

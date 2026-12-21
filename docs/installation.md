@@ -57,6 +57,8 @@ GRANT UPDATE (id, payload, digest, evidence) ON plugin_reviews TO hoot_app;
 GRANT INSERT ON audit_log, channel_behavior_audit TO hoot_app;
 GRANT SELECT, INSERT ON network_policy_audit TO hoot_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
+-- Audit retention. The role cannot read or delete audit rows itself.
+GRANT EXECUTE ON FUNCTION hoot_expire_audit_log(integer, integer) TO hoot_app;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON paws_link_attempts, paws_member_grants,
     paws_notification_origins, paws_notification_events, paws_webhook_bindings TO hoot_app;
@@ -244,12 +246,15 @@ The repository's `.env.example` lists every variable. Inject values into the Hoo
 | `HOOT_TLS_CERT` and `HOOT_TLS_KEY` | For direct HTTPS, supply both PEM paths and set the bind address and port. For a loopback HTTPS proxy, leave both unset. |
 | `HOOT_ENCRYPTION_KEY` | Base64 encoding of 32 random bytes. Generate once with `openssl rand -base64 32` in a private terminal. |
 | `HOOT_ENCRYPTION_KEY_ID` | A stable label such as `v1` for that specific encryption key. |
+| `HOOT_AUDIT_RETENTION_DAYS` | Optional. Default `180`. Keep audit rows for 30–3650 days. Only an explicit `0` keeps them indefinitely. See Audit retention below. |
 | `HOOT_LOG` | Optional. Default `info`. See section 6, Read the logs. |
 | `HOOT_INSTANCE` | Optional replica name shown in every log line. Default `<hostname>-<pid>`. |
 
 Store the encryption key and its ID in a secret manager, separately from database backups. Every restart must use the same key and ID to decrypt saved credentials. Restrict access to the service environment, database and backups.
 
 If a reverse proxy terminates HTTPS, forward requests to the loopback address, preserve the browser's `Origin` and cookies, and pass through the Slack callback query. Disable logging of request bodies, callback queries and credentials. The service needs outbound TLS to Slack, OpenRouter and Sentry.
+
+**Sign-in limits.** Hoot counts Slack sign-in requests in memory before it contacts PostgreSQL or Slack. Each client address may make 30 a minute and all addresses together 300 a minute, where one sign-in is two requests. Further requests get `429 Too Many Requests` with `Retry-After: 60` until the minute ends, and the log shows `auth.throttle`. Each replica counts separately and a restart clears the counts. Hoot uses the address of the TCP connection and never reads `X-Forwarded-For` or similar headers. With direct HTTPS that is the browser's address, or its /64 network for IPv6. Connections from the loopback address come from your proxy, so only the overall limit applies to them. Add a per-client request limit in the proxy if you want one. A proxy on another host looks like one client and shares the per-address limit across all of its users.
 
 ## 4. Connect the workspace
 
@@ -328,6 +333,8 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `queue.lease`, `run.interrupted` | A worker stopped after a lost claim or changed scope (`lease_or_scope_lost`), a deadline (`lease_deadline`), or a database failure (`renew_database`, `renew_timeout`). |
 | `run.finish` | Terminal state: `sent`, `silent`, `cancelled`, `failed`, `exhausted`, `unconfirmed` or `expired` (after 24 hours). |
 | `startup`, `startup.migrate`, `shutdown` | Process start, migration result, listening address and failures with `reason` and `cause`. |
+| `auth.throttle`, `auth.login` | Slack sign-in requests over the limit were `refused`, or a failed sign-in was `denied` without an audit row (`audit_limit`). Logged once a minute at most with `suppressed` repeats. |
+| `audit.retention` | Audit rows past the retention period were `expired`, with their `count`. |
 
 Repeated failures in background loops (`slack.socket`, `queue.claim`, `queue.cleanup`, `slack.invitation`) are logged once a minute at most, with the number of `suppressed` repeats.
 
@@ -595,6 +602,14 @@ Before reverting migration 0030 or 0026, stop the schedulers and upgraded
 replicas and run migrations/rollback/0031_plugin_updates.sql with psql -1.
 This discards update notices, cached downloads and source evidence.
 Installed archives, digests and approval history remain.
+
+## Audit retention
+
+The audit trail in `audit_log` holds account IDs, run IDs, operations, policy reasons and admin actions. Hoot keeps each row for `HOOT_AUDIT_RETENTION_DAYS` (default 180) and then deletes it. Set 30–3650 days, or explicitly `0` to keep every row. Set the same value on every replica: when replicas differ, the shortest period applies. The setting covers every row in the database, including rows written before the upgrade, so set it before the first start of this version if you need a longer period. Backups can outlive deletion.
+
+Migration 0095 adds the `hoot_expire_audit_log` function. Reapply the runtime grants in **Prepare PostgreSQL** after migrating. The periodic cleanup calls the function once a minute and removes at most 2,000 expired rows per pass, oldest first, so a large backlog drains over hours without a long delete. The runtime role still cannot read, change or delete audit rows directly, and the function never removes a row younger than 30 days. Each pass that removes rows logs `audit.retention` with the `count`. If `queue.cleanup` fails with code `42501` after the upgrade, the grant is missing. Stop all replicas of this version before running `migrations/rollback/0095_audit_log_retention.sql`.
+
+A failed Slack sign-in is recorded as `login_denied` only when the browser had started that sign-in on this installation, and at most 30 times an hour. Later failures in the same hour appear in the log as `auth.login` with `reason="audit_limit"` and a `suppressed` count. A sign-in return without a matching start is refused and not recorded. Expired sign-in attempts and dashboard sessions are removed by the same periodic cleanup.
 
 ## Shared Slack thread history
 

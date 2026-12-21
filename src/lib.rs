@@ -70,6 +70,8 @@ pub struct App {
     pub setup: Arc<settings::setup::Setup>,
     /// The reviewed tool manifest compiled into this binary.
     pub(crate) tools: Arc<agent::Catalog>,
+    /// Limits sign-in requests before they reach the database.
+    pub(crate) sign_in: Arc<auth::SignIn>,
 }
 
 impl App {
@@ -110,6 +112,7 @@ impl App {
             renderer: Arc::new(artifacts::Chromium::default()),
             setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
+            sign_in: Arc::default(),
         })
     }
 }
@@ -175,5 +178,32 @@ pub async fn audit(
         .bind(action)
         .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+
+/// Rows removed per cleanup pass, so one pass never holds a long delete.
+const AUDIT_EXPIRY_BATCH: i32 = 2000;
+
+/// Removes one bounded batch of audit rows older than the configured period.
+/// The runtime role can only append to the audit trail, so a database
+/// function deletes on its behalf and keeps its own minimum age.
+pub(crate) async fn expire_audit(app: &App) -> Result<()> {
+    let days = app.config.audit_days;
+    if days == 0 {
+        return Ok(());
+    }
+    let count: i64 = sqlx::query_scalar("SELECT hoot_expire_audit_log($1,$2)")
+        .bind(days)
+        .bind(AUDIT_EXPIRY_BATCH)
+        .fetch_one(&app.db)
+        .await?;
+    if count > 0 {
+        tracing::info!(
+            event = "audit.retention",
+            outcome = "expired",
+            count,
+            "audit rows past the retention period were removed"
+        );
+    }
     Ok(())
 }

@@ -1071,7 +1071,10 @@ pub async fn cleanup(app: &App) -> Result<()> {
         sqlx::query(stmt).bind(&app.config.team_id).execute(&app.db).await?;
     }
     crate::plan::cleanup(app).await?;
-    crate::notes::cleanup(app).await
+    crate::notes::cleanup(app).await?;
+    crate::auth::cleanup(app).await?;
+    // Last, so a database without the function's grant still gets the rest.
+    crate::expire_audit(app).await
 }
 
 // A queued question must enter through retained(), even when Slack still

@@ -2,7 +2,7 @@
 use crate::{ApiError, App, Member, audit};
 use axum::{
     Json, Router,
-    extract::{MatchedPath, Path, Query, Request, State},
+    extract::{ConnectInfo, MatchedPath, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
@@ -16,7 +16,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
+use std::net::SocketAddr;
 use url::Url;
+
+mod throttle;
+pub(crate) use throttle::SignIn;
 
 const LOGIN_COOKIE: &str = "__Host-hoot-login";
 const SESSION_COOKIE: &str = "__Host-hoot-session";
@@ -75,13 +79,7 @@ async fn start(
     let browser = random_token();
     let state = random_token();
     let nonce = random_token();
-    let mut tx = app.db.begin().await?;
-    sqlx::query("DELETE FROM dashboard_login WHERE expires_at <= now()")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM dashboard_session WHERE expires_at <= now()")
-        .execute(&mut *tx)
-        .await?;
+    // Expired challenges and sessions are removed by `cleanup`, not here.
     sqlx::query(
         "INSERT INTO dashboard_login(challenge, nonce, team_id, generation, paws_ticket) VALUES($1,$2,$3,$4,$5)",
     )
@@ -90,9 +88,8 @@ async fn start(
     .bind(&cfg.team_id)
     .bind(cfg.generation)
     .bind(params.paws_ticket)
-    .execute(&mut *tx)
+    .execute(&app.db)
     .await?;
-    tx.commit().await?;
     let mut login =
         Url::parse("https://slack.com/openid/connect/authorize").expect("fixed Slack URL");
     login.query_pairs_mut().extend_pairs([
@@ -298,18 +295,56 @@ async fn consume_login(
     .ok_or_else(ApiError::forbidden)
 }
 
+/// How a sign-in return ended without a session.
+#[derive(Debug, PartialEq)]
+enum Refused {
+    /// No challenge issued here matched this browser. Nothing is recorded.
+    Unknown,
+    /// A challenge matched and the sign-in still failed.
+    Attempt,
+}
+
 async fn accept_login(
     app: &App,
     browser: &str,
     params: Callback,
     old: Option<&str>,
-) -> Result<(String, Option<uuid::Uuid>), ApiError> {
-    let (nonce, paws_ticket) =
-        consume_login(app, browser, &params.state.ok_or_else(ApiError::forbidden)?).await?;
-    let (actor, team) =
-        exchange(app, &params.code.ok_or_else(ApiError::forbidden)?, &nonce).await?;
-    live_member(app, &actor).await?;
-    Ok((create_session(app, &actor, &team, old).await?, paws_ticket))
+) -> Result<(String, Option<uuid::Uuid>), Refused> {
+    let state = params.state.ok_or(Refused::Unknown)?;
+    let (nonce, paws_ticket) = consume_login(app, browser, &state)
+        .await
+        .map_err(|_| Refused::Unknown)?;
+    let session = async {
+        let code = params.code.ok_or_else(ApiError::forbidden)?;
+        let (actor, team) = exchange(app, &code, &nonce).await?;
+        live_member(app, &actor).await?;
+        Ok::<_, ApiError>(create_session(app, &actor, &team, old).await?)
+    };
+    match session.await {
+        Ok(raw) => Ok((raw, paws_ticket)),
+        Err(_) => Err(Refused::Attempt),
+    }
+}
+
+/// Records a failed sign-in that began in this installation. The number of
+/// rows per hour is capped; refusals beyond the cap appear in the log only.
+async fn record_denial(app: &App) {
+    if !app.sign_in.record_denial() {
+        if let Some(suppressed) = crate::telemetry::NOISE.allow("auth.login") {
+            tracing::warn!(
+                event = "auth.login",
+                outcome = "denied",
+                reason = "audit_limit",
+                suppressed,
+                "failed sign-ins beyond the hourly audit limit are not recorded"
+            );
+        }
+        return;
+    }
+    if let Ok(mut tx) = app.db.begin().await {
+        let _ = audit(&mut tx, &app.config.team_id, "unknown", "login_denied").await;
+        let _ = tx.commit().await;
+    }
 }
 
 async fn create_session(
@@ -348,25 +383,27 @@ async fn callback(
     headers: HeaderMap,
     Query(params): Query<Callback>,
 ) -> Response {
-    let browser = cookie(&headers, LOGIN_COOKIE);
-    let result = match browser {
+    let result = match cookie(&headers, LOGIN_COOKIE) {
         Some(token) => accept_login(&app, token, params, cookie(&headers, SESSION_COOKIE)).await,
-        None => Err(ApiError::forbidden()),
+        // Without the browser's login cookie nothing is looked up or recorded.
+        None => Err(Refused::Unknown),
     };
-    let mut response = if let Ok((raw, paws_ticket)) = result {
-        let next = paws_ticket.map_or_else(
-            || "/".to_owned(),
-            |ticket| format!("/auth/paws/connect?ticket={ticket}"),
-        );
-        let mut r = Redirect::to(&next).into_response();
-        set_cookie(&mut r, SESSION_COOKIE, &raw, 3600);
-        r
-    } else {
-        if let Ok(mut tx) = app.db.begin().await {
-            let _ = audit(&mut tx, &app.config.team_id, "unknown", "login_denied").await;
-            let _ = tx.commit().await;
+    let mut response = match result {
+        Ok((raw, paws_ticket)) => {
+            let next = paws_ticket.map_or_else(
+                || "/".to_owned(),
+                |ticket| format!("/auth/paws/connect?ticket={ticket}"),
+            );
+            let mut r = Redirect::to(&next).into_response();
+            set_cookie(&mut r, SESSION_COOKIE, &raw, 3600);
+            r
         }
-        Redirect::to("/?auth=denied").into_response()
+        Err(refused) => {
+            if refused == Refused::Attempt {
+                record_denial(&app).await;
+            }
+            Redirect::to("/?auth=denied").into_response()
+        }
     };
     set_cookie(&mut response, LOGIN_COOKIE, "", 0);
     response
@@ -462,16 +499,58 @@ pub(crate) fn public_route(route: &str) -> bool {
     PUBLIC.contains(&route) || (route.starts_with("/auth/") && route.ends_with("/callback"))
 }
 
+/// Whether a request would start sign-in work in the database or at Slack
+/// before any session exists. Such requests pass the [`SignIn`] limiter first.
+/// A sign-in return without the browser's login cookie is refused by its
+/// handler without that work, so it does not use up the allowance.
+fn starts_sign_in(route: &str, headers: &HeaderMap) -> bool {
+    match route {
+        "/auth/slack" => true,
+        "/auth/slack/callback" => cookie(headers, LOGIN_COOKIE).is_some(),
+        _ => false,
+    }
+}
+
+fn too_many_sign_ins() -> Response {
+    if let Some(suppressed) = crate::telemetry::NOISE.allow("auth.throttle") {
+        tracing::warn!(
+            event = "auth.throttle",
+            outcome = "refused",
+            suppressed,
+            "sign-in requests over the limit were refused"
+        );
+    }
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "60")],
+        "Too many sign-in attempts. Wait a minute and try again.",
+    )
+        .into_response()
+}
+
 /// Deny by default: a request for any registered route that is not a [`public_route`]
 /// needs a live dashboard session, whatever its method or body. Handlers keep
 /// their own role, CSRF and Slack membership checks; this only guarantees that
 /// a route added without one never answers a caller who is not signed in.
 /// Unknown paths fall through to the router's empty 404.
+///
+/// Sign-in requests are counted per client address first, so a caller without
+/// a session cannot start unbounded database work.
 pub(crate) async fn gate(State(app): State<App>, request: Request, next: Next) -> Response {
-    let gated = request
+    let route = request
         .extensions()
         .get::<MatchedPath>()
-        .is_some_and(|route| !public_route(route.as_str()));
+        .map(MatchedPath::as_str);
+    let gated = route.is_some_and(|route| !public_route(route));
+    if route.is_some_and(|route| starts_sign_in(route, request.headers())) {
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|peer| peer.0.ip());
+        if !app.sign_in.admit(peer) {
+            return too_many_sign_ins();
+        }
+    }
     if gated {
         // Owned before the await: a borrowed request would make this future !Send.
         let raw = cookie(request.headers(), SESSION_COOKIE).map(str::to_owned);
@@ -801,6 +880,18 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response, 
     Ok(response)
 }
 
+/// Removes expired sign-in challenges and sessions. Runs with the periodic
+/// queue cleanup, so no request has to pay for it.
+pub(crate) async fn cleanup(app: &App) -> anyhow::Result<()> {
+    for expired in [
+        "DELETE FROM dashboard_login WHERE expires_at <= now()",
+        "DELETE FROM dashboard_session WHERE expires_at <= now()",
+    ] {
+        sqlx::query(expired).execute(&app.db).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub async fn fixture_session(app: &App, actor: &str) -> anyhow::Result<(String, String)> {
     let token = create_session(app, actor, "Northstar", None).await?;
@@ -1003,6 +1094,177 @@ mod tests {
             .unwrap();
         assert!(require(&app, &owner, true).await.is_err());
         assert!(require_pause(&app, &owner).await.is_err());
+    }
+
+    async fn count(app: &App, query: &str) -> i64 {
+        sqlx::query_scalar(query).fetch_one(&app.db).await.unwrap()
+    }
+
+    /// One request through the whole router, as a browser at `peer` would send it.
+    async fn get(app: &App, peer: Option<[u8; 4]>, uri: &str, cookies: Option<&str>) -> Response {
+        use tower::ServiceExt;
+        let mut request = axum::http::Request::get(uri);
+        if let Some(cookies) = cookies {
+            request = request.header(header::COOKIE, cookies);
+        }
+        let mut request = request.body(axum::body::Body::empty()).unwrap();
+        if let Some(peer) = peer {
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((peer, 40000))));
+        }
+        crate::web::router(app.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    /// Starts a sign-in and gives back the browser cookie and the state.
+    async fn begin(app: &App, peer: Option<[u8; 4]>) -> (String, String) {
+        let r = get(app, peer, "/auth/slack", None).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let location = Url::parse(r.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        let state = location
+            .query_pairs()
+            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+            .unwrap();
+        let cookie = r.headers()[header::SET_COOKIE].to_str().unwrap();
+        (cookie.split(';').next().unwrap().to_owned(), state)
+    }
+
+    fn denied(response: &Response) -> bool {
+        response.status() == StatusCode::SEE_OTHER
+            && response.headers()[header::LOCATION] == "/?auth=denied"
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn sign_in_return_without_a_started_login_uses_no_database(pool: PgPool) {
+        let app = fixtures::app(pool).await;
+        const DENIALS: &str = "SELECT count(*) FROM audit_log WHERE action='login_denied'";
+        let callback = "/auth/slack/callback?code=code&state=state";
+        // With every pooled connection held, a handler that needed the
+        // database would wait for one instead of answering.
+        let mut held = Vec::new();
+        for _ in 0..app.db.options().get_max_connections() {
+            held.push(app.db.acquire().await.unwrap());
+        }
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            get(&app, Some([203, 0, 113, 1]), callback, None),
+        )
+        .await
+        .expect("a return without the login cookie must not wait for the database");
+        assert!(denied(&answered));
+        assert!(
+            answered.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .starts_with("__Host-hoot-login=; ")
+        );
+        drop(held);
+        assert_eq!(count(&app, DENIALS).await, 0);
+
+        // A cookie that matches no challenge issued here is refused unrecorded.
+        let unknown = format!("{LOGIN_COOKIE}={}", random_token());
+        assert!(denied(&get(&app, None, callback, Some(&unknown)).await));
+        assert_eq!(count(&app, DENIALS).await, 0);
+
+        // A sign-in that was started here and then fails is recorded once.
+        let (browser, state) = begin(&app, None).await;
+        let failed = format!("/auth/slack/callback?state={state}");
+        assert!(denied(&get(&app, None, &failed, Some(&browser)).await));
+        assert_eq!(count(&app, DENIALS).await, 1);
+        assert!(denied(&get(&app, None, &failed, Some(&browser)).await));
+        assert_eq!(count(&app, DENIALS).await, 1);
+
+        // Recorded failures stop at the hourly limit. The refusal stays the same.
+        for _ in 0..31 {
+            let (browser, state) = begin(&app, None).await;
+            let failed = format!("/auth/slack/callback?state={state}");
+            assert!(denied(&get(&app, None, &failed, Some(&browser)).await));
+        }
+        assert_eq!(count(&app, DENIALS).await, 30);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn sign_in_requests_over_the_limit_never_reach_the_database(pool: PgPool) {
+        let app = fixtures::app(pool).await;
+        const LOGINS: &str = "SELECT count(*) FROM dashboard_login";
+        let busy = Some([203, 0, 113, 1]);
+        let (browser, state) = begin(&app, busy).await;
+        for _ in 1..30 {
+            begin(&app, busy).await;
+        }
+        assert_eq!(count(&app, LOGINS).await, 30);
+
+        let refused = get(&app, busy, "/auth/slack", None).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
+        assert!(refused.headers().get(header::SET_COOKIE).is_none());
+        let body = axum::body::to_bytes(refused.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            body,
+            "Too many sign-in attempts. Wait a minute and try again."
+        );
+        assert_eq!(count(&app, LOGINS).await, 30);
+
+        // The return leg is held to the same allowance: the challenge stays unused.
+        let finish = format!("/auth/slack/callback?state={state}");
+        let refused = get(&app, busy, &finish, Some(&browser)).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(count(&app, LOGINS).await, 30);
+        assert_eq!(
+            count(
+                &app,
+                "SELECT count(*) FROM audit_log WHERE action='login_denied'"
+            )
+            .await,
+            0
+        );
+        // A return without the login cookie costs nothing and is still answered.
+        assert!(denied(&get(&app, busy, &finish, None).await));
+
+        // Another address is unaffected, and so is the rest of the dashboard.
+        begin(&app, Some([203, 0, 113, 2])).await;
+        assert_eq!(count(&app, LOGINS).await, 31);
+        let session = get(&app, busy, "/api/session", None).await;
+        assert_eq!(session.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn expired_logins_and_sessions_leave_with_the_periodic_cleanup(pool: PgPool) {
+        let app = fixtures::app(pool).await;
+        const ROWS: &str = "SELECT (SELECT count(*) FROM dashboard_login)*10
+            + (SELECT count(*) FROM dashboard_session)";
+        let live = test_headers(&app, "U1").await;
+        test_headers(&app, "U2").await;
+        sqlx::query(
+            "UPDATE dashboard_session SET expires_at=now()-interval '1 minute' WHERE actor='U2'",
+        )
+        .execute(&app.db)
+        .await
+        .unwrap();
+        start(State(app.clone()), Query(SlackLogin::default()))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE dashboard_login SET expires_at=now()-interval '1 minute'")
+            .execute(&app.db)
+            .await
+            .unwrap();
+        // Starting a sign-in adds its own challenge and removes nothing.
+        start(State(app.clone()), Query(SlackLogin::default()))
+            .await
+            .unwrap();
+        assert_eq!(count(&app, ROWS).await, 22);
+        cleanup(&app).await.unwrap();
+        assert_eq!(count(&app, ROWS).await, 11);
+        // The live session survives the cleanup.
+        assert!(member_session(&app, &live, false).await.is_ok());
     }
 
     async fn edit(
