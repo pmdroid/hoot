@@ -154,6 +154,8 @@ jobs:
           bun test plugins/linear
           cargo test --locked --all-features --lib settings::personal_oauth::tests
           cargo test --locked --all-features --lib -- --ignored personal_grants_are_encrypted_bound_and_single_use personal_write_spends_receipt_once_and_binds_exact_operation member_start_is_distinct_from_shared_admin_and_callback_is_private staged_linear_handoff_uses_personal_actor_and_records_verified_origin
+      - name: Check plugin review identity and permissions
+        run: cargo test --locked --all-features --lib package_review_uses_candidate_branding_and_keeps_exact_permissions
       - name: Check admin MCP skill discovery and preview
         run: |
           cargo test --locked --test mcp_skill_review

@@ -339,9 +339,18 @@ struct DestinationInput {
 fn describe(payload: &[u8]) -> Result<Value, ApiError> {
     let data: Value = serde_json::from_slice(payload).map_err(|_| stale())?;
     let m = &data["manifest.json"];
-    Ok(
-        json!({"version":m["version"],"access":m["access"]["plugins"][0],"tools":m["tools"]["providers"][0]["tools"],"skills":m["skills"]["skills"],"bodies":m["skills"]["bodies"],"sections":m["setup"]["plugins"][0]["sections"],"auth":m["setup"]["plugins"][0]["auth"]}),
-    )
+    let setup = &m["setup"]["plugins"][0];
+    // Use the exact candidate branding, not a previously installed version.
+    let icon = setup
+        .get("icon")
+        .filter(|icon| !icon.is_null())
+        .unwrap_or(&data["icon.rgba"]);
+    Ok(json!({
+        "name":setup["display_name"], "icon":icon, "version":m["version"],
+        "access":m["access"]["plugins"][0], "tools":m["tools"]["providers"][0]["tools"],
+        "skills":m["skills"]["skills"], "bodies":m["skills"]["bodies"],
+        "sections":setup["sections"], "auth":setup["auth"]
+    }))
 }
 
 async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review>) -> Response {
@@ -575,6 +584,27 @@ mod tests {
         let setup = &mut data["manifest.json"]["setup"]["plugins"][0];
         setup["revision"] = json!(revision(setup)?);
         candidate("Local archive".into(), serde_json::to_vec(&data)?)
+    }
+
+    #[test]
+    fn package_review_uses_candidate_branding_and_keeps_exact_permissions() -> Result<()> {
+        let mut data = bundle("explicit");
+        let icon = json!({"path":"M2 2L18 18Z","color":"#6346A0"});
+        data["manifest.json"]["setup"]["plugins"][0]["display_name"] = json!("Example queue");
+        data["manifest.json"]["setup"]["plugins"][0]["icon"] = icon.clone();
+        let review = describe(&serde_json::to_vec(&data)?)
+            .expect("valid test archive must produce a review");
+        assert_eq!(review["name"], "Example queue");
+        assert_eq!(review["icon"], icon);
+        assert_eq!(
+            review["access"],
+            data["manifest.json"]["access"]["plugins"][0]
+        );
+        assert_eq!(
+            review["auth"],
+            data["manifest.json"]["setup"]["plugins"][0]["auth"]
+        );
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { AppDetailsDialog } from "./AppDetailsDialog";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RegistrationDetails } from "./RegistrationDetails";
 import { appName, appSource, appState } from "./appPresentation";
 import { encode, safeLocation, type RegistrationReview } from "./setup";
@@ -50,6 +50,8 @@ type Inventory = {
   workers: (Record<string, number> | null)[];
 };
 type Release = {
+  name?: string | null;
+  icon?: import("./setup").PluginIcon | null;
   version: string;
   access: {
     origins: string[];
@@ -65,9 +67,19 @@ type Release = {
         origin: string;
         mcp?: string;
         mcp_tool?: string;
+        regions?: Record<string, { origin: string }>;
+        text?: { redirect_hosts: string[] } | null;
       }
     >;
-    credential: { kind: string; fields: { name: string; label: string }[] };
+    credential: {
+      kind: string;
+      fields: { name: string; label: string }[];
+      authorization_url?: string;
+      token_url?: string;
+      scopes?: string[];
+      write_scopes?: string[];
+      exchange?: { origin: string; route: string } | null;
+    };
   };
   tools: {
     name: string;
@@ -105,6 +117,19 @@ function accessLabel(access: string) {
     : access === "write"
       ? "Can make changes"
       : "Review access";
+}
+
+function apiPermission(op: Release["access"]["operations"][string]) {
+  // Group only on the user-facing permission that is actually shared. Per-
+  // operation limits/queries stay inspectable and count in update comparisons.
+  return JSON.stringify([
+    op.access,
+    op.method,
+    op.route,
+    !!op.argument_path,
+    op.mcp ?? null,
+    op.mcp_tool ?? null,
+  ]);
 }
 
 function permissions(r: Release) {
@@ -152,16 +177,60 @@ function ReviewDetails({
 }) {
   const { candidate, prior } = review;
   const [approved, setApproved] = useState(false);
+  const [copied, setCopied] = useState("");
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    heading.current?.focus();
+  }, []);
+  async function copy(label: string, digest: string) {
+    try {
+      await navigator.clipboard.writeText(digest);
+      setCopied(label + " copied.");
+    } catch {
+      setCopied("Copy unavailable. Select the fingerprint to copy it manually.");
+    }
+  }
+  const groups = new Map<
+    string,
+    { aliases: string[]; op: Release["access"]["operations"][string]; regions: string[] }[]
+  >();
+  for (const [id, op] of Object.entries(candidate.access.operations)) {
+    const targets = new Map<string, string[]>([[op.origin, []]]);
+    for (const [region, endpoint] of Object.entries(op.regions ?? {})) {
+      targets.set(endpoint.origin, [...(targets.get(endpoint.origin) ?? []), region]);
+    }
+    for (const [origin, regions] of targets) {
+      const peers = groups.get(origin) ?? [];
+      const existing = peers.find(
+        (peer) =>
+          apiPermission(peer.op) === apiPermission(op) &&
+          JSON.stringify(peer.regions) === JSON.stringify(regions) &&
+          JSON.stringify(peer.op.text?.redirect_hosts) === JSON.stringify(op.text?.redirect_hosts),
+      );
+      if (existing) existing.aliases.push(id);
+      else peers.push({ aliases: [id], op, regions });
+      groups.set(origin, peers);
+    }
+  }
+  const origins = [...new Set([...candidate.access.origins, ...groups.keys()])];
+  const writes =
+    candidate.tools.some((tool) => tool.access === "write") ||
+    Object.values(candidate.access.operations).some((operation) => operation.access === "write");
+  const fields = candidate.access.credential.fields ?? [];
+  const credential = candidate.access.credential;
   if (review.destinationField) {
     return (
       <form
         className="panel pad stack"
+        aria-labelledby="plugin-review-title"
         onSubmit={(event) => {
           event.preventDefault();
           onSetDestination(String(new FormData(event.currentTarget).get("origin")));
         }}
       >
-        <h3>Configure the destination</h3>
+        <h1 id="plugin-review-title" ref={heading} tabIndex={-1}>
+          Configure the destination
+        </h1>
         {review.saved && <p>Disconnect this app before approving a different server.</p>}
         <p>
           Enter the server’s HTTPS URL. Hoot will show the exact destination and permissions before
@@ -198,103 +267,42 @@ function ReviewDetails({
   const added = after.filter(({ key }) => !before.some((item) => item.key === key));
   const removed = before.filter(({ key }) => !after.some((item) => item.key === key));
   return (
-    <div className="stack" style={{ overflowWrap: "anywhere" }}>
-      <h3>
-        Review {review.action} · {name} {candidate.version}
-      </h3>
-      <p>
-        Source · {review.source}{" "}
-        {prior && (
-          <span>
-            {" "}
-            (previously {review.priorSource} {prior.version})
-          </span>
-        )}
-      </p>
-      <p>
-        Publisher identity unverified.{" "}
-        {review.evidence?.integrity
-          ? "npm SHA-512 integrity and bundle hashes checked."
-          : "Bundle hashes checked."}{" "}
-        {review.evidence?.templateDigest
-          ? "Compare the original archive fingerprint with a trusted copy and verify the destination before approving."
-          : "Compare the SHA-256 fingerprint with a trusted copy before approving."}
-      </p>
-      {review.evidence?.integrity && (
-        <div className="stack">
-          <h4>npm registry evidence</h4>
-          <p>Reported publisher · {review.evidence.account ?? "Unknown"}</p>
-          <code>{review.evidence.integrity}</code>
+    <article className="stack" aria-labelledby="plugin-review-title">
+      <div className="row install-review-identity">
+        <PluginMark name={name} icon={candidate.icon} size={48} />
+        <div className="tight">
+          <small>
+            Review {review.action} ·{" "}
+            {appSource(review.source.startsWith("npm:") ? "npm" : review.source)}
+          </small>
+          <h1 id="plugin-review-title" ref={heading} tabIndex={-1}>
+            {name} <span>{candidate.version}</span>
+          </h1>
+          {prior && (
+            <p>
+              Previously {prior.version} · {review.priorSource}
+            </p>
+          )}
+          {review.source !== "Local archive" && <p>{review.source}</p>}
         </div>
-      )}
-      {review.evidence?.reference && <p>Release and asset · {review.evidence.reference}</p>}
-      {review.evidence?.notes && <p>Release notes · {review.evidence.notes}</p>}
-      <div className="stack">
-        <h4>Package fingerprint</h4>
-        <p>SHA-256</p>
-        <code>{review.digest}</code>
-        {review.evidence?.templateDigest && (
-          <p>
-            Original archive SHA-256 · <code>{review.evidence.templateDigest}</code>
-          </p>
-        )}
+      </div>
+      <div className="notice error">
+        <strong>Publisher identity unverified.</strong>{" "}
+        {review.evidence?.integrity
+          ? "npm integrity and bundle hashes checked."
+          : "Bundle hashes checked."}{" "}
+        Compare the {review.evidence?.templateDigest ? "original archive " : ""}SHA-256 with a
+        trusted copy before approving.
       </div>
       {incompatible && (
-        <p role="alert">
+        <p className="notice error" role="alert">
           Saved settings conflict with this release. Disconnect the app before changing its setup
           fields.
         </p>
       )}
       {prior && (
-        <AppDetailsDialog title="Setup fields and skill changes">
-          {(["sections", "auth", "skills", "bodies"] as const).map(
-            (key) =>
-              JSON.stringify(prior[key]) !== JSON.stringify(candidate[key]) && (
-                <div key={key}>
-                  <strong>{key}</strong>
-                  <p>Previous · {JSON.stringify(prior[key])}</p>
-                  <p>Proposed · {JSON.stringify(candidate[key])}</p>
-                </div>
-              ),
-          )}
-        </AppDetailsDialog>
-      )}
-      <h3>Network and credentials</h3>
-      <div>
-        {candidate.access.origins.join(", ")} · {candidate.access.credential.kind} ·{" "}
-        {candidate.access.credential.fields.map((f) => f.label).join(", ")}
-      </div>
-      {candidate.auth?.[0]?.oauth && (
-        <RegistrationDetails review={candidate.auth[0].oauth} callback={review.callback} />
-      )}
-      {Object.entries(candidate.access.noteLinks ?? {}).map(([url, label]) => (
-        <div key={url}>
-          Saved link · {label} · {url}
-        </div>
-      ))}
-      {candidate.access.routeFields?.length ? (
-        <div>Route settings · {candidate.access.routeFields.join(", ")}</div>
-      ) : null}
-      {Object.entries(candidate.access.operations).map(([id, op]) => (
-        <div key={id}>
-          {id} · {op.access} · {op.method} {op.origin}
-          {op.route}
-          {op.argument_path && " · IDs supplied by tool arguments"}
-          {op.mcp &&
-            " · MCP " +
-              op.mcp +
-              " · " +
-              (op.mcp_tool ?? (op.access === "read" ? "tools/list" : "tools/call (any tool)"))}
-        </div>
-      ))}
-      <AppDetailsDialog title="Credential destinations and request limits">
-        <pre style={{ whiteSpace: "pre-wrap" }}>{JSON.stringify(candidate.access, null, 2)}</pre>
-        <h4>Tool bindings and capabilities</h4>
-        <pre style={{ whiteSpace: "pre-wrap" }}>{JSON.stringify(candidate.tools, null, 2)}</pre>
-      </AppDetailsDialog>
-      {prior && (
-        <div>
-          <h3>Permission changes</h3>
+        <section className="panel pad tight" aria-label="Permission changes">
+          <h2>Permission changes</h2>
           {added.map(({ key, label }) => (
             <p key={key}>Added · {label}</p>
           ))}
@@ -302,49 +310,243 @@ function ReviewDetails({
             <p key={key}>Removed · {label}</p>
           ))}
           {!added.length && !removed.length && <p>No permission changes</p>}
-        </div>
-      )}
-      <h3>Tools and capabilities</h3>
-      {candidate.tools.map((t) => (
-        <div key={t.name}>
-          <strong>{appName(t.name)}</strong> · {accessLabel(t.access)}
-          <p>{t.description}</p>
-        </div>
-      ))}
-      <h3>Bundled skills</h3>
-      {candidate.skills.map((s) => (
-        <div key={s.name}>
-          <strong>{s.name}</strong> · {s.default ? "Default" : "Optional"}
-          <p>{s.description}</p>
-          {candidate.bodies && (
-            <AppDetailsDialog title="Read instructions">
-              <div style={{ whiteSpace: "pre-wrap" }}>{candidate.bodies[s.id]}</div>
-            </AppDetailsDialog>
+          {(JSON.stringify(prior.auth) !== JSON.stringify(candidate.auth) ||
+            JSON.stringify(prior.sections) !== JSON.stringify(candidate.sections)) && (
+            <p>
+              <strong>Setup or sign-in requirements changed.</strong> Review the proposed setup
+              below.
+            </p>
           )}
-          <small>{s.tools.map((t) => t.name).join(", ")}</small>
-        </div>
-      ))}
-      <p>
-        New installations have no channel access. Permission changes require fresh channel approval.
-        Only supported read tools can be shared.
-      </p>
-      <label className="row">
-        <input type="checkbox" checked={approved} onChange={(e) => setApproved(e.target.checked)} />
-        I approve these capabilities and credential destinations
-      </label>
-      <div className="row">
-        <button
-          className="button primary"
-          disabled={!approved || !!incompatible}
-          onClick={onApprove}
-        >
-          Approve {review.action}
-        </button>
-        <button className="button" onClick={onCancel}>
-          Close review
-        </button>
+          <AppDetailsDialog title="Setup fields and skill changes">
+            {(["sections", "auth", "skills", "bodies"] as const).map(
+              (key) =>
+                JSON.stringify(prior[key]) !== JSON.stringify(candidate[key]) && (
+                  <div key={key}>
+                    <strong>{key}</strong>
+                    <p>Previous · {JSON.stringify(prior[key])}</p>
+                    <p>Proposed · {JSON.stringify(candidate[key])}</p>
+                  </div>
+                ),
+            )}
+          </AppDetailsDialog>
+        </section>
+      )}
+      <div className="install-review-columns">
+        <section className="panel pad stack" aria-label="What the plugin can do">
+          <div className="between actions">
+            <h2>What it can do</h2>
+            {writes ? (
+              <span className="badge install-review-write">Can make changes</span>
+            ) : (
+              <Badge on>Read only</Badge>
+            )}
+          </div>
+          {candidate.tools.length ? (
+            <ul className="install-review-list">
+              {candidate.tools.map((tool) => (
+                <li key={tool.name} className="tight">
+                  <strong>{appName(tool.name.replace(review.plugin + "_", ""))}</strong>
+                  <p>{tool.description.split(" Example arguments: ")[0]}</p>
+                  {writes && <small>{accessLabel(tool.access)}</small>}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>This package adds no agent tools.</p>
+          )}
+          {candidate.skills.length > 0 && (
+            <div className="tight divider">
+              <h3>Bundled instructions</h3>
+              {candidate.skills.map((skill) => (
+                <div key={skill.id} className="tight">
+                  <div className="row">
+                    <strong>{skill.name.replaceAll("_", " ")}</strong>
+                    <small>{skill.default ? "Default" : "Optional"}</small>
+                  </div>
+                  <p>{skill.description}</p>
+                  {candidate.bodies?.[skill.id] && (
+                    <AppDetailsDialog title="Read instructions">
+                      <div style={{ whiteSpace: "pre-wrap" }}>{candidate.bodies[skill.id]}</div>
+                    </AppDetailsDialog>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+        <section className="panel pad stack" aria-label="Destinations and credentials">
+          <div className="tight">
+            <h2>Destinations and credentials</h2>
+            {fields.length > 0 ? (
+              <p>
+                Required: <strong>{fields.map((field) => field.label).join(", ")}</strong>
+              </p>
+            ) : (
+              <p>
+                {credential.kind === "none"
+                  ? "No plugin credential required."
+                  : "Credential type: " + appName(credential.kind)}
+              </p>
+            )}
+          </div>
+          {origins.length > 0 ? (
+            <ul className="install-review-list">
+              {origins.map((origin) => (
+                <li key={origin} className="tight">
+                  <strong>{origin}</strong>
+                  {groups.has(origin) && credential.kind === "api_key" && (
+                    <small>Receives the connected API credential.</small>
+                  )}
+                  {groups.has(origin) && credential.kind === "oauth2" && (
+                    <small>Receives the OAuth access token.</small>
+                  )}
+                  {groups.has(origin) && credential.kind === "private_key" && (
+                    <small>
+                      Receives {credential.exchange ? "an exchanged token" : "a signed token"}, not
+                      the private key.
+                    </small>
+                  )}
+                  {groups.get(origin)?.map(({ aliases, op, regions }) => (
+                    <div className="tight" key={aliases[0]}>
+                      <p>
+                        {aliases.map(appName).join(" and ")} · {accessLabel(op.access)}
+                      </p>
+                      <small>
+                        {op.method} {op.route}
+                        {op.mcp
+                          ? " · MCP " +
+                            (op.mcp_tool ??
+                              (op.access === "read" ? "tools/list" : "tools/call (any tool)"))
+                          : ""}
+                        {op.argument_path && " · IDs from tool arguments"}
+                        {regions.length > 0 && " · Regions: " + regions.join(", ")}
+                      </small>
+                      {!!op.text?.redirect_hosts.length && (
+                        <small>May redirect to: {op.text.redirect_hosts.join(", ")}</small>
+                      )}
+                    </div>
+                  ))}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>No network destinations declared.</p>
+          )}
+          {credential.kind === "oauth2" && (
+            <div className="tight">
+              {credential.authorization_url && <p>Sign-in URL · {credential.authorization_url}</p>}
+              {credential.token_url && <p>Token endpoint · {credential.token_url}</p>}
+              {!!credential.scopes?.length && (
+                <p>Requested scopes · {credential.scopes.join(", ")}</p>
+              )}
+              {!!credential.write_scopes?.length && (
+                <p>Additional write scopes · {credential.write_scopes.join(", ")}</p>
+              )}
+            </div>
+          )}
+          {credential.exchange && (
+            <p>
+              Token exchange · {credential.exchange.origin}
+              {credential.exchange.route}
+            </p>
+          )}
+          {candidate.auth
+            ?.flatMap((auth) => (auth.oauth ? [auth.oauth] : []))
+            .map((oauth, index) => (
+              <RegistrationDetails key={index} review={oauth} callback={review.callback} />
+            ))}
+          {Object.entries(candidate.access.noteLinks ?? {}).map(([url, label]) => (
+            <p key={url}>
+              Saved link · {label} · {url}
+            </p>
+          ))}
+          {candidate.access.routeFields?.length ? (
+            <p>Route settings · {candidate.access.routeFields.map(appName).join(", ")}</p>
+          ) : null}
+          <AppDetailsDialog title="Request limits and tool bindings">
+            <pre style={{ whiteSpace: "pre-wrap" }}>
+              {JSON.stringify(candidate.access, null, 2)}
+            </pre>
+            <pre style={{ whiteSpace: "pre-wrap" }}>{JSON.stringify(candidate.tools, null, 2)}</pre>
+          </AppDetailsDialog>
+        </section>
       </div>
-    </div>
+      <section className="panel pad stack" aria-label="Package fingerprint and approval">
+        <div className="tight">
+          <h2>Verify the package</h2>
+          <div className="between actions install-review-fingerprint">
+            <div className="tight">
+              <small>SHA-256 fingerprint</small>
+              <code>{review.digest}</code>
+            </div>
+            <button
+              className="button"
+              type="button"
+              onClick={() => void copy("Fingerprint", review.digest)}
+            >
+              Copy fingerprint
+            </button>
+          </div>
+          {review.evidence?.templateDigest && (
+            <div className="between actions install-review-fingerprint">
+              <div className="tight">
+                <small>Original archive SHA-256</small>
+                <code>{review.evidence.templateDigest}</code>
+              </div>
+              <button
+                className="button"
+                type="button"
+                onClick={() => void copy("Original fingerprint", review.evidence!.templateDigest!)}
+              >
+                Copy original fingerprint
+              </button>
+            </div>
+          )}
+          {copied && <small role="status">{copied}</small>}
+          {review.evidence?.integrity && (
+            <p>
+              npm registry · Reported publisher: {review.evidence.account ?? "Unknown"} ·{" "}
+              <code>{review.evidence.integrity}</code>
+            </p>
+          )}
+          {review.evidence?.reference && <p>Release and asset · {review.evidence.reference}</p>}
+          {review.evidence?.notes && <p>Release notes · {review.evidence.notes}</p>}
+        </div>
+        <div className="tight divider">
+          <strong>
+            {review.action === "install" && !prior
+              ? "No channel access on install"
+              : "Channel approval is separate"}
+          </strong>
+          <p>
+            {review.action === "install" && !prior && "Choose channels after installation. "}
+            Permission changes require fresh channel approval. Only supported read tools can be
+            shared.
+          </p>
+        </div>
+        <label className="row install-review-consent">
+          <input
+            type="checkbox"
+            checked={approved}
+            onChange={(e) => setApproved(e.target.checked)}
+          />
+          I approve these capabilities and credential destinations
+        </label>
+        <div className="actions">
+          <button
+            type="button"
+            className="button primary"
+            disabled={!approved || !!incompatible}
+            onClick={onApprove}
+          >
+            Approve {review.action}
+          </button>
+          <button type="button" className="button" onClick={onCancel}>
+            Close review
+          </button>
+        </div>
+      </section>
+    </article>
   );
 }
 
@@ -402,6 +604,42 @@ export function InstallApps() {
       reload("Plugin change committed.", destination);
     });
   }
+  if (review)
+    return (
+      <section className="stack plugin-install-review" aria-label="Plugin installation">
+        {error != null && <Notice error={error} />}
+        <fieldset className="stack" disabled={busy}>
+          <ReviewDetails
+            key={review.id + ":" + review.digest}
+            review={review}
+            name={review.candidate.name || nameFor(review.plugin)}
+            onCancel={() => setReview(undefined)}
+            onSetDestination={(origin) =>
+              void run(async () => {
+                setReview(
+                  await request<Review>("apps/review", {
+                    id: review.id,
+                    destination: { origin, digest: review.digest },
+                  }),
+                );
+                setInventory(await request<Inventory>("apps/installs"));
+              })
+            }
+            onApprove={() =>
+              commit(
+                {
+                  action: "approve",
+                  id: review.id,
+                  digest: review.digest,
+                  approve_capabilities: true,
+                },
+                review.action === "install" ? "apps" : "plugins",
+              )
+            }
+          />
+        </fieldset>
+      </section>
+    );
   return (
     <section className="stack" aria-label="Plugin installation">
       <div className="between actions">
@@ -466,109 +704,77 @@ export function InstallApps() {
             </button>
           </div>
         ))}
-        {!review && (
-          <form
-            className="panel pad stack"
-            aria-labelledby="install-app-title"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const form = new FormData(e.currentTarget);
-              void run(async () => {
-                if (resolver)
-                  return stage({
-                    kind: "release",
-                    source,
-                    name: String(form.get("name")).trim(),
-                    version: String(form.get("version")).trim(),
-                  });
-                if (source === "npm")
-                  return stage({
-                    kind: "npm",
-                    name: String(form.get("name")).trim(),
-                    version: String(form.get("version")).trim(),
-                  });
-                const file = form.get("file");
-                if (!(file instanceof File) || !file.name.endsWith(".hoot") || file.size > 2097152)
-                  throw new Error("Choose a .hoot archive up to 2 MiB.");
-                await stage({ kind: "local", bytes: await encode(file) });
-              });
-            }}
-          >
-            <h2 id="install-app-title">Install or update an app</h2>
-            <p className="muted">Choose a package source, then review what the app can access.</p>
-            <label>
-              Package source
-              <select value={source} onChange={(e) => setSource(e.target.value)}>
-                <option value="npm">npm registry</option>
-                {inventory?.sources?.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.label}
-                  </option>
-                ))}
-                <option value="local">Local archive</option>
-              </select>
-            </label>
-            {resolver ? (
-              <>
-                <label>
-                  Repository
-                  <input required name="name" placeholder={resolver.placeholder} />
-                </label>
-                <label>
-                  Release tag
-                  <input name="version" placeholder="Leave blank to resolve latest" />
-                </label>
-              </>
-            ) : source === "npm" ? (
-              <>
-                <label>
-                  Scoped npm package
-                  <input required name="name" placeholder="@team/plugin" />
-                </label>
-                <label>
-                  Exact version
-                  <input name="version" placeholder="Leave blank to resolve latest" />
-                </label>
-              </>
-            ) : (
+        <form
+          className="panel pad stack"
+          aria-labelledby="install-app-title"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const form = new FormData(e.currentTarget);
+            void run(async () => {
+              if (resolver)
+                return stage({
+                  kind: "release",
+                  source,
+                  name: String(form.get("name")).trim(),
+                  version: String(form.get("version")).trim(),
+                });
+              if (source === "npm")
+                return stage({
+                  kind: "npm",
+                  name: String(form.get("name")).trim(),
+                  version: String(form.get("version")).trim(),
+                });
+              const file = form.get("file");
+              if (!(file instanceof File) || !file.name.endsWith(".hoot") || file.size > 2097152)
+                throw new Error("Choose a .hoot archive up to 2 MiB.");
+              await stage({ kind: "local", bytes: await encode(file) });
+            });
+          }}
+        >
+          <h2 id="install-app-title">Install or update an app</h2>
+          <p className="muted">Choose a package source, then review what the app can access.</p>
+          <label>
+            Package source
+            <select value={source} onChange={(e) => setSource(e.target.value)}>
+              <option value="npm">npm registry</option>
+              {inventory?.sources?.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label}
+                </option>
+              ))}
+              <option value="local">Local archive</option>
+            </select>
+          </label>
+          {resolver ? (
+            <>
               <label>
-                Local .hoot file
-                <input required name="file" type="file" accept=".hoot" />
+                Repository
+                <input required name="name" placeholder={resolver.placeholder} />
               </label>
-            )}
-            <button className="button primary">Review package</button>
-          </form>
-        )}
-        {review && (
-          <ReviewDetails
-            key={review.id}
-            review={review}
-            name={nameFor(review.plugin)}
-            onCancel={() => setReview(undefined)}
-            onSetDestination={(origin) =>
-              void run(async () => {
-                setReview(
-                  await request<Review>("apps/review", {
-                    id: review.id,
-                    destination: { origin, digest: review.digest },
-                  }),
-                );
-                setInventory(await request<Inventory>("apps/installs"));
-              })
-            }
-            onApprove={() =>
-              commit(
-                {
-                  action: "approve",
-                  id: review.id,
-                  digest: review.digest,
-                  approve_capabilities: true,
-                },
-                review.action === "install" ? "apps" : "plugins",
-              )
-            }
-          />
-        )}
+              <label>
+                Release tag
+                <input name="version" placeholder="Leave blank to resolve latest" />
+              </label>
+            </>
+          ) : source === "npm" ? (
+            <>
+              <label>
+                Scoped npm package
+                <input required name="name" placeholder="@team/plugin" />
+              </label>
+              <label>
+                Exact version
+                <input name="version" placeholder="Leave blank to resolve latest" />
+              </label>
+            </>
+          ) : (
+            <label>
+              Local .hoot file
+              <input required name="file" type="file" accept=".hoot" />
+            </label>
+          )}
+          <button className="button primary">Review package</button>
+        </form>
         {inventory && <h2>Installed plugins</h2>}
         {inventory?.installed.length === 0 && <p>No plugins installed yet.</p>}
         {inventory?.installed.map((item) => {

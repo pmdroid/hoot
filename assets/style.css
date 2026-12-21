@@ -1117,3 +1117,21 @@ body:has(.app-shell) { padding: 0 }
 .mcp-review-tools label { white-space: nowrap }
 .channel-native-choice { align-items: start }
 .channel-native-choice strong, .channel-native-choice small { overflow-wrap: anywhere }
+
+/* The workspace shell stays in place; deliberately remove the directory
+   heading and other unrelated controls while an exact package is in review. */
+main:has(.plugin-install-review) > .dashboard-page-heading { display: none }
+.install-review-identity { gap: 15px }
+.install-review-identity h1 { font-size: clamp(25px, 3.4vw, 34px) }
+.install-review-identity h1 span { color: var(--muted); font-size: .52em; letter-spacing: 0 }
+.install-review-write { color: var(--warn); background: var(--warn-bg) }
+.install-review-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 17px; align-items: start }
+.install-review-list { display: grid; gap: 12px; list-style: none; padding: 0 }
+.install-review-list > li + li { border-top: 1px solid var(--line); padding-top: 12px }
+.install-review-fingerprint { background: var(--base); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px }
+.install-review-fingerprint > div { min-width: 0 }
+.install-review-fingerprint code { overflow-wrap: anywhere; user-select: all }
+.plugin-install-review .stack > button, .plugin-install-review .tight > button { justify-self: start }
+.install-review-consent { width: fit-content }
+.install-review-consent input { accent-color: var(--accent) }
+@media (max-width: 640px) { .install-review-columns { grid-template-columns: 1fr } }
