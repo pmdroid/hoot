@@ -6,15 +6,12 @@
 import { expect, test } from "bun:test";
 import { operationRefs, type PluginSetup } from "../packages/sdk/setup";
 import datadog from "./datadog/setup";
-import github from "./github/setup";
 import linear from "./linear/setup";
 import sentry from "./sentry/setup";
 import datadogPlanner from "./datadog/index";
-import githubPlanner from "./github/index";
 import linearPlanner from "./linear/index";
 import sentryPlanner from "./sentry/index";
 import linearOAuth from "./linear/auth";
-import { installation, user } from "./github/auth";
 
 type Entry = Record<string, any>;
 const entry = (setup: PluginSetup) => setup.entry as Entry;
@@ -37,19 +34,13 @@ function read(planner: any, operation: string, args: Entry, response: unknown) {
 }
 
 test("every bundled provider declares its Apps entry from the SDK", () => {
-  expect([datadog, github, linear, sentry].map((s) => s.id)).toEqual([
-    "datadog",
-    "github",
-    "linear",
-    "sentry",
-  ]);
-  for (const setup of [datadog, github, linear, sentry]) {
+  expect([datadog, linear, sentry].map((s) => s.id)).toEqual(["datadog", "linear", "sentry"]);
+  for (const setup of [datadog, linear, sentry]) {
     for (const ref of operationRefs(setup.entry))
       expect(
         (
           {
             datadog: datadogPlanner,
-            github: githubPlanner,
             linear: linearPlanner,
             sentry: sentryPlanner,
           } as Entry
@@ -127,53 +118,6 @@ test("Linear team discovery pages through the saved grant", () => {
       },
     ),
   ).toThrow();
-});
-
-test("GitHub keeps the App with its PEM upload, installation and user OAuth", () => {
-  expect(entry(github).icon).toEqual({
-    path: expect.stringContaining("M12 .297c-6.63"),
-    color: "#181717",
-  });
-  expect(auth(github)).toEqual([
-    ["github_app", "githubApp"],
-    ["github_oauth", "oauth2"],
-  ]);
-  const app = entry(github).auth[0];
-  expect(app.label).toBe(installation.label);
-  expect(entry(github).auth[1].label).toBe(user.label);
-  expect(app.fields.find((f: Entry) => f.kind === "file")).toMatchObject({ accept: ".pem" });
-  expect(field(github, "owner")).toMatchObject({
-    required: true,
-    visible_when: { auth: ["github_oauth"] },
-  });
-  expect(action(github, "test").operation).toBe("setup_repositories");
-});
-
-test("GitHub repository access lists what the installation reaches", () => {
-  const repositories = [
-    { full_name: "acme/api", description: "Public API", private: true, owner: { id: 1 } },
-    { full_name: "acme/web", description: null },
-  ];
-  const { options, data } = read(
-    githubPlanner,
-    "setup_repositories",
-    { limit: 2 },
-    {
-      repositories,
-    },
-  );
-  expect(options).toEqual({ limit: 2 });
-  expect(data).toEqual({
-    items: [
-      { full_name: "acme/api", description: "Public API" },
-      { full_name: "acme/web", description: null },
-    ],
-    cursor: "2",
-  });
-  expect(
-    read(githubPlanner, "setup_repositories", { limit: 2, cursor: "2" }, { repositories: [] })
-      .options,
-  ).toEqual({ limit: 2, page: 2 });
 });
 
 test("Datadog keeps the site and both keys, with no monitor ID", () => {

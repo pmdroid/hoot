@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { auth, authManifest } from "./auth";
 import linear from "../../plugins/linear/auth";
-import { installation, user } from "../../plugins/github/auth";
+import { installation, user } from "./fixtures/setup/github-auth";
 
 const example = {
   id: "sample",

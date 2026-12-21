@@ -36,7 +36,6 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
         ("42", true, false, false),
     ] {
         let mut w = granted(Workspace {
-            github_owner: "acme".into(),
             org: if project == "*" { "*" } else { "acme" }.into(),
             project: if project == "*" { "*" } else { "api" }.into(),
             environment: if project == "*" { "*" } else { "prod" }.into(),
@@ -239,7 +238,7 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
     for inventory in matrix.providers.values() {
         assert!(inventory.keys().all(|name| seen.contains(name)));
     }
-    assert_eq!(matrix.renamed.len(), 17);
+    assert_eq!(matrix.renamed.len(), 15);
     for name in matrix.renamed.values() {
         if matches!(name.as_str(), "hoot_manage_connection" | "slack_set_response_mode") {
             assert!(!seen.contains(name), "admin-only tool: {name}");

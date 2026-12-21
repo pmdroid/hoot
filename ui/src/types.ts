@@ -1,4 +1,4 @@
-export type Provider = "openrouter" | "sentry" | "github" | "linear" | "datadog";
+export type Provider = "openrouter" | "sentry" | "linear" | "datadog";
 // `app:<id>` is the generated setup screen of a plugin from the Apps manifest.
 export type AppPage = `app:${string}`;
 export type Page =
@@ -66,10 +66,7 @@ export type Settings = {
   active: boolean;
   revision: number;
   channel: string | null;
-  github?: string | null;
   slack_working_scope_missing?: boolean;
-  github_app_available?: boolean;
-  github_oauth_available?: boolean;
   linear_oauth_available?: boolean;
   linear_oauth?: boolean;
   linear_writes?: boolean;

@@ -69,7 +69,6 @@ function App() {
   const route = useNavigate();
   const [destination, setDestination] = useState<Destination>(() => {
     const query = new URLSearchParams(location.search);
-    const github = query.get("github");
     const linear = query.get("linear");
     const app = appDestination();
     const nativeOAuth = query.get("native_mcp_oauth");
@@ -83,20 +82,15 @@ function App() {
             : "OAuth sign-in did not complete. Review the registered app and try again.",
       };
     if (app) return { ...app, failedLogin: false };
-    if (github || linear)
+    if (linear)
       return {
-        page:
-          github === "connected" || linear === "connected" ? "apps" : github ? "github" : "linear",
+        page: linear === "connected" ? "apps" : "linear",
         message:
-          github === "connected"
-            ? "GitHub connected. Review channel access in Apps."
-            : github === "failed"
-              ? "GitHub connection failed. Check the setup URL, installation owner and repository access, then try again."
-              : linear === "connected"
-                ? "Linear app connected. Review channel access in Apps."
-                : linear === "failed"
-                  ? "Linear authorization failed. Check workspace access and try again."
-                  : undefined,
+          linear === "connected"
+            ? "Linear app connected. Review channel access in Apps."
+            : linear === "failed"
+              ? "Linear authorization failed. Check workspace access and try again."
+              : undefined,
         failedLogin: false,
       };
     return {
@@ -114,8 +108,7 @@ function App() {
 
   useEffect(() => {
     const query = new URLSearchParams(location.search);
-    if (failedLogin || query.has("github") || query.has("linear"))
-      void route("/", { replace: true });
+    if (failedLogin || query.has("linear")) void route("/", { replace: true });
     else if (
       destination.page.startsWith("app:") &&
       new URLSearchParams(location.search).has("connect")

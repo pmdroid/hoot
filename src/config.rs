@@ -3,52 +3,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{env, net::SocketAddr};
 use url::Url;
 
-// Never derive Debug: tokens, the database URL and the encryption key are secrets.
-pub struct GithubApp {
-    pub slug: String,
-    pub id: String,
-    pub owner: String,
-    pub pem: zeroize::Zeroizing<String>,
-}
-
-impl GithubApp {
-    fn from_env() -> Result<Option<Self>> {
-        if ![
-            "GITHUB_APP_ID",
-            "GITHUB_APP_OWNER",
-            "GITHUB_APP_PRIVATE_KEY_FILE",
-        ]
-        .iter()
-        .any(|key| env::var_os(key).is_some())
-        {
-            return Ok(None);
-        }
-        let slug = required("GITHUB_APP_SLUG")?;
-        let id = required("GITHUB_APP_ID")?;
-        let owner = required("GITHUB_APP_OWNER")?;
-        ensure!(
-            slug.len() <= 100 && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
-            "Invalid GITHUB_APP_SLUG"
-        );
-        ensure!(
-            crate::broker::connection::valid_resource("github", &owner),
-            "Invalid GITHUB_APP_OWNER"
-        );
-        let pem = zeroize::Zeroizing::new(
-            std::fs::read_to_string(required("GITHUB_APP_PRIVATE_KEY_FILE")?)
-                .context("Cannot read GitHub App private key")?,
-        );
-        crate::broker::connection::validate_config(&id, &pem)
-            .context("Invalid GitHub App ID or private key")?;
-        Ok(Some(Self {
-            slug,
-            id,
-            owner,
-            pem,
-        }))
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct Threads {
     pub(crate) days: i32,
@@ -122,6 +76,7 @@ fn slack_transport_requires_only_its_own_secret() {
     assert!(SlackTransport::parse(Some("both".into()), |_| unreachable!()).is_err());
 }
 
+// Never derive Debug: tokens, the database URL and the encryption key are secrets.
 pub struct Config {
     pub(crate) mcp_reads: crate::broker::mcp::reads::Policy,
     pub(crate) mcp_status: Option<crate::worker::resume::Status>,
@@ -137,8 +92,6 @@ pub struct Config {
     pub client_id: String,
     pub linear_client: Option<(String, String)>,
     pub(crate) personal_oauth: Option<crate::settings::PersonalOAuthConfig>,
-    pub github_app: Option<GithubApp>,
-    pub github_client: Option<(String, String)>,
     pub client_secret: String,
     pub public_url: String,
     pub key_id: String,
@@ -213,21 +166,10 @@ impl Config {
                 )),
             },
             personal_oauth: crate::settings::PersonalOAuthConfig::from_env()?,
-            github_app: GithubApp::from_env()?,
             mcp_reads: crate::broker::mcp::reads::policy(
                 &env::var("HOOT_MCP_READS").unwrap_or_else(|_| "{}".into()),
             )?,
             mcp_status: crate::worker::resume::Status::from_env()?,
-            github_client: match (
-                env::var_os("GITHUB_CLIENT_ID"),
-                env::var_os("GITHUB_CLIENT_SECRET"),
-            ) {
-                (None, None) => None,
-                _ => Some((
-                    required("GITHUB_CLIENT_ID")?,
-                    required("GITHUB_CLIENT_SECRET")?,
-                )),
-            },
             client_secret: required("SLACK_OIDC_CLIENT_SECRET")?,
         })
     }

@@ -1152,10 +1152,6 @@ mod pg {
                 json!([{"slug":"checkout","name":"Checkout"}])
             }
             "/api/0/projects/northstar/checkout/environments/" => json!([{"name":"production"}]),
-            "/app/installations/7/access_tokens" => json!({"token":"installation-token"}),
-            "/installation/repositories" => {
-                json!({"repositories":[{"owner":{"login":"acme"},"name":"api","full_name":"acme/api","description":"API"}]})
-            }
             _ => return StatusCode::NOT_FOUND.into_response(),
         };
         Json(value).into_response()
@@ -1179,11 +1175,6 @@ mod pg {
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires disposable PostgreSQL"]
     async fn bundled_setup_across_replicas(db: PgPool) -> anyhow::Result<()> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use rsa::{
-            RsaPrivateKey,
-            pkcs1::{EncodeRsaPrivateKey, LineEnding},
-        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(async move {
@@ -1212,7 +1203,6 @@ mod pg {
                 json!({"scope":"one","organization":"northstar","project":"checkout","environment":"production"}),
                 json!({}),
             ),
-            ("github", "github_app", json!({}), json!({})),
         ] {
             let path = format!("/api/apps/setup/{plugin}");
             let schema = &a.setup.registry.entry(plugin).unwrap().revision;
@@ -1232,77 +1222,31 @@ mod pg {
             for round in 0..3 {
                 let rev = crate::workspace(&a).await?.revision;
                 let key = format!("fixture-secret-{round}");
-                if plugin == "github" {
-                    let mut connect =
-                        json!({"auth":choice,"revision":rev,"schema_revision":schema});
-                    if round != 2 {
-                        let pem = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)?
-                            .to_pkcs1_pem(LineEnding::LF)?;
-                        connect["fields"] = json!({"app_id":"123","slug":"hoot-team","owner":"acme","private_key":STANDARD.encode(pem.as_bytes())});
-                    }
-                    let (status, data) = call(
+                test["values"] = values.clone();
+                test["private"] = private.clone();
+                let mut input = test.clone();
+                input["fields"] = json!({"api_key":"denied"});
+                assert_eq!(
+                    call(
                         &a,
                         &admin,
                         "POST",
-                        &format!("{path}/connect"),
-                        Some(connect),
+                        &format!("{path}/test"),
+                        Some(input.clone())
                     )
-                    .await;
-                    assert_eq!(status, StatusCode::OK, "{data}");
-                    let location = data["location"].as_str().unwrap();
-                    let state = location.rsplit('/').next().unwrap();
-                    for (url, expected) in [
-                        (
-                            location.to_owned(),
-                            "https://github.com/apps/hoot-team/installations/new",
-                        ),
-                        (
-                            format!(
-                                "/auth/github/callback?installation_id=7&setup_action=install&state={state}"
-                            ),
-                            "/?github=connected",
-                        ),
-                    ] {
-                        let res = crate::web::router(b.clone())
-                            .oneshot(
-                                Request::get(url)
-                                    .header(header::COOKIE, &admin[header::COOKIE])
-                                    .body(Body::empty())?,
-                            )
-                            .await?;
-                        assert!(
-                            res.headers()[header::LOCATION]
-                                .to_str()?
-                                .starts_with(expected)
-                        );
-                    }
-                } else {
-                    test["values"] = values.clone();
-                    test["private"] = private.clone();
-                    let mut input = test.clone();
-                    input["fields"] = json!({"api_key":"denied"});
-                    assert_eq!(
-                        call(
-                            &a,
-                            &admin,
-                            "POST",
-                            &format!("{path}/test"),
-                            Some(input.clone())
-                        )
-                        .await
-                        .0,
-                        StatusCode::BAD_GATEWAY
-                    );
-                    input["fields"] = json!({"api_key":key});
-                    let (status, data) =
-                        call(&a, &admin, "POST", &format!("{path}/test"), Some(input)).await;
-                    assert_eq!(status, StatusCode::OK, "{plugin} {data}");
-                    let save = json!({"auth":choice,"schema_revision":schema,"revision":rev,"candidate":data["candidate"],"values":values,"private":private});
-                    let (status, data) =
-                        call(&b, &admin, "POST", &format!("{path}/save"), Some(save)).await;
-                    assert_eq!(status, StatusCode::OK, "{plugin} {data}");
-                    assert!(crate::settings::secret(&a, plugin).await?.starts_with(&key));
-                }
+                    .await
+                    .0,
+                    StatusCode::BAD_GATEWAY
+                );
+                input["fields"] = json!({"api_key":key});
+                let (status, data) =
+                    call(&a, &admin, "POST", &format!("{path}/test"), Some(input)).await;
+                assert_eq!(status, StatusCode::OK, "{plugin} {data}");
+                let save = json!({"auth":choice,"schema_revision":schema,"revision":rev,"candidate":data["candidate"],"values":values,"private":private});
+                let (status, data) =
+                    call(&b, &admin, "POST", &format!("{path}/save"), Some(save)).await;
+                assert_eq!(status, StatusCode::OK, "{plugin} {data}");
+                assert!(crate::settings::secret(&a, plugin).await?.starts_with(&key));
                 let (_, state) = call(&a, &admin, "GET", &path, None).await;
                 assert_eq!(state["connected"], true, "{plugin}");
                 assert!(!state.to_string().contains("fixture-secret"));
@@ -1316,12 +1260,6 @@ mod pg {
                 )
                 .await;
                 assert_eq!(status, StatusCode::OK, "{plugin} {res}");
-                if plugin == "github" {
-                    assert_eq!(
-                        res,
-                        json!({"ok":true,"repositories":["acme/api"],"possibly_more":false})
-                    );
-                }
                 if round == 0 {
                     sqlx::query("UPDATE channel_settings SET pending_sources=array_remove(pending_sources,$1) WHERE channel='C1'").bind(plugin).execute(&db).await?;
                 } else if round == 1 {
@@ -1349,7 +1287,6 @@ mod pg {
         let headers = auth::admin_headers(&app).await;
         for (plugin, choice, values) in [
             ("linear", "linear", json!({"writes":true})),
-            ("github", "github_oauth", json!({"owner":"acme"})),
         ] {
             for granted in [false, true] {
                 let rev = crate::workspace(&app).await?.revision;

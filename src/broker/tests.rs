@@ -1553,11 +1553,7 @@ async fn read_statuses_map_to_fixed_classes_and_never_echo_provider_bodies() {
 fn production_approvals_pin_existing_oauth_destinations() {
     let linear = &approvals().get("linear").unwrap().oauth["linear"];
     assert_eq!(linear.token_url, "https://api.linear.app/oauth/token");
-    let github = &approvals().get("github").unwrap().oauth["github_oauth"];
-    assert_eq!(
-        github.authorization_url,
-        "https://github.com/login/oauth/authorize"
-    );
+    assert!(approvals().get("github").is_none());
 }
 
 #[test]

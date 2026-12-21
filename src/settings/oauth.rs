@@ -14,8 +14,6 @@ pub(super) struct Start {
 pub(super) struct Callback {
     state: Option<String>,
     code: Option<String>,
-    installation_id: Option<u64>,
-    setup_action: Option<String>,
 }
 
 // Only host-registered providers can select a transport or callback. Metadata
@@ -488,37 +486,6 @@ async fn refresh(app: &App, provider: &str, revision: i64) -> Result<(Token, boo
 }
 
 #[cfg(test)]
-pub(crate) async fn expire_fixture(app: &App, provider: &str) -> anyhow::Result<i64> {
-    let bundle = stored_bundle(app, provider, None).await?;
-    let mut token = decode(&Zeroizing::new(bundle.open(
-        &app.config,
-        provider,
-        "active",
-    )?))?;
-    token.expires = 0;
-    let sealed = Bundle::seal(
-        &app.config,
-        provider,
-        bundle.revision,
-        "active",
-        &token.encode()?,
-    )?;
-    sqlx::query(
-        "UPDATE connection_credentials SET key_id=$1,nonce=$2,ciphertext=$3
-                WHERE team_id=$4 AND provider=$5 AND revision=$6",
-    )
-    .bind(sealed.key_id)
-    .bind(sealed.nonce)
-    .bind(sealed.ciphertext)
-    .bind(&app.config.team_id)
-    .bind(provider)
-    .bind(bundle.revision)
-    .execute(&app.db)
-    .await?;
-    Ok(bundle.revision)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -543,7 +510,6 @@ mod tests {
         let mut app = crate::fixtures::app(db.clone()).await;
         let config = Arc::get_mut(&mut app.config).unwrap();
         config.linear_client = None;
-        config.github_client = None;
         let fake = Arc::new(crate::fixtures::FakeProviders::default());
         app.providers = fake.clone();
         let fields = std::collections::BTreeMap::from([
@@ -553,10 +519,7 @@ mod tests {
                 Zeroizing::new(b"test-secret".to_vec()),
             ),
         ]);
-        for (provider, plugin, refresh) in [
-            ("linear", "linear", "refresh1"),
-            ("github", "github_oauth", "gh-refresh"),
-        ] {
+        for (provider, plugin, refresh) in [("linear", "linear", "refresh1")] {
             let old = Token {
                 access: "expired".into(),
                 refresh: refresh.into(),
@@ -580,10 +543,7 @@ mod tests {
             let refreshed = authorization(&app, provider, 1, &old.encode()?, false).await?;
             assert_eq!(refreshed, "Bearer rotated");
         }
-        assert_eq!(
-            *fake.grants.lock().unwrap(),
-            ["refresh_token", "github-refresh"]
-        );
+        assert_eq!(*fake.grants.lock().unwrap(), ["refresh_token"]);
         Ok(())
     }
 
@@ -592,8 +552,6 @@ mod tests {
     async fn consent_preserves_registered_redirects_scopes_and_pkce(
         db: sqlx::PgPool,
     ) -> anyhow::Result<()> {
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        use sha2::{Digest, Sha256};
         let app = crate::fixtures::app(db).await;
         let mut pending = json!({"writes":false});
         let linear = consent(&app, "linear", "client", "state", &mut pending)?;
@@ -605,20 +563,6 @@ mod tests {
             "https://hoot.example/auth/linear/callback"
         );
         assert!(pending["verifier"].is_null());
-        let github = consent(&app, "github", "client", "state", &mut pending)?;
-        let params: HashMap<_, _> = github.query_pairs().collect();
-        assert_eq!(
-            params["redirect_uri"],
-            "https://hoot.example/auth/github/callback"
-        );
-        assert!(!params.contains_key("scope"));
-        let verifier = pending["verifier"].as_str().unwrap();
-        assert!(!github.as_str().contains(verifier));
-        assert_eq!(params["code_challenge_method"], "S256");
-        assert_eq!(
-            params["code_challenge"],
-            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
-        );
         assert!(consent(&app, "unknown", "client", "state", &mut pending).is_err());
         Ok(())
     }
@@ -639,8 +583,6 @@ mod tests {
         let callback = || Callback {
             state: Some("existing".into()),
             code: Some("good".into()),
-            installation_id: None,
-            setup_action: None,
         };
         finish(&app, &headers, callback())
             .await
@@ -664,8 +606,7 @@ mod tests {
 
         let old = app(db.clone()).await;
         let linear = r#"oauth:{"access":"old","refresh":"refresh1","expires":0,"writes":true}"#;
-        let gh = r#"oauth:{"access":"old","refresh":"gh-refresh","expires":0,"writes":false}"#;
-        for (provider, raw) in [("linear", linear), ("github", gh)] {
+        for (provider, raw) in [("linear", linear)] {
             let sealed = Bundle::seal(&old.config, provider, 1, "active", raw)?;
             sqlx::query(
                 "INSERT INTO connection_credentials
@@ -681,7 +622,7 @@ mod tests {
         }
         sqlx::query(
             "UPDATE workspace SET active=true, channel='C2', scope_revision=2,
-             pending_sources=ARRAY['linear'], github_owner='acme', github_key_revision=1,
+             pending_sources=ARRAY['linear'],
              linear_key_revision=1, linear_oauth=true, linear_writes=true,
              linear_scope='workspace'",
         )
@@ -690,7 +631,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO channel_settings
              (team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
-             VALUES ('T1',1,'C1','engineering',true,1,'mentions',ARRAY['github']),
+             VALUES ('T1',1,'C1','engineering',true,1,'mentions','{}'),
                     ('T1',1,'C2','ops',true,2,'mentions',ARRAY['linear'])",
         )
         .execute(&db)
@@ -704,10 +645,9 @@ mod tests {
             check(&host).await?;
             let before = fake.grants.lock().unwrap().len();
             assert!(run_secret(&host, "linear", 2).await.is_err());
-            assert!(run_secret(&host, "github", 1).await.is_err());
             assert_eq!(fake.grants.lock().unwrap().len(), before);
 
-            for (provider, scope) in [("linear", 1), ("github", 2)] {
+            for (provider, scope) in [("linear", 1)] {
                 let header = run_secret(&host, provider, scope).await?;
                 assert_eq!(header.as_str(), "Bearer rotated");
                 let sealed = stored_bundle(&host, provider, Some(scope)).await?;
@@ -716,7 +656,7 @@ mod tests {
             }
         }
         let grants = fake.grants.lock().unwrap();
-        assert_eq!(*grants, ["refresh_token", "github-refresh"]);
+        assert_eq!(*grants, ["refresh_token"]);
         Ok(())
     }
 
@@ -764,36 +704,6 @@ mod tests {
         Ok(())
     }
 
-    #[sqlx::test(migrations = "./migrations")]
-    #[ignore = "requires disposable PostgreSQL"]
-    async fn github_refresh_is_serialized_and_stored_encrypted(
-        db: sqlx::PgPool,
-    ) -> anyhow::Result<()> {
-        let mut app = crate::fixtures::app(db).await;
-        let fake = std::sync::Arc::new(crate::fixtures::FakeProviders::default());
-        app.providers = fake.clone();
-        let token = Token {
-            access: "expired".into(),
-            refresh: "gh-refresh".into(),
-            expires: 0,
-            writes: false,
-        };
-        let sealed = Bundle::seal(&app.config, "github", 1, "active", &token.encode()?)?;
-        sqlx::query("INSERT INTO connection_credentials(team_id,provider,revision,key_id,nonce,ciphertext) VALUES('T1','github',1,$1,$2,$3)").bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).execute(&app.db).await?;
-        sqlx::query("UPDATE workspace SET github_owner='acme',github_key_revision=1")
-            .execute(&app.db)
-            .await?;
-        let (a, b) = tokio::try_join!(secret(&app, "github"), secret(&app, "github"))?;
-        assert_eq!(a, "Bearer rotated");
-        assert_eq!(a, b);
-        let raw =
-            stored_bundle(&app, "github", None)
-                .await?
-                .open(&app.config, "github", "active")?;
-        assert_eq!(decode(&raw)?.refresh, "next");
-        assert_eq!(*fake.grants.lock().unwrap(), ["github-refresh"]);
-        Ok(())
-    }
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires disposable PostgreSQL"]
     async fn concurrent_refresh_rotates_the_encrypted_pair_once(
@@ -847,120 +757,4 @@ mod tests {
         assert_eq!(fake.grants.lock().unwrap().len(), 2);
         Ok(())
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct GithubStart {
-    pub(super) revision: i64,
-    pub(super) owner: Option<String>,
-}
-
-pub(super) async fn github_start(
-    State(app): State<App>,
-    headers: HeaderMap,
-    body: Body<GithubStart>,
-) -> Response {
-    begin_github(app, headers, parse(body)?, None).await
-}
-
-pub(super) async fn begin_github(
-    app: App,
-    headers: HeaderMap,
-    req: GithubStart,
-    installation: Option<bool>,
-) -> Response {
-    let session = auth::require(&app, &headers, true).await?;
-    let state = Uuid::new_v4().to_string();
-    let cfg = credentials::github_app(&app).await?;
-    if installation == Some(true) && cfg.is_none() {
-        return Err(ApiError::bad("Configure the GitHub App first."));
-    }
-    let (url, mut pending) = if let Some(cfg) = cfg.filter(|_| installation != Some(false)) {
-        let mut url = Url::parse(&format!(
-            "https://github.com/apps/{}/installations/new",
-            cfg.slug
-        ))
-        .unwrap();
-        url.query_pairs_mut().append_pair("state", &state);
-        (url, json!({"owner":cfg.owner,"app":cfg.id}))
-    } else {
-        let owner = req
-            .owner
-            .filter(|o| crate::broker::connection::valid_resource("github", o))
-            .ok_or_else(|| ApiError::bad("Enter a GitHub organization or user login."))?;
-        let (client, _) = client(&app, "github").await?;
-        let mut pending = json!({"owner":owner});
-        let url = consent(&app, "github", &client, &state, &mut pending)?;
-        (url, pending)
-    };
-    pending["state"] = json!(state);
-    pending["revision"] = json!(req.revision);
-    pending["expires"] = json!(Utc::now().timestamp() + 600);
-    pending["url"] = json!(url.as_str());
-    let saved=sqlx::query("UPDATE dashboard_session s SET github_authorization=$1 FROM workspace w WHERE s.id=$2 AND s.team_id=w.team_id AND s.generation=w.generation AND w.revision=$3")
-    .bind(pending).bind(session.id).bind(req.revision).execute(&app.db).await?;
-    if saved.rows_affected() != 1 {
-        return Err(stale());
-    }
-    Ok(Json(json!({"url":url.as_str()})))
-}
-
-pub(super) async fn github_callback(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Query(q): Query<Callback>,
-) -> Redirect {
-    let start = std::time::Instant::now();
-    let span = tracing::info_span!("connection", provider = "github");
-    let result = tracing::Instrument::instrument(github_finish(&app, &headers, q), span).await;
-    crate::diag::connection("oauth.callback", "github", start, &result);
-    if result.is_ok() {
-        Redirect::to("/?github=connected")
-    } else {
-        Redirect::to("/?github=failed")
-    }
-}
-
-async fn github_finish(app: &App, headers: &HeaderMap, q: Callback) -> Result<(), ApiError> {
-    let session = auth::require(app, headers, false).await?;
-    let pending:Value=sqlx::query_scalar("WITH pending AS (SELECT id,github_authorization AS data FROM dashboard_session
- WHERE id=$1 AND github_authorization->>'state'=$2 AND (github_authorization->>'expires')::bigint>extract(epoch from now()) FOR UPDATE)
- UPDATE dashboard_session s SET github_authorization=NULL FROM pending WHERE s.id=pending.id RETURNING pending.data")
-    .bind(&session.id).bind(&q.state).fetch_optional(&app.db).await?.ok_or_else(stale)?;
-    let w = workspace(app).await?;
-    if pending["revision"] != w.revision {
-        return Err(stale());
-    }
-    let owner = pending["owner"].as_str().ok_or_else(stale)?;
-    let binding = if let Some(id) = pending["app"].as_str() {
-        let cfg = credentials::github_app(app)
-            .await?
-            .filter(|c| c.owner == owner && c.id == id)
-            .ok_or_else(stale)?;
-        let install = q.installation_id.filter(|i| *i > 0).ok_or_else(stale)?;
-        if !matches!(q.setup_action.as_deref(), Some("install" | "update")) {
-            return Err(stale());
-        }
-        let key =
-            crate::broker::connection::prepare(&*app.providers, "github", owner, id, &cfg.pem)
-                .await?;
-        if !key.starts_with(&format!("app:{id}:{install}:")) {
-            return Err(stale());
-        }
-        Zeroizing::new(format!("server:{id}:{owner}:{install}"))
-    } else {
-        redeem(app, "github", q, &pending).await?.encode()?
-    };
-    let id = Uuid::new_v4();
-    let candidate = Candidate {
-        session_id: session.id,
-        generation: w.generation,
-        selection: Selection::App(Target::Github(owner.into())),
-        key: Bundle::seal(&app.config, "github", w.revision, &id.to_string(), &binding)?,
-        expires: Instant::now() + TEST_TTL,
-        supplied: true,
-    };
-    let _ = persist(app, headers, id, candidate).await?;
-    Ok(())
 }

@@ -99,7 +99,6 @@ export function Dashboard({
   const request = useMemo(() => client(signal, session.csrf), [signal, session.csrf]);
   const selected =
     page === "plugins" ||
-    page === "github" ||
     page === "openrouter" ||
     page === "sentry" ||
     page === "linear" ||
@@ -123,7 +122,6 @@ export function Dashboard({
     security: ["Security", session.team + " · Approvals and retention"],
     advanced: ["Advanced", session.team + " · Operational controls"],
     openrouter: ["OpenRouter", session.team + " · Chat model"],
-    github: ["GitHub", session.team + " · Repository access"],
     linear: ["Linear", session.team + " · Issue status"],
     datadog: ["Datadog", session.team + " · Service telemetry"],
     sentry: ["Sentry", session.team + " · Issue summaries"],

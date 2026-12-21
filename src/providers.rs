@@ -8,9 +8,6 @@
 //! a dedicated key spend limit as the hard cap across calls and retries.
 pub mod apps;
 pub(crate) mod connection;
-#[cfg(test)]
-#[path = "providers/github/tests.rs"]
-mod github;
 pub(crate) mod openrouter;
 pub(crate) mod rest;
 pub(crate) mod retry;
@@ -100,9 +97,6 @@ impl Providers for Client {
     ) -> Result<apps::Summary> {
         let _slot = self.slots.try_acquire()?;
         match target {
-            apps::Target::Github(owner) => {
-                self.broker().test_connection("github", key, owner).await
-            }
             apps::Target::Shared(scope) => connection::read(self, key, scope, id).await,
         }
     }

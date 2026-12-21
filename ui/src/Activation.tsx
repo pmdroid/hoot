@@ -90,7 +90,7 @@ function ChannelEditor({ channel }: { channel: string }) {
   const [verified, setVerified] = useState<Channel | null>(null);
   const selected = settings.channels?.find((c) => c.id === (verified?.id ?? channel));
   const active = selected?.active ?? (settings.active && channel === settings.channel);
-  const sources = (["sentry", "linear", "github", "datadog"] as const).filter((p) => settings[p]);
+  const sources = (["sentry", "linear", "datadog"] as const).filter((p) => settings[p]);
   const plugins = settings.plugins ?? [];
   const [changes, setChanges] = useState<Record<string, Access>>({});
   const accessFor = (item: ChannelPlugin): Access =>
@@ -437,12 +437,6 @@ function ChannelEditor({ channel }: { channel: string }) {
           </button>
         )}
         <ConnectionSummary provider="openrouter" value={openrouter?.model} />
-        {settings.github && !pending.includes("github") && (
-          <ConnectionSummary provider="github" value={settings.github} />
-        )}
-        {settings.github && !openrouter?.tools && (
-          <small>Choose a tool-capable OpenRouter model for GitHub questions.</small>
-        )}
         {settings.linear && !pending.includes("linear") && (
           <ConnectionSummary provider="linear" value={settings.linear} />
         )}
@@ -460,11 +454,9 @@ function ChannelEditor({ channel }: { channel: string }) {
             <small>
               {provider === "sentry" && sentry
                 ? sourceName(sentry)
-                : provider === "github"
-                  ? settings.github
-                  : provider === "linear"
-                    ? settings.linear
-                    : settings.datadog}
+                : provider === "linear"
+                  ? settings.linear
+                  : settings.datadog}
             </small>
             {provider === "linear" && settings.linear_writes && (
               <strong>Participants can confirm Linear changes.</strong>

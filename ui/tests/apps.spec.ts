@@ -624,28 +624,6 @@ test("OAuth and GitHub App choices drive fields, file checks and the connect red
   await expect(button(page, "Install or update App")).toBeVisible();
 });
 
-test("List repositories shows the bounded GitHub preview", async ({ page, api }) => {
-  const setup = bundled.find((entry) => entry.id === "github")!;
-  api.set({
-    ...state(setup, { revision: 4, schema_revision: setup.revision, auth: "github_app" }),
-    connected: true,
-    account: "acme",
-  });
-  api.expect({
-    path: "apps/setup/github/test",
-    body: { schema_revision: setup.revision, auth: "github_app", values: {}, private: {} },
-    response: { ok: true, repositories: ["acme/api", "acme/hoot"], possibly_more: true },
-  });
-  await page.goto("/?app=github");
-  await button(page, "List repositories").click();
-  const list = page.getByRole("region", { name: "Accessible repositories" });
-  await expect(list.getByRole("listitem")).toHaveText(["acme/api", "acme/hoot"]);
-  await expect(
-    list.getByText("More repositories may be available in the connected account."),
-  ).toBeVisible();
-  await shot(page, "github-repositories-desktop");
-});
-
 test("a connect action never leaves the dashboard origin", async ({ page, api }) => {
   api.set(
     state(github, {
@@ -782,91 +760,44 @@ for (const setup of bundled) {
           page.once("dialog", (d) => d.accept());
           await button(page, "Rotate credentials").click();
         }
-        const submit =
-          round === 1 ? "Save changes" : id === "github" ? "Save and install on github" : "Connect";
-        if (id === "github") {
-          if (!round) {
-            await page.getByLabel("Private key").setInputFiles({
-              name: "large.pem",
-              mimeType: "application/x-pem-file",
-              buffer: Buffer.alloc(8193),
-            });
-            await button(page, submit).click();
-            await expect(page.getByText(/Private key must be at most 8192 bytes/)).toBeVisible();
-          }
-          await page.getByLabel("App ID").fill("123");
-          await page.getByLabel("App slug").fill("hoot");
-          await page.getByLabel("Installation owner").fill("acme");
-          await page.getByLabel("Private key").setInputFiles({
-            name: "key.pem",
-            mimeType: "application/x-pem-file",
-            buffer: Buffer.from("fixture"),
-          });
-          const connect = {
+        const submit = round === 1 ? "Save changes" : "Connect";
+        const api_key = "key" + round;
+        await page.getByLabel(choice.fields[0].label, { exact: true }).fill(api_key);
+        const extra =
+          id === "datadog" ? { applicationKey: { action: "replace", value: "app" } } : {};
+        if (id === "datadog") {
+          await page.getByLabel("Datadog site").selectOption("datadoghq.eu");
+          await page.getByLabel("Application key").fill("app");
+        }
+        const input = { ...body, private: extra, fields: { api_key } };
+        api.expect({
+          path: path + "test",
+          body: input,
+          status: 403,
+          response: { error: "Access denied." },
+        });
+        await button(page, check).click();
+        await expect(page.getByRole("alert")).toBeVisible();
+        api.expect({
+          path: path + "test",
+          body: input,
+          response: { ok: true, candidate: CANDIDATE },
+        });
+        await button(page, check).click();
+        await expect(page.getByText(/Connection works/)).toBeVisible();
+        api.expect({
+          path: path + "save",
+          body: {
             revision: round === 1 ? 4 : 3,
             schema_revision,
             auth,
             values,
-            fields: {
-              app_id: "123",
-              slug: "hoot",
-              owner: "acme",
-              private_key: Buffer.from("fixture").toString("base64"),
-            },
-          };
-          api.expect({
-            path: path + "connect",
-            body: connect,
-            status: 403,
-            response: { error: "Access denied." },
-          });
-          await button(page, submit).click();
-          await expect(page.getByRole("alert")).toBeVisible();
-          api.expect({
-            path: path + "connect",
-            body: connect,
-            response: { location: "/auth/apps/github/start" },
-            after: () => api.set(current),
-          });
-        } else {
-          const api_key = "key" + round;
-          await page.getByLabel(choice.fields[0].label, { exact: true }).fill(api_key);
-          const extra =
-            id === "datadog" ? { applicationKey: { action: "replace", value: "app" } } : {};
-          if (id === "datadog") {
-            await page.getByLabel("Datadog site").selectOption("datadoghq.eu");
-            await page.getByLabel("Application key").fill("app");
-          }
-          const input = { ...body, private: extra, fields: { api_key } };
-          api.expect({
-            path: path + "test",
-            body: input,
-            status: 403,
-            response: { error: "Access denied." },
-          });
-          await button(page, check).click();
-          await expect(page.getByRole("alert")).toBeVisible();
-          api.expect({
-            path: path + "test",
-            body: input,
-            response: { ok: true, candidate: CANDIDATE },
-          });
-          await button(page, check).click();
-          await expect(page.getByText(/Connection works/)).toBeVisible();
-          api.expect({
-            path: path + "save",
-            body: {
-              revision: round === 1 ? 4 : 3,
-              schema_revision,
-              auth,
-              values,
-              candidate: CANDIDATE,
-              ...(id === "datadog" ? { private: extra } : {}),
-            },
-            response: current,
-            after: () => api.set(current),
-          });
-        }
+            candidate: CANDIDATE,
+            ...(id === "datadog" ? { private: extra } : {}),
+          },
+          response: current,
+          after: () => api.set(current),
+        });
         await button(page, submit).click();
         await expect(page.getByText("#ops · Pending review")).toBeVisible();
         await expect(page.getByText("#billing · Approved")).toBeVisible();
@@ -916,7 +847,7 @@ test("only a complete unfiltered first page selects a single project", async ({ 
   await expect(picker(page, "Project")).toContainText("API");
 });
 
-for (const id of ["linear", "github"]) {
+for (const id of ["linear"]) {
   test(
     id + " uses configured OAuth credentials without requesting them again",
     async ({ page, api }) => {
@@ -931,18 +862,16 @@ for (const id of ["linear", "github"]) {
         },
       ];
       await page.goto("/?app=" + id);
-      if (id === "github") await page.getByRole("radio", { name: /GitHub user OAuth/ }).check();
       await expect(page.getByLabel("Client secret")).toHaveCount(0);
       await expect(page.getByText(/Using server credentials/)).toBeVisible();
-      if (id === "github") await page.getByLabel("Organization or user login").fill("acme");
-      else await page.getByRole("switch", { name: /Allow confirmed/ }).check();
+      await page.getByRole("switch", { name: /Allow confirmed/ }).check();
       api.expect({
         path: "apps/setup/" + id + "/connect",
         body: {
           revision: 7,
           schema_revision: setup.revision,
           auth: auth.id,
-          values: id === "github" ? { owner: "acme" } : { writes: true },
+          values: { writes: true },
         },
         status: 403,
         response: { error: "Permission denied." },

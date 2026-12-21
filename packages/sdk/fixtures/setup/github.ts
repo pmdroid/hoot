@@ -1,9 +1,12 @@
-// Fixture only: the existing GitHub App and user OAuth declarations offered
-// as auth choices, unchanged. It shows that PAS-3869 forms carry over into the
-// Apps manifest. The real GitHub entry belongs to its migration PR.
-import plugin from "../../../../plugins/github/index";
-import { installation, user } from "../../../../plugins/github/auth";
+// Fixture only: a GitHub App and a user OAuth form offered as auth choices.
+// It shows that auth.githubApp and auth.oauth2 forms carry over into the Apps
+// manifest. GitHub itself is a native MCP connection now (docs/github.md), so
+// this entry has a fixture planner with no operations of its own.
+import { defineRestPlugin } from "../../index";
 import { defineSetup, field, section } from "../../setup";
+import { installation, user } from "./github-auth";
+
+const plugin = defineRestPlugin("github", {});
 
 export default defineSetup({
   plugin,

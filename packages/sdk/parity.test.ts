@@ -128,24 +128,6 @@ const conversations = [
     ],
   },
   {
-    plugin: "github",
-    grants: ["github"],
-    turns: [
-      [
-        "Did PR 42 change this frame?",
-        "github",
-        [
-          "github_read_file",
-          "github_get_pull_request",
-          "no patch",
-          "head_sha",
-          "github_list_checks",
-          "deployment unverified",
-        ],
-      ],
-    ],
-  },
-  {
     plugin: "linear",
     grants: ["linear"],
     turns: [

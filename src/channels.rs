@@ -2806,16 +2806,28 @@ mod plugin_identity_tests {
 
     #[test]
     fn channel_plugin_identity_uses_bundled_branding_and_installed_overrides() {
-        let setup = crate::settings::setup::manifest::Registry::bundled().unwrap();
-        let (name, icon) = plugin_identity("github", None, &setup);
-        assert_eq!(name, "GitHub");
+        // A reviewed setup entry with branding, built from the SDK fixture.
+        let mut manifest: Value = serde_json::from_str(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/setup-fixtures.json"
+        )))
+        .unwrap();
+        let plugins = manifest["plugins"].as_array_mut().unwrap();
+        plugins.retain(|entry| entry["id"] == "sample_agent");
+        plugins[0]["icon"] = json!({"color":"#181717","path":"M1 1 Z"});
+        plugins[0]["revision"] =
+            json!(crate::settings::setup::manifest::revision(&plugins[0]).unwrap());
+        let setup =
+            crate::settings::setup::manifest::Registry::load(&manifest.to_string(), &[]).unwrap();
+        let (name, icon) = plugin_identity("sample_agent", None, &setup);
+        assert_eq!(name, "Sample Agent");
         assert_eq!(icon["color"], "#181717");
         assert!(icon["path"].as_str().is_some());
 
         let installed =
             json!({"name":"Reviewed Git App","icon":{"color":"#123456","path":"M0 0 Z"}});
         assert_eq!(
-            plugin_identity("github", Some(&installed), &setup),
+            plugin_identity("sample_agent", Some(&installed), &setup),
             ("Reviewed Git App", installed["icon"].clone())
         );
         assert_eq!(

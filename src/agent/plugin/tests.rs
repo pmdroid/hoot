@@ -101,7 +101,6 @@ fn workspace() -> Workspace {
         reply_mode: "mentions".into(),
         new_channel_mode: "mentions".into(),
         new_channel_mode_locked: false,
-        github_owner: String::new(),
         datadog_site: "datadoghq.eu".into(),
         pending_sources: vec![],
         grants: Default::default(),
@@ -1080,8 +1079,6 @@ async fn natural_language_datadog_requests_reach_the_bound_tools() {
 
 mod diag;
 mod linear;
-
-mod github;
 mod guides;
 
 #[tokio::test]

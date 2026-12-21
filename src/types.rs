@@ -22,7 +22,6 @@ pub struct Workspace {
     pub new_channel_mode: String,
     #[sqlx(default)]
     pub new_channel_mode_locked: bool,
-    pub github_owner: String,
     pub datadog_site: String,
     pub pending_sources: Vec<String>,
     /// Every grant of this channel scope, approved or not. Read from the
@@ -94,9 +93,6 @@ impl Workspace {
             self.project.clear();
             self.project_id.clear();
             self.environment.clear();
-        }
-        if !read(&self, "github") {
-            self.github_owner.clear();
         }
         let paired = crate::providers::connection::id();
         if !read(&self, paired) {

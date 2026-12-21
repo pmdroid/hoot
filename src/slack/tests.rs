@@ -592,8 +592,8 @@ fn proposal_buttons_use_the_stored_action_and_id() {
 }
 
 #[test]
-fn markdown_investigation_and_verified_inline_pull_request() {
-    let text = "**PR #10** merged on Nov 26.\n\n## What changed\n\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n- Fixes PAS-2535 in <https://github.com/pmdroid/rulecheck/pull/10>.";
+fn markdown_investigation_and_verified_inline_link() {
+    let text = "**PR #10** merged on Nov 26.\n\n## What changed\n\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n- Discussed in <https://slack.com/archives/C123ABC/p1700000000123456>.\n- Fixes PAS-2535 in <https://github.com/pmdroid/rulecheck/pull/10>.";
     let body = reply(
         Uuid::new_v4(),
         "U2",
@@ -608,7 +608,7 @@ fn markdown_investigation_and_verified_inline_pull_request() {
     assert_eq!(section["verbatim"], true);
     assert_eq!(
         section["text"],
-        "*PR #10* merged on Nov 26.\n\n*What changed*\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n• Fixes PAS-2535 in <https://github.com/pmdroid/rulecheck/pull/10|pmdroid/rulecheck PR #10>."
+        "*PR #10* merged on Nov 26.\n\n*What changed*\n1. `tools/build.mjs` rejects symlinks.\n2. `tests/cli.rs` covers FIFOs.\n\n• Discussed in <https://slack.com/archives/C123ABC/p1700000000123456|Slack message>.\n• Fixes PAS-2535 in https://github.com/pmdroid/rulecheck/pull/10."
     );
     assert_eq!(body["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(body["unfurl_links"], false);

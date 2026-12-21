@@ -1,6 +1,5 @@
 import { expect, test } from "@playwright/test";
 import datadog from "../../plugins/datadog/access";
-import github from "../../plugins/github/access";
 import linear from "../../plugins/linear/access";
 import sentry from "../../plugins/sentry/access";
 import starters from "../../src/settings/mcp-starters.json" with { type: "json" };
@@ -29,19 +28,6 @@ test("MCP presets are separate from the scoped bundled integrations", () => {
   expect(linear.operations.issueCreate).toMatchObject({ route: "/graphql", access: "write" });
 
   expect(starter("github").endpoints[0]?.url).toBe("https://api.githubcopilot.com/mcp/");
-  expect(transports(github)).toEqual(new Set(["http"]));
-  expect(github.origins).toEqual(["https://api.github.com"]);
-  expect(github.credential.kind).toBe("private_key");
-  expect(github.connection).toMatchObject({
-    resource: "owner",
-    exchange_body: { permissions: { contents: "read", issues: "read", pull_requests: "read" } },
-  });
-  expect(github.operations.pull).toMatchObject({
-    origin: "https://api.github.com",
-    route: "/repos/{owner}/{repo}/pulls/{number}",
-    method: "GET",
-  });
-  expect(github.operations.jobs.route).toContain("/actions/runs/");
 
   expect(starter("sentry").endpoints[0]?.url).toBe("https://mcp.sentry.dev/mcp");
   expect(sentry.operations.projects).toMatchObject({

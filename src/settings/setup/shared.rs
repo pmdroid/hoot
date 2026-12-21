@@ -13,7 +13,6 @@ use crate::{
     settings::{self, Selection, Target, credentials, oauth},
     workspace,
 };
-use anyhow::Context as _;
 use anyhow::{Result, ensure};
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
@@ -29,9 +28,7 @@ pub(super) fn regional_secret(entry: &Entry) -> Option<&str> {
 }
 
 pub(super) fn bundled(entry: &Entry) -> bool {
-    entry.id == paired::id()
-        || entry.id == settings::regional_id()
-        || matches!(entry.id.as_str(), "github" | "sentry")
+    entry.id == paired::id() || entry.id == settings::regional_id() || entry.id == "sentry"
 }
 
 pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<Saved> {
@@ -47,7 +44,6 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
     forms.retain(|f| f["provider"] == plugin);
     saved.details.insert("forms".into(), json!(forms));
     let account = match plugin {
-        "github" => w.github_owner.clone(),
         p if p == paired::id() && !w.linear_scope.is_empty() => format!(
             "{} {} · {}",
             entry.raw["display_name"].as_str().unwrap_or(p),
@@ -90,11 +86,6 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
     };
     let mut fields = Fields::new();
     let choice = match plugin {
-        "github" if raw.starts_with("server:") || raw.starts_with("app:") => "github_app",
-        "github" => {
-            saved.values.insert("owner".into(), json!(w.github_owner));
-            "github_oauth"
-        }
         p if p == paired::id() && w.linear_oauth => {
             saved.values.insert("writes".into(), json!(w.linear_writes));
             plugin
@@ -167,35 +158,6 @@ pub(super) async fn load(app: &App, entry: &Entry, connection: &str) -> Result<S
     }
     saved.choice = Some(choice.into());
     Ok(saved)
-}
-
-pub(super) fn inventory(
-    entry: &Entry,
-    operation: &str,
-    result: &serde_json::Map<String, Value>,
-) -> Result<Option<Value>> {
-    // This built-in setup test verifies repositories within one saved installation.
-    if entry.id != "github" || operation != "setup_repositories" {
-        return Ok(None);
-    }
-    let items = result
-        .get("items")
-        .and_then(Value::as_array)
-        .context("missing verified inventory")?;
-    let repositories = items
-        .iter()
-        .take(30)
-        .map(|item| {
-            item["full_name"]
-                .as_str()
-                .context("missing repository name")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some(json!({
-        "ok": true,
-        "repositories": repositories,
-        "possibly_more": result.get("cursor").is_some()
-    })))
 }
 
 fn refused(e: ApiError) -> Refused {
@@ -459,22 +421,6 @@ pub(super) async fn connect(
             )
             .await?
         }
-        "github_app" | "github_oauth" => {
-            oauth::begin_github(
-                app.clone(),
-                headers,
-                oauth::GithubStart {
-                    revision,
-                    owner: checked
-                        .values
-                        .get("owner")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                },
-                Some(choice.id == "github_app"),
-            )
-            .await?
-        }
         _ => return Err(Error::Inactive.into()),
     };
     let url = url::Url::parse(result["url"].as_str().ok_or_else(settings::stale)?)
@@ -507,7 +453,7 @@ pub(super) async fn start(
         .entry(&plugin)
         .ok_or_else(settings::stale)?;
     let url:Option<String>=sqlx::query_scalar("SELECT p->>'url' FROM (
-        SELECT CASE $1::text WHEN $4 THEN linear_authorization WHEN 'github' THEN github_authorization END p,w.revision
+        SELECT CASE $1::text WHEN $4 THEN linear_authorization END p,w.revision
         FROM dashboard_session s JOIN workspace w USING(team_id,generation) WHERE s.id=$2) d
         WHERE p->>'state'=$3 AND (p->>'expires')::bigint>extract(epoch from now()) AND (p->>'revision')::bigint=revision")
         .bind(plugin).bind(session.id).bind(state).bind(paired::id()).fetch_optional(&app.db).await?;

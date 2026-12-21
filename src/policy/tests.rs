@@ -25,7 +25,6 @@ fn channel(channel: &str, scope_revision: i64) -> Workspace {
         reply_mode: "mentions".into(),
         new_channel_mode: "mentions".into(),
         new_channel_mode_locked: false,
-        github_owner: String::new(),
         datadog_site: "datadoghq.eu".into(),
         pending_sources: vec![],
         grants: Default::default(),
@@ -179,12 +178,15 @@ fn grants_approved_after_admission_never_widen_a_run() {
     let job = run(&w);
     let mut wider = w.clone();
     wider.linear_writes = true;
-    wider.github_owner = "acme".into();
-    let wider = granted(wider);
+    let mut wider = granted(wider);
+    // A connection approved for another plugin after admission.
+    let mut added = wider.grants.0[0].clone();
+    added.plugin = "app_fixture".into();
+    wider.grants.0.push(added);
     assert_eq!(read(&wider, &job, "linear"), "shared_channel");
     let write = Request::plugin(&job, "linear", Access::Write);
     assert_eq!(reason(&wider, &write), "target");
-    assert_eq!(read(&wider, &job, "github"), "target");
+    assert_eq!(read(&wider, &job, "app_fixture"), "target");
     // A run is never widened by a forged snapshot either: grants it names
     // must be live and approved.
     let mut forged = run(&w);
@@ -193,8 +195,8 @@ fn grants_approved_after_admission_never_widen_a_run() {
         .as_mut()
         .unwrap()
         .0
-        .push(wider.grant("github", Access::Read).unwrap().clone());
-    assert_eq!(read(&w, &forged, "github"), "target");
+        .push(wider.grant("app_fixture", Access::Read).unwrap().clone());
+    assert_eq!(read(&w, &forged, "app_fixture"), "target");
 }
 
 #[test]
@@ -242,10 +244,9 @@ fn actor_thread_audience_and_pause_checks_still_apply() {
 fn legacy_columns_are_visible_only_with_an_approved_grant() {
     let mut w = channel("C1", 1);
     w.linear_writes = true;
-    w.github_owner = "acme".into();
-    w.pending_sources = vec!["github".into(), "sentry".into()];
+    w.pending_sources = vec!["sentry".into()];
     let w = granted(w).for_channel();
-    assert!(w.github_owner.is_empty() && w.project_id.is_empty() && w.org.is_empty());
+    assert!(w.project_id.is_empty() && w.org.is_empty());
     assert_eq!(w.linear_scope, "workspace");
     assert!(w.linear_writes && !w.datadog_site.is_empty());
 }

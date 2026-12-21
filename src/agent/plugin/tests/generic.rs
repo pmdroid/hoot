@@ -458,3 +458,41 @@ fn the_sdk_invocation_example_is_a_host_invocation() {
     extra["code"] = json!("x");
     assert!(serde_json::from_value::<Invocation>(extra).is_err());
 }
+
+/// Moved from the retired GitHub plugin tests: grant changes between the
+/// offer and the call, and a grant whose bundle is gone.
+#[tokio::test]
+async fn access_revoked_after_the_offer_is_terminal_on_any_instance() {
+    let offer = Arc::new(catalog(&memo()).offer(&live()));
+    for revoked in [workspace(), {
+        let mut w = live();
+        w.grants.0.iter_mut().for_each(|g| g.approved = false);
+        w.for_channel()
+    }] {
+        let (host, result) = run(
+            &offer,
+            revoked,
+            "memo_fixture_count_words",
+            json!({"text":"a b"}),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(host.failure.get(), Some(&Failure::Revoked));
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn an_absent_bundle_never_offers_source_access() {
+    let memo_names = |offer: &Offer| {
+        names(offer)
+            .into_iter()
+            .filter(|n| n.starts_with("memo_fixture_"))
+            .count()
+    };
+    assert!(memo_names(&catalog(&memo()).offer(&live())) > 0);
+    // A live grant for a plugin missing from the manifest offers nothing.
+    let offer = super::catalog(&manifest()).offer(&live());
+    assert_eq!(memo_names(&offer), 0);
+    assert!(!offer.guidance().contains("Memo fixture"));
+}

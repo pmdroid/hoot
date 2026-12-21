@@ -3,7 +3,6 @@ import { accessManifest, credential, defineAccess, DESTINATION_ORIGIN, http } fr
 import { defineHttpPlugin } from "./index";
 import fixtures, { keys, oauth, signed } from "./fixtures/http/access";
 import planner from "./fixtures/http/index";
-import githubAccess from "../../plugins/github/access";
 
 const API = "https://api.fixture.example";
 const declare = (operations: Record<string, any>, origins = [API]) =>
@@ -159,37 +158,6 @@ test("exhausted_header must be a private x- header name", () => {
   expect(app("x-ratelimit-remaining").connection?.exhausted_header).toBe("x-ratelimit-remaining");
   for (const bad of ["ratelimit-remaining", "x", "x-", "x bad", "x_header"])
     expect(() => app(bad)).toThrow("shared connection");
-});
-
-test("the GitHub declaration requests only the optional permissions each operation needs", () => {
-  const operations = Object.keys(githubAccess.operations!);
-  const extra = githubAccess.connection!.exchange_extra!;
-  expect(Object.keys(extra).sort()).toEqual([
-    "attempt",
-    "deployment_statuses",
-    "deployments",
-    "environments",
-    "job",
-    "jobs",
-    "run",
-    "runs",
-    "statuses",
-    "workflows",
-  ]);
-  for (const name of Object.keys(extra)) {
-    expect(operations).toContain(name);
-    const permission =
-      name === "statuses"
-        ? "statuses"
-        : name === "deployments" || name === "deployment_statuses"
-          ? "deployments"
-          : "actions";
-    expect(extra[name]).toEqual({ permissions: { [permission]: "read" } });
-  }
-  expect(githubAccess.connection!.exchange_body).toEqual({
-    permissions: { contents: "read", issues: "read", pull_requests: "read", checks: "read" },
-  });
-  expect(githubAccess.connection!.exhausted_header).toBe("x-ratelimit-remaining");
 });
 
 test("origins must be bare HTTPS origins and cover every operation", () => {
@@ -564,14 +532,15 @@ test("hosted MCP pins transport, tool and regional read origins", async () => {
   });
   expect(mcp.listTools("next").body.params).toMatchObject({ cursor: "next" });
   expect(mcp.listTools().body.params).not.toHaveProperty("cursor");
-  const { version, ...base } = githubAccess;
+  // A shared connection with a host-exchanged credential takes MCP reads only.
+  const { version, ...base } = signed;
   expect(version).toBe(1);
   const app = (access: "read" | "write") =>
     defineAccess({
       ...base,
       operations: {
-        ...githubAccess.operations,
-        lookup: http.mcp(access, githubAccess.origins[0], "/mcp", { mcpTool: "lookup" }),
+        ...signed.operations,
+        lookup: http.mcp(access, signed.origins[0], "/mcp", { mcpTool: "lookup" }),
       },
     });
   expect(app("read").operations.lookup.access).toBe("read");

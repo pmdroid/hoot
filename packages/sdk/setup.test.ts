@@ -18,7 +18,7 @@ import github from "./fixtures/setup/github";
 import plugin from "./fixtures/setup/index";
 import options from "./fixtures/setup/options.json";
 import linear from "../../plugins/linear/auth";
-import { installation, user } from "../../plugins/github/auth";
+import { installation, user } from "./fixtures/setup/github-auth";
 
 const dir = import.meta.dir;
 const root = resolve(dir, "../..");
@@ -510,10 +510,11 @@ test("option sources and tests reference planner operations like tool calls do",
 
 test("credential forms are discovered from reviewed plugins/<id>/auth.ts files", async () => {
   const forms = await authForms();
-  expect(forms.map((f) => f.id)).toEqual(["github_oauth", "github_app", "linear"]);
+  expect(forms.map((f) => f.id)).toEqual(["linear"]);
   expect(forms).toContain(linear);
-  expect(forms).toContain(user);
-  expect(forms).toContain(installation);
+  // Fixture forms outside plugins/ are never discovered.
+  expect(forms).not.toContain(user);
+  expect(forms).not.toContain(installation);
   // The build script writes exactly what discovery finds.
   const out = `${Bun.env.TMPDIR ?? "/tmp"}/hoot-auth-${process.pid}.json`;
   const run = Bun.spawnSync(["bun", "packages/sdk/auth-build.ts", out], { cwd: root });

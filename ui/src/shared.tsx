@@ -15,7 +15,6 @@ export const names = {
   openrouter: "OpenRouter",
   sentry: "Sentry",
   linear: "Linear",
-  github: "GitHub",
   datadog: "Datadog",
 };
 export function sourceName(s: Source) {
@@ -23,18 +22,6 @@ export function sourceName(s: Source) {
   return s.org + " / " + s.project + " · " + s.environment;
 }
 export function Mark({ name, size = 32 }: { name: string; size?: number }) {
-  if (name === "github")
-    return (
-      <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
-        <rect width="32" height="32" rx="9" fill="#211c38" />
-        <g stroke="white" strokeWidth="2" fill="none">
-          <circle cx="10" cy="8" r="2.5" />
-          <circle cx="10" cy="24" r="2.5" />
-          <circle cx="22" cy="8" r="2.5" />
-          <path d="M10 11v10m12-10v1q0 5-6 5t-6 4" />
-        </g>
-      </svg>
-    );
   if (name === "apps")
     return (
       <svg
@@ -240,38 +227,31 @@ export function Notice({
 
 export function Preview() {
   const {
-    settings: { sentry, linear, datadog, github },
+    settings: { sentry, linear, datadog },
   } = useDashboard();
   const scope =
     sentry && sentry.project !== "*" ? " in " + sentry.project + " · " + sentry.environment : "";
   const messages =
-    !sentry && github
+    !sentry && linear
       ? [
-          ["Alex", "@Hoot is PR 42 ready?"],
-          ["Hoot", "The build passed, but the integration test failed."],
-          ["Sam", "What changed?"],
-          ["Hoot", "The PR updates checkout validation."],
+          ["Alex", "@Hoot linear ENG-42"],
+          ["Hoot", "ENG-42 · Checkout timeout is in progress."],
+          ["Sam", "Is it finished?"],
+          ["Hoot", "No. Linear still shows In Progress."],
         ]
-      : !sentry && linear
+      : !sentry && datadog
         ? [
-            ["Alex", "@Hoot linear ENG-42"],
-            ["Hoot", "ENG-42 · Checkout timeout is in progress."],
-            ["Sam", "Is it finished?"],
-            ["Hoot", "No. Linear still shows In Progress."],
+            ["Alex", "@Hoot datadog"],
+            ["Hoot", "The checkout monitor is in Alert."],
+            ["Sam", "Does that cover the last hour?"],
+            ["Hoot", "That is its current state only."],
           ]
-        : !sentry && datadog
-          ? [
-              ["Alex", "@Hoot datadog"],
-              ["Hoot", "The checkout monitor is in Alert."],
-              ["Sam", "Does that cover the last hour?"],
-              ["Hoot", "That is its current state only."],
-            ]
-          : [
-              ["Alex", "@Hoot sentry 30m"],
-              ["Hoot", "Sentry recorded a timeout" + scope + " in the last 30 minutes."],
-              ["Sam", "How many times did it happen?"],
-              ["Hoot", "Sentry counted seven occurrences in that window."],
-            ];
+        : [
+            ["Alex", "@Hoot sentry 30m"],
+            ["Hoot", "Sentry recorded a timeout" + scope + " in the last 30 minutes."],
+            ["Sam", "How many times did it happen?"],
+            ["Hoot", "Sentry counted seven occurrences in that window."],
+          ];
   return (
     <aside className="panel preview stack">
       <div className="row">
@@ -293,9 +273,7 @@ export function Preview() {
           <div className="tight">
             <strong>{who}</strong>
             <p>{text}</p>
-            {i === 1 && (sentry || (!linear && !datadog && !github)) && (
-              <small>Sentry · Example issue</small>
-            )}
+            {i === 1 && (sentry || (!linear && !datadog)) && <small>Sentry · Example issue</small>}
           </div>
         </div>
       ))}

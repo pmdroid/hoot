@@ -36,8 +36,7 @@ const MAX_DETAIL: usize = 300;
 /// plugins: it maps the operation to an approved destination and attaches
 /// the credential. `credentials` are the API key fields of the active auth
 /// choice when the host holds them, or the unsaved fields under test; for
-/// OAuth and GitHub App choices it is `None` and the reader uses the stored
-/// grant. Errors must not echo provider responses.
+/// OAuth choices it is `None` and the reader uses the stored grant. Errors must not echo provider responses.
 #[async_trait]
 pub trait Reads: Send + Sync {
     /// A shared connection can require several broker reads before projection.
@@ -662,11 +661,6 @@ impl Host<'_> {
             return Err(Error::Bad("No accessible resources were found."));
         }
         let Some(fields) = unsaved else {
-            if let Some(inventory) = super::shared::inventory(entry, &operation, &result)
-                .map_err(|_| Error::Unavailable)?
-            {
-                return Ok(inventory);
-            }
             return Ok(json!({"ok": true}));
         };
         let id = self
@@ -888,7 +882,7 @@ impl Host<'_> {
     }
 
     /// Delete this connection's settings, setup secrets and API keys. OAuth
-    /// grants and GitHub installations keep their own disconnect flow.
+    /// grants keep their own disconnect flow.
     pub async fn disconnect(
         &self,
         who: &Who<'_>,
