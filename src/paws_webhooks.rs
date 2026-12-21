@@ -5,15 +5,13 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
 };
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{env, time::Duration};
+use std::time::Duration;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -53,44 +51,6 @@ impl Settings {
             hash.update(part.as_bytes());
         }
         format!("{:x}", hash.finalize())
-    }
-
-    pub(crate) fn load() -> Result<Option<Self>> {
-        let Some(subscription) = env::var_os("HOOT_PAWS_WEBHOOK_SUBSCRIPTION") else {
-            return Ok(None);
-        };
-        let subscription = subscription
-            .into_string()
-            .ok()
-            .context("invalid subscription")?;
-        let workspace = env::var("HOOT_PAWS_WEBHOOK_WORKSPACE")?;
-        let project = env::var("HOOT_PAWS_WEBHOOK_PROJECT")?;
-        let origin = env::var("HOOT_PAWS_WEBHOOK_ORIGIN")?;
-        let url = url::Url::parse(&origin).map_err(|_| anyhow::anyhow!("invalid Paws origin"))?;
-        ensure!(
-            opaque(&subscription)
-                && opaque(&workspace)
-                && opaque(&project)
-                && url.scheme() == "https"
-                && url.origin().ascii_serialization() == origin,
-            "invalid Paws webhook configuration"
-        );
-        let path =
-            env::var_os("HOOT_PAWS_WEBHOOK_KEY_FILE").context("missing Paws webhook key file")?;
-        let file = std::fs::File::open(path)
-            .map_err(|_| anyhow::anyhow!("could not open Paws webhook key file"))?;
-        let mut bytes = Zeroizing::new(Vec::new());
-        use std::io::Read;
-        file.take(67).read_to_end(&mut bytes)?;
-        let key = std::str::from_utf8(&bytes)?.trim_end_matches(['\n', '\r']);
-        ensure!(hex(key, 64), "invalid Paws webhook signing key");
-        Ok(Some(Self {
-            subscription,
-            workspace,
-            project: Some(project),
-            origin,
-            key: Zeroizing::new(key.to_owned()),
-        }))
     }
 }
 
@@ -257,23 +217,7 @@ fn validate(s: &Settings, event: &Envelope) -> Result<EventData> {
 }
 
 pub(crate) fn routes() -> Router<App> {
-    Router::new()
-        .route(
-            "/api/integrations/paws/v1/webhooks",
-            post(receive).layer(DefaultBodyLimit::max(LIMIT)),
-        )
-        .merge(setup::routes())
-}
-
-async fn receive(
-    State(app): State<App>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, ApiError> {
-    let Some(s) = &app.paws_notifications else {
-        return Ok(StatusCode::NOT_FOUND.into_response());
-    };
-    receive_for(&app, s, headers, body, true).await
+    setup::routes()
 }
 
 async fn receive_for(
@@ -342,11 +286,6 @@ pub async fn run(app: App, mut stop: tokio::sync::watch::Receiver<()>) {
         tokio::select! {
             _ = stop.changed() => break,
             _ = ticks.tick() => {
-                if let Some(settings) = &app.paws_notifications
-                    && handoff_origin::drain(&app, settings, None).await.is_err()
-                {
-                    tracing::warn!(event="paws.notice", reason="handoff_origin_processing_failed");
-                }
                 if setup::drain(&app).await.is_err() {
                     tracing::warn!(event="paws.notice", reason="installed_binding_processing_failed");
                 }
@@ -386,8 +325,7 @@ mod tests {
 
     #[tokio::test]
     async fn unconfigured_worker_stays_supervised_until_shutdown() {
-        let mut app = crate::fixtures::offline_app();
-        app.paws_notifications = None;
+        let app = crate::fixtures::offline_app();
         let (stop, receiver) = tokio::sync::watch::channel(());
         let mut workers = tokio::task::JoinSet::new();
         workers.spawn(run(app, receiver));
@@ -532,22 +470,29 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn signed_event_survives_retry_and_cannot_notify_without_local_origin(db: sqlx::PgPool) {
-        let mut app = crate::fixtures::app(db).await;
-        app.paws_notifications = Some(std::sync::Arc::new(settings()));
-        let s = app.paws_notifications.as_ref().unwrap();
+    async fn signed_event_survives_retry_on_the_paired_receiver(db: sqlx::PgPool) {
+        let app = crate::fixtures::app(db).await;
+        let settings = settings();
+        let s = &settings;
+        let binding = setup::paired_origin_fixture(&app, s).await;
         let event = issue_event();
         let now = chrono::Utc::now().timestamp();
         let id = event["id"].as_str().unwrap();
         let body = serde_json::to_vec(&event).unwrap();
         let request = |body: Vec<u8>, headers: HeaderMap| {
-            let mut req = Request::post("/api/integrations/paws/v1/webhooks")
+            let mut req = Request::post(format!("/api/integrations/paws/v1/webhooks/{binding}"))
                 .body(Body::from(body))
                 .unwrap();
             *req.headers_mut() = headers;
             req
         };
         let router = crate::web::router(app.clone());
+        // The receiver that environment variables used to configure is gone.
+        let unpaired = Request::post("/api/integrations/paws/v1/webhooks")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        let out = router.clone().oneshot(unpaired).await.unwrap();
+        assert_eq!(out.status(), StatusCode::NOT_FOUND);
         for _ in 0..2 {
             let headers = signed(s, id, &body, now);
             let out = router

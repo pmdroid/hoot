@@ -175,9 +175,6 @@ pub(crate) async fn status(
     app: &App,
     target: &Target,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if app.paws_notifications.is_some() {
-        return Ok(Json(json!({"state":"server_managed"})));
-    }
     let state: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT CASE WHEN b.subscription IS NULL THEN 'pending' ELSE 'connected' END,
                 b.project_id
@@ -228,12 +225,6 @@ pub(crate) async fn redeem(
     target: Target,
     token: Zeroizing<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if app.paws_notifications.is_some() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "Disable the environment-configured Paws webhook before connecting it in Hoot.",
-        ));
-    }
     let workspace =
         setup_workspace(&token).ok_or_else(|| ApiError::bad("Enter a valid Paws setup code."))?;
     let origin = &target.origin;
@@ -397,9 +388,6 @@ async fn receiver(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    if app.paws_notifications.is_some() {
-        return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
-    }
     let Some(binding) = load(&app, id).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
@@ -443,10 +431,6 @@ pub(super) struct CurrentOriginBinding {
 }
 
 pub(super) async fn current_binding(app: &App, id: Uuid) -> Result<CurrentOriginBinding> {
-    anyhow::ensure!(
-        app.paws_notifications.is_none(),
-        "use a paired notification binding"
-    );
     let binding = load(app, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("notification binding is unavailable"))?;
@@ -483,9 +467,6 @@ pub(super) async fn paired_origin_fixture(app: &App, s: &Settings) -> Uuid {
     id
 }
 pub(super) async fn drain(app: &App) -> Result<()> {
-    if app.paws_notifications.is_some() {
-        return Ok(());
-    }
     let query = current_query("b.subscription IS NOT NULL");
     let bindings: Vec<Binding> = sqlx::query_as(&query)
         .bind(&app.config.team_id)
@@ -497,7 +478,7 @@ pub(super) async fn drain(app: &App) -> Result<()> {
             == callback(app, binding.id).map_err(|_| anyhow::anyhow!("callback changed"))?
             && let Some(s) = binding.active(app)?
         {
-            handoff_origin::drain(app, &s, Some(binding.id)).await?;
+            handoff_origin::drain(app, &s, binding.id).await?;
         }
     }
     Ok(())
