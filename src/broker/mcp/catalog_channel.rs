@@ -144,14 +144,14 @@ impl LiveRun {
             return Ok(vec![]);
         }
         Ok(sqlx::query_as(
-            "SELECT o.id AS opt_in,a.id AS approval,a.plugin_id AS plugin,a.connection_id AS connection,
-                    a.fingerprint,a.endpoint,a.credential_revision
-             FROM mcp_catalog_run_reads p JOIN mcp_catalog_channel_reads o ON o.id=p.opt_in_id
-             JOIN mcp_tool_catalog_approvals_current() a ON a.id=o.approval_id
-             WHERE p.run_id=$1 AND o.team_id=$2 AND o.generation=$3 AND o.channel=$4
-               AND o.scope_revision=$5 ORDER BY a.plugin_id LIMIT 33",
-        ).bind(job.id).bind(&job.team_id).bind(job.generation).bind(&job.channel).bind(job.scope_revision)
-            .fetch_all(&app.db).await?)
+            "SELECT opt_in,approval,plugin,connection,fingerprint,endpoint,credential_revision
+             FROM public.hoot_mcp_catalog_run_pins($1,$2,$3,NULL)",
+        )
+        .bind(job.id)
+        .bind(job.token)
+        .bind(job.stage.as_str())
+        .fetch_all(&app.db)
+        .await?)
     }
 
     pub(crate) async fn offers(&self) -> Result<Vec<(Scope, Tool)>> {
@@ -161,7 +161,7 @@ impl LiveRun {
             let scope = pin.scope(job);
             if self.current(&scope).await?.is_some() {
                 tools.extend(
-                    catalog_runtime::descriptors(app, self, &scope)
+                    catalog_runtime::descriptors(app, job, self, &scope)
                         .await?
                         .into_iter()
                         .map(|t| (scope.clone(), t)),
@@ -236,31 +236,25 @@ impl ChannelAccess for LiveRun {
 }
 
 pub(crate) async fn record_read(app: &App, job: &Job, scope: &Scope) -> Result<()> {
-    let saved = sqlx::query(
-        "INSERT INTO mcp_catalog_delivery_reads(run_id,opt_in_id)
-         SELECT r.id,p.opt_in_id FROM queue_runs r JOIN mcp_catalog_run_reads p ON p.run_id=r.id
-         WHERE r.id=$1 AND r.token=$2 AND p.opt_in_id=$3 AND r.stage='read'
-           AND r.lease_until>clock_timestamp() AND r.expires_at>clock_timestamp()
-         ON CONFLICT(run_id,opt_in_id) DO UPDATE SET opt_in_id=excluded.opt_in_id",
-    )
-    .bind(job.id)
-    .bind(job.token)
-    .bind(scope.opt_in)
-    .execute(&app.db)
-    .await?;
-    ensure!(
-        saved.rows_affected() == 1,
-        "MCP read lost its current run opt-in"
-    );
+    let saved: bool = sqlx::query_scalar("SELECT public.hoot_record_mcp_catalog_read($1,$2,$3)")
+        .bind(job.id)
+        .bind(job.token)
+        .bind(scope.opt_in)
+        .fetch_one(&app.db)
+        .await?;
+    ensure!(saved, "MCP read lost its current run opt-in");
     Ok(())
 }
 
 pub(crate) async fn check_delivery(app: &App, job: &Job) -> Result<()> {
-    let used: Vec<Uuid> =
-        sqlx::query_scalar("SELECT opt_in_id FROM mcp_catalog_delivery_reads WHERE run_id=$1")
+    let used: Option<Vec<Uuid>> =
+        sqlx::query_scalar("SELECT public.hoot_mcp_catalog_delivery_reads($1,$2,$3)")
             .bind(job.id)
-            .fetch_all(&app.db)
+            .bind(job.token)
+            .bind(job.stage.as_str())
+            .fetch_one(&app.db)
             .await?;
+    let used = used.ok_or_else(|| anyhow::anyhow!("MCP receipt lost its current run lease"))?;
     if used.is_empty() {
         return Ok(());
     }

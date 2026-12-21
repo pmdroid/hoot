@@ -40,12 +40,46 @@ VALUES ('00000000-0000-0000-0000-000000000001','McpCatalogTest',1,'C1','1.0',3,'
 INSERT INTO mcp_catalog_channel_reads(id,team_id,generation,channel,scope_revision,approval_id,actor)
 VALUES ('10000000-0000-0000-0000-000000000001','McpCatalogTest',1,'C1',3,
  '11111111-1111-4111-8111-111111111111','fixture-admin');
+CREATE ROLE hoot_catalog_worker NOLOGIN;
+GRANT USAGE ON SCHEMA public TO hoot_catalog_worker;
+GRANT SELECT,INSERT,UPDATE ON queue_runs TO hoot_catalog_worker;
+GRANT SELECT,INSERT ON plugin_pins TO hoot_catalog_worker;
+GRANT SELECT ON channel_workspace,plugin_installations TO hoot_catalog_worker;
+SET LOCAL ROLE hoot_catalog_worker;
 INSERT INTO queue_runs(id,team_id,generation,channel,root,scope_revision,actor,ts,text,cutoff,
- model_revision,model,tools,org,project,project_id,environment)
+ model_revision,model,tools,org,project,project_id,environment,token,lease_until)
 VALUES ('00000000-0000-0000-0000-000000000002','McpCatalogTest',1,'C1','1.0',3,'U1','2.0','New',2,
-0,'example/model',true,'','','','');
-INSERT INTO mcp_catalog_delivery_reads(run_id,opt_in_id)
-VALUES ('00000000-0000-0000-0000-000000000002','10000000-0000-0000-0000-000000000001');
+0,'example/model',true,'','','','','50000000-0000-0000-0000-000000000002',now()+interval '5 minutes');
+DO $worker$
+DECLARE
+    run_id constant uuid := '00000000-0000-0000-0000-000000000002';
+    lease_token constant uuid := '50000000-0000-0000-0000-000000000002';
+    pin_id constant uuid := '10000000-0000-0000-0000-000000000001';
+BEGIN
+    ASSERT current_user='hoot_catalog_worker';
+    ASSERT NOT has_table_privilege(current_user,'public.mcp_catalog_run_reads','SELECT');
+    ASSERT NOT has_table_privilege(current_user,'public.mcp_catalog_delivery_reads','INSERT');
+    ASSERT NOT has_table_privilege(current_user,'public.mcp_tool_catalog_approvals','SELECT');
+    ASSERT NOT has_function_privilege(current_user,'public.hoot_pin_mcp_catalog_reads()','EXECUTE');
+    ASSERT NOT EXISTS(SELECT FROM public.hoot_mcp_catalog_run_pins(run_id,NULL,'read',pin_id));
+    ASSERT NOT EXISTS(SELECT FROM public.hoot_mcp_catalog_run_pins(run_id,lease_token,'send',NULL));
+    ASSERT (SELECT snapshot IS NULL FROM public.hoot_mcp_catalog_run_pins(run_id,lease_token,'read',NULL));
+    ASSERT (SELECT snapshot IS NOT NULL FROM public.hoot_mcp_catalog_run_pins(run_id,lease_token,'read',pin_id));
+    ASSERT public.hoot_mcp_catalog_delivery_reads(run_id,lease_token,'read')='{}'::uuid[];
+    ASSERT NOT public.hoot_record_mcp_catalog_read(run_id,NULL,pin_id);
+    ASSERT public.hoot_record_mcp_catalog_read(run_id,lease_token,pin_id);
+    ASSERT public.hoot_record_mcp_catalog_read(run_id,lease_token,pin_id);
+    ASSERT public.hoot_mcp_catalog_delivery_reads(run_id,lease_token,'read')=ARRAY[pin_id];
+    UPDATE queue_runs r SET stage='send',answer='fixture' WHERE r.id=run_id;
+    ASSERT NOT public.hoot_record_mcp_catalog_read(run_id,lease_token,pin_id);
+    ASSERT (SELECT snapshot IS NULL FROM public.hoot_mcp_catalog_run_pins(run_id,lease_token,'send',pin_id));
+    ASSERT public.hoot_mcp_catalog_delivery_reads(run_id,lease_token,'send')=ARRAY[pin_id];
+    UPDATE queue_runs r SET lease_until=now()-interval '5 minutes' WHERE r.id=run_id;
+    ASSERT NOT EXISTS(SELECT FROM public.hoot_mcp_catalog_run_pins(run_id,lease_token,'send',pin_id));
+    ASSERT public.hoot_mcp_catalog_delivery_reads(run_id,lease_token,'send') IS NULL;
+END
+$worker$;
+RESET ROLE;
 DO $$
 BEGIN
     ASSERT NOT EXISTS(SELECT FROM mcp_catalog_run_reads WHERE run_id='00000000-0000-0000-0000-000000000001');
