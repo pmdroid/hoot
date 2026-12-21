@@ -287,6 +287,186 @@ async fn slack_unlocked_member_guidance_requires_same_person(db: PgPool) -> Resu
     Ok(())
 }
 
+/// One rule decides who may change a channel's mode. A member who is not a
+/// Hoot admin gets the same refusal in the dashboard and in Slack for the same
+/// change, and an admin succeeds in both.
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn channel_mode_changes_need_an_admin_in_dashboard_and_slack(db: PgPool) -> Result<()> {
+    const DENIED: &str = crate::channels::MODE_ADMIN_ONLY;
+    let p = Pilot::new(db).await?;
+    let admin = auth::test_headers(&p.app, "U1").await;
+    let member = auth::test_headers(&p.app, "U2").await;
+    for (actor, is_admin) in [("U1", true), ("U2", false)] {
+        let mut db = p.app.db.acquire().await?;
+        assert_eq!(
+            crate::channels::may_change_mode(&mut db, "T1", actor).await?,
+            is_admin,
+            "incorrect role fixture for {actor}"
+        );
+    }
+    // A text-only route makes Slack use its fixed commands, with no model call.
+    p.configure(json!({"provider":"openrouter","model":"other/chat"}))
+        .await?;
+    let mode = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT reply_mode FROM channel_settings
+             WHERE team_id='T1' AND generation=1 AND channel='C1'",
+        )
+        .fetch_one(&p.app.db)
+    };
+    let seed = async |next: &str| -> Result<()> {
+        let seeded = sqlx::query(
+            "UPDATE channel_settings SET reply_mode=$1
+             WHERE team_id='T1' AND generation=1 AND channel='C1'",
+        )
+        .bind(next)
+        .execute(&p.app.db)
+        .await?;
+        assert_eq!(seeded.rows_affected(), 1);
+        Ok(())
+    };
+    let save = async |headers: &HeaderMap, change: Value| {
+        let detail = call(&p.app, headers, Method::GET, "/api/channels/C1", None)
+            .await
+            .1;
+        let mut body = change;
+        body["revision"] = detail["behavior_revision"].clone();
+        let (status, saved, _) = call(
+            &p.app,
+            headers,
+            Method::POST,
+            "/api/channels/C1/behavior",
+            Some(body),
+        )
+        .await;
+        (status, saved)
+    };
+    let slack_answer = async |id: uuid::Uuid| -> Result<String> {
+        Ok(
+            sqlx::query_scalar("SELECT coalesce(answer,'') FROM queue_runs WHERE id=$1")
+                .bind(id)
+                .fetch_one(&p.app.db)
+                .await?,
+        )
+    };
+
+    // The dashboard tells each viewer the truth before they try. The channel
+    // has no stored mode lock, and the member still cannot change the mode.
+    let (status, seen, _) = call(&p.app, &member, Method::GET, "/api/channels/C1", None).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert_eq!(seen["locks"]["mode"], false);
+    assert_eq!(seen["is_admin"], false);
+    assert_eq!(seen["can_edit_mode"], false);
+    assert_eq!(seen["capabilities"]["edit_mode"], false);
+    assert_eq!(seen["capabilities"]["stop_reading"], false);
+    assert_eq!(seen["can_edit_instructions"], true);
+    let (status, seen, _) = call(&p.app, &admin, Method::GET, "/api/channels/C1", None).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert_eq!(seen["can_edit_mode"], true);
+    assert_eq!(seen["capabilities"]["edit_mode"], true);
+    assert_eq!(seen["capabilities"]["stop_reading"], true);
+    let (status, list, _) = call(&p.app, &member, Method::GET, "/api/channels", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["channels"][0]["can_edit_mode"], false);
+
+    // Switch to Mentions (stop reading): refused for the member in both places.
+    seed("smart").await?;
+    let (status, refused) = save(&member, json!({"mode": "mentions"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], DENIED);
+    assert_eq!(mode().await?, "smart");
+    let asked = p.ask(1, "U2", "stop reading this channel").await?;
+    assert_eq!(slack_answer(asked).await?, DENIED);
+    assert_eq!(mode().await?, "smart");
+
+    // Switch to Smart: refused for the member in both places.
+    seed("mentions").await?;
+    let (status, refused) = save(&member, json!({"mode": "smart"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], DENIED);
+    let asked = p.ask(2, "U2", "follow this channel").await?;
+    let answer = slack_answer(asked).await?;
+    assert!(answer.contains("A Hoot admin"), "{answer}");
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT proposal IS NOT NULL FROM queue_runs WHERE id=$1")
+            .bind(asked)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    p.ask(3, "U2", &format!("confirm {asked}")).await?;
+    assert_eq!(mode().await?, "mentions");
+
+    // The sleep window is saved with the mode and follows the same rule. The
+    // member can still edit unlocked channel instructions.
+    let (status, refused) = save(&member, json!({"sleep_after_seconds": 3600})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], DENIED);
+    let (status, refused) = save(
+        &member,
+        json!({"mode": "smart", "instructions": "member note"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, saved) = save(&member, json!({"instructions": "member note"})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["instructions"], "member note");
+    assert_eq!(saved["mode"], "mentions");
+    assert_eq!(saved["sleep_after_seconds"], seen["sleep_after_seconds"]);
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT array_to_string(changed_fields,',') FROM channel_behavior_audit
+         WHERE channel='C1' ORDER BY revision",
+    )
+    .fetch_all(&p.app.db)
+    .await?;
+    assert_eq!(audited, ["instructions"]);
+
+    // An admin makes the same two changes in both places.
+    seed("smart").await?;
+    let (status, saved) = save(&admin, json!({"mode": "mentions"})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(mode().await?, "mentions");
+    seed("smart").await?;
+    p.ask(4, "U1", "stop reading this channel").await?;
+    assert_eq!(mode().await?, "mentions");
+
+    let (status, saved) = save(
+        &admin,
+        json!({"mode": "smart", "sleep_after_seconds": 3600}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["sleep_after_seconds"], 3600);
+    assert_eq!(mode().await?, "smart");
+    seed("mentions").await?;
+    let offered = p.ask(5, "U1", "follow this channel").await?;
+    assert_eq!(mode().await?, "mentions");
+    p.ask(6, "U1", &format!("confirm {offered}")).await?;
+    assert_eq!(mode().await?, "smart");
+
+    // Slack checks again when the change is confirmed: someone who stopped
+    // being an admin after the offer cannot commit it.
+    sqlx::query(
+        "INSERT INTO dashboard_admin(team_id, actor, name) VALUES ('T1','U2','Test admin')",
+    )
+    .execute(&p.app.db)
+    .await?;
+    seed("mentions").await?;
+    let offered = p.ask(7, "U2", "follow this channel").await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT proposal IS NOT NULL FROM queue_runs WHERE id=$1")
+            .bind(offered)
+            .fetch_one(&p.app.db)
+            .await?
+    );
+    sqlx::query("DELETE FROM dashboard_admin WHERE team_id='T1' AND actor='U2'")
+        .execute(&p.app.db)
+        .await?;
+    p.ask(8, "U2", &format!("confirm {offered}")).await?;
+    assert_eq!(mode().await?, "mentions");
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
 async fn guidance_applies_to_authorized_runs_and_refreshes(db: PgPool) -> Result<()> {

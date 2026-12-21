@@ -436,7 +436,7 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
                 "I’m already following this channel in Smart mode.".into(),
             ));
         }
-        if !is_admin(app, j).await? {
+        if !crate::channels::requester_may_change_mode(app, j).await? {
             return Ok(Some(
                 "A Hoot admin can ask me to follow this channel and confirm Smart mode.".into(),
             ));
@@ -459,8 +459,8 @@ pub async fn handle(app: &App, j: &Job) -> Result<Option<String>> {
         return stage(app, j, action, target).await.map(Some);
     }
     if !j.tools && stop_reading(text) {
-        if !is_admin(app, j).await? {
-            return Ok(Some(ADMIN_ONLY.into()));
+        if !crate::channels::requester_may_change_mode(app, j).await? {
+            return Ok(Some(crate::channels::MODE_ADMIN_ONLY.into()));
         }
         worker::authorized(app, j, &[Operation::Configure]).await?;
         return crate::channels::slack_stop_reading(app, j)

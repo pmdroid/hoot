@@ -696,7 +696,7 @@ Apply migration 0048 and reapply the runtime grants in **Prepare PostgreSQL** be
 
 ### Channel behavior, guidance and locks (0047)
 
-Apply additive migration 0047 with `hoot migrate` before starting the updated binary. It adds the behavior revision, sleeping Smart idle clock, per-field member-edit locks, encrypted channel instructions and workspace guidance, plus the content-free `channel_behavior_audit` table. Existing channel rows keep admin-only member-edit locks during the upgrade; newly activated channels start unlocked with that policy shown during setup. Reapply the runtime grants in **Prepare PostgreSQL** as the schema owner.
+Apply additive migration 0047 with `hoot migrate` before starting the updated binary. It adds the behavior revision, sleeping Smart idle clock, per-field member-edit locks, encrypted channel instructions and workspace guidance, plus the content-free `channel_behavior_audit` table. Existing channel rows keep admin-only member-edit locks during the upgrade; newly activated channels start unlocked with that policy shown during setup. Later versions let only Hoot admins change a channel’s participation whatever the stored mode lock says; the lock on channel instructions still applies. Reapply the runtime grants in **Prepare PostgreSQL** as the schema owner.
 
 Instructions and workspace guidance use the existing workspace encryption key and key ID with authenticated encryption. Raw tables, audit rows, queue proposals and logs contain ciphertext or changed field names, never instruction text. Keep backups and the key protected together. Changing the key without re-encrypting makes guidance unreadable.
 

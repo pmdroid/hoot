@@ -62,12 +62,13 @@ const test = base.extend<{
         instructions: currentMode === "locked",
       },
       capabilities: {
-        edit_mode: true,
+        edit_mode: currentMode === "admin",
         edit_instructions: currentMode !== "locked",
         edit_locks: currentMode === "admin",
         manage_access: currentMode === "admin",
       },
       is_admin: currentMode === "admin",
+      can_edit_mode: currentMode === "admin",
       can_manage_access: currentMode === "admin",
       instructions,
       workspace_guidance: { revision: 2, instructions: "Use the team runbook." },
@@ -261,11 +262,11 @@ const test = base.extend<{
           revision: number;
           mode?: string;
           instructions?: string;
-          locks?: { mode: boolean; instructions: boolean };
+          locks?: { mode?: boolean; instructions: boolean };
         };
         writes.push(body);
         if (body.locks) {
-          savedLocks = body.locks;
+          savedLocks = { mode: false, ...body.locks };
           revision += 1;
         }
         if (body.mode) revision += 1;
@@ -516,7 +517,7 @@ const test = base.extend<{
   },
 });
 
-test("member opens channel without settings, previews scope, saves and navigates tabs", async ({
+test("member opens channel without settings, saves instructions and navigates tabs", async ({
   page,
   writes,
 }) => {
@@ -525,13 +526,11 @@ test("member opens channel without settings, previews scope, saves and navigates
   await page.getByRole("link", { name: /#engineering/ }).click();
   await expect(page).toHaveURL(/channel=C123&tab=general/);
   await expect(page.getByRole("heading", { name: "#engineering" })).toBeVisible();
-  await page.getByLabel("Smart — sleeps after inactivity").check();
-  await expect(page.getByText(/Before saving:/)).toContainText("sleep after 7 inactive days");
   await page.getByLabel("Channel instructions").fill("😀");
   await expect(page.getByText("1 / 8,192 characters")).toBeVisible();
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(page.getByText("Changes saved.")).toBeVisible();
-  expect(writes).toContainEqual({ revision: 1, mode: "smart_sleeping", instructions: "😀" });
+  expect(writes).toContainEqual({ revision: 1, instructions: "😀" });
 
   await page.getByRole("link", { name: "Tools & access" }).click();
   await expect(page.locator(".access-list").getByText("Linear", { exact: true })).toBeVisible();
@@ -680,8 +679,13 @@ test("the unsaved dialog keeps focus and Escape returns it", async ({ page }) =>
   await expect(browse).toBeFocused();
 });
 
-test("supported participation modes round-trip", async ({ page, writes }) => {
-  await page.goto("/?channel=C123&tab=general");
+test("an admin previews scope and supported participation modes round-trip", async ({
+  page,
+  writes,
+}) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=admin");
+  await page.getByLabel("Smart — sleeps after inactivity").check();
+  await expect(page.getByText(/Before saving:/)).toContainText("sleep after 7 inactive days");
   for (const label of [
     "Smart — sleeps after inactivity",
     "Smart — always awake",
@@ -700,13 +704,40 @@ test("supported participation modes round-trip", async ({ page, writes }) => {
   ]);
 });
 
-test("a locked field stays read-only while an editable one saves", async ({ page, writes }) => {
-  await page.goto("/?channel=C123&tab=general&test-mode=locked");
-  await expect(page.getByLabel("Channel instructions")).toBeDisabled();
-  await page.getByLabel("Smart — always awake").check();
+test("participation is read-only for a member while instructions still save", async ({
+  page,
+  writes,
+}) => {
+  await page.goto("/?channel=C123&tab=general");
+  await expect(
+    page.getByText("Only a Hoot admin can change how Hoot participates in this channel."),
+  ).toBeVisible();
+  for (const label of [
+    "Mentions",
+    "Smart — sleeps after inactivity",
+    "Smart — always awake",
+    "Every conversation",
+  ]) {
+    await expect(page.getByLabel(label)).toBeDisabled();
+  }
+  await expect(page.getByLabel("Mentions")).toBeChecked();
+  await page.getByLabel("Channel instructions").fill("Keep answers short");
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(page.getByText("Changes saved.")).toBeVisible();
-  expect(writes).toEqual([{ revision: 1, mode: "smart" }]);
+  expect(writes).toEqual([{ revision: 1, instructions: "Keep answers short" }]);
+});
+
+test("a member with locked instructions can change nothing on General", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=locked");
+  await expect(page.getByLabel("Channel instructions")).toBeDisabled();
+  await expect(page.getByLabel("Smart — always awake")).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Save changes" })).toBeDisabled();
+});
+
+test("an admin is not told participation is admin-only", async ({ page }) => {
+  await page.goto("/?channel=C123&tab=general&test-mode=admin");
+  await expect(page.getByLabel("Smart — always awake")).toBeEnabled();
+  await expect(page.getByText(/Only a Hoot admin can change how Hoot participates/)).toHaveCount(0);
 });
 
 test("pausing one channel leaves the others active and can resume it", async ({ page, writes }) => {
@@ -1155,11 +1186,14 @@ test("channel general shows workspace guidance, member locks and channel informa
   await expect(info.getByText("Last engagement")).toBeVisible();
   await expect(info.getByRole("button", { name: "Copy channel ID" })).toBeVisible();
   await expect(page.locator("details, summary")).toHaveCount(0);
-  await page.getByRole("checkbox", { name: "Lock participation for members" }).check();
+  // Participation is always admin-only, so there is no separate lock to set.
+  await expect(page.getByRole("checkbox", { name: "Lock participation for members" })).toHaveCount(
+    0,
+  );
   await page.getByRole("checkbox", { name: "Lock channel instructions for members" }).check();
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(page.getByText("Changes saved.")).toBeVisible();
-  expect(writes).toEqual([{ revision: 1, locks: { mode: true, instructions: true } }]);
+  expect(writes).toEqual([{ revision: 1, locks: { instructions: true } }]);
 });
 
 test("channel members see reference information without admin lock controls", async ({ page }) => {

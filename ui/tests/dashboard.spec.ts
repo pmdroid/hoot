@@ -662,7 +662,7 @@ test("General saves new-channel defaults without editing existing channels", asy
 }) => {
   const defaults = { mode: "mentions", mode_locked: false };
   api.settings = { ...live, channel_defaults: defaults };
-  const changed = { mode: "smart_sleeping", mode_locked: true };
+  const changed = { mode: "smart_sleeping", mode_locked: false };
   api.expectPost(
     "settings/channel-defaults",
     { revision: live.revision, ...changed },
@@ -674,7 +674,13 @@ test("General saves new-channel defaults without editing existing channels", asy
   );
   await page.goto("/?settings=general");
   await page.getByRole("combobox", { name: "Default participation" }).selectOption(changed.mode);
-  await page.getByRole("combobox", { name: "Who can change participation?" }).selectOption("true");
+  // Participation is always admin-only, so the defaults offer no choice about it.
+  await expect(page.getByRole("combobox", { name: "Who can change participation?" })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByText(/Only Hoot admins can change a channel’s participation/),
+  ).toBeVisible();
   await page.getByRole("button", { name: "Save channel defaults" }).click();
   await expect(page.getByText("Channel defaults saved.")).toBeVisible();
   await expect(page.getByRole("combobox", { name: "Default participation" })).toHaveValue(

@@ -84,7 +84,7 @@ Choose an OpenRouter model with tool calling. Ask in your own words and follow u
 | `Can you draft a test ticket for that team?` | Use the thread context to propose a team issue. By default, the requester confirms before creation. |
 | `What’s the status of ENG-42?` | Look up a specific issue. |
 
-A text-only model can discuss shared evidence. It cannot initiate service reads. Replies address the participant under the original root. New channels default to **Mentions**. An admin can ask `@Hoot follow this channel` and confirm to enable **Smart**. In Smart mode eligible posts and replies go to OpenRouter even without a mention. Hoot decides when to join in. Any eligible member can say `stop reading this channel` to switch to mentions only. Upgrades preserve the existing setting. See [Slack response modes](docs/slack.md#work-in-a-shared-channel). A later question can see up to 12 prior confirmed turns from that root, within the input budget.
+A text-only model can discuss shared evidence. It cannot initiate service reads. Replies address the participant under the original root. New channels default to **Mentions**. An admin can ask `@Hoot follow this channel` and confirm to enable **Smart**. In Smart mode eligible posts and replies go to OpenRouter even without a mention. Hoot decides when to join in. A Hoot admin can say `stop reading this channel` to switch to mentions only. Only Hoot admins can change a channel’s mode, in Slack and in the dashboard; other members get an admin-only answer. Upgrades preserve the existing setting. See [Slack response modes](docs/slack.md#work-in-a-shared-channel). A later question can see up to 12 prior confirmed turns from that root, within the input budget.
 
 ### Agent loop and sessions
 

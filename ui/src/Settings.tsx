@@ -106,16 +106,7 @@ function GeneralSettings() {
           reason={!defaults ? "This server does not expose channel defaults." : undefined}
           onChange={(mode) => draft.setDraft({ ...draft.draft, mode })}
         />
-        <SelectRow
-          label="Who can change participation?"
-          value={String(draft.draft.mode_locked)}
-          options={[
-            { value: "false", label: "Channel members" },
-            { value: "true", label: "Workspace admins" },
-          ]}
-          disabled={busy || !defaults}
-          onChange={(locked) => draft.setDraft({ ...draft.draft, mode_locked: locked === "true" })}
-        />
+        <p>Only Hoot admins can change a channel’s participation, in the dashboard and in Slack.</p>
         <Notice error={error} />
         {defaults && (
           <SaveBar
