@@ -2,6 +2,7 @@
 //! The approved provider descriptor is host code, never plugin/user input.
 use super::*;
 use crate::broker::personal_oauth::{PersonalBinding, PersonalConsent, StartProof};
+use crate::oauth_flow::{self, Consent, PERSONAL, Presented, Redeem};
 use axum::{
     extract::{Path, Query},
     response::IntoResponse,
@@ -74,19 +75,16 @@ impl PersonalOAuthConfig {
     }
 
     fn authorization(&self, public_url: &str, proof: &StartProof) -> anyhow::Result<Url> {
-        let mut target = Url::parse(AUTHORIZE)?;
-        target
-            .query_pairs_mut()
-            .append_pair("client_id", &self.client_id)
-            .append_pair("redirect_uri", &self.redirect(public_url))
-            .append_pair("response_type", "code")
-            .append_pair("actor", "user")
-            .append_pair("scope", SCOPE)
-            .append_pair("prompt", "consent")
-            .append_pair("state", &proof.state)
-            .append_pair("code_challenge", &proof.challenge)
-            .append_pair("code_challenge_method", "S256");
-        Ok(target)
+        Ok(PERSONAL.authorization_url(Consent {
+            endpoint: Url::parse(AUTHORIZE)?,
+            client_id: &self.client_id,
+            redirect_uri: &self.redirect(public_url),
+            state: &proof.state,
+            scope: Some(SCOPE),
+            resource: None,
+            challenge: Some(&proof.challenge),
+            extra: &[],
+        }))
     }
 }
 
@@ -175,7 +173,7 @@ pub(super) async fn callback(
 }
 
 fn valid_token(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 4096 && value.bytes().all(|b| b.is_ascii_graphic())
+    PERSONAL.token.text.accepts(value)
 }
 
 #[derive(Deserialize)]
@@ -206,10 +204,16 @@ impl TokenResponse {
         actual.sort_unstable();
         ensure!(
             actual == ["issues:create", "read"]
-                && self.token_type.eq_ignore_ascii_case("bearer")
-                && self.expires_in > 60
-                && valid_token(&self.access_token)
-                && valid_token(&self.refresh_token),
+                && PERSONAL
+                    .token
+                    .admits(&Presented {
+                        token_type: Some(&self.token_type),
+                        access: &self.access_token,
+                        refresh: Some(&self.refresh_token),
+                        expires_in: Some(self.expires_in),
+                        scope: Some(&self.scope),
+                    })
+                    .is_ok(),
             "unexpected personal OAuth token"
         );
         now.checked_add((self.expires_in - 30).min(86_400))
@@ -276,7 +280,7 @@ async fn finish(
     let session = auth::member_session(app, headers, false).await?;
     let (state, code) = q.state.zip(q.code).ok_or_else(stale)?;
     let code = Zeroizing::new(code);
-    if !valid_token(&code) {
+    if !PERSONAL.accepts_code(&code) {
         return Err(stale());
     }
     let bound = binding(app, &session, provider);
@@ -295,13 +299,18 @@ async fn finish(
     let token: TokenResponse = response(
         app.http
             .post(TOKEN)
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("client_id", config.client_id.as_str()),
-                ("redirect_uri", uri.as_str()),
-                ("code", code.as_str()),
-                ("code_verifier", permit.verifier.as_str()),
-            ])
+            .form(&PERSONAL.token_form(
+                &oauth_flow::Client {
+                    id: &config.client_id,
+                    secret: None,
+                    resource: None,
+                },
+                &Redeem::Code {
+                    code: &code,
+                    redirect_uri: &uri,
+                    verifier: Some(&permit.verifier),
+                },
+            ))
             .send()
             .await
             .map_err(anyhow::Error::from)?,

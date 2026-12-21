@@ -4,9 +4,9 @@
 //! browser session, and commit a grant only with an exact fence match. Do not
 //! use the existing shared connection key or pass these values to plugins.
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
+
+use crate::oauth_flow::{PERSONAL, Pkce};
 
 const STATE_TTL: i64 = 600;
 
@@ -67,9 +67,11 @@ impl PersonalConsent {
         let expires_at = now
             .checked_add(STATE_TTL)
             .ok_or_else(|| anyhow::anyhow!("invalid consent clock"))?;
-        let state = Zeroizing::new(URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()));
-        let verifier = Zeroizing::new(URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>()));
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let state = Zeroizing::new(PERSONAL.state.mint());
+        let Pkce {
+            verifier,
+            challenge,
+        } = Pkce::new();
         Ok((
             Self {
                 state_digest: super::state_digest(&state),
@@ -95,7 +97,7 @@ impl PersonalConsent {
         now: i64,
     ) -> Result<ExchangePermit> {
         ensure!(
-            state.len() == 43
+            PERSONAL.state.accepts(state)
                 && self.state_digest == super::state_digest(state)
                 && &self.binding == binding
                 && self.browser_session == browser_session
@@ -130,6 +132,8 @@ impl ExchangePermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
 
     fn binding() -> PersonalBinding {
         PersonalBinding {
