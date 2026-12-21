@@ -15,6 +15,7 @@ mod approvals;
 mod channel_behavior;
 mod checkpoints;
 mod idle;
+mod native_exa;
 mod plans;
 mod projects;
 mod reviews;

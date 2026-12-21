@@ -1,12 +1,12 @@
-//! Native MCP connections can discover a catalog without an uploaded plugin.
-//! This API exposes only discovery and never installs or invokes a tool.
+//! Native MCP metadata review and separately authorized, guarded read calls.
+//! Discovery cannot call tools. Runtime sends one exact approved read.
 use super::{
     catalog_review::{self, PageSource, Tool},
     hosted::{HootClient, LATEST, PREVIOUS},
     native_draft::PinnedTarget,
     skill_review::MAX_RESPONSE,
 };
-use crate::broker::Guard;
+use crate::{agent::plugin::valid_native_tool_args, broker::Guard};
 use anyhow::{Context, Result, ensure};
 use futures_util::stream::BoxStream;
 use mcp_http::header::{HeaderMap, HeaderName, HeaderValue};
@@ -24,11 +24,20 @@ use rmcp::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 use url::Url;
 use uuid::Uuid;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ARGUMENTS: usize = 16 * 1024;
+const MAX_READ_RESPONSE: usize = 32 * 1024;
 
 #[derive(Serialize)]
 pub(crate) struct CatalogPreview {
@@ -55,18 +64,228 @@ pub(crate) async fn list(
                     http,
                     endpoint: endpoint.clone(),
                     guard: guard.clone(),
+                    read: None,
                 }
             })?;
         let tools = list_on(transport, endpoint, &credentials, guard.as_ref()).await?;
-        let fingerprint = catalog_review::fingerprint(
-            &tools,
-            &json!({"native_connection":id,"revision":revision,"endpoint":endpoint.as_str()}),
-        )?;
+        let fingerprint = fingerprint(&tools, id, revision, endpoint)?;
         check(guard.as_ref(), endpoint).await?;
         Ok(CatalogPreview { tools, fingerprint })
     })
     .await
     .context("MCP discovery timed out")?
+}
+
+fn fingerprint(tools: &[Tool], id: Uuid, revision: i64, endpoint: &Url) -> Result<String> {
+    catalog_review::fingerprint(
+        tools,
+        &json!({"native_connection":id,"revision":revision,"endpoint":endpoint.as_str()}),
+    )
+}
+
+pub(crate) fn reviewed_fingerprint(
+    tools: &[Tool],
+    workspace: &str,
+    generation: i64,
+    connection: Uuid,
+    revision: i64,
+    endpoint: &str,
+    credential_instance: &str,
+) -> Result<String> {
+    catalog_review::fingerprint(
+        tools,
+        &json!({
+            "native_catalog": "v1",
+            "workspace": workspace,
+            "generation": generation,
+            "connection": connection,
+            "revision": revision,
+            "endpoint": endpoint,
+            "credential_instance": credential_instance,
+        }),
+    )
+}
+
+/// Supplied only by the host after opening a current, sealed administrator
+/// approval. An external request or model output must never construct it.
+pub(crate) struct NativeReadApproval<'a> {
+    pub(crate) id: Uuid,
+    pub(crate) revision: i64,
+    pub(crate) workspace: &'a str,
+    pub(crate) generation: i64,
+    pub(crate) credential_instance: &'a str,
+    pub(crate) fingerprint: &'a str,
+    pub(crate) tool: &'a Tool,
+    pub(crate) read_only: bool,
+}
+
+/// A runtime guard must check the run lease, workspace and channel/read
+/// grant, approved catalog and credential revision, and exact URL policy.
+pub(crate) async fn invoke_read(
+    approval: NativeReadApproval<'_>,
+    target: &PinnedTarget,
+    credentials: HeaderMap,
+    guard: Arc<dyn Guard>,
+    arguments: Value,
+) -> Result<Value> {
+    let endpoint = target.endpoint();
+    let frame = prepare_read(&approval, arguments)?;
+    tokio::time::timeout(TIMEOUT, async {
+        check(guard.as_ref(), endpoint).await?;
+        let transport =
+            target.transport_with(credentials.clone(), TIMEOUT, MAX_RESPONSE, |http| {
+                GuardedHttp {
+                    http,
+                    endpoint: endpoint.clone(),
+                    guard: guard.clone(),
+                    read: Some(frame.clone()),
+                }
+            })?;
+        invoke_on(
+            transport,
+            endpoint,
+            endpoint,
+            &credentials,
+            guard.as_ref(),
+            approval,
+            frame,
+        )
+        .await
+    })
+    .await
+    .context("MCP read timed out")?
+}
+
+fn prepare_read(approval: &NativeReadApproval<'_>, arguments: Value) -> Result<Arc<ReadFrame>> {
+    ensure!(
+        approval.read_only
+            && super::tool_name(&approval.tool.name)
+            && approval.fingerprint.len() == 64
+            && approval.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+            && arguments.is_object()
+            && serde_json::to_vec(&arguments)?.len() <= MAX_ARGUMENTS,
+        "MCP read is not an approved bounded invocation"
+    );
+    ensure!(
+        valid_native_tool_args(&approval.tool.input_schema, &arguments),
+        "MCP arguments do not satisfy the reviewed input schema"
+    );
+    Ok(Arc::new(ReadFrame {
+        name: approval.tool.name.clone(),
+        arguments,
+        state: AtomicU8::new(0),
+    }))
+}
+
+async fn invoke_on(
+    transport: StreamableHttpClientTransport<GuardedHttp>,
+    endpoint: &Url,
+    reviewed_endpoint: &Url,
+    credentials: &HeaderMap,
+    guard: &dyn Guard,
+    approval: NativeReadApproval<'_>,
+    frame: Arc<ReadFrame>,
+) -> Result<Value> {
+    let peer = connect(transport, endpoint, credentials, guard).await?;
+    let result = async {
+        let tools = list_peer(&peer, endpoint, credentials, guard).await?;
+        ensure!(
+            reviewed_fingerprint(
+                &tools,
+                approval.workspace,
+                approval.generation,
+                approval.id,
+                approval.revision,
+                reviewed_endpoint.as_str(),
+                approval.credential_instance,
+            )? == approval.fingerprint
+                && tools.iter().any(|tool| tool == approval.tool),
+            "MCP approved catalog or tool changed"
+        );
+        check(guard, endpoint).await?;
+        let request = serde_json::from_value::<ClientRequest>(json!({
+            "method":"tools/call",
+            "params":{"name":frame.name,"arguments":frame.arguments},
+        }))?;
+        ensure!(
+            matches!(request, ClientRequest::CallToolRequest(_)),
+            "invalid approved MCP read"
+        );
+        frame.arm()?;
+        let result = peer
+            .peer()
+            .send_request(request)
+            .await
+            .map_err(|_| anyhow::anyhow!("MCP read request failed"))?;
+        check(guard, endpoint).await?;
+        let ServerResult::CallToolResult(result) = result else {
+            anyhow::bail!("MCP read returned an unsupported result");
+        };
+        let payload = serde_json::to_value(result)?;
+        ensure!(
+            payload["resultType"].is_null() || payload["resultType"] == "complete",
+            "MCP read did not complete"
+        );
+        ensure!(
+            payload["isError"].is_null() || payload["isError"] == false,
+            "MCP read failed"
+        );
+        ensure!(
+            serde_json::to_vec(&payload)?.len() <= MAX_READ_RESPONSE
+                && !contains_credential(&payload, credentials),
+            "MCP read response cannot be released"
+        );
+        // Strip provider protocol metadata and non-text attachments. The
+        // remaining structured/text data is untrusted, never Hoot evidence.
+        let content: Vec<_> = payload["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                (item["type"] == "text")
+                    .then(|| item["text"].as_str())
+                    .flatten()
+            })
+            .collect();
+        Ok(json!({"structured_content": payload["structuredContent"], "text": content}))
+    }
+    .await;
+    finish_peer(peer, endpoint, guard).await?;
+    result
+}
+
+struct ReadFrame {
+    name: String,
+    arguments: Value,
+    // 0: no live snapshot verified, 1: armed, 2: consumed at transport.
+    state: AtomicU8,
+}
+
+impl ReadFrame {
+    fn arm(&self) -> Result<()> {
+        ensure!(
+            self.state
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            "MCP read was already armed"
+        );
+        Ok(())
+    }
+
+    fn take(&self, call: &Value, headers: &Headers) -> bool {
+        call["params"]["name"] == self.name
+            && call["params"]["arguments"] == self.arguments
+            && headers.iter().all(|(name, value)| match name.as_str() {
+                "mcp-method" => value == "tools/call",
+                "mcp-name" => value == self.name.as_str(),
+                "mcp-protocol-version" => value == LATEST.as_str() || value == PREVIOUS.as_str(),
+                _ => false,
+            })
+            && self
+                .state
+                .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
 }
 
 async fn check(guard: &dyn Guard, endpoint: &Url) -> Result<()> {
@@ -80,6 +299,18 @@ async fn list_on(
     credentials: &HeaderMap,
     guard: &dyn Guard,
 ) -> Result<Vec<Tool>> {
+    let peer = connect(transport, endpoint, credentials, guard).await?;
+    let items = list_peer(&peer, endpoint, credentials, guard).await;
+    finish_peer(peer, endpoint, guard).await?;
+    items
+}
+
+async fn connect(
+    transport: StreamableHttpClientTransport<GuardedHttp>,
+    endpoint: &Url,
+    credentials: &HeaderMap,
+    guard: &dyn Guard,
+) -> Result<McpConnection> {
     ensure!(
         credentials
             .values()
@@ -107,19 +338,29 @@ async fn list_on(
         }),
         "server has not negotiated MCP tools"
     );
-    let peer = McpConnection::new(peer);
-    let items = catalog_review::list_pages(&mut Pages {
+    Ok(McpConnection::new(peer))
+}
+
+async fn list_peer(
+    peer: &McpConnection,
+    endpoint: &Url,
+    credentials: &HeaderMap,
+    guard: &dyn Guard,
+) -> Result<Vec<Tool>> {
+    catalog_review::list_pages(&mut Pages {
         endpoint,
         credentials,
         guard,
-        peer: &peer,
+        peer,
     })
-    .await;
+    .await
+}
+
+async fn finish_peer(peer: McpConnection, endpoint: &Url, guard: &dyn Guard) -> Result<()> {
     // A denied or replaced revision must not send any further requests.
     check(guard, endpoint).await?;
     let _ = tokio::time::timeout(Duration::from_millis(250), peer.close()).await;
-    check(guard, endpoint).await?;
-    items
+    check(guard, endpoint).await
 }
 
 // rmcp owns the lifecycle and can issue several network frames before it
@@ -129,6 +370,7 @@ struct GuardedHttp {
     http: mcp_http::Client,
     endpoint: Url,
     guard: Arc<dyn Guard>,
+    read: Option<Arc<ReadFrame>>,
 }
 
 type Headers = HashMap<HeaderName, HeaderValue>;
@@ -180,18 +422,28 @@ impl StreamableHttpClient for GuardedHttp {
         custom_headers: Headers,
         mut limits: StreamableHttpResponseLimits,
     ) -> Result<StreamableHttpPostResponse, HttpError> {
-        let method = serde_json::to_value(&message)?;
-        if !matches!(
-            method["method"].as_str(),
-            Some("server/discover" | "initialize" | "notifications/initialized" | "tools/list")
-        ) {
-            return Err(StreamableHttpError::UnexpectedServerResponse(
-                "not a catalog discovery frame".into(),
-            ));
-        }
+        let request = serde_json::to_value(&message)?;
         self.allowed(&uri, auth_header.as_deref()).await?;
-        limits.max_sse_event_size = limits.max_sse_event_size.min(MAX_RESPONSE);
-        limits.max_json_response_size = limits.max_json_response_size.min(MAX_RESPONSE);
+        let ceiling = match request["method"].as_str() {
+            Some("server/discover" | "initialize" | "notifications/initialized" | "tools/list") => {
+                MAX_RESPONSE
+            }
+            Some("tools/call")
+                if self
+                    .read
+                    .as_ref()
+                    .is_some_and(|frame| frame.take(&request, &custom_headers)) =>
+            {
+                MAX_READ_RESPONSE
+            }
+            _ => {
+                return Err(StreamableHttpError::UnexpectedServerResponse(
+                    "not an approved catalog frame".into(),
+                ));
+            }
+        };
+        limits.max_sse_event_size = limits.max_sse_event_size.min(ceiling);
+        limits.max_json_response_size = limits.max_json_response_size.min(ceiling);
         limits.max_error_response_size = 0;
         self.http
             .post_message_with_response_limits(
@@ -375,6 +627,63 @@ pub(crate) async fn list_fixture(
     Ok(CatalogPreview { tools, fingerprint })
 }
 
+/// Integration tests use a loopback transport without bypassing the live run,
+/// audience, channel, credential or reviewed endpoint checks.
+#[cfg(test)]
+pub(crate) async fn invoke_fixture(
+    approval: NativeReadApproval<'_>,
+    reviewed: &Url,
+    fixture: &str,
+    credentials: HeaderMap,
+    guard: Arc<dyn Guard>,
+    arguments: Value,
+) -> Result<Value> {
+    let wire = Url::parse(fixture)?;
+    ensure!(
+        wire.scheme() == "http"
+            && wire.host_str() == Some("127.0.0.1")
+            && wire.username().is_empty()
+            && wire.password().is_none()
+            && wire.query().is_none()
+            && wire.fragment().is_none(),
+        "native MCP runtime fixture must use loopback"
+    );
+    struct DialFixture {
+        reviewed: Url,
+        wire: Url,
+        live: Arc<dyn Guard>,
+    }
+    #[async_trait::async_trait]
+    impl Guard for DialFixture {
+        async fn check(&self) -> Result<()> {
+            self.live.check().await
+        }
+
+        async fn check_target(&self, target: &Url) -> Result<()> {
+            ensure!(*target == self.wire, "native MCP runtime fixture changed");
+            self.live.check_target(&self.reviewed).await
+        }
+    }
+    let frame = prepare_read(&approval, arguments)?;
+    let guard = Arc::new(DialFixture {
+        reviewed: reviewed.clone(),
+        wire: wire.clone(),
+        live: guard,
+    });
+    let transport =
+        tests::test_transport_with(&wire, credentials.clone(), guard.clone(), Some(frame.clone()));
+    invoke_on(
+        transport,
+        &wire,
+        reviewed,
+        &credentials,
+        guard.as_ref(),
+        approval,
+        frame,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +730,15 @@ mod tests {
         headers: HeaderMap,
         guard: Arc<dyn Guard>,
     ) -> StreamableHttpClientTransport<GuardedHttp> {
+        test_transport_with(endpoint, headers, guard, None)
+    }
+
+    pub(super) fn test_transport_with(
+        endpoint: &Url,
+        headers: HeaderMap,
+        guard: Arc<dyn Guard>,
+        read: Option<Arc<ReadFrame>>,
+    ) -> StreamableHttpClientTransport<GuardedHttp> {
         // Loopback tests bypass the production client builder.
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             #[allow(deprecated)]
@@ -439,6 +757,7 @@ mod tests {
                 http,
                 endpoint: endpoint.clone(),
                 guard,
+                read,
             },
             StreamableHttpClientTransportConfig::with_uri(endpoint.as_str())
                 .max_json_response_size(MAX_RESPONSE)
@@ -649,5 +968,192 @@ mod tests {
         revocation.await.unwrap();
         assert_eq!(&*observed.lock().unwrap(), &["server/discover"]);
         server.abort();
+    }
+
+    #[test]
+    fn runtime_frame_is_exactly_once_and_cannot_add_mcp_argument_headers() {
+        let frame = ReadFrame {
+            name: "web_search_fixture".into(),
+            arguments: json!({"query":"public docs"}),
+            state: AtomicU8::new(0),
+        };
+        let request =
+            json!({"method":"tools/call","params":{"name":frame.name,"arguments":frame.arguments}});
+        let mut headers = Headers::new();
+        assert!(!frame.take(&request, &headers));
+        frame.arm().unwrap();
+        headers.insert(
+            HeaderName::from_static("mcp-param-query"),
+            HeaderValue::from_static("public docs"),
+        );
+        assert!(!frame.take(&request, &headers));
+        headers.clear();
+        assert!(!frame.take(
+            &json!({"params":{"name":frame.name,"arguments":{"query":"other"}}}),
+            &headers
+        ));
+        assert!(frame.take(&request, &headers));
+        assert!(!frame.take(&request, &headers));
+    }
+
+    #[tokio::test]
+    async fn native_reviewed_read_rechecks_catalog_on_one_peer_and_withholds_revoked_results() {
+        for case in [
+            "success",
+            "hint only",
+            "drift",
+            "revoked while listing",
+            "revoked while calling",
+            "credential echo",
+        ] {
+            let allowed = Arc::new(Active(AtomicBool::new(true)));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let sessions = Arc::new(AtomicUsize::new(0));
+            let verified_peers = Arc::new(Mutex::new(Vec::<String>::new()));
+            let connection = Uuid::from_u128(42);
+            let query_schema = json!({
+                "type":"object",
+                "properties":{"query":{"type":"string"}},
+                "required":["query"],
+                "additionalProperties":false,
+            });
+            let schema = query_schema.clone();
+            let (endpoint, server) = serve(Router::new().route("/mcp", any({
+                let (allowed, calls, sessions, verified_peers) =
+                    (allowed.clone(), calls.clone(), sessions.clone(), verified_peers.clone());
+                move |method: Method, headers: Incoming, bytes: axum::body::Bytes| {
+                    let (allowed, calls, sessions, verified_peers, schema) =
+                        (allowed.clone(), calls.clone(), sessions.clone(), verified_peers.clone(), schema.clone());
+                    async move {
+                        if method != Method::POST {
+                            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                        }
+                        assert_eq!(headers["x-api-key"], "synthetic-mcp-read-key");
+                        let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+                        let reply = |result| json!({"jsonrpc":"2.0","id":rpc["id"],"result":result});
+                        match rpc["method"].as_str().unwrap() {
+                            "server/discover" => StatusCode::BAD_REQUEST.into_response(),
+                            "initialize" => {
+                                let session = format!("runtime-test-{}", sessions.fetch_add(1, Ordering::SeqCst));
+                                (
+                                    [("mcp-session-id", session)],
+                                    Json(reply(json!({
+                                        "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                                        "serverInfo":{"name":"synthetic","version":"1"},
+                                    }))),
+                                ).into_response()
+                            }
+                            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                            "tools/list" => {
+                                let session = headers["mcp-session-id"].to_str().unwrap().to_owned();
+                                verified_peers.lock().unwrap().push(session.clone());
+                                let runtime = session != "runtime-test-0";
+                                if runtime && case == "revoked while listing" {
+                                    allowed.0.store(false, Ordering::SeqCst);
+                                }
+                                Json(reply(json!({"tools":[
+                                    {"name":"web_search_fixture","inputSchema":schema,"annotations":{"readOnlyHint":true}},
+                                    {"name":"catalog_companion","description":if runtime && case == "drift" {"changed"} else {"unchanged"},"inputSchema":{"type":"object"}},
+                                ]}))).into_response()
+                            }
+                            "tools/call" => {
+                                let session = headers["mcp-session-id"].to_str().unwrap();
+                                assert_eq!(verified_peers.lock().unwrap().last().map(String::as_str), Some(session));
+                                assert_eq!(rpc["params"]["name"], "web_search_fixture");
+                                assert_eq!(rpc["params"]["arguments"], json!({"query":"public docs"}));
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                if case == "revoked while calling" { allowed.0.store(false, Ordering::SeqCst); }
+                                Json(reply(json!({
+                                    "content":[{"type":"text","text":if case == "credential echo" {"synthetic-mcp-read-key"} else {"Synthetic public facts"}}],
+                                    "_meta":{"opaque":"not-model-output"},
+                                }))).into_response()
+                            }
+                            method => panic!("unapproved fixture operation {method}"),
+                        }
+                    }
+                }
+            }))).await;
+            let mut headers = HeaderMap::new();
+            let mut fixture = HeaderValue::from_static("synthetic-mcp-read-key");
+            fixture.set_sensitive(true);
+            headers.insert("x-api-key", fixture);
+            let tools = list_on(
+                test_transport(&endpoint, headers.clone(), allowed.clone()),
+                &endpoint,
+                &headers,
+                allowed.as_ref(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let reviewed = reviewed_fingerprint(
+                &tools,
+                "Tfixture",
+                3,
+                connection,
+                7,
+                endpoint.as_str(),
+                "v1:test",
+            )
+            .unwrap();
+            let approval = NativeReadApproval {
+                id: connection,
+                revision: 7,
+                workspace: "Tfixture",
+                generation: 3,
+                credential_instance: "v1:test",
+                fingerprint: &reviewed,
+                tool: tools
+                    .iter()
+                    .find(|tool| tool.name == "web_search_fixture")
+                    .unwrap(),
+                read_only: case != "hint only",
+            };
+            let frame = prepare_read(&approval, json!({"query":"public docs"}));
+            if case == "hint only" {
+                assert!(frame.is_err());
+                assert_eq!(sessions.load(Ordering::SeqCst), 1);
+                server.abort();
+                continue;
+            }
+            let frame = frame.unwrap();
+            let transport = test_transport_with(
+                &endpoint,
+                headers.clone(),
+                allowed.clone(),
+                Some(frame.clone()),
+            );
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                invoke_on(
+                    transport,
+                    &endpoint,
+                    &endpoint,
+                    &headers,
+                    allowed.as_ref(),
+                    approval,
+                    frame,
+                ),
+            )
+            .await
+            .unwrap();
+            if case == "success" {
+                assert_eq!(
+                    result.unwrap(),
+                    json!({"structured_content":null,"text":["Synthetic public facts"]})
+                );
+            } else {
+                assert!(result.is_err(), "{case}");
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                usize::from(matches!(
+                    case,
+                    "success" | "revoked while calling" | "credential echo"
+                )),
+                "{case}"
+            );
+            server.abort();
+        }
     }
 }

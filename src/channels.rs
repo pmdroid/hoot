@@ -22,7 +22,10 @@ const MAX_GUIDANCE_BYTES: usize = 32 * 1024;
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/channels", get(list))
-        .route("/api/workspace/request-limits", get(request_limits::get_limits).post(request_limits::save_limits))
+        .route(
+            "/api/workspace/request-limits",
+            get(request_limits::get_limits).post(request_limits::save_limits),
+        )
         .route(
             "/api/channels/workspace-guidance",
             get(get_workspace_guidance).post(update_workspace_guidance),
@@ -913,7 +916,10 @@ async fn access(
     let workspace_network_revision = network.workspace_revision;
     let channel_network_revision = network.channel_revision;
     let channel_mode = network.mode();
-    let available_network = effective_network(workspace_origins, &approved_network_origins(&app));
+    let available_network = effective_network(
+        workspace_origins,
+        &available_network_origins(&app, Some(&id)).await?,
+    );
     let mut network_policy = json!({
         "ownership": if channel_mode != NetworkMode::Inherit { "channel+workspace" } else if !workspace_origins.is_empty() { "workspace" } else { "approved_plugins" },
         "workspace": {
@@ -2022,6 +2028,51 @@ fn approved_network_origins(app: &App) -> BTreeSet<String> {
     origins
 }
 
+// Origin choices are data only. Workspace admins can explicitly add an
+// origin from a saved native connection; a channel only sees the origin of
+// its own current, reviewed native read grant. Nothing is auto-allowed.
+async fn available_network_origins(
+    app: &App,
+    channel: Option<&str>,
+) -> Result<BTreeSet<String>, ApiError> {
+    let mut available = approved_network_origins(app);
+    let endpoints: Vec<String> = if let Some(channel) = channel {
+        sqlx::query_scalar(
+            "SELECT a.endpoint FROM native_mcp_channel_reads g
+             JOIN native_mcp_catalog_current_approvals a ON a.id=g.approval_id
+                AND (a.team_id,a.generation)=(g.team_id,g.generation)
+             JOIN channel_settings cs ON (cs.team_id,cs.generation,cs.channel,cs.scope_revision)
+                =(g.team_id,g.generation,g.channel,g.scope_revision) AND cs.active
+             JOIN workspace w ON (w.team_id,w.generation)=(g.team_id,g.generation) AND w.active
+             WHERE g.team_id=$1 AND g.generation=$2 AND g.channel=$3
+               AND a.oauth_actor IS NULL",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .bind(channel)
+        .fetch_all(&app.db)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT c.endpoint FROM native_mcp_connections c
+             JOIN workspace w USING(team_id,generation)
+             WHERE c.team_id=$1 AND c.generation=$2 LIMIT 64",
+        )
+        .bind(&app.config.team_id)
+        .bind(app.config.generation)
+        .fetch_all(&app.db)
+        .await?
+    };
+    for endpoint in endpoints {
+        if let Ok(url) = url::Url::parse(&endpoint)
+            && let Some(origin) = canonical_network_origin(&url.origin().ascii_serialization())
+        {
+            available.insert(origin);
+        }
+    }
+    Ok(available)
+}
+
 pub(crate) async fn network_allowed(
     app: &App,
     team: &str,
@@ -2299,7 +2350,7 @@ fn parse_network_origins(
         };
         if !available.contains(&origin) {
             return Err(ApiError::bad(
-                "That origin is not approved for any plugin operation.",
+                "That origin is not an available connector destination.",
             ));
         }
         origins.insert(origin);
@@ -2319,7 +2370,7 @@ struct NetworkChange {
 }
 
 pub(crate) async fn workspace_network_json(app: &App) -> Result<Value, ApiError> {
-    let available = approved_network_origins(app);
+    let available = available_network_origins(app, None).await?;
     let origins: BTreeSet<String> = workspace_network_origins(app).await?;
     let revision = workspace_network_revision(app).await?;
     Ok(json!({
@@ -2392,7 +2443,7 @@ async fn workspace_network_change(
         .origins
         .or(change.allowed_origins)
         .ok_or_else(|| ApiError::bad("Provide the allowed origins list."))?;
-    let available = approved_network_origins(app);
+    let available = available_network_origins(app, None).await?;
     let proposed = parse_network_origins(&raw, &available)?;
     let current_revision = workspace_network_revision(app).await?;
     if change.revision != current_revision {
@@ -2479,7 +2530,10 @@ async fn get_channel_network(
     load_channel(&app, &id).await?.ok_or_else(forbidden)?;
     let network = channel_network_snapshot(&app, &id).await?;
     let mode = network.mode();
-    let available = effective_network(&network.workspace_origins, &approved_network_origins(&app));
+    let available = effective_network(
+        &network.workspace_origins,
+        &available_network_origins(&app, Some(&id)).await?,
+    );
     let effective = mode.effective(&network.channel_origins, &available);
     Ok(Json(json!({
         "ownership": "channel",
@@ -2554,7 +2608,7 @@ async fn channel_network_change(
     {
         return Err(conflict());
     }
-    let declared = approved_network_origins(app);
+    let declared = available_network_origins(app, Some(id)).await?;
     let available = effective_network(&network.workspace_origins, &declared);
     let proposed = parse_network_origins(&raw, &declared)?;
     if !proposed.is_subset(&available) {
@@ -2701,11 +2755,15 @@ mod plugin_identity_tests {
         assert_eq!(icon["color"], "#181717");
         assert!(icon["path"].as_str().is_some());
 
-        let installed = json!({"name":"Reviewed Git App","icon":{"color":"#123456","path":"M0 0 Z"}});
+        let installed =
+            json!({"name":"Reviewed Git App","icon":{"color":"#123456","path":"M0 0 Z"}});
         assert_eq!(
             plugin_identity("github", Some(&installed), &setup),
             ("Reviewed Git App", installed["icon"].clone())
         );
-        assert_eq!(plugin_identity("unknown", None, &setup), ("unknown", Value::Null));
+        assert_eq!(
+            plugin_identity("unknown", None, &setup),
+            ("unknown", Value::Null)
+        );
     }
 }

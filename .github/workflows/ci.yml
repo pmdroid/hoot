@@ -172,6 +172,20 @@ jobs:
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0072_native_mcp_catalog_approvals.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0072_native_mcp_catalog_approvals.sql
           psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-catalog-approvals.sql
+      - name: Verify native Exa setup through channel dispatch
+        run: |
+          cargo test --locked --all-features --lib -- native_reviewed_read_rechecks_catalog_on_one_peer_and_withholds_revoked_results runtime_frame_is_exactly_once_and_cannot_add_mcp_argument_headers native_read_projects_only_bounded_plain_text native_schema_accepts_only_known_dialect_and_reviewed_arguments
+          cargo test --locked --all-features --lib -- --ignored native_exa_discovers_reviews_and_calls_only_channel_approved_reads
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_runtime'
+          db="${DATABASE_URL%/*}/hoot_native_channel_runtime"
+          for migration in migrations/*.sql; do
+            psql "$db" -v ON_ERROR_STOP=1 -f "$migration"
+            if [ "$migration" = migrations/0073_native_mcp_channel_reads.sql ]; then break; fi
+          done
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-reads.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0073_native_mcp_channel_reads.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0073_native_mcp_channel_reads.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-reads.sql
       - name: Verify reviewed MCP catalog approval and revocation
         run: |
           cargo test --locked --all-features --lib broker::mcp::catalog_review::tests
