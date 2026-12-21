@@ -363,7 +363,7 @@ impl Offer {
     /// Other registrations, such as host controls and routes, stay available.
     pub(crate) fn active(&self, name: &str) -> bool {
         if self.get(name).is_none() {
-            return true;
+            return self.remote_active(name);
         }
         let active = &self.skills.cache.lock().unwrap().active;
         let mut covered = self.skills.selected.values().map(|g| &g.skill);

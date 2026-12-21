@@ -822,6 +822,7 @@ impl Catalog {
             skills: Default::default(),
             imports: Default::default(),
             remote: Default::default(),
+            remote_selected: Default::default(),
             #[cfg(test)]
             catalog: Some(self.clone()),
             tools,
@@ -863,6 +864,7 @@ fn validate_tool(
         name != skills::NAME
             && name != imports::NAME
             && name != "discover_tools"
+            && name != remote::SEARCH
             && !super::extra::host_owned(&name)
             && !name.starts_with("memory_"),
         "{name} is a host-owned tool"
@@ -1119,6 +1121,7 @@ pub(crate) struct Offer {
     imports: imports::Run,
     skills: skills::Run,
     remote: Mutex<HashMap<String, Arc<remote::Route>>>,
+    remote_selected: Mutex<HashSet<String>>,
     #[cfg(test)]
     catalog: Option<Arc<Catalog>>,
     tools: Vec<Declared>,
@@ -1145,6 +1148,9 @@ impl Offer {
         }
     }
     pub(super) fn validate(&self, name: &str, raw: &str) -> Option<Effect> {
+        if name == remote::SEARCH && self.remote_active(name) {
+            return remote::search_effect(raw);
+        }
         if name == imports::NAME {
             return self.import_effect(raw);
         }
@@ -1194,7 +1200,16 @@ impl Offer {
         builder: rig::AgentBuilder,
         dispatch: Dispatch,
     ) -> rig::AgentBuilder {
-        builder.dynamic_tools(self.definitions(dispatch))
+        let builder = builder.dynamic_tools(self.definitions(dispatch));
+        if self.skills.dispatchers.is_empty() {
+            builder
+        } else {
+            builder.retrieved_tools(
+                remote::ACTIVE_LIMIT,
+                remote::Index(self.clone()),
+                Default::default(),
+            )
+        }
     }
 
     fn definitions(self: &Arc<Self>, dispatch: Dispatch) -> Vec<DynamicTool> {
@@ -1231,6 +1246,7 @@ impl Offer {
             })
             .chain(loader)
             .chain(self.import_loader(dispatch.clone()))
+            .chain(self.remote_search(dispatch.clone()))
             .collect()
     }
 
