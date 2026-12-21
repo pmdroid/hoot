@@ -1,0 +1,1 @@
+DROP TABLE native_mcp_discovery_status;

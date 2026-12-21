@@ -60,6 +60,7 @@ pub(super) async fn headers_for(
 ) -> Result<Headers> {
     let plugin = declaration.plugin.as_str();
     match &declaration.credential {
+        Credential::OriginOnly { .. } => anyhow::bail!("origin-only access has no operations"),
         Credential::HostAuthorization { .. } => anyhow::bail!("requires host connection"),
         Credential::ApiKey { .. } => {
             let stored;

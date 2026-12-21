@@ -31,6 +31,7 @@ pub(crate) struct Notes {
     pub setup: bool,
     pub memory_saved: bool,
     pub memory_failed: bool,
+    pub native_sources: Option<String>,
     pub gap: Option<Gap>,
     pub clarification: Option<String>,
     pub draft: Option<(crate::tools::Action, Value)>,
@@ -649,6 +650,7 @@ where
             }
         );
     }
+    collected.native_sources = offer.native_sources();
     collected.gap = if collected.render_failed {
         Some(Gap::Renderer)
     } else if collected.clarification.is_some() {
