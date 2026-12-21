@@ -299,6 +299,7 @@ impl Thread {
         messages[offset..].reverse();
         json!({"coverage":{"from":messages.first().map(|m| &m["ts"]),"before":job.ts},
             "truncated":truncated || self.incomplete,"history_unavailable":unavailable,
+            "root_unavailable": !has_root && job.ts != job.root,
             "gaps":unavailable || (!has_root && job.ts!=job.root) || self.incomplete || truncated,"messages":messages})
     }
 }
@@ -374,21 +375,23 @@ impl Client {
             cursor.clear();
         }
         if !result.has_root(job) && !result.filtered_root {
-            let page = read(self.get("conversations.history").query(&[
+            // The channel history fallback is only for the exact root. If it
+            // is unavailable, preserve already filtered replies for explicit
+            // expansion, but do not inject rootless automatic context.
+            let root = read(self.get("conversations.history").query(&[
                 ("channel", &*job.channel),
                 ("latest", &job.root),
                 ("inclusive", "true"),
                 ("limit", "1"),
             ]))
             .await
-            .ok()?;
-            let mut exact = Thread::from_page(job, &page, bot);
-            if !exact.has_root(job) {
+            .ok()
+            .and_then(|page| Thread::from_page(job, &page, bot).exact(&job.root));
+            if let Some(root) = root {
+                result.messages.insert(time(&job.root)?, root);
+            } else if !expanded || result.messages.is_empty() {
                 return None;
             }
-            result
-                .messages
-                .insert(time(&job.root)?, exact.messages.pop_first()?.1);
             result.incomplete = true;
         }
         Some(result)

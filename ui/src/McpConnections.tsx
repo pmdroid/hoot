@@ -255,7 +255,9 @@ export function McpConnectionDetails({
             error:
               error instanceof ApiError && error.status === 404
                 ? "Tool discovery isn’t available on this Hoot server."
-                : "Hoot could not load tools. Check the server URL and authentication, then retry.",
+                : error instanceof ApiError && error.status >= 500
+                  ? "Hoot could not load tools right now. Try again later."
+                  : "Hoot could not load tools. Check the server URL and authentication, then retry.",
           });
       });
     return () => controller.abort();

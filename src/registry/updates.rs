@@ -54,8 +54,8 @@ async fn check(app: &App, c: &Claim) -> Result<Option<(Version, Value)>> {
     if numbers(&v.release)? <= numbers(&c.release)? {
         return Ok(None);
     }
-    let altered:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2 AND release=$3 AND digest<>$4)")
-        .bind(&app.config.team_id).bind(&c.plugin_id).bind(&v.release).bind(&v.digest).fetch_one(&app.db).await?;
+    let altered:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM plugin_versions WHERE team_id=$1 AND plugin_id=$2 AND release=$3 AND (release_source_digest<>$4 OR publisher<>$5))")
+        .bind(&app.config.team_id).bind(&c.plugin_id).bind(&v.release).bind(&v.digest).bind(&v.publisher).fetch_one(&app.db).await?;
     ensure!(!altered, "altered release");
     Ok(Some((v, evidence)))
 }
