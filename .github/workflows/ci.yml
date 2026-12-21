@@ -236,6 +236,8 @@ jobs:
           PY
       - name: Verify native MCP settings and discovery
         run: |
+          db="${DATABASE_URL%/*}/hoot"
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-preview-actors.sql
           cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_
           cargo test --locked --all-features --lib -- --ignored native_mcp_settings_save_redact_and_disconnect native_discovery_oauth_status_follows_the_current_actor_and_grant
           cargo test --locked --all-features --lib native_oauth

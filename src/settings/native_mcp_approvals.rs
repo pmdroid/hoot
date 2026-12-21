@@ -70,10 +70,11 @@ struct Approval {
     read_count: i32,
 }
 
-#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub(super) struct Binding {
     pub(super) endpoint: String,
     pub(super) instance: String,
+    preview_actor: String,
 }
 
 /// Caller checks the current dashboard admin in the same transaction. Only
@@ -86,7 +87,7 @@ pub(super) async fn binding(
     revision: i64,
 ) -> Result<Binding, ApiError> {
     sqlx::query_as(
-        "SELECT endpoint,credential_instance AS instance
+        "SELECT endpoint,credential_instance AS instance,COALESCE(oauth_actor,'') AS preview_actor
          FROM native_mcp_catalog_current_connections
          WHERE team_id=$1 AND generation=$2 AND id=$3 AND revision=$4
            AND (oauth_actor IS NULL OR oauth_actor=$5)",
@@ -201,19 +202,20 @@ async fn approve(
     sqlx::query(
         "DELETE FROM native_mcp_catalog_approvals a
          WHERE a.team_id=$1 AND a.generation=$2 AND a.connection_id=$3
-           AND NOT EXISTS (SELECT FROM native_mcp_catalog_current_approvals c WHERE c.id=a.id)",
+           AND a.preview_actor=$4 AND NOT EXISTS (SELECT FROM native_mcp_catalog_current_approvals c WHERE c.id=a.id)",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .bind(connection)
+    .bind(&pin.preview_actor)
     .execute(&mut *tx)
     .await?;
     let rows = sqlx::query(
         "INSERT INTO native_mcp_catalog_approvals
           (id,team_id,generation,connection_id,revision,endpoint,credential_instance,
-           fingerprint,tool_count,read_count,actor,key_id,snapshot)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-         ON CONFLICT(team_id,generation,connection_id) DO NOTHING",
+           fingerprint,tool_count,read_count,actor,key_id,snapshot,preview_actor)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         ON CONFLICT(team_id,generation,connection_id,preview_actor) DO NOTHING",
     )
     .bind(approval.id)
     .bind(&app.config.team_id)
@@ -228,6 +230,7 @@ async fn approve(
     .bind(&actor.actor)
     .bind(&app.config.key_id)
     .bind(encrypted)
+    .bind(&pin.preview_actor)
     .execute(&mut *tx)
     .await?;
     if rows.rows_affected() != 1 {
@@ -268,12 +271,14 @@ async fn revoke(
     auth::check_write(&mut tx, &actor).await?;
     let rows = sqlx::query(
         "DELETE FROM native_mcp_catalog_approvals
-         WHERE team_id=$1 AND generation=$2 AND connection_id=$3 AND id=$4",
+         WHERE team_id=$1 AND generation=$2 AND connection_id=$3 AND id=$4
+           AND preview_actor IN ('',$5)",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .bind(connection)
     .bind(request.id)
+    .bind(&actor.actor)
     .execute(&mut *tx)
     .await?;
     if rows.rows_affected() != 1 {

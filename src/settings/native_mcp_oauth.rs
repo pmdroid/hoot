@@ -487,6 +487,27 @@ fn grant_purpose(scope: &Scope, endpoint: &str) -> anyhow::Result<String> {
     ))?)
 }
 
+// Detect a newer consent attempt for this actor without touching the shared
+// connection revision or taking the workspace lock across provider I/O.
+async fn consent_pin(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+) -> Result<(Option<String>, Option<Vec<u8>>), ApiError> {
+    Ok(sqlx::query_as(
+        "SELECT
+            (SELECT state_digest FROM native_mcp_oauth_pending
+             WHERE (team_id,generation,connection_id,actor)=($1,$2,$3,$4)),
+            (SELECT nonce FROM native_mcp_oauth_grants
+             WHERE (team_id,generation,connection_id,actor)=($1,$2,$3,$4))",
+    )
+    .bind(&scope.team)
+    .bind(scope.generation)
+    .bind(scope.connection)
+    .bind(&scope.actor)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 async fn start(
     State(app): State<App>,
     Path(id): Path<Uuid>,
@@ -498,31 +519,22 @@ async fn start(
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &admin).await?;
     let first = binding(&mut tx, &app, id).await?;
-    let mut scope = first.scope(&app, &admin, id);
+    let scope = first.scope(&app, &admin, id);
     if scope.connection_revision != req.revision {
         return Err(stale());
     }
+    let pin = consent_pin(&mut tx, &scope).await?;
     tx.commit().await?;
     let verified = verify(&app, &admin, &first.specification.0, &first.resource)
         .await
         .map_err(|_| rejected())?;
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &admin).await?;
-    if binding(&mut tx, &app, id).await?.scope(&app, &admin, id) != scope {
+    if binding(&mut tx, &app, id).await?.scope(&app, &admin, id) != scope
+        || consent_pin(&mut tx, &scope).await? != pin
+    {
         return Err(stale());
     }
-    scope.connection_revision = sqlx::query_scalar(
-        "UPDATE native_mcp_connections SET revision=revision+1
-         WHERE (team_id,generation,id,revision)=($1,$2,$3,$4)
-         RETURNING revision",
-    )
-    .bind(&scope.team)
-    .bind(scope.generation)
-    .bind(id)
-    .bind(scope.connection_revision)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(stale)?;
     let public = format!("{}/", app.config.public_url.trim_end_matches('/'));
     let (redirect, pending) = verified.start(scope.clone(), &public, Utc::now().timestamp())?;
     let payload = Zeroizing::new(serde_json::to_string(&pending).map_err(anyhow::Error::from)?);
@@ -539,9 +551,9 @@ async fn start(
         "INSERT INTO native_mcp_oauth_pending(team_id,generation,connection_id,connection_revision,
            app_id,app_revision,actor,session_id,state_digest,key_id,nonce,ciphertext)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-         ON CONFLICT(team_id,generation,connection_id) DO UPDATE SET
+         ON CONFLICT(team_id,generation,connection_id,actor) DO UPDATE SET
            connection_revision=excluded.connection_revision,app_id=excluded.app_id,
-           app_revision=excluded.app_revision,actor=excluded.actor,session_id=excluded.session_id,
+           app_revision=excluded.app_revision,session_id=excluded.session_id,
            state_digest=excluded.state_digest,key_id=excluded.key_id,nonce=excluded.nonce,
            ciphertext=excluded.ciphertext,claimed=false,expires_at=excluded.expires_at",
     )
@@ -559,8 +571,16 @@ async fn start(
     .bind(sealed.ciphertext)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM native_mcp_oauth_grants WHERE team_id=$1 AND generation=$2 AND connection_id=$3")
-        .bind(&scope.team).bind(scope.generation).bind(id).execute(&mut *tx).await?;
+    sqlx::query(
+        "DELETE FROM native_mcp_oauth_grants
+         WHERE (team_id,generation,connection_id,actor)=($1,$2,$3,$4)",
+    )
+    .bind(&scope.team)
+    .bind(scope.generation)
+    .bind(id)
+    .bind(&scope.actor)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     private(json!({"url":redirect.as_str(),"revision":scope.connection_revision}))
 }
@@ -736,9 +756,9 @@ async fn finish(
         "INSERT INTO native_mcp_oauth_grants(team_id,generation,connection_id,connection_revision,
             app_id,app_revision,actor,expires_at,key_id,nonce,ciphertext)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-         ON CONFLICT(team_id,generation,connection_id) DO UPDATE SET
+         ON CONFLICT(team_id,generation,connection_id,actor) DO UPDATE SET
            connection_revision=excluded.connection_revision,app_id=excluded.app_id,app_revision=excluded.app_revision,
-           actor=excluded.actor,expires_at=excluded.expires_at,key_id=excluded.key_id,nonce=excluded.nonce,
+           expires_at=excluded.expires_at,key_id=excluded.key_id,nonce=excluded.nonce,
            ciphertext=excluded.ciphertext")
         .bind(&scope.team).bind(scope.generation).bind(scope.connection).bind(scope.connection_revision)
         .bind(scope.application).bind(scope.application_revision).bind(&scope.actor)
