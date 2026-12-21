@@ -2790,13 +2790,25 @@ async fn thread_reader_isolates_shared_issue_and_rechecks_access(db: PgPool) -> 
         .await?;
     let expired = read().await.unwrap().data.to_string();
     assert!(!expired.contains("public update") && !expired.contains("live duplicate"));
+    // Slack membership is verified once per lease and reused for up to 30
+    // seconds within it. The next lease, modelled by a job without a verified
+    // audience, asks Slack again and loses the read while the bot is removed.
+    let renewed = Job {
+        audience: Default::default(),
+        ..job.clone()
+    };
+    let reread = || actions::local(&p.app, &renewed, &action, &notes);
     p.slack.removed.store(true, Ordering::Relaxed);
-    assert!(read().await.is_err());
+    assert!(reread().await.is_err());
     p.slack.removed.store(false, Ordering::Relaxed);
+    assert!(reread().await.is_ok());
+    // A mute and a revoked grant are never cached: both leases, with their
+    // audience already verified, lose the read at once.
     sqlx::query("UPDATE queue_threads SET muted=true")
         .execute(&p.app.db)
         .await?;
     assert!(read().await.is_err());
+    assert!(reread().await.is_err());
     sqlx::query("UPDATE queue_threads SET muted=false")
         .execute(&p.app.db)
         .await?;
@@ -2804,7 +2816,9 @@ async fn thread_reader_isolates_shared_issue_and_rechecks_access(db: PgPool) -> 
         .execute(&p.app.db)
         .await?;
     assert!(read().await.is_err());
-    assert_eq!(p.slack.thread_reads.load(Ordering::Relaxed), 2);
+    assert!(reread().await.is_err());
+    // Only the three permitted reads reached Slack.
+    assert_eq!(p.slack.thread_reads.load(Ordering::Relaxed), 3);
     Ok(())
 }
 
