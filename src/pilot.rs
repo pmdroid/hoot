@@ -1633,11 +1633,14 @@ async fn linear_team_issue_listing_and_draft_without_a_project(db: PgPool) -> Re
             .to_string()
             .contains("Engineering (ENG)")
     );
-    assert!(
-        p.slack.sent.lock().unwrap()[1]
-            .3
-            .contains("team ENG without a project")
-    );
+    {
+        let sent = p.slack.sent.lock().unwrap();
+        assert!(
+            sent[1]
+                .3
+                .contains("Resolved target\n• project: (empty)\n• team: ENG\n")
+        );
+    }
     assert!(
         !p.providers
             .calls

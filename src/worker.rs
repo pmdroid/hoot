@@ -113,12 +113,37 @@ pub(crate) async fn plugin(
     observed_plugin(app, job, call, commit, None).await
 }
 
-pub(crate) async fn observed_plugin(
+// These two return the inner future directly. Another `async fn` layer
+// would deepen every worker future for no gain.
+pub(crate) fn observed_plugin<'a>(
+    app: &'a App,
+    job: &'a Job,
+    call: &'a crate::tools::Invocation,
+    commit: Option<(&'a serde_json::Value, uuid::Uuid)>,
+    reads: Option<&'a crate::broker::mcp::reads::Reads>,
+) -> impl Future<Output = Result<crate::providers::apps::Summary, Failure>> + 'a {
+    run_plugin(app, job, call, commit, reads, None)
+}
+
+/// Commit a write a requester approved on a card. `request` is the digest of
+/// the mutation that card was bound to. A different mutation is never sent.
+pub(crate) fn confirmed_plugin<'a>(
+    app: &'a App,
+    job: &'a Job,
+    call: &'a crate::tools::Invocation,
+    commit: (&'a serde_json::Value, uuid::Uuid),
+    request: Option<&'a str>,
+) -> impl Future<Output = Result<crate::providers::apps::Summary, Failure>> + 'a {
+    run_plugin(app, job, call, Some(commit), None, request)
+}
+
+async fn run_plugin(
     app: &App,
     job: &Job,
     call: &crate::tools::Invocation,
     commit: Option<(&serde_json::Value, uuid::Uuid)>,
     reads: Option<&crate::broker::mcp::reads::Reads>,
+    confirmed: Option<&str>,
 ) -> Result<crate::providers::apps::Summary, Failure> {
     let live = plugin_scope(app, job, call).await?;
     progress(if call.writes {
@@ -127,7 +152,7 @@ pub(crate) async fn observed_plugin(
         ProgressPhase::Researching
     });
     let result = if app.tools.registry.get(&call.plugin).is_ok() {
-        Box::pin(http::run(app, job, &live, call, commit, reads)).await
+        Box::pin(http::run(app, job, &live, call, commit, reads, confirmed)).await
     } else {
         let mut result = app
             .tools
@@ -1123,7 +1148,8 @@ pub async fn process(app: &App, job: &Job) -> Result<()> {
                         }
                         crate::actions::Outcome::Failed
                         | crate::actions::Outcome::Unknown
-                        | crate::actions::Outcome::Changed => {
+                        | crate::actions::Outcome::Changed
+                        | crate::actions::Outcome::Mismatch => {
                             let _ = crate::plan::failed(app, job).await;
                         }
                         crate::actions::Outcome::Scheduled { .. } => {

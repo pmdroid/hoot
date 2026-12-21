@@ -894,6 +894,15 @@ fn validate_tool(
 }
 
 impl Catalog {
+    /// The reviewed app name and the advertised tool name behind a call, for
+    /// text the host writes itself. A legacy alias resolves to its tool.
+    pub(crate) fn identity(&self, call: &Invocation) -> Option<(&str, &str)> {
+        let name = self.legacy.get(&call.tool).unwrap_or(&call.tool);
+        let p = self.providers.iter().find(|p| p.id == call.plugin)?;
+        let tool = p.tools.iter().find(|t| t.name == *name)?;
+        Some((&p.display_name, &tool.name))
+    }
+
     pub(crate) fn workflow(&self, call: &Invocation) -> Option<crate::Access> {
         let name = self.legacy.get(&call.tool).unwrap_or(&call.tool);
         let p = self.providers.iter().find(|p| p.id == call.plugin)?;

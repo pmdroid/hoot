@@ -1111,3 +1111,146 @@ async fn staged_linear_handoff_uses_personal_actor_and_records_verified_origin(
     task.abort();
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn write_card_is_host_rendered_and_approval_is_bound_to_the_call(db: PgPool) -> Result<()> {
+    let (log, _guard) = crate::telemetry::capture::Capture::start();
+    let p = Pilot::new(db).await?;
+    p.connected().await?;
+    let last_edit = |p: &Pilot| {
+        p.slack.updates.lock().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for (n, path, value) in [
+        (1, "{action,Plugin,args,title}", json!("Another title")),
+        (3, "{target,team_id}", json!("other")),
+        (5, "{confirm,digest}", json!("0".repeat(64))),
+        (7, "{confirm}", Value::Null),
+    ] {
+        let id = proposal(&p, n).await?;
+        if n == 1 {
+            // The card is the call itself: app, tool, arguments and the
+            // resolved target. The plugin's own sentence is not on it.
+            let text = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+            assert!(text.starts_with("Proposed action\nLinear · linear_create_issue\nArguments\n• team: ENG\n• title: Confidential title\nResolved target\n"), "{text}");
+            assert!(text.contains("\n• team_id: team\n"), "{text}");
+            assert!(!text.contains("Create a Linear issue"), "{text}");
+            let digest: String = sqlx::query_scalar(
+                "SELECT proposal#>>'{confirm,digest}' FROM queue_runs WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_one(&p.app.db)
+            .await?;
+            assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        sqlx::query("UPDATE queue_runs SET proposal=jsonb_set(proposal,$2::text[],$3) WHERE id=$1")
+            .bind(id)
+            .bind(path)
+            .bind(value)
+            .execute(&p.app.db)
+            .await?;
+        p.ask(n + 1, "U2", &format!("confirm {id}")).await?;
+        assert!(
+            last_edit(&p).contains("no longer matches the action you approved"),
+            "{path}"
+        );
+        assert_eq!(writes(&p), 0, "{path}");
+    }
+    let refused = log.named("run.confirm");
+    for reason in ["call_changed", "unbound_proposal"] {
+        assert!(
+            refused
+                .iter()
+                .any(|e| e.get("outcome").is_some_and(|v| v == "refused")
+                    && e.get("reason").is_some_and(|v| v == reason)),
+            "{reason}"
+        );
+    }
+    // The unchanged call still runs.
+    let id = proposal(&p, 9).await?;
+    p.ask(10, "U2", &format!("confirm {id}")).await?;
+    assert_eq!(writes(&p), 1);
+    assert!(last_edit(&p).starts_with("✅"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn workflow_card_shows_the_planned_mutation_and_only_that_is_sent(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db).await?;
+    p.connected().await?;
+    const ISSUE: &str = "11111111-2222-4333-8444-555555555555";
+    let mutations = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = mutations.clone();
+    let router = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |body: String| {
+            let seen = seen.clone();
+            async move {
+                if body.contains("mutation") {
+                    seen.lock().unwrap().push(serde_json::from_str(&body).unwrap());
+                    return axum::Json(json!({"errors":[{"message":"uncertain"}]}));
+                }
+                axum::Json(json!({"data":{"issue":{"identifier":"ENG-42","id":ISSUE,"title":"Fix","project":null,"url":"https://linear.app/team/issue/ENG-42","state":{"name":"Todo"},"team":{"key":"ENG","states":{"nodes":[{"id":ISSUE,"name":"Done"}]}}}}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    Arc::get_mut(&mut p.app.setup).unwrap().endpoint =
+        Some(format!("http://{}", listener.local_addr()?));
+    p.app.http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let propose = |n: u32| {
+        let change = batch(&[(
+            "linear_update_status",
+            json!({"identifier":"ENG-42","status":"Done"}),
+        )]);
+        p.providers.choices.lock().unwrap().push_back(change);
+        p.ask(n, "U1", "Mark ENG-42 done")
+    };
+    let id = propose(1).await?;
+    let text = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert!(text.contains("· linear_update_status\nArguments\n• identifier: ENG-42\n• status: Done\nResolved target\n"), "{text}");
+    assert!(
+        text.contains("\nRequest sent on approval · POST "),
+        "{text}"
+    );
+    assert!(text.contains("\n• operation: issueUpdate\n"), "{text}");
+    assert!(text.contains("stateId"), "{text}");
+    let bound: String =
+        sqlx::query_scalar("SELECT proposal#>>'{confirm,request}' FROM queue_runs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&p.app.db)
+            .await?;
+    assert_eq!(bound.len(), 64);
+    // A card bound to another mutation is refused before anything is sent.
+    sqlx::query(
+        "UPDATE queue_runs SET proposal=jsonb_set(proposal,'{confirm,request}',$2) WHERE id=$1",
+    )
+    .bind(id)
+    .bind(json!("0".repeat(64)))
+    .execute(&p.app.db)
+    .await?;
+    p.ask(2, "U1", &format!("confirm {id}")).await?;
+    let edit = |p: &Pilot| {
+        p.slack.updates.lock().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(edit(&p).contains("no longer matches"), "{}", edit(&p));
+    assert!(mutations.lock().unwrap().is_empty());
+    let id = propose(3).await?;
+    p.ask(4, "U1", &format!("confirm {id}")).await?;
+    let sent = mutations.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["variables"]["input"]["stateId"], ISSUE);
+    assert!(edit(&p).contains("won’t retry"), "{}", edit(&p));
+    Ok(())
+}

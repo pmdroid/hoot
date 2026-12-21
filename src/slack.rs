@@ -356,6 +356,7 @@ pub(crate) fn proposal_update(
         Some(Cancelled) if !authorized => "Cancelled".into(),
         Some(Cancelled) => format!("Cancelled by {actor}"),
         Some(Changed) => "Access or the proposal changed. Request a fresh proposal.".into(),
+        Some(Mismatch) => "This no longer matches the action you approved, so nothing was changed. Request a fresh proposal.".into(),
         Some(Failed) => "Could not apply this change.".into(),
         Some(Unknown) => "The outcome could not be verified. I won’t retry this change.".into(),
         Some(Scheduled { at }) => format!(

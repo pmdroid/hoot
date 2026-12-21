@@ -205,6 +205,7 @@ pub(super) async fn run(
     call: &Invocation,
     commit: Option<(&Value, uuid::Uuid)>,
     reads: Option<&broker::mcp::reads::Reads>,
+    confirmed: Option<&str>,
 ) -> Result<Summary, Failure> {
     let grant = app.tools.verify_http(call, live, None)?;
     if settings::personal_oauth::handoff::requested(call) {
@@ -244,6 +245,7 @@ pub(super) async fn run(
             &call.operation,
             json!({"input":call.args,"target":target}),
             access,
+            confirmed,
             Some(&scope),
             #[cfg(test)]
             app.setup.endpoint.as_deref(),

@@ -80,6 +80,15 @@ Both commands validate before loading the entry in bounded QuickJS and print
 the archive digest. They do not install, issue requests or enable a plugin.
 Keep reviewing code and destinations for every release, including changes to skill text.
 
+The Apps review screen lists, in full, every text of the package that reaches
+the model: the provider name, description and instructions, each tool's
+description, argument schema and result schema, and each skill's index line and
+guide. On an update or rollback each item is marked changed, added or removed
+against the installed version, with the previous text beside the proposed one.
+A write's confirmation card is written by Hoot from the call's arguments, not
+from the plugin's `presentation` or `summary` text, which Hoot shows at most as a
+labelled, unverified note.
+
 Set a unique npm name and keep the scaffold's files allowlist. Add
 `plugin.hoot.sig` to it for signed releases. Inspect the tarball, then
 publish that tarball and attach the identical files to a release.
