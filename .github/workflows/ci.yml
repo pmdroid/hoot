@@ -154,10 +154,10 @@ jobs:
       - name: Check independent review and worker isolation
         run: |
           cargo test --locked --all-features --lib review::tests
-          cargo test --locked --all-features --lib independent_review_through_worker
+          cargo test --locked --all-features --lib -- independent_review_through_worker independent_review_workspace_ui_writes_require_admin_and_exact_revision
       - name: Verify integration reliability fixes
         run: |
-          cargo test --locked --all-features --lib -- app_installation_uses_jwt_and_read_only_tokens approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post expansion_follows_time_pages_before_sampling_the_tail repeated_memory_schema_errors_still_answer_the_question one_truncated_planning_reply_is_retried_without_partial_arguments
+          cargo test --locked --all-features --lib -- app_installation_uses_jwt_and_read_only_tokens approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post expansion_follows_time_pages_before_sampling_the_tail explicit_expansion_keeps_scoped_replies_when_the_old_root_is_unavailable repeated_memory_schema_errors_still_answer_the_question one_truncated_planning_reply_is_retried_without_partial_arguments answer_output_limits near_65k_answers_keep_the_profile_output_within_every_limit unaffordable_requests_never_reach_the_provider_and_restores_keep_spend only_final_requests_can_spend_the_deep_output_allowance
           cargo test --locked --all-features --lib -- --ignored durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt revoked_before_dispatch
       - name: Requester-only plugin choices
         run: cargo test --locked --all-features --lib -- --ignored requester_choice_continues_same_run_but_does_not_approve_the_write plugin_choice_fallback_stays_private linear_preview_keeps_project_choice_while_waiting_for_team
@@ -176,6 +176,31 @@ jobs:
         run: |
           cargo test --locked --test mcp_skill_review
           cargo test --locked --all-features --lib admin_skill_transport_reads_one_reviewed_endpoint_and_stops_on_key_change
+      - name: Verify the documented PostgreSQL runtime role grants
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE ROLE hoot_app NOLOGIN'
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot'
+          db="${DATABASE_URL%/*}/hoot"
+          MIGRATION_DATABASE_URL="$db" cargo run --locked --all-features --bin hoot -- migrate
+          python3 - <<'PY' | psql "$db" -v ON_ERROR_STOP=1
+          from pathlib import Path
+
+          sections = Path("docs/installation.md").read_text().split(
+              "```sql\n-- Hoot runtime grants (CI-checked)\n"
+          )
+          assert len(sections) == 2, "expected one documented runtime grant block"
+          grants, closing, _ = sections[1].partition("\n```")
+          assert closing and grants.strip(), "missing documented runtime grants"
+          print(grants)
+          print("BEGIN; SET LOCAL ROLE hoot_app;")
+          print("PREPARE hoot_record_origin AS")
+          print(Path("src/paws_webhooks/record_linear_origin.sql").read_text() + ";")
+          invocation = "EXECUTE hoot_record_origin(" + ",".join(["NULL"] * 22) + ");"
+          print("EXPLAIN (COSTS OFF) " + invocation)
+          print(invocation)
+          print("ROLLBACK;")
+          PY
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/hoot-app-runtime-grants.sql
       - name: Verify native MCP settings and discovery
         run: |
           cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_

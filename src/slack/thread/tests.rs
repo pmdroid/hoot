@@ -232,6 +232,7 @@ async fn expansion_follows_cursor_without_changing_scope() {
     assert_eq!(result["messages"][1]["text"], "pause");
     assert_eq!(result["coverage"], json!({"from":job.root,"before":job.ts}));
     assert_eq!(result["truncated"], false);
+    assert_eq!(result["root_unavailable"], false);
     server.abort();
 }
 
@@ -282,6 +283,57 @@ async fn expansion_follows_time_pages_before_sampling_the_tail() {
     assert_eq!(result["gaps"], false);
     assert_eq!(result["coverage"], json!({"from":job.root,"before":job.ts}));
     server.abort();
+}
+
+#[tokio::test]
+async fn explicit_expansion_keeps_scoped_replies_when_the_old_root_is_unavailable() {
+    for fallback_error in [false, true] {
+        let replies = get(|Query(q): Params| async move {
+            assert_eq!(q["channel"], "C1");
+            assert_eq!(q["ts"], "1700000000.000001");
+            assert_eq!(q["latest"], "1700259200.000001");
+            Json(json!({"ok":true,"messages":[
+                {"ts":"1700086400.000001","thread_ts":q["ts"],"user":"U2","text":"earlier reply"},
+                {"ts":"1700086400.000002","thread_ts":q["ts"],"channel":"C2","user":"U2","text":"other channel"}
+            ]}))
+        });
+        let history = get(move |Query(q): Params| async move {
+            assert_eq!(q["channel"], "C1");
+            assert_eq!(q["latest"], "1700000000.000001");
+            if fallback_error {
+                Json(json!({"ok":false,"error":"missing_scope"}))
+            } else {
+                Json(json!({"ok":true,"messages":[
+                    {"ts":"1699999999.000001","user":"U3","text":"unrelated parent"}
+                ]}))
+            }
+        });
+        let api = Router::new()
+            .route("/conversations.replies", replies)
+            .route("/conversations.history", history);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = slack::new(reqwest::Client::new(), Arc::new(fixtures::config()));
+        client.test_api = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let mut job = fixtures::job("1700000000.000001");
+        job.ts = "1700259200.000001".into();
+        assert!(client.thread(&job).await.is_none());
+        let result = client
+            .expanded_thread(&job)
+            .await
+            .unwrap()
+            .expanded(&job, false, |_| Some("ref".into()));
+        assert_eq!(result["root_unavailable"], true);
+        assert_eq!(result["history_unavailable"], false);
+        assert_eq!(result["gaps"], true);
+        assert_eq!(result["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(result["messages"][0]["text"], "earlier reply");
+        assert_eq!(
+            result["coverage"],
+            json!({"from":"1700086400.000001","before":job.ts})
+        );
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -361,6 +413,13 @@ fn expansion_bounds_escaped_text_and_flags_missing_history() {
     assert_eq!(empty["history_unavailable"], true);
     assert_eq!(empty["gaps"], true);
     assert_eq!(empty["coverage"]["before"], job.ts);
+    assert_eq!(empty["root_unavailable"], true);
+    let mut new_root = job.clone();
+    new_root.ts.clone_from(&new_root.root);
+    let empty = Thread::default().expanded(&new_root, false, |_| None);
+    assert_eq!(empty["root_unavailable"], false);
+    assert_eq!(empty["history_unavailable"], false);
+    assert_eq!(empty["gaps"], false);
 }
 
 #[test]
