@@ -245,12 +245,18 @@ async fn stage(State(app): State<App>, headers: HeaderMap, Json(input): Json<Sou
     };
     let v = candidate(source, payload).map_err(|_| invalid())?;
     let id = &v.plugin_id;
-    if v.publisher != "Local archive"
-        && paws_destination::pending(&v.validate().map_err(|_| invalid())?)
-    {
-        return Err(ApiError::bad(
-            "Install the portable Paws plugin as a local archive.",
-        ));
+    let validated = v.validate().map_err(|_| invalid())?;
+    if destination::unresolved(&validated) {
+        if destination::field(&validated).is_none() {
+            return Err(ApiError::bad(
+                "This archive has no usable destination. Download a current build.",
+            ));
+        }
+        if v.publisher != "Local archive" {
+            return Err(ApiError::bad(
+                "Install plugins with configurable destinations as a local archive.",
+            ));
+        }
     }
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &session).await?;
@@ -321,11 +327,11 @@ impl Attempt {
 #[serde(deny_unknown_fields)]
 struct Review {
     id: Uuid,
-    paws_destination: Option<PawsDestination>,
+    destination: Option<DestinationInput>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PawsDestination {
+struct DestinationInput {
     origin: String,
     digest: String,
 }
@@ -339,23 +345,21 @@ fn describe(payload: &[u8]) -> Result<Value, ApiError> {
 }
 
 async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review>) -> Response {
-    let session = auth::require(&app, &headers, r.paws_destination.is_some()).await?;
+    let session = auth::require(&app, &headers, r.destination.is_some()).await?;
     let mut tx = app.db.begin().await?;
     let mut id = r.id;
     let mut a = Attempt::get(&mut tx, &app, id).await?;
-    if let Some(destination) = r.paws_destination {
+    if let Some(destination) = r.destination {
         auth::check_write(&mut tx, &session).await?;
         if destination.digest != a.digest || a.source != "Local archive" {
             return Err(stale());
         }
-        let payload = paws_destination::bind(&a.payload, &destination.origin).map_err(|_| {
-            ApiError::bad(
-                "Enter the exact Paws HTTPS server URL without a path, query, or credentials.",
-            )
+        let payload = destination::bind(&a.payload, &destination.origin).map_err(|_| {
+            ApiError::bad("Enter the exact HTTPS server URL without a path, query, or credentials.")
         })?;
         let digest = hash(&payload);
         let new_id = Uuid::new_v4();
-        let evidence = json!({"pawsTemplateDigest": a.digest});
+        let evidence = json!({"templateDigest": a.digest});
         let count = sqlx::query(
             "UPDATE plugin_reviews SET id=$1,payload=$2,digest=$3,evidence=$4
              WHERE id=$5 AND team_id=$6 AND generation=$7 AND digest=$8 AND expires_at>now()",
@@ -378,14 +382,14 @@ async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review
             &mut tx,
             &app.config.team_id,
             &session.actor,
-            "plugins.stage.paws_destination",
+            "plugins.stage.destination",
         )
         .await?;
         id = new_id;
         a = Attempt::get(&mut tx, &app, id).await?;
     }
-    let pending =
-        paws_destination::pending(&serde_json::from_slice(&a.payload).map_err(|_| stale())?);
+    let data = serde_json::from_slice(&a.payload).map_err(|_| stale())?;
+    let destination_field = destination::field(&data);
     let saved: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM plugin_settings WHERE team_id=$1 AND plugin_id=$2)",
     )
@@ -395,7 +399,7 @@ async fn review(State(app): State<App>, headers: HeaderMap, Json(r): Json<Review
     .await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"saved":saved,"id":id,"pawsDestinationRequired":pending,"plugin":a.plugin_id,"revision":a.expected,"action":a.action(),"digest":a.digest,"source":a.source,"priorSource":a.previous_source,"evidence":a.evidence,
+        json!({"saved":saved,"id":id,"destinationField":destination_field,"plugin":a.plugin_id,"revision":a.expected,"action":a.action(),"digest":a.digest,"source":a.source,"priorSource":a.previous_source,"evidence":a.evidence,
         "callback":broker::oauth::redirect_uri(&app.config.public_url, &a.plugin_id),
         "candidate":describe(&a.payload)?,"prior":a.prior.as_deref().map(describe).transpose()?}),
     ))
@@ -464,8 +468,10 @@ async fn commit(
             req.publisher = Some(a.source);
             req.target = Some(digest);
             let data: Value = serde_json::from_slice(&a.payload).map_err(|_| stale())?;
-            if paws_destination::pending(&data) {
-                return Err(ApiError::bad("Set and review the Paws server URL first."));
+            if destination::unresolved(&data) {
+                return Err(ApiError::bad(
+                    "Set and review the plugin destination first.",
+                ));
             }
             req.approval = approval(&data["manifest.json"]).map_err(|_| stale())?;
             upload = Some(a.payload);

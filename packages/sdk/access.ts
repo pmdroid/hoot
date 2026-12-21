@@ -15,6 +15,7 @@ import {
 } from "./auth.js";
 
 export const ACCESS_VERSION = 1;
+export const DESTINATION_ORIGIN = "https://plugin-destination.invalid";
 
 const NAME = /^[a-z][a-z0-9_]{0,47}$/;
 const OPERATION = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
@@ -472,6 +473,8 @@ export interface AccessDeclaration<
 > {
   plugin: string;
   origins: string[];
+  /** One administrator-supplied HTTPS origin, shared by the fixed HTTP operations. */
+  destination?: { label: string };
   credential: Credential;
   operations: Ops;
   /** Required public setup fields bound by the host to same-named path segments. */
@@ -500,6 +503,7 @@ export interface AccessDeclaration<
 const ACCESS_KEYS = [
   "plugin",
   "origins",
+  "destination",
   "credential",
   "operations",
   "connection",
@@ -520,6 +524,29 @@ export function defineAccess<const Ops extends Record<string, Operation>>(
   if (!Array.isArray(origins) || !origins.length || new Set(origins).size !== origins.length)
     fail("origins");
   origins.forEach(origin);
+  if (declaration.destination !== undefined) {
+    const field = declaration.destination;
+    if (
+      !object(field) ||
+      Object.keys(field).length !== 1 ||
+      typeof field.label !== "string" ||
+      !/^[a-zA-Z][a-zA-Z0-9 -]{0,59}$/.test(field.label) ||
+      origins.length !== 1 ||
+      origins[0] !== DESTINATION_ORIGIN ||
+      declaration.credential.kind !== "api_key" ||
+      declaration.connection !== undefined ||
+      Object.keys(declaration.noteLinks ?? {}).length ||
+      Object.values(operations).some(
+        (op) =>
+          op.origin !== DESTINATION_ORIGIN ||
+          op.mcp ||
+          op.graphql ||
+          op.text ||
+          Object.keys(op.regions ?? {}).length,
+      )
+    )
+      fail("configurable destination");
+  } else if (origins.includes(DESTINATION_ORIGIN)) fail("destination field required");
   if (declaration.noteLinks !== undefined) {
     const links = declaration.noteLinks;
     if (!object(links) || Object.keys(links).length > 24) fail("note links");

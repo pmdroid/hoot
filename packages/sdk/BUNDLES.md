@@ -289,6 +289,18 @@ When a variable-length output string reaches its declared `maxLength`, Hoot cons
 
 Hoot caches a bounded summary of MCP listings and recognized structured recommendations for 45 minutes. Put descriptions and parameter names in the standard metadata fields. Never put user data into a schema or description. The cache conveys no authorization.
 
+### Administrator-configured destinations
+
+A portable API-key HTTP plugin can declare one destination at install time by using
+`destination: { label: "Service server URL" }` in `defineAccess`. Use the exported
+`DESTINATION_ORIGIN` as the only entry in `origins` and as the origin of each HTTP
+operation. Routes and credential placement are still fixed when you build.
+The dashboard asks for one HTTPS origin while reviewing a local archive, then
+shows the concrete permissions and fingerprints before the administrator approves.
+The runtime and planner cannot supply or replace the server URL. This version
+does not support mixed fixed destinations, OAuth, GraphQL, or MCP in the same
+declaration. Disconnect a configured instance before reviewing a different origin.
+
 ### Request a human selection
 
 A read operation or a host-enforced read-only workflow preview may return `{ clarification: string, choices: [{ label, value }] }` when it
