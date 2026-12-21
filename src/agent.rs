@@ -37,12 +37,10 @@ pub(crate) struct Notes {
     pub draft: Option<(crate::tools::Action, Value)>,
     pub unavailable: Vec<&'static str>,
     pub evidence: Vec<Evidence>,
-    /// The model's latest page, before rendering.
-    pub page: Option<crate::visuals::Staged>,
-    /// The rendered version this run posts: the last of up to two renders.
+    /// The model's latest fragment, before rendering.
+    pub html: Option<String>,
+    /// The one rendered version this run posts.
     pub visual: Option<crate::visuals::Visual>,
-    /// Renders this run has used, whether or not they produced a picture.
-    pub renders: u8,
     pub render_failed: bool,
     /// The render was refused because the channel has no Mockups permission.
     pub mockups_off: bool,
@@ -205,8 +203,7 @@ pub(crate) fn invalid_cause(name: &str, raw: &str) -> &'static str {
         return problem;
     }
     if name == "artifact_create_html"
-        && let Ok(page) = serde_json::from_value::<crate::tools::Html>(value)
-        && let Some(problem) = page.problem()
+        && let Some(problem) = value["html"].as_str().and_then(crate::artifacts::problem)
     {
         return problem;
     }
@@ -496,6 +493,12 @@ where
         })
     };
     let mut budget = openrouter::Budget::new(input.limits, input.deadline, tools, stats.clone());
+    budget.artifact_requested = tools
+        && !memory_only
+        && !resuming
+        && scope.as_ref().zip(live.as_ref()).is_some_and(|(scope, w)| {
+            !scope.1.scheduled && crate::visuals::directed(&scope.1, &w.reply_mode)
+        });
     if !memory_only && let Some(scope) = scope.as_ref() {
         budget.behavior_guidance = crate::channels::guidance(&scope.0, &scope.1).await;
     }
