@@ -35,19 +35,37 @@ struct Scope {
 }
 
 impl Scope {
-    // A third, opaque component keeps recalled exchanges out of all exact
-    // shared-scope reads (compaction and project citations). Bind
-    // the requester to this thread and authenticate the full scope as AAD.
-    fn requester(&self, app: &App, actor: &str) -> Result<Value> {
-        use hmac::{Hmac, Mac};
-        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&app.config.key)?;
-        mac.update(&self.aad(app, ("requester", actor))?);
+    // Keep revision-bound turns out of unpinned reads (compaction and
+    // project citations). The third component is authenticated as AAD.
+    fn restricted(&self, audience: &str) -> Result<Value> {
         let mut scope = self.access_scope.clone();
         scope
             .as_array_mut()
             .ok_or_else(|| anyhow!("invalid thread scope"))?
-            .push(Value::String(format!("{:x}", mac.finalize().into_bytes())));
+            .push(Value::String(audience.to_owned()));
         Ok(scope)
+    }
+
+    fn recall_audience(&self, app: &App, actor: &str, pins: &[(Uuid, i64)]) -> Result<Value> {
+        // Unknown, mixed and private pins retain the requester boundary.
+        if crate::notes::Scope::channel(app, &self.channel)
+            .is_ok_and(|doc| !pins.is_empty() && pins.iter().all(|pin| doc.pin(pin.1) == *pin))
+        {
+            self.channel_memory()
+        } else {
+            self.requester(app, actor)
+        }
+    }
+
+    fn channel_memory(&self) -> Result<Value> {
+        self.restricted("channel-memory-v1")
+    }
+
+    fn requester(&self, app: &App, actor: &str) -> Result<Value> {
+        use hmac::{Hmac, Mac};
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&app.config.key)?;
+        mac.update(&self.aad(app, ("requester", actor))?);
+        self.restricted(&format!("{:x}", mac.finalize().into_bytes()))
     }
 
     fn aad(&self, app: &App, identity: impl Serialize) -> Result<Vec<u8>> {
@@ -114,9 +132,9 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
         .bind(app.config.generation)
         .fetch_optional(&mut *db).await?;
     let Some(mut row) = source else { return Ok(()) };
-    let shared = row.recalled.is_empty();
-    if !shared {
-        row.scope.access_scope = row.scope.requester(app, &row.actor)?;
+    let unpinned = row.recalled.is_empty();
+    if !unpinned {
+        row.scope.access_scope = row.scope.recall_audience(app, &row.actor, &row.recalled)?;
     }
     let turn = Turn {
         ts: row.ts,
@@ -126,7 +144,7 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
         answer: row.answer,
     };
     let aad = row.scope.aad(app, ("turn", id, row.reply_seq, &turn.ts))?;
-    let payload = if shared {
+    let payload = if unpinned {
         serde_json::to_vec(&turn)?
     } else {
         serde_json::to_vec(&(turn, row.recalled))?
@@ -148,7 +166,7 @@ pub(super) async fn append(app: &App, db: &mut PgConnection, id: Uuid) -> Result
     .bind(sealed)
     .execute(&mut *db)
     .await?;
-    if !shared {
+    if !unpinned {
         return Ok(());
     }
     sqlx::query(
@@ -327,10 +345,11 @@ pub async fn read(
     } else {
         Some(s.requester(app, &job.actor)?)
     };
+    let channel_memory = (!background).then(|| s.channel_memory()).transpose()?;
     let boundary: Option<DateTime<Utc>> = sqlx::query_scalar(
         "SELECT min(expires_at) FROM thread_turns
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
-         AND seq<$6 AND (access_scope=$7 OR access_scope=$8) AND expires_at>clock_timestamp()",
+         AND seq<$6 AND access_scope IN ($7,$8,$9) AND expires_at>clock_timestamp()",
     )
     .bind(&s.team_id)
     .bind(s.generation)
@@ -340,6 +359,7 @@ pub async fn read(
     .bind(end)
     .bind(&s.access_scope)
     .bind(&private)
+    .bind(&channel_memory)
     .fetch_one(&mut *tx)
     .await?;
     let forgotten:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM queue_threads WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND forgotten_through>0)")
@@ -356,7 +376,7 @@ pub async fn read(
     let mut rows = sqlx::query_as::<_, Stored>(
         "SELECT seq,run_id,ts,sealed,access_scope FROM thread_turns
          WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
-           AND (access_scope=$6 OR access_scope=$11) AND seq<$7 AND (expires_at IS NULL OR expires_at>clock_timestamp())
+           AND access_scope IN ($6,$11,$12) AND seq<$7 AND (expires_at IS NULL OR expires_at>clock_timestamp())
          AND seq>$9 ORDER BY CASE WHEN $10 THEN seq ELSE -seq END LIMIT $8",
     )
     .bind(&s.team_id)
@@ -374,14 +394,17 @@ pub async fn read(
     .bind(after)
     .bind(background)
     .bind(&private)
+    .bind(&channel_memory)
     .fetch_all(&mut *tx)
     .await?;
-    let root = if prompt && !rows.iter().any(|r| r.ts == s.root) {
+    // The extra row only detects a gap and is popped below. It cannot
+    // supply the root when the first exchange sits just outside the window.
+    let root = if prompt && !rows.iter().take(limit as usize).any(|r| r.ts == s.root) {
         sqlx::query_as::<_,Stored>("SELECT seq,run_id,ts,sealed,access_scope FROM thread_turns
             WHERE team_id=$1 AND generation=$2 AND channel=$3 AND root=$4 AND scope_revision=$5
-            AND ts=root AND (access_scope=$6 OR access_scope=$8) AND seq<$7 AND (expires_at IS NULL OR expires_at>clock_timestamp())")
+            AND ts=root AND access_scope IN ($6,$8,$9) AND seq<$7 AND (expires_at IS NULL OR expires_at>clock_timestamp())")
             .bind(&s.team_id).bind(s.generation).bind(&s.channel).bind(&s.root).bind(s.scope_revision)
-            .bind(&s.access_scope).bind(end).bind(&private).fetch_optional(&mut *tx).await?
+            .bind(&s.access_scope).bind(end).bind(&private).bind(&channel_memory).fetch_optional(&mut *tx).await?
     } else {
         None
     };
@@ -492,8 +515,7 @@ pub async fn read(
     } else {
         None
     };
-    // Carry every restriction into this run, so a derivative response
-    // cannot be replayed to a teammate or delivered after note revocation.
+    // Inherit revisions so a change before delivery also invalidates derivatives.
     let inherit = |pins: Vec<(Uuid, i64)>| {
         if !pins.iter().all(|pin| Some(*pin) == visible) {
             return false;
@@ -517,7 +539,8 @@ pub async fn read(
             return Ok(Some(serde_json::from_slice(&bytes)?));
         }
         let (turn, pins): (Turn, Vec<(Uuid, i64)>) = serde_json::from_slice(&bytes)?;
-        if turn.actor != job.actor || pins.is_empty() || !inherit(pins) {
+        let channel_turn = Some(&scope.access_scope) == channel_memory.as_ref();
+        if (!channel_turn && turn.actor != job.actor) || pins.is_empty() || !inherit(pins) {
             return Ok(None);
         }
         Ok(Some(turn))
@@ -714,4 +737,36 @@ pub(crate) async fn release(app: &App, job: &Job, more: bool) -> Result<()> {
         .bind(job.id).bind(job.token).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod audience_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_channel_pins_can_cross_requesters() -> Result<()> {
+        let app = crate::fixtures::offline_app();
+        let scope = Scope {
+            team_id: app.config.team_id.clone(),
+            generation: app.config.generation,
+            channel: "C1".into(),
+            root: "100.000001".into(),
+            scope_revision: 1,
+            access_scope: serde_json::json!([[], {}]),
+        };
+        let channel = crate::notes::Scope::channel(&app, "C1").unwrap().pin(1);
+        let foreign = crate::notes::Scope::channel(&app, "C2").unwrap().pin(1);
+        let audience = |actor, pins: &[_]| scope.recall_audience(&app, actor, pins);
+        assert_eq!(audience("U1", &[channel])?, audience("U2", &[channel])?);
+        assert_ne!(audience("U1", &[channel])?, scope.access_scope);
+        for pins in [
+            vec![foreign],
+            vec![channel, foreign],
+            vec![(Uuid::nil(), 1)],
+        ] {
+            assert_eq!(audience("U1", &pins)?, scope.requester(&app, "U1")?);
+            assert_ne!(audience("U1", &pins)?, audience("U2", &pins)?);
+        }
+        Ok(())
+    }
 }
