@@ -688,13 +688,7 @@ async fn approval_resume_stops_when_memory_document_changes(db: PgPool) -> Resul
         .await?;
     use base64::{Engine, engine::general_purpose::STANDARD};
     let ciphertext = STANDARD.decode(proposal["rig_run"].as_str().unwrap())?;
-    let plaintext = crate::visuals::open(
-        &p.app.config,
-        &p.app.config.key_id,
-        id,
-        "rig_run",
-        &ciphertext,
-    )?;
+    let plaintext = crate::visuals::open_unlabelled(&p.app.config, id, "rig_run", &ciphertext)?;
     let checkpoint: Value = serde_json::from_slice(&plaintext)?;
     assert_eq!(checkpoint["pins"], json!([pin]));
     super::recall::seed(&p, "Goembed moved to a different repository.").await?;

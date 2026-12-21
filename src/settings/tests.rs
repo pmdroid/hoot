@@ -28,7 +28,8 @@ fn config() -> Config {
         client_secret: String::new(),
         public_url: "https://example.org".into(),
         key_id: "demo".into(),
-        key: [3; 32],
+        key: [3; 32].into(),
+        older_keys: Default::default(),
         database_url: String::new(),
         bind: "127.0.0.1:3000".parse().unwrap(),
     }

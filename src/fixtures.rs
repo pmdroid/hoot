@@ -28,7 +28,8 @@ pub fn config() -> Config {
         client_secret: "secret".into(),
         public_url: "https://hoot.example".into(),
         key_id: "key1".into(),
-        key: [7; 32],
+        key: [7; 32].into(),
+        older_keys: Default::default(),
         database_url: String::new(),
         bind: "127.0.0.1:0".parse().unwrap(),
     }

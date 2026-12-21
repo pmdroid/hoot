@@ -294,9 +294,8 @@ pub(crate) async fn resume(
         return Err("private_receipt_required");
     }
     let bytes = zeroize::Zeroizing::new(
-        crate::visuals::open(
+        crate::visuals::open_unlabelled(
             &app.config,
-            &app.config.key_id,
             id,
             "rig_run",
             &STANDARD.decode(encoded).map_err(|_| "decode")?,

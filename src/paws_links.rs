@@ -77,6 +77,11 @@ fn purpose(kind: &str, actor: &str, connection: i64, plugin: i64, origin: &str) 
     format!("paws:{kind}:{actor}:{connection}:{plugin}:{origin}")
 }
 
+/// Binds a stored member grant to its actor, revisions and origin.
+pub(crate) fn grant_purpose(actor: &str, connection: i64, plugin: i64, origin: &str) -> String {
+    purpose("grant", actor, connection, plugin, origin)
+}
+
 impl Attempt {
     fn purpose(&self) -> String {
         purpose(

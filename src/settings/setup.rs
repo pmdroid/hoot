@@ -18,7 +18,7 @@ mod host;
 pub(crate) mod manifest;
 mod mcp_skills;
 mod reader;
-mod registration;
+pub(super) mod registration;
 mod shared;
 pub(crate) mod store;
 #[cfg(test)]

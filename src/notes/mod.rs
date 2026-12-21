@@ -6,11 +6,7 @@ mod personal;
 pub(crate) use personal::direct_message;
 
 use crate::{App, Job, Operation};
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
-};
-use hmac::{Hmac, Mac};
+use hmac::Mac;
 use serde::Serialize;
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
@@ -57,19 +53,56 @@ pub(crate) enum Change<'a> {
 }
 
 fn tagged(app: &App, value: impl Serialize) -> Result<Vec<u8>> {
-    let mut mac =
-        <Hmac<sha2::Sha256> as Mac>::new_from_slice(&app.config.key).map_err(|_| Error::Storage)?;
+    tagged_with(&app.config, value)
+}
+
+// Scope keys and receipt keys are lookup identifiers. They use the index key,
+// which stays the installation's first key, so they survive a key rotation.
+fn tagged_with(config: &crate::Config, value: impl Serialize) -> Result<Vec<u8>> {
+    let mut mac = config.index_key().mac();
     mac.update(b"hoot/plain-memory/v1");
     mac.update(
-        &serde_json::to_vec(&(
-            &app.config.app_id,
-            &app.config.team_id,
-            app.config.generation,
-            value,
-        ))
-        .map_err(|_| Error::Storage)?,
+        &serde_json::to_vec(&(&config.app_id, &config.team_id, config.generation, value))
+            .map_err(|_| Error::Storage)?,
     );
     Ok(mac.finalize().into_bytes().to_vec())
+}
+
+fn document_aad(
+    config: &crate::Config,
+    key_id: &str,
+    scope_key: &[u8],
+    revision: i64,
+) -> Result<Vec<u8>> {
+    tagged_with(config, ("document", key_id, scope_key, revision))
+}
+
+/// Open a stored document body and say which key opened it. The row records
+/// no key ID, so the current key is tried first, then older keys in order.
+pub(crate) fn open_document<'a>(
+    config: &'a crate::Config,
+    scope_key: &[u8],
+    revision: i64,
+    sealed: &[u8],
+) -> Result<(&'a str, zeroize::Zeroizing<Vec<u8>>)> {
+    for key in config.opening_keys() {
+        let aad = document_aad(config, key.id(), scope_key, revision)?;
+        if let Some(bytes) = key.open_joined(&aad, sealed) {
+            return Ok((key.id(), bytes));
+        }
+    }
+    Err(Error::Storage)
+}
+
+pub(crate) fn seal_document(
+    config: &crate::Config,
+    scope_key: &[u8],
+    revision: i64,
+    markdown: &[u8],
+) -> Result<Vec<u8>> {
+    let key = config.sealing_key();
+    let aad = document_aad(config, key.id(), scope_key, revision)?;
+    key.seal_joined(&aad, markdown).map_err(|_| Error::Storage)
 }
 
 impl Scope {
@@ -93,30 +126,12 @@ impl Scope {
     }
 
     fn seal(&self, app: &App, revision: i64, markdown: &str) -> Result<Vec<u8>> {
-        let aad = tagged(app, ("document", &app.config.key_id, &self.key, revision))?;
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-        let mut sealed = nonce.to_vec();
-        sealed.extend(
-            XChaCha20Poly1305::new((&app.config.key).into())
-                .encrypt(
-                    &nonce,
-                    Payload {
-                        msg: markdown.as_bytes(),
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| Error::Storage)?,
-        );
-        Ok(sealed)
+        seal_document(&app.config, &self.key, revision, markdown.as_bytes())
     }
 
     fn open(&self, app: &App, revision: i64, sealed: &[u8]) -> Result<String> {
-        let aad = tagged(app, ("document", &app.config.key_id, &self.key, revision))?;
-        let (nonce, msg) = sealed.split_at_checked(24).ok_or(Error::Storage)?;
-        let bytes = XChaCha20Poly1305::new((&app.config.key).into())
-            .decrypt(XNonce::from_slice(nonce), Payload { msg, aad: &aad })
-            .map_err(|_| Error::Storage)?;
-        String::from_utf8(bytes).map_err(|_| Error::Storage)
+        let (_, bytes) = open_document(&app.config, &self.key, revision, sealed)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| Error::Storage)
     }
 
     pub(crate) async fn read(&self, app: &App, db: &mut PgConnection) -> Result<Document> {
