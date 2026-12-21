@@ -1192,6 +1192,8 @@ impl Offer {
             Action::Wait(_) => Effect::BoundedLocal(wait::MAX_WAITS),
             Action::Mockup(_) => Effect::Stage,
             Action::Render(_) => Effect::Render,
+            // One stored mockup may be opened per run.
+            Action::Revise(_) => Effect::BoundedLocal(1),
             action if action.preview() => Effect::Draft,
             action if action.provider() == "local" => Effect::Local,
             _ => Effect::Read,

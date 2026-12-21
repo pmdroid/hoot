@@ -282,6 +282,8 @@ pub enum Action {
     Manage(Manage),
     Mockup(Html),
     Render(Empty),
+    /// Open the newest version of this thread's mockup for a change.
+    Revise(Empty),
     Plan(crate::plan::PlanSnapshot),
     Review(crate::review::Request),
     /// A model-written script run once in the plugin jail. Never a proposal.
@@ -304,6 +306,7 @@ impl Action {
             | Self::Manage(_)
             | Self::Mockup(_)
             | Self::Render(_)
+            | Self::Revise(_)
             | Self::Plan(_)
             | Self::Review(_)
             | Self::Check(_)
@@ -327,6 +330,7 @@ impl Action {
         match self {
             Self::Connections(_)
             | Self::Render(_)
+            | Self::Revise(_)
             | Self::SlackThread(_)
             | Self::SlackHistory(_)
             | Self::Plan(_) => true,
