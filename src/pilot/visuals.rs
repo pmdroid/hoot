@@ -513,3 +513,52 @@ async fn corrected_html_renders_only_the_valid_batch(db: PgPool) -> Result<()> {
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn a_channel_without_the_mockups_permission_gets_the_text_diagram(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    sqlx::query("UPDATE channel_settings SET mockups=false WHERE channel='C1'")
+        .execute(&p.app.db)
+        .await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend(draw("Rulecheck checks files against rules."));
+    p.mention(1, "U1", ASK).await?;
+    assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 0);
+    assert!(p.posted().is_empty());
+    assert!(p.slack.files.lock().unwrap().is_empty());
+    let reply = p.slack.sent.lock().unwrap().last().unwrap().3.clone();
+    assert!(reply.contains(crate::visuals::MOCKUPS_OFF));
+    assert!(!reply.contains(crate::visuals::RENDER_FAILED));
+    assert!(reply.contains("Rulecheck checks files against rules."));
+    assert!(reply.contains("[Load rules]\n  ↓\n[Scan repository]"));
+    assert!(!crate::artifacts::has_markup(&reply));
+    let decisions: Vec<(String, String)> =
+        sqlx::query_as("SELECT action,reason FROM audit_log WHERE operation='Mockup' ORDER BY id")
+            .fetch_all(&p.app.db)
+            .await?;
+    assert_eq!(decisions, [("access.deny".into(), "mockups_off".into())]);
+
+    // An admin turns the permission on and the next request renders.
+    sqlx::query("UPDATE channel_settings SET mockups=true WHERE channel='C1'")
+        .execute(&p.app.db)
+        .await?;
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .extend(draw("Here is the Rulecheck pipeline."));
+    p.mention(2, "U1", ASK).await?;
+    assert_eq!(p.renderer.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(p.posted().len(), 1);
+    let decisions: Vec<(String, String)> =
+        sqlx::query_as("SELECT action,reason FROM audit_log WHERE operation='Mockup' ORDER BY id")
+            .fetch_all(&p.app.db)
+            .await?;
+    assert_eq!(decisions[1], ("access.allow".into(), "mockups_on".into()));
+    assert_eq!(decisions.len(), 2);
+    Ok(())
+}

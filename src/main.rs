@@ -271,6 +271,7 @@ async fn run(command: &str) -> Result<()> {
     }
     initialize(&app).await?;
     settings::check(&app).await?;
+    hoot::check_renderer(&app);
     serve(app, tls, role == "all").await
 }
 

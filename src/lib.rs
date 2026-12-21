@@ -107,11 +107,20 @@ impl App {
             broker_endpoint: None,
             policy: Arc::new(TeamPolicy),
             candidates: Arc::default(),
-            renderer: Arc::new(artifacts::Chromium),
+            renderer: Arc::new(artifacts::Chromium::default()),
             setup: Arc::new(settings::setup::Setup::bundled()?),
             tools,
         })
     }
+}
+
+/// Test the mockup renderer's sandbox in the background when Hoot starts. A
+/// host that fails keeps answering in Slack and gives mockups as text.
+pub fn check_renderer(app: &App) {
+    let renderer = app.renderer.clone();
+    tokio::spawn(async move {
+        let _ = renderer.check().await;
+    });
 }
 
 /// Installation changes invalidate outstanding work without reopening the owner claim.

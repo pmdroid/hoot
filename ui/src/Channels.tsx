@@ -5,6 +5,7 @@ import type { FormEvent, ReactNode } from "react";
 import { ApiError, client } from "./api";
 import { Memory } from "./Memory";
 import { NativeMcpChannelAccess } from "./NativeMcpChannelAccess";
+import { Mockups, type MockupsState } from "./Mockups";
 import { QuickChecks, type QuickChecksState } from "./QuickChecks";
 import { Heading, PluginMark } from "./shared";
 import { Shell, rememberChannel, rememberedChannels, type ShellChannel } from "./Shell";
@@ -1502,6 +1503,7 @@ function AccessTab({
     links?: Array<{ host?: string; port?: number; name?: string; label?: string }>;
     policy?: NetworkPolicyData;
     quick_checks?: QuickChecksState;
+    mockups?: MockupsState;
     admin?: boolean;
     unknown?: boolean;
   }>(csrf, path, null, onDenied);
@@ -1510,6 +1512,7 @@ function AccessTab({
   const [grantNotice, setGrantNotice] = useState<string>();
   const [networkNotice, setNetworkNotice] = useState<string>();
   const [checksNotice, setChecksNotice] = useState<string>();
+  const [mockupsNotice, setMockupsNotice] = useState<string>();
   const admin = !!data?.admin;
   useEffect(() => {
     if (!admin) return;
@@ -1594,6 +1597,21 @@ function AccessTab({
         />
       )}
       {checksNotice && <p role="status">{checksNotice}</p>}
+      {data?.mockups && !data.unknown && (
+        <Mockups
+          key={channel + ":" + data.mockups.revision}
+          csrf={csrf}
+          channel={channel}
+          state={data.mockups}
+          admin={admin}
+          onChanged={(notice) => {
+            setMockupsNotice(notice);
+            retry();
+          }}
+          onEditing={() => setMockupsNotice(undefined)}
+        />
+      )}
+      {mockupsNotice && <p role="status">{mockupsNotice}</p>}
       <AppAccess entries={entries}>
         {admin && settings?.plugins?.some((plugin) => plugin.connection != null) && (
           <div className="stack channel-app-manage">

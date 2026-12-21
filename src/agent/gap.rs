@@ -6,6 +6,7 @@ pub(crate) enum Gap {
     Memory,
     Repeated,
     Renderer,
+    Mockups,
     Deadline,
     ProviderTimeout,
     Requests,
@@ -62,6 +63,7 @@ impl Gap {
                 "I stopped a duplicate request. Please specify which check is still needed.",
             ),
             Self::Renderer => ("renderer_failed", crate::visuals::RENDER_FAILED),
+            Self::Mockups => ("mockups_off", crate::visuals::MOCKUPS_OFF),
             Self::Deadline => ("deadline", "I ran out of time. Try a shorter time window."),
             Self::ProviderTimeout => (
                 "provider_timeout",
