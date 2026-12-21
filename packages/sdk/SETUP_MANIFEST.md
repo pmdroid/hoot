@@ -91,3 +91,18 @@ Version 1 serves reviewed plugins built into the Hoot binary. Installed bundles 
 - A bundle's entry must have the same id as its planner and its tool provider. Its sources and test action must bind operations the host has approved for that plugin. An installed plugin cannot add host sources or choose network destinations.
 - Field, section, source and auth choice ids are stable storage keys across plugin versions. A bundle update that removes a field leaves its stored value unused but in place, so a rollback can recover it.
 - The SDK package exports `SETUP_MANIFEST_VERSION`, `SETUP_LIMITS`, `HOST_SOURCES` and `CATEGORIES`, so an authoring CLI can validate bundles with the same code the bundled build uses.
+
+## Host-owned notification setup
+
+An entry can optionally include one `notification_setup` object. The supported
+protocol is `paws_project_webhook_v1`. `origin_operation` names a reviewed,
+read-only HTTPS HTTP operation of the installed app; Hoot uses its origin, not
+its route, runtime credentials, or planner code. The host owns the protocol's
+fixed redemption endpoint and signs no customer data. Notification setup
+does not require a plugin authentication form or other settings fields.
+
+The renderer uses plain-text `title`, `description`, `instructions` and optional
+`action_credentials_label`. This declaration cannot supply an endpoint, script,
+bearer token, webhook signer or browser action. The host stores setup secrets
+outside the plugin, and a plugin cannot read or handle them. The host must be
+updated before installing an archive with the new optional declaration.

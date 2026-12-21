@@ -138,10 +138,11 @@ jobs:
         run: |
           bun test plugins/linear/delegation.test.ts
           cargo test --locked --all-features --lib settings::personal_oauth::tests
-          cargo test --locked --all-features --lib -- --ignored personal_grants_are_encrypted_bound_and_single_use member_start_is_distinct_from_shared_admin_and_callback_is_private
+          cargo test --locked --all-features --lib -- --ignored personal_grants_are_encrypted_bound_and_single_use personal_write_spends_receipt_once_and_binds_exact_operation member_start_is_distinct_from_shared_admin_and_callback_is_private
       - name: Check the Paws plugin from install to confirmed write
         run: |
           extensions/paws/build.sh
           git diff --exit-code -- extensions/paws/paws.hoot
           cargo test --locked --all-features --lib -- --ignored installed_paws_confirms_issue_creation_and_reports_status
           cargo test --locked --all-features --lib paws_webhooks::tests
+          cargo test --locked --all-features --lib paws_webhooks::setup::tests

@@ -93,6 +93,7 @@ type Post = {
 };
 type Api = {
   apps: AppsResponse;
+  pawsNotifications: "available" | "pending" | "connected" | "server_managed";
   set: (state: AppState) => void;
   /** Queue an expected POST. Every queued POST must arrive, in order, with this body. */
   expect: (post: Partial<Post> & { path: string; body: object | null }) => void;
@@ -104,6 +105,7 @@ const test = base.extend<{ api: Api }>({
     const failures: string[] = [];
     const posts: Post[] = [];
     const api: Api = {
+      pawsNotifications: "available",
       apps: {
         version: 1,
         connection: "shared",
@@ -178,6 +180,8 @@ const test = base.extend<{ api: Api }>({
       if (path === "/api/apps/installs")
         return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
       if (path === "/api/apps/setup") return route.fulfill({ json: api.apps });
+      if (/^\/api\/apps\/(?:paws|queue)\/notifications$/.test(path))
+        return route.fulfill({ json: { state: api.pawsNotifications } });
       return reject();
     });
     await use(api);
@@ -197,6 +201,111 @@ const picker = (page: Page, label: string) =>
   page.getByRole("button", { name: new RegExp("^" + label + ":") });
 const shot = (page: Page, name: string) =>
   page.screenshot({ path: "test-results/screenshots/" + name + ".png", fullPage: true });
+
+test("Paws connects notifications using only a one-time code and reloads status", async ({
+  page,
+  api,
+}) => {
+  const archive = JSON.parse(
+    readFileSync(resolve(process.cwd(), "../extensions/paws/paws.hoot"), "utf8"),
+  ) as { "manifest.json": { setup: SetupManifest } };
+  const paws = archive["manifest.json"].setup.plugins[0]!;
+  api.apps.plugins.push(state(paws));
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  await card(page, "Paws")
+    .getByRole("button", { name: /set up|connect/i })
+    .click();
+  const drawer = page.getByRole("dialog", { name: "Manage Paws" });
+  const notifications = drawer.getByRole("region", { name: "Paws notifications" });
+  const code = notifications.getByLabel("One-time setup code");
+  await expect(code).toHaveAttribute("type", "password");
+  await expect(code).toHaveValue("");
+  await shot(page, "paws-notifications-setup");
+  const token = "paws-whs1.01ARZ3NDEKTSV4RRFFQ69G5FAV." + "a".repeat(43);
+  const path = "apps/paws/notifications";
+  await code.fill(" " + token + " ");
+  api.expect({
+    path,
+    body: { setupToken: token },
+    status: 409,
+    response: { error: "Paws is still verifying the callback." },
+    after: () => {
+      api.pawsNotifications = "pending";
+    },
+  });
+  await notifications.getByRole("button", { name: "Connect notifications" }).click();
+  await expect(notifications.getByText("Paws is still verifying the callback.")).toBeVisible();
+  await notifications.getByRole("button", { name: "Check connection" }).click();
+  await expect(notifications.getByText("Setup pending")).toBeVisible();
+  await expect(code).toHaveValue(" " + token + " ");
+  api.expect({
+    path,
+    body: { setupToken: token },
+    response: {
+      workspaceId: "workspace",
+      projectId: "project",
+      subscriptionId: "subscription",
+      revision: 2,
+    },
+    after: () => {
+      api.pawsNotifications = "connected";
+    },
+  });
+  await notifications.getByRole("button", { name: "Retry connection" }).click();
+  await expect(notifications.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(code).toHaveCount(0);
+  await page.reload();
+  await expect(notifications.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(code).toHaveCount(0);
+  await shot(page, "paws-notifications-connected");
+});
+
+test("a second reviewed declaration reuses notification setup without Paws naming", async ({
+  page,
+  api,
+}) => {
+  api.apps.plugins.push(
+    state({
+      ...entry("sample_agent"),
+      id: "queue",
+      display_name: "Queue",
+      auth: [],
+      actions: [],
+      sections: [],
+      sources: [],
+      notification_setup: {
+        protocol: "paws_project_webhook_v1",
+        origin_operation: "verify_origin",
+        title: "Queue updates",
+        description: "Receive Queue delivery events.",
+        instructions: "Copy a setup code from the Queue admin page.",
+        action_credentials_label: "Queue actions",
+      },
+    }),
+  );
+  await page.goto("/");
+  await page.getByRole("link", { name: "Connections" }).click();
+  await card(page, "Queue")
+    .getByRole("button", { name: /set up|connect/i })
+    .click();
+  const panel = page.getByRole("region", { name: "Queue updates" });
+  await expect(panel.getByText("Receive Queue delivery events.")).toBeVisible();
+  await expect(panel.getByText("Copy a setup code from the Queue admin page.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Queue actions" })).toHaveCount(0);
+  await expect(panel.getByLabel("One-time setup code")).toHaveValue("");
+  await expect(panel.getByText(/Paws/)).toHaveCount(0);
+  const code = "temporary-code-from-compatible-queue";
+  await panel.getByLabel("One-time setup code").fill(code);
+  api.expect({
+    path: "apps/queue/notifications",
+    body: { setupToken: code },
+    response: { revision: 2 },
+  });
+  await panel.getByRole("button", { name: "Connect notifications" }).click();
+  await expect(panel.getByText("Connected", { exact: true })).toBeVisible();
+});
 
 test("installed pixel icons render without a network request", async ({ page, api }) => {
   const app = api.apps.plugins.find((p) => p.setup.id === "beacon_ops")!;

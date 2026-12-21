@@ -19,6 +19,13 @@ pub(super) struct PersonalStore<'a> {
     registration: String,
 }
 
+/// Only the transaction that persisted a new attempt can send a mutation.
+/// A timeout or lost response is an unknown outcome, never a fresh attempt.
+pub(super) enum WriteClaim {
+    Submit(Uuid),
+    LookupOnly(Uuid),
+}
+
 impl<'a> PersonalStore<'a> {
     pub(super) fn new(app: &'a App, binding: PersonalBinding) -> anyhow::Result<Self> {
         ensure!(
@@ -255,6 +262,90 @@ impl<'a> PersonalStore<'a> {
         Ok(())
     }
 
+    /// This is the durable send boundary, not a substitute for channel and
+    /// operation authorization. The host must derive the receipt and digest
+    /// from its own authorized operation, not from plugin/model/tool input.
+    pub(super) async fn claim_write(
+        &self,
+        expected: GrantFence,
+        receipt: Uuid,
+        operation_digest: &str,
+    ) -> anyhow::Result<WriteClaim> {
+        ensure!(
+            !receipt.is_nil()
+                && operation_digest.len() == 64
+                && operation_digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid personal write claim"
+        );
+        let b = &self.binding;
+        let mut tx = self.app.db.begin().await?;
+        ensure!(
+            self.lock_grant(&mut tx).await? == expected,
+            "personal grant changed"
+        );
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM personal_plugin_grants
+                WHERE team_id=$1 AND workspace_generation=$2 AND actor=$3 AND plugin_id=$4
+                  AND connection_id=$5 AND connection_revision=$6 AND key_id IS NOT NULL)",
+        )
+        .bind(&b.workspace)
+        .bind(b.workspace_generation)
+        .bind(&b.member)
+        .bind(&b.provider)
+        .bind(&b.connection)
+        .bind(expected.connection_revision)
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(current, "personal grant unavailable");
+        let resource = Uuid::new_v4();
+        let inserted: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO personal_plugin_write_claims
+             (team_id,workspace_generation,receipt,actor,plugin_id,connection_id,
+              connection_revision,grant_generation,operation_digest,resource)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+             ON CONFLICT (team_id,workspace_generation,receipt) DO NOTHING RETURNING resource",
+        )
+        .bind(&b.workspace)
+        .bind(b.workspace_generation)
+        .bind(receipt)
+        .bind(&b.member)
+        .bind(&b.provider)
+        .bind(&b.connection)
+        .bind(expected.connection_revision)
+        .bind(expected.grant_generation)
+        .bind(operation_digest)
+        .bind(resource)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let result = match inserted {
+            Some(resource) => WriteClaim::Submit(resource),
+            None => WriteClaim::LookupOnly(
+                sqlx::query_scalar(
+                    "SELECT resource FROM personal_plugin_write_claims
+                 WHERE team_id=$1 AND workspace_generation=$2 AND receipt=$3 AND actor=$4
+                   AND plugin_id=$5 AND connection_id=$6 AND connection_revision=$7
+                   AND grant_generation=$8 AND operation_digest=$9",
+                )
+                .bind(&b.workspace)
+                .bind(b.workspace_generation)
+                .bind(receipt)
+                .bind(&b.member)
+                .bind(&b.provider)
+                .bind(&b.connection)
+                .bind(expected.connection_revision)
+                .bind(expected.grant_generation)
+                .bind(operation_digest)
+                .fetch_optional(&mut *tx)
+                .await?
+                .context("personal write claim does not match")?,
+            ),
+        };
+        tx.commit().await?;
+        Ok(result)
+    }
+
     pub(super) async fn read(&self) -> anyhow::Result<Option<(GrantFence, Zeroizing<String>)>> {
         let b = &self.binding;
         #[derive(sqlx::FromRow)]
@@ -289,6 +380,89 @@ impl<'a> PersonalStore<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn personal_write_spends_receipt_once_and_binds_exact_operation(
+        db: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let app = crate::fixtures::app(db.clone()).await;
+        sqlx::query("INSERT INTO plugin_settings(team_id,plugin_id,connection_id,revision,schema_revision,settings,updated_by)
+            VALUES ('T1','fixture','shared',1,repeat('a',64),'{}','U1')")
+            .execute(&db).await?;
+        let binding = PersonalBinding {
+            workspace: "T1".into(),
+            workspace_generation: 1,
+            member: "U1".into(),
+            provider: "fixture".into(),
+            connection: "shared".into(),
+        };
+        let store = PersonalStore::new(&app, binding.clone())?;
+        let receipt = Uuid::new_v4();
+        let digest = "a".repeat(64);
+        assert!(
+            store
+                .claim_write(store.fence().await?, receipt, &digest)
+                .await
+                .is_err()
+        );
+        store
+            .replace(store.fence().await?, Some("local test credential"))
+            .await?;
+        let fence = store.fence().await?;
+        let (a, b) = tokio::join!(
+            store.claim_write(fence, receipt, &digest),
+            store.claim_write(fence, receipt, &digest)
+        );
+        let resource = match (a?, b?) {
+            (WriteClaim::Submit(id), WriteClaim::LookupOnly(same))
+            | (WriteClaim::LookupOnly(same), WriteClaim::Submit(id))
+                if id == same =>
+            {
+                id
+            }
+            _ => anyhow::bail!(
+                "concurrent claims authorized an extra submission or changed resource"
+            ),
+        };
+        assert!(
+            matches!(store.claim_write(fence, receipt, &digest).await?, WriteClaim::LookupOnly(id) if id == resource)
+        );
+        assert!(
+            store
+                .claim_write(fence, receipt, &"b".repeat(64))
+                .await
+                .is_err()
+        );
+        let other = PersonalStore::new(
+            &app,
+            PersonalBinding {
+                member: "U2".into(),
+                ..binding
+            },
+        )?;
+        other
+            .replace(other.fence().await?, Some("other actor fixture"))
+            .await?;
+        assert!(
+            other
+                .claim_write(other.fence().await?, receipt, &digest)
+                .await
+                .is_err()
+        );
+        store.replace(fence, None).await?;
+        assert!(store.claim_write(fence, receipt, &digest).await.is_err());
+        store
+            .replace(store.fence().await?, Some("relinked actor fixture"))
+            .await?;
+        assert!(
+            store
+                .claim_write(store.fence().await?, receipt, &digest)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires disposable PostgreSQL"]

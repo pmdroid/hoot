@@ -13,9 +13,12 @@ export type PersonalLinearSession = {
   verifiedUserId: string;
   query: (document: string, variables: Record<string, unknown>) => Promise<unknown>;
   assertCurrent: () => Promise<void>;
+  // Host closure bound to the exact authorized receipt and operation digest,
+  // never driven by arguments from a plugin, model, or GraphQL response.
+  spendWrite: () => Promise<{ issueId: string; mode: "submit" | "lookup_only" }>;
 };
 
-export type LinearDelegationRequest = { issueId: string; title: string; description: string };
+export type LinearDelegationRequest = { title: string; description: string };
 
 export const delegationDocuments = {
   destination: `query HootLinearDelegationDestination($filter: ProjectFilter!) {
@@ -54,7 +57,7 @@ function id(value: unknown): unknown {
 
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 
-/** The host must supply an issue UUID stable for the authorized request. */
+/** The host claim supplies an issue UUID stable for the exact authorized receipt. */
 export async function delegateLinearIssue(
   session: PersonalLinearSession,
   destination: LinearDelegationDestination,
@@ -62,11 +65,9 @@ export async function delegateLinearIssue(
 ): Promise<{ issueId: string; identifier: string }> {
   const { organizationId, teamId, projectId, delegateId } = destination;
   const { verifiedUserId, query, assertCurrent } = session;
-  const { issueId, title, description } = request;
+  const { title, description } = request;
   if (
-    ![organizationId, teamId, projectId, delegateId, verifiedUserId, issueId].every((v) =>
-      uuid.test(v),
-    ) ||
+    ![organizationId, teamId, projectId, delegateId, verifiedUserId].every((v) => uuid.test(v)) ||
     !title.trim() ||
     title.length > 200 ||
     description.length > 16000
@@ -90,6 +91,10 @@ export async function delegateLinearIssue(
   )
     throw new Error("This personal Linear connection cannot delegate in the approved project.");
 
+  await assertCurrent();
+  const { issueId, mode } = await session.spendWrite();
+  if (!uuid.test(issueId) || (mode !== "submit" && mode !== "lookup_only"))
+    throw new Error("Invalid Linear delegation receipt.");
   const lookup = async () =>
     nodes(record(await query(delegationDocuments.lookup, { ids: [issueId] })).issues)[0];
   const confirm = (value: unknown) => {
@@ -116,6 +121,9 @@ export async function delegateLinearIssue(
     return confirm(existing);
   }
 
+  if (mode !== "submit")
+    throw new Error("Linear has not confirmed this issue yet. No second write was sent.");
+
   await assertCurrent();
   let created: unknown;
   try {
@@ -139,6 +147,8 @@ export async function delegateLinearIssue(
     // Read the stable ID, never submit a second mutation here.
   }
   if (created == null) created = await lookup();
+  if (created == null)
+    throw new Error("Linear has not confirmed this issue yet. No second write was sent.");
   await assertCurrent();
   return confirm(created);
 }

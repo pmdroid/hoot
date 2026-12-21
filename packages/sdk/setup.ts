@@ -186,6 +186,18 @@ export interface Actions<Operation extends string = string> {
   disconnect?: { label?: string; confirm?: string };
 }
 
+export interface NotificationSetup<Operation extends string> {
+  /** An implemented host handshake, not a URL or planner action. */
+  protocol: "paws_project_webhook_v1";
+  /** The host trusts only the HTTPS origin of this reviewed operation. */
+  originOperation: Operation;
+  title: string;
+  description: string;
+  instructions: string;
+  /** Optional label for existing, separate action credentials. */
+  actionCredentialsLabel?: string;
+}
+
 export interface SetupOptions<Operation extends string> {
   plugin: Planner<Operation>;
   displayName: string;
@@ -200,6 +212,7 @@ export interface SetupOptions<Operation extends string> {
   sections?: readonly Section[];
   sources?: Readonly<Record<string, SourceOptions<NoInfer<Operation>>>>;
   actions?: Actions<NoInfer<Operation>>;
+  notificationSetup?: NotificationSetup<NoInfer<Operation>>;
 }
 
 export interface PluginSetup {
@@ -502,11 +515,13 @@ function condition(raw: unknown, what: string): Out {
   }
   const c = only(raw, ["field", "equals"], `${what} visibleWhen`);
   const v = c.equals;
-  if (!(
-    typeof v === "string" ||
-    typeof v === "boolean" ||
-    (typeof v === "number" && Number.isFinite(v))
-  ))
+  if (
+    !(
+      typeof v === "string" ||
+      typeof v === "boolean" ||
+      (typeof v === "number" && Number.isFinite(v))
+    )
+  )
     fail(`${what} visibleWhen needs equals, oneOf or auth`);
   return { field: c.field, equals: v };
 }
@@ -650,6 +665,7 @@ export function defineSetup<const Operation extends string>(
       "sections",
       "sources",
       "actions",
+      "notificationSetup",
     ],
     "setup",
   );
@@ -724,7 +740,8 @@ export function defineSetup<const Operation extends string>(
     return out;
   });
   if (fields.size > SETUP_LIMITS.fields) fail("too many fields");
-  if (!auth.length && !fields.size) fail(`${id} needs an auth choice or a settings field`);
+  if (!auth.length && !fields.size && o.notificationSetup === undefined)
+    fail(`${id} needs an auth choice, a settings field or notification setup`);
 
   // References: conditions and source inputs must name existing, readable fields.
   const edges = new Map<string, string[]>();
@@ -808,6 +825,37 @@ export function defineSetup<const Operation extends string>(
         : prose(d.confirm, SETUP_LIMITS.confirm, "disconnect confirmation"),
   });
 
+  let notification_setup: Out | undefined;
+  if (o.notificationSetup !== undefined) {
+    const n = only(
+      o.notificationSetup,
+      [
+        "protocol",
+        "originOperation",
+        "title",
+        "description",
+        "instructions",
+        "actionCredentialsLabel",
+      ],
+      "notification setup",
+    );
+    if (n.protocol !== "paws_project_webhook_v1" || !operations.has(n.originOperation))
+      fail("unsupported notification setup protocol or origin operation");
+    notification_setup = {
+      protocol: n.protocol,
+      origin_operation: n.originOperation,
+      title: prose(n.title, SETUP_LIMITS.label, "notification title"),
+      description: prose(n.description, SETUP_LIMITS.help, "notification description"),
+      instructions: prose(n.instructions, SETUP_LIMITS.help, "notification instructions"),
+      ...(n.actionCredentialsLabel !== undefined && {
+        action_credentials_label: prose(
+          n.actionCredentialsLabel,
+          SETUP_LIMITS.label,
+          "action credential label",
+        ),
+      }),
+    };
+  }
   const entry = canonical({
     id,
     display_name: displayName,
@@ -819,6 +867,7 @@ export function defineSetup<const Operation extends string>(
     sections,
     sources: [...sources.values()],
     actions,
+    ...(notification_setup && { notification_setup }),
   }) as Out;
   // The schema revision: the same entry always has the same revision on every
   // build and replica. Option reads and tests carry it in their OperationRef,
@@ -841,6 +890,8 @@ export function operationRefs(entry: Readonly<Record<string, any>>): OperationRe
   const ops = new Set<string>();
   for (const s of entry.sources ?? []) if (s.operation) ops.add(s.operation);
   for (const a of entry.actions ?? []) if (a.operation) ops.add(a.operation);
+  if (entry.notification_setup?.origin_operation)
+    ops.add(entry.notification_setup.origin_operation);
   return [...ops]
     .sort()
     .map((operation) => ({ plugin: entry.id, revision: entry.revision, operation }));

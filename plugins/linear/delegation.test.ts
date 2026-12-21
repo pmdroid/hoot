@@ -9,8 +9,8 @@ const destination = {
   delegateId: uuid(4),
 };
 const userId = uuid(5);
+const issueId = uuid(6);
 const request = {
-  issueId: uuid(6),
   title: "Repair the channel list",
   description: "One small fix.",
 };
@@ -20,16 +20,23 @@ function fixture(
     wrongViewer?: boolean;
     wrongDelegate?: boolean;
     lostResponse?: boolean;
+    lostRequest?: boolean;
     revoked?: boolean;
     unapprovedProject?: boolean;
   } = {},
 ) {
   let issue: unknown;
+  let spent = false;
   const writes: unknown[] = [];
   const session = {
     verifiedUserId: userId,
     async assertCurrent() {
       if (options.revoked) throw new Error("Reconnect Linear.");
+    },
+    async spendWrite() {
+      const mode = spent ? ("lookup_only" as const) : ("submit" as const);
+      spent = true;
+      return { issueId, mode };
     },
     async query(document: string, variables: Record<string, unknown>) {
       switch (document) {
@@ -51,12 +58,13 @@ function fixture(
             projects: { nodes: options.unapprovedProject ? [] : [{ id: destination.projectId }] },
           };
         case delegationDocuments.lookup:
-          expect(variables).toEqual({ ids: [request.issueId] });
+          expect(variables).toEqual({ ids: [issueId] });
           return { issues: { nodes: issue ? [issue] : [] } };
         case delegationDocuments.create:
           writes.push(variables);
+          if (options.lostRequest) throw new Error("Network unavailable before confirmation.");
           issue = {
-            id: request.issueId,
+            id: issueId,
             identifier: "ENG-42",
             team: { id: destination.teamId },
             project: { id: destination.projectId },
@@ -76,13 +84,13 @@ function fixture(
 
 test("creates as the linked human and delegates to the configured app once", async () => {
   const { session, writes } = fixture();
-  const expected = { issueId: request.issueId, identifier: "ENG-42" };
+  const expected = { issueId: issueId, identifier: "ENG-42" };
   expect(await delegateLinearIssue(session, destination, request)).toEqual(expected);
   expect(await delegateLinearIssue(session, destination, request)).toEqual(expected);
   expect(writes).toEqual([
     {
       input: {
-        id: request.issueId,
+        id: issueId,
         title: request.title,
         description: request.description,
         teamId: destination.teamId,
@@ -97,6 +105,27 @@ test("creates as the linked human and delegates to the configured app once", asy
 test("recovers a lost create response by ID without resubmitting", async () => {
   const { session, writes } = fixture({ lostResponse: true });
   expect((await delegateLinearIssue(session, destination, request)).identifier).toBe("ENG-42");
+  expect(writes).toHaveLength(1);
+});
+
+test("an ambiguous request with no visible issue never submits again on a retry", async () => {
+  const { session, writes } = fixture({ lostRequest: true });
+  await expect(delegateLinearIssue(session, destination, request)).rejects.toThrow(
+    "No second write",
+  );
+  await expect(delegateLinearIssue(session, destination, request)).rejects.toThrow(
+    "No second write",
+  );
+  expect(writes).toHaveLength(1);
+});
+
+test("concurrent duplicate calls can never both submit", async () => {
+  const { session, writes } = fixture();
+  const results = await Promise.allSettled([
+    delegateLinearIssue(session, destination, request),
+    delegateLinearIssue(session, destination, request),
+  ]);
+  expect(results.some((result) => result.status === "fulfilled")).toBe(true);
   expect(writes).toHaveLength(1);
 });
 
