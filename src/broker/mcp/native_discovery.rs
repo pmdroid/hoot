@@ -328,6 +328,53 @@ fn contains_credential(value: &Value, credentials: &HeaderMap) -> bool {
     })
 }
 
+/// Routes exercise the production paginator/HTTP guard through a synthetic
+/// loopback peer without relaxing DNS or HTTPS requirements in a normal build.
+#[cfg(test)]
+pub(crate) async fn list_fixture(
+    reviewed: &Url,
+    fixture: &str,
+    credentials: HeaderMap,
+    guard: Arc<dyn Guard>,
+) -> Result<CatalogPreview> {
+    let fixture = Url::parse(fixture)?;
+    ensure!(
+        fixture.scheme() == "http"
+            && fixture.host_str() == Some("127.0.0.1")
+            && fixture.username().is_empty()
+            && fixture.password().is_none()
+            && fixture.query().is_none()
+            && fixture.fragment().is_none(),
+        "native MCP test transport must use loopback"
+    );
+    struct DialFixture {
+        reviewed: Url,
+        fixture: Url,
+        live: Arc<dyn Guard>,
+    }
+    #[async_trait::async_trait]
+    impl Guard for DialFixture {
+        async fn check(&self) -> Result<()> {
+            self.live.check().await
+        }
+
+        async fn check_target(&self, target: &Url) -> Result<()> {
+            ensure!(*target == self.fixture, "native MCP test transport changed");
+            self.live.check_target(&self.reviewed).await
+        }
+    }
+    let guard = Arc::new(DialFixture {
+        reviewed: reviewed.clone(),
+        fixture: fixture.clone(),
+        live: guard,
+    });
+    let transport = tests::test_transport(&fixture, credentials.clone(), guard.clone());
+    let tools = list_on(transport, &fixture, &credentials, guard.as_ref()).await?;
+    // The settings entry point replaces this with the exact receipt fingerprint.
+    let fingerprint = catalog_review::fingerprint(&tools, &json!({"fixture":reviewed.as_str()}))?;
+    Ok(CatalogPreview { tools, fingerprint })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,7 +416,7 @@ mod tests {
         (endpoint, server)
     }
 
-    fn test_transport(
+    pub(super) fn test_transport(
         endpoint: &Url,
         headers: HeaderMap,
         guard: Arc<dyn Guard>,

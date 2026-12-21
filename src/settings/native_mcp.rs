@@ -388,7 +388,7 @@ async fn for_discovery(
 
 struct DiscoveryGuard {
     app: App,
-    actor: auth::Session,
+    actor: Arc<auth::Session>,
     id: Uuid,
     revision: i64,
     pin: PreviewPin,
@@ -425,8 +425,43 @@ async fn discover(
 ) -> Private {
     let admin = auth::require(&app, &headers, true).await?;
     let revision = parse(body)?.revision;
-    let preview = tokio::time::timeout(Duration::from_secs(12), async {
+    let (preview, _) = fetch_preview(app, Arc::new(admin), id, revision).await?;
+    private(serde_json::to_value(preview).map_err(anyhow::Error::from)?)
+}
+
+pub(super) async fn fetch_preview(
+    app: App,
+    admin: Arc<auth::Session>,
+    id: Uuid,
+    revision: i64,
+) -> Result<
+    (
+        native_discovery::CatalogPreview,
+        super::native_mcp_approvals::Binding,
+    ),
+    ApiError,
+> {
+    let reviewed = current_catalog_binding(&app, &admin, id, revision).await?;
+    let mut preview = tokio::time::timeout(Duration::from_secs(12), async {
         let pin = for_discovery(&app, &admin, id, revision).await?;
+        ensure!(
+            reviewed.endpoint == pin.draft.endpoint().as_str(),
+            "Native MCP connection changed"
+        );
+        #[cfg(test)]
+        if let Some(fixture) = app.setup.endpoint.as_deref() {
+            let endpoint = pin.draft.endpoint().clone();
+            let headers = pin.headers.clone();
+            let guard = DiscoveryGuard {
+                app: app.clone(),
+                actor: admin.clone(),
+                id,
+                revision,
+                pin,
+            };
+            return native_discovery::list_fixture(&endpoint, fixture, headers, Arc::new(guard))
+                .await;
+        }
         let host = pin
             .draft
             .endpoint()
@@ -439,8 +474,8 @@ async fn discover(
             .collect::<Vec<_>>();
         let target = pin.draft.pin(&observed)?;
         let guard = DiscoveryGuard {
-            app,
-            actor: admin,
+            app: app.clone(),
+            actor: admin.clone(),
             id,
             revision,
             pin,
@@ -457,7 +492,28 @@ async fn discover(
     .await
     .map_err(|_| ApiError::bad("MCP discovery timed out."))?
     .map_err(|_| ApiError::bad("MCP tools could not be listed for this connection."))?;
-    private(serde_json::to_value(preview).map_err(anyhow::Error::from)?)
+    let current = current_catalog_binding(&app, &admin, id, revision).await?;
+    if current != reviewed {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "MCP connection changed during discovery.",
+        ));
+    }
+    preview.fingerprint = reviewed.fingerprint(&app, id, revision, &preview.tools)?;
+    Ok((preview, reviewed))
+}
+
+async fn current_catalog_binding(
+    app: &App,
+    admin: &auth::Session,
+    id: Uuid,
+    revision: i64,
+) -> Result<super::native_mcp_approvals::Binding, ApiError> {
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, admin).await?;
+    let binding = super::native_mcp_approvals::binding(&mut tx, app, admin, id, revision).await?;
+    tx.commit().await?;
+    Ok(binding)
 }
 
 #[cfg(test)]
