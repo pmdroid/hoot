@@ -1133,11 +1133,25 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     // The discovered name is distinct from the approved dispatcher.
     let login_alias = format!("mcp_example_login_{}", &digest(b"example/login")[..10]);
     // Preserve a real encrypted Rig checkpoint through both pauses.
+    // A discovered tool is offered only once the catalog search selects it.
     p.providers.choices.lock().unwrap().extend([
         batch(&[("example_list", json!({}))]),
+        batch(&[("hoot_find_mcp_tools", json!({"query":"login"}))]),
         batch(&[(&login_alias, json!({}))]),
     ]);
     spawned(&worker, &job).await?;
+    {
+        let prompts = p.providers.prompts.lock().unwrap();
+        let offered = |n: usize| {
+            prompts[n]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == login_alias.as_str())
+        };
+        let last = prompts.len() - 1;
+        assert!(!offered(last - 1) && offered(last));
+    }
     let send = queue::claim(&worker).await?.unwrap();
     assert!(queue::mark_sending(&worker, &send).await?);
     queue::confirm(&worker, &send, "100.000002").await?;
@@ -1331,6 +1345,7 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
     let search = format!("mcp_example_search_{}", &digest(b"example/search")[..10]);
     p.providers.choices.lock().unwrap().extend([
         batch(&[("example_list", json!({}))]),
+        batch(&[("hoot_find_mcp_tools", json!({"query":"lookup search"}))]),
         batch(&[(&lookup, json!({}))]),
         batch(&[(&search, json!({}))]),
         smart_reply("Both reads completed."),
@@ -1377,7 +1392,9 @@ async fn installed_mcp_gateway_is_bound_to_the_admin_approved_channel(db: PgPool
                 .execute(&db)
                 .await?;
         }
-        let mut follow = question(n, "U1", "Which tool should I use?");
+        // Remembered catalog entries are retrieval-only: a follow-up is
+        // offered an alias when its own words match a still-known tool.
+        let mut follow = question(n, "U1", "Which lookup or search tool should I use?");
         follow.mention = true;
         follow.ts = format!("300.{n:06}");
         if !same_thread {
@@ -1628,13 +1645,34 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
         smart_reply("Done."),
     ]);
     p.ask(3, "U2", "Check bc-first run-one").await?;
-    let before = p.providers.prompts.lock().unwrap().len();
+    // The status read reached the model with the pull request it reported.
+    let before = {
+        let prompts = p.providers.prompts.lock().unwrap();
+        assert!(
+            prompts.last().unwrap()["messages"]
+                .to_string()
+                .contains("example/docs/pull/45")
+        );
+        prompts.len()
+    };
+    // Notes are saved only on an explicit request that opens the message, and
+    // that turn works on the channel document alone: a note that mentions an
+    // agent link offers no Cursor tool and starts no agent.
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[("memory_read", json!({}))]),
+        batch(&[(
+            "memory_write",
+            json!({"revision":0,"markdown":"This agent link works: https://cursor.com/agents/bc-123"}),
+        )]),
+        smart_reply("Saved to MEMORY.md."),
+    ]);
     p.ask(
         4,
         "U2",
-        "this url works <https://cursor.com/agents/bc-123> remember this",
+        "remember this url works <https://cursor.com/agents/bc-123>",
     )
     .await?;
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
     assert!(
         p.slack
             .sent
@@ -1643,15 +1681,30 @@ async fn installed_cloud_agent_launch_and_status(db: PgPool) -> Result<()> {
             .last()
             .unwrap()
             .3
-            .contains("Note saved")
+            .contains("Saved to MEMORY.md.")
+    );
+    let scope = crate::notes::Scope::channel(&p.app, "C1").unwrap();
+    let mut conn = p.app.db.acquire().await?;
+    let doc = scope.read(&p.app, &mut conn).await.unwrap();
+    assert_eq!(
+        (doc.revision, doc.markdown.as_str()),
+        (1, "This agent link works: https://cursor.com/agents/bc-123")
     );
     let prompts = p.providers.prompts.lock().unwrap();
-    assert!(
-        prompts.last().unwrap()["messages"]
-            .to_string()
-            .contains("example/docs/pull/45")
-    );
-    assert_eq!(prompts.len(), before);
+    assert_eq!(prompts.len(), before + 3);
+    for request in &prompts[before..before + 2] {
+        let names: Vec<_> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"memory_write"), "{names:?}");
+        assert!(
+            names.iter().all(|name| name.starts_with("memory_")),
+            "{names:?}"
+        );
+    }
     assert!(!serde_json::to_string(&*prompts)?.contains("fixture-secret-cursor"));
     server.abort();
     Ok(())
