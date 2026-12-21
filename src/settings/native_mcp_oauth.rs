@@ -891,6 +891,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_oauth_token_rule_edges() {
+        let metadata = Application {
+            issuer: "https://issuer.example.org/".into(),
+            authorization_endpoint: "https://issuer.example.org/authorize".into(),
+            token_endpoint: "https://issuer.example.org/token".into(),
+            client_id: "fixture".into(),
+            scopes: vec!["read".into(), "tools".into()],
+            resource_metadata_url: None,
+        };
+        let result = json!({"token_type":"bearer","access_token":"fixture","expires_in":1});
+        let parsed = |change: &dyn Fn(&mut Value)| {
+            let mut changed = result.clone();
+            change(&mut changed);
+            Token::parse(&serde_json::to_vec(&changed).unwrap(), &metadata)
+        };
+        let accepted =
+            |key: &'static str, value: Value| parsed(&|data| data[key] = value.clone()).is_ok();
+        // The scope may be left out and may be narrower, in any order. A
+        // refresh token is never read.
+        assert!(parsed(&|_| {}).is_ok());
+        assert!(accepted("token_type", json!("BEARER")));
+        assert!(accepted("scope", json!(null)));
+        assert!(accepted("scope", json!("tools  read")));
+        assert!(accepted("scope", json!("")));
+        assert!(accepted("refresh_token", json!("not stored")));
+        assert!(accepted("access_token", json!("a".repeat(8000))));
+        assert!(accepted("access_token", json!("abc==")));
+        assert!(accepted("access_token", json!("a-._~+/9")));
+        let token = parsed(&|data| data["expires_in"] = json!(86_400)).unwrap();
+        assert_eq!(token.expires_in, 86_400);
+        for (key, bad) in [
+            ("scope", json!("read ".repeat(410))),
+            ("scope", json!(["read"])),
+            ("scope", json!("read,tools")),
+            ("access_token", json!("a".repeat(8001))),
+            ("access_token", json!("")),
+            ("access_token", json!("=abc")),
+            ("access_token", json!("ab=c")),
+            ("access_token", json!("two words")),
+            ("access_token", json!("semi;colon")),
+            ("access_token", json!(7)),
+            ("expires_in", json!(-1)),
+            ("expires_in", json!("600")),
+            ("expires_in", json!(600.5)),
+            ("expires_in", json!(null)),
+            ("token_type", json!(null)),
+            ("token_type", json!("")),
+        ] {
+            assert!(!accepted(key, bad.clone()), "{key}: {bad}");
+        }
+        for missing in ["token_type", "access_token", "expires_in"] {
+            assert!(
+                parsed(&|data| drop(data.as_object_mut().unwrap().remove(missing))).is_err(),
+                "{missing}"
+            );
+        }
+        assert!(Token::parse(b"[]", &metadata).is_err());
+        assert!(Token::parse(b"not json", &metadata).is_err());
+    }
+
     fn post(path: &str, data: &Value) -> Request<TestBody> {
         Request::post(path)
             .header(header::CONTENT_TYPE, "application/json")

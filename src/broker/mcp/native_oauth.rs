@@ -646,6 +646,112 @@ mod tests {
     }
 
     #[test]
+    fn consent_and_exchange_keep_their_exact_wire_order() {
+        let (r, i) = documents();
+        let verified = verify(r, i).unwrap();
+        let fixture = scope();
+        let (consent, pending) = verified
+            .start(fixture.clone(), "https://hoot.example.test/", 20)
+            .unwrap();
+        let names: Vec<_> = consent
+            .query_pairs()
+            .map(|(name, _)| name.into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "client_id",
+                "redirect_uri",
+                "response_type",
+                "state",
+                "code_challenge",
+                "code_challenge_method",
+                "resource",
+                "scope"
+            ]
+        );
+        let query: std::collections::BTreeMap<_, _> = consent.query_pairs().into_owned().collect();
+        assert_eq!(query["response_type"], "code");
+        // State and verifier are 32 random bytes each, never reused for one another.
+        let state = &query["state"];
+        assert_eq!(state.len(), 43);
+        let exchange = pending
+            .redeem(&fixture, &verified, state, "example-code", Some(ISSUER), 25)
+            .unwrap();
+        let form: Vec<_> = url::form_urlencoded::parse(exchange.form.as_bytes())
+            .into_owned()
+            .collect();
+        let verifier = form[4].1.clone();
+        assert_eq!(verifier.len(), 43);
+        assert_ne!(&verifier, state);
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        assert_eq!(
+            form,
+            [
+                pair("grant_type", "authorization_code"),
+                pair("code", "example-code"),
+                pair("client_id", "native-fixture"),
+                pair("redirect_uri", &query["redirect_uri"]),
+                pair("code_verifier", &verifier),
+                pair("resource", RESOURCE),
+            ]
+        );
+    }
+
+    #[test]
+    fn callback_rejects_malformed_states_and_codes_and_allows_a_silent_issuer() {
+        let state = "s".repeat(43);
+        assert!(digest_state(&state).is_ok());
+        assert!(digest_state(&"-_".repeat(21)).is_err());
+        assert!(digest_state(&format!("{}-_", "s".repeat(41))).is_ok());
+        for bad in [
+            "s".repeat(42),
+            "s".repeat(44),
+            format!("{}+", "s".repeat(42)),
+            format!("{}.", "s".repeat(42)),
+            format!("{}=", "s".repeat(42)),
+            String::new(),
+        ] {
+            assert!(digest_state(&bad).is_err(), "{bad}");
+        }
+
+        let (r, mut i) = documents();
+        i["authorization_response_iss_parameter_supported"] = json!(false);
+        let verified = verify(r, i).unwrap();
+        let fixture = scope();
+        let (consent, pending) = verified
+            .start(fixture.clone(), "https://hoot.example.test/", 20)
+            .unwrap();
+        let state = consent
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let stored = Zeroizing::new(serde_json::to_string(&pending).unwrap());
+        let redeem = |code: &str, iss: Option<&str>| {
+            serde_json::from_str::<Pending>(&stored)
+                .unwrap()
+                .redeem(&fixture, &verified, &state, code, iss, 20)
+        };
+        // An issuer that does not announce the parameter may leave it out, but
+        // a wrong one is still refused.
+        assert!(redeem("example-code", None).is_ok());
+        assert!(redeem("example-code", Some(ISSUER)).is_ok());
+        assert!(redeem("example-code", Some("https://other.example.test/tenant")).is_err());
+        assert!(redeem(&"c".repeat(4096), None).is_ok());
+        for bad in [
+            String::new(),
+            "c".repeat(4097),
+            "two words".to_owned(),
+            "line\nbreak".to_owned(),
+            "caf\u{e9}".to_owned(),
+        ] {
+            assert!(redeem(&bad, None).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn callback_rejects_changed_scope_wrong_state_expiry_and_issuer_mixup() {
         let (r, i) = documents();
         let verified = verify(r, i).unwrap();

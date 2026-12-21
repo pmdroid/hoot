@@ -383,6 +383,91 @@ mod tests {
     }
 
     #[test]
+    fn consent_keeps_its_exact_wire_order() -> anyhow::Result<()> {
+        let target = config().authorization(
+            "https://hoot.example",
+            &StartProof {
+                state: Zeroizing::new("state".into()),
+                challenge: "challenge".into(),
+            },
+        )?;
+        assert_eq!(
+            target.as_str(),
+            "https://linear.app/oauth/authorize?client_id=personal-fixture\
+             &redirect_uri=https%3A%2F%2Fhoot.example%2Fauth%2Fme%2Fplugins%2Flinear%2Fcallback\
+             &response_type=code&actor=user&scope=read%2Cissues%3Acreate&prompt=consent\
+             &state=state&code_challenge=challenge&code_challenge_method=S256"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn token_rule_edges() {
+        let full = json!({
+            "access_token":"fixture", "refresh_token":"refresh-fixture", "expires_in":61,
+            "scope":"issues:create,read", "token_type":"bearer",
+        });
+        let lifetime = |change: &dyn Fn(&mut Value)| {
+            let mut changed = full.clone();
+            change(&mut changed);
+            serde_json::from_value::<TokenResponse>(changed)
+                .map_err(anyhow::Error::from)
+                .and_then(|token| token.expiry(1000))
+        };
+        let accepted =
+            |key: &'static str, value: Value| lifetime(&|data| data[key] = value.clone()).is_ok();
+        // Thirty seconds are held back and a day is the most ever trusted.
+        assert_eq!(lifetime(&|_| {}).unwrap(), 1031);
+        assert_eq!(
+            lifetime(&|data| data["expires_in"] = json!(1_000_000)).unwrap(),
+            87_400
+        );
+        assert!(accepted("token_type", json!("BEARER")));
+        assert!(accepted("scope", json!(" read\tissues:create ")));
+        assert!(accepted("access_token", json!("a".repeat(4096))));
+        assert!(accepted("unknown", json!("ignored")));
+        for (key, bad) in [
+            ("token_type", json!("mac")),
+            ("token_type", json!(null)),
+            ("scope", json!("read")),
+            ("scope", json!("read,issues:create,read")),
+            ("scope", json!(["read", "issues:create"])),
+            ("scope", json!(null)),
+            ("expires_in", json!(60)),
+            ("expires_in", json!("3600")),
+            ("expires_in", json!(null)),
+            ("access_token", json!("")),
+            ("access_token", json!("a".repeat(4097))),
+            ("access_token", json!("two words")),
+            ("access_token", json!(7)),
+            ("refresh_token", json!("")),
+            ("refresh_token", json!("a".repeat(4097))),
+            ("refresh_token", json!("line\nbreak")),
+            ("refresh_token", json!(null)),
+        ] {
+            assert!(!accepted(key, bad.clone()), "{key}: {bad}");
+        }
+        for missing in [
+            "access_token",
+            "refresh_token",
+            "expires_in",
+            "scope",
+            "token_type",
+        ] {
+            assert!(
+                lifetime(&|data| drop(data.as_object_mut().unwrap().remove(missing))).is_err(),
+                "{missing}"
+            );
+        }
+        // The same text rule guards the authorization code and the client ID.
+        assert!(valid_token("code"));
+        for bad in ["", "two words", "line\nbreak"] {
+            assert!(!valid_token(bad), "{bad:?}");
+        }
+        assert!(!valid_token(&"c".repeat(4097)));
+    }
+
+    #[test]
     fn viewer_must_be_an_active_non_guest_human_in_the_configured_organization()
     -> anyhow::Result<()> {
         let org = config().organization_id;

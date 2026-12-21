@@ -534,6 +534,113 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn token_rule_edges() -> anyhow::Result<()> {
+        let parsed = |change: &dyn Fn(&mut Value)| {
+            let mut data =
+                json!({"access_token":"access","refresh_token":"refresh","expires_in":121});
+            change(&mut data);
+            Token::parse(&data, true)
+        };
+        let now = Utc::now().timestamp();
+        let token = parsed(&|_| {})?;
+        assert!((now + 121..=now + 123).contains(&token.expires));
+        assert!(token.writes);
+        assert_eq!(token.header(), "Bearer access");
+        assert_eq!(
+            token.encode()?.as_str(),
+            format!(
+                r#"oauth:{{"access":"access","refresh":"refresh","expires":{},"writes":true}}"#,
+                token.expires
+            )
+        );
+        // No length limit applies to these tokens.
+        let long = "a".repeat(10_000);
+        assert!(parsed(&|data| data["access_token"] = json!(long)).is_ok());
+        assert!(parsed(&|data| data["refresh_token"] = json!(long)).is_ok());
+        assert!(parsed(&|data| data["token_type"] = json!("mac")).is_ok());
+        for (key, bad) in [
+            ("access_token", json!("")),
+            ("access_token", json!("two words")),
+            ("access_token", json!("line\nbreak")),
+            ("access_token", json!(7)),
+            ("access_token", json!(null)),
+            ("refresh_token", json!("")),
+            ("refresh_token", json!("two words")),
+            ("refresh_token", json!(null)),
+            ("expires_in", json!(120)),
+            ("expires_in", json!(0)),
+            ("expires_in", json!("3600")),
+            ("expires_in", json!(3600.5)),
+            ("expires_in", json!(null)),
+            ("expires_in", json!(i64::MAX)),
+        ] {
+            assert!(
+                parsed(&|data| data[key] = bad.clone()).is_err(),
+                "{key}: {bad}"
+            );
+        }
+        for missing in ["access_token", "refresh_token", "expires_in"] {
+            assert!(
+                parsed(&|data| drop(data.as_object_mut().unwrap().remove(missing))).is_err(),
+                "{missing}"
+            );
+        }
+        assert!(decode(r#"{"access":"a","refresh":"r","expires":0,"writes":false}"#).is_err());
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn consent_keeps_its_wire_order_and_refuses_writes_without_a_write_scope(
+        db: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let app = crate::fixtures::app(db).await;
+        let names = |url: &Url| {
+            url.query_pairs()
+                .map(|(name, _)| name.into_owned())
+                .collect::<Vec<_>>()
+        };
+        let mut pending = json!({"writes":true});
+        let linear = consent(&app, "linear", "client", "state", &mut pending)?;
+        assert_eq!(
+            names(&linear),
+            [
+                "client_id",
+                "redirect_uri",
+                "response_type",
+                "state",
+                "actor",
+                "scope"
+            ]
+        );
+        let params: HashMap<_, _> = linear.query_pairs().collect();
+        assert_eq!(params["response_type"], "code");
+        assert_eq!(params["state"], "state");
+        assert_eq!(params["scope"], "read,write");
+        assert!(pending["verifier"].is_null());
+
+        let mut pending = json!({"writes":false});
+        let github = consent(&app, "github", "client", "state", &mut pending)?;
+        assert_eq!(
+            names(&github),
+            [
+                "client_id",
+                "redirect_uri",
+                "response_type",
+                "state",
+                "code_challenge",
+                "code_challenge_method"
+            ]
+        );
+        assert_eq!(pending["verifier"].as_str().map(str::len), Some(43));
+        // Write consent needs a declared write scope.
+        let mut pending = json!({"writes":true});
+        assert!(consent(&app, "github", "client", "state", &mut pending).is_err());
+        assert!(pending["verifier"].is_null());
+        Ok(())
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires disposable PostgreSQL"]
     async fn database_clients_refresh_prior_grants_without_environment(

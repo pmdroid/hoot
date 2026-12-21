@@ -582,6 +582,15 @@ impl Providers for FakeProviders {
         Ok(7)
     }
     async fn oauth_token(&self, plugin: &str, form: &[(&str, &str)]) -> Result<Value> {
+        // The token request is a wire format: its field order stays put.
+        let order: Vec<_> = form.iter().map(|(name, _)| *name).collect();
+        let prefix = ["client_id", "client_secret", "grant_type"];
+        ensure!(
+            order == [&prefix[..], &["refresh_token"]].concat()
+                || order == [&prefix[..], &["code", "redirect_uri"]].concat()
+                || order == [&prefix[..], &["code", "redirect_uri", "code_verifier"]].concat(),
+            "token request order"
+        );
         if plugin == "github" {
             if form.contains(&("grant_type", "refresh_token")) {
                 ensure!(form.contains(&("refresh_token", "gh-refresh")), "refresh");

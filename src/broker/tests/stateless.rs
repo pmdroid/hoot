@@ -130,6 +130,22 @@ async fn public_oauth_binds_consent_refresh_and_mcp_to_the_approved_gateway() {
     assert_eq!(query["scope"], "mcp offline_access");
     assert_eq!(query["code_challenge_method"], "S256");
     assert_eq!(
+        start
+            .query_pairs()
+            .map(|(name, _)| name.into_owned())
+            .collect::<Vec<_>>(),
+        [
+            "client_id",
+            "redirect_uri",
+            "response_type",
+            "state",
+            "resource",
+            "scope",
+            "code_challenge",
+            "code_challenge_method"
+        ]
+    );
+    assert_eq!(
         query["resource"],
         "https://api.fixture.example/mcp/my-gateway"
     );
@@ -227,9 +243,31 @@ async fn public_token(headers: HeaderMap, body: Bytes) -> Json<Value> {
         form["resource"],
         "https://api.fixture.example/mcp/my-gateway"
     );
+    let order: Vec<_> = url::form_urlencoded::parse(&body)
+        .map(|(name, _)| name.into_owned())
+        .collect();
     match form["grant_type"].as_str() {
-        "authorization_code" => assert!(form["code_verifier"].len() >= 43),
-        "refresh_token" => assert_eq!(form["refresh_token"], "rotate"),
+        "authorization_code" => {
+            assert!(form["code_verifier"].len() >= 43);
+            assert_eq!(
+                order,
+                [
+                    "grant_type",
+                    "code",
+                    "redirect_uri",
+                    "client_id",
+                    "resource",
+                    "code_verifier"
+                ]
+            );
+        }
+        "refresh_token" => {
+            assert_eq!(form["refresh_token"], "rotate");
+            assert_eq!(
+                order,
+                ["grant_type", "refresh_token", "client_id", "resource"]
+            );
+        }
         _ => panic!("unexpected grant"),
     }
     Json(json!({"access_token":form["grant_type"],"refresh_token":"rotate","expires_in":3600}))

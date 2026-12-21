@@ -473,3 +473,90 @@ mod registration_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parsed(change: &dyn Fn(&mut Value), previous: Option<&str>) -> Result<Token> {
+        let mut data = json!({"access_token":"access","refresh_token":"refresh","expires_in":121});
+        change(&mut data);
+        Token::parse(&data, true, previous, Some("resource".into()))
+    }
+
+    #[test]
+    fn token_rule_edges() -> Result<()> {
+        let now = Utc::now().timestamp();
+        let token = parsed(&|_| {}, None)?;
+        assert!((now + 121..=now + 123).contains(&token.expires));
+        assert!(token.writes && token.resource.as_deref() == Some("resource"));
+        assert_eq!(token.refresh.as_deref(), Some("refresh"));
+        // A token without a lifetime never expires and is never refreshed.
+        let token = parsed(&|data| data["expires_in"] = json!(null), None)?;
+        assert_eq!(token.expires, i64::MAX);
+        assert!(token.fresh());
+        let token = parsed(
+            &|data| drop(data.as_object_mut().unwrap().remove("expires_in")),
+            None,
+        )?;
+        assert_eq!(token.expires, i64::MAX);
+        // A missing or unusable refresh token keeps the one already held.
+        for refresh in [json!(null), json!(""), json!("two words"), json!(7)] {
+            let change = |data: &mut Value| data["refresh_token"] = refresh.clone();
+            assert_eq!(
+                parsed(&change, Some("held"))?.refresh.as_deref(),
+                Some("held")
+            );
+            assert_eq!(parsed(&change, None)?.refresh, None);
+        }
+        assert_eq!(
+            parsed(&|_| {}, Some("held"))?.refresh.as_deref(),
+            Some("refresh")
+        );
+        let long = "a".repeat(4096);
+        assert!(parsed(&|data| data["access_token"] = json!(long), None).is_ok());
+        assert!(parsed(&|data| data["token_type"] = json!("mac"), None).is_ok());
+        for (key, bad) in [
+            ("access_token", json!("a".repeat(4097))),
+            ("access_token", json!("")),
+            ("access_token", json!("two words")),
+            ("access_token", json!("line\nbreak")),
+            ("access_token", json!(7)),
+            ("access_token", json!(null)),
+            ("expires_in", json!(120)),
+            ("expires_in", json!(0)),
+            ("expires_in", json!(-5)),
+            ("expires_in", json!("3600")),
+            ("expires_in", json!(3600.5)),
+            ("expires_in", json!(i64::MAX)),
+        ] {
+            assert!(
+                parsed(&|data| data[key] = bad.clone(), None).is_err(),
+                "{key}: {bad}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_grants_keep_their_format() -> Result<()> {
+        let token = Token::decode(r#"{"access":"a","refresh":null,"expires":5,"writes":false}"#)?;
+        assert!(!token.fresh() && token.resource.is_none());
+        assert_eq!(
+            token.encode()?.as_str(),
+            r#"{"access":"a","refresh":null,"expires":5,"writes":false}"#
+        );
+        assert_eq!(token.header().as_str(), "Bearer a");
+        let token = Token::decode(
+            r#"{"access":"a","refresh":"r","expires":5,"writes":true,"resource":"https://api.example/mcp"}"#,
+        )?;
+        assert_eq!(
+            token.encode()?.as_str(),
+            r#"{"access":"a","refresh":"r","expires":5,"writes":true,"resource":"https://api.example/mcp"}"#
+        );
+        assert!(write_consent(&token.encode()?));
+        assert!(!write_consent("not a grant"));
+        Ok(())
+    }
+}

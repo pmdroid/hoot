@@ -172,6 +172,35 @@ mod tests {
     }
 
     #[test]
+    fn state_and_verifier_are_separate_32_byte_secrets() -> Result<()> {
+        let bound = binding();
+        let (pending, proof) = PersonalConsent::new(bound.clone(), SESSION.into(), FENCE, 100)?;
+        let url_safe = |value: &str| {
+            value.len() == 43
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        assert!(url_safe(&proof.state) && url_safe(&pending.verifier));
+        assert_ne!(*proof.state, *pending.verifier);
+        assert_eq!(
+            pending.state_digest,
+            super::super::state_digest(&proof.state)
+        );
+        assert_eq!(pending.expires_at, 700);
+        // Only the exact 43 characters are a state, whatever the digest says.
+        let mut longer = PersonalConsent::new(bound.clone(), SESSION.into(), FENCE, 100)?.0;
+        let padded = format!("{}=", *proof.state);
+        longer.state_digest = super::super::state_digest(&padded);
+        assert!(
+            longer
+                .authorize_exchange(&padded, &bound, SESSION, FENCE, 101)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn callback_needs_exact_verified_binding() -> Result<()> {
         let bound = binding();
         for field in 0..5 {
