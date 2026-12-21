@@ -13,6 +13,7 @@ mod channels;
 pub mod config;
 pub(crate) mod diag;
 mod limits;
+mod mcp_skill_store;
 mod notes;
 mod plan;
 mod plugins;

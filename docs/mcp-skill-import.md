@@ -1,9 +1,11 @@
 # MCP skills: admin import design spike
 
-**State:** admin-only read preview. On eligible connected Apps, **Discover skills** can list and
-preview content. Hoot does not persist approval or make these instructions available to a model.
-Local fixtures use a synthetic MCP transport. Run the protocol contract with
-`cargo test --locked --test mcp_skill_review`.
+**State:** admin-reviewed, read-only imports. In a compatible connected app, **Discover skills**
+lists static skills, then **Preview skill** shows the exact text and digest. To make it available
+for read-only investigations, choose one existing read-tool prerequisite and **Approve this
+snapshot**. Use **Revoke snapshot** to remove its stored body and stop further use. Approval does
+not grant a channel access to that tool. Local fixtures use synthetic MCP transport and data.
+Run the protocol contract with `cargo test --locked --test mcp_skill_review`.
 
 The [MCP Skills beta extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills)
 is an optional extension of the July 2026 protocol. The existing `rmcp` dependency already
@@ -45,35 +47,32 @@ Credential changes, install changes and revoked dashboard access block subsequen
 The dashboard sends only the selected app and opaque resource identifier. The service returns
 plaintext Markdown and the digest it verified, not the vault value or an activation token. HTTPS
 authenticates the reviewed connection; the checksum binds content to server-declared bytes and is
-not a signature from another authority. Preview has no approve or execute action.
+not a signature from another authority. Preview does not itself approve or execute anything.
 
-## Approval and runtime follow-up
+## Approval and runtime boundaries
 
-1. **Expand transport deliberately.** The admin-only
-   `POST /api/apps/setup/{plugin}/mcp-skills/list` and
-   `POST /api/apps/setup/{plugin}/mcp-skills/preview` routes require the existing dashboard write
-   session and CSRF. Any OAuth or SSE support must reuse the same previously reviewed destination,
-   preserve current credential scope, and revalidate the same installation before every call. Do
-   not widen the model-visible tool broker or offer approval based on an unsupported manifest.
-2. **Approve and cancel.** Admin preview displays provenance, text/digest, and the selected existing
-   exact read grants, with **Approve snapshot** and **Cancel**. Persist a short-lived server-owned
-   preview receipt so an approval request cannot substitute altered text, tool grants, or resource
-   identities. Use `POST /api/apps/setup/{plugin}/mcp-skills/approve` with the opaque receipt and
-   selected read grants. In one transaction, recheck generation, installation and bundle digest,
-   settings and credential revisions, current grant/capability allowlist, and receipt actor/state.
-   Store digest, Markdown, scope, approver and identity as an immutable snapshot. Use a fresh
-   migration number agreed at integration (at least 0064); no schema is introduced here.
-3. **Read and revoke.** Add `DELETE /api/apps/setup/{plugin}/mcp-skills/{snapshot}` for an exact
-   snapshot with revocation/audit. An eligible Hoot run may load only the approved stored text
-   through its existing guide mechanism; no runtime MCP fetch or refresh. Recheck snapshot and
-   channel grants immediately before loading, including after resumptions. Disconnect, credential
-   replacement, generation/installation change and tool/grant revision must invalidate old
-   snapshots. Refresh is a new explicit admin preview with content and grant diff, not auto-approval.
+- Approve requires the admin's own unexpired preview receipt, matching digest, current installed
+  revision, and one existing reviewed MCP read tool. Requesters cannot submit replacement Markdown.
+  Hoot stores encrypted Markdown, the receipt metadata, the selected tool/schema revision, and the
+  connection pins (workspace generation, installed bundle, setup/settings, and credential revisions).
+  Approval and revocation write audit events without recording the skill body or credentials.
+- A new run with no write-capable plugin tools can offer the approved snapshot if it has the exact
+  existing read prerequisite. Scheduled runs and already-suspended runs do not offer imported
+  references. `hoot_load_imported_skill` reads only the installed snapshot from Postgres and
+  revalidates the live grant, audience, and binding. It never calls MCP or changes which operations
+  are active. Digest/length are checked again after decryption.
+- The first slice does not checkpoint a turn that has read an imported skill. Stay read-only and
+  start another request for changes. The runtime checks the snapshot before further model calls and
+  after the turn completes, so a revocation or connection replacement stops the old run instead of
+  reusing an obsolete context. No background refresh or remote file reads are performed.
+- Current network support is stateless JSON from a fixed API-key MCP connection. OAuth, SSE-only
+  servers, supporting files, nested skills, automatic refresh, and multi-tool prerequisites are not
+  supported in this slice.
 
-The spike verifies manifest negotiation, bounded read-only RPC shapes, independent identities,
-pre-read refusal for unsupported resources, exact text integrity and local grant/revision binding.
-The review remains unproven against an external MCP server. There is no production persistence,
-runtime activation, or revocation across running agents.
+Local checks: `cargo test --locked --test mcp_skill_review`;
+`cargo test --locked --lib imported_overlay_does_not_unlock_an_existing_shipped_guide`;
+`tests/mcp-skill-approval.sql` on a disposable database after migrations; and
+`ui/tests/apps.spec.ts` (the “admin approves exact MCP skill” browser scenario).
 
 ### Do not import into the existing bundle as another tool-unlocking guide
 
@@ -91,13 +90,9 @@ At load time recheck the audience, settings/credential and install revisions, th
 grants, and the approved snapshot row. Return the stored bytes only. Do not treat a cached skill
 description as a receipt, or let the model pass a URL, digest, or proposed grants on load.
 
-The installed registry cache currently keys only on plugin ID, bundle digest and install revision.
-Read overlay eligibility and its distinct snapshot revision outside that cache. Record snapshot
-receipt IDs separately in the run’s pinned context. Recheck the exact receipts before each resumed
-model round and tool dispatch; if a loaded overlay was revoked or replaced, end the old context
-rather than replaying its text into another turn. Revocation cannot undo words already shown to a
-model. It can prevent a later invocation or resume from using that obsolete context.
-
-Before enabling overlays, test an exact approve → new run → load → revoke → resume loop on
-Postgres, a duplicate same-URI skill from another connection, a key rotation, and a remote guide
-that names an existing read tool before any shipped guide is loaded (it must not unlock the read).
+The installed registry cache keys on plugin ID, bundle digest and install revision. Offer lookup
+reads approved overlay metadata separately from that cache. The run tracks the exact snapshots it
+has loaded without adding them to its resumable checkpoint. To add approved resumptions later,
+pin snapshot receipt IDs separately in durable run context and check them before executing an
+approved pending action as well as before replaying any model context. Revocation cannot undo
+words already shown to a model.

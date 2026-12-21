@@ -73,8 +73,14 @@ pub fn routes() -> Router<App> {
         .route("/api/apps/setup", get(describe))
         .route("/api/apps/setup/{plugin}", get(describe_plugin))
         .route("/api/apps/setup/{plugin}/options", post(options))
-        .route("/api/apps/setup/{plugin}/mcp-skills/list", post(mcp_skills::list))
-        .route("/api/apps/setup/{plugin}/mcp-skills/preview", post(mcp_skills::preview))
+        .route(
+            "/api/apps/setup/{plugin}/mcp-skills/list",
+            post(mcp_skills::list),
+        )
+        .route(
+            "/api/apps/setup/{plugin}/mcp-skills/preview",
+            post(mcp_skills::preview),
+        )
         .route("/api/apps/setup/{plugin}/start/{state}", get(shared::start))
         .route(
             "/api/apps/setup/{plugin}/verify-issuer",
@@ -84,6 +90,18 @@ pub fn routes() -> Router<App> {
         .route("/api/apps/setup/{plugin}/test", post(test))
         .route("/api/apps/setup/{plugin}/save", post(save))
         .route("/api/apps/setup/{plugin}/disconnect", post(disconnect))
+        .route(
+            "/api/apps/setup/{plugin}/mcp-skills/approved",
+            get(mcp_skills::approved),
+        )
+        .route(
+            "/api/apps/setup/{plugin}/mcp-skills/approve",
+            post(mcp_skills::approve),
+        )
+        .route(
+            "/api/apps/setup/{plugin}/mcp-skills/revoke",
+            post(mcp_skills::revoke),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
