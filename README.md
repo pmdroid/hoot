@@ -42,7 +42,7 @@ To fix a failed check locally:
 * Formatting: run `make format`. It rewrites TypeScript with Oxfmt and Rust with rustfmt. `make format-check` changes nothing and prints a diff for each file Oxfmt would change.
 * Lint: `make lint` prints `path:line:column` with the Oxlint rule and a hint. Run `node_modules/.bin/oxlint --fix ui packages/sdk plugins` for the safe automatic fixes and fix the rest by hand. When a finding is deliberate, add `// oxlint-disable-next-line <rule> -- <reason>` above the reported line, or above the dependency array for `react-hooks/exhaustive-deps`.
 
-The [CI workflow](.github/workflows/ci.yml) runs `make format-check`, `make lint`, `make test`, `make test-db` and `make check-archives` for every pull request and every push to `main`, together with the dashboard browser tests and SQL checks of the migrations. Paws closeout runs `make format-check` and `make lint` before it opens a pull request.
+The [CI workflow](.github/workflows/ci.yml) runs `make format-check`, `make lint`, `make test`, `make test-db` and `make check-archives` for every pull request and every push to `main`, together with the dashboard browser tests and SQL checks of the migrations. The [audit workflow](.github/workflows/audit.yml) runs `cargo audit` and `npm audit` for the three lockfiles on the same events and once a week. Paws closeout runs `make format-check` and `make lint` before it opens a pull request.
 
 Paws requests the native toolchain from [vm.packages](.agents/paws.yaml) on `main`. Runner installation is asynchronous. Closeout waits up to three minutes for the tools before running `make bootstrap`. For a paused run, verify `command -v make cc ld ar pkg-config` on the assigned runner before retrying.
 
