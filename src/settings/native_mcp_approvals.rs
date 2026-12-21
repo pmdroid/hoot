@@ -14,7 +14,10 @@ use uuid::Uuid;
 use super::{Body, native_mcp, parse};
 use crate::{
     ApiError, App, audit, auth,
-    broker::mcp::catalog_review::{self, Selection},
+    broker::mcp::{
+        catalog_review::{self, Selection},
+        native_policy::NativePolicy,
+    },
 };
 
 type Private = Result<([(header::HeaderName, &'static str); 1], Json<Value>), ApiError>;
@@ -53,6 +56,9 @@ struct Approve {
     selection: Selection,
     #[serde(default)]
     read_only: Vec<String>,
+    // Parsed separately so a malformed policy gets a specific error.
+    #[serde(default)]
+    policy: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +167,15 @@ async fn approve(
             "Invalid MCP catalog fingerprint or revision.",
         ));
     }
+    let policy: NativePolicy = match request.policy {
+        None | Some(Value::Null) => NativePolicy::default(),
+        Some(value) => serde_json::from_value(value).map_err(|_| {
+            ApiError::bad(
+                "The connection policy has an unknown field or a value of the wrong type.",
+            )
+        })?,
+    };
+    policy.check_limits().map_err(ApiError::bad)?;
     // Never accept schemas from the caller or perform network I/O in a tx.
     let (preview, pin) =
         native_mcp::fetch_preview(app.clone(), actor.clone(), connection, request.revision).await?;
@@ -175,6 +190,9 @@ async fn approve(
     .map_err(|_| {
         ApiError::bad("Choose distinct discovered tools and mark reads only from that selection.")
     })?;
+    policy
+        .validate(reviewed.iter().filter_map(|tool| tool.read_name()))
+        .map_err(ApiError::bad)?;
     let approval = Approval {
         id: Uuid::new_v4(),
         revision: request.revision,
@@ -184,7 +202,8 @@ async fn approve(
     };
     let snapshot = serde_json::to_vec(&json!({
         "connection":connection,"revision":approval.revision,"endpoint":pin.endpoint,
-        "credential_instance":pin.instance,"fingerprint":approval.fingerprint,"tools":reviewed
+        "credential_instance":pin.instance,"fingerprint":approval.fingerprint,"tools":reviewed,
+        "policy":policy
     }))
     .map_err(anyhow::Error::from)?;
     if snapshot.len() > 549_960 {
@@ -256,7 +275,7 @@ async fn approve(
     )
     .await?;
     tx.commit().await?;
-    private(json!({"approval":approval}))
+    private(json!({"approval":approval,"policy":policy}))
 }
 
 async fn revoke(
@@ -557,7 +576,67 @@ mod tests {
             request(&app, "U1", &catalog, "POST", Some(input.clone()), true).await?;
         assert_eq!(stale_preview.status(), StatusCode::CONFLICT);
         drift.store(false, Ordering::SeqCst);
-        let approved = request(&app, "U1", &catalog, "POST", Some(input), true).await?;
+        // A policy can only name "*" or a selected read, and is checked
+        // structurally before any catalog request.
+        let with_policy = |policy: Value| {
+            let mut input = input.clone();
+            input["policy"] = policy;
+            input
+        };
+        for (policy, message, fetched) in [
+            (
+                json!({"tools":{"*":{"arguments":[{"pointer":"/id","oneOf":["a"]}]}}}),
+                "The connection policy has an unknown field or a value of the wrong type.",
+                false,
+            ),
+            (
+                json!({"tools":{"*":{"result":{"max_text_bytes":40000}}}}),
+                "max_text_bytes must be between 1024 and 30000.",
+                false,
+            ),
+            (
+                json!({"tools":{"write_item":{}}}),
+                "Connection policy entries must be \"*\" or a selected tool marked read-only.",
+                true,
+            ),
+            (
+                json!({"tools":{"unselected_item":{}}}),
+                "Connection policy entries must be \"*\" or a selected tool marked read-only.",
+                true,
+            ),
+        ] {
+            let before = page_reads.load(Ordering::SeqCst);
+            let rejected = request(
+                &app,
+                "U1",
+                &catalog,
+                "POST",
+                Some(with_policy(policy)),
+                true,
+            )
+            .await?;
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            let rejected: Value =
+                serde_json::from_slice(&to_bytes(rejected.into_body(), 1024).await?)?;
+            assert_eq!(rejected, json!({ "error": message }));
+            assert_eq!(
+                page_reads.load(Ordering::SeqCst),
+                before + usize::from(fetched)
+            );
+        }
+        let policy = json!({"tools":{
+            "*":{"result":{"max_text_bytes":4096,"reject_binary":true}},
+            "get_item":{"arguments":[{"pointer":"/id","one_of":["a","b"]}]}
+        }});
+        let approved = request(
+            &app,
+            "U1",
+            &catalog,
+            "POST",
+            Some(with_policy(policy)),
+            true,
+        )
+        .await?;
         assert_eq!(approved.status(), StatusCode::OK);
         let created: Value = serde_json::from_slice(&to_bytes(approved.into_body(), 8192).await?)?;
         let approval: Uuid = serde_json::from_value(created["approval"]["id"].clone())?;
@@ -567,6 +646,11 @@ mod tests {
                 "id":approval,"revision":1,"fingerprint":fingerprint,"tool_count":2,"read_count":1
             })
         );
+        let saved_policy = json!({"tools":{
+            "*":{"arguments":[],"result":{"drop":[],"max_text_bytes":4096,"reject_binary":true}},
+            "get_item":{"arguments":[{"pointer":"/id","required":false,"one_of":["a","b"],"deny":[]}],"result":null}
+        }});
+        assert_eq!(created["policy"], saved_policy);
         let (key_id, snapshot): (String, Vec<u8>) =
             sqlx::query_as("SELECT key_id,snapshot FROM native_mcp_catalog_approvals WHERE id=$1")
                 .bind(approval)
@@ -588,20 +672,22 @@ mod tests {
         );
         assert_eq!(exact["tools"][0]["access"], "read");
         assert_eq!(exact["tools"][1]["access"], "write");
+        assert_eq!(exact["policy"], saved_policy);
         let grants: i64 =
             sqlx::query_scalar("SELECT count(*) FROM channel_grants WHERE team_id=$1")
                 .bind(&app.config.team_id)
                 .fetch_one(&db)
                 .await?;
         assert_eq!(grants, 0);
-        // Nonempty preview, empty preview, post-policy refresh, stale approval, successful approval.
-        assert_eq!(page_reads.load(Ordering::SeqCst), 5);
+        // Nonempty preview, empty preview, post-policy refresh, stale approval,
+        // two rejected policies, successful approval.
+        assert_eq!(page_reads.load(Ordering::SeqCst), 7);
 
         let available = request(&app, "U1", &catalog, "GET", None, false).await?;
         assert_eq!(available.status(), StatusCode::OK);
         assert_eq!(available.headers()[header::CACHE_CONTROL], "no-store");
         let body: Value = serde_json::from_slice(&to_bytes(available.into_body(), 8192).await?)?;
-        assert_eq!(body, created);
+        assert_eq!(body, json!({"approval":created["approval"]}));
 
         let revoke = format!("{catalog}/revoke");
         let no_csrf = request(
