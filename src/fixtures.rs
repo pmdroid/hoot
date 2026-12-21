@@ -403,16 +403,27 @@ impl Slack for FakeSlack {
 pub struct FakeRenderer {
     pub calls: AtomicUsize,
     pub fail: AtomicBool,
+    /// Page width and height the next renders report, as a browser would.
+    pub measures: Mutex<Option<(u32, u32)>>,
 }
 #[async_trait]
 impl crate::artifacts::Renderer for FakeRenderer {
-    async fn render(&self, html: &str) -> Result<Vec<u8>> {
+    async fn render(&self, page: &crate::artifacts::Page) -> Result<crate::artifacts::Shot> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         ensure!(!self.fail.load(Ordering::Relaxed), "renderer crashed");
-        crate::artifacts::document(html)?;
+        crate::artifacts::document(page)?;
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        png.extend_from_slice(&(html.len() as u32).to_be_bytes());
-        Ok(png)
+        png.extend_from_slice(&(page.html.len() as u32).to_be_bytes());
+        let facts = self
+            .measures
+            .lock()
+            .unwrap()
+            .map(|(page_width, page_height)| crate::artifacts::Facts {
+                preset: page.preset,
+                page_width,
+                page_height,
+            });
+        Ok(crate::artifacts::Shot { png, facts })
     }
 }
 

@@ -132,7 +132,7 @@ pub(crate) async fn local(
             }
             _ => json!({"revision":w.revision}),
         },
-        Mockup(h) => visuals::stage_html(notes, &h.html),
+        Mockup(h) => visuals::stage_html(notes, h),
         // Only the current human message can ask for a visual. Tool output,
         // quotes and ambient channel posts never trigger rendering or delivery.
         Render(_) => {

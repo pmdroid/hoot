@@ -203,7 +203,7 @@ async fn html_refusals_separate_unsupported_tags_from_oversize() {
     for (html, cause) in [
         ("<img>PLANTED-ARG".to_owned(), "cause=unsupported_tag"),
         (
-            format!("<div>PLANTED-ARG{}</div>", "x".repeat(2400)),
+            format!("<div>PLANTED-ARG{}</div>", "x".repeat(16384)),
             "cause=oversize",
         ),
     ] {

@@ -141,11 +141,42 @@ args!(Manage {
     #[schemars(extend("enum" = OPERATIONS))]
     operation: String
 });
+const SCREENS: [&str; 2] = ["phone", "desktop"];
 args!(Html {
-    /// Static fragment, 1–2400 UTF-8 bytes before and after normalization, depth up to 20. Balance div, span, p, section, main, h1-h4, button, strong, em, ul, ol, li, pre and code. Only br is void. Use quoted inline styles for simple colors, spacing, borders and typography. Classes are stripped. No functions, URLs, scripts or images.
-    #[schemars(length(min = 1, max = 2400), extend("x-maxUtf8Bytes" = 2400))]
-    html: String
+    /// Static fragment, 1–16384 UTF-8 bytes before and after normalization, depth up to 20. Balance div, span, p, section, main, header, footer, nav, aside, article, h1-h6, button, label, strong, em, small, ul, ol, li, table, thead, tbody, tr, th, td, blockquote, pre and code. Only br and hr are void. Use one quoted class list and one quoted inline style per element for simple colors, spacing, borders and typography. No ids, scripts, images, links, functions or URLs.
+    #[schemars(length(min = 1, max = 16384), extend("x-maxUtf8Bytes" = 16384))]
+    html: String,
+    /// Optional stylesheet for a page mockup, up to 8192 UTF-8 bytes. Class, element, :first-child, :last-child and :nth-child selectors; flexbox, grid with repeat and minmax, and @media (min-width or max-width). Named or hex colors and system-ui, sans-serif, serif or monospace fonts only. No ids, quotes, !important, variables, other functions or URLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", length(max = 8192), extend("x-maxUtf8Bytes" = 8192))]
+    css: Option<String>,
+    /// Screen for a page mockup: phone is 390 by 844, desktop is 1440 by 900, and the page is captured from its top for up to three screens. Omit for a diagram on the fixed 1200 by 900 canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", extend("enum" = SCREENS))]
+    screen: Option<String>,
+    /// Optional description of the picture for people who cannot see it: one plain sentence, up to 300 characters, no markup or URLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", length(min = 1, max = 300))]
+    alt: Option<String>
 });
+impl Html {
+    /// The fixed cause this page is refused for, if any.
+    pub(crate) fn problem(&self) -> Option<&'static str> {
+        crate::artifacts::problem(&self.html)
+            .or_else(|| crate::artifacts::stylesheet(self.css.as_deref().unwrap_or_default()).err())
+            .or_else(|| {
+                crate::artifacts::Preset::named(self.screen.as_deref())
+                    .is_none()
+                    .then_some("screen")
+            })
+            .or_else(|| {
+                self.alt
+                    .as_deref()
+                    .is_some_and(|alt| !crate::artifacts::plain(alt, 300))
+                    .then_some("alt_text")
+            })
+    }
+}
 args!(Search {
     /// Literal substring, 1–100 UTF-8 bytes. Reject blank text and control characters except LF.
     #[schemars(length(min = 1, max = 100), extend("x-maxUtf8Bytes" = 100))]
@@ -303,7 +334,7 @@ impl Action {
             Self::Check(check) => check.valid(),
             Self::Wait(wait) => (1..=crate::agent::wait::MAX_SECONDS).contains(&wait.seconds),
             Self::Schedule(s) => text(&s.prompt, 500) && s.at.as_ref().is_none_or(|v| text(v, 48)),
-            Self::Mockup(h) => crate::artifacts::valid(&h.html),
+            Self::Mockup(h) => h.problem().is_none(),
             Self::Project(p) => p.valid(),
             Self::Behavior(m) => {
                 MODES.contains(&m.mode.as_str())

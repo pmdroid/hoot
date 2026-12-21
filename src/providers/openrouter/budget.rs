@@ -1567,10 +1567,13 @@ async fn resumed_runs_cannot_replay_writes_and_revoked_evidence_is_never_summari
             .map(|_| ())
             .map_err(|r| r.reason)
     };
+    // A mockup may be staged twice in one run: the first version and one
+    // correction. A resumed run inherits the count and gets no third.
     assert_eq!(prepare(&first, "w1"), Ok(()));
+    assert_eq!(prepare(&first, "w2"), Ok(()));
     let mut resumed = Budget::new(quick, Instant::now() + quick.duration, true, Arc::default());
     resumed.restore(first.snapshot().unwrap()).unwrap();
-    assert_eq!(prepare(&resumed, "w2"), Err("repeated_call"));
+    assert_eq!(prepare(&resumed, "w3"), Err("repeated_call"));
 
     // A compacted approval receipt still says it ran and must not repeat.
     let result = json!({"status":"executed","result":{"body":"⏱".repeat(4000)},
