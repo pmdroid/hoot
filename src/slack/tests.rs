@@ -893,7 +893,8 @@ async fn working_indicator_falls_back_only_when_native_status_is_unavailable() -
 }
 
 #[tokio::test]
-async fn working_indicator_uses_and_clears_a_content_free_reaction_on_missing_scope() -> Result<()> {
+async fn working_indicator_uses_and_clears_a_content_free_reaction_on_missing_scope() -> Result<()>
+{
     use axum::{Json, Router, extract::State, http::Uri};
     use std::sync::{
         Arc, Mutex,
@@ -1272,8 +1273,12 @@ async fn approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post(
             post(|Json(body): Json<Value>| async move {
                 assert_eq!(body["channel"], "D2");
                 assert!(body.get("thread_ts").is_none() && body.get("user").is_none());
-                assert!(body["text"].as_str().unwrap().contains("proposal details"));
-                assert!(body.to_string().contains("hoot_confirm"));
+                if body["text"] == "Hoot needs your choice to continue." {
+                    assert!(body.to_string().contains("Select a project"));
+                } else {
+                    assert!(body["text"].as_str().unwrap().contains("proposal details"));
+                    assert!(body.to_string().contains("hoot_confirm"));
+                }
                 assert!(body.to_string().contains("Original request"));
                 assert_eq!(body["unfurl_links"], false);
                 Json(json!({"ok":true,"channel":"D2","ts":TS}))
@@ -1289,6 +1294,12 @@ async fn approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post(
     assert!(
         matches!(client.post(&job, "Proposed action\nproposal details").await, Delivery::Sent(ts) if ts == TS)
     );
+    let blocks = json!([{"type":"section","text":{"type":"plain_text","text":"Select a project"}}]);
+    assert!(matches!(client.choice_prompt(&job,"D2",&blocks).await,Delivery::Sent(ts) if ts == TS));
+    assert!(matches!(
+        client.choice_prompt(&job, "C2", &blocks).await,
+        Delivery::Rejected
+    ));
     server.abort();
     Ok(())
 }

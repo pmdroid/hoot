@@ -15,6 +15,10 @@ use std::sync::{Mutex, atomic::Ordering};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod choices;
+pub(super) use choices::offer_choices;
+pub(crate) use choices::{ResumeState, take_selection};
+
 pub(crate) struct Status {
     pub plugin: String,
     pub endpoint: url::Url,
@@ -222,6 +226,9 @@ pub(crate) async fn click(app: &App, p: &Value) -> Result<bool> {
     let Some([action]) = p["actions"].as_array().map(Vec::as_slice) else {
         return Ok(false);
     };
+    if choices::click(app, p, action).await? {
+        return Ok(true);
+    }
     let choice = match action["action_id"].as_str() {
         Some("hoot_mcp_resume") => "resume",
         Some("hoot_mcp_cancel") => "cancel",
@@ -246,7 +253,7 @@ pub(crate) async fn click(app: &App, p: &Value) -> Result<bool> {
     let expired = sqlx::query_scalar::<_,bool>("UPDATE queue_runs r SET
         mcp_choice=CASE WHEN r.mcp_until>now() THEN $1 ELSE 'cancel' END,ready_at=now() FROM channel_workspace w
         WHERE r.mcp_ticket=$2 AND r.team_id=$3 AND r.generation=$4 AND r.actor=$5 AND r.channel=$6
-        AND r.stage='read' AND r.mcp_choice IS NULL AND ($7::text IS NULL OR r.root=$7)
+        AND r.stage='read' AND r.mcp_choice IS NULL AND r.mcp_options IS NULL AND ($7::text IS NULL OR r.root=$7)
         AND w.active AND (w.team_id,w.generation,w.channel,w.scope_revision)=(r.team_id,r.generation,r.channel,r.scope_revision) RETURNING r.mcp_until<=now()")
         .bind(choice).bind(ticket).bind(&app.config.team_id).bind(app.config.generation)
         .bind(p["user"]["id"].as_str()).bind(p["container"]["channel_id"].as_str()).bind(p["container"]["thread_ts"].as_str())
@@ -294,9 +301,15 @@ pub(super) async fn continue_run(
             Read::Silent("mcp_stopped")
         }
     };
-    let (sealed,choice,expired) = sqlx::query_as::<_,(Option<Vec<u8>>,Option<String>,bool)>(
-        "SELECT mcp_sealed,mcp_choice,mcp_until<=now() FROM queue_runs WHERE id=$1 AND token=$2 AND mcp_ticket=$3")
+    let (sealed,choice,expired,options,selected) = sqlx::query_as::<_,(Option<Vec<u8>>,Option<String>,bool,Option<i16>,Option<i16>)>(
+        "SELECT mcp_sealed,mcp_choice,mcp_until<=now(),mcp_options,mcp_selected FROM queue_runs WHERE id=$1 AND token=$2 AND mcp_ticket=$3")
         .bind(job.id).bind(job.token).bind(ticket).fetch_one(&app.db).await?;
+    if options.is_some() {
+        return choices::continue_choice(
+            app, job, ticket, deadline, limits, sealed, expired, selected,
+        )
+        .await;
+    }
     if expired || sealed.is_none() {
         // Slack provides no response URL for an untouched ephemeral card.
         if choice.is_none()
