@@ -456,6 +456,21 @@ mod tests {
         assert!(facts.overflows() && !facts.cut_off());
         assert_eq!(dimensions(&shot.png), Some((780, 2 * facts.page_height)));
 
+        // A one-screen dashboard can exceed the old fragment limit without
+        // crossing the current sandbox bounds or requiring scripts or URLs.
+        let html = include_str!("../tests/fixtures/hoot-mock-preview.html");
+        let css = include_str!("../tests/fixtures/hoot-mock-preview.css");
+        assert!(html.len() > 2_400);
+        let preview = Page {
+            html: normalize(html).unwrap(),
+            css: stylesheet(css).unwrap(),
+            preset: Preset::Desktop,
+        };
+        let shot = browser.render(&preview).await.unwrap();
+        let facts = shot.facts.unwrap();
+        assert_eq!(dimensions(&shot.png), Some((1440, 900)));
+        assert!(!facts.overflows() && !facts.cut_off());
+
         // A desktop page longer than three screens is cut off, and says so.
         let long = Page {
             html: "<div class='tall'>Long</div>".into(),
