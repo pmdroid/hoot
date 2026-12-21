@@ -154,19 +154,6 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
             Currently saved: <code>{saved.model}</code>
           </p>
         )}
-        <div className="tight">
-          <strong>Independent review</strong>
-          {saved?.review_model ? (
-            <>
-              <code>{saved.review_model}</code>
-              <small>
-                Configured by the operator. Reviews selected claims without tool access.
-              </small>
-            </>
-          ) : (
-            <small>Off. The operator can configure a different review model.</small>
-          )}
-        </div>
         <form className="stack" autoComplete="off" onSubmit={test}>
           <fieldset className="stack" disabled={disabled || !!proof}>
             {saved && (
@@ -242,8 +229,98 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
           )}
         </form>
       </section>
-      {inSettings ? <RequestLimits /> : <Details />}
+      {inSettings ? (
+        <>
+          <IndependentReviewSettings />
+          <RequestLimits />
+        </>
+      ) : (
+        <Details />
+      )}
     </div>
+  );
+}
+
+function IndependentReviewSettings() {
+  const { settings, session, request, write, navigate, busy, reload } = useDashboard();
+  const saved = settings.independent_review;
+  const primary = settings.openrouter?.model;
+  const picker = useModelPicker(saved?.model ?? undefined, primary);
+  const [mode, setMode] = useState<"inherit" | "off" | "selected">(saved?.mode ?? "inherit");
+  const [error, setError] = useState<unknown>();
+  const model = picker.catalog.selected?.id ?? saved?.model;
+  const enabled = mode === "selected";
+  const dirty = mode !== saved?.mode || (enabled && model !== saved?.model);
+  const valid = !enabled || (!!model && !!primary && model !== primary);
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (!saved || !dirty || !valid || busy) return;
+    setError(undefined);
+    try {
+      const updated = await write(() =>
+        request<Settings>("settings/independent-review", {
+          revision: settings.revision,
+          mode,
+          ...(enabled ? { model } : {}),
+        }),
+      );
+      navigate("intelligence", "Independent review settings saved.", updated);
+    } catch (failure) {
+      setError(failure);
+    }
+  }
+
+  return (
+    <section className="panel pad stack" aria-labelledby="independent-review-heading">
+      <h2 id="independent-review-heading">Independent review</h2>
+      <p>Use a separate model to check selected claims. It cannot call tools or make changes.</p>
+      <p>
+        {saved?.effective_model ? (
+          <>
+            Currently using <code>{saved.effective_model}</code>.
+          </>
+        ) : (
+          "Currently off."
+        )}
+      </p>
+      {saved && (session.role === "owner" || session.role === "admin") && (
+        <form className="stack" onSubmit={save}>
+          <fieldset className="stack" disabled={busy}>
+            <label>
+              Review mode
+              <select value={mode} onChange={(event) => setMode(event.target.value as typeof mode)}>
+                <option value="inherit">Use operator default</option>
+                <option value="off">Off</option>
+                <option value="selected" disabled={!primary}>
+                  On, choose a reviewer
+                </option>
+              </select>
+            </label>
+            {mode === "inherit" && <small>{saved.default_model ?? "No operator model set."}</small>}
+            {enabled && (
+              <ModelPicker
+                picker={picker}
+                reload={() => void picker.load()}
+                showPrimaryGuidance={false}
+              />
+            )}
+            {enabled && primary === model && (
+              <small>Pick a different model from the primary chat model.</small>
+            )}
+            <button className="button primary" type="submit" disabled={!dirty || !valid}>
+              Save independent review
+            </button>
+          </fieldset>
+          <Notice error={error} message="" good={false} />
+          {Boolean(error) && (
+            <button type="button" className="link" onClick={() => void reload()}>
+              Reload settings
+            </button>
+          )}
+        </form>
+      )}
+    </section>
   );
 }
 

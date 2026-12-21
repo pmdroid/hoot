@@ -1,0 +1,67 @@
+-- Run after applying the grant block copied from docs/installation.md.
+-- The CI connection owns the test database; the statements below do not.
+BEGIN;
+SET LOCAL ROLE hoot_app;
+
+-- security_invoker views and functions also need access to their base tables.
+SELECT count(*) FROM channel_workspace;
+SELECT count(*) FROM native_mcp_catalog_current_connections;
+SELECT count(*) FROM native_mcp_catalog_current_approvals;
+SELECT count(*) FROM mcp_skill_snapshots_current();
+SELECT count(*) FROM mcp_tool_catalog_approvals_current();
+
+-- These are the exact columns changed when rebinding a staged plugin review.
+UPDATE plugin_reviews SET id=id, payload=payload, digest=digest, evidence=evidence WHERE false;
+-- The origin insert's idempotency update must be permitted, not a wider update.
+INSERT INTO linear_paws_notification_origins(issue_id)
+    SELECT NULL::uuid WHERE false
+    ON CONFLICT (team_id,generation,subscription,workspace_id,project_id,issue_id)
+    DO UPDATE SET issue_id=EXCLUDED.issue_id;
+
+DO $check$
+DECLARE
+    relation text;
+BEGIN
+    IF current_user <> 'hoot_app'
+        OR EXISTS (SELECT FROM pg_roles WHERE rolname=current_user AND rolsuper) THEN
+        RAISE EXCEPTION 'runtime grants must be tested as the restricted role';
+    END IF;
+
+    FOREACH relation IN ARRAY ARRAY['native_mcp_run_reads','native_mcp_delivery_reads'] LOOP
+        IF has_table_privilege(current_user,relation,
+            'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') THEN
+            RAISE EXCEPTION 'runtime role has direct access to %',relation;
+        END IF;
+    END LOOP;
+
+    IF NOT has_column_privilege(current_user,'channel_workspace','scope_revision','UPDATE')
+        OR has_column_privilege(current_user,'channel_workspace','channel','UPDATE') THEN
+        RAISE EXCEPTION 'the channel workspace row-lock grant has the wrong scope';
+    END IF;
+    BEGIN
+        UPDATE channel_workspace SET scope_revision=scope_revision WHERE false;
+        RAISE EXCEPTION 'the channel workspace join view unexpectedly permits updates';
+    EXCEPTION WHEN object_not_in_prerequisite_state OR feature_not_supported THEN
+        NULL; -- The column privilege is only for the row lock on this join view.
+    END;
+    IF has_column_privilege(current_user,'linear_paws_notification_origins','actor','UPDATE')
+        OR has_column_privilege(current_user,'plugin_reviews','actor','UPDATE') THEN
+        RAISE EXCEPTION 'runtime role can change an unrelated review or origin identity';
+    END IF;
+END
+$check$;
+
+-- The live-lease functions remain callable but admit no synthetic missing lease.
+SELECT count(*) FROM hoot_native_mcp_live_read(
+    '00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002',
+    'read',NULL,false
+);
+SELECT hoot_native_mcp_record_read(
+    '00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002',
+    '00000000-0000-4000-8000-000000000003'
+);
+SELECT hoot_native_mcp_delivery_read(
+    '00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002'
+);
+
+ROLLBACK;
