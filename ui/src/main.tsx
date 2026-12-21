@@ -72,6 +72,16 @@ function App() {
     const github = query.get("github");
     const linear = query.get("linear");
     const app = appDestination();
+    const nativeOAuth = query.get("native_mcp_oauth");
+    if (nativeOAuth === "connected" || nativeOAuth === "failed")
+      return {
+        page: "apps",
+        failedLogin: false,
+        message:
+          nativeOAuth === "connected"
+            ? "OAuth sign-in returned to Hoot. Review the server’s status below."
+            : "OAuth sign-in did not complete. Review the registered app and try again.",
+      };
     if (app) return { ...app, failedLogin: false };
     if (github || linear)
       return {

@@ -12,13 +12,38 @@ const saved = {
   status: "saved",
 };
 
-async function dashboard(page: Page, available = true) {
+async function dashboard(page: Page, available = true, withOAuth = false) {
   const errors: string[] = [];
+  const apps: unknown[] = [];
+  let nativeOAuth:
+    | {
+        id: string;
+        revision: number;
+        timestamp?: string;
+        display_name: string;
+        endpoint: string;
+        auth: object;
+        status: string;
+      }
+    | undefined;
+  const oauthPath = "/api/apps/mcp-oauth-apps";
   const writes: { path: string; body: unknown }[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/*", async (route) => {
     const request = route.request();
     const { origin, pathname } = new URL(request.url());
+    if (
+      withOAuth &&
+      origin === "https://oauth.example.test" &&
+      pathname === "/authorize" &&
+      nativeOAuth?.status === "needs_authorization"
+    ) {
+      nativeOAuth.status = "authorized";
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<meta http-equiv="refresh" content="0;url=https://hoot.local/?connections&native_mcp_oauth=connected">',
+      });
+    }
     if (origin !== "https://hoot.local") {
       errors.push("Unexpected external request " + origin);
       return route.abort();
@@ -59,10 +84,39 @@ async function dashboard(page: Page, available = true) {
       return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
     if (pathname === "/api/apps/setup")
       return route.fulfill({ json: { version: 1, connection: "shared", plugins: [] } });
+    if (pathname === oauthPath) {
+      if (!withOAuth) return route.fulfill({ status: 404, json: { error: "Unavailable" } });
+      const template = "https://hoot.local/auth/mcp/{id}/callback";
+      if (request.method() === "GET")
+        return route.fulfill({ json: { redirect_uri_template: template, applications: apps } });
+      const draft = request.postDataJSON();
+      writes.push({ path: pathname, body: draft });
+      expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      const record = {
+        id: draft.id,
+        revision: 1,
+        display_name: draft.display_name,
+        resource: draft.resource,
+        redirect_uri: template.replace("{id}", draft.id),
+      };
+      apps.push(record);
+      return route.fulfill({ json: record });
+    }
     if (pathname === path && request.method() === "GET") {
       return available
-        ? route.fulfill({ json: { connections: [] } })
+        ? route.fulfill({ json: { connections: nativeOAuth ? [nativeOAuth] : [] } })
         : route.fulfill({ status: 404, json: { error: "Unavailable" } });
+    }
+    if (withOAuth && pathname === path + "/" + id + "/oauth" && request.method() === "POST") {
+      writes.push({ path: pathname, body: request.postDataJSON() });
+      expect.soft(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      if (nativeOAuth) nativeOAuth.revision++;
+      return route.fulfill({
+        json: {
+          url: "https://oauth.example.test/authorize?state=synthetic",
+          revision: nativeOAuth?.revision,
+        },
+      });
     }
     if (
       request.method() === "POST" &&
@@ -92,9 +146,16 @@ async function dashboard(page: Page, available = true) {
         });
       if (pathname !== path) return route.fulfill({ json: { disconnected: true } });
       const { display_name, endpoint, auth } = request.postDataJSON();
-      return route.fulfill({
-        json: { connection: { id, revision: 1, display_name, endpoint, auth, status: "saved" } },
-      });
+      const connection = {
+        id,
+        revision: 1,
+        display_name,
+        endpoint,
+        auth,
+        status: auth.kind === "oauth_app" ? "needs_authorization" : "saved",
+      };
+      if (auth.kind === "oauth_app") nativeOAuth = connection;
+      return route.fulfill({ json: { connection } });
     }
     errors.push("Unexpected request " + request.method() + " " + pathname);
     return route.abort();
@@ -266,5 +327,78 @@ test("regional Datadog and its two header presets stay distinct", async ({ page 
       },
     },
   ]);
+  expect(log.errors).toEqual([]);
+});
+
+test("registers a public OAuth app, then authorizes only the matching native connection", async ({
+  page,
+}) => {
+  const log = await dashboard(page, true, true);
+  const plainDialog = await directory(page);
+  await plainDialog.getByRole("button", { name: "Manage MCP OAuth apps" }).click();
+  const manage = page.getByRole("dialog", { name: "MCP OAuth apps" });
+  await manage.getByRole("button", { name: "Register OAuth app" }).click();
+  const redirect = await manage.getByLabel("Redirect URI").inputValue();
+  expect(redirect).toMatch(/^https:\/\/hoot\.local\/auth\/mcp\/[a-f0-9-]+\/callback$/);
+  const appId = redirect.split("/").at(-2)!;
+  await manage.getByLabel("OAuth app name").fill("Example public client");
+  await manage.getByLabel("MCP resource URL").fill("https://example.test/mcp");
+  await manage.getByLabel("Issuer URL").fill("https://oauth.example.test");
+  await manage.getByLabel("Authorization endpoint").fill("https://oauth.example.test/authorize");
+  await manage.getByLabel("Token endpoint").fill("https://oauth.example.test/token");
+  await manage.getByLabel("Public client ID").fill("example-public-client");
+  await manage.getByLabel("Scopes", { exact: true }).fill("read:docs");
+  if (process.env.HOOT_MCP_OAUTH_REGISTRATION_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_OAUTH_REGISTRATION_SHOT });
+  await manage.getByRole("button", { name: "Save OAuth app" }).click();
+  await expect(manage.getByText("App registered", { exact: true })).toBeVisible();
+  await manage.getByRole("button", { name: "← MCP servers" }).click();
+
+  const configure = page.getByRole("dialog", { name: "Add MCP server" });
+  await configure.getByRole("button", { name: "Add a custom MCP server" }).click();
+  await configure.getByLabel("Connection name").fill("Example OAuth");
+  await configure.getByLabel("Server URL").fill("https://other.example.test/mcp");
+  await expect(
+    configure.getByRole("option", { name: "OAuth (registration needed)" }),
+  ).toBeDisabled();
+  await configure.getByLabel("Server URL").fill("https://example.test/mcp");
+  await configure.getByLabel("Authentication").selectOption("oauth");
+  await expect(configure.getByLabel("Registered OAuth app")).toHaveValue(appId);
+  await expect(configure.locator('input[type="password"]')).toHaveCount(0);
+  await configure.getByRole("button", { name: "Save server settings" }).click();
+  const row = page.getByRole("article", { name: "Example OAuth" });
+  await expect(row.getByText("Needs authorization")).toBeVisible();
+  await expect(row.getByRole("button", { name: "Discover tools" })).toHaveCount(0);
+  expect(log.writes).toHaveLength(2);
+  expect(log.writes[0]).toEqual({
+    path: "/api/apps/mcp-oauth-apps",
+    body: {
+      id: appId,
+      display_name: "Example public client",
+      resource: "https://example.test/mcp",
+      application: {
+        issuer: "https://oauth.example.test",
+        authorization_endpoint: "https://oauth.example.test/authorize",
+        token_endpoint: "https://oauth.example.test/token",
+        client_id: "example-public-client",
+        scopes: ["read:docs"],
+      },
+    },
+  });
+  expect(log.writes[1]).toEqual({
+    path,
+    body: {
+      display_name: "Example OAuth",
+      endpoint: "https://example.test/mcp",
+      auth: { kind: "oauth_app", app_id: appId },
+    },
+  });
+  await row.getByRole("button", { name: "Authorize with OAuth" }).click();
+  await expect(row.getByText("Authorized, not tested")).toBeVisible();
+  await expect(row.getByRole("button", { name: "Discover tools" })).toBeEnabled();
+  if (process.env.HOOT_MCP_OAUTH_AUTHORIZED_SHOT)
+    await page.screenshot({ path: process.env.HOOT_MCP_OAUTH_AUTHORIZED_SHOT });
+  expect(log.writes[2]).toEqual({ path: path + "/" + id + "/oauth", body: { revision: 1 } });
+  expect(log.writes).toHaveLength(3);
   expect(log.errors).toEqual([]);
 });

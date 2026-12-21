@@ -150,6 +150,8 @@ const test = base.extend<{ api: Api }>({
             effective_timeout_secs: 12,
           },
         });
+      if (path === "/api/apps/mcp-oauth-apps")
+        return route.fulfill({ status: 404, json: { error: "Unavailable" } });
       if (path === "/api/apps/mcp-connections") return route.fulfill({ json: { connections: [] } });
       if (path === "/api/apps/installs")
         return route.fulfill({ json: { installed: [], pending: [], workers: [] } });
