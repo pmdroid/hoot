@@ -86,7 +86,7 @@ pub(crate) async fn draft(
       .bind(proposal.instructions.len() as i32).bind(&app.config.key_id)
       .bind(body).bind(&actor.actor).bind(&actor.id).execute(&mut *tx).await?;
     let current: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM mcp_skill_snapshots_current WHERE id=$1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM mcp_skill_snapshots_current() WHERE id=$1)")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
@@ -108,7 +108,7 @@ pub(crate) async fn approve(
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, actor).await?;
     let uri: Option<String> = sqlx::query_scalar(
-        "SELECT uri FROM mcp_skill_snapshots_current
+        "SELECT uri FROM mcp_skill_snapshots_current()
       WHERE id=$1 AND team_id=$2 AND generation=$3 AND plugin_id=$4 AND actor=$5 AND session_id=$6
       AND sha256=$7 AND approved_at IS NULL AND expires_at>now()",
     )
@@ -124,7 +124,7 @@ pub(crate) async fn approve(
     let uri = uri.ok_or_else(stale)?;
     let (total, matching): (i64, i64) = sqlx::query_as("SELECT count(*),
        count(*) FILTER (WHERE plugin_id=$3 AND uri=$4)
-       FROM mcp_skill_snapshots_current WHERE team_id=$1 AND generation=$2 AND approved_at IS NOT NULL")
+       FROM mcp_skill_snapshots_current() WHERE team_id=$1 AND generation=$2 AND approved_at IS NOT NULL")
        .bind(&app.config.team_id).bind(app.config.generation).bind(plugin).bind(&uri).fetch_one(&mut *tx).await?;
     if matching != 0 {
         return Err(ApiError::new(
@@ -175,7 +175,7 @@ pub(crate) async fn revoke(
 
 pub(crate) async fn approved(app: &App, plugin: Option<&str>) -> Result<Vec<Snapshot>> {
     let query = format!(
-        "SELECT {COLUMNS} FROM mcp_skill_snapshots_current
+        "SELECT {COLUMNS} FROM mcp_skill_snapshots_current()
       WHERE team_id=$1 AND generation=$2 AND ($3::text IS NULL OR plugin_id=$3)
       AND approved_at IS NOT NULL ORDER BY name,id LIMIT 16"
     );
@@ -189,7 +189,7 @@ pub(crate) async fn approved(app: &App, plugin: Option<&str>) -> Result<Vec<Snap
 
 pub(crate) async fn current(app: &App, id: Uuid, sha256: &str) -> Result<()> {
     let ok: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM mcp_skill_snapshots_current
+        "SELECT EXISTS(SELECT FROM mcp_skill_snapshots_current()
       WHERE id=$1 AND team_id=$2 AND generation=$3 AND sha256=$4 AND approved_at IS NOT NULL)",
     )
     .bind(id)
@@ -204,7 +204,7 @@ pub(crate) async fn current(app: &App, id: Uuid, sha256: &str) -> Result<()> {
 
 pub(crate) async fn read(app: &App, snapshot: &Snapshot) -> Result<String> {
     let (key_id, markdown): (String, Vec<u8>) = sqlx::query_as(
-        "SELECT key_id,markdown FROM mcp_skill_snapshots_current
+        "SELECT key_id,markdown FROM mcp_skill_snapshots_current()
        WHERE id=$1 AND team_id=$2 AND generation=$3 AND sha256=$4 AND approved_at IS NOT NULL",
     )
     .bind(snapshot.id)

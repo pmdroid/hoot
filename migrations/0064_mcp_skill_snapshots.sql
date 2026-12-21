@@ -33,7 +33,11 @@ CREATE UNIQUE INDEX mcp_skill_snapshots_active_uri
 ON mcp_skill_snapshots(team_id, generation, plugin_id, uri)
 WHERE approved_at IS NOT NULL AND revoked_at IS NULL;
 
-CREATE VIEW mcp_skill_snapshots_current AS
+-- Late-bind registry relations so their downgrade/rebuild path can replace
+-- them without dropping snapshot storage. Missing relations fail closed.
+CREATE FUNCTION mcp_skill_snapshots_current()
+RETURNS SETOF mcp_skill_snapshots
+LANGUAGE sql STABLE SECURITY INVOKER AS $current$
 SELECT p.*
 FROM mcp_skill_snapshots p JOIN workspace w ON w.team_id=p.team_id AND w.generation=p.generation
 JOIN plugin_installations i ON i.team_id=p.team_id AND i.plugin_id=p.plugin_id
@@ -46,3 +50,4 @@ WHERE p.revoked_at IS NULL
     AND c.plugin_id=p.plugin_id AND c.connection_id='shared')
   AND NOT EXISTS(SELECT FROM plugin_credentials c WHERE c.team_id=p.team_id
     AND c.plugin_id=p.plugin_id AND c.connection_id='shared' AND c.revision<>p.credential_revision);
+$current$;
