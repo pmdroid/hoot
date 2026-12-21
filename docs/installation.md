@@ -27,7 +27,7 @@ CREATE ROLE hoot_app LOGIN;
 CREATE DATABASE hoot OWNER hoot_migrator;
 ```
 
-Inject `MIGRATION_DATABASE_URL` for the migration command alone. For example, the URL without a password would be `postgresql://hoot_migrator@localhost/hoot`. Configure verified TLS for network connections. Run `hoot migrate`. A second run should report that migrations are current.
+Inject `MIGRATION_DATABASE_URL` for the migration command alone. Hoot refuses to run `check` or `serve` while it is set. For example, the URL without a password would be `postgresql://hoot_migrator@localhost/hoot`. Configure verified TLS for network connections. Run `hoot migrate`. A second run should report that migrations are current.
 
 Connect to the **hoot** database as the schema owner and apply the complete runtime grant block below after migrations. The block is safe to reapply after upgrades. If your database or service role uses a different name, replace `hoot` in the database grant or `hoot_app` throughout, respectively.
 
@@ -87,16 +87,35 @@ GRANT EXECUTE ON FUNCTION hoot_native_mcp_record_tool(uuid, uuid, uuid, text),
 
 Keep the runtime role separate from the schema owner. Do not give `hoot_app` direct access to `native_mcp_run_reads` or `native_mcp_delivery_reads`: host functions enforce the current run and lease before reading or recording those receipts.
 
-### Upgrading to the runtime registry
+### Upgrading Hoot
 
-Apply migration 0026 and the runtime grants above before starting Hoot. Drain
-older workers before the first upgrade so they cannot bypass registry checks.
-Start one replica first to seed the bundled defaults and pin existing queued
-work. Other replicas can then start against the same database. All replicas
-must have identical embedded planners while those plugins use legacy host
-outputs. Drain workers before upgrading. A reviewed replacement starts a
-new epoch, so queued work cannot use the replacement under an old approval.
-Disabled installations stay disabled and removed plugins stay removed.
+Read the release notes, or the commit history for a source build, for every
+release you skip. Then:
+
+1. Back up PostgreSQL. Keep `HOOT_ENCRYPTION_KEY` and `HOOT_ENCRYPTION_KEY_ID`
+   unchanged and stored separately from the backup.
+2. Drain queued work and pending approvals, then stop every older replica.
+   All replicas must run the same release, because they need identical
+   bundled plugins and enforce the same checks.
+3. Run `hoot migrate` with the migration role, then reapply the complete
+   runtime grant block above.
+4. Start one replica first. It records bundled plugin upgrades and pins
+   queued work. Then start the other replicas on the same release.
+
+To roll back, stop the newer replicas and back up PostgreSQL. For each
+migration newer than the older binary, newest first, run its script from
+`migrations/rollback/` with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration
+role, then start the older binary. Read each script first: some discard
+stored data or pending work, and some refuse to run while work is pending.
+Before rolling back past migration 0053, replace every channel's **Block all
+app requests** mode with an equivalent restriction, because an older binary
+inherits the workspace rules instead.
+
+### Plugin registry
+
+A reviewed replacement of an installed plugin starts a new epoch, so queued
+work cannot use the replacement under an old approval. Disabled
+installations stay disabled and removed plugins stay removed.
 
 A single restart can skip releases. For each plugin, `src/registry/upgrades.json`
 pins the exact compiled SHA-256 digest in `current` and lists every reviewed
@@ -116,16 +135,6 @@ the older entries and set `current` to the new compiled digest shown by the
 test. For new plugins, start with an empty `from` list. Changes requiring
 broader grants need a separate authorization migration before approval.
 CI verifies the built digests, previous upgrade paths and PostgreSQL fixtures.
-
-For the Sentry migration from the initial registry release, drain all workers
-before starting the new binary. The first replica records the new embedded
-revision and preserves channel grants, saved credentials and installation
-state. Work pinned to the previous Sentry revision loses access to that
-plugin. Submit a fresh request after the upgrade if needed.
-
-The GitHub upgrade preserves installation state, saved credentials and channel
-approvals. Jobs pinned to the previous release lose access and need a new
-request.
 
 Use **hoot plugins** on a trusted administration host with the service
 configuration. It reads one JSON change from standard input and prints the
@@ -177,70 +186,32 @@ fields prevent activation. History and pinned versions are retained.
 Replicas reconcile on notification and every 30 seconds. Access checks
 read PostgreSQL even when the listener is disconnected.
 
-To revert the schema, stop every replica and back up the registry first.
-The rollback script drops version history and job pins. An older binary
-will use its bundled defaults again, including previously disabled ones.
+### Channel grants
 
-### Upgrading to channel grants
+Each `channel_grants` row grants one channel read or write access to one plugin connection, limited to a resource such as a Sentry project or Datadog site. Access checks, tool offers, credential loads and audit entries use these rows. Each queued run keeps the grants it was admitted with. A revoked, changed or newly approved grant stops a run that is already queued rather than widening it. A grant for a new plugin starts unapproved.
 
-Migration 0016 adds the channel_grants table. Each row grants one channel read or write access to one plugin connection, limited to a resource such as a Sentry project or Datadog site. Access checks, tool offers, credential loads and audit entries use these rows. Hoot no longer checks provider columns or pending-source lists.
+### Inline visuals
 
-- The migration backfills grants from the existing provider settings of every channel. Approved sources stay approved, pending sources stay pending, and no channel gains access. OAuth grants, refresh tokens, GitHub installations, environment fallbacks and active channels are unchanged. Nobody needs to reconnect.
-- Settings still save to the existing columns. Database triggers rebuild the matching grants in the same transaction, so a replica on the previous build and one on the new build always see the same access.
-- Each queued run keeps the grants it was admitted with. A revoked, changed or newly approved grant stops a run that is already queued rather than widening it. Runs that were queued during the upgrade adopt their channel's current approved grants.
-- A grant for a new plugin starts unapproved and needs no migration.
+Each version of a requested mockup or diagram is stored in `visual_artifacts`, with the request, HTML and PNG encrypted under the installation key. Rows expire with their queue run after 24 hours. Posting images and **Download HTML** files needs the optional `files:write` and `im:write` scopes described in the [Slack guide](slack.md). Without them, Hoot explains that the scope is missing.
 
-Reapply the database grants above, which now include channel_grants, before serving traffic. The service role runs the triggers, so it needs write access to the table. To roll back, stop every replica of the newer build. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0016_connection_grants.sql) with `psql -1` as the migration role before you start the older binary. Settings stayed in the existing columns, so no access is lost.
+### Image generation
 
-### Upgrading to the Sentry fixed-channel capability
-
-Migration 0019 adds the `sentry_fixed` capability to the Sentry grant of every channel fixed to one project and environment. All-project grants keep `sentry_all`. The two capabilities choose between the fixed-channel and the explicit-project issue lookup, and no channel gains access. Queued runs get the same capability, so they continue after the upgrade. To roll back, stop every replica of the newer build and roll back 0020 first if it is installed. Then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0019_sentry_fixed_capability.sql) with `psql -1` as the migration role, before the 0016 script if you roll back that far.
-
-### Upgrading to inline visuals
-
-Migration 0020 adds the visual_artifacts table. Each row is one version of a requested mockup or diagram, with the request, HTML and PNG encrypted under the installation key. Rows expire with their queue run after 24 hours. Earlier versions stay until then. The migration changes no existing table, and queued runs are unaffected.
-
-Reapply the database grants above, which now include visual_artifacts, before serving traffic. Reinstall the Slack app with the optional `files:write` and `im:write` scopes described in the [Slack guide](slack.md) to post images and send **Download HTML** files. Without them, Hoot explains that the scope is missing. To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0020_visuals.sql) with `psql -1` as the migration role before you start the older binary. Images already posted in Slack stay, but their buttons stop working.
-
-### Upgrading to image generation
-
-Migration 0089 adds an Image generation permission to channel_settings, off for every channel, an image model to workspace, empty until an admin picks one, a kind column to visual_artifacts, and the image_generations table. That table holds one row per paid image request with the channel, the model, the listed price, the reported cost and the outcome. It never holds the prompt, and rows are deleted after 30 days. The migration changes no existing row, and queued runs are unaffected.
-
-Reapply the database grants above, which now include image_generations, before serving traffic. Nothing changes in Slack until an admin picks an image model and turns the permission on for a channel, as the [Slack guide](slack.md) describes under Generated images. Two optional settings tune the spend caps, and invalid values prevent startup.
+Image generation stays off until an admin picks an image model and turns the Image generation permission on for a channel, as the [Slack guide](slack.md) describes under Generated images. The image_generations table holds one row per paid image request with the channel, the model, the listed price, the reported cost and the outcome. It never holds the prompt, and rows are deleted after 30 days. Two optional settings tune the spend caps, and invalid values prevent startup.
 
 | Variable | Default | Allowed |
 | --- | ---: | --- |
 | `HOOT_IMAGE_MICRO_USD` | 100000 | 1000–1000000 |
 | `HOOT_IMAGES_PER_CHANNEL_DAY` | 20 | 1–1000 |
 
-To roll back, stop every replica of the newer build, then run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0089_image_generation.sql) with `psql -1` as the migration role before you start the older binary. The script deletes stored generated images and the image request rows. Images already posted in Slack stay, but their buttons stop working.
-
-### Upgrading to the plugin access broker
-
-Migration 0021 adds three tables for plugins that declare their network access and credentials in `access.ts`: single-use OAuth state (`plugin_oauth_state`, stored only as a SHA-256 digest), encrypted OAuth grants (`plugin_grants`) and write receipts (`plugin_write_receipts`). It changes no existing table. Linear and GitHub OAuth callbacks, refresh tokens, GitHub App installations, channel grants and environment fallbacks keep working, and nobody needs to reconnect.
-
-Reapply the database grants above, which now include the three tables, before serving traffic. To roll back, stop every replica of the newer build and run [the rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0021_plugin_broker.sql) with `psql -1` as the migration role. Bundled providers do not use these tables yet, so no access is lost. Receipts with status `started` or `uncertain` describe writes whose outcome is unknown. Review them before you drop the table.
-
 ### Plain Markdown memory
 
 Hoot stores one encrypted `MEMORY.md` body per active channel and one private body per verified direct message. There are no entry rows, per-entry metadata, or background learning and consolidation. Conversation summaries still belong to individual threads.
 
-Drain queued work and stop the older replicas before applying migration 0052 with `hoot migrate`. Repeat the runtime grants for `memory_documents` and `memory_dm_receipts`, and keep the same encryption key and key ID on every replica. Start the new replicas together. The new documents start empty intentionally. The new runtime does not import or read legacy entries, and the upgrade does not delete their historical ciphertext. Keep database snapshots and installation keys protected; don't restore an older binary against the upgraded schema without first verifying a compatible backup and rollback procedure on an isolated database.
-
 From **Memory**, choose a channel to view the Markdown. A channel you can access appears even when its document is empty. Authorized edits replace the body at its current revision. If a concurrent edit wins, reload and reconcile before saving. Keep requester-only results and secrets out of shared Markdown. DMs are never shown on the shared dashboard. A memory document is context, not permission to use a tool or take an action.
 
-### Upgrading app credentials
+### App credentials
 
-1. Back up PostgreSQL and separately secure the original HOOT_ENCRYPTION_KEY and HOOT_ENCRYPTION_KEY_ID. Retain the existing environment and key mounts. Keep request bodies out of proxy logs.
-2. Migrate and start Hoot. Verify an existing Linear lookup and GitHub repository listing without reconnecting. Keep the registered callback URLs unchanged.
-3. Optionally save the same client ID and secret or GitHub App details in **Apps**. Each saved form takes precedence over its environment settings as a unit. Changes take effect without a restart. Hoot never displays saved values. A matching client ID cannot prove that a replacement secret is valid. Verify refresh before retiring the old secret.
-4. Disconnect before switching identities or deleting credentials used by a grant. Disconnecting removes the grant separately from the saved app configuration.
-
-For rollback, restore matching environment values and mounts before reverting the binary. Keep the database and current refresh tokens intact. An older binary cannot use dashboard-only client settings. If it rejects the newer migration, use a compatible build or restore the coordinated backup. Restoring stale refresh tokens can require reauthorization.
-
-Migration 0014 preserves your existing channel and reply mode. Reapply the grants above after migrating and add the two [Slack membership events](slack.md).
-
-Remove `MIGRATION_DATABASE_URL` from the runtime environment. Hoot rejects it on `check` and `serve`. Keep `DATABASE_URL` pointed at the same database using `hoot_app`.
+Bundled app credentials can come from the environment or from **Apps**. Each form saved in **Apps**, such as a client ID and secret or GitHub App details, takes precedence over its environment settings as a unit. Changes take effect without a restart. Hoot never displays saved values. A matching client ID cannot prove that a replacement secret is valid. Verify refresh before retiring the old secret, and keep the registered callback URLs unchanged. Disconnect before switching identities or deleting credentials used by a grant. Disconnecting removes the grant separately from the saved app configuration.
 
 ## 3. Configure the service
 
