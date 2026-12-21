@@ -157,6 +157,8 @@ jobs:
         run: |
           cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_
           cargo test --locked --all-features --lib -- --ignored native_mcp_settings_save_redact_and_disconnect
+          cargo test --locked --all-features --lib native_oauth
+          cargo test --locked --all-features --lib -- --ignored native_oauth_apps_route_denies_unchosen_egress_and_stale_callback
       - name: Verify reviewed MCP catalog approval and revocation
         run: |
           cargo test --locked --all-features --lib broker::mcp::catalog_review::tests
