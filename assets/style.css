@@ -1112,3 +1112,6 @@ body:has(.app-shell) { padding: 0 }
 .mcp-saved-row { gap: 10px }
 .mcp-preview { border-color: #e6e3ed; box-shadow: none }
 .mcp-preview pre { max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere }
+.mcp-review h3 { margin: 0 }
+.mcp-review-tools strong { overflow-wrap: anywhere }
+.mcp-review-tools label { white-space: nowrap }

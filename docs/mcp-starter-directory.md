@@ -54,3 +54,9 @@ Existing catalog approval and channel access checks still apply.
 When the Hoot server exposes OAuth app settings, open **Connections → Add connection → MCP server → Manage MCP OAuth apps**. Register a public client at the provider using the redirect URI shown by Hoot, then enter the exact MCP resource URL, provider endpoints, public client ID, and minimum requested scopes. Hoot only offers that registration on a connection for the same resource URL. Select **Authorize with OAuth** on the saved connection and complete consent at the provider.
 
 Registration is not authorization, and authorization is not catalog approval. An authorized connection may preview tools, but does not make tools callable or grant channel access. This flow does not store a refresh token; authorize again after the short-lived credential expires.
+
+## Review a native server’s tool catalog
+
+Use **Discover tools** to preview the current list. **Review catalog** lets a workspace administrator review up to the full discovered catalog or choose a subset. Mark a tool read-only only after independently verifying that it cannot change state. Discovery results and provider hints do not classify tools or grant access. Confirm the review to save it against the displayed catalog fingerprint.
+
+Catalog review is not a channel grant and does not make tools callable. To remove an approval, open **Review catalog** and confirm revocation. You can revoke without contacting the provider. If the catalog or connection changed, discover the tools again before approving.

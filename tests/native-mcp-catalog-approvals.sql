@@ -1,6 +1,6 @@
 -- Disposable database only, all native settings/OAuth/approval migrations applied.
 BEGIN;
-INSERT INTO workspace(team_id,generation,active) VALUES ('NativeCatalogFixture',1,true),('OtherCatalogFixture',1,true);
+INSERT INTO workspace(team_id,generation,active) VALUES ('NativeCatalogFixture',1,false),('OtherCatalogFixture',1,true);
 INSERT INTO native_mcp_connections(team_id,generation,id,revision,display_name,endpoint,auth,key_id,nonce,ciphertext)
 VALUES ('NativeCatalogFixture',1,'11111111-1111-4111-8111-111111111111',1,'Headers fixture',
         'https://mcp.example.com/mcp','{"kind":"headers","names":["authorization"]}',

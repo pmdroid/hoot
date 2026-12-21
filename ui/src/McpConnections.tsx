@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError } from "./api";
+import { catalogFingerprint, McpCatalogReview } from "./McpCatalogReview";
 import { SearchField, StatusPill } from "./controls";
 import { mcpDirectory, type McpStarter } from "./mcp-directory";
 import { httpsOAuthUrl, nativeId, type OAuthApp } from "./McpOAuthApps";
@@ -133,6 +134,12 @@ export function useMcpConnections(enabled: boolean) {
 }
 
 type ToolPreview = { name: string; description: string; input_schema: string };
+type Discovery = {
+  actor: string;
+  revision: number;
+  fingerprint: string;
+  tools: ToolPreview[];
+};
 
 function parsePreview(input: unknown): ToolPreview[] {
   if (!Array.isArray(input) || input.length > 512) throw new Error("Invalid MCP preview");
@@ -201,11 +208,38 @@ export function McpSavedConnections({
   model: ReturnType<typeof useMcpConnections>;
   hasOAuth: boolean;
 }) {
-  const { request, write, busy } = useDashboard();
+  const { request, write, busy, session } = useDashboard();
   const [disconnect, setDisconnect] = useState<string>();
   const [message, setMessage] = useState("");
-  const [previews, setPreviews] = useState<Record<string, ToolPreview[]>>({});
+  const [previews, setPreviews] = useState<Record<string, Discovery>>({});
+  const [review, setReview] = useState<{ id: string; actor: string; revision: number }>();
   const [discovering, setDiscovering] = useState<string>();
+  function discover(row: Saved) {
+    setMessage("");
+    setDiscovering(row.id);
+    setPreviews({});
+    void write(async () => {
+      const result = await request<{ tools: unknown; fingerprint: unknown }>(
+        api + "/" + encodeURIComponent(row.id) + "/discover",
+        { revision: row.revision },
+      );
+      const tools = parsePreview(result.tools);
+      const fingerprint = catalogFingerprint(result.fingerprint);
+      if (new Set(tools.map((tool) => tool.name)).size !== tools.length)
+        throw new Error("Duplicate tool names");
+      setPreviews({
+        [row.id]: { actor: session.actor, revision: row.revision, fingerprint, tools },
+      });
+    })
+      .catch((error) =>
+        setMessage(
+          error instanceof ApiError && error.status === 404
+            ? "Tool discovery isn’t available on this Hoot server."
+            : "Hoot could not preview this catalog. Check the server URL and authentication settings.",
+        ),
+      )
+      .finally(() => setDiscovering(undefined));
+  }
   if (model.state === "error")
     return (
       <div className="between panel pad">
@@ -223,144 +257,176 @@ export function McpSavedConnections({
           <h2>MCP servers</h2>
           <p>Saved server settings do not grant tools or channel access.</p>
         </div>
-        {hasOAuth && model.connections.length > 0 && (
-          <button className="button" disabled={busy} onClick={model.refresh}>
+        {model.connections.length > 0 && (
+          <button
+            className="button"
+            disabled={busy}
+            onClick={() => {
+              setReview(undefined);
+              setPreviews({});
+              model.refresh();
+            }}
+          >
             Refresh MCP status
           </button>
         )}
       </div>
       {message && <p role="status">{message}</p>}
-      {model.connections.map((row) => (
-        <article className="stack divider" key={row.id} aria-label={row.display_name}>
-          <div className="between actions mcp-saved-row">
-            <div className="row">
-              <Mark name="apps" />
-              <div className="tight">
-                <strong>{row.display_name}</strong>
-                <small>{row.endpoint}</small>
+      {model.connections.map((row) => {
+        const snapshot = previews[row.id];
+        const preview =
+          snapshot?.revision === row.revision &&
+          snapshot.actor === session.actor &&
+          row.status !== "needs_authorization"
+            ? snapshot
+            : undefined;
+        const reviewing =
+          review?.id === row.id &&
+          review.revision === row.revision &&
+          review.actor === session.actor;
+        return (
+          <article className="stack divider" key={row.id} aria-label={row.display_name}>
+            <div className="between actions mcp-saved-row">
+              <div className="row">
+                <Mark name="apps" />
+                <div className="tight">
+                  <strong>{row.display_name}</strong>
+                  <small>{row.endpoint}</small>
+                </div>
               </div>
-            </div>
-            <div className="actions">
-              <StatusPill tone={row.status === "verified" ? "good" : "neutral"}>
-                {row.status === "verified"
-                  ? "Verified"
-                  : row.status === "needs_authorization"
-                    ? "Needs authorization"
-                    : previews[row.id]
-                      ? "Previewed, not enabled"
-                      : row.status === "authorized"
-                        ? "Authorized, not tested"
-                        : "Saved, not tested"}
-              </StatusPill>
-              {disconnect !== row.id && row.status === "needs_authorization" && hasOAuth && (
-                <button
-                  className="button"
-                  disabled={busy}
-                  onClick={() => {
-                    setMessage("");
-                    void write(async () => {
-                      const { url, revision } = await request<{ url: unknown; revision: unknown }>(
-                        api + "/" + encodeURIComponent(row.id) + "/oauth",
-                        { revision: row.revision },
-                      );
-                      const target = httpsOAuthUrl(url, true);
-                      if (
-                        !target ||
-                        typeof revision !== "number" ||
-                        !Number.isSafeInteger(revision) ||
-                        revision !== row.revision + 1
-                      )
-                        throw new Error("Invalid OAuth authorization receipt");
-                      model.advance(row.id, row.revision, revision);
-                      window.location.assign(target);
-                    }).catch(() =>
-                      setMessage(
-                        "Hoot could not start OAuth sign-in. Review the registered app and try again.",
-                      ),
-                    );
-                  }}
-                >
-                  Authorize with OAuth
-                </button>
-              )}
-              {disconnect !== row.id && row.status !== "needs_authorization" && (
-                <button
-                  className="button"
-                  disabled={busy}
-                  onClick={() => {
-                    setMessage("");
-                    setDiscovering(row.id);
-                    setPreviews({});
-                    void write(async () => {
-                      const result = await request<{ tools: unknown }>(
-                        api + "/" + encodeURIComponent(row.id) + "/discover",
-                        { revision: row.revision },
-                      );
-                      const tools = parsePreview(result.tools);
-                      setPreviews({ [row.id]: tools });
-                    })
-                      .catch((error) =>
-                        setMessage(
-                          error instanceof ApiError && error.status === 404
-                            ? "Tool discovery isn’t available on this Hoot server."
-                            : "Hoot could not preview this catalog. Check the server URL and authentication settings.",
-                        ),
-                      )
-                      .finally(() => setDiscovering(undefined));
-                  }}
-                >
-                  {discovering === row.id
-                    ? "Discovering tools…"
-                    : previews[row.id]
-                      ? "Refresh preview"
-                      : "Discover tools"}
-                </button>
-              )}
-              {disconnect === row.id ? (
-                <>
-                  <button
-                    className="button"
-                    disabled={busy}
-                    onClick={() => setDisconnect(undefined)}
-                  >
-                    Keep server
-                  </button>
+              <div className="actions">
+                <StatusPill tone={row.status === "verified" ? "good" : "neutral"}>
+                  {row.status === "verified"
+                    ? "Verified"
+                    : row.status === "needs_authorization"
+                      ? "Needs authorization"
+                      : preview
+                        ? "Previewed, not enabled"
+                        : row.status === "authorized"
+                          ? "Authorized, not tested"
+                          : "Saved, not tested"}
+                </StatusPill>
+                {disconnect !== row.id && row.status === "needs_authorization" && hasOAuth && (
                   <button
                     className="button"
                     disabled={busy}
                     onClick={() => {
                       setMessage("");
                       void write(async () => {
-                        const receipt = await request<{ disconnected: boolean }>(
-                          api + "/" + encodeURIComponent(row.id) + "/disconnect",
-                          { revision: row.revision },
-                        );
-                        if (receipt.disconnected !== true)
-                          throw new Error("Disconnect not confirmed");
-                        model.remove(row.id);
-                        setPreviews(({ [row.id]: _, ...rest }) => rest);
-                        setDisconnect(undefined);
-                        setMessage("MCP server disconnected.");
+                        const { url, revision } = await request<{
+                          url: unknown;
+                          revision: unknown;
+                        }>(api + "/" + encodeURIComponent(row.id) + "/oauth", {
+                          revision: row.revision,
+                        });
+                        const target = httpsOAuthUrl(url, true);
+                        if (
+                          !target ||
+                          typeof revision !== "number" ||
+                          !Number.isSafeInteger(revision) ||
+                          revision !== row.revision + 1
+                        )
+                          throw new Error("Invalid OAuth authorization receipt");
+                        model.advance(row.id, row.revision, revision);
+                        window.location.assign(target);
                       }).catch(() =>
                         setMessage(
-                          "Hoot could not confirm the disconnect. Reload before trying again.",
+                          "Hoot could not start OAuth sign-in. Review the registered app and try again.",
                         ),
                       );
                     }}
                   >
-                    Confirm disconnect
+                    Authorize with OAuth
                   </button>
-                </>
-              ) : (
-                <button className="button" disabled={busy} onClick={() => setDisconnect(row.id)}>
-                  Disconnect
-                </button>
-              )}
+                )}
+                {disconnect !== row.id && row.status !== "needs_authorization" && (
+                  <button className="button" disabled={busy} onClick={() => discover(row)}>
+                    {discovering === row.id
+                      ? "Discovering tools…"
+                      : preview
+                        ? "Refresh preview"
+                        : "Discover tools"}
+                  </button>
+                )}
+                {disconnect !== row.id && !reviewing && (
+                  <button
+                    className="button"
+                    disabled={busy}
+                    onClick={() =>
+                      setReview({
+                        id: row.id,
+                        revision: row.revision,
+                        actor: session.actor,
+                      })
+                    }
+                  >
+                    Review catalog
+                  </button>
+                )}
+                {disconnect === row.id ? (
+                  <>
+                    <button
+                      className="button"
+                      disabled={busy}
+                      onClick={() => setDisconnect(undefined)}
+                    >
+                      Keep server
+                    </button>
+                    <button
+                      className="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setMessage("");
+                        void write(async () => {
+                          const receipt = await request<{ disconnected: boolean }>(
+                            api + "/" + encodeURIComponent(row.id) + "/disconnect",
+                            { revision: row.revision },
+                          );
+                          if (receipt.disconnected !== true)
+                            throw new Error("Disconnect not confirmed");
+                          model.remove(row.id);
+                          setReview((current) => (current?.id === row.id ? undefined : current));
+                          setPreviews(({ [row.id]: _, ...rest }) => rest);
+                          setDisconnect(undefined);
+                          setMessage("MCP server disconnected.");
+                        }).catch(() =>
+                          setMessage(
+                            "Hoot could not confirm the disconnect. Reload before trying again.",
+                          ),
+                        );
+                      }}
+                    >
+                      Confirm disconnect
+                    </button>
+                  </>
+                ) : (
+                  <button className="button" disabled={busy} onClick={() => setDisconnect(row.id)}>
+                    Disconnect
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-          {previews[row.id] && <ToolPreviewResults tools={previews[row.id]} />}
-        </article>
-      ))}
+            {preview && <ToolPreviewResults tools={preview.tools} />}
+            {reviewing && disconnect !== row.id && (
+              <McpCatalogReview
+                key={row.id + ":" + row.revision + ":" + session.actor}
+                path={api + "/" + encodeURIComponent(row.id) + "/approval"}
+                revision={row.revision}
+                preview={
+                  preview && {
+                    fingerprint: preview.fingerprint,
+                    names: preview.tools.map(({ name }) => name),
+                  }
+                }
+                onClose={() => setReview(undefined)}
+                onDiscover={() => discover(row)}
+                canDiscover={row.status !== "needs_authorization"}
+                onInvalidatePreview={() => setPreviews({})}
+              />
+            )}
+          </article>
+        );
+      })}
     </section>
   );
 }

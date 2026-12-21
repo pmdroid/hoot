@@ -36,7 +36,9 @@ LEFT JOIN native_mcp_oauth_grants g
     AND g.expires_at>clock_timestamp()
 LEFT JOIN native_mcp_oauth_apps o
     ON (o.team_id,o.generation,o.id,o.revision,o.resource)=(g.team_id,g.generation,g.app_id,g.app_revision,c.endpoint)
-WHERE w.active AND (c.auth->>'kind' IN ('headers','none') OR o.id IS NOT NULL);
+-- Admin review is possible before activating a Slack channel, and while the
+-- workspace is paused. Any later execution must check the active channel.
+WHERE c.auth->>'kind' IN ('headers','none') OR o.id IS NOT NULL;
 
 CREATE VIEW native_mcp_catalog_current_approvals WITH (security_invoker=true) AS
 SELECT a.*, c.oauth_actor
