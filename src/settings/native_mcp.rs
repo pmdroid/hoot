@@ -86,14 +86,23 @@ impl Connection {
         // Bundle separately seals the workspace, revision and key id. This
         // gives native records their own namespace and binds the endpoint,
         // path, auth names and installation generation to the ciphertext.
-        Ok(serde_json::to_string(&(
-            "native-mcp-credentials/v1",
-            generation,
-            self.id,
-            &self.endpoint,
-            &self.auth,
-        ))?)
+        credential_purpose(generation, self.id, &self.endpoint, &self.auth)
     }
+}
+
+pub(super) fn credential_purpose(
+    generation: i64,
+    id: Uuid,
+    endpoint: &str,
+    auth: &Value,
+) -> anyhow::Result<String> {
+    Ok(serde_json::to_string(&(
+        "native-mcp-credentials/v1",
+        generation,
+        id,
+        endpoint,
+        auth,
+    ))?)
 }
 
 async fn list(State(app): State<App>, headers: HeaderMap) -> Private {

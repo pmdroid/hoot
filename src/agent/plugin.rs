@@ -11,6 +11,7 @@
 //! confirmation are enforced by the host, never the plugin, and are checked
 //! again at every call, replay and confirmation.
 mod imports;
+mod native;
 pub(super) mod remote;
 pub(crate) mod skills;
 pub(crate) use imports::NAME as LOAD_IMPORTED_SKILL;
@@ -823,6 +824,8 @@ impl Catalog {
             imports: Default::default(),
             remote: Default::default(),
             remote_selected: Default::default(),
+            native: Default::default(),
+            native_used: Default::default(),
             #[cfg(test)]
             catalog: Some(self.clone()),
             tools,
@@ -1122,6 +1125,8 @@ pub(crate) struct Offer {
     skills: skills::Run,
     remote: Mutex<HashMap<String, Arc<remote::Route>>>,
     remote_selected: Mutex<HashSet<String>>,
+    native: Mutex<HashMap<String, Arc<native::Native>>>,
+    native_used: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     catalog: Option<Arc<Catalog>>,
     tools: Vec<Declared>,
@@ -1148,6 +1153,9 @@ impl Offer {
         }
     }
     pub(super) fn validate(&self, name: &str, raw: &str) -> Option<Effect> {
+        if let Some(effect) = self.native_effect(name, raw) {
+            return Some(effect);
+        }
         if name == remote::SEARCH && self.remote_active(name) {
             return remote::search_effect(raw);
         }
@@ -1200,15 +1208,13 @@ impl Offer {
         builder: rig::AgentBuilder,
         dispatch: Dispatch,
     ) -> rig::AgentBuilder {
+        let native = self.native_definitions(&dispatch);
+        let has_native = self.native.lock().is_ok_and(|routes| !routes.is_empty());
         let builder = builder.dynamic_tools(self.definitions(dispatch));
-        if self.skills.dispatchers.is_empty() {
+        if self.skills.dispatchers.is_empty() && !has_native {
             builder
         } else {
-            builder.retrieved_tools(
-                remote::ACTIVE_LIMIT,
-                remote::Index(self.clone()),
-                Default::default(),
-            )
+            builder.retrieved_tools(remote::ACTIVE_LIMIT, remote::Index(self.clone()), native)
         }
     }
 
