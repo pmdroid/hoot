@@ -12,6 +12,7 @@ pub(crate) mod broker;
 mod channels;
 pub mod config;
 pub(crate) mod diag;
+mod images;
 pub mod keyring;
 mod limits;
 mod mcp_skill_store;

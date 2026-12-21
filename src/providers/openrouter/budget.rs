@@ -403,7 +403,8 @@ impl Budget {
                 match call["function"]["name"].as_str() {
                     Some(ARTIFACT_REVISE) => next = ArtifactStep::Create,
                     Some(ARTIFACT_CREATE) => next = ArtifactStep::Render,
-                    Some(ARTIFACT_RENDER) => return None,
+                    // A generated image is this message's one visual.
+                    Some(ARTIFACT_RENDER | crate::images::TOOL) => return None,
                     _ => {}
                 }
             }
