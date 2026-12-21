@@ -210,7 +210,12 @@ fn render(snapshot: &PlanSnapshot, state: &str) -> Rendered {
                 .iter()
                 .map(|task| {
                     let status = match state {
-                        "done" if task.status == PlanStatus::InProgress => "complete",
+                        "done"
+                            if task.status == PlanStatus::InProgress
+                                || task.id == "hoot_host_response" =>
+                        {
+                            "complete"
+                        }
                         "done" => task.status.slack(),
                         "failed" if task.status == PlanStatus::InProgress => "error",
                         "stopped" if task.status == PlanStatus::InProgress => "pending",
@@ -371,7 +376,29 @@ const SELECT_PLAN: &str = "SELECT p.id,p.channel,p.root,p.grants,p.sealed,p.revi
       (w.team_id,w.generation,w.channel,w.scope_revision)
       = (p.team_id,p.generation,p.channel,p.scope_revision)";
 
+fn host_snapshot(snapshot: &PlanSnapshot) -> bool {
+    snapshot
+        .tasks
+        .iter()
+        .all(|task| task.id.starts_with("hoot_host_"))
+}
+
 pub(crate) async fn record(app: &App, job: &Job, snapshot: &PlanSnapshot) -> PlanAck {
+    if snapshot
+        .tasks
+        .iter()
+        .any(|task| task.id.starts_with("hoot_host_"))
+    {
+        return PlanAck::Rejected("reserved_task_id");
+    }
+    record_with(app, job, snapshot, false).await
+}
+
+pub(crate) async fn record_host(app: &App, job: &Job, snapshot: &PlanSnapshot) -> PlanAck {
+    record_with(app, job, snapshot, true).await
+}
+
+async fn record_with(app: &App, job: &Job, snapshot: &PlanSnapshot, host: bool) -> PlanAck {
     if snapshot.validate().is_err() {
         return PlanAck::Rejected("invalid_plan");
     }
@@ -402,7 +429,10 @@ pub(crate) async fn record(app: &App, job: &Job, snapshot: &PlanSnapshot) -> Pla
             let _ = tx.rollback().await;
             return PlanAck::Rejected("closed");
         }
-        if open(app, id, &sealed).ok().as_ref() == Some(snapshot) {
+        let previous = open(app, id, &sealed).ok();
+        if previous.as_ref() == Some(snapshot)
+            || (host && !previous.as_ref().is_some_and(host_snapshot))
+        {
             let _ = tx.commit().await;
             return PlanAck::Unchanged {
                 revision: revision as u64,
@@ -820,8 +850,7 @@ async fn transition(app: &App, job: &Job, state: &str, force: bool) -> Result<()
         return Ok(());
     };
     let terminal = matches!(old.as_str(), "done" | "stopped" | "failed");
-    if (matches!(state, "active" | "waiting") && terminal) || (state == "done" && old == "waiting")
-    {
+    if terminal || (state == "done" && old == "waiting") {
         tx.commit().await?;
         return Ok(());
     }

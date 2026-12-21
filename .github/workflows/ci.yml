@@ -128,6 +128,14 @@ jobs:
         run: |
           cargo test --locked --all-features --lib working_indicator
           cargo test --locked --all-features --lib -- --ignored progress_tracks_real_work progress_clears_when_synthesis_times_out
+      - name: Check observed Slack progress and status retries
+        run: |
+          cargo test --locked --all-features --lib progress_plan_falls_back
+          cargo test --locked --all-features --lib -- --ignored progress_checklist_ progress_native_ progress_never_overwrites_the_model_owned_checklist
+      - name: Check independent review and worker isolation
+        run: |
+          cargo test --locked --all-features --lib review::tests
+          cargo test --locked --all-features --lib independent_review_through_worker
       - name: Verify integration reliability fixes
         run: |
           cargo test --locked --all-features --lib -- app_installation_uses_jwt_and_read_only_tokens approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post expansion_follows_time_pages_before_sampling_the_tail repeated_memory_schema_errors_still_answer_the_question one_truncated_planning_reply_is_retried_without_partial_arguments

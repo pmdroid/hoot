@@ -187,7 +187,6 @@ fn result(text: Option<&str>) -> (&'static str, Option<&'static str>, Shape) {
 impl AgentHook for Trace {
     async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         if event.tool_name().is_some() {
-            crate::worker::progress("is running checks…");
             self.stats.calls.fetch_add(1, Ordering::Relaxed);
             self.started
                 .lock()

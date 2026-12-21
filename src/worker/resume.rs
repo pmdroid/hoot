@@ -204,6 +204,8 @@ pub(super) async fn pause(
 }
 
 async fn park(app: &App, job: &Job, poll: bool) -> Result<()> {
+    // The plan is scoped to this live lease; mark it waiting before releasing it.
+    let _ = crate::plan::waiting(app, job).await;
     let res = sqlx::query(
         "UPDATE queue_runs SET ready_at=CASE WHEN mcp_choice IS NOT NULL THEN now()
         WHEN $3 THEN least(now()+interval '10 seconds',mcp_until) ELSE mcp_until END,
@@ -217,7 +219,6 @@ async fn park(app: &App, job: &Job, poll: bool) -> Result<()> {
     .await?;
     ensure!(res.rows_affected() == 1, "lost pause lease");
     job.paused.store(true, Ordering::Release);
-    let _ = crate::plan::waiting(app, job).await;
     super::session_status(app, job, "suspended").await;
     Ok(())
 }

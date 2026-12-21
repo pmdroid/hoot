@@ -183,10 +183,18 @@ async fn private_fallback(app: &App, job: &Job, text: &str) -> Result<()> {
         }
         rest = &rest[end..];
     }
-    finish_silent(app, job).await
+    finish_silent(app, job, !text.is_empty() && rest.is_empty()).await
 }
 
-async fn finish_silent(app: &App, job: &Job) -> Result<()> {
+async fn finish_silent(app: &App, job: &Job, requested_input: bool) -> Result<()> {
+    // Record the outcome while this read still owns its lease. A complete
+    // private notice is waiting for new input, not still running. Do not
+    // show "waiting" for an unbound card or a failed/partial private notice.
+    if requested_input {
+        let _ = crate::plan::waiting(app, job).await;
+    } else {
+        let _ = crate::plan::failed(app, job).await;
+    }
     crate::queue::cancel(app, job).await?;
     job.paused.store(true, Ordering::Release);
     Ok(())
@@ -314,7 +322,7 @@ pub(in crate::worker) async fn offer_choices(
             crate::Delivery::Rejected | crate::Delivery::Retry => {
                 private_fallback(app, job, &backup).await?
             }
-            crate::Delivery::Uncertain => finish_silent(app, job).await?,
+            crate::Delivery::Uncertain => finish_silent(app, job, false).await?,
         }
         Ok(true)
     }
