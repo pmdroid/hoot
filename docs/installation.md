@@ -4,7 +4,7 @@ Hoot runs as one process for one Slack workspace. You need PostgreSQL, a browser
 
 ## 1. Get the executable
 
-Use the release executable for your platform, or build from the repository with stable Rust, a C toolchain, Make, Bun 1.3, Node.js 22.12 or later and npm. Install system CA certificates for outbound HTTPS.
+Use the release executable for your platform, or build from the repository with stable Rust, a C toolchain, Make, Bun 1.3.14, Node.js 22.12 or later and npm. Use that exact Bun version, because the reviewed plugin bundle digests depend on it. Install system CA certificates for outbound HTTPS.
 
 ```sh
 make bootstrap

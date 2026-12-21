@@ -1,5 +1,5 @@
 .PHONY: bootstrap ts-tools format format-check-ts format-check lint lint-ts test check test-db test-ui \
-	require-database
+	require-database bun-version
 
 # TypeScript and JavaScript sources checked by Oxfmt and Oxlint. New plugins
 # under plugins/ are covered without changes here. Ignore files and
@@ -9,6 +9,10 @@ TS_SOURCES := '{ui,packages/sdk,plugins}/**/*.{ts,tsx,mts,cts,js,mjs,cjs}'
 FORMAT_EXTRA := ui/package.json ui/tsconfig.json
 OXFMT := node_modules/.bin/oxfmt
 OXLINT := node_modules/.bin/oxlint
+# The exact Bun version pinned in mise.toml. Bun minifies the plugin bundles,
+# so the digests in src/registry/upgrades.json and the committed .hoot
+# archives only match with this version. CI installs the same one.
+BUN_VERSION := $(shell sed -n 's/^bun = "\(.*\)"$$/\1/p' mise.toml)
 
 bootstrap:
 	bun --version
@@ -54,7 +58,13 @@ require-database:
 	@test -n "$$DATABASE_URL" || \
 		(echo "Set DATABASE_URL to a disposable PostgreSQL server, for example DATABASE_URL=postgresql://localhost/hoot_test. The tests create and drop their own databases there. Never use a production server." >&2; exit 1)
 
-test: require-database
+# Another Bun version still builds Hoot, but the bundle digest test fails.
+# Say why before the test does. This only warns.
+bun-version:
+	@test "$$(bun --version)" = "$(BUN_VERSION)" || \
+		echo "Warning: found Bun $$(bun --version), but mise.toml pins $(BUN_VERSION). The bundle digest test (embedded_upgrade_targets) and make check-archives fail with another version. Do not edit src/registry/upgrades.json to make them pass." >&2
+
+test: require-database bun-version
 	bun test packages/sdk plugins
 	cargo test --locked --all-features
 

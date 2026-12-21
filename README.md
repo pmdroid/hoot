@@ -24,7 +24,7 @@ For optional coding delegation, install the [Cursor Cloud Agents plugin](extensi
 
 ## Build and test
 
-Install stable Rust via rustup, Make, a C toolchain, system CA certificates, Bun 1.3 and Node.js 22.12 or newer with npm. The repository pins Node 24 in `mise.toml`. On Debian, install `build-essential`, `binutils`, `pkg-config` and `ca-certificates`. Rustup reads [rust-toolchain.toml](rust-toolchain.toml).
+Install stable Rust via rustup, Make, a C toolchain, system CA certificates, Bun 1.3.14 and Node.js 22.12 or newer with npm. The repository pins Node 24 and Bun 1.3.14 in `mise.toml`. Use that exact Bun version: Bun minifies the plugin bundles, so with another version the reviewed bundle digests and the committed plugin archives no longer match and their checks fail. On Debian, install `build-essential`, `binutils`, `pkg-config` and `ca-certificates`. Rustup reads [rust-toolchain.toml](rust-toolchain.toml).
 
 ```sh
 make bootstrap
