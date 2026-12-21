@@ -16,6 +16,8 @@ pub(crate) enum ProgressPhase {
     IndependentReview,
     /// A bounded `wait` inside one turn. The label never carries the duration.
     Waiting,
+    /// One image request. The label never carries the prompt.
+    Drawing,
     Writing,
 }
 
@@ -28,6 +30,7 @@ impl ProgressPhase {
             Self::Preparing => "is preparing the requested change…",
             Self::IndependentReview => "is running an independent review…",
             Self::Waiting => "is waiting before checking again…",
+            Self::Drawing => "is generating the picture…",
             Self::Writing => "is writing the answer…",
         }
     }
