@@ -138,6 +138,102 @@ fn lock_memory() -> io::Result<bool> {
     unsupported(&[libc::EINVAL])
 }
 
+// Landlock values from linux/landlock.h. libc 0.2 exports the three syscall
+// numbers but none of these.
+const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+/// The thirteen filesystem rights of ABI 1: execute, read and write files,
+/// list directories, and remove or create every kind of directory entry.
+const LANDLOCK_FS_V1: u64 = (1 << 13) - 1;
+/// ABI 2: link or rename across directories.
+const LANDLOCK_FS_REFER: u64 = 1 << 13;
+/// ABI 3: truncate.
+const LANDLOCK_FS_TRUNCATE: u64 = 1 << 14;
+/// ABI 5: ioctl on device files.
+const LANDLOCK_FS_IOCTL_DEV: u64 = 1 << 15;
+/// ABI 4: TCP bind and connect.
+const LANDLOCK_NET_TCP: u64 = 0b11;
+/// ABI 6: abstract unix sockets and signals that leave the worker.
+const LANDLOCK_SCOPE: u64 = 0b11;
+/// The newest ABI whose rights are listed above. ABI 7 adds none.
+const LANDLOCK_KNOWN: libc::c_long = 7;
+
+/// `struct landlock_ruleset_attr` as of ABI 6.
+#[repr(C)]
+#[derive(Default)]
+struct LandlockRuleset {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+/// Deny everything Landlock can deny on this kernel: the ruleset handles
+/// every right of the kernel's ABI and holds no rule that allows anything.
+/// That covers all file and directory access, TCP bind and connect, and
+/// abstract unix sockets or signals aimed outside the worker. Returns the
+/// ABI enforced, or 0 on a kernel without Landlock. Needs no_new_privs.
+fn landlock() -> io::Result<u8> {
+    // SAFETY: the version query takes no attribute and creates nothing.
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<LandlockRuleset>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if abi < 0 {
+        // Not built into this kernel, or switched off at boot.
+        return unsupported(&[libc::ENOSYS, libc::EOPNOTSUPP]).map(|_| 0);
+    }
+    let abi = abi.min(LANDLOCK_KNOWN);
+    if abi < 1 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let mut ruleset = LandlockRuleset {
+        handled_access_fs: LANDLOCK_FS_V1,
+        ..Default::default()
+    };
+    if abi >= 2 {
+        ruleset.handled_access_fs |= LANDLOCK_FS_REFER;
+    }
+    if abi >= 3 {
+        ruleset.handled_access_fs |= LANDLOCK_FS_TRUNCATE;
+    }
+    if abi >= 4 {
+        ruleset.handled_access_net = LANDLOCK_NET_TCP;
+    }
+    if abi >= 5 {
+        ruleset.handled_access_fs |= LANDLOCK_FS_IOCTL_DEV;
+    }
+    if abi >= 6 {
+        ruleset.scoped = LANDLOCK_SCOPE;
+    }
+    // SAFETY: `ruleset` is a valid attribute for the size given. An older
+    // kernel accepts the longer structure because the fields it does not
+    // know are zero. The descriptor returned is closed below.
+    unsafe {
+        let fd = libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &ruleset,
+            size_of::<LandlockRuleset>(),
+            0u32,
+        ) as libc::c_int;
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let enforced = libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32);
+        let error = io::Error::last_os_error();
+        let closed = libc::close(fd);
+        if enforced != 0 {
+            return Err(error);
+        }
+        if closed != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(abi as u8)
+}
+
 /// Every layer except the syscall filter, in the order the kernel needs.
 fn confine(parent: u32) -> io::Result<Isolation> {
     let failed = || Err(io::Error::last_os_error());
@@ -154,8 +250,11 @@ fn confine(parent: u32) -> io::Result<Isolation> {
             return failed();
         }
     }
+    // Landlock comes before the descriptor limit because setting it up
+    // briefly holds one descriptor.
     let layers = Isolation {
         exec_lock: lock_memory()?,
+        landlock: landlock()?,
     };
     for (resource, n) in [
         (libc::RLIMIT_CORE, 0),

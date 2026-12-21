@@ -119,13 +119,18 @@ fn validate(source: &str, input: Option<&[u8]>) -> Option<String> {
 /// the container does not offer it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Isolation {
+    /// The Landlock ABI enforced with every access denied, or 0 without it.
+    pub landlock: u8,
     /// The kernel itself refuses executable memory, besides the filter.
     pub exec_lock: bool,
 }
 
 impl Isolation {
-    fn layers(&self) -> [(&'static str, bool); 1] {
-        [("exec_lock", self.exec_lock)]
+    fn layers(&self) -> [(&'static str, bool); 2] {
+        [
+            ("landlock", self.landlock > 0),
+            ("exec_lock", self.exec_lock),
+        ]
     }
 
     /// Fixed names of the layers this host does not apply.
@@ -141,6 +146,9 @@ impl std::fmt::Display for Isolation {
         f.write_str("seccomp")?;
         for (name, _) in self.layers().into_iter().filter(|(_, on)| *on) {
             write!(f, ", {name}")?;
+            if name == "landlock" {
+                write!(f, " (ABI {})", self.landlock)?;
+            }
         }
         match self.missing().as_slice() {
             [] => Ok(()),
