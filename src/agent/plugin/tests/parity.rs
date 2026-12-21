@@ -68,10 +68,14 @@ async fn bundled_requests_match_the_reviewed_inventory_and_live_grants() {
         assert!(edits.iter().all(|name| matrix.host.contains(*name)));
         // Connector investigations must not expose any shared-memory writes.
         assert!(actual.iter().all(|name| !edits.contains(&name.as_str())));
+        // The synthetic connector scope has no verified dashboard administrator.
+        let settings = ["slack_set_response_mode", "hoot_manage_connection"];
+        assert!(settings.iter().all(|name| matrix.host.contains(*name)));
+        assert!(actual.iter().all(|name| !settings.contains(&name.as_str())));
         let normal_host = matrix
             .host
             .iter()
-            .filter(|name| !edits.contains(&name.as_str()));
+            .filter(|name| !edits.contains(&name.as_str()) && !settings.contains(&name.as_str()));
         let mut expected = if tools {
             normal_host.clone().cloned().collect::<BTreeSet<String>>()
         } else {
