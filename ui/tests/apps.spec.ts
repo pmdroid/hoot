@@ -1877,9 +1877,7 @@ test("a regional MCP preview lists tools, but cannot approve a catalog", async (
   });
   await catalog.getByRole("button", { name: "Discover tools" }).click();
   await expect(catalog.getByRole("status")).toHaveText("2 tools discovered");
-  await expect(
-    catalog.getByText("This catalog is available for preview only."),
-  ).toBeVisible();
+  await expect(catalog.getByText("This catalog is available for preview only.")).toBeVisible();
   await shot(page, "mcp-catalog-preview-only-desktop");
   await expect(catalog.getByRole("button", { name: "Approve tool catalog" })).toHaveCount(0);
   await catalog.getByLabel("Inspect a tool").selectOption("create_monitor");
