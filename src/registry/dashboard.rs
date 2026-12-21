@@ -586,7 +586,8 @@ mod tests {
         let icon = json!({"path":"M2 2L18 18Z","color":"#6346A0"});
         data["manifest.json"]["setup"]["plugins"][0]["display_name"] = json!("Example queue");
         data["manifest.json"]["setup"]["plugins"][0]["icon"] = icon.clone();
-        let review = describe(&serde_json::to_vec(&data)?)?;
+        let review = describe(&serde_json::to_vec(&data)?)
+            .expect("valid test archive must produce a review");
         assert_eq!(review["name"], "Example queue");
         assert_eq!(review["icon"], icon);
         assert_eq!(
