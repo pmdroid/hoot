@@ -2,8 +2,9 @@
 use crate::{ApiError, App, Member, audit};
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{MatchedPath, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -433,6 +434,58 @@ async fn session(app: &App, raw: &str) -> Result<Option<Session>, ApiError> {
     .bind(app.config.generation)
     .fetch_optional(&app.db)
     .await?)
+}
+
+/// Routes that answer without a dashboard session. Each one either serves
+/// build-time content, starts or finishes a sign-in, or authenticates the
+/// caller another way (a Slack or Paws signature). Everything else registered
+/// on the router is refused by [`gate`] before its handler or extractors run.
+const PUBLIC: &[&str] = &[
+    "/",
+    "/assets/{name}",
+    "/docs",
+    "/docs/{name}",
+    "/auth/slack",
+    "/auth/paws/connect",
+    "/api/session",
+    "/api/logout",
+    "/slack/events",
+    "/slack/interactions",
+    "/api/integrations/paws/v1/webhooks",
+    "/api/integrations/paws/v1/webhooks/{id}",
+];
+
+/// Whether a route template is reachable without a session. Besides [`PUBLIC`],
+/// this covers the browser return pages of Slack sign-in and connection OAuth
+/// (`/auth/.../callback`): they check the session themselves and only redirect.
+pub(crate) fn public_route(route: &str) -> bool {
+    PUBLIC.contains(&route) || (route.starts_with("/auth/") && route.ends_with("/callback"))
+}
+
+/// Deny by default: a request for any registered route that is not a [`public_route`]
+/// needs a live dashboard session, whatever its method or body. Handlers keep
+/// their own role, CSRF and Slack membership checks; this only guarantees that
+/// a route added without one never answers a caller who is not signed in.
+/// Unknown paths fall through to the router's empty 404.
+pub(crate) async fn gate(State(app): State<App>, request: Request, next: Next) -> Response {
+    let gated = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|route| !public_route(route.as_str()));
+    if gated {
+        // Owned before the await: a borrowed request would make this future !Send.
+        let raw = cookie(request.headers(), SESSION_COOKIE).map(str::to_owned);
+        let known = match raw {
+            Some(raw) => session(&app, &raw).await,
+            None => Ok(None),
+        };
+        match known {
+            Ok(Some(_)) => {}
+            Ok(None) => return ApiError::forbidden().into_response(),
+            Err(error) => return error.into_response(),
+        }
+    }
+    next.run(request).await
 }
 
 pub(crate) async fn member_actor(
