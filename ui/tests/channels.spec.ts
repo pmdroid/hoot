@@ -467,6 +467,8 @@ const test = base.extend<{
           },
         });
       }
+      const history = /^\/api\/channels\/(C[A-Z0-9]+)\/memory-changes$/.exec(path);
+      if (history) return route.fulfill({ json: { channel: history[1], changes: [] } });
       const document = /^\/api\/channels\/(C[A-Z0-9]+)\/memory-document$/.exec(path);
       if (document) {
         const wanted = document[1];
