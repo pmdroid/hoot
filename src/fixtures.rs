@@ -48,9 +48,10 @@ pub async fn app_with_providers(db: PgPool, providers: Arc<FakeProviders>) -> Ap
 }
 
 pub async fn activate_channel(app: &App) {
-    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources)
-        SELECT team_id,generation,channel,channel,active,scope_revision,reply_mode,pending_sources FROM workspace
-        ON CONFLICT(team_id,generation,channel) DO UPDATE SET active=excluded.active,scope_revision=excluded.scope_revision,reply_mode=excluded.reply_mode")
+    // The fixture channel is one where an admin turned mockups on.
+    sqlx::query("INSERT INTO channel_settings(team_id,generation,channel,name,active,scope_revision,reply_mode,pending_sources,mockups)
+        SELECT team_id,generation,channel,channel,active,scope_revision,reply_mode,pending_sources,true FROM workspace
+        ON CONFLICT(team_id,generation,channel) DO UPDATE SET active=excluded.active,scope_revision=excluded.scope_revision,reply_mode=excluded.reply_mode,mockups=true")
         .execute(&app.db).await.unwrap();
 }
 #[derive(Default)]

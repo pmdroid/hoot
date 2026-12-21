@@ -42,6 +42,8 @@ pub(crate) struct Notes {
     /// The one rendered version this run posts.
     pub visual: Option<crate::visuals::Visual>,
     pub render_failed: bool,
+    /// The render was refused because the channel has no Mockups permission.
+    pub mockups_off: bool,
 }
 impl Notes {
     pub(crate) fn register(&mut self, url: String) -> Option<String> {
@@ -651,7 +653,9 @@ where
         );
     }
     collected.native_sources = offer.native_sources();
-    collected.gap = if collected.render_failed {
+    collected.gap = if collected.mockups_off {
+        Some(Gap::Mockups)
+    } else if collected.render_failed {
         Some(Gap::Renderer)
     } else if collected.clarification.is_some() {
         Some(Gap::Context)

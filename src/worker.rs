@@ -430,13 +430,20 @@ async fn investigate_with_context(
         Ok(answer) => {
             let notes = answer.notes;
             if notes.render_failed {
+                // A channel without the Mockups permission is not a failure
+                // of the renderer, and the log says which of the two it was.
+                let (gap, reason) = if notes.mockups_off {
+                    (Gap::Mockups, crate::visuals::MOCKUPS_OFF)
+                } else {
+                    (Gap::Renderer, crate::visuals::RENDER_FAILED)
+                };
                 return Ok(explain(
                     job,
-                    Gap::Renderer,
+                    gap,
                     Some(crate::visuals::fallback(
                         notes.html.as_deref().unwrap_or_default(),
                         &answer.text,
-                        crate::visuals::RENDER_FAILED,
+                        reason,
                     )),
                 ));
             }

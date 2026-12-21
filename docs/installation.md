@@ -317,6 +317,7 @@ Logs never contain message text, answers, prompts, model output, credentials, he
 | `run.investigate` | `failed` or `partial` with a fixed reason listed below. Failure replies end with `Reference: <first 8 characters of run_id>`. |
 | `run.confirm` | `confirmed`, `cancelled` or `ignored` for a proposal button or command. |
 | `check.run` | A quick check finished `ok` or was `refused` with a fixed `reason` such as `timeout`, `exception`, `busy` or `result_too_large`, and `elapsed_ms`. `unavailable` (`jail_unavailable`) means this host cannot isolate scripts, so the tool is not offered. The script and its result are never logged. |
+| `render.sandbox` | The mockup browser's sandbox test: `ready=true`, or `ready=false` with a fixed `reason` (`browser_missing`, `jail_unavailable`, `sandbox_missing`, `browser_failed`, `browser_timeout`, `unsupported_host`). Mockups fall back to a text flow until a later test passes. `render.failed` names the same reasons for one render, and `render.limit` reports a browser stopped at the memory limit. The page is never logged. |
 | `agent.wait` | A pause inside a run finished `ok` with `elapsed_ms`, or was `refused` (`too_close_to_time_limit`, `wait_limit_reached`, `waiting_budget_spent`, `too_many_runs_waiting`, `invalid_seconds`). |
 | `slack.reply` | `sent`, `retry` (`rate_limited`), `rejected` (`slack_error` with Slack's `code`, `reply_too_long`, `stale_installation`) or `uncertain`. A truncated reply has `reason="truncated"`. |
 | `slack.receipt` | The reply was `confirmed` by the API `response` or the Slack `echo`. |
@@ -390,6 +391,7 @@ Read the `run.investigate` reason before changing settings.
 | `missing_context`, `invalid_arguments` | Clarify the intended app, action or resource. Check that the channel has access to the requested tool. Check `model.call` for validation failures and `agent.budget` for exhausted repairs. |
 | `repeated_call` | A duplicate request was stopped. Check earlier tool outcomes before asking for another operation. |
 | `renderer_failed` | Use the text diagram. Check renderer availability before requesting another image. |
+| `mockups_off` | The channel has no Mockups permission, so the reply carries the text diagram. A Hoot admin can turn mockups on for the channel in the dashboard. |
 | `deadline`, `call_limit`, `cost_limit`, `context_limit` | Narrow the investigation. Hoot can use remaining time and budget for a final answer with tools disabled. |
 | `incomplete_reply` | The reply failed completion checks. Check the finish reason and try a shorter question. |
 | `access_denied`, `connection_missing` | Check permissions or connect the missing app. If channel authorization changes, expect cancellation without a reply. |

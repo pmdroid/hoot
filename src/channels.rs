@@ -1,5 +1,6 @@
 //! Membership-scoped Slack channel directory, versioned behavior service,
 //! effective access read model and read-only channel tabs.
+pub(crate) mod mockups;
 pub(crate) mod quick_checks;
 mod request_limits;
 use crate::{ApiError, App, Job, audit, auth};
@@ -46,6 +47,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/channels/{id}/locks", post(update_behavior))
         .route("/api/channels/{id}/access", get(access))
         .route("/api/channels/{id}/quick-checks", post(quick_checks::save))
+        .route("/api/channels/{id}/mockups", post(mockups::save))
         .route("/api/channels/{id}/activity", get(activity))
         .route("/api/channels/{id}/artifacts", get(artifacts))
         .route(
@@ -1125,11 +1127,13 @@ async fn access(
         a["responsible_plugin"] == b["responsible_plugin"] && a["template"] == b["template"]
     });
     let quick_checks = quick_checks::state(&app, &id).await?;
+    let mockups = mockups::state(&app, &id).await?;
     Ok(Json(json!({
         "channel": id,
         "behavior_revision": channel.behavior_revision,
         "access_revision": channel.scope_revision,
         "quick_checks": quick_checks,
+        "mockups": mockups,
         "entries": entries,
         "destinations": request_destinations,
         "links": links,

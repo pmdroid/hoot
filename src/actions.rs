@@ -137,7 +137,13 @@ pub(crate) async fn local(
         // quotes and ambient channel posts never trigger rendering or delivery.
         Render(_) => {
             let allowed = visuals::directed(j, &w.reply_mode);
-            visuals::render_once(&*app.renderer, notes, allowed).await?
+            // The channel permission is decided, and audited, only for a
+            // request a person really made.
+            if allowed && !crate::channels::mockups::allowed(app, j).await {
+                visuals::refuse(notes)
+            } else {
+                visuals::render_once(&*app.renderer, notes, allowed).await?
+            }
         }
         _ => return Err(Failure::Model),
     };

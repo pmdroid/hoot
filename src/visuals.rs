@@ -30,6 +30,7 @@ pub const REGENERATE: &str = "hoot_visual_regenerate";
 pub const BLOCK: &str = "hoot_visual";
 
 pub const RENDER_FAILED: &str = "I couldn’t render the image.";
+pub const MOCKUPS_OFF: &str = "Mockups are off in this channel. A Hoot admin can turn them on in the dashboard.";
 pub const NO_MARKUP: &str = "I prepared a visual but can’t show its markup here. Ask me to draw it again and I’ll post it as an image.";
 const UPLOAD_SCOPE: &str = "I rendered the visual but couldn’t upload it to Slack. Ask a Slack admin to add the files:write scope to Hoot, then ask again.";
 const UPLOAD_FAILED: &str =
@@ -149,6 +150,15 @@ pub(crate) async fn render_once(
             Ok(render_failure())
         }
     }
+}
+
+/// The channel has no Mockups permission. Nothing is rendered, and the reply
+/// keeps the explanation with a text diagram, as it does when a render fails.
+pub(crate) fn refuse(notes: &Mutex<Notes>) -> Value {
+    let mut n = notes.lock().unwrap();
+    n.render_failed = true;
+    n.mockups_off = true;
+    json!({"rendered":false,"reason":MOCKUPS_OFF,"next":"Keep the explanation in plain text. Hoot will append a text diagram. Do not retry or repeat HTML."})
 }
 
 fn render_failure() -> Value {
