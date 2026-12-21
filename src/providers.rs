@@ -141,7 +141,7 @@ impl Client {
         let req = request.bearer_auth(key);
         let direct = operation == "openrouter.chat";
         let result = if operation == "openrouter.chat" {
-            let timeout = self.limits.chat_timeout;
+            let timeout = openrouter::chat_attempt_timeout(self.limits.chat_timeout);
             receive(req.timeout(timeout).send(), max_bytes, timeout).await
         } else if direct {
             receive(req.send(), max_bytes, retry::deadline()).await

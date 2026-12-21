@@ -32,6 +32,14 @@ const MAX_INPUT: usize = 65536;
 // Chat template tokens beyond the serialized request bytes.
 const FRAMING: usize = 256;
 const RESPONSE_BYTES: usize = 512 * 1024;
+
+tokio::task_local! {
+    static CHAT_ATTEMPT_TIMEOUT: std::time::Duration;
+}
+
+pub(super) fn chat_attempt_timeout(default: std::time::Duration) -> std::time::Duration {
+    CHAT_ATTEMPT_TIMEOUT.try_with(|timeout| *timeout).unwrap_or(default)
+}
 use crate::limits::Limits;
 
 // Only retain the active route's numeric window, never account catalog rows.

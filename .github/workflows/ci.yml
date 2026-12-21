@@ -179,14 +179,14 @@ jobs:
           /usr/bin/chromium --version
           cargo test --locked --all-features --lib -- --include-ignored artifacts::
           HOOT_TEST_RENDER=1 cargo test --locked --all-features --lib -- --exact artifacts::tests::screenshot --nocapture
-          cargo test --locked --all-features --lib -- visuals::tests
-          cargo test --locked --all-features --lib -- --ignored mockups_follow_the_channel_permission_and_every_decision_is_audited channels_from_before_the_permission_keep_mockups a_channel_without_the_mockups_permission_gets_the_text_diagram a_mock_page_gets_layout_facts_and_posts_only_its_corrected_render a_second_person_changes_the_mockup_and_gets_the_next_version changes_at_the_same_time_keep_their_parent_and_only_posted_versions_count
+          cargo test --locked --all-features --lib -- visuals::tests page_intent_is_distinct_from_a_test_mock_or_source_request
+          cargo test --locked --all-features --lib -- --ignored mockups_follow_the_channel_permission_and_every_decision_is_audited channels_from_before_the_permission_keep_mockups a_channel_without_the_mockups_permission_gets_the_text_diagram a_mock_page_gets_layout_facts_and_posts_only_its_corrected_render an_unrendered_html_mock_never_pastes_source_into_slack clipped_html_mock_posts_the_png_instead_of_the_partial_markup a_second_person_changes_the_mockup_and_gets_the_next_version changes_at_the_same_time_keep_their_parent_and_only_posted_versions_count
           db="${DATABASE_URL%/*}/hoot_quick_checks"
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0087_mockups_permission.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0087_mockups_permission.sql
       - name: Verify integration reliability fixes
         run: |
-          cargo test --locked --all-features --lib -- app_installation_uses_jwt_and_read_only_tokens approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post expansion_follows_time_pages_before_sampling_the_tail explicit_expansion_keeps_scoped_replies_when_the_old_root_is_unavailable repeated_memory_schema_errors_still_answer_the_question one_truncated_planning_reply_is_retried_without_partial_arguments answer_output_limits near_65k_answers_keep_the_profile_output_within_every_limit exact_catalog_price_allows_large_context_with_bounded_router_and_missing_cost account_catalog_price_bound_rounds_up_and_rejects_incomplete_or_expensive_quotes synthesis_bound_scales_with_request_budget_and_token_reserve unaffordable_requests_never_reach_the_provider_and_restores_keep_spend only_final_requests_can_spend_the_deep_output_allowance
+          cargo test --locked --all-features --lib -- app_installation_uses_jwt_and_read_only_tokens approval_dm_uses_the_verified_one_to_one_conversation_and_durable_post expansion_follows_time_pages_before_sampling_the_tail explicit_expansion_keeps_scoped_replies_when_the_old_root_is_unavailable repeated_memory_schema_errors_still_answer_the_question one_truncated_planning_reply_is_retried_without_partial_arguments answer_output_limits near_65k_answers_keep_the_profile_output_within_every_limit exact_catalog_price_allows_large_context_with_bounded_router_and_missing_cost account_catalog_price_bound_rounds_up_and_rejects_incomplete_or_expensive_quotes synthesis_bound_scales_with_request_budget_and_token_reserve visual_artifact_length_retry_keeps_tools_and_accepts_valid_html_dispatch visual_artifact_retry_never_bypasses_an_offered_revision_step long_answer_retry_timeout_is_scoped_and_clamps_to_run_deadline unaffordable_requests_never_reach_the_provider_and_restores_keep_spend only_final_requests_can_spend_the_deep_output_allowance
           cargo test --locked --all-features --lib -- --ignored durable_dm_decision_and_expiry_use_the_exact_requester_and_receipt revoked_before_dispatch
       - name: Requester-only plugin choices
         run: cargo test --locked --all-features --lib -- --ignored requester_choice_continues_same_run_but_does_not_approve_the_write plugin_choice_fallback_stays_private linear_preview_keeps_project_choice_while_waiting_for_team
@@ -236,6 +236,8 @@ jobs:
           PY
       - name: Verify native MCP settings and discovery
         run: |
+          db="${DATABASE_URL%/*}/hoot"
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-preview-actors.sql
           cargo test --locked --all-features --lib -- native_draft::tests native_oauth::tests native_catalog_
           cargo test --locked --all-features --lib -- --ignored native_mcp_settings_save_redact_and_disconnect native_discovery_oauth_status_follows_the_current_actor_and_grant
           cargo test --locked --all-features --lib native_oauth

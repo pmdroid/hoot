@@ -162,6 +162,7 @@ async fn list(State(app): State<App>, headers: HeaderMap) -> Private {
          LEFT JOIN native_mcp_discovery_status d
           ON (d.team_id,d.generation,d.connection_id,d.revision,d.endpoint,d.credential_instance,d.network_revision)
            =(c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,w.network_revision)
+          AND d.preview_actor=COALESCE(c.oauth_actor,'')
          LEFT JOIN native_mcp_catalog_current_approvals a
           ON (a.team_id,a.generation,a.connection_id,a.revision,a.endpoint,a.credential_instance)
            =(c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance)
@@ -464,6 +465,7 @@ struct DiscoveryGuard {
     id: Uuid,
     revision: i64,
     pin: PreviewPin,
+    reviewed: super::native_mcp_approvals::Binding,
     failure: Arc<Mutex<Option<ApiError>>>,
 }
 
@@ -481,8 +483,18 @@ impl Guard for DiscoveryGuard {
                     *failure = Some(error);
                 }
             })?;
+        let binding = current_catalog_binding(&self.app, &self.actor, self.id, self.revision)
+            .await
+            .inspect_err(|error| {
+                if error.status().is_server_error()
+                    && let Ok(mut failure) = self.failure.lock()
+                {
+                    *failure = Some(error.clone());
+                }
+            })?;
         ensure!(
-            live.draft.endpoint() == self.pin.draft.endpoint()
+            binding == self.reviewed
+                && live.draft.endpoint() == self.pin.draft.endpoint()
                 && live.draft.display_name() == self.pin.draft.display_name()
                 && live.draft.auth() == self.pin.draft.auth()
                 && live.headers == self.pin.headers,
@@ -557,13 +569,14 @@ async fn save_discovery(
     auth::check_write(&mut tx, admin).await?;
     let changed = sqlx::query(
         "INSERT INTO native_mcp_discovery_status
-           (team_id,generation,connection_id,revision,endpoint,credential_instance,network_revision,tool_count)
-         SELECT c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,w.network_revision,$9
+           (team_id,generation,connection_id,revision,endpoint,credential_instance,network_revision,tool_count,preview_actor)
+         SELECT c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,w.network_revision,$9,
+                COALESCE(c.oauth_actor,'')
          FROM native_mcp_catalog_current_connections c JOIN workspace w USING(team_id,generation)
          WHERE (c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,w.network_revision)
             =($1,$2,$3,$4,$5,$6,$7)
            AND (c.oauth_actor IS NULL OR c.oauth_actor=$8)
-         ON CONFLICT (team_id,generation,connection_id) DO UPDATE SET
+         ON CONFLICT (team_id,generation,connection_id,preview_actor) DO UPDATE SET
            revision=EXCLUDED.revision, endpoint=EXCLUDED.endpoint,
            credential_instance=EXCLUDED.credential_instance, network_revision=EXCLUDED.network_revision,
            tool_count=EXCLUDED.tool_count",
@@ -613,6 +626,7 @@ pub(super) async fn fetch_preview(
                 id,
                 revision,
                 pin,
+                reviewed: reviewed.clone(),
                 failure: guard_failure.clone(),
             };
             return native_discovery::list_fixture(&endpoint, fixture, headers, Arc::new(guard))
@@ -635,6 +649,7 @@ pub(super) async fn fetch_preview(
             id,
             revision,
             pin,
+            reviewed: reviewed.clone(),
             failure: guard_failure.clone(),
         };
         native_discovery::list(
@@ -838,8 +853,8 @@ mod tests {
             .bind(json!({"kind":"oauth_app","app_id":application})).execute(&db).await?;
         sqlx::query("INSERT INTO native_mcp_oauth_grants(team_id,generation,connection_id,connection_revision,app_id,app_revision,actor,expires_at,key_id,nonce,ciphertext) VALUES ($1,$2,$3,1,$4,1,'U1',now()+interval '10 minutes','synthetic',decode(repeat('11',24),'hex'),decode(repeat('22',40),'hex'))")
             .bind(&app.config.team_id).bind(app.config.generation).bind(id).bind(application).execute(&db).await?;
-        sqlx::query("INSERT INTO native_mcp_discovery_status(team_id,generation,connection_id,revision,endpoint,credential_instance,network_revision,tool_count)
-          SELECT c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,w.network_revision,2
+        sqlx::query("INSERT INTO native_mcp_discovery_status(team_id,generation,connection_id,revision,endpoint,credential_instance,network_revision,tool_count,preview_actor)
+          SELECT c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,w.network_revision,2,c.oauth_actor
           FROM native_mcp_catalog_current_connections c JOIN workspace w USING(team_id,generation) WHERE c.id=$1")
             .bind(id).execute(&db).await?;
         let settings_app = &app;
@@ -862,13 +877,31 @@ mod tests {
         let other = listed("U2").await?;
         assert_eq!(other["status"], "needs_authorization");
         assert!(other["discovery"].is_null());
-        sqlx::query("DELETE FROM native_mcp_oauth_grants WHERE connection_id=$1")
+        sqlx::query("INSERT INTO native_mcp_oauth_grants(team_id,generation,connection_id,connection_revision,app_id,app_revision,actor,expires_at,key_id,nonce,ciphertext) VALUES ($1,$2,$3,1,$4,1,'U2',now()+interval '10 minutes','synthetic',decode(repeat('33',24),'hex'),decode(repeat('44',40),'hex'))")
+            .bind(&app.config.team_id).bind(app.config.generation).bind(id).bind(application).execute(&db).await?;
+        sqlx::query("INSERT INTO native_mcp_discovery_status(team_id,generation,connection_id,revision,endpoint,credential_instance,network_revision,tool_count,preview_actor)
+          SELECT c.team_id,c.generation,c.id,c.revision,c.endpoint,c.credential_instance,w.network_revision,0,c.oauth_actor
+          FROM native_mcp_catalog_current_connections c JOIN workspace w USING(team_id,generation)
+          WHERE c.id=$1 AND c.oauth_actor='U2'")
+            .bind(id).execute(&db).await?;
+        assert_eq!(listed("U2").await?["discovery"], "empty");
+        assert_eq!(listed("U1").await?["discovery"], "tools");
+
+        sqlx::query("UPDATE native_mcp_oauth_grants SET nonce=decode(repeat('55',24),'hex') WHERE connection_id=$1 AND actor='U1'")
+            .bind(id).execute(&db).await?;
+        let rotated = listed("U1").await?;
+        assert_eq!(rotated["status"], "authorized");
+        assert!(rotated["discovery"].is_null());
+        assert_eq!(listed("U2").await?["discovery"], "empty");
+
+        sqlx::query("DELETE FROM native_mcp_oauth_grants WHERE connection_id=$1 AND actor='U1'")
             .bind(id)
             .execute(&db)
             .await?;
         let expired = listed("U1").await?;
         assert_eq!(expired["status"], "needs_authorization");
         assert!(expired["discovery"].is_null());
+        assert_eq!(listed("U2").await?["discovery"], "empty");
         Ok(())
     }
 
