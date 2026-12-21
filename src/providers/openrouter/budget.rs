@@ -1546,3 +1546,55 @@ async fn independent_review_rejects_tool_responses_and_model_substitution() {
         );
     }
 }
+
+#[tokio::test]
+async fn native_evidence_survives_synthesis_and_unavailable_is_not_a_finding() {
+    use crate::agent::plugin::native_evidence;
+
+    let limits = crate::limits::Policy::default().resolve("quick");
+    let input = agent::Input {
+        limits,
+        deadline: Instant::now() + limits.duration,
+        model: "provider/test",
+        tools: true,
+        question: "Find public research",
+        history: None,
+        explicit: None,
+    };
+    let budget = Budget::new(limits, input.deadline, true, Arc::default());
+    let native = native_evidence(Some(json!({
+        "text": ["Verified public fixture", "🦉".repeat(3000)]
+    })));
+    // StopOnToolFailure records the Rig render of a successful tool frame.
+    budget.record("mcp_native_web_search_exa_example", native.render());
+    budget.record(
+        "mcp_native_web_fetch_example",
+        native_evidence(None).render(),
+    );
+    budget.record("plain_notice", "This is not provider evidence.".into());
+    let requests = Mutex::new(Vec::new());
+    let send = |request: Value| {
+        requests.lock().unwrap().push(request);
+        // Force the host fallback; it must report the completed lookup.
+        std::future::ready(Err::<Value, _>(Failure::Model))
+    };
+    let answer = budget
+        .finish(&input, input.question, &send, Some(Failure::Model))
+        .await
+        .unwrap();
+    let requests = requests.lock().unwrap();
+    let synthesis = requests.first().expect("send evidence to final synthesis");
+    let visible = synthesis["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|msg| msg["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(visible.contains("Verified public fixture"));
+    assert!(visible.contains(r#""truncated":true"#));
+    assert!(visible.contains("Failed operations: [\"mcp_native_web_fetch_example\"]"));
+    assert!(!visible.contains("This is not provider evidence."));
+    assert!(answer.contains("Completed checks (1)"));
+    assert!(!answer.contains("couldn't verify any new results"));
+}
