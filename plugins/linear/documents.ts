@@ -24,7 +24,7 @@ export const documents = {
   project: `query HootProject($filter:ProjectFilter) {
   projects(first:6,filter:$filter) {
     nodes { id name status { name } startDate targetDate
-      teams(first:50) { nodes { id key } pageInfo { hasNextPage } }
+      teams(first:50) { nodes { id name key } pageInfo { hasNextPage } }
     }
     pageInfo { hasNextPage endCursor }
   }

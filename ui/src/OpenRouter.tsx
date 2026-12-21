@@ -154,6 +154,19 @@ export function OpenRouter({ inSettings = false }: { inSettings?: boolean }) {
             Currently saved: <code>{saved.model}</code>
           </p>
         )}
+        <div className="tight">
+          <strong>Independent review</strong>
+          {saved?.review_model ? (
+            <>
+              <code>{saved.review_model}</code>
+              <small>
+                Configured by the operator. Reviews selected claims without tool access.
+              </small>
+            </>
+          ) : (
+            <small>Off. The operator can configure a different review model.</small>
+          )}
+        </div>
         <form className="stack" autoComplete="off" onSubmit={test}>
           <fieldset className="stack" disabled={disabled || !!proof}>
             {saved && (
@@ -246,8 +259,8 @@ function Details() {
       "Use @Hoot sentry 30m, @Hoot linear ENG-42 or @Hoot datadog. The model only sees the approved fields.",
     ],
     [
-      "One saved model",
-      "Hoot does not switch models automatically. Refresh the catalog and test a new choice if the route is unavailable.",
+      "Primary model",
+      "Hoot does not switch models automatically. Refresh the catalog and test another choice if its route is unavailable.",
     ],
   ];
   return (

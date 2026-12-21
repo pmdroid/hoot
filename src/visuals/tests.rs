@@ -30,6 +30,7 @@ pub(crate) fn job(text: &str, mention: bool, ts: &str) -> Job {
         slack_parts: None,
         scheduled: false,
         mcp_ticket: None,
+        choice_resume: None,
         paused: Default::default(),
         claim_ms: 0,
         delay_ms: 0,

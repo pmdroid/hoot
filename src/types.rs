@@ -223,6 +223,8 @@ pub struct Job {
     #[sqlx(default)]
     pub mcp_ticket: Option<uuid::Uuid>,
     #[sqlx(skip)]
+    pub(crate) choice_resume: Option<std::sync::Arc<crate::worker::resume::ResumeState>>,
+    #[sqlx(skip)]
     pub paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub part_id: Option<uuid::Uuid>,
     pub slack_parts: Option<sqlx::types::Json<Vec<Vec<String>>>>,
@@ -350,6 +352,9 @@ pub trait Slack: Send + Sync {
     async fn login_prompt(&self, job: &Job, text: &str, _ticket: uuid::Uuid) -> anyhow::Result<()> {
         self.ephemeral(&job.channel, &job.actor, Some(&job.root), text)
             .await
+    }
+    async fn choice_prompt(&self, _job: &Job, _dm: &str, _blocks: &serde_json::Value) -> Delivery {
+        Delivery::Rejected
     }
     async fn ephemeral(
         &self,

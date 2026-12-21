@@ -949,7 +949,13 @@ impl Catalog {
             preview.as_ref().unwrap_or(output)
         };
         let clarification = !commit
-            && data.as_object().is_some_and(|o| o.len() == 1)
+            && data.as_object().is_some_and(|o| {
+                o.len() == 1
+                    || (o.len() == 2
+                        && data["choices"]
+                            .as_array()
+                            .is_some_and(|rows| rows.len() <= 25))
+            })
             && data["clarification"]
                 .as_str()
                 .is_some_and(|s| prose(s, 8192));
@@ -1168,6 +1174,7 @@ impl Offer {
             return None;
         }
         Some(match extra::parse(name, raw)? {
+            Action::Review(_) => Effect::BoundedLocal(1),
             Action::Mockup(_) => Effect::Stage,
             Action::Render(_) => Effect::Render,
             action if action.preview() => Effect::Draft,

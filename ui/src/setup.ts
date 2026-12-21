@@ -142,6 +142,7 @@ export type SavedSettings = {
 };
 export type AppState = {
   mcp_skill_preview?: boolean;
+  mcp_tool_preview?: boolean;
   callback?: string;
   connected?: boolean;
   forms?: import("./types").CredentialForm[];

@@ -81,6 +81,10 @@ pub fn routes() -> Router<App> {
             "/api/apps/setup/{plugin}/mcp-skills/preview",
             post(mcp_skills::preview),
         )
+        .route(
+            "/api/apps/setup/{plugin}/mcp-tools/preview",
+            post(mcp_skills::catalog),
+        )
         .route("/api/apps/setup/{plugin}/start/{state}", get(shared::start))
         .route(
             "/api/apps/setup/{plugin}/verify-issuer",

@@ -76,6 +76,15 @@ impl Ledger {
         messages: &mut Value,
         limits: Limits,
     ) -> Result<Decision, Rejection> {
+        // A model must receive the advisory review before it can propose
+        // a later action; never dispatch a co-batched write ahead of it.
+        if batch.len() > 1
+            && batch
+                .iter()
+                .any(|call| call["function"]["name"] == crate::review::TOOL)
+        {
+            return Err(refuse("review_requires_own_turn"));
+        }
         let used = self.calls + batch.len();
         if used > limits.calls {
             return Err(limit(

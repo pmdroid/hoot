@@ -11,6 +11,7 @@ fn config() -> Config {
     Config {
         threads: Default::default(),
         limits: Default::default(),
+        review_model: None,
         team_id: "T1".into(),
         app_id: "A1".into(),
         bot_user_id: "UHOOT".into(),

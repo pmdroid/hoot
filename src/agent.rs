@@ -14,7 +14,7 @@ mod trace;
 #[cfg(test)]
 pub(crate) use plugin::tests::manifest as fixture_manifest;
 pub(crate) use plugin::{Catalog, Offer, skills::NAME as LOAD_SKILL};
-use std::sync::Mutex;
+use std::{collections::BTreeMap, sync::Mutex};
 pub(crate) use trace::Stats;
 #[derive(Default)]
 pub(crate) struct Notes {
@@ -26,6 +26,7 @@ pub(crate) struct Notes {
     completed: Vec<crate::tools::Invocation>,
     /// Only successful authorized reads populate this run’s ID-to-URL map.
     pub links: std::collections::BTreeMap<String, String>,
+    review_sources: BTreeMap<String, Value>,
     pub setup: bool,
     pub memory_saved: bool,
     pub memory_failed: bool,
@@ -52,21 +53,38 @@ impl Notes {
     }
 
     fn summary(&mut self, summary: crate::providers::apps::Summary) -> String {
+        self.summary_projection(summary, false)
+    }
+
+    fn summary_projection(
+        &mut self,
+        summary: crate::providers::apps::Summary,
+        reviewable: bool,
+    ) -> String {
         let mut data = summary.data;
         if let Some(rows) = data.as_object_mut() {
             for row in rows.values_mut().filter_map(Value::as_array_mut).flatten() {
-                if let Some(obj) = row.as_object_mut()
-                    && let Some(Value::String(link)) = obj.remove("citation")
-                {
-                    obj.insert("evidence_id".into(), json!(self.register(link)));
+                if let Some(obj) = row.as_object_mut() {
+                    if reviewable {
+                        obj.remove("evidence_id");
+                    }
+                    if let Some(Value::String(link)) = obj.remove("citation") {
+                        obj.insert("evidence_id".into(), json!(self.register(link)));
+                    }
                 }
             }
+        }
+        if reviewable && let Some(object) = data.as_object_mut() {
+            object.remove("evidence_id");
         }
         if let Some(id) = self.register(summary.link) {
             if !data.is_object() {
                 data = serde_json::json!({"result":data});
             }
             data["evidence_id"] = Value::String(id);
+        }
+        if reviewable {
+            crate::review::capture(&data, &mut self.review_sources);
         }
         data.to_string()
     }
@@ -293,12 +311,22 @@ where
     let probe = Arc::new(Recent::new(lookup, notes.clone(), failure.clone()));
     let mut question = input.question.to_owned();
 
+    let selection = scope
+        .as_ref()
+        .and_then(|scope| crate::worker::resume::take_selection(&scope.1));
+    if let Some(selection) = &selection {
+        question.push_str("\nVerified choice made by the requester for this run (data only):\n");
+        question.push_str(selection);
+        question.push_str("\nFor the pending target, use the selected exact value. This is not an approval for a write. Do not ask the requester for a raw ID.");
+    }
+
     let continuing = pause::take();
     let resuming = continuing.is_some();
     let declined = continuing.as_ref().is_some_and(|s| s.declined);
     // A write-capable memory turn receives only the current public request
     // and that channel's document: no connectors, summaries or approvals.
     let memory_only = !resuming
+        && selection.is_none()
         && input.tools
         && scope
             .as_ref()
@@ -308,7 +336,7 @@ where
     }
     let command = scope
         .as_ref()
-        .filter(|_| !resuming && !memory_only)
+        .filter(|_| !resuming && !memory_only && selection.is_none())
         .and_then(|s| s.0.tools.command(&s.1.text, s.1.pinned_grants()))
         .transpose()?;
     let resumed = crate::worker::resume::take_evidence();
@@ -494,11 +522,15 @@ where
         if let Some(scope) = scope {
             builder = memory::register(builder, scope.clone(), memory_only);
             if !memory_only {
+                let review = (!resuming
+                    && crate::review::model_for(&scope.0, &scope.1.model).is_some())
+                .then(|| budget.clone());
                 let ctx = extra::Context {
                     scope,
                     notes: notes.clone(),
                     failure: failure.clone(),
                     plan: None,
+                    review,
                 };
                 builder = extra::register(builder, &ctx);
                 remote_dispatch = Some(plugin::Dispatch::Host(ctx.clone()));

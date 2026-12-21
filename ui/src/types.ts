@@ -93,7 +93,7 @@ export type Settings = {
   linear?: string | null;
   datadog?: string | null;
   sentry: Source | null;
-  openrouter: { model: string; tools: boolean } | null;
+  openrouter: { model: string; tools: boolean; review_model?: string | null } | null;
 };
 export type Model = { id: string; name: string; tools: boolean; chat: boolean };
 export type Channel = { id: string; name: string };

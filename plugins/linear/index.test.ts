@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { runInNewContext } from "node:vm";
+import { bundle } from "../../packages/sdk/bundle.mjs";
 import plugin from "./index";
 
 const id = "11111111-2222-4333-8444-555555555555";
@@ -233,4 +235,120 @@ test("only standalone commands resolve to workflow inputs", () => {
   expect(command("linear eng-42", "lookup")?.input).toEqual({ identifier: "ENG-42" });
   expect(command("unfollow ENG-42", "stop")?.operation).toBe("Follow");
   expect(command("> unfollow ENG-42", "stop")).toBeNull();
+});
+
+test("create with no team looks up visible teams and uses only a complete single result", () => {
+  const input = { title: "Fix loading" };
+  expect(run("Create", input).call).toEqual({
+    operation: "setup_teams",
+    params: {},
+    query: {},
+    body: { limit: 26, after: null },
+  });
+  const resolve = (result) => run("Create", input, [{ teams: result }]);
+  expect(resolve(page([])).done.data).toEqual({
+    clarification: "I couldn't find a visible Linear team. Which team key should I use?",
+  });
+  const target = resolve(page([team])).done.data;
+  expect(target).toEqual({ team: "ENG", team_id: team.id, project: null });
+  expect(resolve(page([team])).call).toBeUndefined();
+  expect(run("Create", input, [], target).call).toMatchObject({
+    operation: "issueCreate",
+    body: { input: { teamId: team.id, title: input.title } },
+  });
+  const partial = resolve(page([team], "next")).done.data;
+  expect(partial.choices).toBeUndefined();
+  expect(partial.clarification).toContain("Engineering (ENG)");
+});
+
+test("multiple team choices carry safe labels and exact keys, never a write or preview destination", () => {
+  const input = { title: "Fix loading" };
+  const ops = { ...team, key: "OPS", name: "<!channel> Operations" };
+  const resolve = (visible) => run("Create", input, [{ teams: page(visible) }]);
+  const result = resolve([team, ops]);
+  expect(result.call).toBeUndefined();
+  expect(result.done.data).toEqual({
+    clarification: "Which team should own the issue? A project is optional.",
+    choices: [
+      { label: "Engineering (ENG)", value: "ENG" },
+      { label: "‹!channel› Operations (OPS)", value: "OPS" },
+    ],
+  });
+  const many = Array.from({ length: 26 }, (_, i) => ({ ...team, key: "T" + i, name: "Team " + i }));
+  expect(resolve(many.slice(0, 25)).done.data.choices).toHaveLength(25);
+  const fallback = resolve(many).done.data;
+  expect(fallback.choices).toBeUndefined();
+  for (const { key } of many) expect(fallback.clarification).toContain("(" + key + ")");
+  expect(() => resolve([team, { ...ops, key: "<!channel>" }])).toThrow();
+});
+
+test("ambiguous projects list exact IDs, stay scoped to the supplied team, and resolve exact aliases", () => {
+  const input = { title: "Fix loading", project: "checkout", team: team.key };
+  const other = { ...project, id: "44444444-2222-4333-8444-555555555555" };
+  const req = run("Create", input);
+  expect(req.call.body.filter).toEqual({
+    name: { eqIgnoreCase: "checkout" },
+    accessibleTeams: { some: { key: { eq: "ENG" } } },
+  });
+  const result = run("Create", input, [{ projects: page([project, other]) }]);
+  expect(result.call).toBeUndefined();
+  expect(result.done.data.choices).toEqual([
+    { label: "Checkout (" + project.id + ")", value: project.id },
+    { label: "Checkout (" + other.id + ")", value: other.id },
+  ]);
+  const selected = { ...input, project: other.id };
+  expect(run("Create", selected).call.body.filter.id).toEqual({ eq: other.id });
+  expect(run("Create", selected, [{ projects: page([other]) }]).done.data.project).toBe(other.id);
+  expect(() => run("Create", selected, [{ projects: page([project]) }])).toThrow();
+  expect(() =>
+    run("Create", input, [
+      { projects: page([{ ...other, teams: page([{ ...team, key: "OPS" }]) }]) },
+    ]),
+  ).toThrow();
+});
+
+test("project-scoped team choices keep the selected project and never guess an owner", () => {
+  const input = { title: "Fix loading", project: project.id };
+  const ops = { ...team, key: "OPS", name: "Operations" };
+  const entry = { ...project, teams: page([team, ops]) };
+  const data = run("Create", input, [{ projects: page([entry]) }]).done.data;
+  expect(data.choices).toEqual([
+    { label: "Engineering (ENG)", value: "ENG" },
+    { label: "Operations (OPS)", value: "OPS" },
+  ]);
+  expect(
+    run("Create", { ...input, team: "OPS" }, [{ projects: page([entry]) }]).done.data,
+  ).toMatchObject({
+    project: project.id,
+    team: "OPS",
+  });
+});
+
+test("the emitted host bundle asks for a team before any mutation can be planned", async () => {
+  const source = await bundle("linear", import.meta.dir + "/index.ts");
+  const context: { hootRun?: typeof plugin.run } = {};
+  runInNewContext(await source.text(), context);
+  const invoke = context.hootRun!;
+  const invocation = {
+    operation: "Create",
+    args: { input: { title: "Fix loading" }, target: null },
+  };
+  expect(invoke({ ...invocation, results: [] })).toMatchObject({
+    call: { operation: "setup_teams" },
+  });
+  const clarification = invoke({
+    ...invocation,
+    results: [{ teams: page([team, { ...team, key: "OPS", name: "Operations" }]) }],
+  });
+  expect(Object.keys(clarification)).toEqual(["done"]);
+  expect(clarification).toMatchObject({
+    done: {
+      data: {
+        choices: [
+          { label: "Engineering (ENG)", value: "ENG" },
+          { label: "Operations (OPS)", value: "OPS" },
+        ],
+      },
+    },
+  });
 });
