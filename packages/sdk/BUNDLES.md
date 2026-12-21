@@ -111,17 +111,71 @@ This can prevent startup. There is no in-process fallback.
 The parent verifies archive bytes against the PostgreSQL pin and loads
 reviewed Markdown as data. Each registration, ECMAScript check and planner
 step starts a fresh child. The child starts before service configuration or
-Tokio, with an empty environment, two private pipes and discarded stderr.
-It closes other descriptors, disables core dumps and privilege gains, and
-installs a syscall allowlist before reading input. It can use memory, clocks,
-randomness, synchronization, signal handling, pipe I/O and exit. It cannot
-open files, create sockets or processes, or execute another program.
+Tokio, with a single thread, an empty environment, two private pipes and
+discarded stderr. It applies every isolation layer below before reading
+input. It can use memory, clocks, randomness, synchronization, signal
+handling, pipe I/O and exit. It cannot open files, create sockets or
+processes, execute another program or map executable memory.
+
+### Isolation layers
+
+The child is jailed in layers, so that one layer failing does not leave
+plugin code with access to the host. These always apply. A child that cannot
+set one of them up exits before it reads input:
+
+- The kernel kills the child when the service thread that started it goes
+  away. The child is not dumpable, so it leaves no core file and other
+  processes of the service account cannot attach to it.
+- Every descriptor except the two pipes and stderr is closed, and the child
+  can never gain privileges.
+- The child holds no capabilities.
+- Resource limits: 256 MiB of address space, two CPU seconds, no new
+  descriptors, no file growth and no core file.
+- A syscall filter that allows 15 calls and answers every other call with an
+  error. Memory can be mapped readable and writable but never executable,
+  reads are limited to the request pipe, and writes to the reply pipe and
+  the discarded stderr. A call made for another architecture ends the child.
+
+These apply wherever the host offers them, and are set up before the filter:
+
+| Layer | Needs | What it adds |
+| --- | --- | --- |
+| `landlock` | [Landlock](https://docs.kernel.org/userspace-api/landlock.html), Linux 5.13 | Denies every file and directory access. From Landlock ABI 4 (Linux 6.7) it also denies TCP bind and connect, and from ABI 6 (Linux 6.12) abstract Unix sockets and signals that leave the child. |
+| `user_namespace` | Unprivileged [user namespaces](https://man7.org/linux/man-pages/man7/user_namespaces.7.html) | The child is in its own user namespace with no user or group mapped. Privileges count per user namespace, so nothing the child could hold there applies to the host. |
+| `network_namespace` | A user namespace, or a privileged service | The child's only network interface is a loopback that is down. |
+| `ipc_namespace`, `uts_namespace` | A user namespace, or a privileged service | The child shares no System V IPC, POSIX message queues or host name with the host. |
+| `exec_lock` | Linux 6.3 | The kernel itself refuses memory that is both writable and executable, and refuses to make existing memory executable. It cannot be switched off again. |
+
+A layer is left out only when the host says that it does not offer it: the
+kernel was built without it or is too old, Landlock is switched off at boot,
+or the host or its container profile refuses new namespaces to unprivileged
+processes or has reached its namespace limit. The child then runs with the
+remaining layers. Any other failure while setting up a layer makes the child
+exit before it reads input, and the step fails. No setting turns a layer
+off, and there is no setting yet that makes a missing layer fatal.
+
+To see which layers a host applies, run `hoot check`. It starts one jailed
+child that runs no plugin code and prints its answer, for example:
+
+```text
+Plugin worker isolation: seccomp, landlock (ABI 7), user_namespace, network_namespace, ipc_namespace, uts_namespace, exec_lock.
+Plugin worker isolation: seccomp, landlock (ABI 4), exec_lock; not available on this host: user_namespace, network_namespace, ipc_namespace, uts_namespace.
+```
+
+`hoot serve` logs the outcome once at startup as the `plugin.isolation`
+event and names any missing layer. Check it on every replica, under the
+service account and container profile that production uses. Namespaces need the same host settings as the
+[mockup renderer](https://github.com/pmdroid/hoot/blob/main/docs/slack.md#mockups-and-diagrams):
+Docker's default seccomp profile refuses them, and so does a systemd unit
+that sets `RestrictNamespaces`.
 
 Protocol v1 uses one request and one reply per process. The header has a
-version byte, operation byte (1 for execution, 2 for registration), then
-two big-endian unsigned 32-bit lengths for UTF-8 source and JSON input
-(up to 2 MiB each). The two payloads follow, then EOF. Registration has
-zero input bytes. A reply contains version and status bytes followed by at
+version byte, operation byte (1 for execution, 2 for registration, 3 for an
+isolation report), then two big-endian unsigned 32-bit lengths for UTF-8
+source and JSON input (up to 2 MiB each). The two payloads follow, then EOF.
+Registration has zero input bytes. An isolation report has zero source and
+input bytes, runs no plugin code and replies with the layers the child
+applied. A reply contains version and status bytes followed by at
 most 256 KiB of JSON on success and EOF. Status 0 means success, 1 invalid
 output, 2 timeout and 3 exception. The host checks exit status, framing and
 result shape. Diagnostics omit payloads and exception text.
@@ -143,7 +197,9 @@ cannot guarantee honest summaries or prevent misuse of data within an
 approved operation. Review grants, schemas and outbound destinations.
 The kernel, host binary, loader, database and build pipeline are trusted.
 The sandbox does not cover kernel exploits, timing channels or author-side
-Bun builds. Never build uploaded TypeScript on a service host.
+Bun builds. The optional layers narrow what a flaw in one layer would
+expose. They do not change what is trusted, so keep the kernel patched.
+Never build uploaded TypeScript on a service host.
 
 ## Hosted MCP servers
 
