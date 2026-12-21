@@ -103,14 +103,33 @@ When `"*"` and a tool entry both have a result rule, Hoot uses the stricter
 combination: both `drop` lists, `reject_binary` if either sets it, and the
 smaller `max_text_bytes`.
 
+## Several connections in one channel
+
+A channel can share up to 16 approved connections. Each grant has its own
+approval, write switch and policy; a policy applies only to its own
+connection's tools. The model sees each tool as
+`mcp_native_<tool>_<12 hex digits>`, where the digits are a hash of the
+connection id and the server's exact tool name. The name stays the same when
+another connection is shared, two servers with a tool called `search` get two
+different names, and a native tool is never offered under the name of an
+installed or built-in tool. Each read and write uses only its own
+connection's credential, and Hoot logs the connection id with every call.
+
+A run pins every grant that was live when it started. Removing one grant
+stops that connection's next call in a running turn without affecting the
+others. Before an answer is posted, Hoot checks again every grant whose data
+the answer used, and drops the answer if any was removed.
+
 ## Writes
 
 A selected tool that is not marked read-only is an approved write. Writes
 run as the connection's shared account (its header credential, or none for
 a keyless server), never as the person who asked.
 
-- A write is offered only where the channel's native grant has **Allow
-  approved writes** turned on. Existing grants have it off.
+- A write is offered only where the channel's native grant for that
+  connection has **Allow approved writes** turned on. Existing grants have it
+  off. A channel that shares several connections has one grant, and one
+  switch, per connection.
 - It runs only for a person's request, not a scheduled or watch run, and not
   in a turn that has already read native MCP data.
 - The channel's write policy (**Channel actions**) decides whether it needs

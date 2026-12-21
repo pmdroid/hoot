@@ -14,7 +14,7 @@ type Connection = { id: string; revision: number; name: string; origin: string }
 type Candidate = Connection & { approval: string; reads: number; writes: number };
 type Loaded = {
   scopeRevision: number | null;
-  grant: Grant | null;
+  grants: Grant[];
   candidates: Candidate[];
   connections: Connection[];
   listFailed: boolean;
@@ -22,12 +22,30 @@ type Loaded = {
 type Network = "workspace_block" | "channel_block" | "unknown" | "permitted";
 
 const apps = "apps/mcp-connections";
+// The server's limit on connections shared with one channel.
+const maxGrants = 16;
 
 function scopeRevision(value: unknown): number | null {
   if (value === null) return null;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
     throw new Error("Invalid native channel scope");
   return value;
+}
+
+function grantList(value: unknown): Grant[] {
+  if (!Array.isArray(value) || value.length > maxGrants)
+    throw new Error("Invalid native channel grants");
+  const grants = value.map((row) => grantRecord(row));
+  const unique = (key: "id" | "connection" | "approval") =>
+    new Set(grants.map((grant) => grant?.[key])).size === grants.length;
+  if (
+    grants.some((grant) => !grant) ||
+    !unique("id") ||
+    !unique("connection") ||
+    !unique("approval")
+  )
+    throw new Error("Invalid native channel grants");
+  return grants as Grant[];
 }
 
 function grantRecord(value: unknown): Grant | null {
@@ -191,17 +209,17 @@ export function NativeMcpChannelAccess({
     void (async () => {
       let grantLoaded = false;
       try {
-        const result = await request<{ scope_revision: unknown; grant: unknown }>(path);
+        const result = await request<{ scope_revision: unknown; grants: unknown }>(path);
         const revision = scopeRevision(result.scope_revision);
-        const grant = grantRecord(result.grant);
-        if (revision === null && grant)
+        const grants = grantList(result.grants);
+        if (revision === null && grants.length)
           throw new Error("An inactive channel cannot have a native grant");
         if (controller.signal.aborted) return;
         // Revocation of a known grant is available even if Apps catalog data fails.
         grantLoaded = true;
         setData({
           scopeRevision: revision,
-          grant,
+          grants,
           candidates: [],
           connections: [],
           listFailed: false,
@@ -266,22 +284,29 @@ export function NativeMcpChannelAccess({
     setAttempt((n) => n + 1);
   }
 
-  const current = data?.grant;
-  const connection = data?.connections.find((row) => row.id === current?.connection);
-  const choice = data?.candidates.find((row) => row.approval === selected);
-  const granted = data?.candidates.find((row) => row.approval === current?.approval);
+  const grants = data?.grants ?? [];
+  const connectionOf = (grant: Grant) =>
+    data?.connections.find((row) => row.id === grant.connection);
+  const candidateOf = (grant: Grant) =>
+    data?.candidates.find((row) => row.approval === grant.approval);
+  // A connection already shared here is changed through its own grant.
+  const available = (data?.candidates ?? []).filter(
+    (row) => !grants.some((grant) => grant.connection === row.id),
+  );
+  const choice = available.find((row) => row.approval === selected);
   const canEnable =
     data?.scopeRevision != null &&
-    !current &&
+    grants.length < maxGrants &&
     !loading &&
     !stale &&
     !failed &&
     !!choice &&
     networkFor(choice.origin, policy) === "permitted";
 
-  // `writes` toggles the switch on the current grant; otherwise this enables
-  // the chosen approval or disables the grant.
-  async function change(approval: string | null, writes?: boolean) {
+  // With `current`, this removes that grant (approval null) or toggles its
+  // write switch; without it, this shares the chosen approval as a new grant.
+  // Every other grant of the channel is left as it is.
+  async function change(current: Grant | null, approval: string | null, writes?: boolean) {
     const toggle = writes !== undefined;
     if (
       mutation.current ||
@@ -289,11 +314,12 @@ export function NativeMcpChannelAccess({
       stale ||
       !data ||
       data.scopeRevision === null ||
-      (toggle
-        ? !current || approval !== current.approval || (writes && !granted?.writes)
-        : approval === null
-          ? !current
-          : !canEnable || approval !== choice?.approval)
+      (current
+        ? !grants.some((grant) => grant.id === current.id) ||
+          (toggle
+            ? approval !== current.approval || (writes && !candidateOf(current)?.writes)
+            : approval !== null)
+        : approval === null || toggle || !canEnable || approval !== choice?.approval)
     )
       return;
     const write = toggle ? writes : approval !== null && allowWrites && !!choice?.writes;
@@ -303,39 +329,45 @@ export function NativeMcpChannelAccess({
     const controller = new AbortController();
     mutation.current = controller;
     try {
-      const { grant, scope_revision } = await client(controller.signal, csrf)<{
+      const result = await client(controller.signal, csrf)<{
         scope_revision: unknown;
         grant: unknown;
+        grants: unknown;
       }>(path, {
         expected_scope_revision: data.scopeRevision,
         expected_grant: current?.id ?? null,
         approval,
         ...(write ? { writes: true } : {}),
       });
-      if (scopeRevision(scope_revision) !== data.scopeRevision)
+      if (scopeRevision(result.scope_revision) !== data.scopeRevision)
         throw new Error("Native channel access result changed channel scope");
-      const next = grantRecord(grant);
+      const next = grantRecord(result.grant);
+      const all = grantList(result.grants);
+      const others = grants.filter((grant) => grant.id !== current?.id);
       if (
-        approval === null
+        (approval === null
           ? next !== null
           : !next ||
             next.approval !== approval ||
-            next.connection !== (toggle ? current?.connection : choice?.id) ||
-            next.writes !== write
+            next.connection !== (current ? current.connection : choice?.id) ||
+            next.writes !== write ||
+            !all.some((grant) => grant.id === next.id)) ||
+        all.some((grant) => grant.id === current?.id) ||
+        !others.every((grant) => all.some((row) => row.id === grant.id))
       )
         throw new Error("Native channel access result did not match the request");
       if (!controller.signal.aborted) {
-        setData((previous) => (previous ? { ...previous, grant: next } : previous));
+        setData((previous) => (previous ? { ...previous, grants: all } : previous));
         setSelected(undefined);
         setAllowWrites(false);
         setNotice(
           toggle
             ? write
               ? "Approved writes allowed. Each one follows this channel’s write policy."
-              : "Approved writes turned off for this channel."
+              : "Approved writes turned off for this connection."
             : next
-              ? "Hosted MCP reads configured for this channel."
-              : "Hosted MCP reads disabled for this channel.",
+              ? "Hosted MCP connection shared with this channel."
+              : "Hosted MCP connection removed from this channel.",
         );
       }
     } catch (err) {
@@ -359,21 +391,22 @@ export function NativeMcpChannelAccess({
     <section className="panel pad stack channel-native-mcp" aria-label="Hosted MCP reads">
       <div className="between actions">
         <h2>Hosted MCP reads</h2>
-        <StatusPill tone={current && !stale ? "accent" : "neutral"}>
+        <StatusPill tone={grants.length && !stale ? "accent" : "neutral"}>
           {stale || (!data && failed)
             ? "Access not verified"
             : loading && !data
               ? "Checking access"
               : data?.scopeRevision === null
                 ? "Channel inactive"
-                : current
+                : grants.length
                   ? "Read access configured"
                   : "Not configured"}
         </StatusPill>
       </div>
       <p className="muted">
-        Choose one reviewed workspace MCP server. Only tools explicitly marked read-only can be
-        used. Network rules above still apply.
+        Share one or more reviewed workspace MCP servers. Each is shared and removed on its own.
+        Only tools explicitly marked read-only can be used for reads. Network rules above still
+        apply.
       </p>
       {notice && <p role="status">{notice}</p>}
       {error && <p role="alert">{error}</p>}
@@ -382,63 +415,82 @@ export function NativeMcpChannelAccess({
           Refresh MCP access
         </button>
       )}
-      {current && (
-        <div className="between actions divider">
-          <div className="tight">
-            <strong>{connection?.name ?? "Configured MCP server"}</strong>
-            {connection && <small>{connection.origin}</small>}
-            <small className="muted">
-              {stale
-                ? "Refresh to check the current grant"
-                : status(networkFor(connection?.origin, policy))}
-            </small>
+      {grants.map((grant) => {
+        const connection = connectionOf(grant);
+        const granted = candidateOf(grant);
+        const name = connection?.name ?? "Configured MCP server";
+        return (
+          <div className="stack divider" key={grant.id}>
+            <div className="between actions">
+              <div className="tight">
+                <strong>{name}</strong>
+                {connection && <small>{connection.origin}</small>}
+                <small className="muted">
+                  {stale
+                    ? "Refresh to check the current grant"
+                    : status(networkFor(connection?.origin, policy))}
+                </small>
+              </div>
+              <button
+                className="button"
+                aria-label={`Disable hosted MCP reads for ${name}`}
+                disabled={busy || stale}
+                onClick={() => void change(grant, null)}
+              >
+                Disable hosted MCP reads
+              </button>
+            </div>
+            {(grant.writes || !!granted?.writes) && (
+              <div className="between actions">
+                <div className="tight">
+                  <strong>
+                    {grant.writes ? "Approved writes allowed" : "Approved writes not allowed"}
+                  </strong>
+                  <small className="muted">
+                    Writes run as the connection’s shared account. This channel’s write policy
+                    decides which ones need the requester’s confirmation.
+                  </small>
+                </div>
+                <button
+                  className="button"
+                  aria-label={`${grant.writes ? "Turn off approved writes" : "Allow approved writes"} for ${name}`}
+                  disabled={busy || stale}
+                  onClick={() => void change(grant, grant.approval, !grant.writes)}
+                >
+                  {grant.writes ? "Turn off approved writes" : "Allow approved writes"}
+                </button>
+              </div>
+            )}
           </div>
-          <button className="button" disabled={busy || stale} onClick={() => void change(null)}>
-            Disable hosted MCP reads
-          </button>
-        </div>
-      )}
-      {current && (current.writes || !!granted?.writes) && (
-        <div className="between actions divider">
-          <div className="tight">
-            <strong>
-              {current.writes ? "Approved writes allowed" : "Approved writes not allowed"}
-            </strong>
-            <small className="muted">
-              Writes run as the connection’s shared account. This channel’s write policy decides
-              which ones need the requester’s confirmation.
-            </small>
-          </div>
-          <button
-            className="button"
-            disabled={busy || stale}
-            onClick={() => void change(current.approval, !current.writes)}
-          >
-            {current.writes ? "Turn off approved writes" : "Allow approved writes"}
-          </button>
-        </div>
-      )}
-      {!current && loading && <p role="status">Checking reviewed MCP servers…</p>}
-      {!current && !loading && failed && <p role="alert">MCP access could not be loaded.</p>}
+        );
+      })}
+      {!grants.length && loading && <p role="status">Checking reviewed MCP servers…</p>}
+      {!grants.length && !loading && failed && <p role="alert">MCP access could not be loaded.</p>}
       {!loading && data?.scopeRevision === null && (
         <p>Activate this channel before enabling hosted MCP reads.</p>
       )}
-      {!current && !loading && !failed && !stale && data?.scopeRevision != null && (
+      {!loading && !failed && !stale && data?.scopeRevision != null && (
         <>
           {data.listFailed && (
             <p>Some catalog reviews couldn’t be verified. Only verified choices are shown.</p>
           )}
-          {!data.candidates.length ? (
-            <p>
-              No eligible catalogs. In Connections, review a shared header or keyless MCP server and
-              mark the tools verified as read-only. Personal OAuth is not available for channel-wide
-              reads.
-            </p>
+          {grants.length >= maxGrants ? (
+            <p>This channel shares the most MCP servers allowed. Remove one to share another.</p>
+          ) : !available.length ? (
+            !grants.length && (
+              <p>
+                No eligible catalogs. In Connections, review a shared header or keyless MCP server
+                and mark the tools verified as read-only. Personal OAuth is not available for
+                channel-wide reads.
+              </p>
+            )
           ) : (
             <>
               <fieldset className="stack" disabled={busy}>
-                <legend>Choose a reviewed server</legend>
-                {data.candidates.map((candidate) => {
+                <legend>
+                  {grants.length ? "Share another reviewed server" : "Choose a reviewed server"}
+                </legend>
+                {available.map((candidate) => {
                   const network = networkFor(candidate.origin, policy);
                   return (
                     <label className="row divider channel-native-choice" key={candidate.approval}>
@@ -484,7 +536,7 @@ export function NativeMcpChannelAccess({
               <button
                 className="button primary mcp-back"
                 disabled={busy || !canEnable}
-                onClick={() => choice && void change(choice.approval)}
+                onClick={() => choice && void change(null, choice.approval)}
               >
                 Enable hosted MCP reads
               </button>

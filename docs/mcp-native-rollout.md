@@ -5,9 +5,12 @@ connection → MCP server**. There is no archive to install for Exa. The directo
 does not carry credentials or authorize tool calls; follow the
 [staging smoke test](try-hosted-mcp.md#try-a-hosted-mcp-server-in-hoot).
 
-Hoot can run explicitly reviewed read tools from one keyless or shared-header
-connection per channel. OAuth connections can discover tools but cannot
-execute them here yet. Writes and requester-owned Linear delegation stay on
+Hoot can run explicitly reviewed read tools from any number of keyless or
+shared-header connections per channel (up to 16), for example GitHub, Sentry
+and Linear together. Each channel grant is separate: it has its own approval,
+write switch and connection policy, and removing one leaves the others as
+they were. OAuth connections can discover tools but cannot execute them here
+yet. Writes and requester-owned Linear delegation stay on
 their existing paths. Do not copy saved credentials or move channel grants
 automatically.
 

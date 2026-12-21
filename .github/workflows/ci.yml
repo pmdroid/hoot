@@ -260,7 +260,8 @@ jobs:
       - name: Verify hosted MCP tools through channel dispatch
         run: |
           cargo test --locked --all-features --lib -- native_evidence native_schema_accepts_only_known_dialect_and_reviewed_arguments
-          cargo test --locked --all-features --lib -- --ignored hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals
+          cargo test --locked --all-features --lib -- native_aliases_are_stable_and_distinct_across_connections
+          cargo test --locked --all-features --lib -- --ignored hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals hosted_mcp_channel_shares_several_independent_connections
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_runtime'
           db="${DATABASE_URL%/*}/hoot_native_channel_runtime"
           for migration in migrations/*.sql; do
@@ -271,6 +272,13 @@ jobs:
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0078_native_mcp_channel_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f migrations/0078_native_mcp_channel_reads.sql
           psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-reads.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hoot_native_channel_connections'
+          db="${DATABASE_URL%/*}/hoot_native_channel_connections"
+          for migration in migrations/*.sql; do psql "$db" -v ON_ERROR_STOP=1 -f "$migration"; done
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/rollback/0091_native_mcp_channel_connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f migrations/0091_native_mcp_channel_connections.sql
+          psql "$db" -v ON_ERROR_STOP=1 -f tests/native-mcp-channel-connections.sql
       - name: Verify reviewed MCP catalog approval and revocation
         run: |
           cargo test --locked --all-features --lib broker::mcp::catalog_review::tests

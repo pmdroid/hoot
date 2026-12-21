@@ -71,8 +71,16 @@ impl Offer {
         self.native_activity.lock().ok()?.line()
     }
 
+    /// Offer the reviewed tools of every connection the channel shares.
+    ///
+    /// Each tool is named `mcp_native_<tool slug>_<12 hex>`, where the hex
+    /// digest covers the connection id and the server's exact tool name. The
+    /// name is the same in every run of every channel and does not change
+    /// when another connection is shared, so two connections that both offer
+    /// `search` get two different names. A name that would equal an installed
+    /// or host tool, or an earlier connection's tool, is not offered.
     pub(in crate::agent) async fn load_native(&self, run: Arc<(App, Job)>) {
-        let Ok(Ok(Some(offered))) = tokio::time::timeout(
+        let Ok(Ok(offered)) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             native_mcp_channel::offer(&run.0, &run.1),
         )
@@ -80,56 +88,63 @@ impl Offer {
         else {
             return;
         };
-        let native_mcp_channel::Offered {
-            scope,
-            display,
-            reads,
-            writes,
-        } = offered;
-        let tools = reads
-            .into_iter()
-            .map(|tool| (tool, false))
-            .chain(writes.into_iter().map(|tool| (tool, true)));
-        let recent = native_mcp_channel::recent_tools(&run.0, &run.1, &scope).await;
+        let mut connections = Vec::with_capacity(offered.len());
+        for offered in offered {
+            let recent = native_mcp_channel::recent_tools(&run.0, &run.1, &offered.scope).await;
+            connections.push((offered, recent));
+        }
         let Ok(mut native) = self.native.lock() else {
             return;
         };
-        for (tool, write) in tools {
-            let Some(parameters) = native_tool_schema(&tool.input_schema) else {
-                continue;
-            };
-            let Ok(shape) = schema::Shape::compile(&parameters) else {
-                continue;
-            };
-            let slug = tool.name.replace(['.', '-'], "_").to_ascii_lowercase();
-            let digest = format!(
-                "{:x}",
-                Sha256::digest(format!("{}/{}", scope.connection, tool.name))
-            );
-            // Remote names are checked ASCII by catalog validation.
-            let key = format!(
-                "mcp_native_{}_{}",
-                &slug[..slug.len().min(36)],
-                &digest[..12]
-            );
-            if self.get(&key).is_some() || extra::host_owned(&key) || memory::owned(&key) {
-                continue;
+        for (offered, recent) in connections {
+            let native_mcp_channel::Offered {
+                scope,
+                display,
+                reads,
+                writes,
+            } = offered;
+            let tools = reads
+                .into_iter()
+                .map(|tool| (tool, false))
+                .chain(writes.into_iter().map(|tool| (tool, true)));
+            for (tool, write) in tools {
+                let Some(parameters) = native_tool_schema(&tool.input_schema) else {
+                    continue;
+                };
+                let Ok(shape) = schema::Shape::compile(&parameters) else {
+                    continue;
+                };
+                let key = native_alias(scope.connection, &tool.name);
+                if self.get(&key).is_some()
+                    || extra::host_owned(&key)
+                    || memory::owned(&key)
+                    || native.contains_key(&key)
+                {
+                    tracing::warn!(
+                        event = "native_mcp.offer",
+                        reason = "name_taken",
+                        connection = %scope.connection,
+                        tool = %tool.name,
+                        "native MCP tool not offered"
+                    );
+                    continue;
+                }
+                let hint = native_mcp_channel::tool_hint(&tool.name);
+                let document = remote::rank::Document::new(&display, &tool.name, &tool.description);
+                native.insert(
+                    key,
+                    Arc::new(Native {
+                        display: display.clone(),
+                        recent_priority: recent.iter().position(|candidate| candidate == &hint),
+                        name: tool.name,
+                        document,
+                        shape,
+                        parameters,
+                        scope: scope.clone(),
+                        write,
+                    }),
+                );
             }
-            let hint = native_mcp_channel::tool_hint(&tool.name);
-            let document = remote::rank::Document::new(&display, &tool.name, &tool.description);
-            native.insert(
-                key,
-                Arc::new(Native {
-                    display: display.clone(),
-                    recent_priority: recent.iter().position(|candidate| candidate == &hint),
-                    name: tool.name,
-                    document,
-                    shape,
-                    parameters,
-                    scope: scope.clone(),
-                    write,
-                }),
-            );
         }
     }
 
@@ -237,6 +252,19 @@ impl Offer {
         }
         set
     }
+}
+
+/// The model-facing name of one connection's tool; see
+/// [`Offer::load_native`].
+pub(crate) fn native_alias(connection: uuid::Uuid, name: &str) -> String {
+    // Remote names are checked ASCII by catalog validation.
+    let slug = name.replace(['.', '-'], "_").to_ascii_lowercase();
+    let digest = format!("{:x}", Sha256::digest(format!("{connection}/{name}")));
+    format!(
+        "mcp_native_{}_{}",
+        &slug[..slug.len().min(36)],
+        &digest[..12]
+    )
 }
 
 const EVIDENCE_BYTES: usize = 8192;
@@ -398,4 +426,22 @@ fn native_sources_distinguish_outcomes_and_keep_no_provider_data() {
             "Sources (Hoot): `web_search_exa` (1 returned data, 1 empty, 1 unavailable); `other native reads` (1 unavailable)"
         )
     );
+}
+
+#[test]
+fn native_aliases_are_stable_and_distinct_across_connections() {
+    let (alpha, beta) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    let first = native_alias(alpha, "search");
+    // Same connection and tool, same name, whatever else the channel shares.
+    assert_eq!(first, native_alias(alpha, "search"));
+    assert!(first.starts_with("mcp_native_search_"));
+    // The same server tool name on another connection never shadows it.
+    assert_ne!(first, native_alias(beta, "search"));
+    // Different tools of one connection whose slugs agree stay distinct.
+    assert_ne!(
+        native_alias(alpha, "issue.create"),
+        native_alias(alpha, "issue-create")
+    );
+    let long = native_alias(alpha, &"x".repeat(64));
+    assert_eq!(long.len(), "mcp_native_".len() + 36 + 1 + 12);
 }

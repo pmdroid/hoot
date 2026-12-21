@@ -4,6 +4,11 @@
 //! connection acts as its own shared (system) account: writes need the
 //! grant's separate write switch, then go through the channel's write policy
 //! and the same durable approval path as plugin writes.
+//!
+//! A channel may share several connections. Each grant is independent (its
+//! own approval, scope revision, write switch and connection policy); a run
+//! pins every live grant at admission and every call, write and delivery
+//! rechecks only the grant it used.
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -45,12 +50,18 @@ fn private(value: Value) -> Private {
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)))
 }
 
+/// Most connections one channel may share. Each adds its reviewed tools to
+/// every turn's retrieval index.
+const MAX_GRANTS: usize = 16;
+
+/// One change to one grant. `expected_grant` names the grant this replaces
+/// or removes; without it the change adds a grant for another connection.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Change {
     expected_scope_revision: i64,
     expected_grant: Option<Uuid>,
-    // Null means disable. It cannot create a scope.
+    // Null removes `expected_grant`. It cannot create a scope.
     approval: Option<Uuid>,
     /// Also allow the approval's write tools. Off unless asked for.
     #[serde(default)]
@@ -65,6 +76,30 @@ struct Grant {
     writes: bool,
 }
 
+/// The live grants of the channel's current scope, by connection.
+async fn grants(
+    db: &mut sqlx::PgConnection,
+    app: &App,
+    channel: &str,
+) -> Result<Vec<Grant>, ApiError> {
+    Ok(sqlx::query_as(
+        "SELECT g.id,g.approval_id AS approval,a.connection_id AS connection,g.writes
+         FROM native_mcp_channel_reads g
+         JOIN native_mcp_catalog_current_approvals a ON a.id=g.approval_id
+            AND (a.team_id,a.generation)=(g.team_id,g.generation)
+         JOIN channel_settings cs ON (cs.team_id,cs.generation,cs.channel,cs.scope_revision)
+            =(g.team_id,g.generation,g.channel,g.scope_revision) AND cs.active
+         JOIN workspace w ON (w.team_id,w.generation)=(g.team_id,g.generation) AND w.active
+         WHERE g.team_id=$1 AND g.generation=$2 AND g.channel=$3 AND a.oauth_actor IS NULL
+         ORDER BY a.connection_id,g.id",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(channel)
+    .fetch_all(db)
+    .await?)
+}
+
 async fn active(
     State(app): State<App>,
     Path(channel): Path<String>,
@@ -72,44 +107,22 @@ async fn active(
 ) -> Private {
     let actor = auth::require(&app, &headers, false).await?;
     channel_member(&app, &actor.actor, &channel).await?;
-    type Candidate = (
-        Option<i64>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<bool>,
-    );
-    let candidate: Option<Candidate> = sqlx::query_as(
-        "SELECT CASE WHEN cs.active AND w.active THEN cs.scope_revision END,
-                    x.id,x.approval,x.connection,x.writes
-             FROM channel_settings cs JOIN workspace w USING(team_id,generation)
-             LEFT JOIN LATERAL (
-               SELECT g.id,g.approval_id AS approval,a.connection_id AS connection,g.writes
-               FROM native_mcp_channel_reads g
-               JOIN native_mcp_catalog_current_approvals a ON a.id=g.approval_id
-                  AND (a.team_id,a.generation)=(g.team_id,g.generation)
-               WHERE (g.team_id,g.generation,g.channel,g.scope_revision)
-                     =(cs.team_id,cs.generation,cs.channel,cs.scope_revision)
-                 AND a.oauth_actor IS NULL
-             ) x ON cs.active AND w.active
-             WHERE cs.team_id=$1 AND cs.generation=$2 AND cs.channel=$3",
-        )
-        .bind(&app.config.team_id)
-        .bind(app.config.generation)
-        .bind(channel)
-        .fetch_optional(&app.db)
-        .await?;
-    let (scope_revision, id, approval, connection, writes) = candidate.unwrap_or_default();
-    let grant = match (id, approval, connection) {
-        (Some(id), Some(approval), Some(connection)) => Some(Grant {
-            id,
-            approval,
-            connection,
-            writes: writes == Some(true),
-        }),
-        _ => None,
+    let mut db = app.db.acquire().await?;
+    let scope_revision: Option<i64> = sqlx::query_scalar(
+        "SELECT cs.scope_revision FROM channel_settings cs JOIN workspace w USING(team_id,generation)
+         WHERE cs.team_id=$1 AND cs.generation=$2 AND cs.channel=$3 AND cs.active AND w.active",
+    )
+    .bind(&app.config.team_id)
+    .bind(app.config.generation)
+    .bind(&channel)
+    .fetch_optional(&mut *db)
+    .await?;
+    let grants = if scope_revision.is_some() {
+        grants(&mut db, &app, &channel).await?
+    } else {
+        Vec::new()
     };
-    private(json!({"scope_revision":scope_revision,"grant":grant}))
+    private(json!({"scope_revision":scope_revision,"grants":grants}))
 }
 
 async fn channel_member(app: &App, actor: &str, channel: &str) -> Result<(), ApiError> {
@@ -123,6 +136,13 @@ async fn channel_member(app: &App, actor: &str, channel: &str) -> Result<(), Api
     Ok(())
 }
 
+fn changed() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "Native MCP channel access changed. Refresh and try again.",
+    )
+}
+
 async fn set(
     State(app): State<App>,
     Path(channel): Path<String>,
@@ -134,8 +154,8 @@ async fn set(
     channel_member(&app, &actor.actor, &channel).await?;
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &actor).await?;
-    // Channel changes and all native grant changes lock the workspace before
-    // editing a scope; no competing enable can silently replace an intent.
+    // Channel changes and all native grant changes lock the channel before
+    // editing a scope; no competing change can silently replace an intent.
     let scope_revision: Option<i64> = sqlx::query_scalar(
         "SELECT cs.scope_revision FROM channel_settings cs JOIN workspace w USING(team_id,generation)
          WHERE cs.team_id=$1 AND cs.generation=$2 AND cs.channel=$3 AND cs.active AND w.active
@@ -152,32 +172,50 @@ async fn set(
             "Native MCP channel scope changed. Refresh and try again.",
         ));
     }
-    let observed: Option<Uuid> = sqlx::query_scalar(
-        "SELECT g.id FROM native_mcp_channel_reads g
-         JOIN native_mcp_catalog_current_approvals a ON a.id=g.approval_id
-            AND (a.team_id,a.generation)=(g.team_id,g.generation)
-         JOIN channel_settings cs ON (cs.team_id,cs.generation,cs.channel,cs.scope_revision)
-            =(g.team_id,g.generation,g.channel,g.scope_revision) AND cs.active
-         JOIN workspace w ON (w.team_id,w.generation)=(g.team_id,g.generation) AND w.active
-         WHERE g.team_id=$1 AND g.generation=$2 AND g.channel=$3 AND a.oauth_actor IS NULL",
-    )
-    .bind(&app.config.team_id)
-    .bind(app.config.generation)
-    .bind(&channel)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if observed != input.expected_grant {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "Native MCP channel access changed. Refresh and try again.",
-        ));
+    let live = grants(&mut tx, &app, &channel).await?;
+    let replaced = match input.expected_grant {
+        Some(expected) => Some(
+            live.iter()
+                .find(|grant| grant.id == expected)
+                .ok_or_else(changed)?,
+        ),
+        None => None,
+    };
+    if replaced.is_none() && input.approval.is_none() {
+        return Err(ApiError::bad("Choose the grant to remove."));
     }
+    if let Some(approval) = input.approval {
+        // One grant per approval, and so per connection. Another grant of
+        // the same connection is changed through its own id, never twice.
+        if live
+            .iter()
+            .any(|grant| grant.approval == approval && Some(grant.id) != input.expected_grant)
+        {
+            return Err(changed());
+        }
+        if replaced.is_none() && live.len() >= MAX_GRANTS {
+            return Err(ApiError::bad(
+                "This channel already shares the most MCP connections allowed. Remove one first.",
+            ));
+        }
+    }
+    let removed = replaced.map(|grant| grant.connection);
+    // Remove only the replaced grant and rows no live scope can use (an
+    // older channel scope or an approval that is no longer current). Every
+    // other live grant of the channel stays exactly as it was.
+    let keep: Vec<Uuid> = live
+        .iter()
+        .map(|grant| grant.id)
+        .filter(|id| Some(*id) != input.expected_grant)
+        .collect();
     sqlx::query(
-        "DELETE FROM native_mcp_channel_reads WHERE team_id=$1 AND generation=$2 AND channel=$3",
+        "DELETE FROM native_mcp_channel_reads
+         WHERE team_id=$1 AND generation=$2 AND channel=$3 AND NOT (id = ANY($4))",
     )
     .bind(&app.config.team_id)
     .bind(app.config.generation)
     .bind(&channel)
+    .bind(&keep)
     .execute(&mut *tx)
     .await?;
 
@@ -217,8 +255,16 @@ async fn set(
         None => "native_mcp.channel_read_disabled",
     };
     audit(&mut tx, &app.config.team_id, &actor.actor, action).await?;
+    let all = grants(&mut tx, &app, &channel).await?;
     tx.commit().await?;
-    private(json!({"scope_revision":scope_revision,"grant":grant}))
+    tracing::info!(
+        event = "native_mcp.channel_grant",
+        action,
+        connection = %grant.as_ref().map(|g| g.connection).or(removed).unwrap_or_default(),
+        grants = all.len(),
+        "native MCP channel grant changed"
+    );
+    private(json!({"scope_revision":scope_revision,"grant":grant,"grants":all}))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -314,7 +360,7 @@ impl Live {
     /// Whether the grant still allows writes. The caller also compares the
     /// scope, so a regranted channel never inherits an earlier switch.
     async fn writes(&self, app: &App, job: &Job) -> Result<bool> {
-        Ok(live_write(app, job, Some(self.grant_id), false)
+        Ok(live_write(app, job, self.grant_id, false)
             .await?
             .is_some_and(|next| next.scope() == self.scope()))
     }
@@ -377,19 +423,19 @@ fn open_snapshot(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-async fn live(
-    app: &App,
-    job: &Job,
-    expected: Option<Uuid>,
-    with_headers: bool,
-) -> Result<Option<Live>> {
-    if job.scheduled
+/// Runs that may use a native grant at all.
+fn eligible(job: &Job) -> bool {
+    !(job.scheduled
         || job.watch_parent.is_some()
         || job.mcp_ticket.is_some()
         || job.edit_of.is_some()
         || job.proposal.is_some()
-        || !job.tools
-    {
+        || !job.tools)
+}
+
+/// One pinned grant of the run, while it is still live.
+async fn live(app: &App, job: &Job, expected: Uuid, with_headers: bool) -> Result<Option<Live>> {
+    if !eligible(job) {
         return Ok(None);
     }
     Ok(
@@ -404,22 +450,34 @@ async fn live(
     )
 }
 
+/// Every pinned grant of the run that is still live, by connection. Never
+/// with credentials.
+async fn live_all(app: &App, job: &Job) -> Result<Vec<Live>> {
+    if !eligible(job) {
+        return Ok(Vec::new());
+    }
+    let mut all: Vec<Live> = sqlx::query_as(
+        "SELECT * FROM public.hoot_native_mcp_live_read($1,$2,$3,NULL,false)
+         ORDER BY connection_id,grant_id",
+    )
+    .bind(job.id)
+    .bind(job.token)
+    .bind(job.stage.as_str())
+    .fetch_all(&app.db)
+    .await?;
+    all.truncate(MAX_GRANTS);
+    Ok(all)
+}
+
 /// The same live grant as [`live`], only while its write switch is on and
 /// only for an interactive run in its read stage.
 async fn live_write(
     app: &App,
     job: &Job,
-    expected: Option<Uuid>,
+    expected: Uuid,
     with_headers: bool,
 ) -> Result<Option<Live>> {
-    if job.scheduled
-        || job.watch_parent.is_some()
-        || job.mcp_ticket.is_some()
-        || job.edit_of.is_some()
-        || job.proposal.is_some()
-        || !job.tools
-        || job.stage != Stage::Read
-    {
+    if !eligible(job) || job.stage != Stage::Read {
         return Ok(None);
     }
     Ok(
@@ -437,6 +495,11 @@ async fn policy(app: &App, job: &Job, endpoint: &str) -> Result<()> {
     // Do not transmute a native grant into a bundled plugin grant. Reuse
     // the main channel audience/scope and per-origin egress checks.
     worker::authorized(app, job, &[Operation::Discover]).await?;
+    network(app, job, endpoint).await
+}
+
+/// The channel's egress rule for one connection's origin.
+async fn network(app: &App, job: &Job, endpoint: &str) -> Result<()> {
     let origin = url::Url::parse(endpoint)?.origin().ascii_serialization();
     ensure!(
         channels::network_allowed(app, &job.team_id, job.generation, &job.channel, &origin).await?,
@@ -496,27 +559,51 @@ pub(crate) struct Offered {
     pub(crate) writes: Vec<Tool>,
 }
 
-pub(crate) async fn offer(app: &App, job: &Job) -> Result<Option<Offered>> {
-    let Some(live) = live(app, job, None, false).await? else {
-        return Ok(None);
-    };
-    policy(app, job, &live.endpoint).await?;
-    let writes = live.writes(app, job).await?;
-    let snapshot = live.snapshot(app)?;
-    let (mut reads, mut approved) = (Vec::new(), Vec::new());
-    for selected in snapshot.tools {
-        match selected.access.as_str() {
-            "read" => reads.push(selected.tool),
-            "write" if writes => approved.push(selected.tool),
-            _ => {}
-        }
+/// The tools of every live grant the run pinned, by connection. A grant
+/// whose origin the channel's network rule blocks, or whose approval no
+/// longer opens, is left out without affecting the others.
+pub(crate) async fn offer(app: &App, job: &Job) -> Result<Vec<Offered>> {
+    let all = live_all(app, job).await?;
+    if all.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(Some(Offered {
-        scope: live.scope(),
-        display: live.display_name,
-        reads,
-        writes: approved,
-    }))
+    worker::authorized(app, job, &[Operation::Discover]).await?;
+    let mut offered = Vec::with_capacity(all.len());
+    for live in all {
+        let skip = |reason: &'static str| {
+            tracing::warn!(
+                event = "native_mcp.offer",
+                reason,
+                grant = %live.grant_id,
+                connection = %live.connection_id,
+                "native MCP connection not offered"
+            );
+        };
+        if network(app, job, &live.endpoint).await.is_err() {
+            skip("network");
+            continue;
+        }
+        let Ok(snapshot) = live.snapshot(app) else {
+            skip("approval");
+            continue;
+        };
+        let writes = live.writes(app, job).await.unwrap_or(false);
+        let (mut reads, mut approved) = (Vec::new(), Vec::new());
+        for selected in snapshot.tools {
+            match selected.access.as_str() {
+                "read" => reads.push(selected.tool),
+                "write" if writes => approved.push(selected.tool),
+                _ => {}
+            }
+        }
+        offered.push(Offered {
+            scope: live.scope(),
+            display: live.display_name,
+            reads,
+            writes: approved,
+        });
+    }
+    Ok(offered)
 }
 
 struct LiveGuard {
@@ -531,9 +618,9 @@ impl Guard for LiveGuard {
     async fn check(&self) -> Result<()> {
         let (app, job) = &*self.run;
         let next = if self.write {
-            live_write(app, job, Some(self.scope.grant), false).await?
+            live_write(app, job, self.scope.grant, false).await?
         } else {
-            live(app, job, Some(self.scope.grant), false).await?
+            live(app, job, self.scope.grant, false).await?
         }
         .context("native MCP grant revoked")?;
         ensure!(next.scope() == self.scope, "native MCP connection changed");
@@ -566,10 +653,25 @@ pub(crate) async fn invoke(
     name: &str,
     arguments: Value,
 ) -> Result<Value> {
+    let (grant, connection) = (scope.grant, scope.connection);
+    let result = read(run, scope, name, arguments).await;
+    // Ids and the reviewed tool name only, never arguments or results.
+    tracing::info!(
+        event = "native_mcp.read",
+        outcome = if result.is_ok() { "returned" } else { "unavailable" },
+        grant = %grant,
+        connection = %connection,
+        tool = %name,
+        "native MCP read"
+    );
+    result
+}
+
+async fn read(run: Arc<(App, Job)>, scope: Scope, name: &str, arguments: Value) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(12), async {
         let (app, job) = &*run;
         policy(app, job, &scope.endpoint).await?;
-        let live = live(app, job, Some(scope.grant), true)
+        let live = live(app, job, scope.grant, true)
             .await?
             .context("native MCP grant revoked")?;
         ensure!(live.scope() == scope, "native MCP connection changed");
@@ -735,7 +837,7 @@ async fn check_write(
     if !call.valid() {
         return Err(Denied);
     }
-    let live = live_write(app, job, Some(call.grant), with_headers)
+    let live = live_write(app, job, call.grant, with_headers)
         .await
         .ok()
         .flatten()
@@ -1032,24 +1134,16 @@ pub(crate) async fn check_delivery(app: &App, job: &Job) -> Result<()> {
             .fetch_one(&app.db)
             .await?;
     let used = used.context("delivery lease lost")?;
-    if let Some(id) = used.first() {
-        let pin = live(app, job, Some(*id), false)
+    // Every connection whose data reached the answer must still be shared.
+    for id in used {
+        let pin = live(app, job, id, false)
             .await?
             .context("native MCP access was revoked")?;
         // The worker has separately verified the base channel authorization
         // before delivering; only recheck the additional native network grant.
-        let url = url::Url::parse(&pin.endpoint)?;
-        ensure!(
-            channels::network_allowed(
-                app,
-                &job.team_id,
-                job.generation,
-                &job.channel,
-                &url.origin().ascii_serialization()
-            )
-            .await?,
-            "native MCP delivery network policy changed"
-        );
+        network(app, job, &pin.endpoint)
+            .await
+            .context("native MCP delivery network policy changed")?;
     }
     Ok(())
 }

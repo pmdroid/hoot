@@ -179,7 +179,7 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
     assert!(!no_grant_tool.contains("mcp_native_"));
     let (status, before_grant) = channel_grant(&p, grant_route, None).await?;
     assert_eq!(status, StatusCode::OK);
-    assert!(before_grant["grant"].is_null());
+    assert_eq!(before_grant["grants"], json!([]));
     let grant = p
         .post(
             grant_route,
@@ -316,7 +316,7 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
     // side. The old dashboard preview must not authorize the newer scope.
     let (status, empty) = channel_grant(&p, grant_route, None).await?;
     assert_eq!(status, StatusCode::OK);
-    assert!(empty["grant"].is_null());
+    assert_eq!(empty["grants"], json!([]));
     let reviewed = empty["scope_revision"]
         .as_i64()
         .expect("active channel scope");
@@ -325,7 +325,7 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
     let (status, paused) = channel_grant(&p, grant_route, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert!(paused["scope_revision"].is_null());
-    assert!(paused["grant"].is_null());
+    assert_eq!(paused["grants"], json!([]));
     sqlx::query("UPDATE channel_settings SET active=true,scope_revision=$3 WHERE team_id=$1 AND generation=$2 AND channel='C1'")
         .bind(&p.app.config.team_id).bind(p.app.config.generation).bind(reviewed+1000).execute(&db).await?;
     let (status, _) = channel_grant(
@@ -341,7 +341,7 @@ async fn hosted_mcp_discovers_reviews_and_calls_only_channel_approved_reads(
     let (status, now) = channel_grant(&p, grant_route, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(now["scope_revision"], reviewed + 1000);
-    assert!(now["grant"].is_null());
+    assert_eq!(now["grants"], json!([]));
     task.abort();
     Ok(())
 }
@@ -657,6 +657,406 @@ async fn hosted_mcp_writes_run_as_the_shared_account_through_channel_approvals(
     p.ask(13, "U1", &format!("confirm {revoked}")).await?;
     assert_eq!(writes.lock().unwrap().len(), 3);
     assert_eq!(receipt(revoked).await?, None);
+    task.abort();
+    Ok(())
+}
+
+const ALPHA: &str = "https://mcp.alpha.fixture.example/mcp";
+const BETA: &str = "https://mcp.beta.fixture.example/mcp";
+const ALPHA_KEY: &str = "fixture-alpha-key-only";
+const BETA_KEY: &str = "fixture-beta-key-only";
+/// Both servers offer a tool with this exact name.
+const SHARED_LOOKUP: &str = "fixture_lookup_record";
+const ALPHA_ONLY: &str = "fixture_alpha_summary";
+const CREATE: &str = "fixture_create_record";
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
+async fn hosted_mcp_channel_shares_several_independent_connections(db: PgPool) -> Result<()> {
+    let mut p = Pilot::new(db.clone()).await?;
+    // Every tools/call the servers saw: the credential that sent it, the
+    // tool and the arguments.
+    let calls = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+    // Grant rows to revoke from inside a call, standing in for an
+    // administrator who removes one connection while a turn is running.
+    let revoke_on = Arc::new(Mutex::new(None::<(String, Uuid)>));
+    let peer = Router::new().route(
+        "/mcp",
+        any({
+            let (calls, revoke_on, db) = (calls.clone(), revoke_on.clone(), db.clone());
+            move |method: Method, headers: HeaderMap, body: axum::body::Bytes| {
+                let (calls, revoke_on, db) = (calls.clone(), revoke_on.clone(), db.clone());
+                async move {
+                    assert!(headers.get(header::AUTHORIZATION).is_none());
+                    let key = headers["x-api-key"].to_str().unwrap().to_owned();
+                    let alpha = match key.as_str() {
+                        ALPHA_KEY => true,
+                        BETA_KEY => false,
+                        other => panic!("unexpected credential {other}"),
+                    };
+                    if method != Method::POST {
+                        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                    }
+                    let rpc: Value = serde_json::from_slice(&body).unwrap();
+                    let reply = |result| json!({"jsonrpc":"2.0","id":rpc["id"],"result":result});
+                    let lookup = json!({"name":SHARED_LOOKUP,
+                        "description":"Look up a synthetic fixture record by title",
+                        "inputSchema":{"type":"object","properties":{"title":{"type":"string"}},
+                          "required":["title"],"additionalProperties":false}});
+                    let create = json!({"name":CREATE,"description":"Create a synthetic fixture record",
+                        "inputSchema":{"type":"object","properties":{"title":{"type":"string"}},
+                          "required":["title"],"additionalProperties":false}});
+                    match rpc["method"].as_str() {
+                        Some("server/discover") => StatusCode::BAD_REQUEST.into_response(),
+                        Some("initialize") => (
+                            [("Mcp-Session-Id", if alpha { "mcp-alpha" } else { "mcp-beta" })],
+                            Json(reply(json!({
+                                "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                                "serverInfo":{"name":if alpha {"Alpha"} else {"Beta"},"version":"1"}
+                            }))),
+                        )
+                            .into_response(),
+                        Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                        Some("tools/list") => {
+                            let tools = if alpha {
+                                json!([lookup, {"name":ALPHA_ONLY,
+                                    "description":"Summarize the synthetic alpha fixture records",
+                                    "inputSchema":{"type":"object","properties":{"topic":{"type":"string"}},
+                                      "required":["topic"],"additionalProperties":false}},
+                                    create])
+                            } else {
+                                json!([lookup, create])
+                            };
+                            Json(reply(json!({ "tools": tools }))).into_response()
+                        }
+                        Some("tools/call") => {
+                            let name = rpc["params"]["name"].as_str().unwrap().to_owned();
+                            calls.lock().unwrap().push((
+                                key.clone(),
+                                name.clone(),
+                                rpc["params"]["arguments"].clone(),
+                            ));
+                            let revoke = revoke_on
+                                .lock()
+                                .unwrap()
+                                .take_if(|(on, _)| *on == key);
+                            if let Some((_, grant)) = revoke {
+                                sqlx::query("DELETE FROM native_mcp_channel_reads WHERE id=$1")
+                                    .bind(grant)
+                                    .execute(&db)
+                                    .await
+                                    .unwrap();
+                            }
+                            let text = format!(
+                                "Synthetic {} record from {name}.",
+                                if alpha { "ALPHA-1" } else { "BETA-1" }
+                            );
+                            Json(reply(json!({"content":[{"type":"text","text":text}]})))
+                                .into_response()
+                        }
+                        other => panic!("unexpected MCP method {other:?}"),
+                    }
+                }
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let fixture = format!("http://{}/mcp", socket.local_addr()?);
+    let task = tokio::spawn(async move { axum::serve(socket, peer).await.unwrap() });
+    Arc::get_mut(&mut p.app.setup)
+        .expect("unique native setup fixture")
+        .endpoint = Some(fixture);
+
+    let base = "/api/apps/mcp-connections";
+    let connect = |name: &'static str, endpoint: &'static str, key: &'static str| {
+        let p = &p;
+        async move {
+            let saved = p
+                .post(base, json!({
+                    "display_name":name, "endpoint":endpoint,
+                    "auth":{"kind":"headers","names":["x-api-key"]}, "credentials":{"x-api-key":key}
+                }))
+                .await?;
+            let connection: Uuid = serde_json::from_value(saved["connection"]["id"].clone())?;
+            let preview = p
+                .post(
+                    &format!("{base}/{connection}/discover"),
+                    json!({"revision":1}),
+                )
+                .await?;
+            let reads: Vec<&str> = preview["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .filter(|name| *name != CREATE)
+                .collect();
+            let approval = p
+                .post(
+                    &format!("{base}/{connection}/approval"),
+                    json!({"revision":1,"fingerprint":preview["fingerprint"],
+                           "selection":{"mode":"all"},"read_only":reads}),
+                )
+                .await?;
+            let approval: Uuid = serde_json::from_value(approval["approval"]["id"].clone())?;
+            anyhow::Ok((connection, approval))
+        }
+    };
+    let (alpha, alpha_approval) = connect("Alpha Docs", ALPHA, ALPHA_KEY).await?;
+    let (beta, beta_approval) = connect("Beta Tracker", BETA, BETA_KEY).await?;
+
+    // Each grant is added on its own; the first stays as it was.
+    let route = "/api/channels/C1/native-mcp";
+    let (_, empty) = channel_grant(&p, route, None).await?;
+    assert_eq!(empty["grants"], json!([]));
+    let scope = empty["scope_revision"].clone();
+    let first = p
+        .post(
+            route,
+            json!({"expected_scope_revision":scope,"expected_grant":null,
+                            "approval":alpha_approval,"writes":true}),
+        )
+        .await?;
+    let second = p
+        .post(
+            route,
+            json!({"expected_scope_revision":scope,"expected_grant":null,
+                            "approval":beta_approval,"writes":true}),
+        )
+        .await?;
+    let alpha_grant: Uuid = serde_json::from_value(first["grant"]["id"].clone())?;
+    let beta_grant: Uuid = serde_json::from_value(second["grant"]["id"].clone())?;
+    assert_eq!(second["grants"].as_array().unwrap().len(), 2);
+    let (status, listed) = channel_grant(&p, route, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let listed: BTreeSet<_> = listed["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|grant| (grant["id"].to_string(), grant["connection"].to_string()))
+        .collect();
+    assert_eq!(
+        listed,
+        BTreeSet::from([
+            (json!(alpha_grant).to_string(), json!(alpha).to_string()),
+            (json!(beta_grant).to_string(), json!(beta).to_string()),
+        ])
+    );
+    // The same connection can't be shared twice, and a stale id changes nothing.
+    for again in [
+        json!({"expected_scope_revision":scope,"expected_grant":null,"approval":alpha_approval}),
+        json!({"expected_scope_revision":scope,"expected_grant":Uuid::new_v4(),"approval":null}),
+    ] {
+        let (status, _) = channel_grant(&p, route, Some(again)).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    // Both connections are offered at once, under distinct and stable names,
+    // although both servers call the tool the same thing.
+    let (alpha_lookup, beta_lookup) = (alias(alpha, SHARED_LOOKUP), alias(beta, SHARED_LOOKUP));
+    let alpha_summary = alias(alpha, ALPHA_ONLY);
+    assert_ne!(alpha_lookup, beta_lookup);
+    let before = p.providers.prompts.lock().unwrap().len();
+    p.providers.choices.lock().unwrap().clear();
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[
+            (&alpha_lookup, json!({"title":"Roadmap"})),
+            (&beta_lookup, json!({"title":"Roadmap"})),
+        ]),
+        smart_reply("Both fixture servers had a roadmap record."),
+    ]);
+    let both = p
+        .ask(
+            1,
+            "U1",
+            "Use fixture_lookup_record in Alpha Docs and Beta Tracker for Roadmap.",
+        )
+        .await?;
+    {
+        let requests = p.providers.prompts.lock().unwrap();
+        let tools = requests[before].to_string();
+        assert!(tools.contains(&alpha_lookup) && tools.contains(&beta_lookup));
+        let conversation = requests.last().unwrap()["messages"].to_string();
+        assert!(conversation.contains("ALPHA-1") && conversation.contains("BETA-1"));
+        assert!(!conversation.contains(ALPHA_KEY) && !conversation.contains(BETA_KEY));
+    }
+    {
+        let seen = calls.lock().unwrap();
+        let mut by: Vec<_> = seen
+            .iter()
+            .map(|(key, name, _)| (key.as_str(), name.as_str()))
+            .collect();
+        by.sort();
+        assert_eq!(
+            by,
+            [(ALPHA_KEY, SHARED_LOOKUP), (BETA_KEY, SHARED_LOOKUP)],
+            "each read went to its own server with its own credential"
+        );
+    }
+    let receipts = |run: Uuid| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT grant_id FROM native_mcp_delivery_reads WHERE run_id=$1 ORDER BY grant_id",
+            )
+            .bind(run)
+            .fetch_all(&db)
+            .await
+        }
+    };
+    let mut expected = vec![alpha_grant, beta_grant];
+    expected.sort();
+    assert_eq!(
+        receipts(both).await?,
+        expected,
+        "one receipt per used grant"
+    );
+    let delivered = |run: Uuid| {
+        p.slack
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, ..)| *id == run)
+    };
+    assert!(delivered(both));
+
+    // A write through one connection runs with that connection's credential
+    // only, after the requester confirms the exact call.
+    calls.lock().unwrap().clear();
+    let beta_create = alias(beta, CREATE);
+    p.providers.choices.lock().unwrap().clear();
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[(&beta_create, json!({"title":"Synthetic"}))]),
+        smart_reply("Waiting for confirmation."),
+    ]);
+    let write = p
+        .ask(
+            2,
+            "U1",
+            "Use fixture_create_record in Beta Tracker titled Synthetic.",
+        )
+        .await?;
+    let proposal: Value =
+        sqlx::query_scalar::<_, Option<Value>>("SELECT proposal FROM queue_runs WHERE id=$1")
+            .bind(write)
+            .fetch_one(&db)
+            .await?
+            .expect("a pending native write");
+    assert_eq!(proposal["action"]["Native"]["grant"], json!(beta_grant));
+    assert_eq!(proposal["action"]["Native"]["connection"], json!(beta));
+    assert!(calls.lock().unwrap().is_empty());
+    p.ask(3, "U1", &format!("confirm {write}")).await?;
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [(
+            BETA_KEY.to_owned(),
+            CREATE.to_owned(),
+            json!({"title":"Synthetic"})
+        )]
+    );
+
+    // Revoking one connection mid-turn stops only its next call. Hoot runs
+    // a batch's calls in order, so the removal lands between them.
+    calls.lock().unwrap().clear();
+    *revoke_on.lock().unwrap() = Some((BETA_KEY.to_owned(), alpha_grant));
+    p.providers.choices.lock().unwrap().clear();
+    p.providers.choices.lock().unwrap().extend([
+        // `batch` names each call after its tool; this one calls a tool twice.
+        json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+            {"id":"call_1","type":"function","function":{"name":beta_lookup,"arguments":r#"{"title":"Roadmap"}"#}},
+            {"id":"call_2","type":"function","function":{"name":alpha_summary,"arguments":r#"{"topic":"Launch"}"#}},
+            {"id":"call_3","type":"function","function":{"name":beta_lookup,"arguments":r#"{"title":"Launch"}"#}},
+        ]}}),
+        smart_reply("Only Beta Tracker answered."),
+    ]);
+    let partial = p
+        .ask(
+            4,
+            "U1",
+            "Use fixture_lookup_record and fixture_alpha_summary in Alpha Docs and Beta Tracker.",
+        )
+        .await?;
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, name, _)| (key.as_str(), name.as_str()))
+            .collect::<Vec<_>>(),
+        [(BETA_KEY, SHARED_LOOKUP), (BETA_KEY, SHARED_LOOKUP)],
+        "the removed connection is not called again"
+    );
+    assert!(
+        p.providers.prompts.lock().unwrap().last().unwrap()["messages"]
+            .to_string()
+            .contains("Native MCP read unavailable")
+    );
+    assert_eq!(receipts(partial).await?, [beta_grant]);
+    assert!(
+        delivered(partial),
+        "the other connection's answer is delivered"
+    );
+    let (_, left) = channel_grant(&p, route, None).await?;
+    assert_eq!(left["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(left["grants"][0]["id"], json!(beta_grant));
+
+    // The next turn offers only the connection that is still shared.
+    let before = p.providers.prompts.lock().unwrap().len();
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Only Beta Tracker is shared now."));
+    p.ask(
+        5,
+        "U1",
+        "Use fixture_lookup_record in Alpha Docs and Beta Tracker for Roadmap.",
+    )
+    .await?;
+    {
+        let tools = p.providers.prompts.lock().unwrap()[before]["tools"].to_string();
+        assert!(!tools.contains(&alpha_lookup) && !tools.contains(&alpha_summary));
+        assert!(tools.contains(&beta_lookup));
+    }
+
+    // Delivery rechecks every connection the answer used: data from one that
+    // is removed before delivery is never posted.
+    let regrant = p
+        .post(
+            route,
+            json!({"expected_scope_revision":scope,"expected_grant":null,
+                            "approval":alpha_approval}),
+        )
+        .await?;
+    let alpha_grant: Uuid = serde_json::from_value(regrant["grant"]["id"].clone())?;
+    calls.lock().unwrap().clear();
+    *revoke_on.lock().unwrap() = Some((BETA_KEY.to_owned(), alpha_grant));
+    p.providers.choices.lock().unwrap().clear();
+    p.providers.choices.lock().unwrap().extend([
+        batch(&[
+            (&alpha_lookup, json!({"title":"Roadmap"})),
+            (&beta_lookup, json!({"title":"Roadmap"})),
+        ]),
+        smart_reply("Alpha and Beta both have the record."),
+    ]);
+    let withdrawn = p
+        .ask(
+            6,
+            "U1",
+            "Use fixture_lookup_record in Alpha Docs and Beta Tracker for Roadmap.",
+        )
+        .await?;
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    assert!(
+        !delivered(withdrawn),
+        "an answer that used a removed connection is not delivered"
+    );
+    let stage: String = sqlx::query_scalar("SELECT stage::text FROM queue_runs WHERE id=$1")
+        .bind(withdrawn)
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(stage, "cancelled");
     task.abort();
     Ok(())
 }

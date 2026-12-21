@@ -755,3 +755,14 @@ existing `plugin_write_receipts` table. The runtime role needs only the new
 Stop newer replicas before `migrations/rollback/0090_native_mcp_channel_writes.sql`;
 the rollback removes the switch and the function, and pending native write
 confirmations then abort without contacting the server.
+
+### Several native MCP connections per channel
+
+Migration 0091 lets a channel share more than one native MCP connection: one
+grant per approval (and so per connection) instead of one per channel. A run
+pins every live grant of its channel and keeps one delivery receipt per grant
+it used. Existing grants keep their ids, approvals and write switches; no
+grant or credential is copied or removed. It needs no new runtime privileges.
+`migrations/rollback/0091_native_mcp_channel_connections.sql` refuses to run
+while any channel shares more than one connection or any run used more than
+one; remove the extra grants and let pinned runs finish first.
