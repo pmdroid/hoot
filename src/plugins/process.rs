@@ -215,15 +215,75 @@ pub(super) fn invoke(source: &str, input: Option<&[u8]>, cancelled: &AtomicBool)
 fn probe() -> bool {
     let denied =
         |result| result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    let closed = |fd| {
+        // SAFETY: a private one-page mapping request on a descriptor that is
+        // expected to be closed. Nothing is mapped when it fails.
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        };
+        page == libc::MAP_FAILED && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+    };
     // Exercise kernel restrictions independently of the JavaScript globals.
     unsafe {
         denied(libc::open(c"/etc/passwd".as_ptr(), libc::O_RDONLY))
             && denied(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0))
             && denied(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0))
             && denied(libc::fork())
-            && libc::read(3, std::ptr::null_mut(), 0) == -1
-            && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+            && (3..16).all(closed)
+            && denied(libc::read(3, std::ptr::null_mut(), 0) as libc::c_int)
+            && denied(libc::write(3, std::ptr::null(), 0) as libc::c_int)
+            && executable_memory_is_refused()
             && std::env::vars_os().all(|(k, _)| k == "TEST_PARENT")
+    }
+}
+
+/// Whether the filter refuses every way to get an executable mapping while
+/// ordinary read-write memory keeps working.
+#[cfg(test)]
+fn executable_memory_is_refused() -> bool {
+    let refused = || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    let map = |protection| {
+        // SAFETY: a fresh private anonymous page that nothing else refers to.
+        unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                protection,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        }
+    };
+    for protection in [
+        libc::PROT_EXEC,
+        libc::PROT_READ | libc::PROT_EXEC,
+        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+    ] {
+        if map(protection) != libc::MAP_FAILED || !refused() {
+            return false;
+        }
+    }
+    let page = map(libc::PROT_READ | libc::PROT_WRITE);
+    if page == libc::MAP_FAILED {
+        return false;
+    }
+    // SAFETY: `page` is one mapped page owned by this function. It is written
+    // while writable and unmapped before returning.
+    unsafe {
+        page.cast::<u8>().write(1);
+        let made_executable = [libc::PROT_EXEC, libc::PROT_READ | libc::PROT_EXEC]
+            .into_iter()
+            .any(|protection| libc::mprotect(page, 4096, protection) == 0 || !refused());
+        let read_only = libc::mprotect(page, 4096, libc::PROT_READ) == 0;
+        !made_executable && read_only && libc::munmap(page, 4096) == 0
     }
 }
 
