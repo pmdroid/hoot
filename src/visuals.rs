@@ -31,7 +31,9 @@ pub const BLOCK: &str = "hoot_visual";
 
 pub const RENDER_FAILED: &str = "I couldn’t render the image.";
 pub const MOCKUPS_OFF: &str = "Mockups are off in this channel. A Hoot admin can turn them on in the dashboard.";
-pub const NO_MARKUP: &str = "I prepared a visual but can’t show its markup here. Ask me to draw it again and I’ll post it as an image.";
+pub const NO_MARKUP: &str = "I couldn’t render the visual. I can try again with a smaller version.";
+pub const MOCK_NOT_RENDERED: &str =
+    "I couldn’t render the mock. Try a smaller, single-screen version.";
 const UPLOAD_SCOPE: &str = "I rendered the visual but couldn’t upload it to Slack. Ask a Slack admin to add the files:write scope to Hoot, then ask again.";
 const UPLOAD_FAILED: &str =
     "I rendered the visual but Slack didn’t accept the upload. Try again in a moment.";
@@ -61,38 +63,97 @@ pub(crate) struct Visual {
     pub png: Vec<u8>,
 }
 
+/// Words from the current request, never from model output or tool data.
+fn intent_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '-')
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn source_requested(text: &str) -> bool {
+    let words = intent_words(text).join(" ");
+    [
+        "show me the code",
+        "give me the source",
+        "write html code",
+        "include an html snippet",
+        "paste the html",
+        "as a code block",
+        "show the html source",
+    ]
+    .into_iter()
+    .any(|phrase| {
+        words.match_indices(phrase).any(|(start, _)| {
+            !["not ", "never ", "don t ", "avoid "]
+                .into_iter()
+                .any(|prefix| words[..start].ends_with(prefix))
+        })
+    })
+}
+
+fn page_intent(words: &[String]) -> bool {
+    let has = |candidates: &[&str]| {
+        words.iter().any(|word| candidates.contains(&word.as_str()))
+    };
+    let is_paired = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+    let mockup = has(&["mockup", "mock-up", "wireframe"]) || is_paired("mock", "up");
+    // A bare “mock” can mean a test double. Only interpret it as a visual
+    // when its subject signals a page, screen or layout.
+    let page = has(&["html", "page", "screen", "ui", "layout", "website"]);
+    let mock = is_paired("html", "mock")
+        || (has(&["mock"]) && page && !has(&["test", "tests", "fixture", "fixtures"]));
+    if !page && has(&["diagram", "diagrams", "flowchart"]) {
+        return false;
+    }
+    let asks_to_make = has(&[
+        "build", "create", "design", "draw", "draft", "generate", "make", "prepare", "render",
+        "show", "sketch",
+    ]) || words
+        .first()
+        .is_some_and(|word| matches!(word.as_str(), "html" | "mock" | "mockup" | "wireframe"));
+    (mockup || mock) && (asks_to_make || is_paired("mock", "up"))
+}
+
+pub(crate) fn page_requested(text: &str) -> bool {
+    !source_requested(text) && page_intent(&intent_words(text))
+}
+
 /// Words that name a visual result. Only checked on the current human message.
 pub(crate) fn requested(text: &str) -> bool {
-    let text = text.to_lowercase();
-    text.split(|c: char| !c.is_alphanumeric() && c != '-')
-        .any(|word| {
-            [
-                "mockup",
-                "mock-up",
-                "mockups",
-                "diagram",
-                "diagrams",
-                "wireframe",
-                "wireframes",
-                "visual",
-                "visualize",
-                "visualise",
-                "visualization",
-                "visualisation",
-                "sketch",
-                "draw",
-                "render",
-                "image",
-                "picture",
-                "png",
-                "chart",
-                "flowchart",
-                "illustrate",
-                "illustration",
-            ]
-            .contains(&word)
-        })
-        || text.contains("mock up")
+    if source_requested(text) {
+        return false;
+    }
+    let words = intent_words(text);
+    page_intent(&words)
+        || words.windows(2).any(|w| w[0] == "mock" && w[1] == "up")
+        || words.iter().map(String::as_str).any(|word| {
+                [
+                    "mockup",
+                    "mock-up",
+                    "mockups",
+                    "diagram",
+                    "diagrams",
+                    "wireframe",
+                    "wireframes",
+                    "visual",
+                    "visualize",
+                    "visualise",
+                    "visualization",
+                    "visualisation",
+                    "sketch",
+                    "draw",
+                    "render",
+                    "image",
+                    "picture",
+                    "png",
+                    "chart",
+                    "flowchart",
+                    "illustrate",
+                    "illustration",
+                ]
+                .contains(&word)
+            })
 }
 
 /// A visual is only made for someone talking to Hoot. Ambient posts in Smart
@@ -242,7 +303,7 @@ fn caption(model_text: &str, title: &str) -> String {
         .unwrap_or_default();
     if !line.is_empty()
         && line.chars().count() <= 200
-        && !line.contains(['<', '>'])
+        && !line.contains(['<', '>', '`', '{', '}'])
         && !line.contains("://")
     {
         line.to_owned()
@@ -820,6 +881,31 @@ pub(crate) async fn prepare(app: &App, job: &Job) -> Result<Option<Prepared>> {
             Ok(Some(Prepared::Investigate(Box::new(original))))
         }
     }
+}
+
+#[test]
+fn page_intent_is_distinct_from_a_test_mock_or_source_request() {
+    for request in [
+        "Can you make an HTML mock of this?",
+        "Make me an HTML mock of the issues screen",
+        "HTML mock for a dashboard",
+        "Can you build a desktop mockup?",
+        "Mock up a mobile sign-up screen",
+    ] {
+        assert!(page_requested(request), "{request}");
+        assert!(requested(request), "{request}");
+    }
+    for request in [
+        "Mock the API in the integration tests",
+        "Mock the HTML response in tests",
+        "Show me the code for my HTML mock",
+        "Review the HTML mock from yesterday",
+        "Draw the flow as a diagram",
+    ] {
+        assert!(!page_requested(request), "{request}");
+    }
+    assert!(!requested("Show me the code for my HTML mock"));
+    assert!(requested("Draw the flow as a diagram"));
 }
 
 #[cfg(test)]

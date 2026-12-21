@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import plugin from "./index";
 import githubTools from "./tools";
 import { searchQuery } from "./query";
-import { mcp } from "./test-mcp";
 
 const membership = {
   repositories: [{ owner: { login: "acme" }, name: "hoot", default_branch: "main" }],
@@ -146,22 +145,9 @@ test("issue search validates windows, rejects unknown repositories, and comments
   if (!("call" in commentsCall)) throw new Error("expected comments call");
   expect(commentsCall.call).toMatchObject({
     operation: "comments",
-    params: {},
-    query: {},
-    body: {
-      method: "tools/call",
-      params: {
-        name: "issue_read",
-        arguments: {
-          method: "get_comments",
-          owner: "acme",
-          repo,
-          issue_number: 17,
-          page: 2,
-          perPage: 20,
-        },
-      },
-    },
+    params: { owner: "acme", repo, number: 17 },
+    query: { page: 2, per_page: 20 },
+    body: null,
   });
   const comment = (id: number, body: string) => ({
     id,
@@ -172,11 +158,9 @@ test("issue search validates windows, rejects unknown repositories, and comments
     html_url: "https://github.com/acme/hoot/issues/17#issuecomment-hidden",
   });
   const page = done("comments", "list_issue_comments", { number: 17, page: 2 }, [
-    mcp({
-      comments: Array.from({ length: 20 }, (_, i) =>
-        comment(i + 1, i === 0 ? "\u0000\u0001" : `word `.repeat(130)),
-      ),
-    }),
+    Array.from({ length: 20 }, (_, i) =>
+      comment(i + 1, i === 0 ? "\u0000\u0001" : `word `.repeat(130)),
+    ),
   ]);
   expect(page.comments).toHaveLength(20);
   expect(page.comments[0].excerpt).toBe("");
