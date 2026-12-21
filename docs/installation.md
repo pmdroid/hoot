@@ -29,30 +29,59 @@ CREATE DATABASE hoot OWNER hoot_migrator;
 
 Inject `MIGRATION_DATABASE_URL` for the migration command alone. For example, the URL without a password would be `postgresql://hoot_migrator@localhost/hoot`. Configure verified TLS for network connections. Run `hoot migrate`. A second run should report that migrations are current.
 
-Connect to the **hoot** database as the schema owner and grant runtime access. Repeat the grants after migrations introduce new tables.
+Connect to the **hoot** database as the schema owner and apply the complete runtime grant block below after migrations. The block is safe to reapply after upgrades. If your database or service role uses a different name, replace `hoot` in the database grant or `hoot_app` throughout, respectively.
 
 ```sql
+-- Hoot runtime grants (CI-checked)
 GRANT CONNECT ON DATABASE hoot TO hoot_app;
 GRANT USAGE ON SCHEMA public TO hoot_app;
 GRANT SELECT ON _sqlx_migrations TO hoot_app;
+
 GRANT SELECT, INSERT, UPDATE, DELETE ON workspace, dashboard_owner,
     dashboard_admin, dashboard_login, dashboard_session, connection_credentials,
-    queue_threads, queue_inbox, queue_runs, thread_wakes, thread_turns, handoff_selections, handoff_destinations, channel_settings, channel_invitations, plugin_credentials, channel_grants,
-    plugin_settings, plugin_setup_candidates, plugin_setup_reads,
-    visual_artifacts, plugin_oauth_state, plugin_oauth_clients, plugin_grants, plugin_write_receipts,
-    memory_documents, memory_dm_receipts, channel_action_policy, channel_action_runs, mcp_context TO hoot_app;
-GRANT SELECT ON channel_workspace TO hoot_app;
-GRANT SELECT,INSERT,UPDATE,DELETE ON plugin_workers TO hoot_app;
-GRANT SELECT,INSERT ON plugin_provenance,plugin_notices TO hoot_app;
-GRANT SELECT,INSERT,UPDATE ON plugin_checks TO hoot_app;
-GRANT SELECT,INSERT,DELETE ON plugin_reviews TO hoot_app;
-GRANT SELECT, INSERT ON plugin_versions, plugin_history, plugin_pins TO hoot_app;
-GRANT SELECT, INSERT, UPDATE ON plugin_installations TO hoot_app;
-GRANT INSERT ON audit_log TO hoot_app;
+    queue_threads, queue_inbox, queue_runs, queue_plans, slack_thread_status,
+    thread_wakes, thread_turns, handoff_selections, handoff_destinations,
+    channel_settings, channel_invitations, channel_grants, channel_action_policy,
+    channel_action_runs, workspace_network_rules, channel_network_rules,
+    plugin_credentials, plugin_settings, plugin_setup_candidates, plugin_setup_reads,
+    visual_artifacts, plugin_oauth_state, plugin_oauth_clients, plugin_grants,
+    plugin_write_receipts, plugin_workers, memory_documents, memory_dm_receipts,
+    mcp_context, mcp_skill_snapshots TO hoot_app;
+
+GRANT SELECT, INSERT ON plugin_provenance, plugin_notices, plugin_versions,
+    plugin_history, plugin_pins TO hoot_app;
+GRANT SELECT, INSERT, UPDATE ON plugin_checks, plugin_installations TO hoot_app;
+GRANT SELECT, INSERT, DELETE ON plugin_reviews TO hoot_app;
+GRANT UPDATE (id, payload, digest, evidence) ON plugin_reviews TO hoot_app;
+
+GRANT INSERT ON audit_log, channel_behavior_audit TO hoot_app;
+GRANT SELECT, INSERT ON network_policy_audit TO hoot_app;
 GRANT USAGE ON SEQUENCE audit_log_id_seq TO hoot_app;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON paws_link_attempts, paws_member_grants,
+    paws_notification_origins, paws_notification_events, paws_webhook_bindings TO hoot_app;
+GRANT SELECT, INSERT, DELETE ON linear_paws_notification_origins TO hoot_app;
+GRANT UPDATE (issue_id) ON linear_paws_notification_origins TO hoot_app;
+GRANT SELECT, INSERT, UPDATE ON personal_plugin_grants TO hoot_app;
+GRANT SELECT, INSERT, DELETE ON personal_plugin_oauth_pending TO hoot_app;
+GRANT SELECT, INSERT ON personal_plugin_write_claims TO hoot_app;
+
+GRANT SELECT, INSERT, DELETE ON mcp_tool_catalog_approvals,
+    native_mcp_catalog_approvals, native_mcp_channel_reads TO hoot_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON native_mcp_connections,
+    native_mcp_oauth_pending, native_mcp_oauth_grants TO hoot_app;
+GRANT SELECT, INSERT ON native_mcp_oauth_apps TO hoot_app;
+GRANT SELECT ON channel_workspace, native_mcp_catalog_current_connections,
+    native_mcp_catalog_current_approvals TO hoot_app;
+-- Recording a Linear origin takes a row lock through this join view.
+GRANT UPDATE (scope_revision) ON channel_workspace TO hoot_app;
+GRANT EXECUTE ON FUNCTION mcp_skill_snapshots_current(), mcp_tool_catalog_approvals_current(),
+    hoot_native_mcp_live_read(uuid, uuid, text, uuid, boolean),
+    hoot_native_mcp_record_read(uuid, uuid, uuid),
+    hoot_native_mcp_delivery_read(uuid, uuid) TO hoot_app;
 ```
 
-Migration 0015 adds the plugin_credentials table. Reapply the grants above before serving traffic. Existing grants stay in connection_credentials.
+Keep the runtime role separate from the schema owner. Do not give `hoot_app` direct access to `native_mcp_run_reads` or `native_mcp_delivery_reads`: host functions enforce the current run and lease before reading or recording those receipts.
 
 ### Upgrading to the runtime registry
 
@@ -371,17 +400,18 @@ A `slack.reply` with `outcome="rejected"` names Slack's error code, for example 
 
 ### Tools, models and providers
 
-Inside a run, the agent, the bundled plugins and the provider clients log the steps below. They share the `run{run_id=…}` span, so the same `journalctl --grep 'run_id=…'` shows them. They use these extra fields: `provider`, `plugin`, `tool`, `tools`, `model`, `turn`, `tools_offered`, `tool_calls`, `rounds`, `finish`, `empty`, `partial`, `replayable`, `decision`, `limit`, `used`, `max`, `requests`, `requests_left`, `calls_left`, `invalid_calls`, `corrections`, `skill`, `gates`, `unavailable`, `hint` and the token `input`, `output` and `cost`. Tool names are registered names, never text from the model. A failure adds a fixed `hint` with the next step.
+Inside a run, the agent, the bundled plugins and the provider clients log the steps below. They share the `run{run_id=…}` span, so the same `journalctl --grep 'run_id=…'` shows them. They use these extra fields: `provider`, `plugin`, `tool`, `tools`, `model`, `turn`, `phase`, `output_cap`, `previous_output_cap`, `tools_offered`, `tool_calls`, `rounds`, `finish`, `empty`, `partial`, `replayable`, `decision`, `limit`, `used`, `max`, `requests`, `requests_left`, `calls_left`, `invalid_calls`, `corrections`, `skill`, `gates`, `unavailable`, `hint` and the token `input`, `output` and `cost`. Tool names are registered names, never text from the model. A failure adds a fixed `hint` with the next step.
 
 | Event | What it shows |
 | --- | --- |
 | `agent.scope` | Capabilities of the channel's approved grants, such as `datadog:datadog,linear:linear,linear:writer`. A missing capability explains a missing tool. |
 | `agent.tools` | Tools offered to the model, or `outcome="none"` with `text_only_route`, `explicit_lookup` or `evidence_preloaded`. |
-| `model.call` | Each model attempt: `turn`, `attempt`, `tool_calls`, `finish`, and the budgets left after it: `requests_left` model requests and `calls_left` tool calls. A rejected attempt adds a reason. A local limit is `tool_budget` (too many tool calls), `call_budget` (too many model requests), `token_budget` or `cost_budget`. A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object`, `schema`, or for HTML mockups `unsupported_tag`, `oversize`, `unbalanced`, `unsupported_attribute`, `unsafe_style`, `too_deep`, `empty` or `no_markup`. Errors use `model_error` or `model_temporary`. |
+| `model.call` | Each model attempt: `turn`, `attempt`, `phase`, actual token `output_cap`, `tool_calls`, `finish`, and the budgets left after it: `requests_left` model requests and `calls_left` tool calls. A rejected attempt adds a reason. A local limit is `tool_budget` (too many tool calls), `call_budget` (too many model requests), `token_budget` or `cost_budget`. A reply that stopped early is `truncated_reply` (`finish="length"`), `filtered_reply` or `incomplete_reply`, never a call limit. A refused call is `invalid_arguments`, `unknown_tool`, `repeated_call` or `malformed_call`. `invalid_arguments` adds a fixed `cause`: `malformed_json`, `not_object`, `schema`, or for HTML mockups `unsupported_tag`, `oversize`, `unbalanced`, `unsupported_attribute`, `unsafe_style`, `too_deep`, `empty` or `no_markup`. Errors use `model_error` or `model_temporary`. |
 | `agent.budget` | A local limit was reached: `limit` (`tool_calls`, `model_requests`, `input_tokens`, `output_tokens` or `cost` in hundredths of a cent), `used`, `max`, the `requests` and `tool_calls` so far, and `outcome="synthesizing"` or `outcome="stopped"`. |
 | `model.synthesis` | Hoot stops tool use. The event records the reason, completed batches and remaining requests and calls. |
 | `tool.rejected`, `tool.correction` | A call Rig refused (`unknown_tool`, `disallowed_tool`, `invalid_arguments`) with the run's `invalid_calls`, and `outcome="corrected"` when the next model reply was accepted, with the run's `corrections`. |
 | `model.usage` | Token counts and cost of an accepted model reply. |
+| `model.output_retry` | A length retry was skipped: `phase` (`planning_retry` or `answer_retry`), `previous_output_cap`, and a fixed guard `reason`. Neither the clipped response nor its arguments are logged. |
 | `model.output` | The output allowance before a model request: `output`, the binding `limit` and the serialized estimate in `bytes`. The estimate is not a provider token count. |
 | `tool.call` | Each executed tool with `elapsed_ms` and one outcome: `ok`, `empty` with `count=0`, `partial`, `drafted`, `unavailable` or `error`. |
 | `tool.denied` | The check that refused a call: `credential`, `audience`, `scope_changed`, `gate_revoked` or `invalid_arguments`. A channel policy denial is `policy.deny` with `reason="tool_scope"`. |
@@ -485,6 +515,12 @@ Old links keep working on refresh: `?activation`, `?apps`, `?admins`, `?memory`,
 and the channel tabs `scheduled`, `triggers` and `artifacts` all resolve to their replacement
 view. The sidebar remembers recently visited channels per team and signed-in actor, and clears
 them on sign-out.
+
+## Connect a hosted MCP server
+
+Use **Connections → Add connection → MCP server** for standard hosted MCP.
+Do not use an archive for an MCP-only server. See the [staging smoke test](https://github.com/pmdroid/hoot/blob/main/docs/try-hosted-mcp.md)
+for review, channel access, and supported authentication.
 
 ## Install a plugin from Apps
 
@@ -620,21 +656,13 @@ To roll back, drain all workers first. The rollback for 0038 cancels pending aut
 
 ## Channel approvals
 
-Stop older workers and apply migration 0039 before starting the new binary. For an existing installation, run the following as the migration owner.
-
-```sql
-GRANT SELECT, INSERT, UPDATE, DELETE ON channel_action_policy, channel_action_runs TO hoot_app;
-```
+Stop older workers and apply migration 0039 before starting the new binary. Reapply the runtime grants in **Prepare PostgreSQL** as the migration owner.
 
 Drain pending actions before rolling back migration 0039.
 
 ### MCP discovery and thread routes (0040)
 
-Apply migration 0040 before starting the updated workers. Grant the runtime role access to the new table as the migration owner.
-
-```sql
-GRANT SELECT, INSERT, UPDATE, DELETE ON mcp_context TO hoot_app;
-```
+Apply migration 0040 and reapply the runtime grants in **Prepare PostgreSQL** before starting the updated workers.
 
 Hoot keeps encrypted discovery metadata for up to 45 minutes. The cache is shared by workers for the same workspace, channel, grants, connection and installed revision. A gateway sign-in invalidates older discovery for that plugin. The host stores tool names, short descriptions, input field names, types, required flags, standard boolean annotations and supported schema constraints such as size and numeric limits. Rig registers up to 32 compatible remote operations on the next turn and restores direct tools on subsequent messages. Older records without schemas remain routing hints until the gateway lists the tools again. It excludes result content, input values, examples, defaults and selection IDs.
 
@@ -646,11 +674,7 @@ For diagnostics, `plugin.discovery` reports failures to read or save metadata. `
 
 ### Scheduled thread replies (0041)
 
-Apply migration 0041 and run the following grant as the schema owner. Upgrade all workers together before creating schedules so every worker enforces read-only turns.
-
-```sql
-GRANT SELECT, INSERT, UPDATE, DELETE ON thread_wakes TO hoot_app;
-```
+Apply migration 0041 and reapply the runtime grants in **Prepare PostgreSQL**. Upgrade all workers together before creating schedules so every worker enforces read-only turns.
 
 Workers poll PostgreSQL alongside the normal queue. No cron process or new Slack scope is required. The pending prompt is encrypted with the workspace key. Proposals and active runs follow the regular queue retention rules. A due prompt becomes a normal queued turn in the same transaction that consumes the schedule. If Hoot is offline, a wake can catch up for up to 24 hours. Check `schedule.wake` for the queued count. Zero means the scheduled turn was no longer eligible.
 
@@ -658,21 +682,13 @@ Drain pending schedules and scheduled deliveries before running `migrations/roll
 
 ### Slack native status and live plans (0048)
 
-Apply migration 0048 before starting workers that publish native Slack agent-session status or editable plan checklists. Grant the runtime role access to the new tables as the migration owner.
-
-```sql
-GRANT SELECT, INSERT, UPDATE, DELETE ON queue_plans, slack_thread_status TO hoot_app;
-```
+Apply migration 0048 and reapply the runtime grants in **Prepare PostgreSQL** before starting workers that publish native Slack agent-session status or editable plan checklists.
 
 `queue_plans` stores one encrypted latest progress snapshot per logical request plus metadata, revisions, the Slack plan message timestamp and bounded retry fields. The snapshot content is authenticated encryption; task labels are not stored in plaintext. `slack_thread_status` stores only the latest lifecycle state per thread so replicas serialize transitions. Plans follow the originating queue run's expiry and are removed by normal queue cleanup. The plan messages use `chat:write`. If Slack denies the native status scope, the working reaction uses `reactions:write`; see [the Slack setup guide](slack.md). Optional native Stop requires subscribing to the `agent_session_stopped` event; without that subscription Slack shows a noninteractive indicator and Hoot retains ordinary text Stop. Drain pending plan deliveries before running `migrations/rollback/0048_slack_plans.sql`; rolling back discards encrypted checklist rows and status serialization rows without changing final answer receipts.
 
 ### Channel behavior, guidance and locks (0047)
 
-Apply additive migration 0047 with `hoot migrate` before starting the updated binary. It adds the behavior revision, sleeping Smart idle clock, per-field member-edit locks, encrypted channel instructions and workspace guidance, plus the content-free `channel_behavior_audit` table. Existing channel rows keep admin-only member-edit locks during the upgrade; newly activated channels start unlocked with that policy shown during setup. Reapply the runtime grants as the schema owner:
-
-```sql
-GRANT SELECT, INSERT, UPDATE, DELETE ON channel_behavior_audit TO hoot_app;
-```
+Apply additive migration 0047 with `hoot migrate` before starting the updated binary. It adds the behavior revision, sleeping Smart idle clock, per-field member-edit locks, encrypted channel instructions and workspace guidance, plus the content-free `channel_behavior_audit` table. Existing channel rows keep admin-only member-edit locks during the upgrade; newly activated channels start unlocked with that policy shown during setup. Reapply the runtime grants in **Prepare PostgreSQL** as the schema owner.
 
 Instructions and workspace guidance use the existing workspace encryption key and key ID with authenticated encryption. Raw tables, audit rows, queue proposals and logs contain ciphertext or changed field names, never instruction text. Keep backups and the key protected together. Changing the key without re-encrypting makes guidance unreadable.
 
@@ -682,12 +698,7 @@ Instructions and workspace guidance use the existing workspace encryption key an
 
 Migration 0049 adds workspace and channel network rule tables plus content-free policy audit rows. An empty workspace rule set leaves approved plugin behavior unchanged. Migration 0053 adds an explicit **Block all app requests** mode per channel. It does not reinterpret existing rows: empty channel rules inherit workspace policy; nonempty rules allow only selected destinations within that policy. Destinations are exact HTTPS origins declared by plugin operations. Documentation links are not network grants.
 
-Apply 0049 with `hoot migrate` and add the runtime grants:
-
-```sql
-GRANT SELECT, INSERT, UPDATE, DELETE ON workspace_network_rules, channel_network_rules TO hoot_app;
-GRANT SELECT, INSERT ON network_policy_audit TO hoot_app;
-```
+Apply 0049 with `hoot migrate` and reapply the runtime grants in **Prepare PostgreSQL**.
 
 Apply migration 0053 with all older replicas stopped; it needs no new runtime table grants. Do not roll back to an older binary while any channel uses Block all: the old binary would inherit workspace rules instead of enforcing the block. Replace those controls with an equivalent restriction before rolling back.
 
@@ -695,15 +706,40 @@ The broker checks the actual outbound origin before every send and allowed text 
 
 To roll back, stop newer replicas and run [the 0049 rollback script](https://github.com/pmdroid/hoot/blob/main/migrations/rollback/0049_channel_network_policy.sql) with `psql -v ON_ERROR_STOP=1 -1 -f` as the migration role before starting the older binary. Removing restrictions returns to the approved plugin ceiling; it never expands beyond reviewed grants and origins.
 
-Migration 0054 adds short-lived Paws login attempts and encrypted personal grants. If Hoot's runtime and migration roles differ, grant the runtime role SELECT, INSERT, UPDATE and DELETE on `paws_link_attempts` and `paws_member_grants` after applying the migration. Stop newer Hoot replicas before running `migrations/rollback/0054_paws_member_links.sql`; rolling it back removes Hoot's local personal links. Revoke any remaining grants in Paws if retiring the integration.
+Migration 0054 adds short-lived Paws login attempts and encrypted personal grants. Reapply the runtime grants in **Prepare PostgreSQL** after migrating. Stop newer Hoot replicas before running `migrations/rollback/0054_paws_member_links.sql`; rolling it back removes Hoot's local personal links. Revoke any remaining grants in Paws if retiring the integration.
 
-Migration 0056 adds optional Paws notification receipts and local originating request bindings. Grant the runtime role SELECT, INSERT, UPDATE and DELETE on `paws_notification_origins` and `paws_notification_events` when the migration role is separate. Configure the webhook by following `extensions/paws/README.md`. To roll back, disable the sender subscription and stop newer Hoot replicas before running `migrations/rollback/0056_paws_webhooks.sql`. Pending notices are discarded by rollback; no issues or personal links are deleted.
+Migration 0056 adds optional Paws notification receipts and local originating request bindings. Reapply the runtime grants in **Prepare PostgreSQL** after migrating. Configure the webhook by following `extensions/paws/README.md`. To roll back, disable the sender subscription and stop newer Hoot replicas before running `migrations/rollback/0056_paws_webhooks.sql`. Pending notices are discarded by rollback; no issues or personal links are deleted.
 
-Migration 0058 prepares a separate return path for a future verified Linear-first handoff. It does not authorize or start such handoffs or add a public way to create an origin. With separate roles, grant the runtime role SELECT and DELETE on `linear_paws_notification_origins`; there is no production origin writer in this release. A signed event without a matching local origin does not contact Slack. A matched event can send a private status and a link back to the original Slack thread, but never issue or PR contents. Reordered events that say a question has already been answered suppress a later notification for that same question. Stop newer Hoot replicas before running `migrations/rollback/0058_linear_paws_notification_origins.sql`. The rollback discards local Linear-origin bindings and answer receipts, not Linear issues or Slack posts.
+Migration 0058 creates the local return path for verified Linear-first handoffs. Migration 0077 adds the binding and personal-grant pins used by the production origin writer. Reapply the runtime grants in **Prepare PostgreSQL** after migrating; recording a verified origin needs INSERT and the idempotent conflict update on `issue_id`. A signed event without a matching local origin does not contact Slack. A matched event can send a private status and a link back to the original Slack thread, but never issue or PR contents. Reordered events that say a question has already been answered suppress a later notification for that same question. Stop newer Hoot replicas before running `migrations/rollback/0058_linear_paws_notification_origins.sql`. The rollback discards local Linear-origin bindings and answer receipts, not Linear issues or Slack posts.
 
-Migration 0060 adds optional host-owned Paws webhook setup. If roles are separate, grant the Hoot runtime SELECT, INSERT, UPDATE and DELETE on `paws_webhook_bindings`. From Connections → Paws → Paws notifications, an admin pastes a short-lived code issued under Paws Workspace → Webhooks. The host sends it only to the exact HTTPS origin already approved for the installed Paws app. No Paws runtime credential is used. The generated signing key is encrypted before Paws challenges the callback. Signed runtime events are retried by Paws while the binding is pending. Take a configured environment-managed receiver out of service before using a host-managed one; the two are never active together. Manage rotation and disconnection in Paws; Hoot does not yet manage those actions. See [the staging walkthrough](https://github.com/pmdroid/hoot/blob/main/docs/hoot-paws-notification-staging.md). Stop newer replicas and disable the sender in Paws before rolling back 0060; the rollback removes the local signing key, not the remote Paws subscription.
+Migration 0060 adds optional host-owned Paws webhook setup. Reapply the runtime grants in **Prepare PostgreSQL** after migrating. From Connections → Paws → Paws notifications, an admin pastes a short-lived code issued under Paws Workspace → Webhooks. The host sends it only to the exact HTTPS origin already approved for the installed Paws app. No Paws runtime credential is used. The generated signing key is encrypted before Paws challenges the callback. Signed runtime events are retried by Paws while the binding is pending. Take a configured environment-managed receiver out of service before using a host-managed one; the two are never active together. Manage rotation and disconnection in Paws; Hoot does not yet manage those actions. See [the staging walkthrough](https://github.com/pmdroid/hoot/blob/main/docs/hoot-paws-notification-staging.md). Stop newer replicas and disable the sender in Paws before rolling back 0060; the rollback removes the local signing key, not the remote Paws subscription.
 
 Migration 0061 extends the existing paused-run receipt with requester-private choices.
 It needs no new runtime table grants. Interactive choices use the same Slack DM scopes as private approvals (`im:write` and `chat:write`). Hoot posts one durable DM, binds its receipt to the original run, and resumes only from the requester’s selection. If private DM delivery cannot be attempted, Hoot can show the choice labels in a requester-only notice. An uncertain send is never repeated.
 Stop newer replicas before `migrations/rollback/0061_structured_plugin_choices.sql`; the
 rollback cancels pending choices and preserves ordinary URL sign-in continuations.
+
+
+### Native MCP follow-up tool suggestions
+
+Migration 0082 keeps up to three hashes of tools used per authorized native read
+run. A follow-up can reserve one slot inside the existing discovery limit for
+a prior tool from the same requester and exact reviewed connection. Hoot only
+uses a confirmed, retained turn; forgetting it, revoking its grant, changing the
+scope, or rotating the connection removes the suggestion. The tool still has to
+pass the current run's full read checks. The hint cannot execute the tool by itself.
+
+For deployments with separate schema owner and runtime roles, grant only function
+execution to the database role running the workers. Do not grant direct access to
+native credential, catalog, grant or delivery tables for this feature.
+
+```sql
+GRANT EXECUTE ON FUNCTION
+    public.hoot_native_mcp_record_tool(uuid,uuid,uuid,text),
+    public.hoot_native_mcp_recent_tools(uuid,uuid,uuid)
+TO hoot_runtime;
+```
+
+Replace `hoot_runtime` with the actual runtime role. Without these optional
+grants, Hoot continues to use ordinary BM25 discovery. Rollback 0082 discards only
+these ranking hints, not approved connections, answers or delivery receipts.

@@ -15,13 +15,18 @@ after provider-confirmed attribution and never sends the Slack identity to Paws.
    `channel_id`, `team_id`, `team_key`, `project_id`, `delegate_id`,
    `notification_binding`, `paws_workspace`, and `paws_project`.
    The Linear and Paws project IDs are intentionally distinct. The binding ID
-   is Hoot's internal pairing ID, not the signing key or the Paws subscription ID.
+   is the final UUID segment of the verified callback URL shown in Paws, not
+   the signing key or the Paws subscription ID. After re-pairing, update
+   `notification_binding` to the new UUID and use a fresh synthetic issue.
+   An older issue's stored receipt stays bound to its original subscription.
 3. From the authenticated member dashboard, POST to
    `/api/me/plugins/linear/authorize` with the normal Hoot CSRF protection, then
    open the returned private authorisation URL. This path currently requires
    manual staging setup and does not expose a Slack connect button. Expired
    personal grants require reconnecting; the staging path does not refresh.
-4. In that channel, explicitly ask Hoot to create and delegate one synthetic
+4. In **Settings → Intelligence**, verify an effective independent reviewer
+   that differs from the primary chat model. If review is unavailable or
+   inconclusive, Hoot should not file a Paws issue. In that channel, explicitly ask Hoot to create and delegate one synthetic
    issue to Paws in the configured Linear project. Confirm it if the channel's
    policy requires confirmation. Check Linear for the expected human creator
    and assignee, the exact Paws delegate, team and project. A successful response

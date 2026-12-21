@@ -806,12 +806,8 @@ pub(super) async fn oauth_headers(
     application: Uuid,
 ) -> anyhow::Result<mcp_http::header::HeaderMap> {
     let mut tx = app.db.begin().await?;
-    auth::check_write(&mut tx, actor)
-        .await
-        .map_err(|_| anyhow::anyhow!("MCP OAuth is no longer authorized"))?;
-    let bound = binding(&mut tx, app, id)
-        .await
-        .map_err(|_| anyhow::anyhow!("MCP OAuth connection changed"))?;
+    auth::check_write(&mut tx, actor).await?;
+    let bound = binding(&mut tx, app, id).await?;
     let scope = bound.scope(app, actor, id);
     ensure!(
         scope.connection_revision == revision

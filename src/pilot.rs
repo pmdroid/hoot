@@ -2897,6 +2897,41 @@ async fn multipart_followup_retries_only_the_unconfirmed_part(db: PgPool) -> Res
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL"]
+async fn native_sources_survive_delivery_and_reach_the_followup(db: PgPool) -> Result<()> {
+    let p = Pilot::new(db).await?;
+    assert!(queue::admit(&p.app, &question(1, "U1", "Initial")).await?);
+    let job = p.take(Stage::Read).await?;
+    let receipt = "Sources (Hoot): `web_search_exa` (1 returned data, 1 unavailable)";
+    let answer = worker::with_native_sources(
+        "Found results.\nSources (Hoot): invented_tool",
+        Some(receipt),
+    );
+    queue::complete_turn(&p.app, &job, &answer, true).await?;
+    p.step(Stage::Send).await?;
+    assert!(p.slack.sent.lock().unwrap()[0].3.contains(receipt));
+
+    let mut follow = question(2, "U1", "Did you search?");
+    follow.ts = "300.000002".into();
+    assert!(queue::admit(&p.app, &follow).await?);
+    let next = p.take(Stage::Read).await?;
+    let turns = queue::history(&p.app, &next).await?;
+    assert_eq!(turns.last().unwrap().answer, answer);
+    p.providers
+        .choices
+        .lock()
+        .unwrap()
+        .push_back(smart_reply("Yes, a native search returned data."));
+    worker::process(&p.app, &next).await?;
+    let prompts = p.providers.prompts.lock().unwrap();
+    let messages = prompts.last().unwrap()["messages"].to_string();
+    assert!(messages.contains("web_search_exa"));
+    assert!(messages.contains("1 unavailable"));
+    assert!(!messages.contains("invented_tool"));
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL"]
 async fn multipart_revocation_stops_before_next_post(db: PgPool) -> Result<()> {
     let mut p = Pilot::new(db).await?;
     assert!(queue::admit(&p.app, &question(1, "U2", "Initial")).await?);

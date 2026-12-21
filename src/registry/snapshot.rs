@@ -71,6 +71,9 @@ async fn build(db: &mut PgConnection, team: &str, key: Key) -> Result<Snapshot> 
                 .as_array()
                 .context("missing providers")?
                 .iter()
+                // The archive validator permits an empty provider only for a
+                // notification origin; do not register it with the tool host.
+                .filter(|p| p["tools"].as_array().is_none_or(|tools| !tools.is_empty()))
                 .cloned(),
         );
         if let Some(entry) = m["setup"]["plugins"].get(0) {
@@ -118,7 +121,9 @@ async fn build(db: &mut PgConnection, team: &str, key: Key) -> Result<Snapshot> 
         )?;
     }
     let text = json!({"version":2,"providers":providers}).to_string();
-    let guides = json!({"version":1,"tools_sha256":hash(text.as_bytes()),"plugins":skills.values().collect::<Vec<_>>()});
+    let guides = json!({"version":1,"tools_sha256":hash(text.as_bytes()),"plugins":skills.values()
+        .filter(|bundle| bundle["skills"].as_array().is_none_or(|items| !items.is_empty()))
+        .collect::<Vec<_>>()});
     let access = broker::Registry::runtime(|id| skills.contains_key(id), &installed)?;
     let tools = Arc::new(
         Catalog::build(&text, access, &installed)?.with_skills(&text, &guides.to_string())?,

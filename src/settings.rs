@@ -79,6 +79,10 @@ pub fn routes() -> Router<App> {
         .route("/auth/plugins/{plugin}/callback", get(grants::callback))
         .route("/api/settings", get(settings))
         .route(
+            "/api/settings/independent-review",
+            post(save_independent_review),
+        )
+        .route(
             "/api/settings/channel-defaults",
             post(save_channel_defaults),
         )
@@ -163,7 +167,88 @@ async fn save_channel_defaults(
     response(&app, &saved).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IndependentReview {
+    revision: i64,
+    mode: ReviewMode,
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReviewMode {
+    Inherit,
+    Off,
+    Selected,
+}
+
+async fn save_independent_review(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Body<IndependentReview>,
+) -> Response {
+    let admin = auth::require(&app, &headers, true).await?;
+    let req = parse(body)?;
+    let w = workspace(&app).await?;
+    if w.revision != req.revision {
+        return Err(stale());
+    }
+    let chosen = match (req.mode, req.model.as_deref()) {
+        (ReviewMode::Inherit, None) => None,
+        (ReviewMode::Off, None) => Some(""),
+        (ReviewMode::Selected, Some(model)) if crate::providers::openrouter::valid_model(model) => {
+            if w.model.is_empty() || model == w.model {
+                return Err(ApiError::bad(
+                    "Choose a reviewer different from the saved chat model.",
+                ));
+            }
+            let key = key_for(&app, Provider::OpenRouter, None).await?;
+            if !app
+                .providers
+                .models(&key)
+                .await
+                .map_err(|_| ApiError::bad("Cannot load the OpenRouter catalog."))?
+                .into_iter()
+                .any(|candidate| candidate.chat && candidate.id == model)
+            {
+                return Err(ApiError::bad(
+                    "Choose a reviewer from the available chat models.",
+                ));
+            }
+            Some(model)
+        }
+        _ => return Err(ApiError::bad("Invalid independent review settings.")),
+    };
+    let mut tx = app.db.begin().await?;
+    auth::check_write(&mut tx, &admin).await?;
+    let saved = sqlx::query_as::<_, Workspace>(
+        "UPDATE workspace SET review_model_override=$4,revision=revision+1
+         WHERE team_id=$1 AND generation=$2 AND revision=$3 RETURNING *",
+    )
+    .bind(&w.team_id)
+    .bind(w.generation)
+    .bind(req.revision)
+    .bind(chosen)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(stale)?;
+    audit(
+        &mut tx,
+        &w.team_id,
+        &admin.actor,
+        "settings.independent_review",
+    )
+    .await?;
+    tx.commit().await?;
+    response(&app, &saved).await
+}
+
 async fn response(app: &App, w: &Workspace) -> Response {
+    let override_model = crate::review::model_override(app).await?;
+    let operator_model = app.config.review_model.as_deref();
+    let review_model =
+        crate::review::selected_model(override_model.as_deref(), operator_model, &w.model);
     let channels:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',channel,'name',name,'active',active,'reply_mode',reply_mode,'pending_sources',pending_sources,'lock_mode',lock_mode,'lock_instructions',lock_instructions)
         FROM channel_settings WHERE team_id=$1 AND generation=$2 ORDER BY name,channel")
         .bind(&w.team_id).bind(w.generation).fetch_all(&app.db).await?;
@@ -207,8 +292,14 @@ async fn response(app: &App, w: &Workspace) -> Response {
         "openrouter": (!w.model.is_empty()).then(|| json!({
             "model": w.model,
             "tools": w.tools,
-            "review_model": crate::review::model_for(app, &w.model),
+            "review_model": review_model,
         })),
+        "independent_review": {
+            "mode": match override_model.as_deref() { None => "inherit", Some("") => "off", _ => "selected" },
+            "model": override_model.as_deref().filter(|model| !model.is_empty()),
+            "effective_model": review_model,
+            "default_model": operator_model,
+        },
         "github_app_available":configured("github_app"),
         "github_oauth_available": configured("github_oauth"),
         "github":(!w.github_owner.is_empty()).then_some(&w.github_owner),

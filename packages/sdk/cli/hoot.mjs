@@ -101,6 +101,7 @@ async function compile() {
     );
   for (const ref of operationRefs(config.entry))
     assert.equal(operations[ref.operation]?.access, "read");
+  assert.equal(provider.tools.length === 0, declaration.credential.kind === "origin_only");
   const skills = buildSkills(provider, root);
   const source = await (await bundle(id, resolve("index.ts"), true)).text();
   assert(!source.includes(root) && !source.includes(import.meta.dir), "Local path in bundle");
@@ -131,6 +132,20 @@ async function compile() {
 }
 function fixtures({ source, provider }) {
   const cases = JSON.parse(readFileSync(regular("responses.json"), "utf8"));
+  if (!provider.tools.length) {
+    assert.deepEqual(cases, [], "Origin-only archives do not declare response fixtures");
+    assert.throws(
+      () =>
+        runInNewContext(
+          source + '\nhootRun({operation:"connection",args:{},results:[]})',
+          {},
+          { timeout: 1000 },
+        ),
+      /Unknown HTTP operation/,
+    );
+    console.log("Origin-only archive rejects planner invocations");
+    return;
+  }
   assert(Array.isArray(cases) && cases.length, "Expected fixture responses");
   for (const { operation, args, response, expected } of cases) {
     const tool = provider.tools.find((t) => t.operation === operation);

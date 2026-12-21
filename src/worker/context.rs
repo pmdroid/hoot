@@ -142,6 +142,24 @@ impl Initial {
                 input["untrusted_project"] = project.clone();
             }
             let turns = &self.history[first..];
+            // Existing authorized Hoot answers contain the reserved footer, not
+            // raw Slack messages, quoted snippets, tool output, or user input.
+            if let Some(receipt) = turns
+                .iter()
+                .rev()
+                .filter(|turn| turn.actor == job.actor)
+                .find_map(|turn| {
+                    turn.answer
+                        .lines()
+                        .find(|line| line.starts_with("Sources (Hoot): "))
+                })
+            {
+                input["host_native_read_history"] = json!({
+                    "latest_receipt": receipt,
+                    "guidance": "For questions about earlier tool use, use this Hoot receipt. Returned data, empty output and unavailable reads are different. Do not run tools merely to answer what ran before."
+                });
+            }
+
             if let Some(snapshot) = &self.thread {
                 input["untrusted_slack_thread"] = json!(snapshot.clone().context(job, turns));
             } else {

@@ -298,6 +298,8 @@ impl RegistrationReview {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Credential {
+    /// Reviewed origin for a host handshake, never a broker operation.
+    OriginOnly { fields: Vec<Field> },
     HostAuthorization {
         pair_identity: Option<String>,
         resource: serde_json::Value,
@@ -333,7 +335,8 @@ pub(crate) enum Credential {
 impl Credential {
     pub fn fields(&self) -> &[Field] {
         match self {
-            Self::HostAuthorization { fields, .. }
+            Self::OriginOnly { fields }
+            | Self::HostAuthorization { fields, .. }
             | Self::ApiKey { fields, .. }
             | Self::Oauth2 { fields, .. }
             | Self::PrivateKey { fields, .. } => fields,
@@ -584,7 +587,10 @@ impl Declaration {
                     && self.origins == [DESTINATION_ORIGIN]
                     && self.note_links.is_empty()
                     && self.connection.is_none()
-                    && matches!(self.credential, Credential::ApiKey { .. })
+                    && matches!(
+                        self.credential,
+                        Credential::ApiKey { .. } | Credential::OriginOnly { .. }
+                    )
                     && self.operations.values().all(|op| {
                         op.origin == DESTINATION_ORIGIN
                             && op.mcp.is_none()
@@ -599,6 +605,18 @@ impl Declaration {
                 !self.origins.iter().any(|o| o == DESTINATION_ORIGIN),
                 "destination field required"
             );
+        }
+        if matches!(self.credential, Credential::OriginOnly { .. }) {
+            ensure!(
+                self.origins.len() == 1
+                    && self.operations.is_empty()
+                    && self.credential.fields().is_empty()
+                    && self.connection.is_none()
+                    && self.route_fields.is_empty()
+                    && self.note_links.is_empty(),
+                "origin-only access cannot declare HTTP operations, credentials, or resources"
+            );
+            return Ok(());
         }
         ensure!(!self.operations.is_empty(), "no operations");
         ensure!(
@@ -748,7 +766,7 @@ impl Declaration {
         }
         let text_field = |n: &str| fields.iter().any(|f| f.name == n && f.kind != "file");
         match &self.credential {
-            Credential::HostAuthorization { .. } => unreachable!(),
+            Credential::OriginOnly { .. } | Credential::HostAuthorization { .. } => unreachable!(),
             Credential::ApiKey { headers, .. } => {
                 ensure!((1..=4).contains(&headers.len()), "invalid headers");
                 for (i, h) in headers.iter().enumerate() {
