@@ -284,9 +284,21 @@ Review the time and prompt in the private approval message. A relative delay sta
 
 At the scheduled time Hoot starts a fresh turn with the available thread history and current read access. The reply goes to the original thread. Hoot cannot perform writes or create another schedule during that turn. A muted or forgotten thread, changed channel access or a requester who has lost access can prevent delivery.
 
+### Removing someone from a channel
+
+Hoot answers only people who are active workspace members and are in the channel. Before a request reads Slack history or a connected source, Hoot asks Slack whether the person who asked still qualifies. One request reuses a successful answer for up to 30 seconds, so that its parallel reads do not exhaust Slack's rate limit.
+
+For admins this means that removal is not instant for work already under way. If you remove someone from a channel, or deactivate their account, while Hoot is working on their request, that request can keep reading the channel's approved sources for up to 30 seconds. This is deliberate and has these limits:
+
+- Only a request that had already passed the check is affected. Hoot asks Slack again when it picks the request up for delivery, and for every later request from that person.
+- The window is at most 30 seconds and is not shared between requests or people.
+- It covers Slack membership only. Pausing the channel or Hoot, revoking or changing a source approval, changing a connection and disconnecting a source all take effect on the next read.
+
+To stop a request in progress without waiting for the window, choose **Pause this channel** before you remove the person. The request's next read is then refused.
+
 ### Audience throttling
 
-Concurrent reads in one queue lease share a successful Slack membership check for up to 30 seconds. Membership changes can take that long to affect an active read. Delivery and subsequent claims check again. Database grants, connection changes and lease checks remain live.
+Concurrent reads in one queue lease share a successful Slack membership check for up to 30 seconds, as described under Removing someone from a channel. Delivery and subsequent claims check again. Database grants, connection changes and lease checks remain live.
 
 Audience lookups retry the affected request, including the current roster page, up to three attempts within the deadline. If Slack keeps throttling, Hoot withholds the answer and attempts a private notice with the run reference. Look for `reason="slack_rate_limited"` and `notified=false` if Slack also rejected that notice.
 
