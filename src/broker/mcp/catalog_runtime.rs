@@ -125,7 +125,7 @@ struct Host<A> {
 
 async fn load_approval(app: &App, job: &Job, s: &Scope) -> Result<(String, Vec<u8>)> {
     sqlx::query_as(
-        "SELECT key_id,snapshot FROM public.hoot_mcp_catalog_run_pins($1,$2,'read',$3)
+        "SELECT key_id,snapshot FROM public.hoot_mcp_catalog_run_inventory($1,$2,'read',$3,true)
              WHERE approval=$4 AND plugin=$5 AND connection=$6 AND fingerprint=$7 AND endpoint=$8",
     )
     .bind(job.id)

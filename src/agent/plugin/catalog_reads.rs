@@ -213,8 +213,12 @@ async fn catalog_reads_use_shared_bm25_retrieval_budget() {
         fingerprint: "fixture".into(),
         endpoint: "https://mcp.example.test".into(),
     };
-    for i in 0..12 {
-        let name = format!("read_monitor_{i}");
+    for i in 0..512 {
+        let name = if i == 511 {
+            "read_monitor_quartz".to_owned()
+        } else {
+            format!("read_monitor_{i}")
+        };
         let tool = Reviewed {
             shape: schema::Shape::compile(
                 &json!({"type":"object","properties":{},"additionalProperties":false}),
@@ -230,13 +234,14 @@ async fn catalog_reads_use_shared_bm25_retrieval_budget() {
     let sites = index
         .top_n_ids(
             VectorSearchRequest::builder()
-                .query("monitor")
+                .query("monitor quartz")
                 .samples(32)
                 .build(),
         )
         .await
         .unwrap();
     assert_eq!(sites.len(), remote::ACTIVE_LIMIT);
+    assert_eq!(sites[0].id, "read_monitor_quartz");
     assert!(
         sites
             .iter()

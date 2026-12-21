@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PAGES: u32 = 16;
-const TOOLS: usize = 512;
+pub(super) const TOOLS: usize = 512;
 const BYTES: usize = 2 * MAX_RESPONSE;
 
 #[derive(Deserialize, PartialEq, Serialize)]

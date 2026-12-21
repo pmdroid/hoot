@@ -1,5 +1,5 @@
 //! Explicit operator opt-in, independent of existing plugin grants.
-use super::catalog_review::Tool;
+use super::catalog_review::{TOOLS, Tool};
 use super::catalog_runtime::{self, ChannelAccess, Scope};
 use crate::{Access, ApiError, App, Job, auth, channels, policy, queue, worker};
 use anyhow::{Result, ensure};
@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
-const LIMIT: usize = 32;
+const MAX_CONNECTIONS: usize = 16;
+const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Serialize, sqlx::FromRow)]
 struct OptIn {
@@ -61,46 +62,19 @@ pub(crate) async fn set(
     let mut tx = app.db.begin().await?;
     auth::check_write(&mut tx, &actor).await?;
     if change.enabled {
-        sqlx::query(
-            "DELETE FROM mcp_catalog_channel_reads o USING channel_settings s
-            WHERE (o.team_id,o.generation,o.channel)=(s.team_id,s.generation,s.channel)
-              AND o.team_id=$1 AND o.generation=$2 AND o.channel=$3 AND o.approval_id=$4
-              AND o.scope_revision<>s.scope_revision",
-        )
-        .bind(&app.config.team_id)
-        .bind(app.config.generation)
-        .bind(&channel)
-        .bind(change.approval)
-        .execute(&mut *tx)
-        .await?;
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(a.read_count),0) FROM mcp_catalog_channel_reads o
-             JOIN mcp_tool_catalog_approvals_current() a ON a.id=o.approval_id
-             JOIN channel_settings s ON (s.team_id,s.generation,s.channel)=(o.team_id,o.generation,o.channel)
-             WHERE o.team_id=$1 AND o.generation=$2 AND o.channel=$3
-               AND s.scope_revision=o.scope_revision AND a.id<>$4",
-        ).bind(&app.config.team_id).bind(app.config.generation).bind(&channel).bind(change.approval)
-            .fetch_one(&mut *tx).await?;
-        let saved = sqlx::query(
-            "INSERT INTO mcp_catalog_channel_reads (id,team_id,generation,channel,scope_revision,approval_id,actor)
-             SELECT $1,s.team_id,s.generation,s.channel,s.scope_revision,a.id,$2
-             FROM channel_settings s JOIN workspace w USING(team_id,generation)
-             JOIN mcp_tool_catalog_approvals_current() a
-               ON a.team_id=s.team_id AND a.generation=s.generation AND a.id=$3
-             WHERE s.team_id=$4 AND s.generation=$5 AND s.channel=$6 AND s.active AND w.active
-               AND a.read_count BETWEEN 1 AND $7
-               AND EXISTS(SELECT FROM channel_grants g
-                 WHERE g.team_id=s.team_id AND g.generation=s.generation AND g.channel=s.channel
-                 AND g.scope_revision=s.scope_revision AND g.plugin_id=a.plugin_id
-                 AND g.connection_id='shared' AND g.operation='read' AND g.resource='{}'::jsonb
-                 AND g.connection_revision=a.credential_revision AND g.approved)
-             ON CONFLICT(team_id,generation,channel,approval_id) DO NOTHING",
-        ).bind(Uuid::new_v4()).bind(&actor.actor).bind(change.approval)
-            .bind(&app.config.team_id).bind(app.config.generation).bind(&channel)
-            .bind((LIMIT as i64 - count).max(0) as i32).execute(&mut *tx).await?;
-        if saved.rows_affected() != 1 {
+        let saved: bool =
+            sqlx::query_scalar("SELECT public.hoot_enable_mcp_catalog($1,$2,$3,$4,$5,$6)")
+                .bind(&app.config.team_id)
+                .bind(app.config.generation)
+                .bind(&channel)
+                .bind(change.approval)
+                .bind(Uuid::new_v4())
+                .bind(&actor.actor)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !saved {
             return Err(ApiError::bad(
-                "Choose a current read catalog and a channel with a normal unscoped read grant, within the 32-tool pilot limit.",
+                "Choose a current catalog with an unscoped channel read grant. A channel can enable up to 512 read tools, 16 connections, and 2 MiB of catalog data.",
             ));
         }
     } else {
@@ -133,31 +107,46 @@ struct Pinned {
     fingerprint: String,
     endpoint: String,
     credential_revision: i64,
+    read_count: i32,
+    snapshot_bytes: i32,
 }
 
 pub(crate) struct LiveRun(pub(crate) Arc<(App, Job)>);
 
 impl LiveRun {
-    async fn pins(&self) -> Result<Vec<Pinned>> {
+    async fn pins(&self, opt_in: Option<Uuid>) -> Result<Vec<Pinned>> {
         let (app, job) = &*self.0;
         if job.scheduled || job.watch_parent.is_some() || job.mcp_ticket.is_some() {
             return Ok(vec![]);
         }
         Ok(sqlx::query_as(
-            "SELECT opt_in,approval,plugin,connection,fingerprint,endpoint,credential_revision
-             FROM public.hoot_mcp_catalog_run_pins($1,$2,$3,NULL)",
+            "SELECT opt_in,approval,plugin,connection,fingerprint,endpoint,credential_revision,
+                    read_count,snapshot_bytes
+             FROM public.hoot_mcp_catalog_run_inventory($1,$2,$3,$4,false)",
         )
         .bind(job.id)
         .bind(job.token)
         .bind(job.stage.as_str())
+        .bind(opt_in)
         .fetch_all(&app.db)
         .await?)
     }
 
     pub(crate) async fn offers(&self) -> Result<Vec<(Scope, Tool)>> {
         let (app, job) = &*self.0;
+        let pins = self.pins(None).await?;
+        ensure!(
+            pins.len() <= MAX_CONNECTIONS
+                && pins.iter().map(|p| p.read_count as usize).sum::<usize>() <= TOOLS
+                && pins
+                    .iter()
+                    .map(|p| p.snapshot_bytes as usize)
+                    .sum::<usize>()
+                    <= MAX_SNAPSHOT_BYTES,
+            "MCP catalog exceeds channel runtime budget"
+        );
         let mut tools = vec![];
-        for pin in self.pins().await? {
+        for pin in pins {
             let scope = pin.scope(job);
             if self.current(&scope).await?.is_some() {
                 tools.extend(
@@ -169,8 +158,8 @@ impl LiveRun {
             }
         }
         ensure!(
-            tools.len() <= LIMIT,
-            "MCP catalog exceeds channel pilot limit"
+            tools.len() <= TOOLS,
+            "MCP catalog exceeds channel runtime budget"
         );
         Ok(tools)
     }
@@ -197,7 +186,7 @@ impl ChannelAccess for LiveRun {
     async fn current(&self, expected: &Scope) -> Result<Option<Scope>> {
         let (app, job) = &*self.0;
         let Some(pin) = self
-            .pins()
+            .pins(Some(expected.opt_in))
             .await?
             .into_iter()
             .find(|p| p.scope(job) == *expected)
@@ -259,11 +248,16 @@ pub(crate) async fn check_delivery(app: &App, job: &Job) -> Result<()> {
         return Ok(());
     }
     let run = LiveRun(Arc::new((app.clone(), job.clone())));
-    let pins = run.pins().await?;
+    ensure!(
+        used.len() <= MAX_CONNECTIONS,
+        "MCP receipt exceeds channel runtime budget"
+    );
     for id in used {
-        let pin = pins
-            .iter()
-            .find(|p| p.opt_in == id)
+        let pin = run
+            .pins(Some(id))
+            .await?
+            .into_iter()
+            .next()
             .ok_or_else(|| anyhow::anyhow!("MCP catalog delivery opt-in revoked"))?;
         ensure!(
             run.current(&pin.scope(job)).await?.is_some(),

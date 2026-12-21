@@ -51,6 +51,9 @@ async fn catalog_read_runs_only_for_the_same_live_opted_in_turn(db: PgPool) -> R
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", tcp.local_addr()?);
     let calls = Arc::new(AtomicUsize::new(0));
+    let readers = std::iter::once("lookup".to_owned())
+        .chain((0..32).map(|n| format!("read_fixture_{n}")))
+        .collect::<Vec<_>>();
     let recorded = calls.clone();
     let mock = axum::Router::new().route("/mcp", axum::routing::post(
         move |headers: HeaderMap, axum::Json(req): axum::Json<Value>| {
@@ -59,10 +62,19 @@ async fn catalog_read_runs_only_for_the_same_live_opted_in_turn(db: PgPool) -> R
                 assert_eq!(headers["x-api-key"], "fixture-secret-queue");
                 let mut result = match req["method"].as_str().unwrap() {
                     "server/discover" => json!({"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}),
-                    "tools/list" => json!({"tools":[{
-                       "name":"lookup","inputSchema":{"type":"object","required":["query"],
-                       "properties":{"query":{"type":"string"}},"additionalProperties":false}
-                    }, {"name":"mutate","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}]}),
+                    "tools/list" => {
+                        let mut tools = vec![json!({
+                            "name":"lookup","inputSchema":{"type":"object","required":["query"],
+                            "properties":{"query":{"type":"string"}},"additionalProperties":false}
+                        }), json!({
+                            "name":"mutate","inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+                        })];
+                        tools.extend((0..32).map(|n| json!({
+                            "name":format!("read_fixture_{n}"),
+                            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+                        })));
+                        json!({"tools": tools})
+                    }
                     "tools/call" => {
                         assert_eq!(headers["mcp-name"], "lookup");
                         assert_eq!(req["params"]["name"], "lookup");
@@ -89,12 +101,12 @@ async fn catalog_read_runs_only_for_the_same_live_opted_in_turn(db: PgPool) -> R
             json!({"schema_revision":schema}),
         )
         .await?;
-    assert_eq!(preview["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["tools"].as_array().unwrap().len(), 34);
     let approval = p
         .post(
             "/api/apps/setup/queue/mcp-tools/approval",
             json!({"schema_revision":schema,
-        "fingerprint":preview["fingerprint"],"selection":{"mode":"all"},"read_only":["lookup"]}),
+        "fingerprint":preview["fingerprint"],"selection":{"mode":"all"},"read_only":readers}),
         )
         .await?;
     let id = approval["approval"]["id"].clone();
@@ -113,13 +125,24 @@ async fn catalog_read_runs_only_for_the_same_live_opted_in_turn(db: PgPool) -> R
         p.take(Stage::Read).await?,
     ))));
     let definitions = run.offers().await?;
-    assert_eq!(definitions.len(), 1);
-    assert_eq!(definitions[0].1.name, "lookup");
-    let scope = &definitions[0].0;
+    assert_eq!(definitions.len(), 33);
+    assert!(definitions.iter().all(|(_, tool)| tool.name != "mutate"));
+    let scope = &definitions
+        .iter()
+        .find(|(_, tool)| tool.name == "lookup")
+        .expect("approved lookup")
+        .0;
     let offer = Arc::new(crate::agent::Offer::default());
     let native = offer.catalog_definitions(run.0.clone()).await;
-    assert_eq!(native.len(), 1);
-    let tool = &native[0];
+    assert_eq!(native.len(), 33);
+    let tool = native
+        .iter()
+        .find(|tool| {
+            tool.name()
+                .as_str()
+                .starts_with("mcp_catalog_queue_lookup_")
+        })
+        .expect("registered lookup");
     assert!(
         tool.name()
             .as_str()
@@ -159,7 +182,7 @@ async fn catalog_read_runs_only_for_the_same_live_opted_in_turn(db: PgPool) -> R
         .post(
             "/api/apps/setup/queue/mcp-tools/approval",
             json!({"schema_revision":schema,
-        "fingerprint":preview["fingerprint"],"selection":{"mode":"all"},"read_only":["lookup"]}),
+        "fingerprint":preview["fingerprint"],"selection":{"mode":"all"},"read_only":readers}),
         )
         .await?;
     p.post(
